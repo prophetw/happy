@@ -10,6 +10,7 @@ import { canonicalRepository, workspaceGit } from '../rest/taskWorkspaces';
 import { directoryAllowed, directoryProjectID } from '../rest/schema';
 import { linuxWorkspaceActivity, WorkspaceLifecycle, workspacePolicySchema, type ActivityProbe } from '../rest/workspaceLifecycle';
 import { workspaceProcessProbe } from './workspaceProcessProbe';
+import { failedWorkspaceCreate } from './workspaceFailedCreate';
 
 const commands = {
     inventory: ['limit','after'], plan: ['id'], result: ['id'],
@@ -43,8 +44,9 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
         ?? (probe ? (workspace, tasks) => linuxWorkspaceActivity(workspace, tasks, directory, policy.machineID, probe) : undefined);
     const archiveProbe=options.processProbeSocket ? workspaceProcessProbe(options.processProbeSocket,directory,true) : undefined;
     const archiveActivity:ActivityProbe|undefined=options.activity
-        ?? (archiveProbe ? (workspace,tasks,archive)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive)) : undefined);
-    return { lifecycle: new WorkspaceLifecycle(queue, policy, activity, Date.now, workspaceGit, options.authorize, options.authorizationCurrent, archiveActivity), registration };
+        ?? (archiveProbe ? (workspace,tasks,archive,unbound)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive),unbound) : undefined);
+    return { lifecycle: new WorkspaceLifecycle(queue, policy, activity, Date.now, workspaceGit, options.authorize,
+        options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID)), registration };
 }
 
 /** Local owner CLI only. No REST/MCP method, credential loading, worker startup or scanner. */

@@ -302,7 +302,11 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const deliveryCursor = reconnectSessionId
         ? readSessionDeliveryCursor(reconnectSessionId)
         : ensureSessionDeliveryCursor(response.id);
-    const session = api.sessionSyncClient(response, { initialReceivedSeq: deliveryCursor ?? 0 });
+    const launchWorkspace = options.startedBy==='daemon'?process.env.HAPPY_TASK_ID:undefined;
+    const workspaceID = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
+        && workingDirectory.endsWith('/worktrees/'+launchWorkspace) ? launchWorkspace : undefined;
+    const session = api.sessionSyncClient(response, { initialReceivedSeq: deliveryCursor ?? 0,
+        ...(workspaceID ? {requireOutboxReceipts:true} : {}) });
 
     // On reconnect, un-archive the session and skip replaying old messages only
     // when no delivered cursor exists (upgrading an older session).
@@ -978,10 +982,9 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // retire the session, not just disconnecting.
     registerKillSessionHandler(session.rpcHandlerManager, () => cleanup({ archive: true }));
 
-    const workspaceID=options.startedBy==='daemon'?process.env.HAPPY_TASK_ID:undefined;
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;
-    const stillIdle=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0
-        && !session.hasPendingAttachments()&&session.hasConfirmedOutbox();
+    const noPendingInput=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0&&!session.hasPendingAttachments();
+    const stillIdle=(sequence:number)=>noPendingInput(sequence)&&session.hasConfirmedOutbox();
     // Create claude loop
     const exitCode = await loop({
         path: workingDirectory,
@@ -1046,6 +1049,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // Wait for socket to flush
     logger.debug('Waiting for socket to flush...');
     await session.flush();
+    const confirmedClose = idleClose && stillIdle(idleClose.close.request.sequence) ? idleClose : undefined;
 
     // Close session
     logger.debug('Closing session...');
@@ -1060,10 +1064,10 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     cleanupHookSettingsFile(hookSettingsPath);
     logger.debug('Stopped Hook server and cleaned up settings file');
     await remoteScanner.cleanup();
-    if (idleClose && stillIdle(idleClose.close.request.sequence)) {
+    if (confirmedClose && noPendingInput(confirmedClose.close.request.sequence)) {
         try {
-            if (await session.confirmNoLaterUserInput(idleClose.close.request.sequence))
-                acknowledgeWorkspaceIdleClose(idleClose.close,idleClose.threadID);
+            if (await session.confirmNoLaterUserInput(confirmedClose.close.request.sequence))
+                acknowledgeWorkspaceIdleClose(confirmedClose.close,confirmedClose.threadID);
         } catch { /* The Owner will still obtain a fresh occupancy check after expiry. */ }
     }
 

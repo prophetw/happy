@@ -17,6 +17,7 @@ import { archiveTree } from './workspaceArchive';
 import { readReclaimTarget } from './workspaceReclaimGit';
 import { readReclaimRequest } from './workspaceReclaimRequests';
 import { reclaimRecord, reclaimRecords } from './workspaceReclaimState';
+import { failedWorkspaceCreate } from '../production/workspaceFailedCreate';
 
 const roots:string[]=[];
 const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -986,4 +987,29 @@ it('holds a locally committed candidate even with archive permission, then resum
     expect(status()).toMatchObject({operationID:op,state:'released'});
     expect(existsSync(f.w.cwd)).toBe(false);
     expect(restarted.result(f.w.id,undefined,true).operations?.filter(x=>x.state==='removed')).toHaveLength(1);
+});
+
+it('reclaims an unused checkout only after the Worker and daemon agree that creation failed without a session', async () => {
+    const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'owner-archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    f.queue.transaction(s=>{s.tasks=[];delete s.workspaces[0].sessionID;});
+    const worker=join(f.root,'automation-worker','a'.repeat(64)), daemon=join(f.root,'automation-receipts','machine');
+    mkdirSync(worker,{recursive:true,mode:0o700});mkdirSync(daemon,{recursive:true,mode:0o700});
+    const attempt={id:'create-attempt',digest:'b'.repeat(64),previous:null};
+    writeFileSync(join(worker,hash('create')+'.json'),JSON.stringify({requestID:'create',machineID:'machine',directory:f.w.cwd,
+        method:'tasks.create',state:'failed',createAttempt:attempt}),{mode:0o600});
+    const policy={...f.policy,remote:'origin',reclaimRemoteURL:remote};
+    const probe=vi.fn(async()=>({confirmed:true,blockers:[],fingerprint:'clear'}));
+    const manager=()=>new WorkspaceLifecycle(f.queue,policy,probe,()=>Date.now(),workspaceGit,undefined,undefined,probe,failedWorkspaceCreate(f.root,'machine'));
+    await manager().reconcileAutomaticReclaims(archive,'owner',true);
+    expect(existsSync(f.w.cwd)).toBe(true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id)).toBeUndefined();
+    writeFileSync(join(daemon,hash('daemon-create')+'.json'),JSON.stringify({operation:'create',state:'failed',
+        errorCode:'SPAWN_NOT_STARTED',createAttempt:attempt}),{mode:0o600});
+    const restarted=manager();
+    await restarted.reconcileAutomaticReclaims(archive,'owner',true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id,true)?.progress.state).toBe('released');
+    expect(restarted.result(f.w.id).disposition).toMatchObject({kind:'no-change',sourceTaskID:f.w.id,sourceRequestID:'create'});
+    expect(existsSync(f.w.cwd)).toBe(false);
+    expect(probe).toHaveBeenCalledWith(expect.objectContaining({id:f.w.id}),[],undefined,true);
 });

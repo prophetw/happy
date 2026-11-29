@@ -38,7 +38,7 @@ export const workspacePolicySchema = z.object({ version: z.literal(1), id, machi
 }).strict().refine(p=>!p.delivery||!!p.remote,'A delivery policy requires an explicit remote');
 export type WorkspacePolicy = z.input<typeof workspacePolicySchema>;
 export type { Activity } from './workspaceProcessScan';
-export type ActivityProbe = (workspace: Workspace, tasks: Pick<QueueTask,'processID'|'sessionID'>[], archive?:string) => Promise<Activity>;
+export type ActivityProbe = (workspace: Workspace, tasks: Pick<QueueTask,'processID'|'sessionID'>[], archive?:string,unbound?:boolean) => Promise<Activity>;
 const inside = (path: string, parent: string) => path === parent || path.startsWith(parent + '/');
 const overlaps = (a: string, b: string) => inside(a,b) || inside(b,a);
 const fingerprint = (value: unknown) => hash(canonicalBody(value));
@@ -48,7 +48,7 @@ function error(code: string): never { throw new ApiError(code,409); }
  * No argv, environment, process name or unrelated task data is returned to callers.
  */
 export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<QueueTask,'processID'|'sessionID'>[],queueDirectory?:string,machineID?:string,
-    scan: (cwd: string, scope: ProcessScope) => Promise<Activity> = scanWorkspaceProcesses):Promise<Activity> {
+    scan: (cwd: string, scope: ProcessScope) => Promise<Activity> = scanWorkspaceProcesses, unbound=false):Promise<Activity> {
     if (process.platform !== 'linux') return { confirmed: false, blockers: ['activity_platform_unconfirmed'], fingerprint: '' };
     try {
         const knownPids=new Set<number>(), groups=new Set<number>();
@@ -69,6 +69,9 @@ export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<Queu
             if(proof.processGroup===proof.pid && !(live && live.startTicks!==proof.startTicks))
                 groups.add(proof.processGroup!);
         }
+        // A confirmed failed spawn has no session ID. Still check every path
+        // and use the workspace ID as an additional process argument token.
+        if(!sessions.size&&unbound)sessions.add(workspace.id);
         if(!sessions.size)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
         return await scan(workspace.cwd, { pids: [...knownPids], groups: [...groups], sessions: [...sessions] });
     } catch { return { confirmed: false, blockers: ['activity_visibility_unconfirmed'], fingerprint: '' }; }
@@ -103,7 +106,8 @@ export class WorkspaceLifecycle {
     private readonly activity: ActivityProbe;
     constructor(readonly queue: TaskQueue, policy: WorkspacePolicy,
         activity?: ActivityProbe, private now = Date.now,
-        private git = workspaceGit, private authorize: () => void | Promise<void> = () => {}, private authorizationCurrent: () => void = () => {}, private archiveActivity?: ActivityProbe) {
+        private git = workspaceGit, private authorize: () => void | Promise<void> = () => {}, private authorizationCurrent: () => void = () => {},
+        private archiveActivity?: ActivityProbe, private failedCreate?: (w:Workspace)=>string|undefined) {
         this.policy = workspacePolicySchema.parse(policy); this.policyHash = fingerprint(this.policy);
         this.activity=activity??((w,t)=>linuxWorkspaceActivity(w,t,queue.directory,this.policy.machineID));
         if (queue.access.machineID !== this.policy.machineID) error('WORKSPACE_MACHINE_MISMATCH');
@@ -796,12 +800,12 @@ export class WorkspaceLifecycle {
         const now=this.now(), directory=this.queue.directory;
         const scoped=this.queue.transaction(s=>s.workspaces.filter(w=>w.root===this.policy.root && w.projectID===this.policy.projectID
             && w.grantID===this.policy.grantID && w.execution.mode==='worktree' && !w.execution.candidate && w.managedBy
-            && !w.retirement),true);
+            && !w.retirement && w.cwd===join(directory,'worktrees',w.id)),true);
         const candidates=scoped.flatMap(w=>{
             if(readReclaimRequest(directory,w.id)) return [];
             const record=reclaimRecord(directory,w);
-            return record ? reclaimDueNow(directory,record,now) ? [{w,nextAt:record.nextAt}] : []
-                : recover && w.stage==='ready' ? [{w,nextAt:0}] : [];
+            return record ? reclaimDueNow(directory,record,now) || recover&&!w.sessionID ? [{w,nextAt:record.nextAt}] : []
+                : recover && w.stage==='ready' && existsSync(w.cwd) ? [{w,nextAt:0}] : [];
         }).sort((a,b)=>a.nextAt-b.nextAt||a.w.id.localeCompare(b.w.id));
         // Bound metadata recovery and archive work separately.
         for (const {w} of candidates.slice(0,8)) {
@@ -811,7 +815,11 @@ export class WorkspaceLifecycle {
                 rememberReclaimCreation(directory,current);
                 const record=reclaimRecord(directory,current);
                 if(!record)return;
-                const reason=current.stage!=='ready'?'task_running':!s.tasks.length?'WORKSPACE_RESULT_UNCONFIRMED':
+                if(!existsSync(current.cwd)) {
+                    saveReclaimStatus(directory,{...record,status:{state:'attention',reason:'WORKSPACE_RECOVERY_UNCONFIRMED'},nextAt:this.now()+3_600_000});
+                    return;
+                }
+                const reason=current.stage!=='ready'?'task_running':!s.tasks.length&&!this.failedCreate?.(current)?'WORKSPACE_RESULT_UNCONFIRMED':
                     s.related.length||s.others.length||s.tasks.some(t=>!terminalTask(t))?'queued_running_or_recovery_reference':undefined;
                 if(reason) {
                     saveReclaimStatus(directory,{...record,status:{state:'waiting',reason,operationID:record.status.operationID},nextAt:this.now()+300_000});
@@ -862,7 +870,8 @@ export class WorkspaceLifecycle {
                 }
                 this.ownership(w,false,false);
                 const latestTask=initial.tasks.at(-1);
-                if(!latestTask || initial.tasks.some(t=>t.sessionID!==w.sessionID)) error('WORKSPACE_SHARED_TASKS');
+                const failedCreate=automatic&&!latestTask?this.failedCreate?.(w):undefined;
+                if(!(latestTask||failedCreate) || initial.tasks.some(t=>t.sessionID!==w.sessionID)) error('WORKSPACE_SHARED_TASKS');
                 if(initial.others.length || initial.related.length || initial.tasks.some(t=>!terminalTask(t)))
                     error('queued_running_or_recovery_reference');
                 if(!automatic&&w.execution.retireAfterIntegration) error('business_acceptance_required');
@@ -884,13 +893,14 @@ export class WorkspaceLifecycle {
                     recoveryLocation=directory;
                 }
                 if(!prepared) {
-                    const activity=await this.archiveActivity!(w,initial.tasks);
+                    const activity=await this.archiveActivity!(w,initial.tasks,undefined,!!failedCreate);
                     if(!activity.confirmed) error('activity_unconfirmed');
                     const canAskToClose=activity.blockers.length===1&&activity.blockers[0]==='live_session_or_process'
-                        &&latestTask.state==='completed'&&(automatic||initial.tasks.length===1);
+                        &&latestTask?.state==='completed'&&(automatic||initial.tasks.length===1);
                     if(!automatic&&activity.blockers.length&&!canAskToClose)error(activity.blockers[0]);
                     const git=await this.inspectGit(w,false,undefined,true,true);
                     if(automatic&&git.dirty)error('WORKSPACE_UNSAVED_ARTIFACTS');
+                    if(failedCreate&&git.head!==w.baseCommit)error('WORKSPACE_HEAD_CHANGED');
                     let target:ReclaimTarget|undefined;
                     try {target=await proveReclaimTarget(this.policy,w.repository,directory,{head:git.head,branch:git.branch,base:w.baseCommit!});}
                     catch(e) {
@@ -911,7 +921,7 @@ export class WorkspaceLifecycle {
                         }
                         error('live_session_or_process');
                     }
-                    const thread=workspaceIdleEvidence(this.queue.directory,w.id,latestTask,this.now());
+                    const thread=latestTask?workspaceIdleEvidence(this.queue.directory,w.id,latestTask,this.now()):null;
                     if(thread===undefined)error('WORKSPACE_RECOVERY_UNCONFIRMED');
                     // A verified Git history can be retained independently of
                     // a checkout that still contains unarchivable shared files.
@@ -971,7 +981,7 @@ export class WorkspaceLifecycle {
                 const checkout=join(directory,'checkout'),temporaryPath=join(directory,'temporary');
                 const wExists=!!lstatSync(w.cwd,{throwIfNoEntry:false}), tExists=!!lstatSync(w.temporaryDirectory,{throwIfNoEntry:false});
                 if(wExists || tExists) {
-                    const live=await this.archiveActivity!(w,initial.tasks);
+                    const live=await this.archiveActivity!(w,initial.tasks,undefined,!!failedCreate);
                     if(!live.confirmed)error('activity_unconfirmed');
                     if(live.blockers.length)error(live.blockers[0]);
                 }
@@ -1004,7 +1014,7 @@ export class WorkspaceLifecycle {
                         current.disposition=dispositionSchema.parse({kind:automatic&&original.head===w.baseCommit?'no-change':original.integrated?'integrated':'archived',head:original.head,
                             mainCommit:original.mainCommit,remoteCommit:original.integrated?original.mainCommit:undefined,proof:original.proof,
                             retainedRef:original.retainedRef,policy:this.policyHash,source:(automatic?'automatic-archive:':'one-click:')+id,recordedAt:this.now(),
-                            taskDigest:original.tasks,sourceTaskID:latestTask.id,sourceRequestID:latestTask.requestID});
+                            taskDigest:original.tasks,sourceTaskID:latestTask?.id??w.id,sourceRequestID:latestTask?.requestID??failedCreate});
                         operation={id,fingerprint:fingerprint(original),state:'applying',revision:++current.revision,
                             head:original.head,branch:original.branch,retainedRef:original.retainedRef};
                         this.add(current,operation);this.write(w,current);
@@ -1016,7 +1026,7 @@ export class WorkspaceLifecycle {
                     });
                 }
                 if(wExists || tExists) {
-                    const finalActivity=await this.archiveActivity!(w,initial.tasks);
+                    const finalActivity=await this.archiveActivity!(w,initial.tasks,undefined,!!failedCreate);
                     if(!finalActivity.confirmed)error('activity_unconfirmed');
                     if(finalActivity.blockers.length)error(finalActivity.blockers[0]);
                 }
@@ -1030,7 +1040,7 @@ export class WorkspaceLifecycle {
                     if(resolve(original.gitDirectory,'..')!==join(w.repository,'worktrees')) error('WORKSPACE_REGISTRY_CHANGED');
                     if(!registry.split('\n').includes('HEAD '+original.head) || !registry.split('\n').includes('branch refs/heads/'+original.branch)
                         || /\nlocked(?: |$)/.test(registry)) error('WORKSPACE_REGISTRY_CHANGED');
-                    const retainedActivity=await this.archiveActivity!(w,initial.tasks,id);
+                    const retainedActivity=await this.archiveActivity!(w,initial.tasks,id,!!failedCreate);
                     if(!retainedActivity.confirmed) error('activity_unconfirmed');
                     if(retainedActivity.blockers.length) error(retainedActivity.blockers[0]);
                     await withArchiveIndexFence(original.gitDirectory,original.admin,id,async()=>{
