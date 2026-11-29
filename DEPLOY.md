@@ -12,6 +12,14 @@
 
 本机验收记录在 `.e2e-artifacts/happy-codex-idle-live.QFaG4u/held-recovery-report.json`，其中列有审批采样时间、原生轮次及归档结果。收尾时 Worker 仍为 PID `3578912`，重启计数为零。`testloop dot status` 显示聊天、派活、回传皆可用，`testloop dot doctor` 显示 7 个 Dot 就绪。
 
+## Happy iOS Preview 休眠与唤醒热更新（2026-11-29）
+
+13:02（UTC+8），个人 `@prophetwayen/happy` 已从干净的 `main` 提交 `84fcb03d3` 发布 iOS OTA。现有 `Happy (preview)` 安装包通过 `preview` 渠道接收 `preview-prophet` 分支的 runtime `21` 更新。普通后台 Codex 聊天休眠后仍在列表中，打开可查看历史，发消息会唤醒原线程。可在手机「设置 → 关于 → 版本」核对提交短号 `84fcb03`。[Expo 更新组](https://expo.dev/accounts/prophetwayen/projects/happy/updates/ae50ba3f-9448-4690-a38a-f04c0deead62)
+
+全新启动请求和携带上一版更新 ID 的请求均返回 `01a225ae-a8ea-762d-b38a-06a918d6a44d`。从 Expo CDN 下载的 Hermes 启动包与本地导出逐字节相同，SHA-256 为 `f644b35eed5f8aab30c399a6546613060ab524be503ddc500d12cb502835492a`，清单中 605 个资源的哈希均与本地一致。production iOS、Preview Android 及渠道映射已与发布前比对一致。App 类型检查和 30 项定向测试通过。本机未连接 iPhone，真机加载与收发未验证。
+
+上一版 iOS Preview 更新组为 `08c33000-50dc-41eb-a53e-9f1f5263e239`，来源 `d7b160d96`。本地发布与回读记录保存在 `~/.local/state/happy-ios-codex-sleep-20261129.SYAgxzlK/verification.json`。
+
 ## 本机后台 Codex 对话休眠与唤醒（2026-11-29）
 
 本机 Relay、系统 Worker、全局 `happy`、正式 Web `/happy/` 和开发入口 `8989` 已切换到 `8a7855ea1`。普通后台 Codex 对话可在一轮结束后单独发送 `/sleep`，再在同一聊天中发消息继续。升级前已运行的会话沿用其原进程版本。[休眠条件与恢复行为](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)
