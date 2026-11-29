@@ -12,7 +12,7 @@ import { checkoutDigest, executionSchema, objectID, testEvidenceSchema, type Tes
 import { concurrencyPolicySchema, normalizeConcurrency, type ConcurrencyPolicy } from './concurrency';
 import { decodeDispatch, encodeDispatch } from './taskQueueDispatchCompatibility';
 import { reclaimRecord } from './workspaceReclaimState';
-import { reclaimRequestFenced } from './workspaceReclaimRequests';
+import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { decodeCandidates, encodeCandidates, holdsReviewCheckout } from './taskQueueCompatibility';
 
@@ -105,6 +105,7 @@ const releaseReview = (s: State, reviewer: QueueTask) => {
     if (!terminalTask(reviewer)) return;
     const source = reviewSource(s, s.workspaces.find(w => w.id === reviewer.workspaceID));
     if (source) source.reviewReleased = true;
+    return source?.workspaceID;
 };
 function reviewBlockers(s: State, task: QueueTask) {
     const source = reviewSource(s, s.workspaces.find(w => w.id === task.workspaceID));
@@ -253,13 +254,26 @@ export class TaskQueue {
         this.transaction(s => { const source = reviewSource(s, workspace); if (source) source.reviewReleased = true; });
     }
     update(id: string, fn: (t: QueueTask) => void) {
-        return this.transaction(s => {
+        const wake = new Set<string>();
+        const updated = this.transaction(s => {
             const t = s.tasks.find(t => t.id === id); if (!t) throw new ApiError('NOT_FOUND', 404);
             const wasTerminal = terminalTask(t);
             fn(t);
-            if (!wasTerminal) releaseReview(s, t);
+            if (!wasTerminal && terminalTask(t)) {
+                const source = releaseReview(s, t);
+                if (source) wake.add(source);
+                if (t.workspaceID) wake.add(t.workspaceID);
+            }
             return t;
         });
+        this.wakeCloseout(wake);
+        return updated;
+    }
+    private wakeCloseout(workspaces: Set<string>) {
+        for (const id of workspaces) {
+            try { wakeWorkspaceReclaim(this.directory,id); }
+            catch { /* Terminal state is already durable; the Owner's sweep retries. */ }
+        }
     }
     enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
@@ -339,7 +353,8 @@ export class TaskQueue {
         });
     }
     cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string) {
-        return this.transaction(s => {
+        const wake = new Set<string>();
+        const cancelled = this.transaction(s => {
             const fingerprint = hash(canonicalBody({ sessionID, requestID }));
             const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID);
             if (prior && prior.fingerprint !== fingerprint || s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID) || s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -348,13 +363,21 @@ export class TaskQueue {
             if (!prior) s.cancellations.push({ requestID: mutationID, grantID, sessionID, sendRequestID: requestID, fingerprint, taskIDs: tasks.map(t => t.id) });
             for (const t of tasks) {
                 if (terminalTask(t)) {
-                    if (requestID && holdsReviewCheckout(t)) t.reviewReleased = true;
+                    if (requestID && holdsReviewCheckout(t)) {
+                        t.reviewReleased = true;
+                        if (t.workspaceID) wake.add(t.workspaceID);
+                    }
                 } else if (!t.dispatched) {
-                    t.state = 'cancelled'; t.finishedAt = Date.now(); releaseReview(s, t);
+                    t.state = 'cancelled'; t.finishedAt = Date.now();
+                    const source = releaseReview(s, t);
+                    if (source) wake.add(source);
+                    if (t.workspaceID) wake.add(t.workspaceID);
                 } else t.state = 'canceling';
             }
             return tasks;
         });
+        this.wakeCloseout(wake);
+        return cancelled;
     }
     claim(workerID?: string, checking: readonly LegacyCheck[] = []): QueueTask | null {
         return this.transaction(s => {

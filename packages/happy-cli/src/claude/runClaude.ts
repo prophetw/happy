@@ -1,5 +1,7 @@
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose } from 'happy-agent/automation';
 
 import { ApiClient } from '@/api/api';
 import { logger } from '@/ui/logger';
@@ -673,7 +675,9 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         session.trackAttachmentDownload(downloadPromise);
     });
 
+    let lastUserSequence: number | undefined;
     session.onUserMessage(async (message) => {
+        lastUserSequence = message.seq;
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
         // it later — the SDK is about to write this same text to disk
@@ -974,6 +978,10 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // retire the session, not just disconnecting.
     registerKillSessionHandler(session.rpcHandlerManager, () => cleanup({ archive: true }));
 
+    const workspaceID=options.startedBy==='daemon'?process.env.HAPPY_TASK_ID:undefined;
+    let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;
+    const stillIdle=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0
+        && !session.hasPendingAttachments()&&session.hasConfirmedOutbox();
     // Create claude loop
     const exitCode = await loop({
         path: workingDirectory,
@@ -1000,6 +1008,20 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             currentSession = sessionInstance;
         },
         onAbort: resetCurrentModeDefaults,
+        workspaceIdleClose: workspaceID ? async (sequence,turnID,threadID) => {
+            if (!stillIdle(sequence)) return false;
+            try {
+                const close=readWorkspaceIdleClose(process.cwd(),workspaceID,session.sessionId,sequence);
+                if (!close||close.request.turnID!==turnID) return false;
+                const history=realpathSync(join(getProjectPath(workingDirectory),threadID+'.jsonl'));
+                const stat=lstatSync(history);
+                if (history.startsWith(workingDirectory+'/')||!stat.isFile()||stat.size===0
+                    || !await session.confirmNoLaterUserInput(sequence) || !stillIdle(sequence)
+                    || close.request.expiresAt<Date.now()) return false;
+                idleClose={close,threadID};
+                return true;
+            } catch { return false; }
+        } : undefined,
         mcpServers: {
             'happy': {
                 type: 'http' as const,
@@ -1037,6 +1059,13 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     hookServer.stop();
     cleanupHookSettingsFile(hookSettingsPath);
     logger.debug('Stopped Hook server and cleaned up settings file');
+    await remoteScanner.cleanup();
+    if (idleClose && stillIdle(idleClose.close.request.sequence)) {
+        try {
+            if (await session.confirmNoLaterUserInput(idleClose.close.request.sequence))
+                acknowledgeWorkspaceIdleClose(idleClose.close,idleClose.threadID);
+        } catch { /* The Owner will still obtain a fresh occupancy check after expiry. */ }
+    }
 
     // Exit with the code from Claude
     process.exit(exitCode);

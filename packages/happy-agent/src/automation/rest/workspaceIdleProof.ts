@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { MetadataStore } from './store';
 import { readLinuxProcess, retirementProcessProof } from './sessionProcessProofs';
 import type { QueueTask, Workspace } from './taskQueue';
+import { wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -27,7 +28,7 @@ export function requestWorkspaceIdleClose(directory: string, machineID: string, 
     if (prior.success && prior.data.startTicks===live.startTicks && prior.data.pid===live.pid
         && prior.data.sessionID===task.sessionID && prior.data.turnID===task.turnID && prior.data.sequence===task.seq) {
         const saved = idleReceipt.safeParse(store.get('closed:'+w.id));
-        if (prior.data.expiresAt>now || saved.success && JSON.stringify(saved.data.request)===JSON.stringify(prior.data)) return true;
+        return prior.data.expiresAt>now || saved.success && JSON.stringify(saved.data.request)===JSON.stringify(prior.data);
     }
     const request = requestSchema.safeParse({workspaceID:w.id,sessionID:task.sessionID,sequence:task.seq,turnID:task.turnID,
         pid:live.pid,startTicks:live.startTicks,bootID:live.bootID,expiresAt:now+45_000});
@@ -53,8 +54,10 @@ export function readWorkspaceIdleClose(cwd: string, workspaceID: string | undefi
 export function acknowledgeWorkspaceIdleClose(close: {directory:string;request:IdleRequest}, threadID:string) {
     const store = new MetadataStore(close.directory,8192,false);
     const current = requestSchema.safeParse(store.get(close.request.workspaceID));
-    if (current.success && JSON.stringify(current.data)===JSON.stringify(close.request))
+    if (current.success && JSON.stringify(current.data)===JSON.stringify(close.request)) {
         store.set('closed:' + close.request.workspaceID,idleReceipt.parse({request:close.request,threadID}));
+        wakeWorkspaceReclaim(dirname(close.directory),close.request.workspaceID);
+    }
 }
 
 /** Pass an unused observation only after a fresh, authoritative process and lease check. */

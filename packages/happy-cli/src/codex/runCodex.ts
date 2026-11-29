@@ -575,7 +575,6 @@ export async function runCodex(opts: {
     let killRequested = false;
     const autoCloseWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID: string } | undefined;
-    let soleTurnCompleted = false;
     let completedThreadId: string | null = null;
 
     /**
@@ -1355,8 +1354,10 @@ export async function runCodex(opts: {
             let message: Batch = pending;
             pending = null;
             if (!message) {
-                const canClose = () => !!autoCloseWorkspace && soleTurnCompleted && receivedInput===1
-                    && messageQueue.size()===0 && !communicationHandler?.hasPendingQuestions() && !abortInProgress;
+                const checkpoint = completedInputCheckpoint();
+                const sequence = checkpoint?.afterSeq;
+                const canClose = () => !!autoCloseWorkspace && sequence !== undefined
+                    && checkpoint?.successfulTurnSeq === sequence && isIdleAt(sequence);
                 if (canClose()) {
                     try {
                         const close = readWorkspaceIdleClose(process.cwd(),autoCloseWorkspace,session.sessionId,receivedSequence);
@@ -1365,7 +1366,7 @@ export async function runCodex(opts: {
                             const last = thread.turns?.at(-1);
                             const history = thread.path && realpathSync(thread.path);
                             const directory = process.cwd();
-                            if (last?.status==='completed' && last.id===close.request.turnID && history
+                            if (last?.status==='completed' && last.id===close.request.turnID && session.hasConfirmedOutbox() && history
                                 && history!==directory && !history.startsWith(directory+'/') && lstatSync(history).isFile()
                                 && lstatSync(history).size>0 && canClose() && await session.confirmNoLaterUserInput(close.request.sequence)
                                 && canClose() && close.request.expiresAt>Date.now()) {
@@ -1574,7 +1575,6 @@ export async function runCodex(opts: {
                 if (turnOutcome && !shouldExit) await session.flush();
                 const completed = (turnOutcome as CodexTurnOutcome | null)?.status === 'completed';
                 if (completed) completedThreadId = client.threadId;
-                soleTurnCompleted = receivedInput === 1 && completed;
                 emitReadyIfIdle({
                     pending,
                     queueSize: () => messageQueue.size(),
@@ -1635,7 +1635,8 @@ export async function runCodex(opts: {
         }
         logger.debug('[codex]: client.disconnect begin');
         await client.disconnect();
-        if (idleClose && sessionClosed && receivedInput===1 && messageQueue.size()===0) {
+        if (idleClose && sessionClosed && receivedSequence===idleClose.close.request.sequence
+            && inputHandlersPending===0 && messageQueue.size()===0) {
             try {
                 if (await session.confirmNoLaterUserInput(idleClose.close.request.sequence))
                     acknowledgeWorkspaceIdleClose(idleClose.close,idleClose.threadID);

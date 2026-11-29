@@ -107,7 +107,7 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
 
 /** Internal Owner child operation. No HTTP or RPC route accepts this request. */
 export async function executeWorkspaceReclamation(file: string, ownerID: string, projectID: string,
-    authorize: () => Promise<void>, activity?: ActivityProbe) {
+    authorize: () => Promise<void>, activity?: ActivityProbe, recover=false) {
     const scope = workspaceOwnerScope(file,ownerID);
     const project = scope.projects.find(p => p.id === projectID);
     if (!project) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
@@ -120,7 +120,10 @@ export async function executeWorkspaceReclamation(file: string, ownerID: string,
         reclaimRemoteURL:reclaimPin(projectID),homeDirectory:scope.config.homeDirectory,processProbeSocket:scope.config.processProbeSocket,readOnly:false,activity,
         ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
     });
-    await lifecycle.requestedReclaimDue(join(scope.config.stateDirectory,'requested-reclamation'),ownerID);
-    await lifecycle.reclaimDue(join(scope.config.stateDirectory,'automatic-reclamation'));
+    // The privileged occupancy probe is already pinned to this archive root.
+    const archive=join(scope.config.stateDirectory,'requested-reclamation');
+    await lifecycle.reconcileAutomaticReclaims(archive,ownerID,recover);
+    await lifecycle.reclaimDue(join(scope.config.stateDirectory,'automatic-reclamation'),1,true);
+    await lifecycle.requestedReclaimDue(archive,ownerID);
     return {};
 }

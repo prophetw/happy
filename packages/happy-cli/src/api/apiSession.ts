@@ -1030,6 +1030,7 @@ export class ApiSessionClient extends EventEmitter {
         const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
+        return mapped.envelopes.find(envelope => envelope.ev.t === 'turn-end')?.turn;
     }
 
     sendCodexMessage(body: any) {

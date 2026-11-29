@@ -933,3 +933,57 @@ it.each(['squash','cherry-pick'])('reports exact %s content in the configured re
     expect(view.items[0].delivery).toMatchObject({state:'unknown',registration:'registered',directory:'present'});
     expect(existsSync(f.w.cwd)).toBe(true);
 });
+
+it('recovers an ordinary worktree without a registration and archives it after its last send finishes', async () => {
+    const f = await fixture();
+    const remote = join(f.root, 'remote.git'), archive = join(f.root, 'owner-archive');
+    git(f.repo, 'init', '--bare', remote);
+    git(f.repo, 'remote', 'add', 'origin', remote);
+    git(f.repo, 'push', 'origin', 'main');
+    await f.complete();
+    reclaimRecords(f.queue.directory)!.delete(f.w.id);
+    const later = f.queue.enqueue({requestID:'follow-up', grantID:'grant', workerID:'worker', sessionID:'session',
+        workspaceID:f.w.id, authorization:'', text:'follow-up', resources:workspaceResources(f.w, 'session')});
+    const manager = f.manager({remote:'origin', reclaimRemoteURL:remote});
+    await manager.reconcileAutomaticReclaims(archive, 'owner', true);
+    expect(existsSync(f.w.cwd)).toBe(true);
+    expect(readReclaimRequest(f.queue.directory, f.w.id)).toBeUndefined();
+    f.queue.update(later.id, task => { task.state = 'failed'; task.finishedAt = Date.now(); });
+    writeFileSync(join(f.w.temporaryDirectory, 'evidence'), 'preserve');
+    f.advance(300_000);
+    await manager.reconcileAutomaticReclaims(archive, 'owner', true);
+    const receipt = readReclaimRequest(f.queue.directory, f.w.id)!.progress;
+    expect(receipt.state).toBe('released');
+    expect(readFileSync(join(receipt.archive!.temporary!, 'evidence'), 'utf8')).toBe('preserve');
+    expect(manager.result(f.w.id).operation).toMatchObject({id:receipt.operationID, state:'removed'});
+    expect(f.queue.receipt(f.task).execution).toMatchObject({workspaceState:'retired', reclaimState:'released'});
+    expect(existsSync(f.w.cwd)).toBe(false);
+    expect(git(f.repo, 'worktree', 'list', '--porcelain')).not.toContain(f.w.cwd);
+});
+
+it('holds a locally committed candidate even with archive permission, then resumes after a verified merge', async () => {
+    const f=await fixture(true), remote=join(f.root,'remote.git'), archive=join(f.root,'owner-archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    await f.complete();f.save();
+    const head=git(f.w.cwd,'rev-parse','HEAD');
+    const policy={remote:'origin',reclaimRemoteURL:remote,allowArchive:true};
+    await f.manager(policy).reconcileAutomaticReclaims(archive,'owner');
+    const status=()=>readReclaimRequest(f.queue.directory,f.w.id,true)!.progress;
+    expect(status()).toMatchObject({state:'waiting',reason:'WORKSPACE_NOT_IN_MAIN'});
+    expect(git(f.repo,'rev-parse',`refs/happy/workspaces/${f.w.id}/${head}`)).toBe(head);
+    const op=status().operationID;
+    const writer=f.queue.enqueue({requestID:'writer',grantID:'grant',workerID:'worker',sessionID:'session',workspaceID:f.w.id,
+        authorization:'',text:'writer',resources:workspaceResources(f.w,'session')});
+    git(f.repo,'push','origin',head+':refs/heads/main');
+    f.advance(300_000);
+    const restarted=f.manager(policy);
+    await restarted.reconcileAutomaticReclaims(archive,'owner');
+    expect(status()).toMatchObject({operationID:op,state:'waiting',reason:'queued_running_or_recovery_reference'});
+    expect(existsSync(f.w.cwd)).toBe(true);
+    f.queue.cancel('grant','session','cancel-writer',writer.requestID);
+    f.advance(300_000);
+    await Promise.all([restarted.reconcileAutomaticReclaims(archive,'owner'),f.manager(policy).reconcileAutomaticReclaims(archive,'owner')]);
+    expect(status()).toMatchObject({operationID:op,state:'released'});
+    expect(existsSync(f.w.cwd)).toBe(false);
+    expect(restarted.result(f.w.id,undefined,true).operations?.filter(x=>x.state==='removed')).toHaveLength(1);
+});

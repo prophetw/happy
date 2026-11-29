@@ -254,6 +254,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
     const fd=await workspaceLock(queue.directory,id);
     try {
         workspace=queue.workspaces(input.grantID).find(w=>w.id===id)!;
+        // Persist the Owner's work before Git creates a directory. The retry
+        // can find the same intent even if the process dies after worktree add.
+        rememberReclaimCreation(queue.directory, workspace);
         if(workspace.stage==='preparing') {
             queue.transaction(s=>{s.workspaces.find(w=>w.id===id)!.preparationPID=process.pid;});
             const isolated = workspace.branch || workspace.execution.candidate?.kind === 'test';
@@ -262,7 +265,6 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                 await authorize();
                 const mode = workspace.branch ? ['-b', workspace.branch] : ['--detach'];
                 await gitAsync(input.root,['worktree','add',...mode,workspace.cwd,workspace.baseCommit!],fd);
-                rememberReclaimCreation(queue.directory, workspace);
             }
             privateDirectory(workspace.temporaryDirectory,true);
             // A partially checked out/conflicting directory is retained. Never reset/force it.

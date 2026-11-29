@@ -12,26 +12,43 @@ const requestSchema = z.strictObject({
 });
 export type ReclaimRequest = z.infer<typeof requestSchema>;
 
-function store(directory:string, create=false, history=false) {
-    const path=join(directory,history?'requested-reclaim-history':'requested-reclaims');
+function store(directory:string, create=false, history=false, automatic=false) {
+    // The previous Owner must never interpret an automatic intent as manual permission to archive unmerged work.
+    const prefix=automatic?'automatic':'requested';
+    const path=join(directory,history?prefix+'-reclaim-history':prefix+'-reclaims');
     return create || existsSync(path) ? new MetadataStore(path,32*1024,create) : undefined;
 }
-export function readReclaimRequest(directory:string,workspaceID:string) {
-    const raw=store(directory,false,true)?.get(workspaceID) ?? store(directory)?.get(workspaceID);
+export function readReclaimRequest(directory:string,workspaceID:string,automatic?:boolean):ReclaimRequest|undefined {
+    if (automatic===undefined) return readReclaimRequest(directory,workspaceID,false) ?? readReclaimRequest(directory,workspaceID,true);
+    const raw=store(directory,false,true,automatic)?.get(workspaceID) ?? store(directory,false,false,automatic)?.get(workspaceID);
     return raw ? requestSchema.parse(raw) : undefined;
 }
-export function saveReclaimRequest(directory:string,request:ReclaimRequest) {
-    const pending=store(directory,true)!;
+export function saveReclaimRequest(directory:string,request:ReclaimRequest,automatic=false) {
+    const pending=store(directory,true,false,automatic)!;
     const entry=requestSchema.parse(request);
     if (entry.progress.state!=='released') { pending.set(entry.workspaceID,entry);return; }
-    const history=store(directory,true,true)!;
+    const history=store(directory,true,true,automatic)!;
     history.set(entry.workspaceID,entry);
     if (requestSchema.parse(history.get(entry.workspaceID)).progress.state==='released') pending.delete(entry.workspaceID);
 }
-export function dueRequestedReclaims(directory:string,now:number) {
-    return (store(directory)?.list<unknown>('')??[]).map(value=>requestSchema.parse(value)).filter(r=>r.nextAt<=now&&readReclaimRequest(directory,r.workspaceID)?.progress.state!=='released');
+function wakeStore(directory:string,create=false) {
+    const path=join(directory,'workspace-closeout-wake');
+    return create || existsSync(path) ? new MetadataStore(path,8192,create) : undefined;
+}
+export function wakeWorkspaceReclaim(directory:string,workspaceID:string) {
+    wakeStore(directory,true)!.set(workspaceID,Date.now());
+}
+export function workspaceReclaimWoken(directory:string,workspaceID:string,since:number) {
+    return (wakeStore(directory)?.get<number>(workspaceID) ?? 0) > since;
+}
+export function dueRequestedReclaims(directory:string,now:number,automatic=false) {
+    return (store(directory,false,false,automatic)?.list<unknown>('')??[]).map(value=>requestSchema.parse(value))
+        .filter(r=>(r.nextAt<=now || automatic&&workspaceReclaimWoken(directory,r.workspaceID,r.progress.updatedAt))
+            && readReclaimRequest(directory,r.workspaceID,automatic)?.progress.state!=='released');
 }
 export function reclaimRequestFenced(directory:string,workspaceID:string) {
-    const request=readReclaimRequest(directory,workspaceID);
-    return !!request && !['released','attention'].includes(request.progress.state);
+    const manual=readReclaimRequest(directory,workspaceID,false);
+    if (manual && !['released','attention'].includes(manual.progress.state)) return true;
+    const automatic=readReclaimRequest(directory,workspaceID,true);
+    return automatic?.progress.state==='archiving';
 }

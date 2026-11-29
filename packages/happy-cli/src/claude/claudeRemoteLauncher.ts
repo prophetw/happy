@@ -12,7 +12,7 @@ import { SDKAssistantMessage, SDKMessage, SDKUserMessage } from "./sdk";
 import { formatClaudeMessageForInk } from "@/ui/messageFormatterInk";
 import { logger } from "@/ui/logger";
 import { SDKToLogConverter } from "./utils/sdkToLogConverter";
-import { EnhancedMode } from "./loop";
+import type { EnhancedMode, WorkspaceIdleClose } from "./loop";
 import { RawJSONLines } from "@/claude/types";
 import { OutgoingMessageQueue } from "./utils/OutgoingMessageQueue";
 import { getToolName } from "./utils/getToolName";
@@ -29,7 +29,7 @@ interface PermissionsField {
     allowedTools?: string[];
 }
 
-export async function claudeRemoteLauncher(session: Session): Promise<'switch' | 'exit'> {
+export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?: WorkspaceIdleClose): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
 
     // Check if we have a TTY for UI rendering
@@ -136,10 +136,15 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
     // Handle messages
     let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
+    const backgroundTasks = new Set<string>();
     let notifiedQuestionToolCalls = new Set<string>();
     let resultProcessing: Promise<void> = Promise.resolve();
 
     function onMessage(message: SDKMessage) {
+        if (workspaceIdleClose && message.type==='system' && 'task_id' in message && typeof message.task_id==='string') {
+            if (['task_started','task_progress'].includes(message.subtype)) backgroundTasks.add(message.task_id);
+            if (message.subtype==='task_notification') backgroundTasks.delete(message.task_id);
+        }
         if (message.type === 'stream_event') {
             // A completed request can publish a running speed snapshot mid-turn.
             const snapshot = sdkToLogConverter.convert(message);
@@ -328,6 +333,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
             abortFuture = new Future<void>();
             let modeHash: string | null = null;
             let mode: EnhancedMode | null = null;
+            let deliveredSequence: number | undefined;
+            let completed: {sequence:number;turnID:string} | undefined;
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
@@ -344,12 +351,26 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         if (pending) {
                             let p = pending;
                             session.client.markUserMessageDelivered(p.seq);
+                            deliveredSequence = p.seq;
                             pending = null;
                             permissionHandler.handleModeChange(p.mode.permissionMode);
                             return p;
                         }
 
-                        let msg = await session.queue.waitForMessagesAndGetAsString(controller.signal);
+                        const canClose=()=>workspaceIdleClose&&completed&&!session.thinking&&!ongoingToolCalls.size&&!backgroundTasks.size;
+                        let msg;
+                        for (;;) {
+                            const settled=completed, thread=session.sessionId;
+                            if (!exitReason && !controller.signal.aborted && session.queue.size()===0
+                                && canClose() && settled && thread && await workspaceIdleClose!(settled.sequence,settled.turnID,thread)
+                                && !exitReason && !controller.signal.aborted && canClose() && session.queue.size()===0) {
+                                exitReason='exit';
+                                return null; // Close SDK input normally after the settled turn.
+                            }
+                            const signal=canClose()?AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]):controller.signal;
+                            msg=await session.queue.waitForMessagesAndGetAsString(signal);
+                            if(msg||controller.signal.aborted||!canClose()||session.queue.isClosed())break;
+                        }
 
                         // Check if mode has changed
                         if (msg) {
@@ -364,6 +385,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
 
                             try {
                                 session.client.markUserMessageDelivered(msg.seq);
+                                deliveredSequence = msg.seq;
                             } catch (error) {
                                 // Keep the prompt for the next launcher pass; an
                                 // uncheckpointed input must not disappear on resume.
@@ -432,7 +454,9 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         // Deliver queued assistant output and the context snapshot
                         // before closing the turn and notifying the client.
                         await messageQueue.flush();
-                        session.client.closeClaudeSessionTurn(status ?? 'completed');
+                        const turnID=session.client.closeClaudeSessionTurn(status ?? 'completed');
+                        completed=status!=='failed'&&deliveredSequence!==undefined&&turnID
+                            ?{sequence:deliveredSequence,turnID}:undefined;
                         if (status !== 'failed' && !pending && session.queue.size() === 0) {
                             session.api.push().sendSessionNotification({
                                 kind: 'done',

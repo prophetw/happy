@@ -96,26 +96,34 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     let reclaimTimer: ReturnType<typeof setTimeout> | undefined;
     let reclaiming: Promise<void> | undefined;
     let closing = false;
+    const recoveryAt = new Map<string,number>();
     const machineQueue = join(config.homeDirectory ?? userInfo().homedir,'.local/state/happy-control/machines',hash(worker.registration.machineID));
     const background = async () => {
-        const due = dueReclaimProjects(machineQueue,now());
-        for(const pending of dueRequestedReclaims(machineQueue,now())) due.add(pending.projectID);
-        if (!due.size || closing) return;
+        const at=now(), due = dueReclaimProjects(machineQueue,at);
+        for (const automatic of [true,false])
+            for(const pending of dueRequestedReclaims(machineQueue,at,automatic)) due.add(pending.projectID);
+        if (closing || !due.size && config.projects.every(project => (recoveryAt.get(project.id) ?? 0) > at)) return;
         const authorization = options.reclaimCredential?.();
         if (!authorization) return;
         const ownerID = await verifyOwner(authorization);
         const allowed = new Set(await verifyControl(authorization,ownerID));
         for (const project of workspaceOwnerScope(options.configFile,ownerID).projects) {
             if (closing) break;
-            if (due.has(project.id) && allowed.has(project.id) && project.policy.allowApply && project.policy.remote)
-                await run(ownerID,{action:'automatic-reclamation',projectID:project.id},undefined,authorization);
+            const recover=(recoveryAt.get(project.id)??0)<=at;
+            if (recover) recoveryAt.set(project.id,at+300_000);
+            if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply && project.policy.remote) {
+                const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
+                if (!result.ok) throw new ApiError(result.error.code,503);
+            }
         }
     };
     const schedule = () => {
         if (!options.reclaimCredential || closing) return;
         reclaimTimer = setTimeout(() => {
-            reclaiming = background().catch(() => {}).finally(schedule);
-        },30_000);
+            reclaiming = background().catch(error => {
+                console.warn('workspace-owner background closeout:',error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
+            }).finally(schedule);
+        },10_000);
     };
     app.addHook('onReady',async()=>schedule());
     app.addHook('preClose',async()=>{closing=true;clearTimeout(reclaimTimer);});

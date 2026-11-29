@@ -16,10 +16,10 @@ import { githubDelivery, githubDeliveryPolicySchema, githubRemoteMatches } from 
 import { recoverWorkspaceIdentity } from './workspaceIdentity';
 import { readLinuxProcess, retirementProcessProof } from './sessionProcessProofs';
 import { scanWorkspaceProcesses, type Activity, type ProcessScope } from './workspaceProcessScan';
-import { reclaimRecord, saveReclaimStatus, type ReclaimStatus } from './workspaceReclaimState';
+import { reclaimDueNow, reclaimRecord, rememberReclaimCreation, saveReclaimStatus, type ReclaimStatus } from './workspaceReclaimState';
 import { proveReclaimTarget, readReclaimTarget, type ReclaimTarget } from './workspaceReclaimGit';
 import { archiveMove, archiveTree, withArchiveIndexFence } from './workspaceArchive';
-import { dueRequestedReclaims, readReclaimRequest, saveReclaimRequest, type ReclaimRequest } from './workspaceReclaimRequests';
+import { dueRequestedReclaims, readReclaimRequest, saveReclaimRequest, workspaceReclaimWoken, type ReclaimRequest } from './workspaceReclaimRequests';
 import { requestWorkspaceIdleClose, workspaceIdleEvidence } from './workspaceIdleProof';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -63,11 +63,10 @@ export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<Queu
             const live=readLinuxProcess(proof.pid);
             if(live?.bootID===boot&&live.startTicks===proof.startTicks) {
                 knownPids.add(proof.pid);
-                if(live.processGroup)groups.add(live.processGroup);
             }
             // With a missing leader, members of its old group can still exist.
             // A reused leader number can no longer name that old group.
-            if(!(live && live.startTicks!==proof.startTicks && proof.pid===proof.processGroup))
+            if(proof.processGroup===proof.pid && !(live && live.startTicks!==proof.startTicks))
                 groups.add(proof.processGroup!);
         }
         if(!sessions.size)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
@@ -759,8 +758,9 @@ export class WorkspaceLifecycle {
     }
     private requestedReclaimProjection(w:Workspace) {
         const record=readReclaimRequest(this.queue.directory,w.id);
+        const automatic=readReclaimRequest(this.queue.directory,w.id,true);
         return {canRequestReclaim:this.archiveActivity && w.managedBy && !w.execution.retireAfterIntegration ? this.policy.allowApply && !!w.branch && w.stage==='ready' && w.execution.mode==='worktree' && !w.execution.candidate && !w.retirement
-            && (!record || record.progress.state==='attention') : undefined,
+            && !automatic && (!record || record.progress.state==='attention') : undefined,
             reclaimRequest:record?.binding===this.binding(w) && record.projectID===this.policy.projectID ? record.progress : undefined};
     }
 
@@ -778,7 +778,7 @@ export class WorkspaceLifecycle {
                 if (previous) {
                     if(previous.ownerID!==ownerID || previous.binding!==binding || previous.policy!==this.policyHash)
                         error('WORKSPACE_AUTHORIZATION_CHANGED');
-                    if(previous.progress.state==='attention' && !current.retirement)
+                    if(previous.progress.state==='attention' && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))
                         saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()});
                     return previous.progress;
                 }
@@ -791,26 +791,69 @@ export class WorkspaceLifecycle {
         });
     }
 
-    async requestedReclaimDue(root:string,ownerID:string) {
+    async reconcileAutomaticReclaims(root:string,ownerID:string,recover=false) {
+        if(this.queue.access.readOnly||!this.policy.allowApply||!this.policy.remote||!this.archiveActivity) return;
+        const now=this.now(), directory=this.queue.directory;
+        const scoped=this.queue.transaction(s=>s.workspaces.filter(w=>w.root===this.policy.root && w.projectID===this.policy.projectID
+            && w.grantID===this.policy.grantID && w.execution.mode==='worktree' && !w.execution.candidate && w.managedBy
+            && !w.retirement),true);
+        const candidates=scoped.flatMap(w=>{
+            if(readReclaimRequest(directory,w.id)) return [];
+            const record=reclaimRecord(directory,w);
+            return record ? reclaimDueNow(directory,record,now) ? [{w,nextAt:record.nextAt}] : []
+                : recover && w.stage==='ready' ? [{w,nextAt:0}] : [];
+        }).sort((a,b)=>a.nextAt-b.nextAt||a.w.id.localeCompare(b.w.id));
+        // Bound metadata recovery and archive work separately.
+        for (const {w} of candidates.slice(0,8)) {
+            await this.locked(w.id,async()=>{
+                const s=this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true), current=s.workspace;
+                if(current.retirement||readReclaimRequest(directory,w.id))return;
+                rememberReclaimCreation(directory,current);
+                const record=reclaimRecord(directory,current);
+                if(!record)return;
+                const reason=current.stage!=='ready'?'task_running':!s.tasks.length?'WORKSPACE_RESULT_UNCONFIRMED':
+                    s.related.length||s.others.length||s.tasks.some(t=>!terminalTask(t))?'queued_running_or_recovery_reference':undefined;
+                if(reason) {
+                    saveReclaimStatus(directory,{...record,status:{state:'waiting',reason,operationID:record.status.operationID},nextAt:this.now()+300_000});
+                    return;
+                }
+                const binding=this.binding(current), operationID=hash('automatic-archive:v1:'+current.id);
+                saveReclaimRequest(directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
+                    progress:{operationID,state:'waiting',updatedAt:this.now()},nextAt:this.now(),attempts:0},true);
+                saveReclaimStatus(directory,{...record,status:{state:'waiting',operationID},nextAt:this.now()});
+            });
+        }
+        await this.requestedReclaimDue(root,ownerID,true);
+    }
+
+    async requestedReclaimDue(root:string,ownerID:string,automatic=false) {
         if(this.queue.access.readOnly||!this.policy.allowApply||!this.archiveActivity) return;
-        const due=dueRequestedReclaims(this.queue.directory,this.now()).filter(record=>record.projectID===this.policy.projectID&&record.ownerID===ownerID)
+        const due=dueRequestedReclaims(this.queue.directory,this.now(),automatic).filter(record=>record.projectID===this.policy.projectID&&record.ownerID===ownerID)
             .sort((a,b)=>a.nextAt-b.nextAt||a.workspaceID.localeCompare(b.workspaceID));
         if(!due.length)return;
         await this.locked(due[0].workspaceID,async(fd)=>{
-            let request=readReclaimRequest(this.queue.directory,due[0].workspaceID);
-            if(!request||request.progress.state==='released'||request.nextAt>this.now())return;
+            let request=readReclaimRequest(this.queue.directory,due[0].workspaceID,automatic);
+            if(!request||request.progress.state==='released'||request.nextAt>this.now()
+                && !(automatic&&workspaceReclaimWoken(this.queue.directory,request.workspaceID,request.progress.updatedAt)))return;
             let recoveryLocation:string|undefined;
+            let workspace:Workspace|undefined;
             const publish=(state:WorkspaceReclaimProgress['state'],reason?:string,archive?:WorkspaceReclaimProgress['archive'])=>{
                 const previous=request!;
                 const attempts=previous.progress.reason===reason?Math.min(previous.attempts+1,8):0;
                 const nextAt=state==='released'?0:this.now()+Math.min(30_000*2**attempts,state==='attention'?1_800_000:300_000);
                 request={...previous,attempts,nextAt,progress:{operationID:previous.progress.operationID,state,reason,archive,recoveryLocation,updatedAt:this.now()}};
-                saveReclaimRequest(this.queue.directory,request);
+                saveReclaimRequest(this.queue.directory,request,automatic);
+                if (automatic && workspace) {
+                    const record=reclaimRecord(this.queue.directory,workspace);
+                    if(record) saveReclaimStatus(this.queue.directory,{...record,attempt:attempts,nextAt,
+                        status:{state:state==='attention'||state==='released'?state:'waiting',reason,operationID:previous.progress.operationID}});
+                }
             };
             try {
                 await this.authorize();
                 const snapshot=()=>this.queue.transaction(state=>this.snapshotFor(state,request!.workspaceID,true),true);
                 const initial=snapshot(), w=initial.workspace;
+                workspace=w;
                 if(request.binding!==this.binding(w)||request.policy!==this.policyHash) error('WORKSPACE_AUTHORIZATION_CHANGED');
                 const id=request.progress.operationID;
                 if(w.retirement&&w.retirement.operationID!==id) {
@@ -822,7 +865,7 @@ export class WorkspaceLifecycle {
                 if(!latestTask || initial.tasks.some(t=>t.sessionID!==w.sessionID)) error('WORKSPACE_SHARED_TASKS');
                 if(initial.others.length || initial.related.length || initial.tasks.some(t=>!terminalTask(t)))
                     error('queued_running_or_recovery_reference');
-                if(w.execution.retireAfterIntegration) error('business_acceptance_required');
+                if(!automatic&&w.execution.retireAfterIntegration) error('business_acceptance_required');
                 if([w.cwd,w.root,w.repository,w.temporaryDirectory].some(path=>overlaps(path,root))
                     || inside(root,join(this.queue.directory,'worktrees'))) error('WORKSPACE_ARCHIVE_NOT_INDEPENDENT');
                 privateDirectory(root,true);
@@ -844,18 +887,26 @@ export class WorkspaceLifecycle {
                     const activity=await this.archiveActivity!(w,initial.tasks);
                     if(!activity.confirmed) error('activity_unconfirmed');
                     const canAskToClose=activity.blockers.length===1&&activity.blockers[0]==='live_session_or_process'
-                        &&latestTask.state==='completed'&&initial.tasks.length===1;
-                    if(activity.blockers.length&&!canAskToClose)error(activity.blockers[0]);
+                        &&latestTask.state==='completed'&&(automatic||initial.tasks.length===1);
+                    if(!automatic&&activity.blockers.length&&!canAskToClose)error(activity.blockers[0]);
                     const git=await this.inspectGit(w,false,undefined,true,true);
+                    if(automatic&&git.dirty)error('WORKSPACE_UNSAVED_ARTIFACTS');
                     let target:ReclaimTarget|undefined;
                     try {target=await proveReclaimTarget(this.policy,w.repository,directory,{head:git.head,branch:git.branch,base:w.baseCommit!});}
                     catch(e) {
-                        if(!(e instanceof ApiError)||e.code!=='WORKSPACE_NOT_IN_MAIN'||!this.policy.allowArchive) throw e;
+                        if(!(e instanceof ApiError)||e.code!=='WORKSPACE_NOT_IN_MAIN') throw e;
+                        if (automatic && git.head!==w.baseCommit) {
+                            await this.authorize();
+                            await this.ensureReclaimRef(w,`refs/happy/workspaces/${w.id}/${git.head}`,git.head,fd);
+                            throw e;
+                        }
+                        if(!automatic&&!this.policy.allowArchive) throw e;
                     }
+                    if(activity.blockers.length&&!canAskToClose)error(activity.blockers[0]);
                     if(canAskToClose) {
                         await this.authorize();
-                        if(target&&requestWorkspaceIdleClose(this.queue.directory,this.policy.machineID,w,latestTask,this.now())
-                            &&workspaceIdleEvidence(this.queue.directory,w.id,latestTask)) {
+                        if((target||automatic&&git.head===w.baseCommit) && requestWorkspaceIdleClose(this.queue.directory,this.policy.machineID,w,latestTask,this.now())
+                            &&(automatic||workspaceIdleEvidence(this.queue.directory,w.id,latestTask))) {
                             publish('closing','workspace_idle_close_pending');return;
                         }
                         error('live_session_or_process');
@@ -891,6 +942,12 @@ export class WorkspaceLifecycle {
                     const retainedRef=`refs/happy/workspaces/${w.id}/${git.head}`,indexRef=`refs/happy/workspace-index/${id}/${index}`;
                     await this.ensureReclaimRef(w,retainedRef,git.head,fd);
                     await this.ensureReclaimRef(w,indexRef,index,fd);
+                    if(automatic) {
+                        const results=new Set(initial.tasks.map(t=>t.resultCommit));
+                        results.delete(git.head);
+                        if(results.size>64)error('WORKSPACE_REFLOG_UNCONFIRMED');
+                        for(const result of results) if(result) await this.ensureReclaimRef(w,`refs/happy/workspace-history/${id}/${result}`,result,fd);
+                    }
                     const fetched=await this.archiveGitMaterial(w,directory,id,'fetch','FETCH_HEAD',git.fetched,fd);
                     prepared=preparedSchema.parse({work,temporary,index,gitDirectory,admin,fetched,reflog,head:git.head,branch:git.branch,integrated:!!target,
                         proof:target?.proof??'retained-ref',mainCommit:target?.commit??git.mainCommit,retainedRef,indexRef,tasks:this.taskDigest(initial),thread:thread??undefined});
@@ -898,7 +955,15 @@ export class WorkspaceLifecycle {
                     recoveryLocation=directory;
                 }
                 const original=prepared;
-                if(fingerprint(readPrepared())!==fingerprint(original)||original.tasks!==this.taskDigest(snapshot())) error('WORKSPACE_ARCHIVE_CHANGED');
+                if(fingerprint(readPrepared())!==fingerprint(original)) error('WORKSPACE_ARCHIVE_CHANGED');
+                if(original.tasks!==this.taskDigest(snapshot())) {
+                    if(automatic && !w.retirement && !this.read(w).operations.some(op=>op.id===id)
+                        && !lstatSync(join(directory,'checkout'),{throwIfNoEntry:false}) && !lstatSync(join(directory,'temporary'),{throwIfNoEntry:false})) {
+                        store.delete('prepared');
+                        error('WORKSPACE_ARCHIVE_SETTLING');
+                    }
+                    error('WORKSPACE_ARCHIVE_CHANGED');
+                }
                 if(await this.git(w.root,['rev-parse','--verify',original.retainedRef])!==original.head
                     || await this.git(w.root,['rev-parse','--verify',original.indexRef+'^{tree}'])!==original.index) error('WORKSPACE_ARCHIVE_CHANGED');
                 await this.verifyGitMaterial(w,directory,id,'fetch','FETCH_HEAD',original.fetched);
@@ -936,9 +1001,9 @@ export class WorkspaceLifecycle {
                 let operation=current.operations.find(op=>op.id===id);
                 if(operation?.state!=='removed') {
                     if(!operation) {
-                        current.disposition=dispositionSchema.parse({kind:original.integrated?'integrated':'archived',head:original.head,
+                        current.disposition=dispositionSchema.parse({kind:automatic&&original.head===w.baseCommit?'no-change':original.integrated?'integrated':'archived',head:original.head,
                             mainCommit:original.mainCommit,remoteCommit:original.integrated?original.mainCommit:undefined,proof:original.proof,
-                            retainedRef:original.retainedRef,policy:this.policyHash,source:'one-click:'+id,recordedAt:this.now(),
+                            retainedRef:original.retainedRef,policy:this.policyHash,source:(automatic?'automatic-archive:':'one-click:')+id,recordedAt:this.now(),
                             taskDigest:original.tasks,sourceTaskID:latestTask.id,sourceRequestID:latestTask.requestID});
                         operation={id,fingerprint:fingerprint(original),state:'applying',revision:++current.revision,
                             head:original.head,branch:original.branch,retainedRef:original.retainedRef};
@@ -984,7 +1049,7 @@ export class WorkspaceLifecycle {
             } catch(error) {
                 const reason=error instanceof ApiError?error.code:'WORKSPACE_ARCHIVE_UNAVAILABLE';
                 publish(['queued_running_or_recovery_reference','activity_unconfirmed','live_session_or_process','open_file_reference',
-                    'process_entrypoint_reference','mount_reference','WORKSPACE_REMOTE_UNCONFIRMED','retirement_in_progress','WORKSPACE_ARCHIVE_SETTLING'].includes(reason)
+                    'process_entrypoint_reference','mount_reference','WORKSPACE_REMOTE_UNCONFIRMED','WORKSPACE_NOT_IN_MAIN','retirement_in_progress','WORKSPACE_ARCHIVE_SETTLING'].includes(reason)
                     ?'waiting':'attention',reason);
             }
         });
@@ -1072,11 +1137,12 @@ export class WorkspaceLifecycle {
         } finally {if(lstatSync(snapshot,{throwIfNoEntry:false}))unlinkSync(snapshot);}
     }
 
-    async reclaimDue(archiveDirectory: string, limit = 1) {
+    async reclaimDue(archiveDirectory: string, limit = 1, resumeOnly = false) {
         if (this.queue.access.readOnly || !this.policy.allowApply || !this.policy.remote) return;
         const now = this.now();
         const workspaces = this.queue.transaction(state => state.workspaces.filter(w => w.projectID === this.policy.projectID
-            && w.grantID === this.policy.grantID && w.root === this.policy.root && w.stage === 'ready'), true);
+            && w.grantID === this.policy.grantID && w.root === this.policy.root && w.stage === 'ready'
+            && (!resumeOnly || w.retirement?.phase==='retiring')), true);
         const due = workspaces.flatMap(w => {
             const record = reclaimRecord(this.queue.directory, w);
             if(readReclaimRequest(this.queue.directory,w.id))return [];

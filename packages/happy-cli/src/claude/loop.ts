@@ -14,6 +14,7 @@ export type { PermissionMode } from "@/api/types"
 import type { PermissionMode } from "@/api/types"
 
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type WorkspaceIdleClose = (sequence: number, turnID: string, threadID: string) => Promise<boolean>;
 
 export interface EnhancedMode {
     /** Unset means "no override" — Claude uses its own configured mode. */
@@ -44,6 +45,7 @@ interface LoopOptions {
     sandboxConfig?: SandboxConfig
     onSessionReady?: (session: Session) => void
     onAbort?: () => void
+    workspaceIdleClose?: WorkspaceIdleClose
     /** Path to temporary settings file with SessionStart hook (required for session tracking) */
     hookSettingsPath: string
     /** JavaScript runtime to use for spawning Claude Code (default: 'node') */
@@ -95,7 +97,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
             }
 
             case 'remote': {
-                const reason = await claudeRemoteLauncher(session);
+                const reason = await claudeRemoteLauncher(session, opts.workspaceIdleClose);
                 switch (reason) {
                     case 'exit':
                         return 0;
