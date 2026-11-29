@@ -86,11 +86,18 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
         },
         options: () => ({ defaultAgent: 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions }),
         stop: () => { processState = 'unknown'; return true; }, observe: () => processState as 'running' | 'stopping' | 'stopped' | 'unknown' });
+    function readMessages(session: DecryptedSession, cursor: number, limit: number, backward = false) {
+        const rows = ciphertext.get(session.id)!.filter(row => backward ? row.seq < cursor : row.seq > cursor);
+        if (backward) rows.reverse();
+        return { hasMore: rows.length > limit, messages: rows.slice(0, limit).map(row => ({
+            id: row.id, seq: row.seq, localId: row.localId, content: decrypt(key, 'dataKey', decodeBase64(row.c)),
+        })) };
+    }
     const transport: Transport = {
         machines: async () => [machine], sessions: async () => ({ sessions, nextCursor: null }),
         rpc: async (_machine, command, grant) => await control(command, grant) as Record<string, unknown>,
-        messages: async (s, after, limit) => { const all = ciphertext.get(s.id)!.filter(m => m.seq > after); return { hasMore: all.length > limit,
-            messages: all.slice(0,limit).map(m => ({ id: m.id, seq: m.seq, localId: m.localId, content: decrypt(key, 'dataKey', decodeBase64(m.c)) })) }; },
+        messages: async (s, after, limit) => readMessages(s, after, limit),
+        messagesBefore: async (s, before, limit) => readMessages(s, before, limit, true),
         send: async (s, requestID, text) => {
             sendAttempts++;
             const previous = ciphertext.get(s.id)!.find(m => m.localId === `automation:${requestID}`);
@@ -158,7 +165,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
         return (await mcp.listen({ port: 0, host: '127.0.0.1' })) + '/happy-control/mcp';
     }
     return {
-        dir, project, projectB, projectC, registration, gatewayOptions, clientIdentity, workerIdentity, otherIdentity, clientRegistration, transport, ciphertext, audit, statuses, addSession,
+        dir, project, projectB, projectC, registration, gatewayOptions, clientIdentity, workerIdentity, otherIdentity, clientRegistration, transport, ciphertext, audit, statuses, addSession, append,
         get gateway() { return gateway; }, get client() { return client; }, get workerClient() { return workerClient; }, get address() { return address; },
         get spawnCount() { return spawnCount; }, get sendCount() { return sendCount; }, get launches() { return launches; },
         get sendAttempts() { return sendAttempts; }, get sendHandoffDrops() { return sendHandoffDrops; }, sendOffers,

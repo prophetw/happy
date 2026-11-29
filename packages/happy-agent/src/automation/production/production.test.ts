@@ -58,7 +58,7 @@ async function serviceRig(clock?: () => number) {
     const r = await module.fixtureRig({ ...(clock ? { clock } : {}), serviceTokens: { clients: [serviceClient] } });
     cleanup.push(() => r.close()); return r;
 }
-async function serviceGrant(r: any, scope: { methods?: string[]; options?: ConnectionOptions } = {}) {
+async function serviceGrant(r: any, scope: { methods?: string[]; options?: ConnectionOptions; sessionIDs?: string[] } = {}) {
     const created = await r.ownerRequest('/service-connections', 'POST', { clientID: serviceClient.id, workerID: 'worker', machineID: 'machineA', projectID: 'projectA',
         methods: ['machines.list'], sessionIDs: [], expiresAt: r.gatewayOptions.now() + 120000, ...scope });
     const id = created.body.data.id;
@@ -216,6 +216,44 @@ describe('OAuth resource adaptation without Happy account delegation', () => {
 });
 
 describe('service-token HTTP MCP with the existing REST grant boundary', () => {
+    it('reads a multi-page stream as one result tool call and keeps explicit event cursors usable', async () => {
+        const r = await serviceRig(), sessionID = 'existing', turnID = 'streamed-turn';
+        const grant = await serviceGrant(r, { methods: ['sessions.status', 'sessions.result', 'sessions.logs'], sessionIDs: [sessionID] });
+        const mcp = await serviceMcp(r), client = await mcp.sdk(grant.token);
+        const append = (ev: Record<string, unknown>, item?: string) =>
+            r.append(sessionID, { role: 'session', content: { role: 'agent', turn: turnID, codexItemId: item, ev } });
+        append({ t: 'turn-start' });
+        const units = Array.from({ length: 1221 }, (_, index) => index % 2 === 0 ? '字' : '。');
+        for (const [textOffset, text] of units.entries()) append({ t: 'text', text, textOffset }, 'final-answer');
+        const text = units.join('');
+        append({ t: 'text', text, textOffset: 0, textSnapshot: true }, 'final-answer');
+        const end = append({ t: 'turn-end', status: 'completed' });
+        const reverseReads = vi.spyOn(r.transport, 'messagesBefore');
+        await r.startWorker();
+
+        const call = async (name: string, args: Record<string, unknown>) => result(await client.callTool({ name, arguments: args }));
+        const status = await call('happy_status', { sessionID });
+        expect(status).toMatchObject({ ok: true, data: { sessionID, messages: [], nextCursor: end.seq, waitingForPermission: false,
+            turn: { turnID, seq: end.seq, state: 'completed' } } });
+        expect(reverseReads).toHaveBeenCalledTimes(1);
+
+        const completed = await call('happy_result', { sessionID, turnID });
+        expect(completed).toMatchObject({ ok: true, data: { sessionID, turnID, ready: true, outcome: 'completed',
+            truncated: false, hasMore: false, nextCursor: end.seq } });
+        expect(completed.data.messages).toHaveLength(3);
+        expect(completed.data.messages[1]).toMatchObject({ kind: 'text', text, truncated: false });
+        expect(reverseReads).toHaveBeenCalledTimes(4);
+
+        const evidence = await call('happy_events', { sessionID, after_seq: 1, limit: 100 });
+        expect(evidence).toMatchObject({ ok: true, data: { nextCursor: 101, hasMore: true } });
+        expect(evidence.data.messages).toHaveLength(100);
+        const pagedResult = await call('happy_result', { sessionID, turnID, after_seq: 1, limit: 100 });
+        expect(pagedResult).toMatchObject({ ok: true, data: { ready: false, nextCursor: 101, hasMore: true } });
+        expect(pagedResult.data.messages).toEqual(evidence.data.messages);
+        expect((await call('happy_result', { sessionID: 'foreign', turnID })).error.code).toBe('SCOPE_DENIED');
+        expect(reverseReads).toHaveBeenCalledTimes(4);
+    });
+
     it('shares the machine CodeBuddy catalog across inherited grants and retains explicit limits', async () => {
         const policy = launchOptionsPolicySchema.parse({ version: 1, allowCodeBuddyApproval: true,
             agents: [{ agent: 'codebuddy', models: [], permissionModes: [] }] });

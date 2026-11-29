@@ -1,0 +1,201 @@
+import { ControlError, type MessagePage } from './relay';
+
+export const obj = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+
+const secretField = String.raw`[a-z_-]*(?:token|secret|password|api[_-]?key|encryption[_-]?key)`;
+const secretAssignment = new RegExp(String.raw`(["']?${secretField}["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)`, 'gi');
+const secretKey = new RegExp(`^${secretField}$`, 'i');
+
+export function redact(text: string): string {
+    return text.replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '[REDACTED]')
+        .replace(/\bhsvc1\.[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43}\b/g, '[REDACTED]')
+        .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
+        .replace(/\b(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9]+)\b/g, '[REDACTED]')
+        .replace(secretAssignment, '$1[REDACTED]');
+}
+
+/** Apply the same rules to tool payloads without serializing their types away. */
+export function redactValue(value: unknown): unknown {
+    if (typeof value === 'string') return redact(value);
+    if (Array.isArray(value)) return value.map(redactValue);
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, secretKey.test(key) ? '[REDACTED]' : redactValue(item)]));
+    }
+    return value;
+}
+
+const textLimit = 16_000;
+const terminalStates = ['completed', 'partial', 'failed', 'cancelled'] as const;
+type TerminalState = typeof terminalStates[number];
+const isTerminal = (state: unknown): state is TerminalState => terminalStates.some(value => value === state);
+type Row = MessagePage['messages'][number];
+const position = (row: Pick<Row, 'id' | 'seq'>) => ({ messageID: row.id, seq: row.seq });
+type Position = ReturnType<typeof position>;
+
+function sessionEvent(content: unknown) {
+    const record = obj(content), body = obj(record.content);
+    if (record.role !== 'session' || body.role !== 'agent' || body.subagent) return;
+    const turnID = typeof body.turn === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(body.turn) ? body.turn : undefined;
+    return { body, event: obj(body.ev), turnID };
+}
+
+function textMessage(base: Position, turnID: string | undefined, text: string, incomplete = false) {
+    const redacted = redact(text);
+    return { ...base, kind: 'text' as const, turnID, text: redacted.slice(0, textLimit),
+        truncated: incomplete || text.length > textLimit || redacted.length > textLimit };
+}
+type TextMessage = ReturnType<typeof textMessage>;
+
+function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType<typeof sessionEvent>>) {
+    const { body, event, turnID } = entry;
+    const state = event.t === 'turn-start' ? 'running' : event.t === 'turn-end' && isTerminal(event.status) ? event.status : undefined;
+    if (state === undefined) return;
+    const time = Number.isSafeInteger(body.time) && Number(body.time) > 0 ? Number(body.time) : undefined;
+    return { ...position(row), kind: 'turn' as const, turnID, time, state };
+}
+type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
+
+const serviceError = (event: Record<string, unknown>, includeServiceErrors: boolean) =>
+    includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
+
+// Deliberate projection, not recursive serialization of decrypted records.
+export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false) {
+    const entry = sessionEvent(row.content);
+    if (entry) {
+        const turn = turnMessage(row, entry);
+        if (turn) return turn;
+        const { event, turnID } = entry;
+        if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) {
+            return textMessage(position(row), turnID, event.text);
+        }
+    }
+    const body = obj(obj(row.content).content);
+    if (body.type === 'text' && typeof body.text === 'string') {
+        return { ...position(row), kind: 'text' as const, text: redact(body.text).slice(0, textLimit) };
+    }
+    return { ...position(row), kind: 'omitted' as const };
+}
+
+type ReadBefore = (before: number, limit: number) => Promise<MessagePage>;
+const relayPageSize = 500;
+const compactPageLimit = 12;
+// Match the App's latest-history cursor and the Relay's PostgreSQL int4 seq.
+const latestRelayCursor = 2_147_483_647;
+
+async function readRecent(readBefore: ReadBefore, visit: (row: Row) => boolean) {
+    let before = latestRelayCursor, nextCursor = 0;
+    for (let index = 0; index < compactPageLimit; index++) {
+        const page = await readBefore(before, relayPageSize);
+        if (page.hasMore && !page.messages.length) throw new ControlError('INVALID_RELAY_RESPONSE');
+        for (const row of page.messages) {
+            if (!Number.isSafeInteger(row.seq) || row.seq <= 0 || row.seq >= before) throw new ControlError('INVALID_RELAY_RESPONSE');
+            before = row.seq;
+            if (!nextCursor) nextCursor = row.seq;
+            if (visit(row)) return { nextCursor, limited: false };
+        }
+        if (!page.hasMore) return { nextCursor, limited: false };
+    }
+    return { nextCursor, limited: true };
+}
+
+export async function readLatestTurn(readBefore: ReadBefore) {
+    let turn: TurnMessage | undefined;
+    const { nextCursor, limited } = await readRecent(readBefore, row => {
+        const entry = sessionEvent(row.content);
+        turn = entry && turnMessage(row, entry);
+        return Boolean(turn);
+    });
+    return { turn, nextCursor, messages: [], hasMore: false, truncated: limited };
+}
+
+type TextItem = { first: Position; snapshot?: string; chunks: Map<number, string>; incomplete: boolean };
+
+function assembleText(item: TextItem, turnID: string) {
+    const snapshot = item.snapshot ?? '', parts = [snapshot];
+    let offset = snapshot.length, incomplete = item.incomplete;
+    for (const [start, text] of [...item.chunks].sort(([left], [right]) => left - right)) {
+        if (start + text.length <= snapshot.length) continue;
+        if (start !== offset) { incomplete = true; break; }
+        parts.push(text);
+        offset += text.length;
+    }
+    return textMessage(item.first, turnID, parts.join(''), incomplete);
+}
+
+export async function readTurnResult(readBefore: ReadBefore, turnID: string, includeServiceErrors: boolean) {
+    const markers: { start?: TurnMessage; end?: TurnMessage } = {};
+    const items = new Map<string, TextItem>(), texts: TextMessage[] = [];
+    let sourceBudget = 128_000;
+    const retain = (text: string, offset = 0) => {
+        const retained = text.slice(0, Math.min(sourceBudget, Math.max(0, 2 * textLimit - offset)));
+        sourceBudget -= retained.length;
+        return retained;
+    };
+    const { nextCursor, limited } = await readRecent(readBefore, row => {
+        const entry = sessionEvent(row.content);
+        if (!entry || entry.turnID !== turnID) return false;
+        const turn = turnMessage(row, entry);
+        if (turn?.state === 'running') {
+            markers.start = turn;
+            return true;
+        }
+        if (turn) {
+            if (markers.end && markers.end.state !== turn.state) throw new ControlError('INVALID_RELAY_RESPONSE');
+            markers.end ??= turn;
+            return false;
+        }
+        const { body, event } = entry;
+        if (typeof event.text !== 'string'
+            || !(event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) return false;
+        const itemID = body.codexItemId, offset = event.textOffset;
+        if (event.t !== 'text' || typeof itemID !== 'string' || !itemID || typeof offset !== 'number'
+            || !Number.isSafeInteger(offset) || offset < 0) {
+            const text = retain(event.text);
+            texts.push(textMessage(position(row), turnID, text, text.length !== event.text.length));
+            return false;
+        }
+
+        const item = items.get(itemID) ?? { first: position(row), chunks: new Map<number, string>(), incomplete: false };
+        item.first = position(row);
+        items.set(itemID, item);
+        // A snapshot supersedes earlier deltas for its item. In reverse order,
+        // the only retained deltas are potential suffixes after the snapshot.
+        if (item.snapshot !== undefined || !event.text) return false;
+        const snapshot = event.textSnapshot === true;
+        if (snapshot && offset !== 0) { item.incomplete = true; return false; }
+        const duplicate = item.chunks.get(offset);
+        if (!snapshot && duplicate !== undefined) {
+            item.incomplete ||= duplicate !== event.text;
+            return false;
+        }
+        const text = retain(event.text, offset);
+        item.incomplete ||= text.length !== event.text.length;
+        if (snapshot) item.snapshot = text;
+        else if (text) item.chunks.set(offset, text);
+        return false;
+    });
+
+    if (!markers.end) {
+        return { messages: markers.start ? [markers.start] : [], ready: false, outcome: 'unknown', nextCursor,
+            hasMore: false, truncated: limited };
+    }
+    for (const item of items.values()) texts.push(assembleText(item, turnID));
+    texts.sort((left, right) => right.seq - left.seq);
+    let resultBudget = 48_000, truncated = limited;
+    const messages: (TurnMessage | TextMessage)[] = [];
+    for (const message of texts) {
+        truncated ||= message.truncated;
+        if (!message.text) continue;
+        if (messages.length >= 98 || message.text.length > resultBudget) {
+            truncated = true;
+            break;
+        }
+        messages.push(message);
+        resultBudget -= message.text.length;
+    }
+    if (markers.start) messages.push(markers.start);
+    messages.push(markers.end);
+    messages.sort((left, right) => left.seq - right.seq);
+    return { messages, ready: true, outcome: markers.end.state, nextCursor, hasMore: false, truncated };
+}

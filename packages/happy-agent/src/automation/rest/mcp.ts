@@ -25,6 +25,11 @@ export const toolContracts = {
     happy_cancel: { method: 'POST', schema: z.object({ sessionID: identifier, requestID: identifier, sendRequestID: identifier.optional() }).strict(), route: (a: any) => `/sessions/${a.sessionID}/cancel`, omit: 'sessionID' },
     happy_request_status: { method: 'GET', schema: z.object({ requestID: identifier }).strict(), route: (a: any) => `/requests/${a.requestID}`, omit: 'requestID' },
 } as const;
+const readDescriptions: Record<string, string> = {
+    happy_status: 'Read the process, permission or input waits, and the latest observed turn. Pass only sessionID for the summary. To match a send receipt, check that the turn seq follows the send seq. Use happy_events for raw history.',
+    happy_result: 'Read a completed turn in one call. Pass only sessionID and the observed turnID so the Worker can assemble the text. If truncated is true, the compact read covered only part of the history or text. Use explicit after_seq or cursor and limit for paginated evidence.',
+    happy_events: 'Read raw event evidence by session and sequence for live progress or debugging. Continue with nextCursor while hasMore is true.',
+};
 export async function callControlTool(client: ControlClient, grantID: string, name: keyof typeof toolContracts, input: unknown) {
     const contract = toolContracts[name];
     if (!contract) throw new Error('UNKNOWN_TOOL');
@@ -33,6 +38,14 @@ export async function callControlTool(client: ControlClient, grantID: string, na
     let route = contract.route(args, grantID);
     if ('query' in contract && contract.query) {
         const query = new URLSearchParams(Object.entries(values).filter(([,v]) => v !== undefined).map(([k,v]) => [k, String(v)] as [string, string]));
+        if ((name === 'happy_status' || name === 'happy_result') && values.after_seq === undefined
+            && values.cursor === undefined && values.limit === undefined) {
+            const compact = new URLSearchParams(query);
+            compact.set('view', 'compact');
+            const result = await client.request('GET', route + '?' + compact, undefined, grantID);
+            // A new MCP can be connected to a gateway or Worker that only knows the evidence page.
+            if (result?.ok !== false || !['INVALID_REQUEST', 'COMPACT_READ_UNAVAILABLE'].includes(result.error?.code)) return result;
+        }
         if (query.size) route += `?${query}`;
     }
     return client.request(contract.method, route, contract.method === 'POST' ? values : undefined, grantID);
@@ -59,7 +72,7 @@ export function createControlMcp(client: ControlClient, grant: () => string, opt
     };
     const server = new McpServer({ name: 'happy-control', version: '1.0.0' });
     for (const [name, contract] of Object.entries(toolContracts)) server.registerTool(name, {
-        description: `Happy task control: ${name}. Create a session, then send the instruction with a stable requestID. The default continues the authorized original checkout and preserves existing edits; dirty work is allowed. Use the existing session for follow-up on the same task. Select worktree for writes that must start in parallel from committed HEAD. Read-only reviews bind an explicit commit or a completed source request and checkout digest. An independent test can select a pinned commit and command for a temporary detached checkout. Same checkout writes serialize; independent checkouts in the same project can run together within its configured concurrency. Declare shared service/database/port resources when used. Queued work starts automatically when its actual conflicts clear. A failed status read does not mean the task stopped. Reconcile the original request before any retry; never repeat an uncertain mutation or cancel/recreate it as recovery. Never change the user's permissionMode. Cancel may target sendRequestID.`,
+        description: readDescriptions[name] ?? `Happy task control: ${name}. Create a session, then send the instruction with a stable requestID. The default continues the authorized original checkout and preserves existing edits; dirty work is allowed. Use the existing session for follow-up on the same task. Select worktree for writes that must start in parallel from committed HEAD. Read-only reviews bind an explicit commit or a completed source request and checkout digest. An independent test can select a pinned commit and command for a temporary detached checkout. Same checkout writes serialize; independent checkouts in the same project can run together within its configured concurrency. Declare shared service/database/port resources when used. Queued work starts automatically when its actual conflicts clear. A failed status read does not mean the task stopped. Reconcile the original request before any retry; never repeat an uncertain mutation or cancel/recreate it as recovery. Never change the user's permissionMode. Cancel may target sendRequestID.`,
         inputSchema: contract.schema,
     }, async (input: unknown): Promise<CallToolResult> => {
         try {

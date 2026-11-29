@@ -498,6 +498,7 @@ export class ScopedWorker {
         };
         // IDs sent to relay/daemon are stable across token/key refresh and isolated per grant.
         const remoteID = (id: string) => hash(`${live.clientID}\n${live.id}\n${id}`);
+        const messagesBefore = this.transport.messagesBefore?.bind(this.transport);
         const wrapped: Transport = {
             machines: async () => { await check(); return (await this.transport.machines()).filter(m => m.id === live.machineID); },
             sessions: async (cursor, limit) => {
@@ -505,6 +506,12 @@ export class ScopedWorker {
                 return { ...page, sessions: page.sessions.filter(s => { const m = s.metadata as any; return m?.machineId === live.machineID && permittedDirectory(m?.path); }) };
             },
             messages: async (s, cursor, limit) => { await check(); assertSession(s); return this.transport.messages(s, cursor, limit); },
+            messagesBefore: messagesBefore && (async (s, before, limit) => {
+                await check();
+                if (job.deadline < this.now()) throw new ControlError('JOB_UNAVAILABLE');
+                assertSession(s);
+                return messagesBefore(s, before, limit);
+            }),
             send: async (s, id, text) => {
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);

@@ -270,7 +270,9 @@ Worker 重启后，旧 daemon 会话的 CLI `status.process` 仍可能是 `unkno
 
 `unknown` 的原因包括等待会话回调 `SPAWN_REGISTRATION_PENDING`、子进程已退出但 Relay 仍可能已接受请求 `SPAWN_EXITED_UNVERIFIED`，以及 daemon 重启或其他原因缺少证据 `SPAWN_EVIDENCE_UNAVAILABLE`。旧 `SPAWN_NOT_CONFIRMED` 也保持 `unknown`。守护进程按原创建的绑定和实际启动 PID 接受迟到的已加密会话回调，将原回执持久化为 `confirmed` 后才向子进程回显该绑定。使用共享离线重连的后端在恢复真实会话时也会发出回调。混版时旧 daemon 的普通 200 响应缺少匹配绑定，子进程会在既有时限内重试回调。混版、收到停止信号、回调超时或 Relay 请求回包丢失属于需要继续按原 ID 核对的情况。
 
-结果为 `attribution:session_turn_only`，不会把其他 UI 插入的 turn 误归属于某个 send requestID。result 是分页证据，ready 仅表示该页观察到指定 turn 的终止事件；完整文本要累计分页。文本每条最多 16000 字符并标记 truncated；工具参数/结果、reasoning、任意 metadata、key 不返回，被省略消息仍推进 seq。
+结果按 `attribution:session_turn_only` 绑定执行会话和轮次。MCP 的 `happy_status({sessionID})` 默认返回进程、待输入和最近可验证的轮次，正文数组为空。`happy_result({sessionID, turnID})` 默认返回该轮次合并后的正文和终态证据。Worker 使用 Relay 的倒序读取，按文本项选择最终快照或连续偏移，拼接后的正文经过原有脱敏规则。`ready` 以实际轮次终止事件为准。
+
+合并查询最多扫描 12 页，每页最多 500 条 Relay 记录。返回最多 98 条文本和轮次起止证据，文本每条最多 16,000、总计最多 48,000 个 UTF-16 代码单元。读取覆盖不足、偏移有缺口或正文截断时返回 `data.truncated: true`。历史详情继续通过 `happy_events` 或带 `after_seq`、`cursor`、`limit` 的显式分页读取。显式分页的 `ready` 以该页包含的终止事件为准，游标按原始记录推进。REST 可用 `view=compact` 请求摘要或合并结果。旧版网关或 Worker 拒绝合并查询时，MCP 回退到原单页读取。
 
 401 区分缺少/无效 proof；403 区分 scope、到期、撤销和绑定变更；409 区分 payload 冲突、批准或签名重放；426 表示旧协议；429 限流；413 过大请求；503 是服务不可用/读取结果不确定。无底层 HTTP/socket 错误对象回传。
 

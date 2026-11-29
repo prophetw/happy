@@ -42,6 +42,13 @@ describe('daemon, SDK and contract adapters', () => {
         const page = await adapter.sessions(undefined, 10);
         expect(page.nextCursor).toBe('cursor_v1_next'); expect(page.sessions).toHaveLength(1);
         expect(page.sessions[0]).toMatchObject({ seq: 11, agentState: { requests: { permission1: {} } } });
+        http.get.mockResolvedValueOnce({ data: { hasMore: true, messages: [
+            { id: 'last', seq: 11, localId: null, content: { t: 'encrypted', c: encode({ fixture: true }) } },
+        ] } });
+        expect(await adapter.messagesBefore?.(page.sessions[0], 12, 4)).toEqual({
+            hasMore: true, messages: [{ id: 'last', seq: 11, localId: null, content: { fixture: true } }],
+        });
+        expect(http.get).toHaveBeenLastCalledWith('/v3/sessions/known/messages', { params: { before_seq: 12, limit: 4 } });
         await expect(adapter.rpc(machine, { version: 1, operation: 'bash' })).rejects.toThrow('UNSUPPORTED_VERSION');
         expect(control).not.toHaveBeenCalled();
         expect(await adapter.rpc(machine, { version: 1, operation: 'status', sessionID: 'known' })).toMatchObject({ process: 'unknown' });
@@ -62,7 +69,7 @@ describe('daemon, SDK and contract adapters', () => {
         expect(page.sessions.map(s => s.daemonProcessID)).toEqual([22, undefined, undefined, undefined, undefined, undefined]);
     });
     it('uses real MCP SDK discovery/calls with fixed REST mappings', async () => {
-        const request = vi.fn(async () => ({ version: 1, ok: true, data: { machines: [] } }));
+        const request = vi.fn<ControlClient['request']>(async () => ({ version: 1, ok: true, data: { machines: [] } }));
         const server = createControlMcp({ request } as unknown as ProofClient, () => 'approved-grant');
         const client = new Client({ name: 'fixture-client', version: '1' });
         const [a,b] = InMemoryTransport.createLinkedPair();
@@ -79,6 +86,12 @@ describe('daemon, SDK and contract adapters', () => {
             expect(request).toHaveBeenCalledWith('GET','/connections/approved-grant',undefined,'approved-grant');
             await client.callTool({ name: 'happy_result', arguments: { sessionID: 'fixture-session', turnID: 'fixture-turn', cursor: '12', limit: 2 } });
             expect(request).toHaveBeenCalledWith('GET','/sessions/fixture-session/result?cursor=12&limit=2&turnID=fixture-turn',undefined,'approved-grant');
+            request.mockResolvedValueOnce({ version: 1, ok: false, error: { code: 'INVALID_REQUEST', retryable: false } });
+            expect((await client.callTool({ name: 'happy_status', arguments: { sessionID: 'fixture-session' } })).isError).toBe(false);
+            expect(request.mock.calls.slice(-2)).toEqual([
+                ['GET', '/sessions/fixture-session/status?view=compact', undefined, 'approved-grant'],
+                ['GET', '/sessions/fixture-session/status', undefined, 'approved-grant'],
+            ]);
             const calls = request.mock.calls.length;
             const invalid = await client.callTool({ name: 'happy_projects', arguments: { cursor: 'unexpected' } });
             expect(invalid.isError).toBe(true); expect(request).toHaveBeenCalledTimes(calls);

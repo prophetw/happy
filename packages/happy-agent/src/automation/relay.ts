@@ -32,6 +32,7 @@ export interface Transport {
     resumeSession?(session: TransportSession, context: TaskResumeContext): Promise<string | undefined>;
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
     messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
+    messagesBefore?(session: DecryptedSession, before: number, limit: number): Promise<MessagePage>;
     send(session: DecryptedSession, requestID: string, text: string): Promise<{ id: string; seq: number }>;
 }
 export class ControlError extends Error {
@@ -75,17 +76,19 @@ export function relayTransport(serverUrl: string, creds: Credentials): Transport
 }
 
 /** Record-key-only transport for a trusted daemon; no account secret is needed. */
-export function recordMessageTransport(serverUrl: string, token: string): Pick<Transport, 'messages' | 'send'> {
+export function recordMessageTransport(serverUrl: string, token: string): Required<Pick<Transport, 'messages' | 'messagesBefore' | 'send'>> {
     const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: {
         Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1',
     } });
+    async function read(session: DecryptedSession, cursor: { after_seq: number } | { before_seq: number }, limit: number) {
+        const { data } = await http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { ...cursor, limit } });
+        return { hasMore: data.hasMore, messages: data.messages.map(m => ({
+            id: m.id, seq: m.seq, localId: m.localId ?? null, content: decryptField(m.content.c, session.encryption),
+        })) };
+    }
     return {
-        async messages(session, cursor, limit) {
-            const { data } = await http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { after_seq: cursor, limit } });
-            return { hasMore: data.hasMore, messages: data.messages.map(m => ({
-                id: m.id, seq: m.seq, localId: m.localId ?? null, content: decryptField(m.content.c, session.encryption),
-            })) };
-        },
+        messages: (session, cursor, limit) => read(session, { after_seq: cursor }, limit),
+        messagesBefore: (session, before, limit) => read(session, { before_seq: before }, limit),
         async send(session, requestID, text) {
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {
                 // The daemon has already verified and applied the launch selection.

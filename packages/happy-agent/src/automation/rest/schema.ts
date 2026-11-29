@@ -106,6 +106,8 @@ export const querySchema = z.object({
     cursor: z.string().max(256).optional(), after_seq: z.coerce.number().int().nonnegative().optional(),
     limit: z.coerce.number().int().min(1).max(500).default(100), turnID: identifier.optional(),
 }).strict().refine(q => !(q.cursor !== undefined && q.after_seq !== undefined));
+export const sessionReadQuerySchema = querySchema.safeExtend({ view: z.literal('compact').optional() })
+    .refine(q => !q.view || q.cursor === undefined && q.after_seq === undefined);
 export class ApiError extends Error {
     constructor(readonly code: string, readonly status = 400) { super(code); }
 }

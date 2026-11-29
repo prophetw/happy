@@ -21,9 +21,9 @@ description: Guides agents through Happy Control MCP connection, project, machin
 
 ## 跟踪与结果
 
-- 从 `happy_events` 或 `happy_status` 的响应中取得真实 `turnID` 和下一页 `cursor`；不要编造、硬编码或跨会话复用。
-- 用返回的 cursor 继续分页，并结合 `hasMore`、`nextCursor` 判断后续读取。
-- `happy_result` 需要该会话中真实的 `turnID`，用于读取对应 turn 的结果。
+- 查状态时给 `happy_status` 传 `sessionID`，读取进程、待输入和最近观察到的轮次。若要关联本次送单，核对 `turn.seq` 晚于送单回执的 `seq`。
+- 查已完成轮次时给 `happy_result` 传 `sessionID` 与该会话真实的 `turnID`。Worker 合并该轮正文并返回终态，`truncated: true` 表示覆盖范围或正文超出本次读取上限，或分片有缺口。
+- 查实时进度、历史细节或截断部分时，用 `happy_events` 或显式分页的 `happy_result`，按 `nextCursor` 和 `hasMore` 继续读取。
 - 对持续 1–2 小时的长任务采用异步跟踪：分批读取事件/状态，保存进度，间隔后再次查询；不要用单次调用阻塞等待数小时。
 - `happy_cancel` 仅表示已请求取消，不表示进程或任务已经 stopped；继续查询事件、状态和结果，直到观察到实际终态。
 - 执行完成不等于业务验收。仍须检查实际产物、测试与业务条件，并如实报告失败或未验证项。

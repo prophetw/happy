@@ -10,7 +10,7 @@ import { MetadataStore } from './store';
 import { projectResponse } from './projection';
 import { openapi } from './openapi';
 import { lockGateway } from './gatewayLock';
-import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
+import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
 export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; createTitleDigest?: string };
 export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; deadline: number };
@@ -453,9 +453,10 @@ export function createGateway(options: GatewayOptions) {
         });
     }
     for (const [suffix, methodName] of [['status', 'sessions.status'], ['events', 'sessions.logs'], ['result', 'sessions.result']] as const) {
+        const query = methodName === 'sessions.logs' ? querySchema : sessionReadQuerySchema;
         app.get<{ Params: { id: string } }>(`${base}/sessions/:id/${suffix}`, async req => {
             const c = active(req, methodName), sessionID = identifier.parse(req.params.id); target(c, sessionID);
-            return invoke(c, { method: methodName, sessionID, ...querySchema.parse(req.query) });
+            return invoke(c, { method: methodName, sessionID, ...query.parse(req.query) });
         });
     }
     app.get<{ Params: { id: string } }>(`${base}/tasks/:id`, async req => {

@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { AutomationControl, methods, projectMessage, redact, redactValue, validatePolicy, type Policy } from './control';
 import { Journal } from './journal';
 import { serveJsonLines } from './main';
-import type { Transport } from './relay';
+import type { MessagePage, Transport } from './relay';
 import type { DecryptedMachine, DecryptedSession } from '../api';
 
 const dirs: string[] = [];
@@ -23,6 +23,8 @@ function setup(p = structuredClone(policy)) {
         rpc: vi.fn(async (_m: DecryptedMachine, r: Record<string, unknown>): Promise<Record<string, unknown>> => r.operation === 'status'
             ? { version: 1, process: 'running' } : { version: 1, sessionID: 's1', state: r.operation === 'cancel' ? 'cancel_requested' : 'confirmed', process: 'running' }),
         messages: vi.fn(async () => ({ messages: [] as { id: string; seq: number; localId: string | null; content: unknown }[], hasMore: false })),
+        messagesBefore: vi.fn(async (_session: DecryptedSession, _before: number, _limit: number): Promise<MessagePage> =>
+            ({ messages: [], hasMore: false })),
         send: vi.fn(async () => ({ id: 'msg1', seq: 10 })),
     };
     return { dir, journal, transport, control: new AutomationControl(transport as Transport, p, journal) };
@@ -31,6 +33,78 @@ const req = (method: string, fields: Record<string, unknown> = {}) => ({ version
 const create = req('tasks.create', { requestID: 'r1', machineID: 'm1', directory: '/fixture' });
 const send = req('sessions.send', { requestID: 'send1', sessionID: 's1', text: 'do fixture work' });
 const call = async (s: ReturnType<typeof setup>, input: unknown) => await s.control.handle(input) as any;
+
+function agentRow(seq: number, ev: Record<string, unknown>, item?: string, turn = 't1'): MessagePage['messages'][number] {
+    return { id: `message_${seq}`, seq, localId: null,
+        content: { role: 'session', content: { role: 'agent', turn, codexItemId: item, ev } } };
+}
+
+describe('compact session reads', () => {
+    it('uses the latest turn and returns its complete snapshot once across multiple pages', async () => {
+        const s = setup();
+        const pieces = Array.from({ length: 1221 }, (_, index) => agentRow(index + 4,
+            { t: 'text', text: '字', textOffset: index }, 'answer'));
+        const answer = '字'.repeat(pieces.length);
+        const rows = [
+            agentRow(1, { t: 'turn-start' }),
+            agentRow(2, { t: 'text', text: '先检查文件。' }),
+            agentRow(3, { t: 'text', text: 'PRIVATE_THOUGHT', thinking: true }),
+            ...pieces,
+            agentRow(1225, { t: 'text', text: answer, textOffset: 0, textSnapshot: true }, 'answer'),
+            agentRow(1226, { t: 'turn-end', status: 'completed' }),
+            agentRow(1227, { t: 'turn-start' }, undefined, 't2'),
+        ];
+        s.transport.messagesBefore.mockImplementation(async (_session, before, limit) => {
+            const found = rows.filter(row => row.seq < before).reverse();
+            return { messages: found.slice(0, limit), hasMore: found.length > limit };
+        });
+        expect(await call(s, req('sessions.status', { sessionID: 's1', view: 'compact' }))).toMatchObject({
+            ok: true, data: { messages: [], nextCursor: 1227, hasMore: false, turn: { turnID: 't2', state: 'running' } },
+        });
+        expect(s.transport.messagesBefore).toHaveBeenCalledTimes(1);
+        expect(s.transport.messagesBefore).toHaveBeenCalledWith(session, 2_147_483_647, 500);
+        s.transport.messagesBefore.mockClear();
+        const result = await call(s, req('sessions.result', { sessionID: 's1', turnID: 't1', view: 'compact' }));
+        expect(result).toMatchObject({ ok: true, data: { ready: true, outcome: 'completed', hasMore: false, truncated: false } });
+        expect(result.data.messages.filter((message: { kind: string }) => message.kind === 'text').map((message: { text: string }) => message.text))
+            .toEqual(['先检查文件。', answer]);
+        expect(result.data.messages.every((message: { turnID: string }) => message.turnID === 't1')).toBe(true);
+        expect(s.transport.messagesBefore).toHaveBeenCalledTimes(3);
+        expect(s.transport.messages).not.toHaveBeenCalled();
+    });
+
+    it('reconstructs legacy offsets and redacts secrets spanning fragments', async () => {
+        const s = setup(), prefix = '🔎  Bearer ';
+        s.transport.messagesBefore.mockResolvedValueOnce({ messages: [
+            agentRow(7, { t: 'turn-end', status: 'partial' }),
+            agentRow(6, { t: 'text', text: 'missing suffix', textOffset: 9 }, 'gap'),
+            agentRow(5, { t: 'text', text: 'ok', textOffset: 0 }, 'gap'),
+            agentRow(4, { t: 'text', text: 'ken\n下一行', textOffset: prefix.length + 'private-to'.length }, 'legacy'),
+            agentRow(3, { t: 'text', text: 'private-to', textOffset: prefix.length }, 'legacy'),
+            agentRow(2, { t: 'text', text: prefix, textOffset: 0 }, 'legacy'),
+            agentRow(1, { t: 'turn-start' }),
+        ], hasMore: false });
+        const result = await call(s, req('sessions.result', { sessionID: 's1', turnID: 't1', view: 'compact' }));
+        expect(result).toMatchObject({ ok: true, data: { ready: true, outcome: 'partial', truncated: true } });
+        expect(result.data.messages.slice(1, -1)).toMatchObject([
+            { kind: 'text', text: '🔎  Bearer [REDACTED]\n下一行', truncated: false },
+            { kind: 'text', text: 'ok', truncated: true },
+        ]);
+    });
+
+    it('marks a bounded lookup as truncated when the requested turn is outside its window', async () => {
+        const s = setup();
+        s.transport.messagesBefore.mockImplementation(async (_session, before, limit) => ({
+            messages: Array.from({ length: limit }, (_, index) => agentRow(Math.min(before, 10001) - index - 1,
+                { t: 'text', text: 'other turn' }, undefined, 't2')),
+            hasMore: true,
+        }));
+        expect(await call(s, req('sessions.result', { sessionID: 's1', turnID: 't1', view: 'compact' }))).toMatchObject({
+            ok: true, data: { ready: false, outcome: 'unknown', messages: [], nextCursor: 10000, hasMore: false, truncated: true },
+        });
+        expect(s.transport.messagesBefore).toHaveBeenCalledTimes(12);
+    });
+});
 
 describe('scoped JSONL automation contract', () => {
     it('creates a task receipt and never re-spawns a confirmed task', async () => {

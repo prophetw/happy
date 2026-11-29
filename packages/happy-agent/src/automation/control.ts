@@ -2,6 +2,9 @@ import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
+import { obj, projectMessage, readLatestTurn, readTurnResult } from './sessionRead';
+
+export { projectMessage, redact, redactValue } from './sessionRead';
 
 export const methods = ['machines.list', 'sessions.list', 'tasks.create', 'requests.get', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'sessions.cancel', 'options.list'] as const;
 export type Policy = {
@@ -9,7 +12,6 @@ export type Policy = {
     machines: { id: string; directories: string[] }[];
     sessionIDs: string[];
 };
-const obj = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const processState = (v: unknown) => ['running', 'stopping', 'stopped'].includes(String(v)) ? String(v) : 'unknown';
 const receiptState = (v: unknown) => ['pending', 'confirmed', 'cancel_requested', 'failed', 'unavailable'].includes(String(v)) ? String(v) : 'unknown';
 export function createReceiptErrorCode(state: unknown, code: unknown): string | undefined {
@@ -47,47 +49,6 @@ export function validatePolicy(v: unknown): Policy {
     if (url.username || url.password || url.search || url.hash || !['https:', 'http:'].includes(url.protocol)) throw new ControlError('INVALID_POLICY');
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new ControlError('INVALID_POLICY');
     return p as unknown as Policy;
-}
-
-const secretField = String.raw`[a-z_-]*(?:token|secret|password|api[_-]?key|encryption[_-]?key)`;
-const secretAssignment = new RegExp(String.raw`(["']?${secretField}["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)`, 'gi');
-const secretKey = new RegExp(`^${secretField}$`, 'i');
-
-export function redact(text: string): string {
-    return text.replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '[REDACTED]')
-        .replace(/\bhsvc1\.[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43}\b/g, '[REDACTED]')
-        .replace(/\bBearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
-        .replace(/\b(?:sk-[a-zA-Z0-9_-]+|gh[pousr]_[a-zA-Z0-9]+)\b/g, '[REDACTED]')
-        .replace(secretAssignment, '$1[REDACTED]');
-}
-
-/** Apply the same rules to tool payloads without serializing their types away. */
-export function redactValue(value: unknown): unknown {
-    if (typeof value === 'string') return redact(value);
-    if (Array.isArray(value)) return value.map(redactValue);
-    if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, secretKey.test(key) ? '[REDACTED]' : redactValue(item)]));
-    }
-    return value;
-}
-
-// Deliberate projection, not recursive serialization of decrypted records.
-export function projectMessage(message: { id: string; seq: number; content: unknown }, includeServiceErrors = false) {
-    const c = obj(message.content), body = obj(c.content), ev = obj(body.ev);
-    const base = { messageID: message.id, seq: message.seq };
-    const time = Number.isSafeInteger(body.time) && Number(body.time) > 0 ? Number(body.time) : undefined;
-    const turnID = typeof body.turn === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(body.turn) ? body.turn : undefined;
-    // Compatibility adapter for the current Happy stream. No frozen schema imports.
-    if (c.role === 'session' && body.role === 'agent' && !body.subagent) {
-        if (ev.t === 'turn-start') return { ...base, kind: 'turn', turnID, time, state: 'running' };
-        if (ev.t === 'turn-end' && ['completed', 'partial', 'failed', 'cancelled'].includes(String(ev.status))) return { ...base, kind: 'turn', turnID, time, state: ev.status };
-        if (ev.t === 'text' && typeof ev.text === 'string' && ev.thinking !== true) return { ...base, kind: 'text', turnID, text: redact(ev.text).slice(0, 16000), truncated: ev.text.length > 16000 };
-        if (includeServiceErrors && ev.t === 'service' && typeof ev.text === 'string' && ev.text.startsWith('Error: ')) {
-            return { ...base, kind: 'text', turnID, text: redact(ev.text).slice(0, 16000), truncated: ev.text.length > 16000 };
-        }
-    }
-    if (body.type === 'text' && typeof body.text === 'string') return { ...base, kind: 'text', text: redact(body.text).slice(0, 16000) };
-    return { ...base, kind: 'omitted' };
 }
 
 /** The form, choices and answers stay in the child session's agent state. */
@@ -152,6 +113,14 @@ export class AutomationControl {
         } while (cursor);
         throw new ControlError('NOT_FOUND');
     }
+    private async sessionStatus(session: DecryptedSession, withProcess: boolean) {
+        const process = withProcess ? await this.transport.rpc(await this.machine(id(obj(session.metadata).machineId)),
+            { version: 1, operation: 'status', sessionID: session.id }) : undefined;
+        if (process?.errorCode) throw new ControlError(String(process.errorCode));
+        const status = process ? processState(process.process) : undefined;
+        return { process: status, waitingForPermission: Object.keys(obj(obj(session.agentState).requests)).length > 0,
+            ...(status === 'running' && obj(session.metadata).flavor === 'codex' ? { pendingInputs: pendingCodexInputs(session.agentState) } : {}) };
+    }
     private async rpc(entry: RecordEntry, operation: string) {
         this.allowedEntry(entry);
         const reply = await this.transport.rpc(await this.machine(entry.machineID), {
@@ -204,8 +173,8 @@ export class AutomationControl {
                 'tasks.create': ['machineID', 'directory', 'options'], 'requests.get': [],
                 'options.list': ['machineID'],
                 'sessions.send': ['sessionID', 'taskID', 'text'], 'sessions.cancel': ['sessionID', 'taskID'],
-                'sessions.status': ['sessionID', 'taskID', 'cursor', 'limit'], 'sessions.logs': ['sessionID', 'taskID', 'cursor', 'limit'],
-                'sessions.result': ['sessionID', 'taskID', 'cursor', 'limit', 'turnID'],
+                'sessions.status': ['sessionID', 'taskID', 'cursor', 'limit', 'view'], 'sessions.logs': ['sessionID', 'taskID', 'cursor', 'limit'],
+                'sessions.result': ['sessionID', 'taskID', 'cursor', 'limit', 'turnID', 'view'],
             };
             const allowed = ['version', 'method', 'requestID', ...fields[req.method]];
             if (Object.keys(req).some(k => !allowed.includes(k))) throw new ControlError('INVALID_REQUEST');
@@ -259,24 +228,28 @@ export class AutomationControl {
             const requestedTurn = method === 'sessions.result' ? id(req.turnID) : undefined;
             const session = await this.session(sessionID!);
             const cursor = integer(req.cursor, 0, Number.MAX_SAFE_INTEGER), limit = integer(req.limit, 100, 500);
-            if (!limit) throw new ControlError('INVALID_REQUEST');
-            const page = await this.transport.messages(session, cursor, limit);
+            if (!limit || req.view !== undefined && (req.view !== 'compact' || req.cursor !== undefined)) throw new ControlError('INVALID_REQUEST');
             const includeServiceErrors = obj(session.metadata).flavor === 'codebuddy';
+            if (req.view === 'compact') {
+                const read = this.transport.messagesBefore;
+                if (!read) throw new ControlError('COMPACT_READ_UNAVAILABLE');
+                const readBefore = (before: number, size: number) => read.call(this.transport, session, before, size);
+                if (requestedTurn) return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only',
+                    ...await readTurnResult(readBefore, requestedTurn, includeServiceErrors) };
+                const { turn, ...page } = await readLatestTurn(readBefore);
+                return { sessionID, ...await this.sessionStatus(session, true), turn: turn ?? { state: 'unknown' }, ...page };
+            }
+            const page = await this.transport.messages(session, cursor, limit);
             const messages = page.messages.map(message => projectMessage(message, includeServiceErrors));
-            const turn = [...messages].reverse().find(m => m.kind === 'turn');
             if (requestedTurn) {
                 const evidence = messages.filter(m => 'turnID' in m && m.turnID === requestedTurn);
-                const end = evidence.find(m => m.kind === 'turn' && 'state' in m && ['completed', 'partial', 'failed', 'cancelled'].includes(String(m.state)));
+                const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');
                 return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only', ready: !!end,
-                    outcome: end && 'state' in end ? end.state : 'unknown', messages: evidence,
+                    outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
                     nextCursor: page.messages.at(-1)?.seq ?? cursor, hasMore: page.hasMore };
             }
-            const process = method === 'sessions.status' ? await this.transport.rpc(await this.machine(id(obj(session.metadata).machineId)), { version: 1, operation: 'status', sessionID }) : undefined;
-            if (process?.errorCode) throw new ControlError(String(process.errorCode));
-            const status = process ? processState(process.process) : undefined;
-            return { sessionID, process: status, turn: turn ?? { state: 'unknown' },
-                waitingForPermission: Object.keys(obj(obj(session.agentState).requests)).length > 0,
-                ...(status === 'running' && obj(session.metadata).flavor === 'codex' ? { pendingInputs: pendingCodexInputs(session.agentState) } : {}),
+            const turn = [...messages].reverse().find(m => m.kind === 'turn');
+            return { sessionID, ...await this.sessionStatus(session, method === 'sessions.status'), turn: turn ?? { state: 'unknown' },
                 messages, nextCursor: page.messages.at(-1)?.seq ?? cursor, hasMore: page.hasMore };
         }
         const requestID = id(req.requestID);
