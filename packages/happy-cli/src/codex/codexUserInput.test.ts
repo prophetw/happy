@@ -23,14 +23,14 @@ describe('Codex message delivery', () => {
         await deliverCodexUserInput({ ...options, text: '/clear' });
         expect(options.trySteer).not.toHaveBeenCalled();
         expect(options.queue.push).toHaveBeenCalledOnce();
-        expect(options.queue.pushIsolateAndClear).toHaveBeenCalledWith('/clear', {}, undefined);
+        expect(options.queue.pushIsolateAndClear).toHaveBeenCalledWith('/clear', {}, undefined, undefined);
     });
 
     it('queues exactly once when the active turn finished before delivery', async () => {
         const options = setup();
         options.trySteer.mockResolvedValue(false);
-        expect(await deliverCodexUserInput(options)).toBe('queued');
-        expect(options.queue.push).toHaveBeenCalledExactlyOnceWith(options.text, {}, undefined);
+        expect(await deliverCodexUserInput({ ...options, seq: 42 })).toBe('queued');
+        expect(options.queue.push).toHaveBeenCalledExactlyOnceWith(options.text, {}, undefined, 42);
     });
 
     it('does not replay input after an ambiguous transport failure', async () => {

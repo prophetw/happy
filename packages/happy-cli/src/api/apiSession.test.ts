@@ -389,6 +389,29 @@ describe('ApiSessionClient v3 messages API migration', () => {
         }
     });
 
+    it('checks receipts without reading history, then verifies a long turn without rescanning its prefix', async () => {
+        const client = new ApiSessionClient('fake-token', session, undefined, { requireOutboxReceipts: true });
+        const content = { t: 'encrypted', c: encryptContent(session, { role: 'agent', content: 'output' }) };
+        const rows = Array.from({ length: 540 }, (_, i) => ({ seq: i + 11, content }));
+        mockAxiosGet.mockImplementation(async (_url, { params }) => {
+            const later = rows.filter(row => row.seq > params.after_seq);
+            return { data: { messages: later.slice(0, params.limit), hasMore: later.length > params.limit } };
+        });
+        try {
+            expect(await client.confirmSleepOutbox()).toBe(true);
+            expect(mockAxiosGet).not.toHaveBeenCalled();
+            expect(await client.confirmSleepCheckpoint(10)).toBe(false);
+            expect(await client.confirmSleepCheckpoint(10)).toBe(true);
+            expect(mockAxiosGet.mock.calls.map(([, options]) => options.params.after_seq)).toEqual([10, 110, 210, 310, 410, 510]);
+
+            rows.push({ seq: 551, content: { t: 'encrypted', c: encryptContent(session, {
+                role: 'user', content: { type: 'text', text: 'Arrived during handoff' },
+            }) } });
+            expect(await client.confirmSleepCheckpoint(10)).toBe(false);
+            expect(mockAxiosGet.mock.lastCall?.[1].params.after_seq).toBe(550);
+        } finally { await client.close(); }
+    });
+
     it('uses the shared outbox with stable identities, encrypted readback and independent receive cursor', async () => {
         const envelope = { id: 'native-item', time: 1000, role: 'agent', turn: 'turn', ev: { t: 'text', text: 'reply' } } as const;
         const client = new ApiSessionClient('fake-token', session);

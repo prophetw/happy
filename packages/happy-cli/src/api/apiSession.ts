@@ -269,6 +269,7 @@ export class ApiSessionClient extends EventEmitter {
      * fetch's after_seq looked straight past seq 1.
      */
     private lastReceivedSeq = 0;
+    private sleepOutputScan?: { inputSeq: number; through: number };
     private pendingOutbox: Array<{ content: string; localId: string; verify?: boolean; ordered?: boolean }> = [];
     private deliveryWaiters = new Map<string, Set<() => void>>();
     private readonly sendSync: InvalidateSync;
@@ -762,20 +763,26 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /** Read Relay directly so a delayed socket event cannot certify idle history. */
-    async confirmNoLaterUserInput(inputSequence: number):Promise<boolean> {
-        const generation=this.relayGeneration, signal=AbortSignal.timeout(8000);
-        let cursor=inputSequence;
-        for (let page=0; page<5; page++) {
-            const response=await this.readMessagePage(cursor,signal);
-            const {messages,hasMore}=response.data;
-            if (generation!==this.relayGeneration || !Array.isArray(messages) || typeof hasMore!=='boolean') return false;
+    async confirmNoLaterUserInput(inputSequence: number): Promise<boolean> {
+        return this.verifyOutputPages({ through: inputSequence });
+    }
+
+    private async verifyOutputPages(cursor: { through: number }): Promise<boolean> {
+        const generation = this.relayGeneration;
+        const signal = AbortSignal.timeout(8000);
+        for (let page = 0; page < 5; page++) {
+            let seq = cursor.through;
+            const response = await this.readMessagePage(seq, signal);
+            const { messages, hasMore } = response.data;
+            if (generation !== this.relayGeneration || !Array.isArray(messages) || typeof hasMore !== 'boolean') return false;
             for (const message of messages) {
-                if (message.seq!==cursor+1 || message.content?.t!=='encrypted') return false;
-                const body=decrypt(this.encryptionKey,this.encryptionVariant,decodeBase64(message.content.c));
+                if (message.seq !== seq + 1 || message.content?.t !== 'encrypted') return false;
+                const body = decrypt(this.encryptionKey, this.encryptionVariant, decodeBase64(message.content.c));
                 if (!isRecord(body) || (body.role !== 'agent' && body.role !== 'session')
                     || FileEventMessageSchema.safeParse(body).success) return false;
-                cursor=message.seq;
+                seq = message.seq;
             }
+            cursor.through = Math.max(cursor.through, seq);
             if (!hasMore) return true;
             if (!messages.length) return false;
         }
@@ -1259,15 +1266,23 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /** A timeout from the ordinary UI flush is not a delivery acknowledgment. */
-    async confirmSleepCheckpoint(afterSeq: number): Promise<boolean> {
+    async confirmSleepOutbox(): Promise<boolean> {
         if (!this.options.requireOutboxReceipts || this.closed || !this.socket.connected || this.relayGeneration !== 0) return false;
+        if (this.hasConfirmedOutbox()) return !this.hasPendingAttachments();
         const signal = AbortSignal.timeout(10_000);
         const sent = await Promise.race([
             this.sendSync.invalidateAndAwait().then(() => true),
             new Promise<boolean>(resolve => signal.addEventListener('abort', () => resolve(false), { once: true })),
         ]);
-        if (!sent || this.closed || !await this.confirmNoLaterUserInput(afterSeq)) return false;
-        return this.hasConfirmedOutbox() && !this.hasPendingAttachments();
+        return sent && this.hasConfirmedOutbox() && !this.hasPendingAttachments();
+    }
+
+    async confirmSleepCheckpoint(afterSeq: number): Promise<boolean> {
+        if (!await this.confirmSleepOutbox()) return false;
+        // Relay rows are append-only. Recheck the tail on every handoff and retain
+        // only the contiguous, decrypted output prefix for this specific input.
+        if (this.sleepOutputScan?.inputSeq !== afterSeq) this.sleepOutputScan = { inputSeq: afterSeq, through: afterSeq };
+        return await this.verifyOutputPages(this.sleepOutputScan) && this.hasConfirmedOutbox() && !this.hasPendingAttachments();
     }
 
     private async synchronizeState(update: () => Promise<void>, requireAck = Boolean(this.options.receive)): Promise<void> {

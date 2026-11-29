@@ -55,11 +55,19 @@ offer an immediate-send button they cannot honor.
 
 ## Sleep and continue a background chat
 
-After a turn finishes in an ordinary Codex chat started by the Happy daemon,
-send `/sleep` as a message by itself. Happy checks the native thread, background
-work, pending questions and permissions, queued input and output receipts. A
-successful handoff lets the session runner and its Codex process exit. The
-conversation stays in the list and the working directory stays available.
+An ordinary background Codex chat started by the Happy daemon sleeps after
+30 minutes of inactivity. The timer starts when a turn has completed and Relay
+has acknowledged its output. New user input cancels that timer. Happy checks
+the native thread, background work, pending questions and permissions, queued
+input and output receipts before handing the chat to the daemon. The runner
+and its Codex process then exit. The conversation stays in the list and its
+working directory stays available. To sleep sooner, send `/sleep` by itself.
+
+Set `HAPPY_CODEX_IDLE_SLEEP_MS` in the daemon's environment to set the delay for
+the runners it launches. The value is a whole number of milliseconds from `1`
+to `2147483647`. `0` turns off automatic sleep and keeps `/sleep` available.
+An unset or invalid value uses the 30-minute default. Running processes use the
+setting they started with.
 
 Send a message in the same chat to continue. The machine's daemon checks Relay
 for new input, opens the original Codex thread in the original directory and
@@ -71,8 +79,8 @@ before stopping and resuming that session. The message remains in Relay history.
 
 This requires a sleep-capable Happy CLI and Relay, the original machine's
 daemon, and a Codex app-server that can report thread, terminal and goal state.
-If an idle check fails, the chat explains why the runner stayed online. The
-command applies to ordinary background Codex chats. Interactive terminals,
-hosted Dots and managed task sessions have their own lifecycles.
+If a manual `/sleep` check fails, the chat explains why the runner stayed
+online. Interactive terminals, hosted Dots and managed task sessions have
+their own lifecycles.
 
 Protocol reference: [Codex App Server](https://learn.chatgpt.com/docs/app-server).

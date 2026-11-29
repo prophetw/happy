@@ -17,11 +17,11 @@ describe('enqueueCodexUserText', () => {
         });
 
         expect(result).toBe('clear');
-        expect(queue.pushIsolateAndClear).toHaveBeenCalledWith('  /clear  ', mode, undefined);
+        expect(queue.pushIsolateAndClear).toHaveBeenCalledWith('  /clear  ', mode, undefined, undefined);
         expect(queue.push).not.toHaveBeenCalled();
     });
 
-    it('passes attachments to normal queued messages', () => {
+    it('passes attachments and sequence to normal queued messages', () => {
         const mode = { permissionMode: 'default' as const };
         const attachments = [{
             data: new Uint8Array([1, 2, 3]),
@@ -38,10 +38,11 @@ describe('enqueueCodexUserText', () => {
             mode,
             queue,
             attachments,
+            seq: 42,
         });
 
         expect(result).toBe('queued');
-        expect(queue.push).toHaveBeenCalledWith('inspect this image', mode, attachments);
+        expect(queue.push).toHaveBeenCalledWith('inspect this image', mode, attachments, 42);
         expect(queue.pushIsolateAndClear).not.toHaveBeenCalled();
     });
 
@@ -65,7 +66,7 @@ describe('enqueueCodexUserText', () => {
         });
 
         expect(result).toBe('clear');
-        expect(queue.pushIsolateAndClear).toHaveBeenCalledWith('/clear', mode, attachments);
+        expect(queue.pushIsolateAndClear).toHaveBeenCalledWith('/clear', mode, attachments, undefined);
         expect(queue.push).not.toHaveBeenCalled();
     });
 });

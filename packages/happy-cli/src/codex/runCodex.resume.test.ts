@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
     connect: vi.fn(),
     resumeThread: vi.fn(),
     readSleepReadyThread: vi.fn(),
+    pendingPermission: vi.fn(() => false),
     requestSleep: vi.fn(),
     disconnect: vi.fn(),
     notifyStarted: vi.fn(),
@@ -35,6 +36,7 @@ const mocks = vi.hoisted(() => ({
         hasPendingAttachments: vi.fn(),
         drainAttachmentsForUserMessage: vi.fn().mockResolvedValue([]),
         hasConfirmedOutbox: vi.fn(),
+        confirmSleepOutbox: vi.fn(),
         confirmSleepCheckpoint: vi.fn(),
         updateAgentState: vi.fn(),
         sendSessionProtocolMessage: vi.fn(),
@@ -97,7 +99,7 @@ vi.mock('./codexAppServerClient', () => ({
         setUserInputHandler = vi.fn();
     },
 }));
-vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); hasPendingRequests = () => false; } }));
+vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); hasPendingRequests = mocks.pendingPermission; } }));
 vi.mock('./utils/reasoningProcessor', () => ({ ReasoningProcessor: class { abort = vi.fn(); } }));
 vi.mock('./utils/diffProcessor', () => ({ DiffProcessor: class { reset = vi.fn(); } }));
 vi.mock('./codexSkills', () => ({ discoverCodexSkillCommands: async () => [] }));
@@ -297,9 +299,11 @@ describe('background Codex sleep handoff', () => {
         mocks.setupSession.mockReturnValue({ session: mocks.session });
         mocks.session.getAgentState.mockReturnValue({});
         mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running' });
+        mocks.session.confirmSleepOutbox.mockReset().mockResolvedValue(true);
         mocks.session.confirmSleepCheckpoint.mockResolvedValue(true);
         mocks.session.hasConfirmedOutbox.mockReturnValue(true);
         mocks.session.hasPendingAttachments.mockReturnValue(false);
+        mocks.pendingPermission.mockReturnValue(false);
         mocks.createSession.mockResolvedValue({
             id: 'happy-resumed', encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy',
             seq: 0, metadataVersion: 0, agentStateVersion: 0,
@@ -328,8 +332,105 @@ describe('background Codex sleep handoff', () => {
     });
 
     afterEach(async () => {
+        vi.useRealTimers();
         vi.unstubAllEnvs();
         await rm(fixtureDirectory, { recursive: true, force: true });
+    });
+
+    it.each([undefined, '2147483648', '-1'])('uses 30 minutes from durable receipts for an unset or invalid timeout (%s)', async value => {
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', value);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        let confirmReceipts!: (confirmed: boolean) => void;
+        const receipts = new Promise<boolean>(resolve => { confirmReceipts = resolve; });
+        mocks.session.confirmSleepOutbox.mockReturnValueOnce(receipts);
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        sendUserMessage('First turn', 11);
+        await vi.waitFor(() => expect(mocks.session.confirmSleepOutbox).toHaveBeenCalled());
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        confirmReceipts(true);
+        await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledWith(expect.objectContaining({
+            trigger: 'idle', threadId: 'native-thread', afterSeq: 11,
+        })));
+        await run;
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
+        expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it('keeps waiting for permission and starts the idle period when the session is ready', async () => {
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '1000');
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.pendingPermission.mockReturnValue(true);
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Review the command', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.readSleepReadyThread).not.toHaveBeenCalled();
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        mocks.pendingPermission.mockReturnValue(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledOnce());
+        await run;
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
+    });
+
+    it('delivers input arriving during an idle probe once and sleeps only after the newer turn', async () => {
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '1000');
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        let finishProbe!: (thread: { path: string }) => void;
+        mocks.readSleepReadyThread.mockReturnValueOnce(new Promise(resolve => { finishProbe = resolve; }));
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('First turn', 11);
+        await vi.waitFor(() => expect(mocks.session.confirmSleepOutbox).toHaveBeenCalledOnce());
+        await vi.advanceTimersByTimeAsync(1000);
+        await vi.waitFor(() => expect(mocks.readSleepReadyThread).toHaveBeenCalledOnce());
+
+        sendUserMessage('New input', 22);
+        let confirmNewReceipts!: (confirmed: boolean) => void;
+        mocks.session.confirmSleepOutbox.mockReturnValueOnce(new Promise(resolve => { confirmNewReceipts = resolve; }));
+        finishProbe({ path: join(fixtureDirectory, 'history.jsonl') });
+        await vi.waitFor(() => expect(mocks.session.confirmSleepOutbox).toHaveBeenCalledTimes(2));
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        confirmNewReceipts(true);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            trigger: 'idle', afterSeq: 22,
+        })));
+        await run;
+        expect(mocks.sendTurn).toHaveBeenCalledTimes(2);
+        expect(mocks.sendTurn.mock.calls[1][0]).toContain('New input');
+    });
+
+    it('keeps manual sleep available when automatic sleep is disabled', async () => {
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '0');
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('First turn', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        sendUserMessage('/sleep', 20);
+        await run;
+        expect(mocks.requestSleep).toHaveBeenCalledOnce();
+        expect(mocks.requestSleep.mock.calls[0][0]).toMatchObject({ afterSeq: 20 });
+        expect(mocks.requestSleep.mock.calls[0][0]).not.toHaveProperty('trigger');
     });
 
     it.each(['accepted', 'unknown'] as const)('stops the old runner on a %s handoff without another turn', async status => {

@@ -5,6 +5,7 @@ export async function deliverCodexUserInput<T>(options: {
     text: string;
     mode: T;
     attachments?: PendingAttachment[];
+    seq?: number;
     immediately: boolean;
     queue: Parameters<typeof enqueueCodexUserText<T>>[0]['queue'];
     trySteer: (text: string, attachments?: PendingAttachment[]) => Promise<boolean>;
