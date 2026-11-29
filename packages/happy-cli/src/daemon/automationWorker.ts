@@ -13,6 +13,7 @@ export type DaemonAutomationOptions = {
 export async function startDaemonAutomation(options: DaemonAutomationOptions, bindings: {
     machine: Machine; token: string; serverUrl: string; happyHomeDir: string;
     sessions: () => TrackedSession[]; control: DaemonTransportBindings['control'];
+    resumeSession?: DaemonTransportBindings['resumeSession'];
     localSessionStopped?: (sessionID: string) => boolean;
     startupSignal?: AbortSignal;
 }) {

@@ -414,6 +414,7 @@ export class TaskQueue {
                 task.state = 'waiting-resource'; task.reason = pending ? 'legacy_observation' : reviewing ? 'candidate_review' : 'resource-wait'; return false;
             }
             task.dispatched = true;
+            task.reason = undefined;
             return true;
         });
     }

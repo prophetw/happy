@@ -3,12 +3,13 @@ import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
-    sessionOwnerVerified?: boolean; dispatchable?: boolean;
+    archived?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
     observe: (task: QueueTask) => Promise<Observation>;
+    resume?: (task: QueueTask) => Promise<string | undefined>;
     send: (task: QueueTask) => Promise<{ seq: number; id: string }>;
     stop: (task: QueueTask) => Promise<void>;
     stopped?: (task: QueueTask) => Promise<boolean>;
@@ -101,10 +102,31 @@ export class TaskScheduler {
     private async send(task: QueueTask, checking: () => readonly LegacyCheck[]) {
         try {
             await this.executor.authorize(task);
-            const before = await this.executor.observe(task);
-            if (before.process === 'stopped') { this.queue.update(task.id,t=>{if(t.state==='preparing'){t.state='failed';t.reason='session_stopped';t.finishedAt=Date.now();}});return; }
-            if (before.externalRunning || !(before.process === 'running' || before.process === 'unknown' && before.dispatchable === true)) {
-                this.queue.update(task.id, t => { if (t.state === 'preparing') { t.state = 'waiting-resource'; t.reason = before.externalRunning ? 'session_turn' : 'session_process_unknown'; t.notBefore=Date.now()+1000; } }); return;
+            let before = await this.executor.observe(task);
+            if (before.process === 'stopped') {
+                if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
+                // The exited process owns all turns through this cursor. Keep that
+                // boundary if the dispatcher restarts before the new input is sent.
+                task = this.queue.update(task.id, current => {
+                    if (current.state === 'preparing' && !current.dispatched) {
+                        current.reason = 'session_resuming';
+                        current.cursor = before.cursor;
+                    }
+                });
+                if (task.state !== 'preparing' || task.dispatched) return;
+                if (await this.executor.resume(task) !== task.sessionID) return this.failBeforeDispatch(task, 'session_resume_failed');
+                await this.executor.authorize(task);
+                before = await this.executor.observe(task);
+                if (before.process !== 'running') return this.failBeforeDispatch(task, 'session_resume_unconfirmed');
+            }
+            if (before.archived || before.externalRunning || !(before.process === 'running' || before.process === 'unknown' && before.dispatchable === true)) {
+                this.queue.update(task.id, t => {
+                    if (t.state !== 'preparing') return;
+                    t.state = 'waiting-resource';
+                    t.reason = before.archived ? 'session_archived' : before.externalRunning ? 'session_turn' : 'session_process_unknown';
+                    t.notBefore = Date.now() + 1000;
+                });
+                return;
             }
             // Durable point of no automatic replay, before invoking the transport.
             if (!this.queue.beginDispatch(task.id, checking())) return;
@@ -121,6 +143,14 @@ export class TaskScheduler {
             });
             if (e instanceof QueueLedgerError) throw e;
         }
+    }
+    private failBeforeDispatch(task: QueueTask, reason: string) {
+        this.queue.update(task.id, current => {
+            if (current.state !== 'preparing' || current.dispatched) return;
+            current.state = 'failed';
+            current.reason = reason;
+            current.finishedAt = Date.now();
+        });
     }
     async tick() {
         const observed = this.reconcile();

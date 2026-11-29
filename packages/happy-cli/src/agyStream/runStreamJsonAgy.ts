@@ -160,8 +160,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
   const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
+  const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
   let response: ApiSession | null;
-  if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
+  if (reconnecting) {
     logger.debug(`[START] Reconnecting to existing agy session ${reconnectSessionId}`);
     response = {
       id: reconnectSessionId,
@@ -187,7 +188,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     sessionTag,
     metadata,
     state,
-    response,
+    response: reconnecting && response ? { ...response, metadataVersion: -1 } : response,
     onSessionSwap: (newSession) => {
       session = newSession;
       if (permissionHandler) {
@@ -196,6 +197,12 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     },
   });
   session = initialSession;
+  if (reconnecting) {
+    session.suppressNextArchiveSignal();
+    session.updateMetadata(current => ({
+      ...current, hostPid: metadata.hostPid, lifecycleState: 'running', lifecycleStateSince: Date.now(), archivedBy: undefined,
+    }));
+  }
 
   const notifySession = (kind: SessionNotificationKind, data: Record<string, unknown>) => {
     try {

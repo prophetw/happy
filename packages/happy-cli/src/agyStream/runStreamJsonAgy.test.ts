@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => {
     return {
       sessionId,
       getMetadata: vi.fn(() => currentMetadata),
+      suppressNextArchiveSignal: vi.fn(),
       getAgentState: () => agentState,
       updateMetadata: vi.fn((update: any) => { currentMetadata = update(currentMetadata); }),
       updateAgentState: vi.fn((update: any) => { agentState = update(agentState); }),
@@ -162,6 +163,18 @@ describe('AGY session push notifications', () => {
     running = runStreamJsonAgy({ credentials: {} as any, forceEngine });
     await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
   }
+
+  it('clears the old archive state when the original AGY conversation reconnects', async () => {
+    vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'session-1');
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'dataKey');
+    try {
+      await start();
+      expect(session.suppressNextArchiveSignal).toHaveBeenCalledOnce();
+      expect(session.getMetadata()).toMatchObject({ lifecycleState: 'running' });
+      expect(mocks.reconnect.mock.calls[0][0].response).toMatchObject({ id: 'session-1', metadataVersion: -1 });
+    } finally { vi.unstubAllEnvs(); }
+  });
 
   async function send(text: string) {
     const onMessage = session.onUserMessage.mock.calls[0][0];

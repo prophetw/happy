@@ -1,9 +1,9 @@
 import fs from 'fs/promises';
 import { cleanupAutomationDaemon } from './automationShutdown';
-import { createAutomationControl, observeOwnedProcess, observePersistedProcess } from './automationControl';
+import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
 import { existingAutomationAuth, bundleReplacementAction, acquireAutomationDaemonLock, clearOwnedAutomationState, releaseOwnedAutomationLock, verifyManagedStartupMachine } from './automationBootstrap';
 import { startDaemonAutomation, type DaemonAutomationOptions } from './automationWorker';
-import { managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch } from 'happy-agent/automation';
+import { managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch, type TaskResumeContext } from 'happy-agent/automation';
 import os from 'os';
 import * as tmp from 'tmp';
 import axios from 'axios';
@@ -19,7 +19,7 @@ import { startCaffeinate, stopCaffeinate } from '@/utils/caffeinate';
 import packageJson from '../../package.json';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI';
-import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readPersistedSessions, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentials, readSettings, persistSession, markSessionStopped } from '@/persistence';
+import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readPersistedSessions, readPersistedSession, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentials, readSettings, persistSession, markSessionStopped } from '@/persistence';
 import type { PersistedSession } from '@/persistence';
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
@@ -819,10 +819,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     // PR #1715's single-flight guard: independent sessions still start in parallel.
     const resumesInFlight = new Map<string, Promise<SpawnSessionResult>>();
     const cancelledResumes = new Set<string>();
-    const resumeSession = (happySessionId: string, options?: ResumeSessionOptions): Promise<SpawnSessionResult> => {
+    type AutomationResume = TaskResumeContext & { metadata: Metadata };
+    const resumeSession = (happySessionId: string, options?: ResumeSessionOptions, task?: AutomationResume): Promise<SpawnSessionResult> => {
       const inFlight = resumesInFlight.get(happySessionId);
       if (inFlight) return inFlight;
-      const attempt = resumeSessionAttempt(happySessionId, options).finally(() => {
+      const attempt = resumeSessionAttempt(happySessionId, options, task).finally(() => {
         resumesInFlight.delete(happySessionId);
         cancelledResumes.delete(happySessionId);
       });
@@ -854,7 +855,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       return undefined;
     };
 
-    const resumeSessionAttempt = async (happySessionId: string, options?: ResumeSessionOptions): Promise<SpawnSessionResult> => {
+    const resumeSessionAttempt = async (happySessionId: string, options?: ResumeSessionOptions, task?: AutomationResume): Promise<SpawnSessionResult> => {
       try {
         const conflict = resumeConflict(happySessionId);
         if (conflict) return conflict;
@@ -884,6 +885,17 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         let metadata = tracked?.happySessionMetadataFromLocalWebhook ?? (fallback?.metadata as Metadata | undefined);
         if (!metadata) {
           return { type: 'error', errorMessage: `Session ${happySessionId} has no metadata. Cannot resume.` };
+        }
+
+        if (task) {
+          // The worker scopes the current decrypted Relay row. The persisted
+          // launch record must identify the same machine, directory and provider.
+          if (metadata.machineId !== machineId || task.metadata.machineId !== machineId
+              || metadata.path !== task.directory || task.metadata.path !== task.directory
+              || (metadata.flavor && task.metadata.flavor && metadata.flavor !== task.metadata.flavor)) {
+            throw new Error('Automation session binding changed before resume.');
+          }
+          metadata = { ...metadata, ...task.metadata };
         }
 
         // Persisted startup metadata may lack the provider ID even though the
@@ -916,7 +928,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           const serverMetadata = await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
           if (serverMetadata) {
             metadata = serverMetadata;
-            if (tracked) {
+            if (tracked && !task) {
               tracked.happySessionMetadataFromLocalWebhook = serverMetadata;
             }
           }
@@ -927,42 +939,55 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           { startedBy: 'daemon', claudeStartingMode: 'remote' },
         );
 
-        if (options?.model) {
-          launch.args.push('--model', options.model);
-        }
-        const resumePermissionMode = options?.permissionMode;
-        if (shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', resumePermissionMode)) {
-          launch.args.push('--permission-mode', resumePermissionMode);
+        if (task) {
+          if (metadata.machineId !== machineId || launch.cwd !== task.directory || !launch.args.includes('--resume')
+              || (task.options && launch.args[0] !== task.options.agent)) {
+            throw new Error('Automation resume requires the original directory and native agent session.');
+          }
+          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: task.options?.model,
+            permissionMode: task.options?.permissionMode, effortLevel: task.options?.effort }, launch.args[0]);
+        } else {
+          if (options?.model) launch.args.push('--model', options.model);
+          if (shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
+            launch.args.push('--permission-mode', options.permissionMode);
+          }
         }
 
         await fs.access(launch.cwd);
 
-        if (cancelledResumes.has(happySessionId)) {
-          return { type: 'error', errorMessage: `Resume of session ${happySessionId} was cancelled by a stop request.` };
-        }
-        // A webhook or stop can arrive while metadata/directory checks await.
-        const lateConflict = resumeConflict(happySessionId);
-        if (lateConflict) return lateConflict;
-
-        return await withManagedWorkspaceLaunch(launch.cwd, () => spawnTrackedHappyProcess({
-          args: launch.args,
-          cwd: launch.cwd,
-          reconnect: { happySessionId, happySessionMetadataFromLocalWebhook: metadata, encryption },
-          env: buildSessionChildEnvironment(ambientEnvironment, {
-            HAPPY_RECONNECT_SESSION_ID: happySessionId,
-            HAPPY_RECONNECT_ENCRYPTION_KEY: encodeBase64(encryption.encryptionKey),
-            HAPPY_RECONNECT_ENCRYPTION_VARIANT: encryption.encryptionVariant,
-            HAPPY_RECONNECT_SEQ: String(encryption.seq),
-            HAPPY_RECONNECT_METADATA_VERSION: String(encryption.metadataVersion),
-            HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
-            ...(metadata.happyTaskRestriction ? { HAPPY_TASK_RESTRICTION: metadata.happyTaskRestriction } : {}),
-            ...(metadata.happyTask ? {
-              HAPPY_TASK_ID: metadata.happyTask.taskId,
-              HAPPY_TASK_ROOT: metadata.happyTask.origin.path,
-              HAPPY_TASK_TITLE: metadata.happyTask.displayTitle,
-            } : {}),
-          }),
-        }));
+        return await withManagedWorkspaceLaunch(launch.cwd, async () => {
+          await task?.beforeLaunch();
+          if (cancelledResumes.has(happySessionId)) {
+            return { type: 'error', errorMessage: `Resume of session ${happySessionId} was cancelled by a stop request.` };
+          }
+          const lateConflict = resumeConflict(happySessionId);
+          if (lateConflict) return lateConflict;
+          const workspace = task?.workspace;
+          const restriction = workspace?.restriction ?? metadata.happyTaskRestriction;
+          const taskID = workspace?.id ?? metadata.happyTask?.taskId;
+          return spawnTrackedHappyProcess({
+            args: launch.args,
+            cwd: launch.cwd,
+            reconnect: { happySessionId, happySessionMetadataFromLocalWebhook: metadata, encryption },
+            env: buildSessionChildEnvironment(ambientEnvironment, {
+              HAPPY_RECONNECT_SESSION_ID: happySessionId,
+              HAPPY_RECONNECT_ENCRYPTION_KEY: encodeBase64(encryption.encryptionKey),
+              HAPPY_RECONNECT_ENCRYPTION_VARIANT: encryption.encryptionVariant,
+              HAPPY_RECONNECT_SEQ: String(encryption.seq),
+              HAPPY_RECONNECT_METADATA_VERSION: String(encryption.metadataVersion),
+              HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
+              ...(task && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
+              ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
+                HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id) }),
+              ...(taskID && { HAPPY_TASK_ID: taskID }),
+              ...(restriction && { HAPPY_TASK_RESTRICTION: restriction }),
+              ...(metadata.happyTask && {
+                HAPPY_TASK_ROOT: metadata.happyTask.origin.path,
+                HAPPY_TASK_TITLE: metadata.happyTask.displayTitle,
+              }),
+            }),
+          });
+        });
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : (error && typeof error === 'object' ? JSON.stringify(error) : String(error));
         logger.debug(`[DAEMON RUN] Failed to resume session: ${errorMessage}`, error instanceof Error ? error.stack : undefined);
@@ -1137,6 +1162,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       const tracked = findTrackedSessionById(sessionID);
       if (!tracked || tracked.startedBy === 'persisted')
         return observePersistedProcess(readPersistedSessionProcess(sessionID), machineId, bootTimeMs);
+      if (registeringPids.has(tracked.pid)) return 'unknown';
       return observeOwnedProcess({
         pid: tracked.pid,
         owned: tracked.startedBy === 'daemon' && !!tracked.childProcess,
@@ -1180,7 +1206,17 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         const trackedIDs = new Set(current.map(session => session.happySessionId));
         return [...current, ...[...sessionIdToFinishedSession.values()].filter(session => !trackedIDs.has(session.happySessionId))];
       },
-      localSessionStopped: sessionID => observeAutomationSession(sessionID) === 'stopped',
+      resumeSession: async (session, context) => {
+        const result = await resumeSession(session.id, undefined, { ...context, metadata: session.metadata as Metadata });
+        return result.type === 'success' ? result.sessionId : undefined;
+      },
+      localSessionStopped: sessionID => {
+        const state = observeAutomationSession(sessionID);
+        if (state !== 'unknown') return state === 'stopped';
+        const tracked = findTrackedSessionById(sessionID);
+        if (!tracked || resumesInFlight.has(sessionID) || isPidAlive(tracked.pid)) return false;
+        return observeSavedProcessExit(readPersistedSession(sessionID), machineId, bootTimeMs) === 'stopped';
+      },
       control: localAutomationControl,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;

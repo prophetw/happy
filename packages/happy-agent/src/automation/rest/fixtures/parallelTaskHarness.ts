@@ -10,10 +10,10 @@ import type { OptionCatalog } from '../options';
 // each accepted message executes once, in the recorded cwd, behind a file gate.
 const sessionProgram = `
 const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path');
-const [dir,cwd,turnModule]=process.argv.slice(1);let current=null;const seen=new Set();
+const [dir,cwd,turnModule,skipThrough]=process.argv.slice(1);let current=null;const seen=new Set();
 const events=()=>fs.readFileSync(path.join(dir,'events'),'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse);
 const append=content=>{const seq=events().length+1;fs.appendFileSync(path.join(dir,'events'),JSON.stringify({id:'m'+seq,seq,content})+'\\n');};
-setInterval(()=>{if(current)return;const m=events().find(m=>m.localId&&!seen.has(m.localId));if(!m)return;seen.add(m.localId);current=m;
+setInterval(()=>{if(current)return;const m=events().find(m=>m.seq>Number(skipThrough)&&m.localId&&!seen.has(m.localId));if(!m)return;seen.add(m.localId);current=m;
  const turn='turn'+m.seq;append({role:'session',content:{role:'agent',turn,ev:{t:'turn-start'}}});
  const timer=setInterval(()=>{if(!fs.existsSync(path.join(dir,'release-'+m.seq)))return;clearInterval(timer);
  try{const file=m.content.content.text;let result=turnModule?require(turnModule)(file,cwd,dir):null;
@@ -39,10 +39,22 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
         try { const stat = readFileSync('/proc/' + s.metadata.hostPid + '/stat', 'utf8'); return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z') ? 'stopped' : 'running'; }
         catch { return 'stopped'; }
     };
+    const start = (id: string, cwd: string, skipThrough: number) => {
+        const dir = join(sessionsRoot, id);
+        const child = spawn(process.execPath, ['-e', sessionProgram, dir, cwd, fixture.turnModule ?? '', String(skipThrough)], { cwd, stdio: 'ignore', detached: true });
+        child.unref();
+        writeFileSync(join(dir, 'metadata'), JSON.stringify({ id, metadata: { machineId: registration.machineID, path: cwd, flavor: 'codex', hostPid: child.pid, lifecycleState: 'running' }, agentState: {}, active: true }));
+    };
     const transport: Transport = {
         machines: async () => [{ id: registration.machineID, active: true } as any],
         sessions: async () => ({ sessions: sessions(), nextCursor: null }),
         messages: async (s, cursor = 0, limit = 100) => { const all = messages(s.id).filter(m => m.seq > cursor); return { messages: all.slice(0, limit), hasMore: all.length > limit }; },
+        resumeSession: async (session, context) => {
+            if (state(session.id) !== 'stopped') throw Error('fixture_session_is_live');
+            await context.beforeLaunch();
+            start(session.id, context.directory, context.afterSeq);
+            return session.id;
+        },
         send: async (s, id, text) => { const sent = append(s.id, 'automation:' + id, text); const flag = join(root, 'lose-ack'); if (existsSync(flag)) { (await import('node:fs')).unlinkSync(flag); throw Error('fixture_ack_lost'); } return sent; },
         rpc: async (_m, input) => {
             if (input.operation === 'capabilities') return { version: 1, operations: ['create','request','cancel','status',...(fixture.catalog ? ['options'] : [])] };
@@ -60,8 +72,7 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
             if (input.operation === 'create') {
                 if (!existsSync(dir)) {
                     mkdirSync(dir); writeFileSync(join(dir, 'events'), '');
-                    const child = spawn(process.execPath, ['-e', sessionProgram, dir, String(input.directory), ...(fixture.turnModule ? [fixture.turnModule] : [])], { cwd: String(input.directory), stdio: 'ignore', detached: true }); child.unref();
-                    writeFileSync(join(dir, 'metadata'), JSON.stringify({ id, metadata: { machineId: registration.machineID, path: input.directory, flavor: 'codex', hostPid: child.pid }, agentState: {}, active: true }));
+                    start(id, String(input.directory), 0);
                 }
                 return { version: 1, state: 'confirmed', sessionID: id };
             }

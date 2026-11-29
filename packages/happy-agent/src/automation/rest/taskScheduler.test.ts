@@ -3,13 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TaskQueue } from './taskQueue';
-import { TaskScheduler, type Observation } from './taskScheduler';
+import { TaskScheduler, type Observation, type QueueExecutor } from './taskScheduler';
 import { ApiError } from './schema';
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 
-function fixture() {
+function fixture(resume?: QueueExecutor['resume']) {
     const root = mkdtempSync(join(tmpdir(), 'happy-partial-scheduler-'));
     roots.push(root);
     const queue = new TaskQueue(root, {}, { machineID: 'machine' });
@@ -17,7 +17,7 @@ function fixture() {
     let observation: Observation = { process: 'running', cursor: 0, outcome: 'running' };
     let sends = 0, stops = 0;
     const scheduler = new TaskScheduler(queue, {
-        authorize: async () => {},
+        authorize: async () => {}, resume,
         observe: async () => observation,
         send: async () => { sends++; return { seq: 1, id: 'message' }; },
         stop: async () => { stops++; },
@@ -65,4 +65,51 @@ it('does not abandon a send when a later claim and the send receipt update both 
 
     expect(f.queue.tasks()[0]).toMatchObject({ state: 'preparing', dispatched: true });
     expect(f.counts()).toEqual({ sends: 1, stops: 0 });
+});
+
+it.each([
+    ['different-session', 'running', 'session_resume_failed'],
+    [undefined, 'stopped', 'session_resume_failed'],
+    ['session', 'unknown', 'session_resume_unconfirmed'],
+] as const)('requires the original ID and a running process after resume (%s, %s)', async (id, process, reason) => {
+    const f = fixture(async () => {
+        f.observe({ process, cursor: 7, dispatchable: true });
+        return id;
+    });
+    f.observe({ process: 'stopped', cursor: 7 });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'failed', reason, dispatched: false });
+    expect(f.counts().sends).toBe(0);
+});
+
+it('honors cancellation while the original process is reconnecting', async () => {
+    const f = fixture(async () => {
+        expect(f.queue.tasks()[0]).toMatchObject({ reason: 'session_resuming', dispatched: false });
+        await f.scheduler.cancel('grant', 'session', 'cancel', 'send');
+        f.observe({ process: 'running', cursor: 6 });
+        return 'session';
+    });
+    f.observe({ process: 'stopped', cursor: 6 });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'cancelled', dispatched: false });
+    expect(f.counts()).toEqual({ sends: 0, stops: 0 });
+});
+
+it('waits for archiving to finish before resuming, and for Relay to acknowledge the reconnect before sending', async () => {
+    const resume = vi.fn(async () => {
+        f.observe({ process: 'running', archived: true, cursor: 4 });
+        return 'session';
+    });
+    const f = fixture(resume);
+    f.observe({ process: 'stopping', archived: true, cursor: 4 });
+    await f.scheduler.tick();
+    expect(resume).not.toHaveBeenCalled();
+    const retry = async () => { f.queue.update(f.queue.tasks()[0].id, t => { delete t.notBefore; }); await f.scheduler.tick(); };
+    f.observe({ process: 'stopped', archived: true, cursor: 4 });
+    await retry();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'waiting-resource', dispatched: false });
+    f.observe({ process: 'running', archived: false, cursor: 4 });
+    await retry();
+    expect(resume).toHaveBeenCalledOnce();
+    expect(f.counts().sends).toBe(1);
 });

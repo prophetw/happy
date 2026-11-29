@@ -240,6 +240,7 @@ export class ApiSessionClient extends EventEmitter {
     private closed = false;
     private ignoreArchiveSignal = false;
     private skipInitialMessages = false;
+    private readonly taskResumeAfterSeq?: number;
     private claudeSessionProtocolState: ClaudeSessionProtocolState = {
         currentTurnId: null,
         uuidToProviderSubagent: new Map<string, string>(),
@@ -272,7 +273,11 @@ export class ApiSessionClient extends EventEmitter {
     constructor(token: string, session: Session, relayCredential?: Credentials, private readonly options: SessionClientOptions = {}) {
         super()
         this.serverUrl = options.serverUrl ?? configuration.serverUrl;
-        this.lastReceivedSeq = options.receive?.afterSeq ?? options.initialReceivedSeq ?? 0;
+        const resumeAfter = process.env.HAPPY_RECONNECT_AFTER_SEQ;
+        if (process.env.HAPPY_RECONNECT_SESSION_ID === session.id && resumeAfter !== undefined && /^\d+$/.test(resumeAfter) && Number.isSafeInteger(Number(resumeAfter))) {
+            this.taskResumeAfterSeq = Number(resumeAfter);
+        }
+        this.lastReceivedSeq = options.receive?.afterSeq ?? Math.max(options.initialReceivedSeq ?? 0, this.taskResumeAfterSeq ?? 0);
         this.token = token;
         this.sessionId = session.id;
         this.metadata = session.metadata;
@@ -1184,7 +1189,9 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     skipExistingMessages() {
-        this.skipInitialMessages = true;
+        // A queued resume skips through a fixed pre-launch cursor. Its first
+        // catch-up page can already contain the new request and must be routed.
+        this.skipInitialMessages = this.taskResumeAfterSeq === undefined;
     }
 
     private async synchronizeState(update: () => Promise<void>): Promise<void> {

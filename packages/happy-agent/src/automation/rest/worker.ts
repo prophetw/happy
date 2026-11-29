@@ -65,8 +65,8 @@ export class ScopedWorker {
             projectOverrides,
         }, { machineID: registration.machineID });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
-        const run = (t: QueueTask, command: Record<string, unknown>, launchCheck = false) => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
-            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launchCheck);
+        const run = (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume') => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
+            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch);
         this.scheduler = new TaskScheduler(this.queue, {
             stopped: async t => {
                 // The owner can attest exit after session keys expire. Requiring a
@@ -76,7 +76,7 @@ export class ScopedWorker {
                 return (await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: t.sessionID })).process === 'stopped';
             },
             authorize: async t => {
-                const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, true);
+                const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, 'check');
                 if (!result.ok) throw new ApiError(result.error?.code ?? 'EXECUTION_UNAVAILABLE', 503);
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
                 if (workspace?.execution.mode === 'inspect')
@@ -97,6 +97,11 @@ export class ScopedWorker {
                 }
                 return observed;
             },
+            resume: transport.resumeSession && (async t => {
+                const result = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID }, 'resume');
+                if (!result.ok) throw new ApiError(result.error?.code ?? 'EXECUTION_UNAVAILABLE', 503);
+                return result.data.sessionID;
+            }),
             send: async t => {
                 const result: any = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID, requestID: t.requestID, text: t.text });
                 if (!result.ok || result.data?.state !== 'submitted' || typeof result.data.seq !== 'number') throw new ApiError(result.error?.code ?? 'DISPATCH_UNKNOWN', 503);
@@ -116,6 +121,14 @@ export class ScopedWorker {
             cursor = page.nextCursor ?? undefined;
         } while (cursor);
         throw new ApiError('NOT_FOUND', 404);
+    }
+    private dispatchSessionState(session: TransportSession, observed: string) {
+        const lifecycle = (session.metadata as { lifecycleState?: string } | null)?.lifecycleState;
+        const archived = lifecycle === 'archived' || lifecycle === 'archiveRequested' || session.active === false;
+        // The public status of an external launch may be unknown. Its local
+        // daemon can still prove that the previous boot or process group ended.
+        const stopped = observed === 'unknown' && archived && this.transport.localSessionStopped?.(session.id);
+        return { archived, process: stopped ? 'stopped' : observed };
     }
     private schedulingProof(session: TransportSession, process: string) {
         // A resumed session retains its Relay turn binding while the local child gets a new PID.
@@ -364,7 +377,10 @@ export class ScopedWorker {
             }
             for (const message of data.messages ?? []) {
                 if (message.kind !== 'turn') continue;
-                latest = message.state; latestTurn = message.turnID;
+                // An interrupted turn from the old process cannot occupy the resumed one.
+                if (message.seq > (t.dispatched ? sentSeq ?? 0 : t.cursor)) {
+                    latest = message.state; latestTurn = message.turnID;
+                }
                 if (sentSeq !== undefined && message.seq > sentSeq) {
                     turnID ??= message.turnID;
                     if (turnID && message.turnID === turnID) {
@@ -378,8 +394,9 @@ export class ScopedWorker {
                 const local = await this.localSession(t.sessionID), processID = (local.metadata as any)?.hostPid;
                 if (t.processID !== processID) this.queue.update(t.id, current => { current.processID = processID; });
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
-                const result: Observation = { process, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
-                    externalRunning: latest === 'running' && (!t.dispatched || latestTurn !== turnID), ...this.schedulingProof(local, process) };
+                const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
+                const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
+                    externalRunning: latest === 'running' && (!t.dispatched || latestTurn !== turnID), ...this.schedulingProof(local, state.process) };
                 if (!workspace) return result;
                 if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
                 if (!outcome || outcome === 'running' || result.externalRunning) return result;
@@ -429,7 +446,7 @@ export class ScopedWorker {
         return undefined;
     }
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
-    private async run(job: Job, authorize: () => Promise<Connection>, internal = false, launchCheck = false): Promise<any> {
+    private async run(job: Job, authorize: () => Promise<Connection>, internal = false, launch?: 'check' | 'resume'): Promise<any> {
         const asserted = await authorize();
         // Reuse a snapshot within one read, then revalidate before returning it.
         // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
@@ -439,7 +456,7 @@ export class ScopedWorker {
                 || live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
                 || live.workerFingerprint !== hash(this.registration.publicKey)) throw new ApiError('GRANT_REVOKED', 403);
             const projects = checkBoundProjects(live, this.registration, this.now());
-            if (!live.methods.includes(job.command.method as Connection['methods'][number])) throw new ApiError('SCOPE_DENIED', 403);
+            if (!live.methods.includes(job.command.method as Connection['methods'][number]) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
             if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
             if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
             return { live, projects };
@@ -572,7 +589,7 @@ export class ScopedWorker {
                 if (w.testCleanup) throw new ApiError('TEST_CHECKOUT_SETTLED', 409);
                 if (internal && w.execution.candidate.kind !== 'checkout') verifyWorkspace(w);
             }
-            if (internal && (command.method === 'sessions.send' || launchCheck) && w.resolvedOptions) {
+            if (internal && (command.method === 'sessions.send' || launch === 'check') && w.resolvedOptions) {
                 const available = await catalog();
                 try {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
@@ -592,6 +609,44 @@ export class ScopedWorker {
         const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
         const readCore = async (input: unknown) => { const result=await core.handle(input); await check(true); return result; };
+        if (launch === 'resume') {
+            const sessionID = String(command.sessionID);
+            const allowed = await readCore({ version: 1, method: 'sessions.status', sessionID, cursor: 0, limit: 1 }) as { ok: boolean; data?: { process: string } };
+            if (!allowed.ok) return allowed;
+            if (allowed.data?.process === 'running') return reply({ sessionID });
+            const session = await this.localSession(sessionID);
+            assertSession(session);
+            if (this.dispatchSessionState(session, allowed.data?.process ?? 'unknown').process !== 'stopped') return reply({});
+            const directory = (session.metadata as { path: string }).path;
+            const w = workspaces.find(w => w.sessionID === sessionID);
+            if (w && w.cwd !== directory) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+            const preparingTask = () => {
+                const task = this.queue.transaction(state => state.tasks.find(t => t.id === job.id), true);
+                if (task?.state !== 'preparing' || task.dispatched || task.sessionID !== sessionID || task.workspaceID !== w?.id)
+                    throw new ApiError('TASK_NOT_PREPARING', 409);
+                return task;
+            };
+            const preparing = preparingTask();
+            let options = w?.resolvedOptions as ResolvedTaskOptions | undefined;
+            if (!options && capabilities.operations.includes('options')) {
+                const available = await catalog();
+                const agent = (session.metadata as { flavor?: string }).flavor ?? available.defaultAgent;
+                try {
+                    options = resolveTaskOptions(taskOptionsSchema.parse(w?.options ?? {}), launchPolicy, live.options, agent, available.agents);
+                } catch (error) {
+                    if (error instanceof OptionsDenied) throw new ApiError('OPTION_DENIED', 403);
+                    throw error;
+                }
+            }
+            const resumed = await this.transport.resumeSession!(session, {
+                directory, options, afterSeq: preparing.cursor,
+                beforeLaunch: async () => { await check(true); preparingTask(); },
+                workspace: w && { id: w.id, temporaryDirectory: w.temporaryDirectory, port: w.port,
+                    restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined },
+            });
+            await check(true);
+            return reply({ sessionID: resumed });
+        }
         if (!internal && command.method === 'requests.get') {
             const preparing=workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`));
             const entry = journal.get(String(command.requestID));
