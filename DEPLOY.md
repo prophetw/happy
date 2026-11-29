@@ -1,5 +1,17 @@
 # 个人 Fork 部署入口（prophetw/happy）
 
+## 本机后台 Codex 对话休眠与唤醒（2026-11-29）
+
+本机 Relay、系统 Worker、全局 `happy`、正式 Web `/happy/` 和开发入口 `8989` 已切换到 `8a7855ea1`。普通后台 Codex 对话可在一轮结束后单独发送 `/sleep`，再在同一聊天中发消息继续。升级前已运行的会话沿用其原进程版本。[休眠条件与恢复行为](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)
+
+- Relay 使用 `happy-relay:main-8a7855ea1` 和原数据卷。停写冷备 3,680,563,200 字节，校验了 1,963 个归档条目。直连与网关健康检查均为 200。备份及 `activate-relay.py --rollback` 位于 `~/.local/state/happy-sleep-relay-8a7855ea1.AFRzw3xO/`，回退脚本保留最新数据卷。
+- Worker 和全局 CLI 使用固定包 `~/.local/share/happy-automation/releases/codex-sleep-8a7855ea1/`。切换核对了 37 个既有会话及后端进程的身份。新旧读取器均读回原有 1,342 项任务和 241 个工作区，两项在途任务保有派发记录。独立维护目录 `/var/lib/happy-automation-maintenance/codex-sleep-8a7855ea1/` 包含停写冷备、`live-readback.json` 和 `worker-ops.py --rollback-launch`。
+- 本机网关、Tailscale 和公网三个 `/happy/` 入口提供相同首页，SHA-256 为 `04240307faa260038109d743b6f57fc7715d581f46ef96686ed7ee87be887487`。8989 的监听进程和持久启动配置均指向已更新的工作树。两处 Web 的备份与回退脚本在 `~/.local/state/happy-codex-sleep-web-8a7855ea1.ikeO7o/`，分别使用 `publish.py rollback` 和 `web8989.py rollback`。
+
+真实 Chromium 从正式 Web 发送两轮消息，原生 Codex 为 `0.172.0`。首轮结束后发送 `/sleep`，原进程树退出。休眠前该会话的 runner、Codex app-server 和 Happy MCP 共采到 273,422 KiB PSS（约 267 MiB）。从默认列表重开聊天后仍显示休眠，原生轮数仍为一。发送下一条普通消息后，新进程接回同一个 Happy 会话与原生线程，两条输入各执行一次。再次休眠并从 Web 归档后，该聊天退出默认列表，两批测试进程均已退出。`testloop dot status` 与 `testloop dot doctor` 检查均通过，7 个托管 Dot 就绪。
+
+首次浏览器脚本拦住了正式 Web 配置的 Relay 地址，产生的空测试聊天经两入口核实后已归档。默认列表按项目分组，续测点击组内聊天后完成核验。最终浏览器记录有一条该测试聊天已读状态的 HTTP 409 版本冲突，已核对响应，没有未解释的页面或网络错误。本机脱敏截图与报告在 `.e2e-artifacts/happy-codex-sleep-local-20261129/`。真实回退与手机真机未验证。
+
 ## Worker 队列写入保护上线（2026-11-27）
 
 14:53（UTC+8），系统 Worker 切换到固定产物 `queue-verify-7c6dbd872`。独立维护单元退出 0，新进程 PID 3656527，自动重启 0 次，持续收到签名轮询。12 个既有会话进程的 PID、启动标识和 cgroup 通过核对。
