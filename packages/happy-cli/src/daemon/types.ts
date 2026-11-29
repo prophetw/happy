@@ -19,6 +19,8 @@ export interface CodexSessionSleepRequest {
   threadId: string;
   afterSeq: number;
   proof: string;
+  /** Absent for the explicit /sleep command. */
+  trigger?: 'idle';
 }
 
 export type CodexSessionSleepDecision =

@@ -51,7 +51,16 @@ describe('daemon startup notifications over HTTP', () => {
     });
 
     it('retries the same checkpoint when the daemon saved it but the response was lost', async () => {
-        const request = { sessionId: 'chat', pid: 1234, threadId: 'original', afterSeq: 17, proof: Buffer.alloc(32, 1).toString('base64') };
+        const request = {
+            sessionId: 'chat', pid: 1234, threadId: 'original', afterSeq: 17, proof: Buffer.alloc(32, 1).toString('base64'),
+            trigger: 'idle' as const,
+        };
+        const invalid = await globalThis.fetch(`http://127.0.0.1:${server.port}/session-hibernate`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...request, trigger: 'manual' }),
+        });
+        expect(invalid.status).toBe(400);
+        expect(mocks.sleep).not.toHaveBeenCalled();
         mocks.sleep.mockResolvedValueOnce({ status: 'accepted' }).mockResolvedValueOnce({ status: 'accepted' });
         const send = globalThis.fetch;
         const fetch = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (...args) => {

@@ -527,6 +527,7 @@ describe('daemon resume fallback', () => {
   const sleepRequest = { sessionId: 'old-session', pid: 12345, threadId: 'thread-old', afterSeq: 12, proof: fallback.encryptionKey };
   const encrypted = (body: unknown) => encodeBase64(encrypt(dataKey, 'dataKey', body));
   const message = (seq: number, body: unknown) => ({ seq, content: { t: 'encrypted', c: encrypted(body) } });
+  const completedUserLine = message(12, { role: 'user', content: { type: 'text', text: 'Already completed' } });
   const userLine = message(14, { role: 'user', content: { type: 'text', text: 'Wake from mobile' } });
   const sleepLine = message(12, { role: 'user', content: { type: 'text', text: '/sleep' } });
   const attachment = message(13, { role: 'session', content: { type: 'session', data: {
@@ -537,9 +538,9 @@ describe('daemon resume fallback', () => {
       metadata: encrypted(owner), metadataVersion: 15, agentStateVersion: 4, archiveVersion, seq: 15,
     } },
   });
-  const acceptSleep = () => {
-    mocks.get.mockResolvedValueOnce(ownerPage(sleepingCodex, [sleepLine]));
-    return mocks.sleep(sleepRequest);
+  const acceptSleep = (trigger?: 'idle') => {
+    mocks.get.mockResolvedValueOnce(ownerPage(sleepingCodex, [trigger === 'idle' ? completedUserLine : sleepLine]));
+    return mocks.sleep({ ...sleepRequest, trigger });
   };
 
   async function spawnSleepOwner() {
@@ -559,14 +560,20 @@ describe('daemon resume fallback', () => {
     });
   }
 
-  it('hands off durably, waits for the detached owner, and acknowledges one wake on the same session/thread', async () => {
+  it.each([undefined, 'idle'] as const)('waits for a detached owner and wakes the same session/thread for trigger %s', async (trigger) => {
     await boot();
     const child = await spawnSleepOwner();
     mocks.get.mockResolvedValue(ownerPage());
     expect(await mocks.sleep({ ...sleepRequest, proof: encodeBase64(new Uint8Array(32)) })).toMatchObject({ status: 'rejected' });
     expect(mocks.get).not.toHaveBeenCalled();
-    expect(await acceptSleep()).toEqual({ status: 'accepted' });
-    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ ownerPid: 12345, threadId: 'thread-old', phase: 'sleeping', afterSeq: 12 });
+    expect(await acceptSleep(trigger)).toEqual({ status: 'accepted' });
+    const parked = mocks.persisted['old-session'].codexSleep;
+    expect(parked).toMatchObject({ ownerPid: 12345, threadId: 'thread-old', phase: 'sleeping', afterSeq: 12 });
+    expect(parked.trigger).toBe(trigger);
+    expect(await mocks.sleep({ ...sleepRequest, trigger: trigger === 'idle' ? undefined : 'idle' })).toMatchObject({ status: 'rejected' });
+    // A new Relay message already exists and can signal the daemon before
+    // the old process exits. It must wait for the original owner's exit.
+    mocks.handlers.wakeSleepingCodex('old-session');
     expect(await mocks.handlers.resumeSession('old-session')).toMatchObject({ type: 'error' });
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
     expect(mocks.get).toHaveBeenCalledTimes(1);
@@ -604,6 +611,25 @@ describe('daemon resume fallback', () => {
     expect(await mocks.webhook('old-session', running, codexEncryption)).toBe(true);
     expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
     expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['a manual /sleep row', sleepLine, sleepingCodex, 0],
+    ['an attachment', { ...attachment, seq: 12 }, sleepingCodex, 0],
+    ['an assistant row', message(12, { role: 'agent', content: { type: 'text', text: 'Output' } }), sleepingCodex, 0],
+    ['a system row', message(12, { role: 'system', content: { type: 'text', text: 'Notice' } }), sleepingCodex, 0],
+    ['malformed user content', message(12, { role: 'user', content: { type: 'text' } }), sleepingCodex, 0],
+    ['invalid ciphertext', { ...completedUserLine, content: { t: 'encrypted', c: 'bad' } }, sleepingCodex, 0],
+    ['a later user row', userLine, sleepingCodex, 0],
+    ['an archived checkpoint', completedUserLine, sleepingCodex, 12],
+    ['the wrong native thread', completedUserLine, { ...sleepingCodex, codexThreadId: 'other' }, 0],
+  ] as const)('rejects idle sleep when Relay supplies %s', async (_label, row, owner, archiveVersion) => {
+    await boot();
+    await spawnSleepOwner();
+    mocks.get.mockResolvedValueOnce(ownerPage(owner, [row], archiveVersion));
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toMatchObject({ status: 'rejected' });
+    expect(mocks.persistCodexSleepSession).not.toHaveBeenCalled();
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
   });
 
   it('continues polling a stopped handoff across a daemon restart without waking for an attachment alone', async () => {

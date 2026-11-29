@@ -437,6 +437,7 @@ const persistedCodexSleepSchema = z.object({
   archiveVersion: z.number().int().nonnegative(),
   ownerPid: z.number().int().positive(),
   ownerSavedAt: z.number().finite().positive(),
+  trigger: z.literal('idle').optional(),
   phase: z.enum(['sleeping', 'ready', 'dispatching', 'confirmed']),
   dispatchStartedAt: z.number().finite().positive().optional(),
   dispatchPid: z.number().int().positive().optional(),

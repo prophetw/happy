@@ -67,6 +67,7 @@ export function startDaemonControlServer({
           threadId: z.string().min(1).max(256),
           afterSeq: z.number().int().positive(),
           proof: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+          trigger: z.literal('idle').optional(),
         }),
         response: { 200: z.object({ status: z.enum(['accepted', 'rejected']), reason: z.string().optional() }) },
       },

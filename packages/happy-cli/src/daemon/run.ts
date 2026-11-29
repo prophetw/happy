@@ -983,7 +983,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       agentStateVersion: session.agentStateVersion,
     });
 
-    const onCodexSessionSleep = async ({ sessionId, pid, threadId, afterSeq, proof }: CodexSessionSleepRequest): Promise<CodexSessionSleepDecision> => {
+    const onCodexSessionSleep = async ({ sessionId, pid, threadId, afterSeq, proof, trigger }: CodexSessionSleepRequest): Promise<CodexSessionSleepDecision> => {
       const rejected = { status: 'rejected', reason: 'Codex session could not be handed off to this daemon.' } as const;
       const tracked = pidToTrackedSession.get(pid);
       const local = tracked?.happySessionMetadataFromLocalWebhook;
@@ -996,7 +996,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || !sameSessionKey(tracked.encryption.encryptionKey, decodeBase64(proof))) return rejected;
       const existingSession = sleepingSessions.get(sessionId);
       const existing = existingSession?.codexSleep;
-      if (existing?.phase === 'sleeping' && existing.threadId === threadId && existing.ownerPid === pid && existing.afterSeq === afterSeq) {
+      if (existing?.phase === 'sleeping' && existing.threadId === threadId && existing.ownerPid === pid
+        && existing.afterSeq === afterSeq && existing.trigger === trigger) {
         if (sleepHandoffsNeedingSync.has(sessionId)) saveSleepingSession(sessionId, existingSession!);
         return { status: 'accepted' };
       }
@@ -1014,9 +1015,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (concurrent !== existing) {
         if (sleepHandoffsNeedingSync.has(sessionId)) throw new Error('Codex sleep handoff publication is unconfirmed.');
         return concurrent?.phase === 'sleeping' && concurrent.threadId === threadId && concurrent.ownerPid === pid
-          && concurrent.afterSeq === afterSeq ? { status: 'accepted' } : rejected;
+          && concurrent.afterSeq === afterSeq && concurrent.trigger === trigger ? { status: 'accepted' } : rejected;
       }
-      if (page.kind !== 'page' || !page.sleepCommand || page.scanSeq !== afterSeq
+      if (page.kind !== 'page' || page.blocked || page.scanSeq !== afterSeq
+        // A manual handoff names the /sleep row itself. The trusted idle owner
+        // instead names the ordinary input whose native turn it finished.
+        || !(trigger === 'idle' ? page.hasUserInput : trigger === undefined && page.sleepCommand)
         || page.sleepState.seq < afterSeq || page.sleepState.archiveVersion >= afterSeq
         || !matchesCodexOwner(page.metadata, local, machineId, pid, threadId)
         || page.metadata.lifecycleState !== 'sleeping') return rejected;
@@ -1028,7 +1032,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         metadata: page.metadata, savedAt: ownerSavedAt, lastAliveAt: Date.now(),
         codexSleep: {
           threadId, afterSeq, relayUrl: sleepRelayUrl, archiveVersion: page.sleepState.archiveVersion,
-          ownerPid: pid, ownerSavedAt, phase: 'sleeping',
+          ownerPid: pid, ownerSavedAt, trigger, phase: 'sleeping',
         },
       };
       try {
