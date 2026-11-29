@@ -9,7 +9,7 @@ import { serializerCompiler, validatorCompiler, ZodTypeProvider } from 'fastify-
 import { logger } from '@/ui/logger';
 import { Metadata } from '@/api/types';
 import { decodeBase64 } from '@/api/encryption';
-import { TrackedSession, SessionEncryptionData } from './types';
+import type { TrackedSession, SessionEncryptionData, CodexSessionSleepRequest, CodexSessionSleepDecision } from './types';
 import { spawnAgents, type SpawnSessionOptions, type SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
 import type { AutomationCreateBinding } from './automationCreate';
 
@@ -25,6 +25,7 @@ export function startDaemonControlServer({
   requestShutdown,
   onHappySessionWebhook,
   onHappySessionStartupFailed,
+  onCodexSessionSleep,
   getConnectionStatus,
   isMachineVerified,
 }: {
@@ -32,8 +33,9 @@ export function startDaemonControlServer({
   stopSession: (sessionId: string) => boolean;
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   requestShutdown: () => void;
-  onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData, automationCreate?: AutomationCreateBinding) => void | boolean;
+  onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData, automationCreate?: AutomationCreateBinding, wakeAfterSeq?: number) => void | boolean | Promise<void | boolean>;
   onHappySessionStartupFailed?: (pid: number, errorMessage: string) => void;
+  onCodexSessionSleep?: (input: CodexSessionSleepRequest) => Promise<CodexSessionSleepDecision>;
   getConnectionStatus?: () => { machineId: string; cliVersion: string; serverUrl: string; connected: boolean };
   isMachineVerified?: () => boolean;
 }): Promise<{ port: number; stop: () => Promise<void> }> {
@@ -56,6 +58,21 @@ export function startDaemonControlServer({
     }
 
     typed.post('/status', async () => getConnectionStatus?.() ?? { machineId: null, connected: false });
+
+    typed.post('/session-hibernate', {
+      schema: {
+        body: z.object({
+          sessionId: z.string().min(1).max(256),
+          pid: z.number().int().positive(),
+          threadId: z.string().min(1).max(256),
+          afterSeq: z.number().int().positive(),
+          proof: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+        }),
+        response: { 200: z.object({ status: z.enum(['accepted', 'rejected']), reason: z.string().optional() }) },
+      },
+    }, async (request) => onCodexSessionSleep
+      ? onCodexSessionSleep(request.body)
+      : { status: 'rejected' as const, reason: 'Session sleep is unavailable on this daemon' });
 
     typed.post('/session-startup-failed', {
       schema: {
@@ -85,17 +102,19 @@ export function startDaemonControlServer({
             agentStateVersion: z.number(),
           }).optional(),
           automationCreate: automationCreateBindingSchema.optional(),
+          wakeAfterSeq: z.number().int().positive().optional(),
         }),
         response: {
           200: z.object({
             status: z.literal('ok'),
             automationCreate: automationCreateBindingSchema.optional(),
+            wakeAfterSeq: z.number().int().positive().optional(),
           }),
           409: z.object({ error: z.literal('SESSION_REGISTRATION_MISMATCH') }),
         }
       }
     }, async (request, reply) => {
-      const { sessionId, metadata, encryption, automationCreate } = request.body;
+      const { sessionId, metadata, encryption, automationCreate, wakeAfterSeq } = request.body;
 
       logger.debug(`[CONTROL SERVER] Session started: ${sessionId}`);
 
@@ -110,9 +129,15 @@ export function startDaemonControlServer({
         };
       }
 
-      const accepted = automationCreate ? onHappySessionWebhook(sessionId, metadata, encryptionData, automationCreate)
-        : onHappySessionWebhook(sessionId, metadata, encryptionData);
-      if (automationCreate && accepted !== true) return reply.code(409).send({ error: 'SESSION_REGISTRATION_MISMATCH' });
+      if (wakeAfterSeq !== undefined) {
+        if (automationCreate || await onHappySessionWebhook(sessionId, metadata, encryptionData, undefined, wakeAfterSeq) !== true) {
+          return reply.code(409).send({ error: 'SESSION_REGISTRATION_MISMATCH' });
+        }
+        return { status: 'ok' as const, wakeAfterSeq };
+      }
+      const accepted = automationCreate ? await onHappySessionWebhook(sessionId, metadata, encryptionData, automationCreate)
+        : await onHappySessionWebhook(sessionId, metadata, encryptionData);
+      if (accepted === false || (automationCreate && accepted !== true)) return reply.code(409).send({ error: 'SESSION_REGISTRATION_MISMATCH' });
 
       return { status: 'ok' as const, ...(automationCreate ? { automationCreate } : {}) };
     });

@@ -8,7 +8,7 @@
  */
 
 import type { ApiClient } from '@/api/api';
-import type { ApiSessionClient } from '@/api/apiSession';
+import type { ApiSessionClient, SessionClientOptions } from '@/api/apiSession';
 import type { AgentState, Metadata, Session } from '@/api/types';
 import { encodeBase64 } from '@/api/encryption';
 import { configuration } from '@/configuration';
@@ -31,6 +31,7 @@ export interface SetupOfflineReconnectionOptions {
     state: AgentState;
     /** Initial API response (null if server unreachable) */
     response: Session | null;
+    sessionOptions?: SessionClientOptions;
     /**
      * Callback invoked when session is swapped after reconnection.
      * Use this to update the session reference in the calling code.
@@ -78,7 +79,7 @@ export interface SetupOfflineReconnectionResult {
  * ```
  */
 export function setupOfflineReconnection(opts: SetupOfflineReconnectionOptions): SetupOfflineReconnectionResult {
-    const { api, sessionTag, metadata, state, response, onSessionSwap } = opts;
+    const { api, sessionTag, metadata, state, response, sessionOptions, onSessionSwap } = opts;
 
     let session: ApiSessionClient;
     let reconnectionHandle: ReturnType<typeof startOfflineReconnection<ApiSessionClient>> | null = null;
@@ -94,7 +95,7 @@ export function setupOfflineReconnection(opts: SetupOfflineReconnectionOptions):
             onReconnected: async () => {
                 const resp = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
                 if (!resp) throw new Error('Server unavailable');
-                const realSession = api.sessionSyncClient(resp);
+                const realSession = api.sessionSyncClient(resp, sessionOptions);
                 transferOfflineRegistrations(session, realSession);
                 // Notify caller to swap the session reference
                 onSessionSwap(realSession);
@@ -118,7 +119,7 @@ export function setupOfflineReconnection(opts: SetupOfflineReconnectionOptions):
 
         return { session, reconnectionHandle, isOffline: true };
     } else {
-        session = api.sessionSyncClient(response);
+        session = api.sessionSyncClient(response, sessionOptions);
         return { session, reconnectionHandle: null, isOffline: false };
     }
 }

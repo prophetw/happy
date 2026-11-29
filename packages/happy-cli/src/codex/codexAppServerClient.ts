@@ -33,6 +33,7 @@ import type {
     RollbackConversationResponse,
     InjectItemsParams,
     InjectItemsResponse,
+    ThreadGoal,
     ThreadGoalSetParams,
     ThreadGoalSetResponse,
     ThreadGoalClearParams,
@@ -1056,6 +1057,35 @@ export class CodexAppServerClient {
             includeTurns: opts.includeTurns ?? true,
         };
         return await this.request('thread/read', params) as ReadConversationResponse;
+    }
+
+    async readSleepReadyThread(threadId: string): Promise<Thread | null> {
+        const timeoutMs = 5_000;
+        const readIdleThread = async (id: string): Promise<Thread | null> => {
+            const [read, goal, terminals] = await Promise.all([
+                this.request('thread/read', { threadId: id, includeTurns: false }, timeoutMs) as Promise<ReadConversationResponse>,
+                this.request('thread/goal/get', { threadId: id }, timeoutMs) as Promise<{ goal?: ThreadGoal | null }>,
+                this.request('thread/backgroundTerminals/list', { threadId: id }, timeoutMs) as Promise<{ data: unknown[]; nextCursor?: string | null }>,
+            ]);
+            if (read.thread?.id !== id || read.thread.status?.type !== 'idle'
+                || (goal.goal !== null && (goal.goal?.status !== 'complete' || goal.goal.threadId !== id))
+                || !Array.isArray(terminals.data) || terminals.data.length !== 0 || terminals.nextCursor != null) return null;
+            return read.thread;
+        };
+
+        const [thread, loaded] = await Promise.all([
+            readIdleThread(threadId),
+            this.request('thread/loaded/list', {}, timeoutMs) as Promise<{ data: string[]; nextCursor?: string | null }>,
+        ]);
+        if (!thread || thread.forkedFromId || thread.parentThreadId || thread.attachedToThreadId
+            || !Array.isArray(loaded.data) || !loaded.data.includes(threadId) || loaded.nextCursor != null) return null;
+
+        // Child threads can outlive the parent turn, including their terminals.
+        const children = await Promise.all(loaded.data.filter(id => id !== threadId).map(readIdleThread));
+        if (children.some(child => !child)) return null;
+        if (!this.connected || this._threadId !== threadId || this._turnId || this.pendingTurnCompletion
+            || this.pendingInterrupt || this.pendingApprovalCallIds.size > 0 || this.pendingUserInputIds.size > 0) return null;
+        return thread;
     }
 
     async rollbackThread(opts: {

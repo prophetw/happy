@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { inTx, type Tx } from '@/storage/inTx';
 import { archiveSessionAttention, retireAttentionResult, syncAttentionAction } from '@/app/push/sessionAttention';
 import { attentionActionKindSchema, attentionVisibilitySchema } from '@/app/push/sessionAttentionValue';
+import { readSessionArchiveCursor } from '@/app/session/sessionArchiveCursor';
 
 const attentionStateSchema = z.object({
     kind: attentionActionKindSchema.nullable(),
@@ -18,8 +19,16 @@ const attentionStateSchema = z.object({
     visibility: attentionVisibilitySchema,
 });
 
+const wakePresenceSchema = z.object({
+    sid: z.string().min(1),
+    afterSeq: z.number().int().positive(),
+    metadataVersion: z.number().int().nonnegative(),
+});
+
 export function sessionUpdateHandler(userId: string, socket: Socket, connection: ClientConnection) {
     const labels = getMetricsLabelsFromSocket(socket);
+    let scopedSessionEnded = false;
+    const ownsSocketScope = (sid: string) => connection.connectionType === 'session-scoped' && connection.sessionId === sid;
     socket.on('update-metadata', async (data: any, callback: (response: any) => void) => {
         try {
             const { sid, metadata, expectedVersion } = data;
@@ -168,7 +177,8 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             sessionAliveEventsCounter.inc();
 
             // Basic validation
-            if (!data || typeof data.time !== 'number' || !data.sid) {
+            if (!data || typeof data.time !== 'number' || !data.sid
+                || (scopedSessionEnded && ownsSocketScope(data.sid))) {
                 return;
             }
 
@@ -184,7 +194,7 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
 
             // Check session validity using cache
             const isValid = await activityCache.isSessionValid(sid, userId);
-            if (!isValid) {
+            if (!isValid || (scopedSessionEnded && ownsSocketScope(sid))) {
                 return;
             }
 
@@ -212,6 +222,47 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
             }
         } catch (error) {
             log({ module: 'websocket', level: 'error' }, `Error in session-alive: ${error}`);
+        }
+    });
+
+    socket.on('session-wake', async (raw: unknown, acknowledge?: (response: { active: boolean }) => void) => {
+        if (typeof acknowledge !== 'function') return;
+        const wake = wakePresenceSchema.safeParse(raw);
+        if (!wake.success || scopedSessionEnded || !ownsSocketScope(wake.data.sid)) {
+            acknowledge({ active: false });
+            return;
+        }
+        const { sid, afterSeq, metadataVersion } = wake.data;
+        const fence = activityCache.sessionWakeFence(sid);
+        if (fence?.state === 'stopped' && !fence.wakeable) {
+            acknowledge({ active: false });
+            return;
+        }
+        try {
+            const at = Date.now();
+            const activated = await inTx(async tx => {
+                // Read and write under the same serializable transaction as an archive.
+                // The archive cursor stores the session seq visible when the user archived.
+                if (await readSessionArchiveCursor(userId, sid, tx) >= afterSeq) return false;
+                const updated = await tx.session.updateMany({
+                    where: { id: sid, accountId: userId, metadataVersion, seq: { gte: afterSeq } },
+                    data: { active: true, lastActiveAt: new Date(at) },
+                });
+                return updated.count === 1;
+            });
+            if (!activated || scopedSessionEnded || !activityCache.resumeSessionWake(sid, fence, metadataVersion)) {
+                acknowledge({ active: false });
+                return;
+            }
+            eventRouter.emitEphemeral({
+                userId,
+                payload: buildSessionActivityEphemeral(sid, true, at, false),
+                recipientFilter: { type: 'user-scoped-only' },
+            });
+            acknowledge({ active: true });
+        } catch (error) {
+            log({ module: 'websocket', level: 'error' }, `Error in session-wake: ${error}`);
+            acknowledge({ active: false });
         }
     });
 
@@ -280,9 +331,13 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
     socket.on('session-end', async (data: {
         sid: string;
         time: number;
+        sleepMetadataVersion?: number;
     }) => {
         try {
-            const { sid, time } = data;
+            const { sid, time, sleepMetadataVersion } = data;
+            const scoped = ownsSocketScope(sid);
+            if (sleepMetadataVersion !== undefined && (!scoped || !Number.isSafeInteger(sleepMetadataVersion)
+                || sleepMetadataVersion < 0)) return;
             let t = time;
             if (typeof t !== 'number') {
                 return;
@@ -294,24 +349,23 @@ export function sessionUpdateHandler(userId: string, socket: Socket, connection:
                 return;
             }
 
-            // Resolve session
-            const session = await db.session.findUnique({
-                where: { id: sid, accountId: userId }
-            });
-            if (!session) {
-                return;
+            if (scoped) scopedSessionEnded = true;
+            if (sleepMetadataVersion === undefined) {
+                const session = await db.session.findUnique({ where: { id: sid, accountId: userId } });
+                if (!session) return;
+                activityCache.clearSessionUpdates(sid, scoped);
             }
 
-            activityCache.clearSessionUpdates(sid);
-
-            // Update last active at
-            await inTx(async tx => {
-                await tx.session.update({
-                    where: { id: sid },
-                    data: { lastActiveAt: new Date(t), active: false }
+            const stopped = await inTx(async tx => {
+                const updated = await tx.session.updateMany({
+                    where: { id: sid, accountId: userId, ...(sleepMetadataVersion === undefined ? {} : { metadataVersion: sleepMetadataVersion }) },
+                    data: { lastActiveAt: new Date(t), active: false },
                 });
+                if (updated.count !== 1) return false;
                 await archiveSessionAttention(tx, userId, sid, t, true);
+                return true;
             });
+            if (!stopped || (sleepMetadataVersion !== undefined && !activityCache.stopSessionAfterSleep(sid, sleepMetadataVersion))) return;
 
             // Emit session activity update
             const sessionActivity = buildSessionActivityEphemeral(sid, false, t, false);

@@ -41,6 +41,10 @@ export class CodexPermissionHandler extends BasePermissionHandler {
         super(session);
     }
 
+    hasPendingRequests(): boolean {
+        return this.pendingRequests.size > 0;
+    }
+
     protected getLogPrefix(): string {
         return '[Codex]';
     }

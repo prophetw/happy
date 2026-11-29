@@ -28,6 +28,7 @@ import { getRigIdentity, isRigMetadata } from '@/sync/rig';
 import { MOBILE_GLASS_HEADER_HEIGHT } from '@/components/navigation/headerMetrics';
 import { navigateToSession } from '@/hooks/useNavigateToSession';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
+import { isSleepingCodexSession } from '@/sync/sessionArchive';
 
 function formatSandboxMetadata(sandbox: unknown, homeDir?: string): string {
     if (sandbox === null || sandbox === undefined) {
@@ -148,12 +149,16 @@ function SessionInfoContent({ session }: { session: Session }) {
         }
 
         // Try to kill the CLI process; if it's already dead, force-archive via server
-        const killResult = await sessionKill(session.id);
-        if (!killResult.success) {
+        const wasSleepingCodex = isSleepingCodexSession(session.metadata);
+        const killResult = wasSleepingCodex ? undefined : await sessionKill(session.id);
+        if (!killResult?.success) {
             if (session.metadata?.bot) {
-                throw new HappyError(killResult.message || 'Connect to the bot’s machine to archive it.', false);
+                throw new HappyError(killResult?.message || 'Connect to the bot’s machine to archive it.', false);
             }
-            await sessionArchive(session.id);
+            const result = await sessionArchive(session.id, { wasSleepingCodex });
+            if (wasSleepingCodex && !result.success) {
+                throw new HappyError(result.message || t('sessionInfo.failedToArchiveSession'), false);
+            }
         }
         // Leave this screen, then leave the chat behind it — unless the chat was
         // one tab of a checkout, in which case its neighbour takes the tab over

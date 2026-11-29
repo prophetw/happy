@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Metadata } from '@/api/types';
 
-const mocks = vi.hoisted(() => ({ port: 0, startupFailed: vi.fn(), started: vi.fn(), binding: vi.fn() }));
+const mocks = vi.hoisted(() => ({ port: 0, startupFailed: vi.fn(), started: vi.fn(), binding: vi.fn(), sleep: vi.fn() }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn() } }));
 vi.mock('./automationCreate', () => ({ readAutomationCreateBinding: mocks.binding }));
 vi.mock('@/persistence', () => ({
@@ -10,7 +10,7 @@ vi.mock('@/persistence', () => ({
 }));
 
 import { startDaemonControlServer } from './controlServer';
-import { notifyDaemonSessionStarted, notifyDaemonSessionStartupFailed } from './controlClient';
+import { notifyDaemonSessionStarted, notifyDaemonSessionStartupFailed, requestCodexSessionSleep } from './controlClient';
 
 describe('daemon startup notifications over HTTP', () => {
     let server: Awaited<ReturnType<typeof startDaemonControlServer>>;
@@ -29,11 +29,58 @@ describe('daemon startup notifications over HTTP', () => {
             requestShutdown: vi.fn(),
             onHappySessionWebhook: mocks.started,
             onHappySessionStartupFailed: mocks.startupFailed,
+            onCodexSessionSleep: mocks.sleep,
         });
         mocks.port = server.port;
     });
 
     afterEach(async () => { await server.stop(); });
+
+    it('distinguishes an accepted sleep, a refusal and a lost acknowledgment', async () => {
+        const request = { sessionId: 'chat', pid: 1234, threadId: 'original', afterSeq: 17, proof: Buffer.alloc(32, 1).toString('base64') };
+        mocks.sleep.mockResolvedValueOnce({ status: 'accepted' });
+        expect(await requestCodexSessionSleep(request)).toEqual({ status: 'accepted' });
+        expect(mocks.sleep).toHaveBeenCalledWith(request);
+        expect((await requestCodexSessionSleep({ ...request, afterSeq: -1 })).status).toBe('rejected');
+        const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('connection reset'));
+        try {
+            expect((await requestCodexSessionSleep(request)).status).toBe('unknown');
+        } finally {
+            fetch.mockRestore();
+        }
+    });
+
+    it('retries the same checkpoint when the daemon saved it but the response was lost', async () => {
+        const request = { sessionId: 'chat', pid: 1234, threadId: 'original', afterSeq: 17, proof: Buffer.alloc(32, 1).toString('base64') };
+        mocks.sleep.mockResolvedValueOnce({ status: 'accepted' }).mockResolvedValueOnce({ status: 'accepted' });
+        const send = globalThis.fetch;
+        const fetch = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (...args) => {
+            await (await send(...args)).text();
+            throw new Error('response lost');
+        });
+        try {
+            expect(await requestCodexSessionSleep(request)).toEqual({ status: 'accepted' });
+            expect(mocks.sleep.mock.calls).toEqual([[request], [request]]);
+
+            fetch.mockRejectedValueOnce(new Error('response lost'));
+            mocks.sleep.mockResolvedValueOnce({ status: 'rejected' }).mockResolvedValueOnce({ status: 'rejected' });
+            expect((await requestCodexSessionSleep(request)).status).toBe('unknown');
+        } finally {
+            fetch.mockRestore();
+        }
+    });
+
+    it('echoes a wake cursor only after the matching registration is confirmed', async () => {
+        const metadata = { hostPid: 12345, codexThreadId: 'original' } as Metadata;
+        mocks.started.mockReturnValueOnce(true);
+        expect(await notifyDaemonSessionStarted('chat', metadata, undefined, 17)).toEqual({ status: 'ok', wakeAfterSeq: 17 });
+        expect(mocks.started).toHaveBeenCalledWith('chat', metadata, undefined, undefined, 17);
+        const rejected = await fetch(`http://127.0.0.1:${server.port}/session-started`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: 'chat', metadata, wakeAfterSeq: 18 }),
+        });
+        expect(rejected.status).toBe(409);
+    });
 
     it('keeps the owner visible to older CLIs while rejecting session writes until verification', async () => {
         machineVerified = false;

@@ -32,6 +32,7 @@ export async function resumeExistingThread(opts: {
      * internal resume detail out of the conversation. Defaults to `true`.
      */
     announce?: boolean;
+    publishMetadata?: boolean;
     restricted?: boolean;
 }): Promise<{ threadId: string; model: string }> {
     try {
@@ -42,10 +43,16 @@ export async function resumeExistingThread(opts: {
             ...(opts.restricted ? { approvalPolicy: 'never', sandbox: 'read-only' } as const : {}),
         });
 
-        opts.session.updateMetadata((currentMetadata) => ({
-            ...currentMetadata,
-            codexThreadId: resumedThread.threadId,
-        }));
+        if (resumedThread.threadId !== opts.threadId) {
+            throw new Error('Codex returned a different thread');
+        }
+
+        if (opts.publishMetadata !== false) {
+            opts.session.updateMetadata((currentMetadata) => ({
+                ...currentMetadata,
+                codexThreadId: resumedThread.threadId,
+            }));
+        }
         opts.messageBuffer.addMessage(`Resumed thread ${trimIdent(resumedThread.threadId)}`, 'status');
         if (opts.announce !== false) {
             opts.session.sendSessionEvent({

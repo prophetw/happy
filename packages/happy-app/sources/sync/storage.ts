@@ -8,7 +8,7 @@ import type { GitStatusFiles } from "./gitStatusFiles";
 import type { ProjectFilesList } from "./projectFiles";
 import { buildPathProjectGroups, buildProjectGroups, isProjectSession, type ProjectGroupData } from "./projectGroups";
 import { buildTestloopDotsListItem, testloopDotsKind } from './testloopDotsList';
-import { isSessionArchived } from './sessionArchive';
+import { isSessionArchived, isSleepingCodexSession } from './sessionArchive';
 import {
     selectAgentFormCommunication,
     selectPendingCommunications,
@@ -55,9 +55,8 @@ const REALTIME_MODE_DEBOUNCE_MS = 150;
  * Centralized session online state resolver
  * Returns either "online" (string) or a timestamp (number) for last seen
  */
-function resolveSessionOnlineState(session: { active: boolean; activeAt: number }): "online" | number {
-    // Session is online if the active flag is true
-    return session.active ? "online" : session.activeAt;
+function resolveSessionOnlineState(session: Pick<Session, 'active' | 'activeAt' | 'metadata'>): "online" | number {
+    return isSessionActive(session) ? "online" : session.activeAt;
 }
 
 /** Pending Happy Agent composer, including empty text and clears. lastMode is never stored. */
@@ -76,9 +75,8 @@ function persistRigComposerDraft(session: Session): void {
 /**
  * Checks if a session should be shown in the active sessions group
  */
-function isSessionActive(session: { active: boolean; activeAt: number }): boolean {
-    // Use the active flag directly, no timeout checks
-    return session.active;
+function isSessionActive(session: Pick<Session, 'active' | 'metadata'>): boolean {
+    return session.active && !isSleepingCodexSession(session.metadata);
 }
 
 /** For the handful of reads that happen outside a rebuild. */
@@ -189,6 +187,7 @@ function buildSessionRowData(
     machines?: Record<string, Machine>,
     projects: Record<string, Project> = {},
 ): SessionRowData {
+    const active = isSessionActive(session);
     const isOnline = session.presence === "online";
     const state = resolveSessionState({
         agentState: session.agentState,
@@ -233,9 +232,9 @@ function buildSessionRowData(
         attentionKind: session.attentionKind,
         createdAt: session.createdAt,
         lastActivityAt: getSessionActivityAt(session),
-        ...(!session.active && { activeAt: session.activeAt }),
+        ...(!active && { activeAt: session.activeAt }),
         hasDraft: !!session.draft,
-        active: session.active,
+        active,
         archived: isSessionArchived(session, archivingSessionIds),
         machineId,
         machineName: machine?.metadata?.displayName || machine?.metadata?.host || session.metadata?.host || null,

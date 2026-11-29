@@ -8,6 +8,7 @@ import { clearDaemonState, readDaemonState } from '@/persistence';
 import { Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
 import { readAutomationCreateBinding } from './automationCreate';
+import type { CodexSessionSleepDecision, CodexSessionSleepRequest } from './types';
 
 async function daemonPost(path: string, body?: any, timeoutMs?: number): Promise<{ error?: string } | any> {
   const state = await readDaemonState();
@@ -15,7 +16,7 @@ async function daemonPost(path: string, body?: any, timeoutMs?: number): Promise
     const errorMessage = 'No daemon running, no state file found';
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
-      error: errorMessage
+      error: errorMessage, notSent: true
     };
   }
 
@@ -25,7 +26,7 @@ async function daemonPost(path: string, body?: any, timeoutMs?: number): Promise
     const errorMessage = 'Daemon is not running, file is stale';
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
-      error: errorMessage
+      error: errorMessage, notSent: true
     };
   }
 
@@ -43,7 +44,7 @@ async function daemonPost(path: string, body?: any, timeoutMs?: number): Promise
       const errorMessage = `Request failed: ${path}, HTTP ${response.status}`;
       logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
       return {
-        error: errorMessage
+        error: errorMessage, httpStatus: response.status
       };
     }
     
@@ -69,29 +70,55 @@ export async function notifyDaemonSessionStarted(
     seq: number;
     metadataVersion: number;
     agentStateVersion: number;
-  }
+  },
+  wakeAfterSeq?: number
 ): Promise<{ error?: string } | any> {
   // Retry briefly — ensureDaemonRunning already waits for readiness, but we may
   // race a daemon that is mid-restart (version upgrade, crash recovery). Without
   // this, the session's encryption data never reaches the daemon and the mobile
   // app's resume-happy-session RPC fails with "not tracked by this daemon".
   const automationCreate = readAutomationCreateBinding();
-  const payload = { sessionId, metadata, encryption, ...(automationCreate ? { automationCreate } : {}) };
+  const payload = { sessionId, metadata, encryption, ...(automationCreate ? { automationCreate } : {}),
+    ...(wakeAfterSeq === undefined ? {} : { wakeAfterSeq }) };
   const deadline = Date.now() + SESSION_STARTED_RETRY_TIMEOUT_MS;
   let result: { error?: string } | any;
+  let attempts = 0;
 
   while (true) {
+    attempts++;
     result = await daemonPost('/session-started', payload);
     if (!result?.error) {
-      if (!automationCreate || (result?.status === 'ok' && result.automationCreate?.requestID === automationCreate.requestID
-          && result.automationCreate?.launchID === automationCreate.launchID)) return result;
-      result = { error: 'Automation create registration was not acknowledged' };
+      if (wakeAfterSeq !== undefined && (result?.status !== 'ok' || result.wakeAfterSeq !== wakeAfterSeq)) {
+        result = { error: 'The daemon did not acknowledge the Codex wake checkpoint' };
+      } else if (automationCreate && (result?.status !== 'ok' || result.automationCreate?.requestID !== automationCreate.requestID
+          || result.automationCreate?.launchID !== automationCreate.launchID)) {
+        result = { error: 'Automation create registration was not acknowledged' };
+      } else {
+        return result;
+      }
     }
-    if (Date.now() >= deadline) {
+    if (wakeAfterSeq === undefined ? Date.now() >= deadline : attempts >= 3) {
       return result;
     }
     await new Promise(resolve => setTimeout(resolve, SESSION_STARTED_RETRY_INTERVAL_MS));
   }
+}
+
+export async function requestCodexSessionSleep(input: CodexSessionSleepRequest): Promise<
+  CodexSessionSleepDecision | { status: 'unknown'; reason?: string }
+> {
+  let reason: string | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await daemonPost('/session-hibernate', input);
+    if (result?.status === 'accepted') return result;
+    const refused = result?.status === 'rejected' || result?.notSent || [400, 404, 503].includes(result?.httpStatus);
+    reason = result?.reason ?? result?.error ?? 'Unrecognized sleep acknowledgment';
+    if (refused && attempt === 0) return { status: 'rejected', reason };
+    // A reply could be lost after the daemon saved the checkpoint. Retrying
+    // the very same handoff is safe. A later refusal cannot undo that write.
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, SESSION_STARTED_RETRY_INTERVAL_MS));
+  }
+  return { status: 'unknown', reason };
 }
 
 export async function listDaemonSessions(): Promise<any[]> {

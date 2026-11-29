@@ -8,6 +8,7 @@ import { randomKeyNaked } from "@/utils/randomKeyNaked";
 import { allocateUserSeq } from "@/storage/seq";
 import { inTx } from '@/storage/inTx';
 import { archiveSessionAttention } from '@/app/push/sessionAttention';
+import { recordSessionArchive } from '@/app/session/sessionArchiveCursor';
 import { sessionDelete } from "@/app/session/sessionDelete";
 import { activityCache } from "@/app/presence/sessionCache";
 import { sessionAvatar } from '@/app/session/sessionAvatar';
@@ -430,15 +431,24 @@ export function sessionRoutes(app: Fastify) {
         const userId = request.userId;
         const { sessionId } = request.params;
 
+        // Suppression also blocks a sleeping runner's wake. Only the owner
+        // may set it, and pending heartbeats must be dropped before archiving.
+        const owned = await db.session.findUnique({
+            where: { id: sessionId, accountId: userId },
+            select: { id: true },
+        });
+        if (!owned) return reply.code(404).send({ error: 'Session not found' });
         activityCache.clearSessionUpdates(sessionId);
-
         const at = Date.now();
         const result = await inTx(async tx => {
             const updated = await tx.session.updateMany({
                 where: { id: sessionId, accountId: userId },
                 data: { active: false, lastActiveAt: new Date(at) }
             });
-            if (updated.count) await archiveSessionAttention(tx, userId, sessionId, at);
+            if (updated.count) {
+                await archiveSessionAttention(tx, userId, sessionId, at);
+                if (request.headers['x-happy-deactivate-only'] !== '1') await recordSessionArchive(tx, userId, sessionId);
+            }
             return updated;
         });
 
@@ -468,8 +478,6 @@ export function sessionRoutes(app: Fastify) {
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
-
-        activityCache.clearSessionUpdates(sessionId);
 
         const deleted = await sessionDelete({ uid: userId }, sessionId);
 

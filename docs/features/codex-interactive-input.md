@@ -53,4 +53,26 @@ turn-level overrides.
 The CLI advertises `metadata.codexCapabilities` so older CLI sessions do not
 offer an immediate-send button they cannot honor.
 
+## Sleep and continue a background chat
+
+After a turn finishes in an ordinary Codex chat started by the Happy daemon,
+send `/sleep` as a message by itself. Happy checks the native thread, background
+work, pending questions and permissions, queued input and output receipts. A
+successful handoff lets the session runner and its Codex process exit. The
+conversation stays in the list and the working directory stays available.
+
+Send a message in the same chat to continue. The machine's daemon checks Relay
+for new input, opens the original Codex thread in the original directory and
+reads forward from the saved message position. Opening the history alone lets
+the chat stay asleep. Explicitly archiving the chat cancels its pending wake.
+If the new runner dies after taking ownership and Happy cannot tell whether
+Codex processed the message, automatic retries pause. Check the conversation
+before stopping and resuming that session. The message remains in Relay history.
+
+This requires a sleep-capable Happy CLI and Relay, the original machine's
+daemon, and a Codex app-server that can report thread, terminal and goal state.
+If an idle check fails, the chat explains why the runner stayed online. The
+command applies to ordinary background Codex chats. Interactive terminals,
+hosted Dots and managed task sessions have their own lifecycles.
+
 Protocol reference: [Codex App Server](https://learn.chatgpt.com/docs/app-server).

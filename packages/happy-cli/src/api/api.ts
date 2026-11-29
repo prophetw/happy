@@ -480,6 +480,7 @@ export class ApiClient {
         {
           headers: {
             'Authorization': `Bearer ${this.credential.token}`,
+            'X-Happy-Deactivate-Only': '1',
             'X-Happy-Client': `cli-coding-session/${configuration.currentCliVersion}`,
           },
           timeout: 3000,

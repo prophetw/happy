@@ -15,7 +15,7 @@ vi.mock('./sync', () => ({ sync: { encryption: { getSessionEncryption: () => ({
 vi.mock('./storage', () => ({ storage: { getState: () => mocks.state } }));
 vi.mock('./rigComposer', () => ({ rigComposerSetMode: vi.fn() }));
 
-import { sessionArchiveTestloopDot, sessionDelete } from './ops';
+import { sessionArchive, sessionArchiveTestloopDot, sessionDelete } from './ops';
 
 beforeEach(() => {
     mocks.request.mockReset();
@@ -103,5 +103,32 @@ describe('Testloop generic delete last line of defense', () => {
         mocks.state.sessions['dot-session'].metadata.testloopDots = kind === 'dot' ? dotBinding : { schemaVersion: 1, kind, workspaceId };
         await expect(sessionDelete('dot-session')).resolves.toMatchObject({ success: false, message: expect.stringContaining('Dots') });
         expect(mocks.request).not.toHaveBeenCalled();
+    });
+});
+
+describe('sleeping Codex archive', () => {
+    it('sets the Relay archive cursor before persisting the encrypted archived lifecycle', async () => {
+        const metadata = { flavor: 'codex', lifecycleState: 'sleeping', codexThreadId: 'thread', summary: { text: 'Chat title' } };
+        mocks.state.sessions.sleeping = { active: false, metadataVersion: 4, metadata };
+        mocks.emitWithAck.mockResolvedValueOnce({ result: 'version-mismatch', version: 8, metadata: 'latest-encrypted' })
+            .mockResolvedValueOnce({ result: 'success', version: 9, metadata: 'written' });
+        mocks.decryptRaw.mockResolvedValue({ ...metadata, summary: { text: 'Newest title' } });
+
+        await expect(sessionArchive('sleeping')).resolves.toEqual({ success: true });
+
+        expect(mocks.request).toHaveBeenCalledExactlyOnceWith('/v1/sessions/sleeping/archive', { method: 'POST' });
+        expect(mocks.request).toHaveBeenCalledBefore(mocks.emitWithAck);
+        expect(mocks.emitWithAck).toHaveBeenLastCalledWith('update-metadata', {
+            sid: 'sleeping', expectedVersion: 8, metadata: expect.any(String),
+        });
+        expect(mocks.encryptRaw.mock.lastCall?.[0]).toMatchObject({
+            lifecycleState: 'archived', lifecycleStateSince: expect.any(Number), codexThreadId: 'thread',
+            summary: { text: 'Newest title' },
+        });
+    });
+
+    it('preserves the server-only archive for other sessions', async () => {
+        await expect(sessionArchive('dot-session')).resolves.toEqual({ success: true });
+        expect(mocks.emitWithAck).not.toHaveBeenCalled();
     });
 });

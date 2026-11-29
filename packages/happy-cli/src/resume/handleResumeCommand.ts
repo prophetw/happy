@@ -189,7 +189,8 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
         reconnectableSession = await resolveLocalReconnectableSession(parsed.sessionId);
     } catch (error) {
         localError = error;
-        if (error instanceof LocalResumeSessionError && error.code === 'ambiguous') {
+        if (error instanceof LocalResumeSessionError
+            && (error.code === 'ambiguous' || error.code === 'sleeping' || error.code === 'registry_unavailable')) {
             throw error;
         }
     }

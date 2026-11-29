@@ -352,6 +352,7 @@ export const ca: TranslationStructure = {
     session: {
         inputPlaceholder: 'Escriu un missatge...',
         inactiveArchived: 'Aquesta sessió està inactiva.',
+        codexSleeping: 'Aquest xat està en repòs. Envia un missatge per continuar quan l’ordinador estigui en línia.',
         resumeFromTerminal: 'Per reprendre-la des del terminal:',
         newChat: 'Nou xat',
         statusBarContext: 'Context',

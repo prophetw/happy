@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { UserMessage } from '@/api/types';
 
 const mocks = vi.hoisted(() => ({
     createApi: vi.fn(),
@@ -6,6 +10,8 @@ const mocks = vi.hoisted(() => ({
     setupSession: vi.fn(),
     connect: vi.fn(),
     resumeThread: vi.fn(),
+    readSleepReadyThread: vi.fn(),
+    requestSleep: vi.fn(),
     disconnect: vi.fn(),
     notifyStarted: vi.fn(),
     notifyFailed: vi.fn(),
@@ -15,7 +21,7 @@ const mocks = vi.hoisted(() => ({
     eventHandler: null as null | ((event: any) => void),
     session: {
         sessionId: 'happy-resumed',
-        getMetadata: vi.fn(() => null),
+        getMetadata: vi.fn<() => { lifecycleState?: string; codexThreadId?: string; hostPid?: number } | null>(() => null),
         getAgentState: vi.fn(() => ({} as { humanIntervention?: unknown })),
         onUserMessage: vi.fn(),
         onFileEvent: vi.fn(),
@@ -23,6 +29,13 @@ const mocks = vi.hoisted(() => ({
         updateMetadata: vi.fn(),
         suppressNextArchiveSignal: vi.fn(),
         skipExistingMessages: vi.fn(),
+        pauseMessageReception: vi.fn(),
+        activateWakePresence: vi.fn(),
+        resumeMessageReception: vi.fn(),
+        hasPendingAttachments: vi.fn(),
+        drainAttachmentsForUserMessage: vi.fn().mockResolvedValue([]),
+        hasConfirmedOutbox: vi.fn(),
+        confirmSleepCheckpoint: vi.fn(),
         updateAgentState: vi.fn(),
         sendSessionProtocolMessage: vi.fn(),
         sendSessionEvent: vi.fn(),
@@ -33,7 +46,10 @@ const mocks = vi.hoisted(() => ({
     },
 }));
 
-vi.mock('node:child_process', () => ({ execSync: vi.fn(() => 'codex-cli 0.162.1') }));
+vi.mock('node:child_process', async importOriginal => ({
+    ...await importOriginal<typeof import('node:child_process')>(),
+    execSync: vi.fn(() => 'codex-cli 0.172.0'),
+}));
 vi.mock('ink', () => ({ render: vi.fn() }));
 vi.mock('@/ui/ink/CodexDisplay', () => ({ CodexDisplay: () => null }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn() } }));
@@ -43,6 +59,7 @@ vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
 vi.mock('@/daemon/controlClient', () => ({
     notifyDaemonSessionStarted: mocks.notifyStarted,
     notifyDaemonSessionStartupFailed: mocks.notifyFailed,
+    requestCodexSessionSleep: mocks.requestSleep,
 }));
 vi.mock('@/utils/createSessionMetadata', () => ({
     createSessionMetadata: () => ({ metadata: { hostPid: process.pid, flavor: 'codex' }, state: {} }),
@@ -51,12 +68,17 @@ vi.mock('@/utils/setupOfflineReconnection', () => ({
     setupOfflineReconnection: mocks.setupSession,
 }));
 vi.mock('@/utils/serverConnectionErrors', () => ({ connectionState: { setBackend: vi.fn() } }));
-vi.mock('@/utils/MessageQueue2', () => ({
-    MessageQueue2: class {
-        waitForMessagesAndGetAsString = mocks.waitForMessage;
-        size = () => 0;
-    },
-}));
+vi.mock('@/utils/MessageQueue2', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/utils/MessageQueue2')>();
+    return {
+        MessageQueue2: class extends actual.MessageQueue2<unknown> {
+            override waitForMessagesAndGetAsString(signal?: AbortSignal) {
+                if (mocks.waitForMessage.getMockImplementation()) return mocks.waitForMessage(signal);
+                return super.waitForMessagesAndGetAsString(signal);
+            }
+        },
+    };
+});
 vi.mock('@/claude/utils/startHappyServer', () => ({
     startHappyServer: async () => ({ url: 'http://test.invalid', stop: vi.fn() }),
 }));
@@ -65,6 +87,7 @@ vi.mock('./codexAppServerClient', () => ({
     CodexAppServerClient: class {
         connect = mocks.connect;
         resumeThread = mocks.resumeThread;
+        readSleepReadyThread = mocks.readSleepReadyThread;
         disconnect = mocks.disconnect;
         setApprovalHandler = vi.fn();
         threadId = 'native-thread';
@@ -74,7 +97,7 @@ vi.mock('./codexAppServerClient', () => ({
         setUserInputHandler = vi.fn();
     },
 }));
-vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); } }));
+vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); hasPendingRequests = () => false; } }));
 vi.mock('./utils/reasoningProcessor', () => ({ ReasoningProcessor: class { abort = vi.fn(); } }));
 vi.mock('./utils/diffProcessor', () => ({ DiffProcessor: class { reset = vi.fn(); } }));
 vi.mock('./codexSkills', () => ({ discoverCodexSkillCommands: async () => [] }));
@@ -89,6 +112,7 @@ describe('Codex resume startup readiness', () => {
         mocks.session.getAgentState.mockReturnValue({});
         vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', '');
         vi.stubEnv('HAPPY_FORK_CODEX_THREAD_ID', '');
+        vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
         mocks.setupSession.mockReturnValue({ session: mocks.session });
         mocks.createSession.mockResolvedValue({
             id: 'happy-resumed',
@@ -240,5 +264,204 @@ describe('Codex resume startup readiness', () => {
         expect(mocks.session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({
             ev: { t: 'turn-end', status: 'failed', errorCode: 'executionError' },
         }));
+    });
+});
+
+function setupWake() {
+    vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'happy-resumed');
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'legacy');
+    vi.stubEnv('HAPPY_RECONNECT_SEQ', '25');
+    vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', '20');
+    mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'sleeping', codexThreadId: 'native-thread' });
+}
+
+function sendUserMessage(text: string, seq: number) {
+    const message: UserMessage = { role: 'user', content: { type: 'text', text }, seq };
+    mocks.session.onUserMessage.mock.calls[0][0](message);
+}
+
+function completeTurn() {
+    mocks.eventHandler!({ type: 'task_started', turn_id: 'turn-completed' });
+    mocks.eventHandler!({ type: 'task_complete', status: 'completed' });
+    return { aborted: false };
+}
+
+describe('background Codex sleep handoff', () => {
+    let fixtureDirectory: string;
+    beforeEach(async () => {
+        vi.clearAllMocks();
+        vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', '');
+        vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
+        mocks.eventHandler = null;
+        mocks.setupSession.mockReturnValue({ session: mocks.session });
+        mocks.session.getAgentState.mockReturnValue({});
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running' });
+        mocks.session.confirmSleepCheckpoint.mockResolvedValue(true);
+        mocks.session.hasConfirmedOutbox.mockReturnValue(true);
+        mocks.session.hasPendingAttachments.mockReturnValue(false);
+        mocks.createSession.mockResolvedValue({
+            id: 'happy-resumed', encryptionKey: new Uint8Array(32), encryptionVariant: 'legacy',
+            seq: 0, metadataVersion: 0, agentStateVersion: 0,
+        });
+        mocks.createApi.mockResolvedValue({
+            push: () => ({ sendSessionNotification: mocks.notify }),
+            getOrCreateMachine: vi.fn().mockResolvedValue({}),
+            getOrCreateSession: mocks.createSession,
+        });
+        mocks.connect.mockResolvedValue(undefined);
+        mocks.resumeThread.mockResolvedValue({ threadId: 'native-thread', model: 'gpt-6.1-sol' });
+        mocks.disconnect.mockResolvedValue(undefined);
+        mocks.notifyStarted.mockResolvedValue({ status: 'ok' });
+        mocks.requestSleep.mockReset();
+        mocks.session.updateMetadata.mockReset().mockImplementation(async (apply) => {
+            mocks.session.getMetadata.mockReturnValue(apply(mocks.session.getMetadata()));
+        });
+        mocks.session.resumeMessageReception.mockReset();
+        mocks.session.activateWakePresence.mockReset().mockResolvedValue(undefined);
+        mocks.waitForMessage.mockReset();
+        mocks.sendTurn.mockReset().mockImplementation(async () => completeTurn());
+        fixtureDirectory = await mkdtemp(join(tmpdir(), 'happy-codex-sleep-test-'));
+        const path = join(fixtureDirectory, 'history.jsonl');
+        await writeFile(path, '{}');
+        mocks.readSleepReadyThread.mockResolvedValue({ path });
+    });
+
+    afterEach(async () => {
+        vi.unstubAllEnvs();
+        await rm(fixtureDirectory, { recursive: true, force: true });
+    });
+
+    it.each(['accepted', 'unknown'] as const)('stops the old runner on a %s handoff without another turn', async status => {
+        mocks.requestSleep.mockResolvedValue({ status });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Previous turn', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+        sendUserMessage('/sleep', 20);
+        await run;
+
+        expect(mocks.createSession.mock.calls[0][0].metadata.slashCommands).toContain('sleep');
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
+        expect(mocks.session.confirmSleepCheckpoint).toHaveBeenCalledWith(20);
+        expect(mocks.session.pauseMessageReception).toHaveBeenCalledBefore(mocks.requestSleep);
+        expect(mocks.requestSleep).toHaveBeenCalledWith({
+            sessionId: 'happy-resumed', pid: process.pid, threadId: 'native-thread', afterSeq: 20,
+            proof: Buffer.alloc(32).toString('base64'),
+        });
+        expect(mocks.session.resumeMessageReception).not.toHaveBeenCalled();
+        expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
+        expect(mocks.disconnect).toHaveBeenCalledOnce();
+        if (status === 'unknown') {
+            expect(mocks.session.sendSessionEvent).toHaveBeenCalledWith({
+                type: 'message', message: expect.stringContaining('Could not confirm'),
+            });
+        }
+    });
+
+    it('continues consuming input after a definite daemon rejection', async () => {
+        mocks.requestSleep.mockResolvedValue({ status: 'rejected', reason: 'fixture rejection' });
+        mocks.session.resumeMessageReception.mockImplementation(() => sendUserMessage('Next turn', 22));
+        mocks.sendTurn.mockImplementationOnce(async () => completeTurn()).mockImplementationOnce(async () => {
+            mocks.waitForMessage.mockResolvedValue(null);
+            return completeTurn();
+        });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Previous turn', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+        sendUserMessage('/sleep', 20);
+        await run;
+
+        expect(mocks.session.resumeMessageReception).toHaveBeenCalledAfter(mocks.requestSleep);
+        expect(mocks.sendTurn).toHaveBeenCalledTimes(2);
+        expect(mocks.sendTurn.mock.calls[1][0]).toContain('Next turn');
+        expect(mocks.session.sendSessionEvent).toHaveBeenCalledWith({
+            type: 'message', message: expect.stringContaining('fixture rejection'),
+        });
+    });
+
+    it('consumes the command without sending it to Codex when no turn has completed', async () => {
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('/sleep', 1);
+        await vi.waitFor(() => expect(mocks.session.sendSessionEvent).toHaveBeenCalledWith({
+            type: 'message', message: expect.stringContaining('Complete a Codex turn'),
+        }));
+        mocks.sendTurn.mockImplementationOnce(async () => {
+            mocks.waitForMessage.mockResolvedValue(null);
+            return completeTurn();
+        });
+        sendUserMessage('First turn', 2);
+        await run;
+
+        expect(mocks.sendTurn).toHaveBeenCalledTimes(1);
+        expect(mocks.sendTurn.mock.calls[0][0]).toContain('First turn');
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+    });
+
+    it('opens the Relay checkpoint only after resuming the requested native thread and binding the new runner', async () => {
+        setupWake();
+        mocks.waitForMessage.mockResolvedValue(null);
+        let acknowledge!: (value: unknown) => void;
+        mocks.notifyStarted.mockReturnValue(new Promise(resolve => { acknowledge = resolve; }));
+        const run = runCodex({ credentials, startedBy: 'daemon', resumeThreadId: 'native-thread' });
+        await vi.waitFor(() => expect(mocks.notifyStarted).toHaveBeenCalled());
+        expect(mocks.setupSession.mock.calls[0][0].sessionOptions).toMatchObject({
+            initialReceivedSeq: 20, deferMessageReception: true,
+        });
+        expect(mocks.session.skipExistingMessages).not.toHaveBeenCalled();
+        expect(mocks.session.resumeMessageReception).not.toHaveBeenCalled();
+        expect(mocks.session.keepAlive).not.toHaveBeenCalled();
+        expect(mocks.session.activateWakePresence).not.toHaveBeenCalled();
+        expect(mocks.resumeThread).toHaveBeenCalledBefore(mocks.session.updateMetadata);
+        expect(mocks.session.updateMetadata).toHaveBeenCalledBefore(mocks.notifyStarted);
+        expect(mocks.notifyStarted.mock.calls[0][3]).toBe(20);
+        acknowledge({ status: 'ok', wakeAfterSeq: 20 });
+
+        await run;
+        expect(mocks.session.activateWakePresence).toHaveBeenCalledWith(20);
+        expect(mocks.session.activateWakePresence).toHaveBeenCalledBefore(mocks.session.resumeMessageReception);
+        expect(mocks.session.resumeMessageReception).toHaveBeenCalledOnce();
+    });
+
+    it('keeps wake input paused when Relay declines presence activation', async () => {
+        setupWake();
+        mocks.notifyStarted.mockResolvedValue({ status: 'ok', wakeAfterSeq: 20 });
+        mocks.session.activateWakePresence.mockRejectedValue(new Error('Relay declined wake'));
+
+        await expect(runCodex({ credentials, startedBy: 'daemon', resumeThreadId: 'native-thread' }))
+            .rejects.toThrow('Relay declined wake');
+        expect(mocks.session.resumeMessageReception).not.toHaveBeenCalled();
+        expect(mocks.session.keepAlive).not.toHaveBeenCalled();
+    });
+
+    it('clears the daemon wake receipt after the first completed and persisted turn', async () => {
+        setupWake();
+        mocks.notifyStarted.mockResolvedValueOnce({ status: 'ok', wakeAfterSeq: 20 }).mockResolvedValueOnce({ status: 'ok' });
+        mocks.session.resumeMessageReception.mockImplementation(() => sendUserMessage('Wake up', 26));
+        mocks.sendTurn.mockImplementationOnce(async () => {
+            mocks.waitForMessage.mockResolvedValue(null);
+            return completeTurn();
+        });
+
+        await runCodex({ credentials, startedBy: 'daemon', resumeThreadId: 'native-thread' });
+
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
+        expect(mocks.session.confirmSleepCheckpoint).toHaveBeenCalledWith(26);
+        expect(mocks.notifyStarted).toHaveBeenCalledTimes(2);
+        expect(mocks.notifyStarted.mock.calls.map(call => call.length)).toEqual([4, 3]);
+        expect(mocks.session.confirmSleepCheckpoint.mock.invocationCallOrder[0])
+            .toBeLessThan(mocks.notifyStarted.mock.invocationCallOrder[1]);
+    });
+
+    it('never releases the checkpoint if Codex resumes a different thread', async () => {
+        setupWake();
+        mocks.resumeThread.mockResolvedValue({ threadId: 'other-thread', model: 'gpt-6.1-sol' });
+        await expect(runCodex({ credentials, startedBy: 'daemon', resumeThreadId: 'native-thread' }))
+            .rejects.toThrow('Codex returned a different thread');
+        expect(mocks.notifyStarted).not.toHaveBeenCalled();
+        expect(mocks.session.resumeMessageReception).not.toHaveBeenCalled();
+        expect(mocks.sendTurn).not.toHaveBeenCalled();
     });
 });

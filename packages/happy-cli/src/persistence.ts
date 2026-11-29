@@ -7,8 +7,9 @@
 import { withDaemonOwnershipGuard } from './daemon/daemonOwnershipGuard';
 import { FileHandle } from 'node:fs/promises'
 import { readFile, writeFile, mkdir, open, unlink, rename, stat } from 'node:fs/promises'
-import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync, linkSync, statSync, openSync, fstatSync, closeSync } from 'node:fs'
+import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync, linkSync, statSync, openSync, fstatSync, closeSync, fsyncSync } from 'node:fs'
 import { constants } from 'node:fs'
+import { dirname } from 'node:path'
 import os from 'node:os'
 import { configuration } from '@/configuration'
 import * as z from 'zod';
@@ -429,6 +430,22 @@ export async function releaseDaemonLock(lockHandle: FileHandle): Promise<void> {
 
 // ─── Session persistence (survives daemon restarts) ───
 
+const persistedCodexSleepSchema = z.object({
+  threadId: z.string().min(1),
+  afterSeq: z.number().int().positive(),
+  relayUrl: z.string().min(1),
+  archiveVersion: z.number().int().nonnegative(),
+  ownerPid: z.number().int().positive(),
+  ownerSavedAt: z.number().finite().positive(),
+  phase: z.enum(['sleeping', 'ready', 'dispatching', 'confirmed']),
+  dispatchStartedAt: z.number().finite().positive().optional(),
+  dispatchPid: z.number().int().positive().optional(),
+}).refine(sleep => sleep.archiveVersion < sleep.afterSeq
+  && (sleep.phase !== 'dispatching' || sleep.dispatchStartedAt !== undefined)
+  && (sleep.phase !== 'confirmed' || (sleep.dispatchStartedAt !== undefined && sleep.dispatchPid !== undefined)));
+
+export type PersistedCodexSleep = z.infer<typeof persistedCodexSleepSchema>;
+
 export type PersistedSession = {
   encryptionKey: string;
   encryptionVariant: 'legacy' | 'dataKey';
@@ -448,6 +465,8 @@ export type PersistedSession = {
    * expires a session on its 14th birthday no matter how heavily it is used.
    */
   lastAliveAt?: number;
+  /** Explicit owner handoff. Retained independently of the stopped-session cache. */
+  codexSleep?: PersistedCodexSleep;
 };
 
 type SessionsFile = {
@@ -492,30 +511,25 @@ function isSessionProcessRunning(session: PersistedSession, bootTimeMs: number):
   }
 }
 
-export function readPersistedSessions(): Record<string, PersistedSession> {
-  try {
-    if (!existsSync(configuration.sessionsFile)) return {};
-    const data = JSON.parse(readFileSync(configuration.sessionsFile, 'utf-8')) as SessionsFile;
-    if (!data?.sessions || typeof data.sessions !== 'object') return {};
-
-    const now = Date.now();
-    const bootTimeMs = now - os.uptime() * 1000;
-    const sessions: Record<string, PersistedSession> = {};
-    for (const [id, session] of Object.entries(data.sessions)) {
-      // Never drop a session that is still running: its record holds the only
-      // copy of the encryption key, so dropping it makes a live session
-      // permanently unreachable — the daemon can no longer re-adopt it after a
-      // restart, and resume cannot find it either.
-      if (isSessionProcessRunning(session, bootTimeMs)) {
-        sessions[id] = session;
-        continue;
-      }
-      if (now - lastAliveAt(session) < SESSION_MAX_AGE_MS) {
-        sessions[id] = session;
-      }
+function retainedSessions(data: SessionsFile): Record<string, PersistedSession> {
+  const now = Date.now();
+  const bootTimeMs = now - os.uptime() * 1000;
+  const sessions: Record<string, PersistedSession> = {};
+  for (const [id, session] of Object.entries(data.sessions)) {
+    // Retain live credentials and explicit handoffs independently of cache age.
+    if (session.codexSleep || isSessionProcessRunning(session, bootTimeMs) || now - lastAliveAt(session) < SESSION_MAX_AGE_MS) {
+      sessions[id] = session;
     }
-    return sessions;
-  } catch {
+  }
+  return sessions;
+}
+
+export function readPersistedSessions({ strict = false }: { strict?: boolean } = {}): Record<string, PersistedSession> {
+  try {
+    // Never expose objects belonging to the pinned index to callers.
+    return structuredClone(retainedSessions(readSessionIndexIfPresent()));
+  } catch (error) {
+    if (strict) throw error;
     return {};
   }
 }
@@ -543,29 +557,45 @@ function readSessionIndex(): SessionsFile {
       const data = JSON.parse(readFileSync(fd, 'utf-8')) as SessionsFile;
       const after = sessionsFileStamp(fd);
       if (before !== after || after !== sessionsFileStamp() || !data?.sessions || typeof data.sessions !== 'object' || Array.isArray(data.sessions)
-          || Object.values(data.sessions).some(value => value == null)) throw new Error('SESSIONS_FILE_UNAVAILABLE');
+          || Object.values(data.sessions).some(value => value == null || typeof value !== 'object'
+            || (Object.hasOwn(value, 'codexSleep') && !persistedCodexSleepSchema.safeParse(value.codexSleep).success))) {
+        throw new Error('SESSIONS_FILE_UNAVAILABLE');
+      }
       sessionIndex = { file, stamp: after, data };
     }
     return sessionIndex.data;
   } catch (error) {
     sessionIndex = undefined;
+    if (fd !== undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error('SESSIONS_FILE_UNAVAILABLE', { cause: error });
+    }
     throw error;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** Targeted key lookup. The UI/reconnect retention policy is unchanged. */
-export function readPersistedSession(sessionId: string): PersistedSession | undefined {
+function readSessionIndexIfPresent(): SessionsFile {
   try {
-    const { sessions } = readSessionIndex();
+    return readSessionIndex();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: {} };
+    throw error;
+  }
+}
+
+/** Targeted key lookup. The UI/reconnect retention policy is unchanged. */
+export function readPersistedSession(sessionId: string, { strict = false }: { strict?: boolean } = {}): PersistedSession | undefined {
+  try {
+    const { sessions } = readSessionIndexIfPresent();
     if (!Object.hasOwn(sessions, sessionId)) return undefined;
     const session = sessions[sessionId];
     const now = Date.now(), bootTimeMs = now - os.uptime() * 1000;
-    if (!isSessionProcessRunning(session, bootTimeMs) && !(now - lastAliveAt(session) < SESSION_MAX_AGE_MS)) return undefined;
+    if (!session.codexSleep && !isSessionProcessRunning(session, bootTimeMs) && !(now - lastAliveAt(session) < SESSION_MAX_AGE_MS)) return undefined;
     // Do not let callers mutate the next reader's cached key or identity metadata.
     return structuredClone(session);
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return undefined;
   }
 }
@@ -587,9 +617,12 @@ export function readPersistedSessionProcess(sessionId: string): PersistedSession
 
 /** Called before daemon startup filtering and before writes can prune old keys. */
 export function archivePersistedSessionProcesses(): void {
-  if (!existsSync(configuration.sessionsFile)) return;
+  archiveSessionProcesses(readSessionIndexIfPresent());
+}
+
+function archiveSessionProcesses(snapshot: SessionsFile): void {
   const archive = new SessionProcessArchive(configuration.sessionsFile + '.processes');
-  for (const [id, session] of Object.entries(readSessionIndex().sessions)) {
+  for (const [id, session] of Object.entries(snapshot.sessions)) {
     const record = processRecord(session);
     if (record) archive.record(id, record);
   }
@@ -613,21 +646,51 @@ export function markSessionStopped(sessionId: string): void {
   }
 }
 
-function writeSessionsFile(sessions: Record<string, PersistedSession>): void {
+function writeSessionsFile(sessions: Record<string, PersistedSession>, durable: boolean, onPublished: () => void): void {
   const tmpFile = configuration.sessionsFile + '.tmp';
-  writeFileSync(tmpFile, JSON.stringify({ sessions }, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  const fd = openSync(tmpFile, 'w', 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify({ sessions }, null, 2), 'utf-8');
+    if (durable) fsyncSync(fd);
+  } finally { closeSync(fd); }
   renameSync(tmpFile, configuration.sessionsFile);
+  onPublished();
   sessionIndex = undefined;
+  if (durable && process.platform !== 'win32') {
+    const directory = openSync(dirname(configuration.sessionsFile), 'r');
+    try { fsyncSync(directory); } finally { closeSync(directory); }
+  }
+}
+
+function writeSession(sessionId: string, session: PersistedSession, durable = false, onPublished = () => {}): void {
+  const snapshot = readSessionIndexIfPresent();
+  archiveSessionProcesses(snapshot);
+  const existing = durable ? { ...snapshot.sessions } : retainedSessions(snapshot);
+  const record = processRecord(session);
+  if (record) new SessionProcessArchive(configuration.sessionsFile + '.processes').record(sessionId, record);
+  existing[sessionId] = session;
+  // Replacing the registry also replaces every checkpoint in it. A write for
+  // another session must give existing handoffs the same durability.
+  writeSessionsFile(existing, durable || Object.values(existing).some(entry => entry.codexSleep !== undefined), onPublished);
+}
+
+/** Handoff and dispatch require a committed record before the owner can advance. */
+export function persistCodexSleepSession(sessionId: string, session: PersistedSession): void {
+  let published = false;
+  try {
+    writeSession(sessionId, session, true, () => { published = true; });
+  } catch (cause) {
+    // The previous registry is untouched before rename. After rename, a
+    // failed directory fsync leaves an outcome that cannot be acknowledged.
+    throw Object.assign(new Error('Could not persist the Codex sleep handoff.', { cause }), {
+      code: published ? 'CODEX_SLEEP_PUBLISHED_UNCONFIRMED' : 'CODEX_SLEEP_NOT_PUBLISHED',
+    });
+  }
 }
 
 export function persistSession(sessionId: string, session: PersistedSession): void {
   try {
-    archivePersistedSessionProcesses();
-    const existing = readPersistedSessions();
-    const record = processRecord(session);
-    if (record) new SessionProcessArchive(configuration.sessionsFile + '.processes').record(sessionId, record);
-    existing[sessionId] = session;
-    writeSessionsFile(existing);
+    writeSession(sessionId, session);
   } catch (error) {
     logger.debug(`[PERSISTENCE] Failed to persist session ${sessionId}:`, error);
   }

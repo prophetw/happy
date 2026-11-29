@@ -25,6 +25,7 @@ import { rigComposerSetMode } from './rigComposer';
 import type { HappyAgentSpawnTarget } from './happyAgentSpawn';
 import { encodeBase64 } from '@/encryption/base64';
 import { readTestloopDotsMetadata } from './testloopDots';
+import { isSleepingCodexSession } from './sessionArchive';
 
 export type { SessionAgentModesPatch };
 
@@ -940,7 +941,7 @@ async function sessionUpdateAgentModesMetadata(
     throw new Error(`Failed to update session metadata after ${maxRetries} retries due to version conflicts`);
 }
 
-/** Versioned encrypted read-modify-write shared by the Dot metadata mirrors. */
+/** Versioned encrypted read-modify-write for session metadata. */
 async function sessionUpdateMetadata(
     sessionId: string,
     apply: (metadata: Record<string, unknown>) => Record<string, unknown>,
@@ -1381,8 +1382,12 @@ export async function sessionKill(sessionId: string): Promise<SessionKillRespons
  * Archive a session by deactivating it on the server.
  * Use this when the CLI process is already dead and sessionKill can't reach it.
  */
-export async function sessionArchive(sessionId: string): Promise<{ success: boolean; message?: string }> {
-    if (storage.getState().sessions[sessionId]?.metadata?.bot) {
+export async function sessionArchive(
+    sessionId: string,
+    options?: { wasSleepingCodex?: boolean },
+): Promise<{ success: boolean; message?: string }> {
+    const metadata = storage.getState().sessions[sessionId]?.metadata;
+    if (metadata?.bot) {
         return { success: false, message: 'Connect to the bot’s machine to archive it.' };
     }
     try {
@@ -1391,6 +1396,14 @@ export async function sessionArchive(sessionId: string): Promise<{ success: bool
         });
         if (!response.ok) {
             return { success: false, message: `Server error: ${response.status}` };
+        }
+        if (options?.wasSleepingCodex || isSleepingCodexSession(metadata)) {
+            await sessionUpdateMetadata(sessionId, current => ({
+                ...current,
+                lifecycleState: 'archived',
+                lifecycleStateSince: current.lifecycleState === 'archived' && typeof current.lifecycleStateSince === 'number'
+                    ? current.lifecycleStateSince : Date.now(),
+            }));
         }
         return { success: true };
     } catch (error) {

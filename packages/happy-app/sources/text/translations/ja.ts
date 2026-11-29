@@ -353,6 +353,7 @@ export const ja: TranslationStructure = {
     session: {
         inputPlaceholder: 'メッセージを入力...',
         inactiveArchived: 'このセッションは非アクティブです。',
+        codexSleeping: 'このチャットはスリープ中です。メッセージを送ると、元のマシンがオンラインのときに再開します。',
         resumeFromTerminal: 'ターミナルから再開するには:',
         newChat: '新規チャット',
         statusBarContext: 'コンテキスト',

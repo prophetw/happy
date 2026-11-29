@@ -84,6 +84,7 @@ import { sessionAvatarDescriptorSchema, sessionAvatarRevisionSchema, sameSession
 import { releaseSpawnedSession } from './spawnRequestId';
 import { fetchSessionDirectory, type SessionHydrationRecord } from './sessionDirectory';
 import { readTestloopDotsMetadata } from './testloopDots';
+import { isSleepingCodexSession } from './sessionArchive';
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
 
 type V3GetSessionMessagesResponse = {
@@ -2509,7 +2510,15 @@ class Sync {
                 const serverIdPairs = messages.flatMap((message) =>
                     message.localId && userLocalIds.has(message.localId) ? [{ serverId: message.id, localId: message.localId }] : []);
                 if (serverIdPairs.length > 0) {
-                    storage.getState().applyUserMessageServerIds(sessionId, serverIdPairs);
+                    const state = storage.getState();
+                    state.applyUserMessageServerIds(sessionId, serverIdPairs);
+                    const metadata = state.sessions[sessionId]?.metadata;
+                    if (metadata?.machineId && isSleepingCodexSession(metadata)) {
+                        // The message is already durable. A disconnected sender or daemon
+                        // can lose this hint; the daemon also checks its saved checkpoints.
+                        void apiSocket.machineRPC(metadata.machineId, 'wake-sleeping-codex', { sessionId })
+                            .catch(error => log.log(`Sleeping Codex wake hint unavailable: ${error}`));
+                    }
                 }
 
                 // An acknowledgement proves only that our messages were stored.

@@ -91,7 +91,7 @@ describe('Api server error handling', () => {
                 expect.stringContaining('/v1/sessions/stopped-session/archive'),
                 {},
                 expect.objectContaining({
-                    headers: expect.objectContaining({ Authorization: 'Bearer fake-token' }),
+                    headers: expect.objectContaining({ Authorization: 'Bearer fake-token', 'X-Happy-Deactivate-Only': '1' }),
                     timeout: 3000,
                 }),
             );

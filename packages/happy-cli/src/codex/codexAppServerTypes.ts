@@ -122,6 +122,9 @@ export type ThreadTurn = {
 export type Thread = {
     id: ThreadId;
     forkedFromId?: string | null;
+    parentThreadId?: string | null;
+    attachedToThreadId?: string | null;
+    status?: { type: 'notLoaded' | 'idle' | 'systemError' | 'active' };
     path?: string | null;
     cwd?: string;
     turns?: ThreadTurn[];

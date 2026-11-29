@@ -75,7 +75,8 @@ export interface ClientToServerEvents {
     turnStartedAt?: number;
     attentionVisibility?: 'normal' | 'persistent' | 'hidden';
   }) => void
-  'session-end': (data: { sid: string, time: number }) => void,
+  'session-end': (data: { sid: string; time: number; sleepMetadataVersion?: number }) => void,
+  'session-wake': (data: { sid: string; afterSeq: number; metadataVersion: number }, cb: (answer: { active: boolean }) => void) => void,
   'update-metadata': (data: { sid: string, expectedVersion: number, metadata: string }, cb: (answer: {
     result: 'error'
   } | {

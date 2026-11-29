@@ -12,6 +12,7 @@ import { withManagedWorkspaceLaunch } from 'happy-agent/automation';
 const mocks = vi.hoisted(() => ({
   handlers: null as any,
   webhook: null as any,
+  sleep: null as any,
   startupFailed: null as any,
   children: null as any,
   controlServer: undefined as { port: number; stop: () => Promise<void> } | undefined,
@@ -24,7 +25,9 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   spawn: vi.fn(),
   access: vi.fn(),
+  stat: vi.fn(),
   persistSession: vi.fn(),
+  persistCodexSleepSession: vi.fn(),
   lookupSession: vi.fn(),
   deactivateSession: vi.fn(),
   connect: vi.fn(),
@@ -43,7 +46,7 @@ vi.mock('os', async (importOriginal) => {
   const original = await importOriginal<typeof import('os')>();
   return { ...original, default: { ...original, homedir: () => process.env.HAPPY_HOME_DIR! } };
 });
-vi.mock('fs/promises', () => ({ default: { access: mocks.access } }));
+vi.mock('fs/promises', () => ({ default: { access: mocks.access, stat: mocks.stat } }));
 vi.mock('@/ui/logger', () => ({ logger: mocks.logger }));
 vi.mock('@/configuration', () => ({ configuration: { serverUrl: 'http://test.invalid', get happyHomeDir() { return mocks.happyHomeDir; } } }));
 vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ credentials: { token: 'test-token' }, machineId: 'machine-1' }) }));
@@ -72,6 +75,7 @@ vi.mock('@/persistence', () => ({
   readPersistedSessionProcess: (id: string) => { mocks.lookupSession(id); return mocks.persisted[id]; },
   archivePersistedSessionProcesses: vi.fn(),
   persistSession: mocks.persistSession, markSessionStopped: vi.fn(), writeDaemonState: vi.fn(), readDaemonState: vi.fn(),
+  persistCodexSleepSession: mocks.persistCodexSleepSession,
   acquireDaemonLock: async () => ({}), releaseDaemonLock: vi.fn(),
 }));
 vi.mock('./controlClient', () => ({
@@ -80,6 +84,7 @@ vi.mock('./controlClient', () => ({
 }));
 vi.mock('./controlServer', async (importOriginal) => ({ startDaemonControlServer: async (options: any) => {
   mocks.webhook = options.onHappySessionWebhook;
+  mocks.sleep = options.onCodexSessionSleep;
   mocks.startupFailed = options.onHappySessionStartupFailed;
   mocks.children = options.getChildren;
   if (mocks.useRealControl) {
@@ -134,12 +139,14 @@ describe('daemon resume fallback', () => {
     mocks.tmuxAvailable = false;
     mocks.tmuxSpawn.mockResolvedValue({ success: true, pid: 12345, sessionId: 'test-window' });
     mocks.persistSession.mockReset();
-    mocks.access.mockResolvedValue(undefined);
+    mocks.persistCodexSleepSession.mockReset().mockImplementation((id, record) => { mocks.persisted[id] = record; });
+    mocks.access.mockReset().mockResolvedValue(undefined);
+    mocks.stat.mockReset().mockResolvedValue({ isDirectory: () => true });
     // Never register real process handlers, stop daemons, bind ports, or spawn providers.
     vi.spyOn(process, 'on').mockReturnValue(process);
     vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('test exit'); });
     vi.spyOn(process, 'kill').mockReturnValue(true);
-    mocks.get.mockResolvedValue({ data: { sessions: Array.from({ length: 150 }, (_, i) => ({ id: `recent-${i}`, metadata: '' })) } });
+    mocks.get.mockReset().mockResolvedValue({ data: { sessions: Array.from({ length: 150 }, (_, i) => ({ id: `recent-${i}`, metadata: '' })) } });
     mocks.spawn.mockImplementation(() => {
       queueMicrotask(() => mocks.webhook('old-session', { ...metadata, hostPid: 12345 }));
       return { pid: 12345, on: vi.fn() };
@@ -512,6 +519,197 @@ describe('daemon resume fallback', () => {
     mocks.webhook('old-session', codexMetadata, { ...fallback, encryptionKey: dataKey });
     expect(await mocks.handlers.resumeSession('old-session')).toEqual({ type: 'success', sessionId: 'old-session' });
     expect(mocks.spawn.mock.calls.length).toBe(0);
+  });
+
+  const codexOwner = { ...metadata, flavor: 'codex', startedBy: 'daemon', startedFromDaemon: true, hostPid: 12345 };
+  const sleepingCodex = { ...codexOwner, lifecycleState: 'sleeping', codexThreadId: 'thread-old' };
+  const codexEncryption = { ...fallback, encryptionKey: dataKey };
+  const sleepRequest = { sessionId: 'old-session', pid: 12345, threadId: 'thread-old', afterSeq: 12, proof: fallback.encryptionKey };
+  const encrypted = (body: unknown) => encodeBase64(encrypt(dataKey, 'dataKey', body));
+  const message = (seq: number, body: unknown) => ({ seq, content: { t: 'encrypted', c: encrypted(body) } });
+  const userLine = message(14, { role: 'user', content: { type: 'text', text: 'Wake from mobile' } });
+  const sleepLine = message(12, { role: 'user', content: { type: 'text', text: '/sleep' } });
+  const attachment = message(13, { role: 'session', content: { type: 'session', data: {
+    id: 'asset', role: 'user', time: 123, ev: { t: 'file', ref: 'sessions/old-session/attachments/asset.enc', name: 'asset', size: 1 },
+  } } });
+  const ownerPage = (owner = sleepingCodex, messages = [attachment, userLine], archiveVersion = 0) => ({
+    status: 200, data: { messages, hasMore: (messages.at(-1)?.seq ?? 0) < 15, sleepState: {
+      metadata: encrypted(owner), metadataVersion: 15, agentStateVersion: 4, archiveVersion, seq: 15,
+    } },
+  });
+  const acceptSleep = () => {
+    mocks.get.mockResolvedValueOnce(ownerPage(sleepingCodex, [sleepLine]));
+    return mocks.sleep(sleepRequest);
+  };
+
+  async function spawnSleepOwner() {
+    const child = Object.assign(new EventEmitter(), { pid: 12345 });
+    mocks.spawn.mockImplementationOnce(() => {
+      queueMicrotask(() => mocks.webhook('old-session', codexOwner, codexEncryption));
+      return child;
+    });
+    expect(await mocks.handlers.spawnSession({ directory: '/project', agent: 'codex' })).toMatchObject({ type: 'success' });
+    return child;
+  }
+
+  function mockOwnerExited() {
+    vi.mocked(process.kill).mockImplementation(pid => {
+      if (Math.abs(pid) === 12345) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      return true;
+    });
+  }
+
+  it('hands off durably, waits for the detached owner, and acknowledges one wake on the same session/thread', async () => {
+    await boot();
+    const child = await spawnSleepOwner();
+    mocks.get.mockResolvedValue(ownerPage());
+    expect(await mocks.sleep({ ...sleepRequest, proof: encodeBase64(new Uint8Array(32)) })).toMatchObject({ status: 'rejected' });
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(await acceptSleep()).toEqual({ status: 'accepted' });
+    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ ownerPid: 12345, threadId: 'thread-old', phase: 'sleeping', afterSeq: 12 });
+    expect(await mocks.handlers.resumeSession('old-session')).toMatchObject({ type: 'error' });
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+
+    const woken = Object.assign(new EventEmitter(), { pid: 23456 });
+    mocks.spawn.mockImplementationOnce(() => {
+      expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ phase: 'dispatching', afterSeq: 12 });
+      return woken;
+    });
+    mockOwnerExited();
+    child.emit('exit', 0);
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    const manualResume = mocks.handlers.resumeSession('old-session');
+    expect(mocks.spawn).toHaveBeenLastCalledWith(['codex', '--resume', 'thread-old', '--started-by', 'daemon'],
+      expect.objectContaining({ cwd: '/project', env: expect.objectContaining({
+        HAPPY_CODEX_WAKE_AFTER_SEQ: '12', HAPPY_RECONNECT_SESSION_ID: 'old-session',
+      }) }));
+    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ phase: 'dispatching', dispatchPid: 23456 });
+
+    const running = { ...sleepingCodex, lifecycleState: 'running', hostPid: 23456 };
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 13)).toBe(false);
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 12)).toBe(false);
+    mocks.get.mockResolvedValue(ownerPage(running, [userLine]));
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 12)).toBe(false);
+    expect(mocks.persisted['old-session'].codexSleep.phase).toBe('dispatching');
+    mocks.get.mockResolvedValue(ownerPage(running));
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 12)).toBe(true);
+    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ phase: 'confirmed', dispatchPid: 23456, afterSeq: 12 });
+    expect(await manualResume).toEqual({ type: 'success', sessionId: 'old-session' });
+    // The daemon restarted after committing the receipt, before the child
+    // received the response. The same verified child may obtain it again.
+    await boot();
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 13)).toBe(false);
+    expect(await mocks.webhook('old-session', running, codexEncryption, undefined, 12)).toBe(true);
+    expect(await mocks.webhook('old-session', running, codexEncryption)).toBe(true);
+    expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it('continues polling a stopped handoff across a daemon restart without waking for an attachment alone', async () => {
+    vi.useFakeTimers();
+    await boot();
+    await spawnSleepOwner();
+    mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [attachment]));
+    expect(await acceptSleep()).toEqual({ status: 'accepted' });
+    // A later row arriving before its predecessor does not open the handoff.
+    mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [userLine]));
+    mockOwnerExited();
+    mocks.connect.mockImplementationOnce(() => {});
+    const done = expect(startDaemon()).rejects.toThrow('test exit');
+    const woken = Object.assign(new EventEmitter(), { pid: 23456 });
+    mocks.spawn.mockImplementationOnce(() => woken);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.persisted['old-session'].codexSleep.phase).toBe('ready');
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(mocks.deactivateSession).not.toHaveBeenCalled();
+
+    mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [attachment, { ...sleepLine, seq: 14 }]));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [{ ...userLine, seq: 15 }]));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mocks.get).toHaveBeenLastCalledWith(
+      'http://test.invalid/v3/sessions/old-session/messages',
+      expect.objectContaining({ params: { after_seq: 14, include_sleep_state: true, limit: 50 } }),
+    );
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+    expect(mocks.spawn.mock.lastCall?.[1].env.HAPPY_CODEX_WAKE_AFTER_SEQ).toBe('12');
+    await vi.advanceTimersByTimeAsync(SLOW_SPAWN_STARTUP_TIMEOUT_MS);
+    woken.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+    expect(mocks.persisted['old-session'].codexSleep.phase).toBe('dispatching');
+    [...vi.mocked(process.on).mock.calls].reverse().find(([name]) => name === 'SIGTERM')![1]();
+    await vi.advanceTimersByTimeAsync(100);
+    await done;
+  });
+
+  it('requires a real sleep command checkpoint and reports failures during the durable write as unknown', async () => {
+    await boot();
+    await spawnSleepOwner();
+    mocks.get.mockResolvedValueOnce(ownerPage(sleepingCodex, [{ ...userLine, seq: 12 }]));
+    expect(await mocks.sleep(sleepRequest)).toMatchObject({ status: 'rejected' });
+    expect(mocks.persistCodexSleepSession).not.toHaveBeenCalled();
+    mocks.persistCodexSleepSession.mockImplementationOnce(() => { throw new Error('cannot prove commit'); });
+    await expect(acceptSleep()).rejects.toThrow('cannot prove commit');
+  });
+
+  it('retains a published handoff when its directory sync fails', async () => {
+    await boot();
+    const owner = await spawnSleepOwner();
+    const cannotSync = Object.assign(new Error('directory fsync failed'), { code: 'CODEX_SLEEP_PUBLISHED_UNCONFIRMED' });
+    mocks.persistCodexSleepSession.mockImplementationOnce((id, record) => {
+      mocks.persisted[id] = record;
+      throw cannotSync;
+    }).mockImplementationOnce(() => { throw cannotSync; });
+    await expect(acceptSleep()).rejects.toThrow('directory fsync failed');
+    await expect(mocks.sleep(sleepRequest)).rejects.toThrow('directory fsync failed');
+
+    mockOwnerExited();
+    mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [userLine]));
+    expect(await mocks.handlers.resumeSession('old-session')).toMatchObject({
+      type: 'error', errorMessage: expect.stringContaining('could not be verified on Relay'),
+    });
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(mocks.persisted['old-session'].codexSleep.phase).toBe('ready');
+    owner.emit('exit', 0);
+  });
+
+  it('keeps a confirmed wake with uncertain delivery from falling back to resume that skips history', async () => {
+    const savedAt = Date.now();
+    mocks.persisted = { 'old-session': {
+      ...fallback, savedAt, metadata: { ...sleepingCodex, lifecycleState: 'running', hostPid: 23456 },
+      codexSleep: { phase: 'confirmed', ownerPid: 12345, ownerSavedAt: savedAt, dispatchPid: 23456, dispatchStartedAt: savedAt,
+        afterSeq: 12, threadId: 'thread-old', archiveVersion: 0, relayUrl: 'http://test.invalid' },
+    } };
+    vi.mocked(process.kill).mockImplementation(() => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); });
+    await boot();
+    expect(await mocks.handlers.resumeSession('old-session')).toMatchObject({
+      type: 'error', errorMessage: expect.stringContaining('may have processed your queued message'),
+    });
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.handlers.stopSession('old-session')).toBe(true);
+    expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
+  });
+
+  it.each(['archived', 'deleted', 'inaccessible'] as const)('does not wake a %s sleeping session', async outcome => {
+    await boot();
+    const child = await spawnSleepOwner();
+    mocks.get.mockResolvedValue(ownerPage());
+    expect(await acceptSleep()).toEqual({ status: 'accepted' });
+    if (outcome === 'archived') mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [userLine], 12));
+    if (outcome === 'deleted') mocks.get.mockResolvedValue({ status: 404 });
+    if (outcome === 'inaccessible') mocks.access.mockRejectedValueOnce(new Error('EACCES'));
+    mockOwnerExited();
+    child.emit('exit', 0);
+    await vi.waitFor(() => {
+      if (outcome === 'inaccessible') expect(mocks.access).toHaveBeenCalledTimes(1);
+      else expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
+    });
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(mocks.persisted['old-session'].codexSleep?.phase).toBe(outcome === 'inaccessible' ? 'ready' : undefined);
   });
 
   it('coalesces concurrent resumes into one owner before its webhook', async () => {

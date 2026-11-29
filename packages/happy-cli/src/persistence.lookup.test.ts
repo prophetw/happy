@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, fstatSync, fsyncSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { archivePersistedSessionProcesses, markSessionStopped, persistSession, readPersistedSession, readPersistedSessionProcess, readPersistedSessions, type PersistedSession } from './persistence';
+import { archivePersistedSessionProcesses, markSessionStopped, persistCodexSleepSession, persistSession, readPersistedSession, readPersistedSessionProcess, readPersistedSessions, type PersistedSession } from './persistence';
 import { observePersistedProcess } from './daemon/automationControl';
 
 const config = vi.hoisted(() => ({ sessionsFile: '', logsDir: '/tmp', isDaemonProcess: false }));
@@ -10,7 +10,7 @@ const clock = vi.hoisted(() => ({ uptime: vi.fn(() => 365 * 24 * 60 * 60) }));
 vi.mock('@/configuration', () => ({ configuration: config }));
 vi.mock('node:fs', async original => {
     const actual = await original<typeof import('node:fs')>();
-    return { ...actual, readFileSync: vi.fn(actual.readFileSync), statSync: vi.fn(actual.statSync) };
+    return { ...actual, fsyncSync: vi.fn(actual.fsyncSync), readFileSync: vi.fn(actual.readFileSync), statSync: vi.fn(actual.statSync) };
 });
 vi.mock('node:os', async original => {
     const actual = await original<typeof import('node:os')>();
@@ -166,3 +166,62 @@ it('does not resolve inherited property names or salvage a globally corrupt regi
     write({ s1: record() }); expect(readPersistedSession('toString')).toBeUndefined();
     write({ s1: record(), broken: null }); expect(readPersistedSession('s1')).toBeUndefined();
 });
+
+it('durably retains a sleep checkpoint independently of ordinary stale sessions', () => {
+    const old = record({ savedAt: Date.now() - 60 * DAY });
+    write({ expired: old });
+    const sleeping = { ...old, codexSleep: {
+        phase: 'ready' as const, threadId: 'thread', afterSeq: 10, relayUrl: 'http://relay.test',
+        ownerPid: 12345, ownerSavedAt: old.savedAt, archiveVersion: 0,
+    } };
+    persistCodexSleepSession('sleeping', sleeping);
+    expect(statSync(config.sessionsFile).mode & 0o777).toBe(0o600);
+    persistSession('new-session', record());
+    expect(readPersistedSessions()).not.toHaveProperty('expired');
+    expect(readPersistedSession('sleeping')).toEqual(sleeping);
+    persistCodexSleepSession('sleeping', { ...sleeping, codexSleep: undefined });
+    expect(readPersistedSession('sleeping')).toBeUndefined();
+});
+
+function readySleepRecord(): PersistedSession {
+    return record({ codexSleep: {
+        phase: 'ready', threadId: 'thread', afterSeq: 10, relayUrl: 'http://relay.test',
+        ownerPid: 12345, ownerSavedAt: Date.now(), archiveVersion: 0,
+    } });
+}
+
+it.skipIf(process.platform === 'win32')('distinguishes a pre-rename failure from an unconfirmed directory sync after rename', async () => {
+    write({ 'other-session': record() });
+    const initial = readFileSync(config.sessionsFile, 'utf8');
+    const sleeping = readySleepRecord();
+    vi.mocked(fsyncSync).mockImplementationOnce(() => { throw new Error('file sync failed'); });
+    expect(() => persistCodexSleepSession('sleep', sleeping)).toThrow(expect.objectContaining({ code: 'CODEX_SLEEP_NOT_PUBLISHED' }));
+    expect(readFileSync(config.sessionsFile, 'utf8')).toBe(initial);
+
+    const { fsyncSync: sync } = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(fsyncSync).mockImplementation(fd => {
+        if (fstatSync(fd).isDirectory()) throw new Error('directory sync failed');
+        sync(fd);
+    });
+    try {
+        expect(() => persistCodexSleepSession('sleep', sleeping)).toThrow(expect.objectContaining({ code: 'CODEX_SLEEP_PUBLISHED_UNCONFIRMED' }));
+        expect(readPersistedSession('sleep', { strict: true })).toEqual(sleeping);
+    } finally {
+        vi.mocked(fsyncSync).mockImplementation(sync);
+    }
+    vi.mocked(fsyncSync).mockClear();
+    persistSession('unrelated', record());
+    expect(fsyncSync).toHaveBeenCalledTimes(2);
+    expect(readPersistedSession('sleep', { strict: true })).toEqual(sleeping);
+});
+
+it.each(['{broken', JSON.stringify({ sessions: { sleep: { ...readySleepRecord(), codexSleep: { phase: 'ready' } } } })])(
+    'fails closed on a damaged registry or malformed sleep claim', bytes => {
+        writeFileSync(config.sessionsFile, bytes);
+        expect(() => readPersistedSessions({ strict: true })).toThrow();
+        expect(() => readPersistedSession('sleep', { strict: true })).toThrow();
+        expect(() => persistCodexSleepSession('other', record())).toThrow(expect.objectContaining({ code: 'CODEX_SLEEP_NOT_PUBLISHED' }));
+        persistSession('other', record());
+        expect(readFileSync(config.sessionsFile, 'utf8')).toBe(bytes);
+    },
+);

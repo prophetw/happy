@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { rigMetadataFixture } from './__testdata__/rigMetadata';
+import { buildFlatSessionRows } from '@/utils/flatSessionList';
 
 // The real store; only native storage, the socket and encryption are replaced.
 vi.mock('react-native', () => ({ Platform: { OS: 'ios' }, AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } }));
@@ -94,5 +95,44 @@ describe('archiving a chat before the machine has answered', () => {
 
         expect(storage.getState().archivingSessionIds.has('a')).toBe(false);
         expect(archived()).toEqual(['a']);
+    });
+});
+
+describe('sleeping Codex in the default session list', () => {
+    it('keeps the original chat in the project and flat lists while treating it as offline', () => {
+        const codexMetadata = MetadataSchema.parse({
+            flavor: 'codex', startedBy: 'daemon', startedFromDaemon: true, host: 'host', path: '/work/chat',
+            lifecycleState: 'sleeping',
+        });
+        storage.getState().applySessions([
+            session('sleeping', { active: true, metadata: codexMetadata }),
+            session('ended', { active: false, metadata: { ...codexMetadata, lifecycleState: 'running' } }),
+            session('other-provider', { active: false, metadata: { ...codexMetadata, flavor: 'claude' } }),
+            session('side-chat', { active: false, metadata: { ...codexMetadata, isSideChat: true } }),
+        ]);
+
+        const list = rows();
+        const project = list.find(item => item.type === 'project' && item.source === 'happy');
+        expect(project?.type === 'project' && project.project).toMatchObject({ sessionCount: 1, activeCount: 0 });
+        const flat = buildFlatSessionRows(list, { sortByActivity: true });
+        expect(flat.find(row => row.session.id === 'sleeping')?.session).toMatchObject({
+            id: 'sleeping', active: false, archived: false, state: 'disconnected',
+        });
+        expect(archived()).toEqual(expect.arrayContaining(['ended', 'other-provider']));
+        expect(archived()).not.toContain('sleeping');
+
+        storage.getState().applySessions([
+            session('sleeping', { active: false, seq: 2, updatedAt: 2, metadataVersion: 2, metadata: codexMetadata }),
+        ]);
+        expect(buildFlatSessionRows(rows(), { sortByActivity: true }).some(row => row.session.id === 'sleeping')).toBe(true);
+
+        storage.getState().markArchiving('sleeping');
+        expect(buildFlatSessionRows(rows(), { sortByActivity: true }).some(row => row.session.id === 'sleeping')).toBe(false);
+        storage.getState().applySessions([
+            session('sleeping', { active: false, seq: 3, updatedAt: 3, metadataVersion: 3,
+                metadata: { ...codexMetadata, lifecycleState: 'archived' } }),
+        ]);
+        expect(storage.getState().archivingSessionIds.has('sleeping')).toBe(false);
+        expect(archived()).toContain('sleeping');
     });
 });

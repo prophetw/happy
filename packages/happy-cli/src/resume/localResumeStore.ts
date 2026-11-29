@@ -18,7 +18,7 @@ type PersistedSessionRecord = PersistedSession & {
 export class LocalResumeSessionError extends Error {
     constructor(
         message: string,
-        public readonly code: 'not_found' | 'ambiguous' | 'unavailable',
+        public readonly code: 'not_found' | 'ambiguous' | 'unavailable' | 'sleeping' | 'registry_unavailable',
     ) {
         super(message);
         this.name = 'LocalResumeSessionError';
@@ -79,7 +79,13 @@ async function fetchServerMetadata(
 }
 
 export async function resolveLocalReconnectableSession(sessionId: string): Promise<ReconnectableHappySession> {
-    const records = Object.entries(readPersistedSessions()).map(([id, session]) => ({
+    let sessions: Record<string, PersistedSession>;
+    try {
+        sessions = readPersistedSessions({ strict: true });
+    } catch {
+        throw new LocalResumeSessionError('Could not read the local Happy session registry safely.', 'registry_unavailable');
+    }
+    const records = Object.entries(sessions).map(([id, session]) => ({
         id,
         ...session,
     }));
@@ -99,6 +105,13 @@ export async function resolveLocalReconnectableSession(sessionId: string): Promi
         throw new LocalResumeSessionError(
             `${message}. Only sessions stored in ${configuration.sessionsFile} can be resumed without legacy account credentials.`,
             message.startsWith('Ambiguous') ? 'ambiguous' : 'not_found',
+        );
+    }
+
+    if (matched.codexSleep) {
+        throw new LocalResumeSessionError(
+            'This Codex session has a pending daemon handoff. Resume it from its Happy conversation.',
+            'sleeping',
         );
     }
 

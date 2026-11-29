@@ -306,6 +306,89 @@ describe('ApiSessionClient v3 messages API migration', () => {
         }
     });
 
+    it('holds socket and catch-up delivery until a waking runner releases its checkpoint', async () => {
+        vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', session.id);
+        vi.stubEnv('HAPPY_RECONNECT_AFTER_SEQ', '45');
+        const client = new ApiSessionClient('fake-token', session, undefined, {
+            initialReceivedSeq: 40, deferMessageReception: true,
+        });
+        const onUserMessage = vi.fn();
+        const update = createNewMessageUpdate(41, encryptContent(session, {
+            role: 'user', content: { type: 'text', text: 'wake input' },
+        }));
+        mockAxiosGet.mockResolvedValue({ data: { messages: [(update.body as any).message], hasMore: false } });
+        client.onUserMessage(onUserMessage);
+        try {
+            emitSocketEvent('connect');
+            emitSocketEvent('update', update);
+            expect(mockAxiosGet).not.toHaveBeenCalled();
+            expect(onUserMessage).not.toHaveBeenCalled();
+
+            client.resumeMessageReception();
+            await waitForCheck(() => expect(onUserMessage).toHaveBeenCalledOnce());
+            expect(mockAxiosGet.mock.calls[0][1].params.after_seq).toBe(40);
+            expect(onUserMessage).toHaveBeenCalledWith(expect.objectContaining({ seq: 41 }));
+
+            emitSocketEvent('update', update);
+            await waitForCheck(() => expect(mockAxiosGet).toHaveBeenCalledTimes(2));
+            expect(onUserMessage).toHaveBeenCalledOnce();
+        } finally {
+            await client.close();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('retries from the wake checkpoint through a gap and an unreadable row before routing later input', async () => {
+        const client = new ApiSessionClient('fake-token', session, undefined, {
+            initialReceivedSeq: 40, deferMessageReception: true,
+        });
+        const row = (seq: number) => ({
+            id: String(seq), seq, localId: null, content: { t: 'encrypted', c: encryptContent(session, {
+                role: 'user', content: { type: 'text', text: String(seq) },
+            }) },
+        });
+        const later = row(42);
+        const first = row(41);
+        const unreadable = { ...first, content: { t: 'encrypted', c: 'invalid' } };
+        mockAxiosGet.mockResolvedValueOnce({ data: { messages: [later], hasMore: false } })
+            .mockResolvedValueOnce({ data: { messages: [unreadable, later], hasMore: false } })
+            .mockResolvedValueOnce({ data: { messages: [first, later], hasMore: false } });
+        const onUserMessage = vi.fn();
+        client.onUserMessage(onUserMessage);
+        try {
+            client.resumeMessageReception();
+            await waitForCheck(() => expect(onUserMessage).toHaveBeenCalledTimes(2));
+            expect(mockAxiosGet.mock.calls.map(([, options]) => options.params.after_seq)).toEqual([40, 40, 40]);
+            expect(onUserMessage.mock.calls.map(([message]) => message.seq)).toEqual([41, 42]);
+        } finally { await client.close(); }
+    });
+
+    it('requires a committed receipt for each output before confirming a sleep checkpoint', async () => {
+        const client = new ApiSessionClient('fake-token', session, undefined, { requireOutboxReceipts: true });
+        const deadline = new AbortController();
+        vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+        let acknowledge!: (value: unknown) => void;
+        mockAxiosPost.mockResolvedValueOnce({ data: { messages: [] } })
+            .mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+        mockAxiosGet.mockResolvedValue({ data: { messages: [], hasMore: false } });
+        try {
+            client.sendSessionEvent({ type: 'ready' });
+            const unconfirmed = client.confirmSleepCheckpoint(40);
+            await waitForCheck(() => expect(mockAxiosPost).toHaveBeenCalledTimes(2));
+            deadline.abort();
+            expect(await unconfirmed).toBe(false);
+            expect(mockAxiosGet).not.toHaveBeenCalled();
+            const { localId } = mockAxiosPost.mock.calls[0][1].messages[0];
+            expect(mockAxiosPost.mock.calls[1][1].messages[0].localId).toBe(localId);
+
+            acknowledge({ data: { messages: [{ id: 'committed', seq: 41, localId }] } });
+            expect(await client.confirmSleepCheckpoint(40)).toBe(true);
+            expect(mockAxiosGet.mock.calls[0][1].params.after_seq).toBe(40);
+        } finally {
+            await client.close();
+        }
+    });
+
     it('uses the shared outbox with stable identities, encrypted readback and independent receive cursor', async () => {
         const envelope = { id: 'native-item', time: 1000, role: 'agent', turn: 'turn', ev: { t: 'text', text: 'reply' } } as const;
         const client = new ApiSessionClient('fake-token', session);

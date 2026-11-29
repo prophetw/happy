@@ -369,6 +369,7 @@ export const pl: TranslationStructure = {
     session: {
         inputPlaceholder: 'Wpisz wiadomość...',
         inactiveArchived: 'Ta sesja jest nieaktywna.',
+        codexSleeping: 'Ten czat jest uśpiony. Wyślij wiadomość, aby kontynuować, gdy komputer będzie online.',
         resumeFromTerminal: 'Aby wznowić ją z terminala:',
         newChat: 'Nowy czat',
         statusBarContext: 'Kontekst',

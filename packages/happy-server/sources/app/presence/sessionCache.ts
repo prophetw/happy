@@ -17,12 +17,16 @@ interface MachineCacheEntry {
     active: boolean;
 }
 
+type SessionPresenceFence = { expiresAt: number } & (
+    | { state: 'stopped'; wakeable: boolean; metadataVersion?: number }
+    | { state: 'awake'; metadataVersion: number }
+);
+
 class ActivityCache {
     private sessionCache = new Map<string, SessionCacheEntry>();
     private machineCache = new Map<string, MachineCacheEntry>();
-    // Sessions that were just stopped, archived or deleted, mapped to the time their
-    // heartbeat suppression expires
-    private stoppedSessions = new Map<string, number>();
+    // Suppress stopped heartbeats and remember recent wakes until delayed exits expire.
+    private sessionPresenceFences = new Map<string, SessionPresenceFence>();
     private batchTimer: ReturnType<typeof setInterval> | null = null;
     
     // Cache TTL (30 seconds)
@@ -178,29 +182,56 @@ class ActivityCache {
      * stale activity (or updates an already deleted row). Suppression expires by itself
      * after STOPPED_TTL and is lifted early by resumeSessionUpdates.
      */
-    clearSessionUpdates(sessionId: string): void {
+    clearSessionUpdates(sessionId: string, wakeable = false): void {
+        const previous = this.sessionWakeFence(sessionId);
         this.sessionCache.delete(sessionId);
-        this.stoppedSessions.set(sessionId, Date.now() + this.STOPPED_TTL);
+        this.sessionPresenceFences.set(sessionId, {
+            state: 'stopped',
+            expiresAt: Date.now() + this.STOPPED_TTL,
+            wakeable: wakeable && !(previous?.state === 'stopped' && !previous.wakeable),
+        });
+    }
+
+    sessionWakeFence(sessionId: string, now = Date.now()): SessionPresenceFence | undefined {
+        const fence = this.sessionPresenceFences.get(sessionId);
+        if (fence && fence.expiresAt <= now) {
+            this.sessionPresenceFences.delete(sessionId);
+            return undefined;
+        }
+        return fence;
+    }
+
+    resumeSessionWake(sessionId: string, expected: SessionPresenceFence | undefined, metadataVersion: number): boolean {
+        const current = this.sessionWakeFence(sessionId);
+        if (current?.state === 'awake' && current.metadataVersion > metadataVersion) return false;
+        if (current?.state === 'stopped' && !current.wakeable) return false;
+        // A valid exit may have committed while the wake transaction was in flight.
+        if (current !== expected && !(current?.state === 'stopped'
+            && current.metadataVersion !== undefined && current.metadataVersion < metadataVersion)) return false;
+        this.sessionPresenceFences.set(sessionId, { state: 'awake', metadataVersion, expiresAt: Date.now() + this.STOPPED_TTL });
+        return true;
+    }
+
+    stopSessionAfterSleep(sessionId: string, metadataVersion: number): boolean {
+        const current = this.sessionWakeFence(sessionId);
+        if (current?.state === 'awake' && current.metadataVersion >= metadataVersion) return false;
+        if (current?.state === 'stopped' && (!current.wakeable || (current.metadataVersion ?? -1) > metadataVersion)) return false;
+        this.sessionCache.delete(sessionId);
+        this.sessionPresenceFences.set(sessionId, {
+            state: 'stopped', wakeable: true, metadataVersion, expiresAt: Date.now() + this.STOPPED_TTL,
+        });
+        return true;
     }
 
     /**
-     * Accept heartbeats again for a session that is legitimately starting back up,
-     * so a restarted session goes active without waiting out the suppression window.
+     * Accept heartbeats again when the existing session is explicitly restarted.
      */
     resumeSessionUpdates(sessionId: string): void {
-        this.stoppedSessions.delete(sessionId);
+        this.sessionPresenceFences.delete(sessionId);
     }
 
     private isSessionStopped(sessionId: string, now: number): boolean {
-        const stoppedUntil = this.stoppedSessions.get(sessionId);
-        if (stoppedUntil === undefined) {
-            return false;
-        }
-        if (stoppedUntil <= now) {
-            this.stoppedSessions.delete(sessionId);
-            return false;
-        }
-        return true;
+        return this.sessionWakeFence(sessionId, now)?.state === 'stopped';
     }
 
     queueMachineUpdate(machineId: string, timestamp: number): boolean {
@@ -303,9 +334,9 @@ class ActivityCache {
             }
         }
 
-        for (const [sessionId, stoppedUntil] of this.stoppedSessions.entries()) {
-            if (stoppedUntil <= now) {
-                this.stoppedSessions.delete(sessionId);
+        for (const [sessionId, fence] of this.sessionPresenceFences.entries()) {
+            if (fence.expiresAt <= now) {
+                this.sessionPresenceFences.delete(sessionId);
             }
         }
     }

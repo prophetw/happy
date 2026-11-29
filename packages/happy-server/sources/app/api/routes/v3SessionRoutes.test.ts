@@ -7,6 +7,9 @@ type SessionRecord = {
     id: string;
     accountId: string;
     seq: number;
+    metadata?: string;
+    metadataVersion?: number;
+    agentStateVersion?: number;
 };
 
 type MessageRecord = {
@@ -47,7 +50,8 @@ const {
         state.sessions.push({
             id: input.id,
             accountId: input.accountId,
-            seq: input.seq ?? 0
+            seq: input.seq ?? 0,
+            metadata: input.metadata, metadataVersion: input.metadataVersion, agentStateVersion: input.agentStateVersion,
         });
         if (!state.accountSeqById.has(input.accountId)) {
             state.accountSeqById.set(input.accountId, 0);
@@ -183,6 +187,7 @@ const {
     };
 
     const dbMock = {
+        userKVStore: { findUnique: vi.fn(async () => ({ version: 6 })) },
         session: {
             findFirst: sessionFindFirst,
             update: sessionUpdate
@@ -279,6 +284,22 @@ describe("v3SessionRoutes", () => {
         if (app) {
             await app.close();
         }
+    });
+
+    it("returns the sleep and archive cursors only for the owning account and on request", async () => {
+        seedSession({ id: "chat", accountId: "owner", seq: 15, metadata: "ciphertext", metadataVersion: 3, agentStateVersion: 2 });
+        app = await createApp();
+        const url = "/v3/sessions/chat/messages?after_seq=15";
+        const plain = await app.inject({ method: "GET", url, headers: { "x-user-id": "owner" } });
+        expect(plain.json()).toEqual({ messages: [], hasMore: false });
+        const options = { method: "GET" as const, url: url + "&include_sleep_state=true" };
+        const denied = await app.inject({ ...options, headers: { "x-user-id": "another" } });
+        expect(denied.statusCode).toBe(404);
+        expect(dbMock.userKVStore.findUnique).not.toHaveBeenCalled();
+        const allowed = await app.inject({ ...options, headers: { "x-user-id": "owner" } });
+        expect(allowed.json().sleepState).toEqual({
+            seq: 15, metadata: "ciphertext", metadataVersion: 3, agentStateVersion: 2, archiveVersion: 6,
+        });
     });
 
     it("reads messages in seq order from the beginning", async () => {

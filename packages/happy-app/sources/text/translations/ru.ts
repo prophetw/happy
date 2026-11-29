@@ -493,6 +493,7 @@ export const ru: TranslationStructure = {
     session: {
         inputPlaceholder: 'Введите сообщение...',
         inactiveArchived: 'Эта сессия неактивна.',
+        codexSleeping: 'Этот чат в спящем режиме. Отправьте сообщение, и работа продолжится, когда компьютер будет в сети.',
         resumeFromTerminal: 'Чтобы возобновить её из терминала:',
         newChat: 'Новый чат',
         statusBarContext: 'Контекст',

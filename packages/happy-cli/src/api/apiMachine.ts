@@ -135,6 +135,7 @@ export type ResumeSessionOptions = { model?: string; permissionMode?: string; fa
 
 type MachineRpcHandlers = {
     automationControl?: (input: unknown) => Promise<unknown>;
+    wakeSleepingCodex?: (sessionId: string) => void;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: ResumeSessionOptions) => Promise<SpawnSessionResult>;
     stopSession: (sessionId: string) => boolean;
@@ -222,12 +223,17 @@ export class ApiMachineClient {
 
     setRPCHandlers({
         automationControl,
+        wakeSleepingCodex,
         spawnSession,
         resumeSession,
         stopSession,
         requestShutdown
     }: MachineRpcHandlers) {
         if (automationControl) this.rpcHandlerManager.registerHandler('automation-control', automationControl);
+        if (wakeSleepingCodex) this.rpcHandlerManager.registerHandler('wake-sleeping-codex', params => {
+            wakeSleepingCodex(requireNonEmptyString(params?.sessionId, 'sessionId'));
+            return { received: true };
+        });
         this.resumeSessionHandler = resumeSession ?? null;
 
         // Register spawn session handler

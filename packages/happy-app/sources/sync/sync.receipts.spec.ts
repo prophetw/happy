@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
 import { createReducer, reducer, registerUserMessageServerIds } from './reducer/reducer';
+import { isSleepingCodexSession } from './sessionArchive';
 import { messageSortKey } from './typesMessage';
 import { normalizeRawMessage, type NormalizedMessage } from './typesRaw';
 
@@ -21,7 +23,7 @@ function source(name: string) {
     return ts.createSourceFile(name, readFileSync(new URL(name, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
 }
 
-function transport(state: ReturnType<typeof createReducer>) {
+function transport(state: ReturnType<typeof createReducer>, sleeping = false) {
     const parsed = source('./sync.ts');
     const klass = parsed.statements.find((node): node is ts.ClassDeclaration =>
         ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
@@ -30,6 +32,10 @@ function transport(state: ReturnType<typeof createReducer>) {
         .filter((member) => member.name && names.includes(member.name.getText(parsed)))
         .map((member) => member.getText(parsed)).join('\n');
     expect(methods).toContain('flushOutbox');
+    const batchHelpers = parsed.statements.filter(node =>
+        (ts.isFunctionDeclaration(node) && node.name?.text === 'messageRequestRowBytes')
+        || (ts.isVariableStatement(node) && node.declarationList.declarations[0]?.name.getText(parsed) === 'MESSAGE_BATCH_WRAPPER_BYTES')
+    ).map(node => node.getText(parsed)).join('\n');
 
     const receipt = {
         id: 'wire-receipt', localId: 'rig:receipt', seq: 11, createdAt: 3000,
@@ -47,6 +53,7 @@ function transport(state: ReturnType<typeof createReducer>) {
     };
     const requests: string[] = [];
     const apiSocket = {
+        machineRPC: vi.fn().mockResolvedValue({}),
         request: async (url: string, options?: { method: string; body: string }) => {
             requests.push(url);
             if (options?.method === 'POST') {
@@ -60,12 +67,21 @@ function transport(state: ReturnType<typeof createReducer>) {
         },
     };
     const storage = { getState: () => ({
+        sessions: sleeping ? { session: { metadata: { machineId: 'machine', flavor: 'codex', lifecycleState: 'sleeping' } } } : {},
         applyUserMessageServerIds: (_sid: string, pairs: { serverId: string; localId: string }[]) => registerUserMessageServerIds(state, pairs),
     }) };
-    const javascript = ts.transpile(`class Sync { ${methods} }; return Sync;`, { target: ts.ScriptTarget.ES2022 });
-    const Harness = new Function('apiSocket', 'storage', 'normalizeRawMessage', 'log', javascript)(
-        apiSocket, storage, normalizeRawMessage, { log() {} },
-    );
+    const javascript = ts.transpile(`${batchHelpers}\nclass Sync { ${methods} }; return Sync;`, {
+        target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+    });
+    const dependencies = {
+        apiSocket, storage, normalizeRawMessage, isSleepingCodexSession, log: { log() {} }, getServerUrl: () => 'https://test.invalid',
+        SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT,
+        require: (path: string) => {
+            if (path === './relayMigrations') return { waitForRelaySessionMigration: async () => {} };
+            throw new Error(`Unexpected transport test dependency: ${path}`);
+        },
+    };
+    const Harness = new Function(...Object.keys(dependencies), javascript)(...Object.values(dependencies));
     const sync = new Harness();
     Object.assign(sync, {
         sessionLastSeq: new Map([['session', 10]]),
@@ -73,12 +89,13 @@ function transport(state: ReturnType<typeof createReducer>) {
         sendAbortControllers: new Map(),
         hasPendingOutboxMessages: () => false,
         clearBackgroundSendWatchdog() {},
+        maybeStartBackgroundSendWatchdog() {},
         cancelBackgroundSendTimeoutNotification: async () => {},
         invalidations: 0,
         getMessagesSync: () => ({ invalidate: () => sync.invalidations++ }),
         applyMessages: (_sid: string, messages: NormalizedMessage[]) => reducer(state, messages, null, HOLD),
     });
-    return { sync, requests };
+    return { sync, requests, machineRPC: apiSocket.machineRPC };
 }
 
 describe('receipt transport races', () => {
@@ -92,6 +109,18 @@ describe('receipt transport races', () => {
 
         expect(state.unmatchedAckServerIds.size).toBe(0);
         expect(state.messageIds.get('server-2')).toBe(state.localIds.get('local-2'));
+    });
+
+    it('hints the sleeping machine after a user message is stored, even if the hint cannot be delivered', async () => {
+        const { sync, machineRPC } = transport(createReducer(), true);
+        machineRPC.mockRejectedValueOnce(new Error('machine disconnected'));
+        await sync.flushOutbox('session');
+        expect(machineRPC).toHaveBeenCalledExactlyOnceWith('machine', 'wake-sleeping-codex', { sessionId: 'session' });
+        expect(sync.pendingOutbox.has('session')).toBe(false);
+
+        sync.pendingOutbox.set('session', [{ localId: 'file-local', content: 'encrypted-file', kind: 'attachment' }]);
+        await sync.flushOutbox('session');
+        expect(machineRPC).toHaveBeenCalledTimes(1);
     });
 
     it('does not skip an unread receipt when a later send is acknowledged first', async () => {

@@ -2,6 +2,7 @@ import { buildNewMessageUpdate, eventRouter } from "@/app/events/eventRouter";
 import { db } from "@/storage/db";
 import { allocateSessionSeqBatch, allocateUserSeq } from "@/storage/seq";
 import { randomKeyNaked } from "@/utils/randomKeyNaked";
+import { readSessionArchiveCursor } from "@/app/session/sessionArchiveCursor";
 import { Prisma } from "@prisma/client";
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_POST_MAX_COUNT } from "@slopus/happy-wire";
 import { z } from "zod";
@@ -20,7 +21,8 @@ import { type Fastify } from "../types";
 const getMessagesQuerySchema = z.object({
     after_seq: z.coerce.number().int().min(0).optional(),
     before_seq: z.coerce.number().int().min(1).optional(),
-    limit: z.coerce.number().int().min(1).max(500).default(100)
+    limit: z.coerce.number().int().min(1).max(500).default(100),
+    include_sleep_state: z.literal('true').optional(),
 }).refine(
     (data) => !(data.after_seq !== undefined && data.before_seq !== undefined),
     { message: "after_seq and before_seq are mutually exclusive" }
@@ -75,14 +77,14 @@ export function v3SessionRoutes(app: Fastify) {
     }, async (request, reply) => {
         const userId = request.userId;
         const { sessionId } = request.params;
-        const { after_seq, before_seq, limit } = request.query;
+        const { after_seq, before_seq, limit, include_sleep_state } = request.query;
 
         const session = await db.session.findFirst({
             where: {
                 id: sessionId,
                 accountId: userId
             },
-            select: { id: true }
+            select: { id: true, ...(include_sleep_state ? { seq: true, metadata: true, metadataVersion: true, agentStateVersion: true } : {}) }
         });
 
         if (!session) {
@@ -115,10 +117,13 @@ export function v3SessionRoutes(app: Fastify) {
             ORDER BY r."seq" ${direction}
         `;
 
-        return reply.send({
-            messages: page.map(toResponseMessage),
-            hasMore: page[0]?.hasMore ?? false
-        });
+        const response = { messages: page.map(toResponseMessage), hasMore: page[0]?.hasMore ?? false };
+        if (!include_sleep_state) return reply.send(response);
+        return reply.send({ ...response, sleepState: {
+            seq: session.seq, metadata: session.metadata, metadataVersion: session.metadataVersion,
+            agentStateVersion: session.agentStateVersion,
+            archiveVersion: await readSessionArchiveCursor(userId, sessionId),
+        } });
     });
 
     app.post('/v3/sessions/:sessionId/messages', {

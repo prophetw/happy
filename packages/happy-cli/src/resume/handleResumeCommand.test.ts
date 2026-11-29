@@ -104,6 +104,14 @@ afterEach(() => {
     vi.unstubAllEnvs();
 });
 
+it.each(['sleeping', 'registry_unavailable'] as const)('does not bypass %s through the terminal resume fallback', async code => {
+    mocks.mockHasLocalHappyAgentAuth.mockReturnValue(true);
+    mocks.mockResolveLocalReconnectableSession.mockRejectedValue(new LocalResumeSessionError('Resume from Happy.', code));
+    await expect(handleResumeCommand(['session-1'])).rejects.toMatchObject({ code });
+    expect(mocks.mockResolveHappySession).not.toHaveBeenCalled();
+    expect(spawnHappyCLI).not.toHaveBeenCalled();
+});
+
 describe('parseResumeCommandArgs', () => {
     it('parses the happy session id', () => {
         expect(parseResumeCommandArgs(['cmmij8olq00dp5jcxr3wtbpau'])).toEqual({

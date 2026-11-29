@@ -4,7 +4,7 @@
  * When a session lives inside a worktree, this hook decides whether to offer
  * the user the option to delete the worktree:
  *
- * 1. If other active sessions still reference the same worktree → skip silently.
+ * 1. If another active or sleeping session uses the same worktree → skip silently.
  * 2. If git status has uncommitted changes → skip silently.
  * 3. Otherwise → show a confirmation dialog ("Delete worktree" / "Keep files").
  *
@@ -12,13 +12,14 @@
  */
 
 import { storage } from '@/sync/storage';
+import { isSleepingCodexSession } from '@/sync/sessionArchive';
 import { machineBash } from '@/sync/ops';
 import { isWorktreePath, removeWorktree } from '@/utils/worktree';
 import { Modal } from '@/modal';
 import { t } from '@/text';
 
 /**
- * Check whether any *other* active session shares the same worktree path,
+ * Check whether another active or sleeping session shares the same worktree path,
  * then optionally prompt the user to delete the worktree.
  *
  * Returns after the worktree has been removed or the user chose to keep it.
@@ -32,10 +33,9 @@ export async function maybeCleanupWorktree(
         return;
     }
 
-    // 1. Check if other active sessions use the same worktree
-    const allSessions = storage.getState().getActiveSessions();
-    const otherOnSameWorktree = allSessions.some(
-        s => s.id !== sessionId && s.metadata?.path === sessionPath,
+    // 1. A sleeping Codex will resume in its original worktree.
+    const otherOnSameWorktree = Object.values(storage.getState().sessions).some(
+        s => s.id !== sessionId && s.metadata?.path === sessionPath && (s.active || isSleepingCodexSession(s.metadata)),
     );
     if (otherOnSameWorktree) {
         return;

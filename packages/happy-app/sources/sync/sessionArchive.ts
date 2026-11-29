@@ -2,10 +2,14 @@ import type { Session } from './storageTypes';
 import { isRigMetadata } from './rig';
 import { testloopDotsKind } from './testloopDotsList';
 
+export function isSleepingCodexSession(metadata: Session['metadata'] | undefined): boolean {
+    return metadata?.flavor === 'codex' && metadata.lifecycleState === 'sleeping';
+}
+
 /**
- * A session the agent retired, or a Happy CLI session that has ended. Rig
- * sessions that merely lost their connection are still live work. Hosted
- * Dots do not own a native CLI heartbeat; only explicit archive applies.
+ * A session the agent retired, or a Happy CLI session that has ended.
+ * Disconnected Rig sessions, hosted Dots, and sleeping Codex chats remain
+ * available without a heartbeat.
  *
  * Archived sessions never sit inside a project card: they trail the list as
  * flat, date-grouped rows, so revealing the archive appends to the bottom
@@ -19,5 +23,6 @@ import { testloopDotsKind } from './testloopDotsList';
 export function isSessionArchived(session: Session, archiving: ReadonlySet<string>): boolean {
     return archiving.has(session.id)
         || session.metadata?.lifecycleState === 'archived'
-        || (!isRigMetadata(session.metadata) && !testloopDotsKind(session) && !session.active);
+        || (!isRigMetadata(session.metadata) && !testloopDotsKind(session)
+            && !isSleepingCodexSession(session.metadata) && !session.active);
 }

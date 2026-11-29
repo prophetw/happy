@@ -115,6 +115,38 @@ const sandboxConfig: SandboxConfig = {
 };
 
 describe('CodexAppServerClient sandbox integration', () => {
+    it('requires loaded child threads and their background terminals to be idle before sleeping', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        let childHasTerminal = true;
+        const childThreadId = 'child-thread';
+        const parentThreadId = 'parent-thread';
+        mockSpawn.mockReturnValue(createMockProcess({
+            onRequest(message, stdout) {
+                const threadId = message.params?.threadId ?? parentThreadId;
+                const thread = { id: threadId, status: { type: 'idle' }, path: '/fixture/rollout.jsonl' };
+                const results: Record<string, unknown> = {
+                    'thread/start': { thread, model: 'model' },
+                    'thread/read': { thread },
+                    'thread/goal/get': { goal: null },
+                    'thread/backgroundTerminals/list': { data: childHasTerminal && threadId === childThreadId ? [{}] : [] },
+                    'thread/loaded/list': { data: [parentThreadId, childThreadId] },
+                };
+                const result = results[message.method ?? ''];
+                if (result) pushJsonLine(stdout, { id: message.id, result });
+            },
+        }));
+        const client = new CodexAppServerClient();
+        try {
+            await client.connect();
+            await client.startThread({ cwd: '/fixture' });
+            expect(await client.readSleepReadyThread(parentThreadId)).toBeNull();
+            childHasTerminal = false;
+            expect(await client.readSleepReadyThread(parentThreadId)).toMatchObject({ id: parentThreadId });
+        } finally {
+            await client.disconnect();
+        }
+    });
+
     it('wraps raw and synthesized events of one native frame once; ignores truncated and stale frames', async () => {
         const { CodexAppServerClient } = await import('./codexAppServerClient');
         const events: string[] = [];

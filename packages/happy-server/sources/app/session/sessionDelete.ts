@@ -5,6 +5,8 @@ import { allocateUserSeq } from "@/storage/seq";
 import { randomKeyNaked } from "@/utils/randomKeyNaked";
 import { log } from "@/utils/log";
 import { deleteSessionAttachments, deleteSessionAvatars } from "@/storage/files";
+import { sessionArchiveCursorKey } from "./sessionArchiveCursor";
+import { activityCache } from "@/app/presence/sessionCache";
 
 /**
  * Delete a session and all its related data.
@@ -38,6 +40,7 @@ export async function sessionDelete(ctx: Context, sessionId: string): Promise<bo
             return false;
         }
 
+        activityCache.clearSessionUpdates(sessionId);
         // Delete all related data
         // Note: Order matters to avoid foreign key constraint violations
         
@@ -75,6 +78,7 @@ export async function sessionDelete(ctx: Context, sessionId: string): Promise<bo
         }, `Deleted ${deletedAccessKeys.count} access keys`);
 
         // 4. Delete the session itself
+        await tx.userKVStore.deleteMany({ where: { accountId: ctx.uid, key: sessionArchiveCursorKey(sessionId) } });
         await tx.session.delete({
             where: { id: sessionId }
         });

@@ -86,6 +86,7 @@ import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink } from './DotsWorkspacePanel';
 import { DotSessionContent } from '@/components/dots/DotSessionContent';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
+import { isSleepingCodexSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
 
 export const SessionView = React.memo((props: { id: string }) => {
@@ -1318,6 +1319,7 @@ export function SessionViewLoaded({
         <AnimatedFade visible={showBottomDockDetails}>
             <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <InactiveArchivedHint
+                    sleeping={isSleepingCodexSession(session.metadata)}
                     resumeCommandBlock={resumeCommandBlock}
                     canResume={canResume}
                     resuming={resumingSession}
@@ -1459,6 +1461,7 @@ export function SessionViewLoaded({
 }
 
 function InactiveArchivedHint(props: {
+    sleeping: boolean;
     resumeCommandBlock: NonNullable<ReturnType<typeof getResumeCommandBlock>> | null;
     canResume: boolean;
     resuming: boolean;
@@ -1471,6 +1474,10 @@ function InactiveArchivedHint(props: {
         lineHeight: 18,
         textAlign: 'left' as const,
     };
+
+    if (props.sleeping) {
+        return <Text style={[hintTextStyle, { paddingHorizontal: 8, paddingVertical: 10 }]}>{t('session.codexSleeping')}</Text>;
+    }
 
     return (
         <View style={{

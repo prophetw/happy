@@ -381,6 +381,7 @@ export const zhHans: TranslationStructure = {
     session: {
         inputPlaceholder: '输入消息...',
         inactiveArchived: '此会话处于非活动状态。',
+        codexSleeping: '此对话已休眠。发送消息后，原机器在线时会继续处理。',
         resumeFromTerminal: '要从终端恢复它：',
         newChat: '新对话',
         statusBarContext: '上下文',

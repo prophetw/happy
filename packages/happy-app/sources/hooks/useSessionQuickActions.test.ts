@@ -6,6 +6,8 @@ vi.hoisted(() => {
 });
 const actionMocks = vi.hoisted(() => ({
     handlers: [] as Array<() => Promise<void>>,
+    sessions: {} as Record<string, Session>,
+    machineBash: vi.fn(),
     markArchiving: vi.fn(), unmarkArchiving: vi.fn(), sessionArchive: vi.fn(), sessionKill: vi.fn(),
 }));
 
@@ -61,11 +63,12 @@ vi.mock('@/sync/storage', () => ({
     useMachine: () => null,
     useSetting: () => true,
     useLocalSetting: () => false,
-    storage: { getState: () => ({ settings: {}, sessions: {}, markArchiving: actionMocks.markArchiving,
+    storage: { getState: () => ({ settings: {}, sessions: actionMocks.sessions, markArchiving: actionMocks.markArchiving,
         unmarkArchiving: actionMocks.unmarkArchiving }) },
 }));
 
 vi.mock('@/sync/ops', () => ({
+    machineBash: actionMocks.machineBash,
     machineResumeSession: vi.fn(),
     sessionArchive: actionMocks.sessionArchive,
     sessionKill: actionMocks.sessionKill,
@@ -107,8 +110,9 @@ vi.mock('@/utils/sessionMetadata', () => ({
     copySessionMetadataToClipboard: vi.fn(),
 }));
 
-vi.mock('@/utils/worktree', () => ({
-    maybeCleanupWorktree: vi.fn(),
+vi.mock('@/utils/worktree', async () => ({
+    isWorktreePath: (await import('@/utils/worktreePaths')).isWorktreePath,
+    removeWorktree: vi.fn(),
 }));
 
 vi.mock('@/utils/sessionFork', () => ({
@@ -145,6 +149,8 @@ function createMockMachine(active = true): Machine {
 }
 
 beforeEach(() => {
+    actionMocks.sessions = {};
+    actionMocks.machineBash.mockReset();
     actionMocks.handlers.length = 0;
     actionMocks.markArchiving.mockClear();
     actionMocks.unmarkArchiving.mockClear();
@@ -264,6 +270,18 @@ describe('getResumeAvailability', () => {
         expect(result.canResume).toBe(false);
         expect(result.canShowResume).toBe(false);
     });
+});
+
+it('archives a sleeping Codex without a runner and keeps the worktree of another sleeping chat', async () => {
+    const session = createMockSession({ flavor: 'codex', lifecycleState: 'sleeping', path: '/repo/.dev/worktree/shared' });
+    actionMocks.sessions = { other: { ...session, id: 'other' } };
+    actionMocks.sessionArchive.mockResolvedValueOnce({ success: true });
+    useSessionQuickActions(session);
+
+    await actionMocks.handlers[1]();
+    expect(actionMocks.sessionArchive).toHaveBeenCalledWith(session.id, { wasSleepingCodex: true });
+    expect(actionMocks.sessionKill).not.toHaveBeenCalled();
+    expect(actionMocks.machineBash).not.toHaveBeenCalled();
 });
 
 describe('Testloop Dots lifecycle guards', () => {

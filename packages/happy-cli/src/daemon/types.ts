@@ -13,6 +13,18 @@ export interface SessionEncryptionData {
   agentStateVersion: number;
 }
 
+export interface CodexSessionSleepRequest {
+  sessionId: string;
+  pid: number;
+  threadId: string;
+  afterSeq: number;
+  proof: string;
+}
+
+export type CodexSessionSleepDecision =
+  | { status: 'accepted'; reason?: string }
+  | { status: 'rejected'; reason?: string };
+
 /**
  * Session tracking for daemon
  */
