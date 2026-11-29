@@ -6,6 +6,8 @@
 
 `happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程；并发限制计算活跃交办而非长期存活的空闲 PID。第一版没有 lazy session、立即 steer 或空闲会话自动回收。
 
+新任务指向已归档的会话时，Worker 等待旧进程退出，用原 Happy 会话 ID、原生会话和工作目录执行 resume。原会话重新就绪并解除归档后，Worker 按原 requestID 发送新正文一次。恢复期间可查询到 `session_resuming`。目标无法恢复或进程未确认运行时，回执为 `session_resume_failed` 或 `session_resume_unconfirmed`，且 `executionDispatched=false`。既有失败任务保留原回执。
+
 创建示例（保持用户原 permissionMode，不能因并行提高权限）：
 
 ```json

@@ -183,6 +183,40 @@ describe('daemon resume fallback', () => {
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
+  it('resumes an archived automation session on its original native thread and waits for the matching child', async () => {
+    const saved = { ...metadata, hostPid: 12344, flavor: 'codex' };
+    mocks.persisted = { 'old-session': { ...fallback, savedAt: 1, metadata: saved } };
+    await boot({ automation: {
+      endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+      identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+      registration: { id: 'worker', userID: 'owner', name: 'Worker', publicKey: 'fixture', machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+    } });
+    const binding = mocks.startAutomation.mock.calls[0][1];
+    const session = { id: 'old-session', metadata: { ...saved, codexThreadId: 'native-thread', lifecycleState: 'archived' } };
+    const context = { directory: '/project', afterSeq: 41, beforeLaunch: vi.fn(async () => {}),
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'read-only', effort: 'high' },
+      workspace: { id: 'workspace', temporaryDirectory: '/tmp/fixture', port: 28901, restriction: 'text' } };
+
+    expect(binding.localSessionStopped(session.id)).toBe(true);
+    // The directory used to authorize the new task must match the owner's record.
+    expect(await binding.resumeSession({ ...session, metadata: { ...session.metadata, path: '/other' } }, context)).toBeUndefined();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    mocks.spawn.mockReturnValue({ pid: 12345, on: vi.fn() });
+    const resume = binding.resumeSession(session, context);
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+    expect(context.beforeLaunch).toHaveBeenCalledOnce();
+    expect(mocks.spawn).toHaveBeenCalledWith(['codex', '--resume', 'native-thread', '--started-by', 'daemon',
+      '--permission-mode', 'read-only', '--model', 'gpt-6.1-sol', '--effort', 'high'], expect.objectContaining({
+      cwd: '/project', env: expect.objectContaining({ HAPPY_RECONNECT_SESSION_ID: 'old-session', HAPPY_RECONNECT_AFTER_SEQ: '41',
+        HAPPY_TASK_ID: 'workspace', HAPPY_TASK_RESTRICTION: 'text', HAPPY_TASK_PORT: '28901', TMPDIR: '/tmp/fixture' }),
+    }));
+    expect(await mocks.handlers.automationControl({ version: 1, operation: 'status', sessionID: 'old-session' })).toMatchObject({ process: 'unknown' });
+    mocks.webhook('old-session', { ...session.metadata, hostPid: 12345 });
+    expect(await resume).toBe('old-session');
+    expect(await mocks.handlers.automationControl({ version: 1, operation: 'status', sessionID: 'old-session' })).toMatchObject({ process: 'running' });
+  });
+
   it('passes Codex automation defaults and independent overrides to the session CLI', async () => {
     const home = mkdtempSync(join(tmpdir(), 'happy-automation-spawn-'));
     mocks.happyHomeDir = home;

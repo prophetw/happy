@@ -15,6 +15,7 @@ export { codeBuddyOptionsDetailsSchema, policyForCodeBuddyApproval, type CodeBud
 export type { LaunchOptionsPolicy, ConnectionOptions, TaskOptions, OptionCatalogEntry, ResolvedTaskOptions } from './options';
 export { createControlMcp, connectControlStdio, callControlTool, startTask, toolContracts } from './mcp';
 export { createDaemonTransport } from './daemonTransport';
+export type { TaskResumeContext } from '../relay';
 export type { DaemonTransportBindings } from './daemonTransport';
 export { loadControlSkills } from './skills';
 export { openapi } from './openapi';

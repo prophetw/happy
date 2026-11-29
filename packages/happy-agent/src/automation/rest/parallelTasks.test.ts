@@ -124,6 +124,44 @@ it('recovers a genuinely killed dispatcher before its send boundary and fails st
     const session=f.sessions().find(s=>s.id===a.sessionID);process.kill(-session.metadata.hostPid,'SIGKILL');
     await until(async()=>{await f.tick();return f.state('one')==='failed';});expect(f.messages(a.sessionID).filter(m=>m.localId)).toHaveLength(1);
 });
+it.each(['archived', 'inactive'])('resumes an %s session before delivering only the new request, even with an interrupted historical turn', async kind => {
+    const f = setup(), { sessionID } = await f.create('original');
+    await f.send(sessionID, 'old');
+    await f.tick();
+    await until(() => f.messages(sessionID).length >= 2);
+    const original = f.sessions().find(s => s.id === sessionID);
+    process.kill(-original.metadata.hostPid, 'SIGKILL');
+    await until(async () => { await f.tick(); return f.state('old') === 'failed'; });
+    const history = f.messages(sessionID);
+    const metadataFile = join(f.root, 'sessions', sessionID, 'metadata');
+    writeFileSync(metadataFile, JSON.stringify({ ...original, active: false, metadata: { ...original.metadata,
+        lifecycleState: kind === 'archived' ? 'archived' : undefined } }));
+    if (kind === 'inactive') {
+        // Before the owner reconnects, Relay knows the session is inactive but
+        // only the local daemon can attest that the previous process exited.
+        f.transport.localSessionStopped = id => id === sessionID && f.sessions()[0].metadata.hostPid === original.metadata.hostPid;
+        const rpc = f.transport.rpc;
+        f.transport.rpc = (machine, input, grant) => input.operation === 'status' && f.transport.localSessionStopped!(sessionID)
+            ? Promise.resolve({ version: 1, process: 'unknown' }) : rpc(machine, input, grant);
+    }
+
+    expect((await f.send(sessionID, 'new')).executionState).toBe('queued');
+    await f.worker.tick();
+    expect(f.state('new')).toBe('running');
+    expect(f.sessions()).toHaveLength(1);
+    const resumed = f.sessions()[0];
+    expect(resumed.id).toBe(sessionID);
+    expect(resumed.metadata.path).toBe(original.metadata.path);
+    expect(resumed.metadata.hostPid).not.toBe(original.metadata.hostPid);
+    await f.send(sessionID, 'new');
+    f.release('new');
+    await until(async () => { await f.worker.tick(); return f.state('new') === 'completed'; });
+    const events = f.messages(sessionID);
+    expect(events.slice(0, history.length)).toEqual(history);
+    expect(events.filter(e => e.localId).map(e => e.content.content.text)).toEqual(['old.txt', 'new.txt']);
+    expect(f.state('old')).toBe('failed');
+});
+
 it('adopts old live turns atomically and reduces all pages instead of treating old running as current',async()=>{
     const f=setup(),machine=(await f.transport.machines())[0];
     const old:any=await f.transport.rpc(machine,{version:1,operation:'create',requestID:'legacy-session',directory:f.repo});

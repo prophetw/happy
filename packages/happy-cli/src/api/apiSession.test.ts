@@ -284,6 +284,28 @@ describe('ApiSessionClient v3 messages API migration', () => {
         } finally { await client.close(); }
     });
 
+    it('delivers the new queued input even when the first reconnect fetch already contains it', async () => {
+        vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', session.id);
+        vi.stubEnv('HAPPY_RECONNECT_AFTER_SEQ', '40');
+        const onUserMessage = vi.fn();
+        const row = (seq: number) => (createNewMessageUpdate(seq, encryptContent(session, {
+            role: 'user', content: { type: 'text', text: String(seq) },
+        })) as any).body.message;
+        mockAxiosGet.mockResolvedValueOnce({ data: { messages: [row(40), row(41)], hasMore: false } });
+        const client = new ApiSessionClient('fake-token', session, undefined, { initialReceivedSeq: 3 });
+        client.skipExistingMessages();
+        client.onUserMessage(onUserMessage);
+        try {
+            emitSocketEvent('connect');
+            await waitForCheck(() => expect(mockAxiosGet).toHaveBeenCalled());
+            expect(mockAxiosGet.mock.calls[0][1].params.after_seq).toBe(40);
+            await waitForCheck(() => expect(onUserMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ seq: 41 })));
+        } finally {
+            await client.close();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('uses the shared outbox with stable identities, encrypted readback and independent receive cursor', async () => {
         const envelope = { id: 'native-item', time: 1000, role: 'agent', turn: 'turn', ev: { t: 'text', text: 'reply' } } as const;
         const client = new ApiSessionClient('fake-token', session);

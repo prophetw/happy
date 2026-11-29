@@ -58,16 +58,25 @@ export function observeOwnedProcess(
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'stopped' : 'unknown'; }
 }
 
+type SavedProcess = { savedAt: number; metadata?: { machineId?: string; hostPid?: number; startedBy?: string; startedFromDaemon?: boolean } };
+
 /** Read-only proof for a prior daemon's session. A saved PID never grants kill authority. */
 export function observePersistedProcess(
-    session: { savedAt: number; metadata?: { machineId?: string; hostPid?: number; startedBy?: string; startedFromDaemon?: boolean } } | undefined,
+    session: SavedProcess | undefined,
     machineID: string,
     bootTimeMs: number,
     probe: (pid: number, signal: 0) => unknown = process.kill,
     platform: string = process.platform,
 ): 'stopped' | 'unknown' {
+    if (session?.metadata?.startedBy !== 'daemon' || session.metadata.startedFromDaemon !== true) return 'unknown';
+    return observeSavedProcessExit(session, machineID, bootTimeMs, probe, platform);
+}
+
+/** Exit evidence only, including an archived terminal launch. Confers no control of a live PID. */
+export function observeSavedProcessExit(session: SavedProcess | undefined, machineID: string, bootTimeMs: number,
+    probe: (pid: number, signal: 0) => unknown = process.kill, platform: string = process.platform): 'stopped' | 'unknown' {
     const metadata = session?.metadata, pid = metadata?.hostPid;
-    if (!session || metadata?.machineId !== machineID || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true
+    if (!session || metadata?.machineId !== machineID
         || !Number.isSafeInteger(pid) || pid! <= 0 || !Number.isFinite(session.savedAt) || session.savedAt <= 0
         || !Number.isFinite(bootTimeMs)) return 'unknown';
     if (session.savedAt < bootTimeMs) return 'stopped';

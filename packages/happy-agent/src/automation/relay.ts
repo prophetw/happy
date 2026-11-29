@@ -6,6 +6,16 @@ import { decodeBase64, encodeBase64, encrypt, decrypt } from '../encryption';
 import type { Credentials } from '../credentials';
 import type { Connection } from './rest/schema';
 
+import type { ResolvedTaskOptions } from './rest/options';
+
+export type TaskResumeContext = {
+    directory: string;
+    afterSeq: number;
+    options?: ResolvedTaskOptions;
+    workspace?: { id: string; temporaryDirectory: string; port: number; restriction?: 'text' | 'inspect' };
+    beforeLaunch: () => Promise<void>;
+};
+
 export type MessagePage = { messages: { id: string; seq: number; localId: string | null; content: unknown }[]; hasMore: boolean };
 export type TransportSession = DecryptedSession & {
     /** Local daemon launch record used to corroborate scheduling ownership after resume. */
@@ -18,6 +28,8 @@ export interface Transport {
     localSessions?(): TransportSession[];
     /** True only when the local process owner can prove the session has stopped. */
     localSessionStopped?(sessionID: string): boolean;
+    /** Private daemon hook. Resolves with the original ID only after its reconnect webhook. */
+    resumeSession?(session: TransportSession, context: TaskResumeContext): Promise<string | undefined>;
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
     messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
     send(session: DecryptedSession, requestID: string, text: string): Promise<{ id: string; seq: number }>;
