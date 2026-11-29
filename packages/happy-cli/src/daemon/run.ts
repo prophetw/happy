@@ -323,8 +323,17 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     // Spawn a new session (sessionId reserved for future --resume functionality)
     const spawnSession = async (options: SpawnSessionOptions, automationCreate?: AutomationCreateLaunch): Promise<SpawnSessionResult> => {
-      try { return await withManagedWorkspaceLaunch(options.directory, () => spawnWorkspaceSession(options,automationCreate)); }
-      catch (error) { return { type:'error',errorMessage:error instanceof Error ? error.message : String(error) }; }
+      let admitted = false;
+      try {
+        return await withManagedWorkspaceLaunch(options.directory, () => {
+          admitted = true;
+          return spawnWorkspaceSession(options, automationCreate);
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!admitted) automationCreate?.report('SPAWN_NOT_STARTED', message);
+        return { type: 'error', errorMessage: message };
+      }
     };
     const spawnWorkspaceSession = async (options: SpawnSessionOptions, automationCreate?: AutomationCreateLaunch): Promise<SpawnSessionResult> => {
       logger.debugLargeJson('[DAEMON RUN] Spawning session', options);

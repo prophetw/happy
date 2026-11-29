@@ -10,7 +10,7 @@ export type AutomationCreateCode = 'SPAWN_NOT_STARTED' | 'SPAWN_EXITED_BEFORE_SE
 export type AutomationCreateLaunch = {
     binding: AutomationCreateBinding;
     bindPid: (pid: number) => void;
-    report: (code: AutomationCreateCode) => void;
+    report: (code: AutomationCreateCode, workspaceFailure?: string) => void;
 };
 
 let binding: AutomationCreateBinding | undefined;

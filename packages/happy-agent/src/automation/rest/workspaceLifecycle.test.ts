@@ -2,14 +2,14 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, symlinkSync, linkSync, truncateSync, renameSync, readlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes, createCipheriv } from 'node:crypto';
 import { hash } from '../journal';
 import { projectResponse } from './projection';
 import { TaskQueue } from './taskQueue';
 import { MetadataStore } from './store';
 import { TaskScheduler } from './taskScheduler';
-import { prepareWorkspace, workspaceResult, workspaceResources, workspaceGit, verifyWorkspace, withManagedWorkspaceLaunch } from './taskWorkspaces';
+import { prepareWorkspace, workspaceResult, workspaceResources, workspaceGit, verifyWorkspace, withManagedWorkspaceLaunch, withWorkspaceAccess } from './taskWorkspaces';
 import { SessionProcessProofs, readLinuxProcess } from './sessionProcessProofs';
 import { workspaceCommand, workspaceMain } from '../production/workspaces';
 import { WorkspaceLifecycle, type WorkspacePolicy, type Activity, linuxWorkspaceActivity } from './workspaceLifecycle';
@@ -589,6 +589,31 @@ it('rejects an unpinned remote and serializes direct Happy startup with removal'
     await expect(withManagedWorkspaceLaunch(w.cwd,launch,machines)).rejects.toThrow('WORKSPACE_RETIRING');
     expect(launch).toHaveBeenCalledTimes(1);
 });
+
+it('starts a worker-managed session once while keeping its workspace locked through the daemon callback', async () => {
+    const f = await fixture(), machines = join(f.root, 'machines');
+    const directory = join(machines, hash('worker-machine'));
+    const queue = new TaskQueue(directory, {}, { machineID: 'worker-machine' });
+    const w = await prepareWorkspace(queue, { requestID: 'worker-create', grantID: 'grant', projectID: 'project',
+        root: f.repo, execution: { mode: 'worktree' } });
+    const lockAvailable = () => spawnSync('flock', ['-n', join(directory, 'workspace-locks', w.id), 'true']).status === 0;
+    const launch = vi.fn(async () => { expect(lockAvailable()).toBe(false); return 'started'; });
+    const result = await withWorkspaceAccess(queue, w.id, async () => {
+        const result = await withManagedWorkspaceLaunch(w.cwd, launch, machines);
+        expect(lockAvailable()).toBe(false);
+        return result;
+    }, true);
+    expect(result).toBe('started');
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(lockAvailable()).toBe(true);
+    await withWorkspaceAccess(queue, w.id, async () => {
+        queue.transaction(state => { state.workspaces[0].retirement = { phase: 'retiring', operationID: 'op',
+            retainedRef: 'refs/keep', retainedCommit: w.baseCommit! }; });
+        await expect(withManagedWorkspaceLaunch(w.cwd, launch, machines)).rejects.toThrow('WORKSPACE_RETIRING');
+    }, true);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(lockAvailable()).toBe(true);
+}, 35_000);
 
 it('one request reserves a legacy checkout, waits, preserves dirty and temporary content, and recovers a lost Git ACK',async()=>{
     const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');

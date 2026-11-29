@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { methods } from '../control';
 import { ScopedWorker, HTTPWorkerRunner } from './worker';
 import { MAX_SCOPE_PROJECTS } from './schema';
@@ -120,6 +121,18 @@ describe('explicit multi-project service grants, fixture-only identities/transpo
         const r = await setup(), c = await pending(r, { sessionIDs: ['existingB'] }), token = await approve(r, c); await r.startWorker();
         expect((await request(r, token, '/sessions/existingB/status')).status).toBe(200);
         expect((await request(r, token, '/sessions/existing/status')).body.error.code).toBe('SCOPE_DENIED');
+    });
+    it('confirms one worktree launch through the HTTP worker and the in-process daemon guard', async () => {
+        const r = await setup({ managedWorkspaceLaunch: true });
+        execFileSync('git', ['-C', r.project, 'init', '-q']);
+        execFileSync('git', ['-C', r.project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '-q', '--allow-empty', '-m', 'base']);
+        const grant = await pending(r), token = await approve(r, grant);
+        await r.startWorker();
+        const payload = { requestID: 'managed-create', machineID: 'machineA', projectID: 'projectA', execution: { mode: 'worktree' } };
+        const first = (await request(r, token, '/tasks', 'POST', payload)).body;
+        expect(first).toMatchObject({ ok: true, data: { state: 'confirmed', sessionID: 'session_1' } });
+        expect((await request(r, token, '/tasks', 'POST', payload)).body.data.sessionID).toBe(first.data.sessionID);
+        expect(r.spawnCount).toBe(1);
     });
     it('checks every binding and canonical path locally even when a gateway grants a rogue command', async () => {
         const r = await setup(), pendingScope = await pending(r); await approve(r, pendingScope);

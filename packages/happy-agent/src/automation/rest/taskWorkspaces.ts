@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync, lstatSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve, relative } from 'node:path';
@@ -64,9 +65,19 @@ export async function workspaceLock(directory: string, id: string): Promise<numb
     } catch(e) {closeSync(fd);throw e;}
 }
 const gitAsync = workspaceGit;
-export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, action: () => Promise<T>): Promise<T> {
+// An in-process worker RPC enters the daemon launch guard in the same async
+// context. Independent calls and the workspace owner still contend on flock.
+type LaunchLease = { directory: string; id: string; fd: number; users: number };
+const workerLease = new AsyncLocalStorage<LaunchLease>();
+async function useLaunchLease<T>(lease: LaunchLease, action: () => Promise<T>) {
+    lease.users++;
+    try { return await action(); }
+    finally { if (--lease.users === 0) closeSync(lease.fd); }
+}
+export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, action: () => Promise<T>, forLaunch = false): Promise<T> {
     const fd = await workspaceLock(queue.directory,id);
-    try {
+    const lease = { directory: resolve(queue.directory), id, fd, users: 0 };
+    return useLaunchLease(lease, async () => {
         const w = queue.transaction(s => s.workspaces.find(w => w.id === id),true);
         if (!w) throw new ApiError('WORKTREE_NOT_MANAGED');
         if(w.retirement)throw new ApiError(w.retirement.phase==='retired'?'WORKSPACE_RETIRED':'WORKSPACE_RETIRING',409);
@@ -74,8 +85,8 @@ export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, actio
         // prevents an owner retirement between that verification and the RPC; no
         // extra Git traversal is added to each worker status poll.
         if(w.testCleanup !== 'removed' && realpathSync(w.cwd)!==w.cwd)throw new ApiError('PROJECT_PATH_CHANGED',403);
-        return await action();
-    } finally { closeSync(fd); }
+        return forLaunch ? workerLease.run(lease, action) : action();
+    });
 }
 
 function commitTree(root: string, commit: string) {
@@ -164,10 +175,12 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
     try { target=realpathSync(target); } catch { /* A reclaimed path still needs its fence checked. */ }
     const [machine, kind, id] = relative(machines,target).split('/');
     if (kind!=='worktrees' || !/^[a-f0-9]{64}$/.test(machine) || !/^[a-f0-9]{64}$/.test(id)) return launch();
-    const queueDirectory=join(machines,machine);
+    const queueDirectory=resolve(machines,machine);
     if (!existsSync(queueDirectory)) return launch();
-    const fd=await workspaceLock(queueDirectory,id);
-    try {
+    const held = workerLease.getStore();
+    const lease = held && held.users > 0 && held.directory === queueDirectory && held.id === id
+        ? held : { directory: queueDirectory, id, fd: await workspaceLock(queueDirectory, id), users: 0 };
+    return useLaunchLease(lease, async () => {
         const queue=new TaskQueue(queueDirectory,{}, {readOnly:true});
         const workspace=queue.transaction(state=>state.workspaces.find(w=>w.id===id),true);
         if (!workspace || (!reclaimRecord(queueDirectory,workspace) && !readReclaimRequest(queueDirectory,id))) return await launch();
@@ -175,7 +188,7 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
         if (reclaimRequestFenced(queueDirectory,id)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);
         if (workspaceIdleCloseFenced(queueDirectory,id)) throw new ApiError('WORKSPACE_IDLE_CLOSE_PENDING',409);
         return await launch();
-    } finally { closeSync(fd); }
+    });
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";

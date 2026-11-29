@@ -502,7 +502,7 @@ export class ScopedWorker {
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
                     live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
                 const used = workspace ?? (typeof input.sessionID==='string'?workspaces.find(w => w.sessionID === input.sessionID):undefined);
-                return used && input.operation !== 'withdraw-create' ? withWorkspaceAccess(this.queue,used.id,call) : call();
+                return used && input.operation !== 'withdraw-create' ? withWorkspaceAccess(this.queue,used.id,call,input.operation === 'create') : call();
             },
         };
         // Map reconciliation localIds back into the core's stable logical requestID space.

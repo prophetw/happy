@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
+import { createWorkspaceFailure, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
 import type { AutomationCreateBinding, AutomationCreateCode, AutomationCreateLaunch } from './automationCreate';
 
@@ -24,6 +24,7 @@ type Receipt = {
     state: 'withdrawn' | 'pending' | 'confirmed' | 'cancel_requested' | 'failed' | 'unknown';
     sessionID?: string;
     errorCode?: string;
+    workspaceFailure?: string;
     launchID?: string;
     launchPid?: number;
     /** Fully-resolved launch selection; IDs only, never prompts or keys. */
@@ -131,13 +132,14 @@ export function createAutomationControl(deps: Dependencies) {
         if (receipt && (receipt.state === 'pending' || receipt.state === 'unknown') && update(receipt)) persist(receipt, false);
         return receipt;
     };
-    const reportCreate = (binding: AutomationCreateBinding, code: AutomationCreateCode) => {
+    const reportCreate = (binding: AutomationCreateBinding, code: AutomationCreateCode, reason?: string) => {
         if (code === 'SPAWN_REGISTRATION_PENDING') awaitingRegistration.add(binding.requestID);
         else awaitingRegistration.delete(binding.requestID);
         return updateCreate(binding, receipt => {
             if (receipt.errorCode === code) return false;
             receipt.state = code === 'SPAWN_NOT_STARTED' || code === 'SPAWN_EXITED_BEFORE_SESSION_REQUEST' ? 'failed' : 'unknown';
             receipt.errorCode = code;
+            Object.assign(receipt, createWorkspaceFailure(code, reason));
             return true;
         });
     };
@@ -242,7 +244,7 @@ export function createAutomationControl(deps: Dependencies) {
                             if (current.launchPid !== undefined) throw new Error('CREATE_PID_CONFLICT');
                             current.launchPid = pid;
                             return true;
-                        }), report: code => reportCreate(binding, code) }).catch(() => undefined);
+                        }), report: (code, reason) => reportCreate(binding, code, reason) }).catch(() => undefined);
                     let settled: Receipt | undefined;
                     if (result?.type === 'success' && result.sessionId) settled = confirmCreate(binding, result.sessionId);
                     else if (result?.type === 'requestToApproveDirectoryCreation') settled = reportCreate(binding, 'SPAWN_NOT_STARTED');

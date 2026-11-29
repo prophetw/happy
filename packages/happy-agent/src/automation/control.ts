@@ -18,6 +18,12 @@ export function createReceiptErrorCode(state: unknown, code: unknown): string | 
         || state === 'unknown' && ['SPAWN_NOT_CONFIRMED', 'SPAWN_REGISTRATION_PENDING', 'SPAWN_EXITED_UNVERIFIED', 'SPAWN_EVIDENCE_UNAVAILABLE'].includes(code)) return code;
     return undefined;
 }
+const workspaceFailures = new Set(['WORKSPACE_RETIRED', 'WORKSPACE_RETIRING', 'WORKSPACE_RECLAIM_REQUESTED',
+    'WORKSPACE_IDLE_CLOSE_PENDING', 'WORKTREE_PREPARATION_UNCONFIRMED', 'QUEUE_CORRUPT', 'PROJECT_PATH_CHANGED']);
+export function createWorkspaceFailure(errorCode: unknown, reason: unknown): { workspaceFailure?: string } {
+    return errorCode === 'SPAWN_NOT_STARTED' && typeof reason === 'string' && workspaceFailures.has(reason)
+        ? { workspaceFailure: reason } : {};
+}
 function createReceiptError(entry: RecordEntry, reply: Record<string, unknown>) {
     if (entry.method !== 'tasks.create' || reply.operation !== 'create' || reply.sessionID !== undefined
         || reply.safeToRetrySameRequestID === true) return;
@@ -183,7 +189,7 @@ export class AutomationControl {
         if (!entry.createAttempt || this.journal.get(entry.requestID)?.createAttempt?.id === entry.createAttempt.id) this.journal.save(entry);
         const errorCode = createReceiptError(entry, reply);
         return { ...this.receipt(entry), process: processState(reply.process), safeToRetrySameRequestID: reply.safeToRetrySameRequestID === true,
-            ...(errorCode ? { errorCode } : {}),
+            ...(errorCode ? { errorCode, ...createWorkspaceFailure(errorCode, reply.workspaceFailure) } : {}),
             ...(entry.method === 'tasks.create' && reply.options && typeof reply.options === 'object' ? {options:reply.options} : {}) };
     }
     async handle(input: unknown): Promise<unknown> {
@@ -319,7 +325,7 @@ export class AutomationControl {
         // The daemon echoes the fully-resolved launch selection on create.
         const errorCode = createReceiptError(entry, reply);
         return { ...this.receipt(entry), process: processState(reply.process),
-            ...(errorCode ? { errorCode, safeToRetrySameRequestID: false } : {}),
+            ...(errorCode ? { errorCode, safeToRetrySameRequestID: false, ...createWorkspaceFailure(errorCode, reply.workspaceFailure) } : {}),
             ...(method === 'tasks.create' && reply.options && typeof reply.options === 'object' ? { options: reply.options } : {}) };
     }
 }

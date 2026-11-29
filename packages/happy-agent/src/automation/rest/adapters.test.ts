@@ -131,6 +131,14 @@ describe('daemon, SDK and contract adapters', () => {
         expect(JSON.stringify(result)).not.toMatch(/NEVER|PRIVATE|SECRET|metadata|secret/);
         expect(() => projectResponse({ ok: true, key: 'NEVER' })).toThrow('INVALID_WORKER_RESPONSE');
     });
+    it('projects a workspace refusal only on a bound failed create', () => {
+        const data = { requestID: 'r', taskID: 'r', safeToRetrySameRequestID: false, state: 'failed',
+            errorCode: 'SPAWN_NOT_STARTED', workspaceFailure: 'WORKSPACE_RETIRING' };
+        const receipt = (change: object) => projectResponse({ version: 1, ok: true, data: { ...data, ...change } }).data;
+        expect(receipt({})).toMatchObject(data);
+        for (const change of [{ sessionID: 's' }, { taskID: 'other' }, { workspaceFailure: 'private error' }, { state: 'unknown' }])
+            expect(receipt(change)).not.toHaveProperty('workspaceFailure');
+    });
     it('exposes OpenAPI security boundaries and strict mutation schemas', () => {
         expect(openapi.openapi).toBe('3.1.0');
         expect((openapi.paths['/tasks'].post as any).security).toEqual([{ ClientProof: [] }, { ServiceBearer: [] }]);

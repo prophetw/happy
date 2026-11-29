@@ -266,6 +266,8 @@ Worker 重启后，旧 daemon 会话的 CLI `status.process` 仍可能是 `unkno
 
 创建及回查可返回 `ok: true` 和 `data.errorCode`。`data.requestID` 与 `data.taskID` 都是原创建 ID，`safeToRetrySameRequestID` 为 `false`。`failed` 表示 daemon 确定本次没有启动 (`SPAWN_NOT_STARTED`)，或已从自身拉起的子进程收到退出前未进入 Relay 会话请求的证明 (`SPAWN_EXITED_BEFORE_SESSION_REQUEST`)。这只结束原创建，保留原 claim 和去重记录。
 
+工作区在启动前拒绝请求时，daemon 持久记录 `SPAWN_NOT_STARTED`。对于已识别的工作区错误，原回执还含有 `data.workspaceFailure`，例如 `WORKSPACE_RECLAIM_REQUESTED` 或 `WORKTREE_PREPARATION_UNCONFIRMED`。同进程的 Worker 和 daemon 在这次启动期间共用工作区文件锁，独立启动和回收仍须等待该锁释放。
+
 `unknown` 的原因包括等待会话回调 `SPAWN_REGISTRATION_PENDING`、子进程已退出但 Relay 仍可能已接受请求 `SPAWN_EXITED_UNVERIFIED`，以及 daemon 重启或其他原因缺少证据 `SPAWN_EVIDENCE_UNAVAILABLE`。旧 `SPAWN_NOT_CONFIRMED` 也保持 `unknown`。守护进程按原创建的绑定和实际启动 PID 接受迟到的已加密会话回调，将原回执持久化为 `confirmed` 后才向子进程回显该绑定。使用共享离线重连的后端在恢复真实会话时也会发出回调。混版时旧 daemon 的普通 200 响应缺少匹配绑定，子进程会在既有时限内重试回调。混版、收到停止信号、回调超时或 Relay 请求回包丢失属于需要继续按原 ID 核对的情况。
 
 结果为 `attribution:session_turn_only`，不会把其他 UI 插入的 turn 误归属于某个 send requestID。result 是分页证据，ready 仅表示该页观察到指定 turn 的终止事件；完整文本要累计分页。文本每条最多 16000 字符并标记 truncated；工具参数/结果、reasoning、任意 metadata、key 不返回，被省略消息仍推进 seq。

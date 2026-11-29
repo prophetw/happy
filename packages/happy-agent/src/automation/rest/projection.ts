@@ -1,4 +1,4 @@
-import { createReceiptErrorCode, redact } from '../control';
+import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
 import { ApiError } from './schema';
 import { codeBuddyOptionsDetailsSchema, launchModelValue } from './options';
 
@@ -32,7 +32,7 @@ export function projectResponse(input: unknown): Record<string, unknown> {
         if (depth === 1 && key === 'data' && typeof projected.requestID === 'string' && projected.taskID === projected.requestID
             && projected.sessionID === undefined && projected.safeToRetrySameRequestID === false) {
             const errorCode = createReceiptErrorCode(projected.state, (value as Record<string, unknown>).errorCode);
-            if (errorCode) projected.errorCode = errorCode;
+            if (errorCode) Object.assign(projected, { errorCode }, createWorkspaceFailure(errorCode, (value as Record<string, unknown>).workspaceFailure));
         }
         return projected;
     };

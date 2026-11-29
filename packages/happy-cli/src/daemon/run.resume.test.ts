@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AUTOMATION_CREATE_ENV } from './automationCreate';
+import { withManagedWorkspaceLaunch } from 'happy-agent/automation';
 
 const mocks = vi.hoisted(() => ({
   handlers: null as any,
@@ -34,6 +35,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('axios', () => ({ default: { get: mocks.get } }));
+vi.mock('happy-agent/automation', async original => {
+  const actual = await original<typeof import('happy-agent/automation')>();
+  return { ...actual, withManagedWorkspaceLaunch: vi.fn(actual.withManagedWorkspaceLaunch) };
+});
 vi.mock('os', async (importOriginal) => {
   const original = await importOriginal<typeof import('os')>();
   return { ...original, default: { ...original, homedir: () => process.env.HAPPY_HOME_DIR! } };
@@ -181,6 +186,24 @@ describe('daemon resume fallback', () => {
     expect(vi.mocked(process.kill).mock.calls).toEqual([[12344, 0], [-12344, 0]]);
     expect(mocks.lookupSession).toHaveBeenCalledExactlyOnceWith('old-session');
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it('persists a workspace admission refusal before spawning and returns it on lookup', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'happy-workspace-refusal-'));
+    mocks.happyHomeDir = home;
+    try {
+      await boot();
+      vi.mocked(withManagedWorkspaceLaunch).mockRejectedValueOnce(new Error('WORKSPACE_RECLAIM_REQUESTED'));
+      const request = { version: 1, operation: 'create', requestID: 'fenced', directory: '/project' };
+      const proof = { state: 'failed', errorCode: 'SPAWN_NOT_STARTED', workspaceFailure: 'WORKSPACE_RECLAIM_REQUESTED' };
+      expect(await mocks.handlers.automationControl(request)).toMatchObject(proof);
+      expect(await mocks.handlers.automationControl({ version: 1, operation: 'request', requestID: 'fenced' })).toMatchObject(proof);
+      expect(await mocks.handlers.automationControl(request)).toMatchObject(proof);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+    } finally {
+      mocks.happyHomeDir = '/test-only';
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('passes Codex automation defaults and independent overrides to the session CLI', async () => {

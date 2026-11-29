@@ -9,6 +9,8 @@ import { createGateway } from '../src/automation/rest/gateway';
 import { ProofClient } from '../src/automation/rest/client';
 import { HTTPWorkerRunner } from '../src/automation/rest/worker';
 import { methods } from '../src/automation/control';
+import { hash } from '../src/automation/journal';
+import { withManagedWorkspaceLaunch } from '../src/automation/rest/taskWorkspaces';
 import { encrypt, decrypt, encodeBase64, decodeBase64 } from '../src/encryption';
 import { createAutomationControl } from '../../happy-cli/src/daemon/automationControl';
 import type { LaunchOptionsPolicy, OptionCatalogEntry } from '../src/automation/rest/options';
@@ -26,7 +28,7 @@ import type { DecryptedSession, DecryptedMachine } from '../src/api';
 /** Isolated real loopback HTTP + real receipts + synthetic encrypted relay. Never reads Happy home. */
 export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
     origin?: string; additionalBrowserOrigins?: string[]; workerIntervalMs?: number; multipleProjects?: boolean; directorySelection?: boolean; serviceTokens?: import('../src/automation/rest/schema').ServiceTokensConfig;
-    projectConcurrency?: number; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[] } = {}) {
+    projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[] } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'happy-rest-fixture-')), project = join(dir, 'project'); mkdirSync(project);
     const projectB = join(dir, 'project-b'), projectC = join(dir, 'project-c'); mkdirSync(projectB); mkdirSync(projectC);
     const now = options.clock ?? Date.now;
@@ -66,12 +68,22 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
     }
     addSession('existing'); addSession('foreign', join(dir, 'different-project'));
     if (options.multipleProjects) { addSession('existingB', projectB); addSession('existingC', projectC); }
+    const machines = join(dir, 'machines');
+    const queueDirectory = options.managedWorkspaceLaunch ? join(machines, hash(registration.machineID)) : join(dir, 'queue');
     function append(sessionID: string, content: unknown, localId: string | null = null) {
         const list = ciphertext.get(sessionID)!;
         const m = { id: `message_${list.length+1}`, seq: list.length+1, localId, c: encodeBase64(encrypt(key, 'dataKey', content)) }; list.push(m); return m;
     }
     const control = createAutomationControl({ directory: join(dir, 'daemon'),
-        spawn: async (directory, launch) => { launches.push({ directory, options: launch }); const number = ++spawnCount; if (spawnBarrier) await spawnBarrier; if (spawnDelay) await new Promise(r => setTimeout(r, spawnDelay)); return { type: 'success', sessionId: addSession(`session_${number}`, directory, launch.agent).id }; },
+        spawn: async (directory, launch) => {
+            const start = async () => {
+                launches.push({ directory, options: launch }); const number = ++spawnCount;
+                if (spawnBarrier) await spawnBarrier;
+                if (spawnDelay) await new Promise(r => setTimeout(r, spawnDelay));
+                return { type: 'success', sessionId: addSession(`session_${number}`, directory, launch.agent).id };
+            };
+            return options.managedWorkspaceLaunch ? withManagedWorkspaceLaunch(directory, start, machines) : start();
+        },
         options: () => ({ defaultAgent: 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions }),
         stop: () => { processState = 'unknown'; return true; }, observe: () => processState as 'running' | 'stopping' | 'stopped' | 'unknown' });
     const transport: Transport = {
@@ -122,7 +134,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
                 return reply;
             };
         } });
-        runner = new HTTPWorkerRunner(workerTransport, registration, transport, join(dir, 'worker'), now, undefined, join(dir, 'queue'));
+        runner = new HTTPWorkerRunner(workerTransport, registration, transport, join(dir, 'worker'), now, undefined, queueDirectory);
         await runner.pollOnce(); running = runner.run(abort.signal, options.workerIntervalMs ?? 25, s => { statuses.push(s); });
     }
     async function stopWorker() { abort?.abort(); await running; abort = undefined; running = undefined; }
