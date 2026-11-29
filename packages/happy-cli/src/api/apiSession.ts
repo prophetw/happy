@@ -1266,9 +1266,10 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     /** A timeout from the ordinary UI flush is not a delivery acknowledgment. */
-    async confirmSleepOutbox(): Promise<boolean> {
+    private async confirmSleepOutbox(waitForReceipts: boolean): Promise<boolean> {
         if (!this.options.requireOutboxReceipts || this.closed || !this.socket.connected || this.relayGeneration !== 0) return false;
         if (this.hasConfirmedOutbox()) return !this.hasPendingAttachments();
+        if (!waitForReceipts) return false;
         const signal = AbortSignal.timeout(10_000);
         const sent = await Promise.race([
             this.sendSync.invalidateAndAwait().then(() => true),
@@ -1277,8 +1278,8 @@ export class ApiSessionClient extends EventEmitter {
         return sent && this.hasConfirmedOutbox() && !this.hasPendingAttachments();
     }
 
-    async confirmSleepCheckpoint(afterSeq: number): Promise<boolean> {
-        if (!await this.confirmSleepOutbox()) return false;
+    async confirmSleepCheckpoint(afterSeq: number, { waitForReceipts = true }: { waitForReceipts?: boolean } = {}): Promise<boolean> {
+        if (!await this.confirmSleepOutbox(waitForReceipts)) return false;
         // Relay rows are append-only. Recheck the tail on every handoff and retain
         // only the contiguous, decrypted output prefix for this specific input.
         if (this.sleepOutputScan?.inputSeq !== afterSeq) this.sleepOutputScan = { inputSeq: afterSeq, through: afterSeq };

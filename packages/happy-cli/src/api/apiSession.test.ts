@@ -375,6 +375,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
             client.sendSessionEvent({ type: 'ready' });
             const unconfirmed = client.confirmSleepCheckpoint(40);
             await waitForCheck(() => expect(mockAxiosPost).toHaveBeenCalledTimes(2));
+            expect(await client.confirmSleepCheckpoint(40, { waitForReceipts: false })).toBe(false);
             deadline.abort();
             expect(await unconfirmed).toBe(false);
             expect(mockAxiosGet).not.toHaveBeenCalled();
@@ -398,7 +399,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
             return { data: { messages: later.slice(0, params.limit), hasMore: later.length > params.limit } };
         });
         try {
-            expect(await client.confirmSleepOutbox()).toBe(true);
+            expect(client.hasConfirmedOutbox()).toBe(true);
             expect(mockAxiosGet).not.toHaveBeenCalled();
             expect(await client.confirmSleepCheckpoint(10)).toBe(false);
             expect(await client.confirmSleepCheckpoint(10)).toBe(true);
