@@ -1,5 +1,17 @@
 # 个人 Fork 部署入口（prophetw/happy）
 
+## 本机 Codex 空闲自动休眠（2026-11-29）
+
+本机系统 Worker 与全局 `happy` 已切换到 `ff7319d25`，固定发布包为 `~/.local/share/happy-automation/releases/codex-idle-sleep-ff7319d25/`。实际 Worker PID `3578912` 与 daemon 的状态文件和锁一致，已连接 Relay。Worker 环境使用默认的 30 分钟超时，新版普通后台会话从轮次完成且输出收到回执后开始计时。运行中的旧进程继续使用其启动版本。[适用范围、配置与手动休眠](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)
+
+切换时核对了 37 个既有会话和后端进程的 PID、启动标识及 cgroup。停写冷备共 2,277 个文件，新旧读取器均读回原有 1,348 项任务和 241 个工作区，原在途任务的派发记录仍在。`/var/lib/happy-automation-maintenance/codex-idle-sleep-ff7319d25/` 下的 `live-readback.json` 记录发布回读，`after-stop-2964829/` 保存冷备，`worker-ops.py --rollback-launch` 可切回 `8a7855ea1` 入口并保留当前数据。
+
+正式 Web 验收使用一条普通后台会话和原生 Codex `0.172.0`。只有首个 runner 使用 45 秒阈值。首轮完成后 50.923 秒触发自动休眠，交接原因为 `idle`，此时聊天里只有一条普通用户消息。重新打开历史时没有 runner。发送第二条消息后在原工作目录启动了新 runner，Happy 会话和 Codex 线程 ID 均相同。
+
+首轮浏览器沿用了自动批准权限。第二轮在聊天内显式选择 `Default`，唤醒的 runner 使用正式的 30 分钟阈值。一次只写标准输出的原生命令挂起审批 30 分 6.627 秒，期间审批 ID 以及 runner、Codex app-server、MCP 的 PID 和启动标识均保持一致。验收浏览器中途关闭过一次，重开后在同一审批上点击一次批准。两条普通输入对应两轮原生启动与完成，第二条的回复恰好一次。验收结束后用 `/sleep` 收尾并归档这条测试聊天，随后复核其工作目录内的 Happy 与 Codex 进程数为零。
+
+本机验收记录在 `.e2e-artifacts/happy-codex-idle-live.QFaG4u/held-recovery-report.json`，其中列有审批采样时间、原生轮次及归档结果。收尾时 Worker 仍为 PID `3578912`，重启计数为零。`testloop dot status` 显示聊天、派活、回传皆可用，`testloop dot doctor` 显示 7 个 Dot 就绪。
+
 ## 本机后台 Codex 对话休眠与唤醒（2026-11-29）
 
 本机 Relay、系统 Worker、全局 `happy`、正式 Web `/happy/` 和开发入口 `8989` 已切换到 `8a7855ea1`。普通后台 Codex 对话可在一轮结束后单独发送 `/sleep`，再在同一聊天中发消息继续。升级前已运行的会话沿用其原进程版本。[休眠条件与恢复行为](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)

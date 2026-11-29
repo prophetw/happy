@@ -66,8 +66,9 @@ working directory stays available. To sleep sooner, send `/sleep` by itself.
 Set `HAPPY_CODEX_IDLE_SLEEP_MS` in the daemon's environment to set the delay for
 the runners it launches. The value is a whole number of milliseconds from `1`
 to `2147483647`. `0` turns off automatic sleep and keeps `/sleep` available.
-An unset or invalid value uses the 30-minute default. Running processes use the
-setting they started with.
+An unset or invalid value uses the 30-minute default. Each runner reads the
+setting at startup. A replacement runner launched on wake inherits the
+daemon's environment, including its current timeout.
 
 Send a message in the same chat to continue. The machine's daemon checks Relay
 for new input, opens the original Codex thread in the original directory and
