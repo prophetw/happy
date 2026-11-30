@@ -216,6 +216,37 @@ describe('OAuth resource adaptation without Happy account delegation', () => {
 });
 
 describe('service-token HTTP MCP with the existing REST grant boundary', () => {
+    it('dispatches over its own listener when the public Control origin is unreachable', async () => {
+        const r = await serviceRig();
+        const grant = await serviceGrant(r, { methods: ['sessions.send', 'sessions.status', 'requests.get'], sessionIDs: ['existing'] });
+        const listen = { host: '127.0.0.1' as const, port: Number(new URL(r.address).port) };
+        await r.gateway.app.close();
+        const host = await prepareHost({
+            version: 1, role: 'host', listen, origin: 'https://control.invalid', relayURL: 'https://relay.invalid',
+            stateDirectory: r.gatewayOptions.directory, clients: r.gatewayOptions.clients, workers: [r.registration],
+            serviceTokens: { clients: [serviceClient] }, mcp: { mode: 'service-token-v1' },
+        }, () => {});
+        await host.app.listen(listen);
+        cleanup.push(() => host.app.close());
+        await r.startWorker();
+        cleanup.push(() => r.stopWorker());
+        const client = new Client({ name: 'loopback-fixture', version: '1' });
+        cleanup.push(() => client.close());
+        await client.connect(new StreamableHTTPClientTransport(new URL(r.address + '/happy-control/mcp'), {
+            requestInit: { headers: { authorization: 'Bearer ' + grant.token } },
+        }));
+        const send = { sessionID: 'existing', requestID: 'local-send', text: 'fixture' };
+        const submitted = result(await client.callTool({ name: 'happy_send', arguments: send }));
+        expect(submitted.ok, JSON.stringify(submitted)).toBe(true);
+        expect(submitted.data.state).toBe('queued');
+        const receipt = await r.waitForSubmitted('', send.requestID, async () =>
+            result(await client.callTool({ name: 'happy_request_status', arguments: { requestID: send.requestID } })));
+        expect(receipt.data.state).toBe('submitted');
+        expect(r.sendCount).toBe(1);
+        const denied = result(await client.callTool({ name: 'happy_machines', arguments: {} }));
+        expect(denied.ok).toBe(false);
+    });
+
     it('reads a multi-page stream as one result tool call and keeps explicit event cursors usable', async () => {
         const r = await serviceRig(), sessionID = 'existing', turnID = 'streamed-turn';
         const grant = await serviceGrant(r, { methods: ['sessions.status', 'sessions.result', 'sessions.logs'], sessionIDs: [sessionID] });

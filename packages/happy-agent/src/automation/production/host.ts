@@ -27,7 +27,8 @@ export async function prepareHost(input: HostConfig, audit: Parameters<typeof cr
         if (mcp && 'oauth' in mcp) mountHttpMcp(gateway.app, { resource: mcp.oauth.resource, issuer: mcp.oauth.issuer,
             oauthScope: mcp.oauth.scope, verify: oauthVerifier(mcp.oauth), bindings, skills: skills! });
         else if (mcp) mountHttpMcp(gateway.app, { mode: 'service-token-v1', resource: `${config.origin}/happy-control/mcp`,
-            controlURL: `${config.origin}/happy-control/v1`, authenticateService: gateway.authenticateService, skills: skills! });
+            controlURL: `http://${config.listen.host}:${config.listen.port}/happy-control/v1`, allowLoopback: true,
+            authenticateService: gateway.authenticateService, skills: skills! });
         // Readiness validates store/proofs/audit; it intentionally does not require a grant (bootstrap).
         gateway.app.addHook('onClose', async () => { await provider?.close(); });
         await gateway.app.ready();

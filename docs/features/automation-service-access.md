@@ -87,6 +87,8 @@
 
 代码同时支持显式 `service-token-v1` HTTP MCP 模式：在 host 已有 `serviceTokens` 配置后加入 `mcp: { "mode": "service-token-v1" }`，客户端连接同一 origin 的 `/happy-control/mcp`。Dot 的「MCP 工具」面板可使用「Happy Control 配置示例」，预设 JSON 只保存 URL。宿主声明 `capabilities.storedToken=1` 时，首选在掩码字段填写 Token 本身（不含 `Bearer` 前缀），通过加密 `testloop-mcp-connections` RPC 传递 save `token` 字符串或明确清除时的 `null`，由宿主使用 workspace 密钥加密保存；`bearer_token_env_var: "HAPPY_CONTROL_SERVICE_TOKEN"` 仍可作为环境变量/secret provider 注入的可选兼容方式。MCP 与 REST 共用同一 grant、项目/机器/方法/会话范围和撤销/到期语义，但服务令牌不是 OAuth JWT，不能用于原 OAuth MCP。真实宿主支持、真实加密和线上反代已于2026-11-05完成专用范围联调；撤权后访问拒绝，测试凭据已清理。
 
+在同一 Control 进程内，服务令牌 MCP 通过配置的回环监听地址调用 REST。公开 origin 继续用于公布 MCP 地址和校验浏览器来源，两层均按原令牌的 grant 鉴权。
+
 ### 调用顺序与接口速查
 
 以下路径均相对于 `/happy-control/v1`，鉴权由后端安全注入，示例不包含凭据值。
