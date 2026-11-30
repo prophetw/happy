@@ -560,7 +560,8 @@ it('shows queue/resource/location state and routes targeted cancellation through
 it('dismisses the iOS task sheet before opening its original workspaces', async () => {
     mocks.platform = 'ios';
     const task = { id: 'task', title: '任务', kind: 'delegate', status: 'completed', sendRequestID: 'original',
-        executionSessionId: 'actual-session', execution: { mode: 'worktree', projectID: 'project', directory: '/fixture' },
+        executionSessionId: 'actual-session', execution: { mode: 'worktree', projectID: 'project', directory: '/fixture',
+            workspaceState: 'active', reclaimState: 'waiting', reclaimReason: 'WORKSPACE_NOT_IN_MAIN' },
         steps: [], businessVerification: 'unverified' };
     const dotId = '22222222-2222-4222-8222-222222222222';
     mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
@@ -573,6 +574,11 @@ it('dismisses the iOS task sheet before opening its original workspaces', async 
     const press = (label: string) => renderer.root.findAllByType('Pressable').find((node: any) =>
         node.props.accessibilityLabel === label || (node.props.accessibilityRole === 'tab' && node.findByType('Text').props.children === label))!;
     await act(async () => press('工作').props.onPress());
+    const row=press('查看工作项：任务');
+    expect(row.findAllByType('Text').map((node:any)=>node.props.children)).toContain('待合并 · 核实合入后自动收尾');
+    task.execution.workspaceState='retired';
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(press('查看工作项：任务').findAllByType('Text').map((node:any)=>node.props.children)).toContain('工作区已回收');
     await act(async () => press('查看工作项：任务').props.onPress());
     await act(async () => press('workspaces.guidance.open').props.onPress());
     expect(renderer.root.findByType('Modal').props.visible).toBe(false);

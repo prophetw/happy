@@ -42,6 +42,18 @@ async function fixture(retireAfterIntegration = false) {
         activity:(value:Activity)=>{activity=value;},advance:(n:number)=>{clock+=n;}};
 }
 
+it('allows the empty refs directory created by newer Git but retains worktree-local refs',async()=>{
+    const f=await fixture(), m=f.manager();
+    await f.complete();
+    const refs=join(git(f.w.cwd,'rev-parse','--absolute-git-dir'),'refs');
+    mkdirSync(refs,{recursive:true});
+    expect((await m.plan(f.w.id)).reasons).toContain('no_change_needs_resolution');
+    const ref=join(refs,'keep');
+    writeFileSync(ref,git(f.w.cwd,'rev-parse','HEAD')+'\n');
+    expect((await m.plan(f.w.id)).reasons).toContain('WORKSPACE_GITDIR_ARTIFACTS');
+    expect(existsSync(ref)).toBe(true);
+});
+
 it('closes create -> queue/run -> pending result -> integrated -> planned -> removed -> query/rebuild, without losing refs',async()=>{
     const f=await fixture(),m=f.manager();
     expect((await m.plan(f.w.id)).reasons).toContain('queued_running_or_recovery_reference');
@@ -973,10 +985,16 @@ it('holds a locally committed candidate even with archive permission, then resum
     expect(status()).toMatchObject({state:'waiting',reason:'WORKSPACE_NOT_IN_MAIN'});
     expect(git(f.repo,'rev-parse',`refs/happy/workspaces/${f.w.id}/${head}`)).toBe(head);
     const op=status().operationID;
+    // A long wait before merge must not leave the next check five minutes away.
+    for (let i=0;i<5;i++) {
+        f.advance(60_000);
+        await f.manager(policy).reconcileAutomaticReclaims(archive,'owner');
+        expect(status()).toMatchObject({operationID:op,state:'waiting',reason:'WORKSPACE_NOT_IN_MAIN'});
+    }
     const writer=f.queue.enqueue({requestID:'writer',grantID:'grant',workerID:'worker',sessionID:'session',workspaceID:f.w.id,
         authorization:'',text:'writer',resources:workspaceResources(f.w,'session')});
     git(f.repo,'push','origin',head+':refs/heads/main');
-    f.advance(300_000);
+    f.advance(60_000);
     const restarted=f.manager(policy);
     await restarted.reconcileAutomaticReclaims(archive,'owner');
     expect(status()).toMatchObject({operationID:op,state:'waiting',reason:'queued_running_or_recovery_reference'});

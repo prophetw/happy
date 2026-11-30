@@ -37,6 +37,19 @@ type MemoryDraft = { binding: object; action: 'remember' | 'forget'; scope: 'dot
 type MemoryTarget = DotMemoryTarget & { nonce: number };
 const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.stringify([draft.scope, draft.key.trim().normalize('NFC')]);
 
+function taskWorkspaceSummary(execution?: {
+    mode: string; workspaceState?: string; reclaimState?: string; reclaimReason?: string; dirty?: boolean;
+}) {
+    if (execution?.mode !== 'worktree') return;
+    if (execution.workspaceState === 'retired' || execution.reclaimState === 'released') return '工作区已回收';
+    if (execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN') return '待合并 · 核实合入后自动收尾';
+    if (execution.reclaimReason === 'task_running') return '任务结束后检查回收';
+    if (execution.reclaimReason === 'queued_running_or_recovery_reference') return '等待其他任务或恢复操作释放工作区';
+    if (execution.reclaimReason === 'workspace_idle_close_pending') return '自动收尾中 · 正在关闭空闲执行会话';
+    if (execution.reclaimState === 'attention' || execution.dirty) return '工作区需处理 · 查看原因';
+    if (execution.reclaimState === 'waiting' || execution.workspaceState === 'retiring') return '工作区正在自动收尾';
+}
+
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
 export function DotSessionContent({ session, metadata, active, children, topInset = 0, retired = false }: {
     session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
@@ -320,11 +333,15 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {(wide ? sideTab : tab) !== 'work' ? observationPanel('memory') : !detail ? <Text style={muted}>尚未收到这个 Dot 的工作快照，请刷新核对。</Text> : <>
                     <Text style={heading}>工作项 · {detail.taskTotal}</Text>
                     <Text style={muted}>不同项目可以同时执行，同一项目默认最多 2 项，其余按排队顺序开始。</Text>
-                    {detail.tasks.map(task => <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`} onPress={() => setTaskId(task.id)} style={{ gap: 6, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
-                        <Text style={body}>{task.title}</Text><Text style={muted}>{testloopWorkStatus(task)}{task.projectID ? ` · ${task.projectID}` : ''}</Text>
-                        {task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') && task.recovery
-                            ? <Text numberOfLines={2} style={muted}>{task.recovery}</Text> : null}
-                    </Pressable>)}
+                    {detail.tasks.map(task => {
+                        const workspace = taskWorkspaceSummary(task.execution);
+                        return <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`} onPress={() => setTaskId(task.id)} style={{ gap: 6, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
+                            <Text style={body}>{task.title}</Text><Text style={muted}>{testloopWorkStatus(task)}{task.projectID ? ` · ${task.projectID}` : ''}</Text>
+                            {task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') && task.recovery
+                                ? <Text numberOfLines={2} style={muted}>{task.recovery}</Text> : null}
+                            {workspace && <Text style={muted}>{workspace}</Text>}
+                        </Pressable>;
+                    })}
                     {!detail.tasks.length && <Text style={muted}>这个 Dot 还没有可查看的工作项。在对话中交办即可。</Text>}
                     {detail.taskTotal > detail.tasks.length && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
                     {detail.pendingIntegration && <>

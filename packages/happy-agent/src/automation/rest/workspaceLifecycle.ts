@@ -243,6 +243,10 @@ export class WorkspaceLifecycle {
             ||readFileSync(join(gitdir,'gitdir'),'utf8').trim()!==join(w.cwd,'.git'))error('WORKSPACE_REGISTRY_CHANGED');
         const ordinary=new Set(['HEAD','index','commondir','gitdir','ORIG_HEAD','COMMIT_EDITMSG','logs']);
         if(preserveContent)ordinary.add('FETCH_HEAD');
+        // Newer Git creates an empty worktree-local refs directory at add time.
+        // A real ref, other contents, or a symlink must still retain the checkout.
+        const refs=join(gitdir,'refs'), refsStat=lstatSync(refs,{throwIfNoEntry:false});
+        if(refsStat?.isDirectory() && readdirSync(refs).length===0)ordinary.add('refs');
         if(readdirSync(gitdir).some(name=>!ordinary.has(name))
             ||existsSync(join(gitdir,'logs'))&&readdirSync(join(gitdir,'logs')).some(name=>name!=='HEAD'))error('WORKSPACE_GITDIR_ARTIFACTS');
         const fetched=preserveContent?await this.fetchedHistory(w.cwd,gitdir):undefined;
@@ -848,7 +852,10 @@ export class WorkspaceLifecycle {
             const publish=(state:WorkspaceReclaimProgress['state'],reason?:string,archive?:WorkspaceReclaimProgress['archive'])=>{
                 const previous=request!;
                 const attempts=previous.progress.reason===reason?Math.min(previous.attempts+1,8):0;
-                const nextAt=state==='released'?0:this.now()+Math.min(30_000*2**attempts,state==='attention'?1_800_000:300_000);
+                // A merge should unblock a clean checkout promptly. Keep the
+                // slower backoff for remote outages and other uncertain checks.
+                const maxDelay=state==='attention'?1_800_000:automatic&&reason==='WORKSPACE_NOT_IN_MAIN'?60_000:300_000;
+                const nextAt=state==='released'?0:this.now()+Math.min(30_000*2**attempts,maxDelay);
                 request={...previous,attempts,nextAt,progress:{operationID:previous.progress.operationID,state,reason,archive,recoveryLocation,updatedAt:this.now()}};
                 saveReclaimRequest(this.queue.directory,request,automatic);
                 if (automatic && workspace) {

@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { workspaceOwnerFixture, fixtureGit } from '../rest/fixtures/workspaceOwnerFixture';
 import { ApiError } from '../rest/schema';
 import { workspaceOwnerScope, workspaceOwnerControlProjects } from './workspaceOwner';
 import { openWorkspaceLifecycle } from './workspaces';
 import { directoryProjectID } from '../rest/schema';
+import { createWorkspaceOwnerApi } from './workspaceOwnerApi';
 const fixtures:Awaited<ReturnType<typeof workspaceOwnerFixture>>[]=[];
 const fixture=async()=>{const f=await workspaceOwnerFixture();fixtures.push(f);return f;};
 afterEach(async()=>{vi.unstubAllGlobals();for(const f of fixtures.splice(0)){await f.app.close();rmSync(f.root,{recursive:true,force:true});}});
@@ -62,6 +63,39 @@ it('keeps the older guided contract and records one scoped one-click intent',asy
     const observed=await f.api('/read',{...request,action:'detail',guidance:true,reclaim:true});
     expect(observed.body.data.item.reclaimRequest).toEqual(receipt.body.data);
     expect(existsSync(w.cwd)).toBe(true);
+});
+it('wakes closeout after a registered reclaim and continues with another project if the first fails',async()=>{
+    const f=await fixture();
+    const save=(path:string,data:unknown)=>writeFileSync(path,JSON.stringify(data),{mode:0o600});
+    const worker=JSON.parse(readFileSync(f.workerFile,'utf8')), config=JSON.parse(readFileSync(f.configFile,'utf8'));
+    const secondRoot=join(f.root,'second'), secondPolicy=join(f.root,'second.json');
+    mkdirSync(secondRoot);
+    worker.registration.projects.push({id:'second',directory:secondRoot,sessionIDs:[]});
+    config.projects.push({id:'second',name:'Second project',policyFile:secondPolicy});
+    save(f.workerFile,worker);save(f.configFile,config);
+    save(f.policyFile,{...f.policy,remote:'origin'});
+    save(secondPolicy,{...f.policy,remote:'origin',projectID:'second',root:secondRoot});
+    const seen:string[]=[];
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
+    const app=createWorkspaceOwnerApi({configFile:f.configFile,jobEntry:'fixture-not-spawned',
+        reclaimCredential:()=>f.headers.authorization,verifyOwner:async()=>worker.registration.userID,
+        verifyControl:async()=>[f.scope.projectID,'second'],run:async(owner,request,plan,authorization)=>{
+            const action=request as {action:string;projectID:string};
+            if(action.action!=='automatic-reclamation')return f.run(owner,request,plan,authorization);
+            seen.push(action.projectID);
+            return action.projectID==='second'?{ok:true,data:{}}:{ok:false,error:{code:'WORKSPACE_INSPECTION_UNCONFIRMED'}};
+        }});
+    try {
+        const response=await app.inject({method:'POST',url:'/api/workspace-owner/v1/reclaim',headers:f.headers,
+            payload:{...f.scope,workspaceID:f.workspaces.live.id}});
+        expect(response.statusCode).toBe(200);
+        expect(response.json().data.state).toBe('waiting');
+        await vi.waitFor(()=>expect(seen).toEqual([f.scope.projectID,'second']));
+        expect(existsSync(f.workspaces.live.cwd)).toBe(true);
+    } finally {
+        await app.close();
+        warn.mockRestore();
+    }
 });
 it('requires server proof for resolution; plans/explicit apply retain task query, refs and reconstruction data',async()=>{
     const f=await fixture(),w=f.workspaces.ready,main=fixtureGit(f.repo,'rev-parse','main');

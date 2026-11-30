@@ -112,18 +112,34 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
             if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply && project.policy.remote) {
-                const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
-                if (!result.ok) throw new ApiError(result.error.code,503);
+                // A failed project must not starve the other projects in this pass.
+                try {
+                    const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
+                    if (!result.ok) throw new ApiError(result.error.code,503);
+                } catch(error) {
+                    console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
+                }
             }
         }
     };
-    const schedule = () => {
+    let reclaimWakePending = false;
+    const schedule = (delay=10_000) => {
         if (!options.reclaimCredential || closing) return;
+        if (reclaiming) {
+            if (delay===0) reclaimWakePending=true;
+            return;
+        }
+        clearTimeout(reclaimTimer);
         reclaimTimer = setTimeout(() => {
             reclaiming = background().catch(error => {
                 console.warn('workspace-owner background closeout:',error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
-            }).finally(schedule);
-        },10_000);
+            }).finally(()=>{
+                reclaiming=undefined;
+                const wake=reclaimWakePending;
+                reclaimWakePending=false;
+                schedule(wake?0:10_000);
+            });
+        },delay);
     };
     app.addHook('onReady',async()=>schedule());
     app.addHook('preClose',async()=>{closing=true;clearTimeout(reclaimTimer);});
@@ -174,6 +190,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         admitted.add(req);
         const result=workspaceReclaimProgressSchema.parse(await execute(ownerID,{action:'request-reclaim',...request},undefined,req.headers.authorization));
         scope(ownerID,request,new Set(await verifyControl(req.headers.authorization,ownerID)));
+        if(result.state==='waiting')schedule(0);
         return ok(result);
     });
     app.post(`${base}/write`,async req => {

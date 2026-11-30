@@ -6,7 +6,7 @@ import { apiSocket } from '@/sync/apiSocket';
 import { getServerUrl } from '@/sync/serverConfig';
 import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
-import { workspaceManagerClient, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
+import { WorkspaceManagerError, workspaceManagerClient, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
 import { t } from '@/text';
 import type { WorkspaceItem } from '@slopus/happy-wire';
 import { WorkspaceReclaimNotice } from './WorkspaceReclaimNotice';
@@ -27,47 +27,61 @@ export function DotTaskReclaimNotice({ projectID, requestID, machineID, director
         ? machineID && workspaceManagerRpcClient(machineID,current,(id,method,request)=>apiSocket.machineRPC(id,method,request))
         : workspaceManagerClient(token??'',current),[native,machineID,current,token]);
     const [sending,setSending]=React.useState(false);
+    const [feedback,setFeedback]=React.useState<{target:string;client:typeof client;error?:string;uncertain?:boolean}>();
     const [attempt,setAttempt]=React.useState(0);
-    const [checked,save]=React.useState<{target:string;client:typeof client;attempt:number;item?:WorkspaceItem}>();
+    const [checked,save]=React.useState<{target:string;client:typeof client;attempt:number;item?:WorkspaceItem;machineID?:string}>();
     React.useEffect(()=>{
         let waiting=true;
         const read=async()=>{
             if(!client || !current()) return;
             const catalog=await client.catalog();
-            if (!catalog.projects.some(project=>project.id===projectID) || machineID && catalog.machineID!==machineID && native) return;
+            if (!catalog.projects.some(project=>project.id===projectID) || (machineID && catalog.machineID!==machineID)) return;
             const scope={machineID:catalog.machineID,projectID,action:'delivery-inventory' as const,requestID,guidance:true,reclaim:true as const};
             for (const view of (released?['released']:['pending','released']) as ('pending'|'released')[]) {
                 const page=await client.inventory({...scope,view,limit:2});
                 const choices=page.items.filter(item=>item.directory===directory && item.tasks.some(task=>task.requestID===requestID));
-                if (choices.length===1) return choices[0];
+                if (choices.length===1) return {item:choices[0],machineID:catalog.machineID};
                 if (choices.length>1) return;
             }
         };
-        const saveItem=(item?: WorkspaceItem)=>{if(waiting)save({target,client,attempt,item});};
+        const saveItem=(result?: {item:WorkspaceItem;machineID:string})=>{if(waiting)save({target,client,attempt,...result});};
         void read().then(saveItem,()=>saveItem());
         return ()=>{waiting=false;};
     },[client,current,projectID,requestID,machineID,native,directory,released,target,attempt]);
-    const matching=checked?.target===target && checked.client===client && checked.attempt===attempt ? checked : undefined;
+    const matching=checked?.target===target && checked.client===client ? checked : undefined;
+    const checking=matching?.attempt!==attempt;
     const item=matching?.item;
     const refresh=()=>setAttempt(value=>value+1);
     React.useEffect(()=>{
-        if(!item?.reclaimRequest || !['waiting','archiving','closing'].includes(item.reclaimRequest.state))return;
-        const timer=setTimeout(refresh,25_000);
+        const inProgress=item?.reclaimRequest && ['waiting','archiving','closing'].includes(item.reclaimRequest.state);
+        if(checking || sending) return;
+        if(!inProgress && (!matching || released || !item || item.state==='retired'
+            || (state!=='waiting' && !item.reasons.some(value=>value.startsWith('automatic_reclaim:waiting:')))))return;
+        const timer=setTimeout(refresh,10_000);
         return ()=>clearTimeout(timer);
-    },[item]);
-    const reclaim=item?.canRequestReclaim && client ? async()=>{
-        if(sending||!current())return;
+    },[item,matching,released,state,checking,sending]);
+    const reclaimMachine=matching?.machineID;
+    const reclaim=item?.canRequestReclaim && reclaimMachine && client ? async()=>{
+        if(sending||checking||!current())return;
         setSending(true);
+        setFeedback(undefined);
         try {
-            const catalog=await client.catalog();
-            if(current())await client.reclaim({machineID:catalog.machineID,projectID,workspaceID:item.id});
-        } catch { /* The next scoped read reconciles the stable intent. */ }
-        finally {setSending(false);refresh();}
+            const progress=await client.reclaim({machineID:reclaimMachine,projectID,workspaceID:item.id});
+            if(current()) save({target,client,attempt,machineID:reclaimMachine,item:{...item,reclaimRequest:progress,canRequestReclaim:false}});
+        } catch (error) {
+            if(current()) setFeedback(error instanceof WorkspaceManagerError && error.rejected
+                ? {target,client,error:error.message} : {target,client,uncertain:true});
+            refresh();
+        } finally {setSending(false);}
     }:undefined;
     const fallback={state:released?'retired':'active',tasks:[],reasons:state?[['automatic_reclaim',state,reason??''].join(':')]:[]};
+    const response=feedback?.target===target && feedback?.client===client && !item?.reclaimRequest ? feedback : undefined;
     return <>
-        <WorkspaceReclaimNotice item={matching?.item??fallback} open={open} reclaim={reclaim}
-            recheck={released?undefined:refresh} busy={sending||!released && !matching}/>
+        <WorkspaceReclaimNotice error={response?.error} item={matching?.item??fallback} open={open} reclaim={reclaim}
+            recheck={released?undefined:refresh} busy={sending||!released && checking}/>
+        {response?.uncertain && <Text accessibilityLiveRegion="polite" style={{color:theme.colors.textSecondary}}>
+            {t('workspaces.guidance.requestUnknown')}
+        </Text>}
         {!released && (!matching || !matching.item) && <Text accessibilityLiveRegion="polite" style={{color:theme.colors.textSecondary}}>
             {t(matching?'workspaces.guidance.unavailable':'workspaces.guidance.activeCheck')}
         </Text>}
