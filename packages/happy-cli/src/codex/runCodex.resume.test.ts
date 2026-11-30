@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
     connect: vi.fn(),
     resumeThread: vi.fn(),
     readSleepReadyThread: vi.fn(),
+    readThread: vi.fn(),
+    readWorkspaceIdleClose: vi.fn(),
+    acknowledgeWorkspaceIdleClose: vi.fn(),
     pendingPermission: vi.fn(() => false),
     requestSleep: vi.fn(),
     disconnect: vi.fn(),
@@ -39,6 +42,7 @@ const mocks = vi.hoisted(() => ({
         drainAttachmentsForUserMessage: vi.fn().mockResolvedValue([]),
         hasConfirmedOutbox: vi.fn(),
         confirmSleepCheckpoint: vi.fn(),
+        confirmNoLaterUserInput: vi.fn(),
         updateAgentState: vi.fn(),
         sendSessionProtocolMessage: vi.fn(),
         sendSessionEvent: vi.fn(),
@@ -52,6 +56,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock('node:child_process', async importOriginal => ({
     ...await importOriginal<typeof import('node:child_process')>(),
     execSync: vi.fn(() => 'codex-cli 0.172.0'),
+}));
+vi.mock('happy-agent/automation', async importOriginal => ({
+    ...await importOriginal<typeof import('happy-agent/automation')>(),
+    readWorkspaceIdleClose: mocks.readWorkspaceIdleClose,
+    acknowledgeWorkspaceIdleClose: mocks.acknowledgeWorkspaceIdleClose,
 }));
 vi.mock('ink', () => ({ render: vi.fn() }));
 vi.mock('@/ui/ink/CodexDisplay', () => ({ CodexDisplay: () => null }));
@@ -91,6 +100,7 @@ vi.mock('./codexAppServerClient', () => ({
         connect = mocks.connect;
         resumeThread = mocks.resumeThread;
         readSleepReadyThread = mocks.readSleepReadyThread;
+        readThread = mocks.readThread;
         disconnect = mocks.disconnect;
         setApprovalHandler = vi.fn();
         threadId = 'native-thread';
@@ -338,6 +348,44 @@ describe('background Codex sleep handoff', () => {
         vi.useRealTimers();
         vi.unstubAllEnvs();
         await rm(fixtureDirectory, { recursive: true, force: true });
+    });
+
+    it('requires Relay output receipts and closes an idle managed worktree without enabling chat sleep', async () => {
+        const workspace = 'a'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        const cwd = vi.spyOn(process, 'cwd').mockReturnValue(join(fixtureDirectory, 'worktrees', workspace));
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const recheck = new AbortController();
+        const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 5000 ? recheck.signal : timeout(ms));
+        mocks.session.hasConfirmedOutbox.mockReturnValue(false);
+        mocks.session.confirmNoLaterUserInput.mockResolvedValue(true);
+        const close = { request: { turnID: 'turn-completed', sequence: 11, expiresAt: Date.now() + 60_000 } };
+        mocks.readWorkspaceIdleClose.mockReturnValue(close);
+        mocks.readThread.mockResolvedValue({ thread: { id: 'native-thread', path: join(fixtureDirectory, 'history.jsonl'),
+            turns: [{ id: 'turn-completed', status: 'completed' }] } });
+        try {
+            const run = runCodex({ credentials, startedBy: 'daemon' });
+            await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+            expect(mocks.setupSession.mock.calls[0][0].sessionOptions).toMatchObject({ requireOutboxReceipts: true });
+            sendUserMessage('Finish without changing files', 11);
+            await vi.waitFor(() => expect(timeoutSpy).toHaveBeenCalledWith(5000));
+            expect(mocks.acknowledgeWorkspaceIdleClose).not.toHaveBeenCalled();
+            expect(mocks.session.close).not.toHaveBeenCalled();
+            mocks.session.hasConfirmedOutbox.mockReturnValue(true);
+            recheck.abort();
+            await run;
+            expect(mocks.acknowledgeWorkspaceIdleClose).toHaveBeenCalledExactlyOnceWith(close, 'native-thread');
+            expect(mocks.session.confirmNoLaterUserInput).toHaveBeenCalledTimes(2);
+            expect(mocks.session.close.mock.invocationCallOrder[0]).toBeLessThan(mocks.acknowledgeWorkspaceIdleClose.mock.invocationCallOrder[0]);
+            expect(mocks.sendTurn).toHaveBeenCalledOnce();
+            expect(mocks.requestSleep).not.toHaveBeenCalled();
+        } finally {
+            cwd.mockRestore();
+            timeoutSpy.mockRestore();
+            mocks.readWorkspaceIdleClose.mockReset();
+            mocks.readThread.mockReset();
+            mocks.session.confirmNoLaterUserInput.mockReset();
+        }
     });
 
     it.each([undefined, '2147483648', '-1'])('uses 30 minutes from durable receipts for an unset or invalid timeout (%s)', async value => {

@@ -217,6 +217,9 @@ export async function runCodex(opts: {
         && !isDerivedOrTaskSession(metadata) && !forkedFromSessionId && !forkedFromMessageId && !isSideChat
         && !process.env.HAPPY_TASK_ID && !process.env.HAPPY_TASK_ROOT && !process.env.HAPPY_TASK_TITLE
         && !process.env.HAPPY_FORK_CODEX_THREAD_ID && !readAutomationCreateBinding();
+    const launchWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
+    const autoCloseWorkspace = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
+        && process.cwd().endsWith('/worktrees/' + launchWorkspace) ? launchWorkspace : undefined;
     const idleSleepMs = sleepSupported ? readIdleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS) : 0;
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
@@ -281,7 +284,8 @@ export async function runCodex(opts: {
         // onto the Relay snapshot even if the daemon had its latest version.
         response: reconnecting && response ? { ...response, metadataVersion: -1 } : response,
         sessionOptions: {
-            ...(sleepSupported ? { requireOutboxReceipts: true } : {}),
+            // Dedicated worktrees use receipts for cooperative closeout, not ordinary sleep.
+            ...(sleepSupported || autoCloseWorkspace ? { requireOutboxReceipts: true } : {}),
             ...(wakeAfterSeq === undefined ? {} : { initialReceivedSeq: wakeAfterSeq, deferMessageReception: true }),
         },
         onSessionSwap: (newSession) => {
@@ -573,7 +577,6 @@ export async function runCodex(opts: {
     let abortController = new AbortController();
     let shouldExit = false;
     let killRequested = false;
-    const autoCloseWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID: string } | undefined;
     let completedThreadId: string | null = null;
 
