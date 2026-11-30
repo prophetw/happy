@@ -772,7 +772,7 @@ export class WorkspaceLifecycle {
             reclaimRequest:record?.binding===this.binding(w) && record.projectID===this.policy.projectID ? record.progress : undefined};
     }
 
-    async requestReclaim(workspaceID:string,ownerID:string):Promise<WorkspaceReclaimProgress> {
+    async requestReclaim(workspaceID:string,ownerID:string,automatic=false):Promise<WorkspaceReclaimProgress> {
         if (this.queue.access.readOnly || !this.policy.allowApply || !this.archiveActivity) error('WORKSPACE_APPLY_DISABLED');
         return this.locked(workspaceID,async()=>{
             await this.authorize();
@@ -780,20 +780,24 @@ export class WorkspaceLifecycle {
             this.ownership(w,false,false);
             if (w.execution.mode!=='worktree'||w.execution.candidate) error('WORKTREE_NOT_MANAGED');
             if(w.execution.retireAfterIntegration)error('business_acceptance_required');
+            if(automatic && (!this.policy.remote || !w.managedBy || w.cwd!==join(this.queue.directory,'worktrees',w.id)))
+                error('WORKSPACE_APPLY_DISABLED');
             return this.queue.transaction(state=>{
                 const current=this.snapshotFor(state,w.id,true).workspace;
-                const binding=this.binding(current), previous=readReclaimRequest(this.queue.directory,w.id);
+                const binding=this.binding(current), previous=readReclaimRequest(this.queue.directory,w.id,automatic?true:undefined);
                 if (previous) {
                     if(previous.ownerID!==ownerID || previous.binding!==binding || previous.policy!==this.policyHash)
                         error('WORKSPACE_AUTHORIZATION_CHANGED');
-                    if(previous.progress.state==='attention' && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))
+                    if(!automatic && previous.progress.state==='attention' && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))
                         saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()});
                     return previous.progress;
                 }
                 if(current.retirement) error('WORKSPACE_RETIRED');
-                const progress:WorkspaceReclaimProgress={operationID:hash('requested-reclaim:v1:'+binding),state:'waiting',updatedAt:this.now()};
+                if(automatic && readReclaimRequest(this.queue.directory,w.id)) error('WORKSPACE_RECLAIM_REQUESTED');
+                const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',updatedAt:this.now()};
+                if(automatic) rememberReclaimCreation(this.queue.directory,current);
                 saveReclaimRequest(this.queue.directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
-                    progress,nextAt:this.now(),attempts:0});
+                    progress,nextAt:this.now(),attempts:0},automatic);
                 return progress;
             });
         });

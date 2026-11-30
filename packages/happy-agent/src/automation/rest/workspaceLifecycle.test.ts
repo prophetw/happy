@@ -1031,3 +1031,28 @@ it('reclaims an unused checkout only after the Worker and daemon agree that crea
     expect(existsSync(f.w.cwd)).toBe(false);
     expect(probe).toHaveBeenCalledWith(expect.objectContaining({id:f.w.id}),[],undefined,true);
 });
+
+it.each(['clean','dirty after request','unmerged'] as const)('runs an explicit safe reclaim using the automatic guard: %s',async mode=>{
+    const f=await fixture(),remote=join(f.root,'remote.git'),archive=join(f.root,'owner-archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    await f.complete();
+    if(mode==='unmerged') f.save();
+    const manager=f.manager({remote:'origin',reclaimRemoteURL:remote,allowArchive:true});
+    const first=await manager.requestReclaim(f.w.id,'owner',true);
+    expect(first.state).toBe('waiting');
+    expect(await manager.requestReclaim(f.w.id,'owner',true)).toEqual(first);
+    expect(readReclaimRequest(f.queue.directory,f.w.id,false)).toBeUndefined();
+    if(mode==='dirty after request')writeFileSync(join(f.w.cwd,'keep.txt'),'new edit');
+    await manager.reconcileAutomaticReclaims(archive,'owner',true);
+    const receipt=(await manager.detail(f.w.id,false,true)).item.reclaimRequest;
+    expect(receipt?.operationID).toBe(first.operationID);
+    if(mode==='clean') {
+        expect(receipt?.state).toBe('released');
+        expect(existsSync(f.w.cwd)).toBe(false);
+        expect(await manager.requestReclaim(f.w.id,'owner',true)).toEqual(receipt);
+    } else {
+        expect(receipt?.reason).toBe(mode==='unmerged'?'WORKSPACE_NOT_IN_MAIN':'WORKSPACE_UNSAVED_ARTIFACTS');
+        expect(existsSync(f.w.cwd)).toBe(true);
+        if(mode==='dirty after request')expect(readFileSync(join(f.w.cwd,'keep.txt'),'utf8')).toBe('new edit');
+    }
+});

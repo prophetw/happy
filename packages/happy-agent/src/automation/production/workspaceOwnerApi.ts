@@ -1,4 +1,6 @@
 import Fastify from 'fastify';
+import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { fork } from 'node:child_process';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -22,6 +24,7 @@ export type WorkspaceOwnerRunner = (ownerID: string, request: unknown, plan?: un
 type Intent = { ownerID: string; fingerprint: string; request: Exclude<WorkspaceWrite,{action:'plan'}>;
     status: 'pending'|'unknown'|'settled'; receipt?: z.infer<typeof workspaceOperationSchema>; error?: string; plan?: z.infer<typeof workspacePlanSchema> };
 const base = '/api/workspace-owner/v1';
+const mcpPath = base + '/mcp';
 const beforeEffect = new Set(['WORKSPACE_MANAGER_BUSY','WORKSPACE_SCOPE_DENIED','OWNER_AUTH_REQUIRED','WORKSPACE_AUTHORIZATION_CHANGED',
     'WORKSPACE_PLAN_INVALID','WORKSPACE_PLAN_EXPIRED_OR_BLOCKED','WORKSPACE_PLAN_CHANGED','WORKSPACE_REVISION_CHANGED','WORKSPACE_HEAD_CHANGED',
     'WORKSPACE_UNSAVED_ARTIFACTS','WORKSPACE_NOT_IN_MAIN','WORKSPACE_NOT_UNCHANGED','WORKSPACE_EQUIVALENCE_UNCONFIRMED',
@@ -81,10 +84,14 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const old=limits.get(req.ip),limit=old&&old.until>now()?old:{count:0,until:now()+60000};
         if(++limit.count>240)throw new ApiError('RATE_LIMITED',429);limits.set(req.ip,limit);
         if(limits.size>1000)for(const [key,value]of limits)if(value.until<now())limits.delete(key);
-        if (!config.origins.includes(req.headers.origin ?? '')) throw new ApiError('OWNER_ORIGIN_REQUIRED',403);
+        const mcp = req.url === mcpPath;
+        if ((!mcp || req.headers.origin !== undefined) && !config.origins.includes(req.headers.origin ?? ''))
+            throw new ApiError('OWNER_ORIGIN_REQUIRED',403);
+        if(mcp && !req.headers.authorization?.startsWith('Bearer ')) throw new ApiError('OWNER_AUTH_REQUIRED',401);
         if (req.headers.authorization?.startsWith('Happy')||isServiceAuthorization(req.headers.authorization)) throw new ApiError('OWNER_AUTH_REQUIRED',401);
         const ownerID = await verifyOwner(req.headers.authorization);
         workspaceOwnerScope(options.configFile, ownerID); owners.set(req, ownerID);
+        if(mcp) return; // Each tool selects its own read or write scope.
         allowedProjects.set(req,new Set(await verifyControl(req.headers.authorization,ownerID,req.url===`${base}/read`||req.url===`${base}/catalog`)));
     });
     app.setErrorHandler((error,req,reply) => {
@@ -156,6 +163,68 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         return result.data;
     };
     app.get('/health', async () => ({ service:'workspace-owner',contractVersion:1,sourceSHA:process.env.HAPPY_WORKSPACE_SOURCE_SHA ?? 'development',activeJobs:reads.size }));
+    app.post(mcpPath,async(req,reply)=>{
+        const ownerID=owners.get(req)!;
+        const authorization=req.headers.authorization;
+        const server=new McpServer({name:'happy-workspace-owner',version:'1.0.0'});
+        const workspaceScope=workspaceRequestReclaimSchema.pick({machineID:true,projectID:true});
+        const list=workspaceScope.extend({
+            workspaceID:workspaceRequestReclaimSchema.shape.workspaceID.optional(),
+            after:workspaceRequestReclaimSchema.shape.workspaceID.optional(),
+            view:z.enum(['pending','released']).optional(),
+        }).strict();
+        const checked=async(readOnly:boolean,request:{machineID:string;projectID:string;action:string;[key:string]:unknown})=>{
+            const check=async()=>scope(ownerID,request,new Set(await verifyControl(authorization,ownerID,readOnly)));
+            await check();
+            const data=await execute(ownerID,request,undefined,authorization);
+            await check();
+            return data;
+        };
+        const tool=async(action:()=>Promise<unknown>):Promise<CallToolResult>=>{
+            let result:Record<string,unknown>;
+            let isError=false;
+            try {result=ok(await action());}
+            catch(error) {
+                isError=true;
+                result={version:1,ok:false,error:{code:error instanceof ApiError ? error.code :
+                    error instanceof ZodError ? 'INVALID_REQUEST' : 'WORKSPACE_INSPECTION_UNCONFIRMED'}};
+            }
+            return {content:[{type:'text',text:JSON.stringify(result)}],structuredContent:result,isError};
+        };
+        server.registerTool('happy_workspaces',{
+            description:'List managed workspaces and blockers for one machine and project. Use next as after to paginate, view released for history, or pass workspaceID to check the original reclaim receipt. Missing observations do not establish reclaim eligibility.',
+            inputSchema:list,annotations:{readOnlyHint:true},
+        },input=>tool(async()=>{
+            const {machineID,projectID,workspaceID,after,view}=input;
+            if(workspaceID) {
+                if(after||view)throw new ApiError('INVALID_REQUEST',400);
+                const data=await checked(true,{action:'detail',machineID,projectID,workspaceID,guidance:true,reclaim:true});
+                return workspaceDetailSchema.parse(data).item;
+            }
+            const data=await checked(true,{action:'delivery-inventory',machineID,projectID,after,view,guidance:true,reclaim:true});
+            return workspaceListSchema.parse(data);
+        }));
+        server.registerTool('happy_reclaim_workspace',{
+            description:'Request safe automatic closeout of one managed worktree. Keeps dirty or unmerged changes and never forces removal. A waiting receipt is not success; use happy_workspaces with the same workspaceID to check reclaimRequest and report released only when confirmed.',
+            inputSchema:workspaceRequestReclaimSchema,annotations:{destructiveHint:true,idempotentHint:true},
+        },input=>tool(async()=>{
+            if(!options.reclaimCredential?.())throw new ApiError('WORKSPACE_RECLAIM_UNAVAILABLE',503);
+            const data=await checked(false,{action:'request-safe-reclaim',...input});
+            const progress=workspaceReclaimProgressSchema.parse(data);
+            if(progress.state==='waiting')schedule(0);
+            return progress;
+        }));
+        const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
+        try {
+            await server.connect(transport);
+            reply.hijack();
+            reply.raw.on('close',()=>{void server.close().catch(()=>{});});
+            await transport.handleRequest(req.raw,reply.raw,req.body);
+        } catch {
+            if(!reply.raw.headersSent) {reply.raw.writeHead(503,{'content-type':'application/json'});reply.raw.end('{"error":"mcp_unavailable"}');}
+            await server.close();
+        }
+    });
     app.post(`${base}/catalog`,async req => {
         const s = workspaceOwnerScope(options.configFile,owners.get(req)!);
         return ok(workspaceCatalogSchema.parse({ ownerID:owners.get(req)!, machineID:s.worker.registration.machineID,machineName:s.worker.registration.name,automaticGC:false,

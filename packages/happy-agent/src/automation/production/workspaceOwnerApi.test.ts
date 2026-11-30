@@ -9,7 +9,7 @@ import { directoryProjectID } from '../rest/schema';
 import { createWorkspaceOwnerApi } from './workspaceOwnerApi';
 const fixtures:Awaited<ReturnType<typeof workspaceOwnerFixture>>[]=[];
 const fixture=async()=>{const f=await workspaceOwnerFixture();fixtures.push(f);return f;};
-afterEach(async()=>{vi.unstubAllGlobals();for(const f of fixtures.splice(0)){await f.app.close();rmSync(f.root,{recursive:true,force:true});}});
+afterEach(async()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();for(const f of fixtures.splice(0)){await f.app.close();rmSync(f.root,{recursive:true,force:true});}});
 
 it('uses account-owner auth and exact project scope; rejects model/service credentials and unknown request fields',async()=>{
     const f=await fixture();
@@ -201,4 +201,49 @@ it('automatically settles opted-in work through owner-authorized business accept
         expect(blocked.body.data.receipt).toMatchObject({state:'failed',reason});
         expect(existsSync(f.workspaces[name].cwd)).toBe(true);
     }
+});
+
+it('exposes only the two workspace tools through Owner MCP and routes reclaim through the strict action',async()=>{
+    const f=await fixture(),calls:string[]=[],remote=join(f.root,'remote.git');
+    fixtureGit(f.repo,'init','--bare',remote);fixtureGit(f.repo,'remote','add','origin',remote);fixtureGit(f.repo,'push','origin','main');
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,remote:'origin'}));
+    vi.stubEnv('HAPPY_WORKSPACE_RECLAIM_REMOTE_PINS',JSON.stringify({[f.scope.projectID]:remote}));
+    const app=createWorkspaceOwnerApi({
+        configFile:f.configFile,jobEntry:'fixture-not-spawned',reclaimCredential:()=>f.headers.authorization,
+        verifyOwner:async auth=>{if(auth!==f.headers.authorization)throw new ApiError('OWNER_AUTH_REQUIRED',401);return 'fixture-owner';},
+        verifyControl:async()=>[f.scope.projectID],
+        run:async(owner,request,plan,auth)=>{
+            const {action}=request as {action:string};
+            calls.push(action);
+            if(action==='automatic-reclamation')return {ok:true,data:{}};
+            return f.run(owner,request,plan,auth);
+        },
+    });
+    try {
+        const url=await app.listen({host:'127.0.0.1',port:0})+'/api/workspace-owner/v1/mcp';
+        const rpc=(method:string,params:unknown={},headers:Record<string,string>={})=>fetch(url,{
+            method:'POST',headers:{accept:'application/json, text/event-stream','content-type':'application/json',
+                authorization:f.headers.authorization,...headers},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),
+        });
+        expect((await rpc('tools/list',{}, {authorization:'Bearer hsvc1.fixture.invalid'})).status).toBe(401);
+        expect((await rpc('tools/list',{}, {origin:'https://evil.invalid'})).status).toBe(403);
+        const list=await (await rpc('tools/list')).json() as {result:{tools:{name:string}[]}};
+        expect(list.result.tools.map((t:{name:string})=>t.name)).toEqual(['happy_workspaces','happy_reclaim_workspace']);
+        const args={...f.scope,workspaceID:f.workspaces.ready.id};
+        const call=async(name:string,input:Record<string,unknown>)=>{
+            const response=await rpc('tools/call',{name,arguments:input});
+            expect(response.status).toBe(200);
+            return (await response.json() as {result:{isError?:boolean;structuredContent:{data?:unknown;error?:{code:string}}}}).result;
+        };
+        const inspected=await call('happy_workspaces',args);
+        expect(inspected.structuredContent.data).toMatchObject({id:args.workspaceID});
+        expect(JSON.stringify(inspected)).not.toContain('synthetic fixture input');
+        const denied=await call('happy_reclaim_workspace',{...args,projectID:'foreign'});
+        expect(denied.isError).toBe(true);expect(denied.structuredContent.error?.code).toBe('WORKSPACE_SCOPE_DENIED');
+        const queued=await call('happy_reclaim_workspace',args);
+        expect(queued.structuredContent.data).toMatchObject({operationID:expect.stringMatching(/^[0-9a-f]{64}$/),state:'waiting'});
+        expect((await call('happy_workspaces',args)).structuredContent.data).toMatchObject({reclaimRequest:queued.structuredContent.data});
+        expect(calls.filter(x=>x==='request-safe-reclaim')).toHaveLength(1);
+        expect(calls).not.toContain('request-reclaim');
+    } finally {await app.close();}
 });

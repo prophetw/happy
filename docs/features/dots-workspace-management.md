@@ -123,3 +123,21 @@ policy每次请求重新读取；allowApply由原策略控制，不改allowArchi
 设置 `HAPPY_WORKSPACE_FIXTURE_ROOT` 与 `HAPPY_WORKSPACE_FIXTURE_SOCKET` 可通过仅指向该夹具的独立 socket 验证真实进程核验。夹具根为新建的 `/tmp/happy-owner-ui-*`，单元的工作区根对应夹具内的 `fixture-machine`。
 
 设置 `HAPPY_WORKSPACE_RESTART_FIXTURE=1` 测试恢复列表。专用浏览器入口、Owner 服务进程和 SQLite 之外的队列文件都在隔离目录中，远端为本地 bare Git。脚本强制重启 Owner，验证未提交、已推、已合入待收尾、目录和归属缺失，再执行一次实际自测、推送、合入、归档释放和回执丢失后的读取。
+
+### 通过 Agent 盘点和安全回收，不打开 UI
+
+Workspace Owner 的回环地址提供独立的 Streamable HTTP MCP：
+`http://127.0.0.1:<Owner 配置中的 listen.port>/api/workspace-owner/v1/mcp`。
+在同机 MCP 客户端的凭据配置中提供已授权的 Happy 账号 Owner Bearer，
+不要把它放进 Agent 的对话、任务正文或普通派活的 service token。原 Web 和机器 RPC 不变。
+MCP 不需要浏览器 Origin；如果客户端发送 Origin，仍必须在 Owner 的允许列表内。
+不要把此 Owner 端口公开到网络。
+
+- `happy_workspaces(machineID, projectID)`：按项目盘点，每页最多 5 项，
+  用 `after=next` 继续；可设 `view=released` 查历史，或传 `workspaceID` 追踪单项。
+- `happy_reclaim_workspace(machineID, projectID, workspaceID)`：提交原工作区的安全回收请求，
+  使用同一回收操作 ID，不调用可归档未合入改动的手动入口。Owner 后台实际执行时会重新检查，
+  只有无未提交改动、没改过或已确认合入、且没有未决任务或进程占用才会回收。
+  已收到 `waiting` 只代表受理；通过 `happy_workspaces` 读同一 `reclaimRequest.operationID`，
+  以 `state=released` 为完成。已有其他回收操作时先检查其回执，不重复提交。
+  此工具需要 Owner 原有的自动回收凭据及项目策略，不提供强删、合并或强制停止。
