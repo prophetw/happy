@@ -3,6 +3,7 @@ import * as React from 'react';
 import { ActivityIndicator, AppState, Pressable, Text, View } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { useUnistyles } from 'react-native-unistyles';
+import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '@/auth/AuthContext';
 import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
@@ -14,6 +15,7 @@ import { ObservationOverviewSchema, ObservationResponseSchema, observationError,
     requestDotObservation, type ObservationEvent, type ObservationMemoryVersion, type ObservationOverview, type ObservationSummary,
     type MemoryScope, type ObservationRequest, type ObservationResponse } from '@/sync/dotObservation';
 import { kindLabel } from '@/sync/dotMemoryKinds';
+import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 
 type Mode = 'activity' | 'memory' | 'basis';
 const date = (value: string | null | undefined) => value ? new Date(value).toLocaleString() : '未记录';
@@ -30,11 +32,17 @@ const states: Record<string, string> = { queued: '等待处理', planning: '理�
     succeeded: '已完成', failed: '执行失败', canceled: '已取消', executing: '执行中', reviewing: '独立验收中', repairing: '返工中',
     'waiting-resource': '等待执行资源', cancelled: '已取消',
     canceling: '取消中', completed: '执行结束', observing: '执行状态待确认', creating: '创建执行会话', created: '会话已创建，尚未交办', sending: '发送交办', prepared: '准备派工' };
+const actionStatuses = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
+const formatEventStatus = (status: string) => status.split(':').map(item => states[item] ?? item).join(' · ');
+const workStatusChanged = (event: ObservationEvent) =>
+    event.kind === 'run' && Boolean(event.previousStatus && event.previousStatus !== event.status);
+
 function eventTitle(event: ObservationEvent) {
     if (event.kind === 'delivery') return `回报 · ${{ pending: '等待发送', accepted: '服务端已接收，待核对入库', stored_verified: '已核对入库', error: '发送错误' }[event.status] ?? event.status}`;
     if (event.kind === 'dot') return event.previousStatus ? '名称或职责已修改' : 'Dot 已创建';
     if (event.kind === 'memory') return `${event.status === 'deleted' ? '已忘记' : event.status === 'confirm' ? '已确认' : '已保存或更新'}：${label(event.label, event.keyDigest!)}`;
-    const status = event.status.split(':').map(item => states[item] ?? item).join(' · ');
+    const current = formatEventStatus(event.status);
+    const status = workStatusChanged(event) ? `${formatEventStatus(event.previousStatus!)} → ${current}` : current;
     return `${event.kind === 'turn' ? '对话' : event.kind === 'memory-proposal' ? '记忆提案' : '工作'} · ${status}`;
 }
 
@@ -161,7 +169,8 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
     const canInspectMove = Boolean(localMoveScope && facts?.memory?.access.includes('read'));
     const moving = busy || move.busy;
     const colors = theme.colors;
-    const body = { color: colors.text, fontSize: 14, lineHeight: 22 }, muted = { color: colors.textSecondary, fontSize: 12, lineHeight: 18 };
+    const panelColors = dotPanelColors(theme);
+    const body = { color: colors.text, fontSize: 14, lineHeight: 22 }, muted = { color: panelColors.secondary, fontSize: 12, lineHeight: 18 };
     const card = { gap: 6, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.divider };
     const button = (title: string, run: () => void, customStyle?: object, textStyle?: object) => <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={moving}
         onPress={run} style={[{ paddingVertical: 8, paddingHorizontal: 12, minHeight: 36, backgroundColor: colors.surfaceHigh, borderRadius: 8, justifyContent: 'center', opacity: moving ? 0.5 : 1 }, customStyle]}>
@@ -173,20 +182,28 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
     const clipped = (value: { text: string; truncated: boolean }) => <Text selectable style={body}>{value.text || '无'}{value.truncated ? '\n（展示内容已截断）' : ''}</Text>;
     const events = (items: ObservationEvent[]) => items.map(event => {
         const title = compactActivity && event.workId ? facts?.tasks.find(task => task.id === event.workId)?.title : undefined;
-        return <View key={event.id} style={card}>
+        const statuses = event.status.split(':');
+        const execution = event.kind === 'run' || event.kind === 'turn';
+        const failed = execution && statuses.includes('failed') || event.kind === 'delivery' && event.status === 'error';
+        const needsAction = execution && statuses.some(status => actionStatuses.has(status))
+            || event.kind === 'memory-proposal' && event.status === 'proposed';
+        const accent = !compactActivity ? undefined : failed ? panelColors.failure
+            : needsAction ? panelColors.attention : workStatusChanged(event) ? panelColors.progress : undefined;
+        const canOpenMemory = event.keyDigest && facts?.memory?.access.includes('read');
+        return <View key={event.id} style={[card, compactActivity && dotPanelRowAccent(accent)]}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', columnGap: 8 }}>
-                <Text style={{ ...body, fontWeight: '500' }}>{eventTitle(event)}</Text>
+                <Text style={[body, { color: accent ?? colors.text, fontWeight: accent ? '600' : '500' }]}>{eventTitle(event)}</Text>
                 <Text style={muted}>{date(event.at)}</Text>
             </View>
             {title && <Text style={body}>{title}</Text>}
             {event.reason && <Text style={muted}>原因：{testloopWorkQueueReason(event.reason)}</Text>}
             {event.previousIdentity && <><Text style={muted}>修改前：{event.previousIdentity.name}</Text><Text selectable style={body}>{event.previousIdentity.instruction}</Text></>}
             {event.identity && <><Text style={muted}>修改后：{event.identity.name}</Text><Text selectable style={body}>{event.identity.instruction}</Text></>}
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+            {(event.turnId || event.workId || canOpenMemory) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
                 {event.turnId && button('查看本轮依据', () => turn(event.turnId!))}
                 {event.workId && button('查看工作经过', () => work(event.workId!))}
-                {event.keyDigest && facts?.memory?.access.includes('read') && button('查看记忆记录', () => memory(event.keyDigest!))}
-            </View>
+                {canOpenMemory && button('查看记忆记录', () => memory(event.keyDigest!))}
+            </View>}
         </View>;
     });
     const listTurns = (items: { id: string; seq: number; createdAt: string; source: string; status: string; trigger: { text: string; truncated: boolean }; memoryRevision?: number }[]) => items.map(item => <View key={`${item.id}:${item.memoryRevision ?? ''}`} style={card}>
@@ -247,13 +264,22 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             {refresh}
         </View>}
         {mode === 'memory' && <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            {(['dot', 'user'] as const).map(value => <Pressable key={value} accessibilityRole="button" accessibilityLabel={value === 'dot' ? 'Dot级记忆' : '用户级记忆'}
-                accessibilityState={{ selected: memoryScope === value }} onPress={() => {
-                    if (memoryScope !== value) { setMemoryScope(value); setCatalogStart(null); }
-                    setOpenedMemory(null);
-                }} style={{ padding: 10, borderRadius: 8, backgroundColor: memoryScope === value ? colors.surfaceHigh : 'transparent' }}>
-                <Text style={body}>{compactList ? (value === 'dot' ? '当前 Dot' : '用户共享') : (value === 'dot' ? 'Dot级 · 私有' : '用户级 · 所有Dot共享')}</Text>
-            </Pressable>)}
+            {(['dot', 'user'] as const).map(value => {
+                const selected = memoryScope === value;
+                return <Pressable key={value} accessibilityRole="button" accessibilityLabel={value === 'dot' ? 'Dot级记忆' : '用户级记忆'}
+                    accessibilityState={{ selected }} onPress={() => {
+                        if (!selected) { setMemoryScope(value); setCatalogStart(null); }
+                        setOpenedMemory(null);
+                    }} style={{ paddingHorizontal: 10, paddingVertical: compactList ? 6 : 10, minHeight: compactList ? 40 : undefined,
+                        borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 6,
+                        backgroundColor: selected ? colors.surfaceSelected : 'transparent' }}>
+                    {compactList && <Ionicons accessible={false} name={value === 'dot' ? 'person-outline' : 'people-outline'}
+                        size={15} color={selected ? colors.text : panelColors.secondary} />}
+                    <Text style={[body, compactList && { color: selected ? colors.text : panelColors.secondary, fontWeight: selected ? '600' : '400' }]}>
+                        {compactList ? (value === 'dot' ? '当前 Dot' : '用户共享') : (value === 'dot' ? 'Dot级 · 私有' : '用户级 · 所有Dot共享')}
+                    </Text>
+                </Pressable>;
+            })}
             {compactList && !detail && !catalogStart && <View style={{ marginLeft: 'auto' }}>{refresh}</View>}
         </View>}
         {mode === 'memory' && !compactList && <Text style={muted}>{memoryScope === 'user' ? '同一宿主账号的通用记忆；只操作用户级，不影响同名Dot级记录。' : '仅当前Dot可用；只操作Dot级，不影响同名用户级记录。'}</Text>}
@@ -289,7 +315,13 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
         </>}
         {result?.action === 'memories' && <>
             {compactList && !catalogStart && canReadMemory && <>
-                {unconfirmed > 0 && button(`待确认 ${unconfirmed} 条`, () => openCatalog('unconfirmed'))}
+                {unconfirmed > 0 && button(`待确认 ${unconfirmed} 条`, () => openCatalog('unconfirmed'),
+                    { ...dotPanelRowAccent(panelColors.attention), backgroundColor: colors.box.warning.background },
+                    { color: panelColors.attention, fontWeight: '600', textAlign: 'left' })}
+                {highlights.length > 0 && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: -6 }}>
+                    <Ionicons accessible={false} name="checkmark-circle-outline" size={16} color={panelColors.secondary} />
+                    <Text accessibilityRole="header" style={[body, { fontWeight: '600' }]}>已确认</Text>
+                </View>}
                 {!highlights.length && <Text style={muted}>{facts?.memory?.total
                     ? '本页暂无已确认的偏好或职责，可查看全部记忆。' : '此范围暂无记忆。'}</Text>}
             </>}
@@ -316,11 +348,13 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             {(!compactList || canReadMemory) && highlights.map(item => <View key={item.keyDigest}><Pressable accessibilityRole="button"
                 accessibilityLabel={`查看记忆：${label(item.key, item.keyDigest)}`} disabled={moving}
                 onPress={() => memory(item.keyDigest)}
-                style={({ pressed }) => ({ ...card, opacity: pressed ? 0.7 : 1 })}>
+                style={({ pressed }) => [card, item.status === 'unconfirmed' && dotPanelRowAccent(panelColors.attention), { opacity: pressed ? 0.7 : 1 }]}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                     <Text style={{ ...body, fontWeight: '600', flex: 1 }} numberOfLines={1}>{label(item.key, item.keyDigest)}</Text>
                     <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surfaceHigh, marginLeft: 8 }}>
-                        <Text style={[muted, { fontSize: 11 }]}>{compactList && !catalogStart && item.kind ? kindLabel(item.kind) : observationMemoryStatus[item.status]}</Text>
+                        <Text style={[muted, { fontSize: 11 }, item.status === 'unconfirmed' && { color: panelColors.attention, fontWeight: '600' }]}>
+                            {compactList && !catalogStart && item.kind ? kindLabel(item.kind) : observationMemoryStatus[item.status]}
+                        </Text>
                     </View>
                 </View>
                 {item.status !== 'deleted' && item.preview && <Text selectable numberOfLines={compactList && !catalogStart ? 2 : 4}
@@ -341,7 +375,9 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 2 }}>
                 <Text style={{ ...body, fontSize: 16, fontWeight: '600', flex: 1 }}>{label(result.memory.key, result.memory.keyDigest)}</Text>
                 <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6, backgroundColor: colors.surfaceHigh }}>
-                    <Text style={[muted, { fontSize: 12 }]}>{observationMemoryStatus[result.memory.status]}</Text>
+                    <Text style={[muted, result.memory.status === 'unconfirmed' && { color: panelColors.attention, fontWeight: '600' }]}>
+                        {observationMemoryStatus[result.memory.status]}
+                    </Text>
                 </View>
             </View>
             <View style={{ flexDirection: 'row', gap: 6, padding: 3, backgroundColor: colors.surfaceHigh, borderRadius: 8 }}>

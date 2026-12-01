@@ -25,9 +25,17 @@ vi.mock('@react-navigation/native', async () => {
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     return { View: host('View'), Text: host('Text'), Pressable: host('Pressable'), ActivityIndicator: host('ActivityIndicator'),
+        Platform: { select: (values: Record<string, unknown>) => values.web ?? values.default },
         AppState: { addEventListener: (_: string, callback: (state: string) => void) => { mocks.background = callback; return { remove: vi.fn() }; } } };
 });
-vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: { text: '#000', textSecondary: '#666', surfaceHigh: '#eee', divider: '#ccc' } } }) }));
+vi.mock('react-native-unistyles', async () => {
+    const { lightTheme } = await import('@/theme');
+    return { useUnistyles: () => ({ theme: lightTheme }) };
+});
+vi.mock('@expo/vector-icons', async () => {
+    const { createElement } = await import('react');
+    return { Ionicons: (props: object) => createElement('Ionicons', props) };
+});
 import { DotObservationPanel } from './DotObservationPanel';
 const workspaceId = '11111111-1111-4111-8111-111111111111', dotId = '22222222-2222-4222-8222-222222222222';
 const turnId = '33333333-3333-4333-8333-333333333333', keyDigest = 'sha256:' + 'b'.repeat(64), snapshotId = 'sha256:' + 'a'.repeat(64);
@@ -92,7 +100,7 @@ it('explains an old dirty-directory wait without asking the user to clean their 
             reason: 'integration_worktree_dirty', workId: turnId, turnId: null }]) } }
         : normal(session, method, query));
     const f = await render();
-    expect(f.text()).toContain('工作 · 等待执行资源');
+    expect(f.text()).toContain('工作 · 理解需求中 → 等待执行资源');
     expect(f.text()).toContain('保留改动并按原请求继续');
     expect(f.text()).toContain('无需清理目录');
     expect(f.text()).not.toContain('integration_worktree_dirty');
@@ -105,7 +113,7 @@ it('shows a temporarily unreadable running task with retry guidance instead of c
             reason: 'WORKER_UNAVAILABLE', workId: turnId, turnId: null }]) } }
         : normal(session, method, query));
     const f = await render();
-    expect(f.text()).toContain('工作 · 执行中'); expect(f.text()).toContain('自动重试状态查询');
+    expect(f.text()).toContain('工作 · 理解需求中 → 执行中'); expect(f.text()).toContain('自动重试状态查询');
     expect(f.text()).not.toContain('遇到阻塞'); expect(f.text()).not.toContain('WORKER_UNAVAILABLE');
 });
 it('opens the frozen context from activity and distinguishes memory locations and selection reasons', async () => {
@@ -184,6 +192,7 @@ it('summarizes confirmed preferences, keeps pending items reachable, and drops p
     const f = await render('memory', { compactMemory: true });
     expect(mocks.rpc.mock.calls[0][2]).toMatchObject({ scope: 'dot', status: 'effective' });
     expect(f.text()).toContain('先做验收');
+    expect(f.text()).toContain('已确认');
     expect(f.text()).not.toMatch(/旧条目|记忆共|宿主：|已过期/);
     await f.click('待确认 1 条');
     expect(f.button('查看记忆：需确认的职责')).toBeTruthy();

@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'w
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'Modal', 'TextInput'].map(name => [name, host(name)])),
-        Platform: { get OS() { return mocks.platform; } } };
+        Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('react-native-safe-area-context', async () => {
@@ -15,9 +15,11 @@ vi.mock('react-native-safe-area-context', async () => {
     return { SafeAreaProvider: (props: any) => createElement('SafeAreaProvider', props, props.children),
         SafeAreaView: (props: any) => createElement('SafeAreaView', props, props.children) };
 });
-vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: { text: '#000', textSecondary: '#666', surface: '#fff', surfaceHigh: '#eee', divider: '#ccc' } } }),
-    StyleSheet: { create: (styles: any) => typeof styles === 'function'
-        ? styles({ colors: { text: '#000', textSecondary: '#666', surface: '#fff', surfaceHigh: '#eee', divider: '#ccc' } }) : styles } }));
+vi.mock('react-native-unistyles', async () => {
+    const { lightTheme } = await import('@/theme');
+    return { useUnistyles: () => ({ theme: lightTheme }),
+        StyleSheet: { create: (styles: any) => typeof styles === 'function' ? styles(lightTheme) : styles } };
+});
 vi.mock('@react-navigation/native', async () => {
     const module = await import('react'); return { useFocusEffect: (callback: () => void) => module.useEffect(callback, [callback]) };
 });

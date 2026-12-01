@@ -24,6 +24,7 @@ import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
 import { DotObservationPanel } from './DotObservationPanel';
+import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 import { DotMemoryToolHint } from './DotMemoryToolHint';
 import { DotRecoveryNotice } from './DotRecoveryNotice';
 import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/tools/ToolCallRendererContext';
@@ -35,6 +36,7 @@ type Tab = 'chat' | SideTab;
 const tabLabels = { chat: '对话', work: '工作', memory: '记忆', activity: '活动' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
+const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
 type MemoryDraft = { binding: object; action: 'remember' | 'forget'; scope: 'dot' | 'user'; key: string; text: string;
     kind: 'fact' | 'preference' | 'commitment'; json: boolean; expiresAt: string | null; existing: boolean; revision: number; savedText?: string };
 type MemoryTarget = DotMemoryTarget & { nonce: number };
@@ -61,6 +63,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const { theme } = useUnistyles();
     const { credentials, isAuthenticated } = useAuth(), server = getServerUrl();
     const colors = theme.colors;
+    const panelColors = dotPanelColors(theme);
     const realtime = useRealtimeStatus();
     useSessionVisibility(session.id, active && !retired, false, realtime);
     const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId);
@@ -360,7 +363,13 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         else if (finishedWork.has(task.status)) sections.history.push(task);
         else sections.current.push(task);
     }
-    const workRow = (task: Work, foreground = false) => {
+    const workRow = (task: Work, section?: keyof typeof sections) => {
+        const foreground = section === 'attention' || section === 'current';
+        const accent = !section ? undefined : task.status === 'failed' ? panelColors.failure
+            : section === 'attention' ? panelColors.attention
+            : section === 'current' && (workInProgress.has(task.status) || task.goalPhase === 'reviewing' || task.goalPhase === 'repairing')
+                ? panelColors.progress : undefined;
+        const titleStyle = section === 'history' ? { color: panelColors.secondary } : foreground ? { fontWeight: '600' as const } : undefined;
         const workspace = taskWorkspaceSummary(task.execution);
         const status = testloopWorkStatus(task);
         const reason = task.queueReason || task.reason;
@@ -371,10 +380,14 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 : task.recovery || readableReason) : null;
         return <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
             onPress={() => { setTaskId(task.id); setShowTaskDetails(false); }}
-            style={{ gap: compactPanel ? 2 : 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
-            <Text style={body} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>
-            <Text style={muted}>{status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}</Text>
-            {hint && hint !== status && <Text numberOfLines={2} style={muted}>{hint}</Text>}
+            accessibilityHint={status}
+            style={[{ gap: compactPanel ? 2 : 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider },
+                section && dotPanelRowAccent(accent)]}>
+            <Text style={[body, titleStyle]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>
+            <Text style={[muted, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
+                {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
+            </Text>
+            {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
         </Pressable>;
     };
@@ -437,10 +450,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     {action('刷新工作项', () => void data.refresh(), data.refreshing, true)}
                 </View>
                 {detail && <>
-                    {sections.attention.length > 0 && <View>{sections.attention.map(task => workRow(task, true))}</View>}
+                    {sections.attention.length > 0 && <View>{sections.attention.map(task => workRow(task, 'attention'))}</View>}
                     {sections.current.length > 0 && <View>
                         {sections.attention.length > 0 && <Text accessibilityRole="header" style={heading}>推进中</Text>}
-                        {sections.current.map(task => workRow(task, true))}
+                        {sections.current.map(task => workRow(task, 'current'))}
                     </View>}
                     {workTruncated && <Text style={muted}>工作台已读取 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
                     {detail.pendingIntegration && detail.pendingIntegration.total > 0 && <>
@@ -457,7 +470,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 </View>}
                 {sections.history.length > 0 && <>
                     {action(showHistory ? '收起历史工作' : '展开历史工作', () => setShowHistory(value => !value), false, true)}
-                    {showHistory && <>{sections.history.map(task => workRow(task))}
+                    {showHistory && <>{sections.history.map(task => workRow(task, 'history'))}
                         {view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
                     </>}
                 </>}
