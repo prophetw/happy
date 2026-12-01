@@ -512,7 +512,8 @@ export class TaskQueue {
             state: t.state === 'cancelled' ? 'cancelled' : t.seq !== undefined ? 'submitted' : t.state,
             executionState: t.state, executionDispatched: t.dispatched, queueReason: t.reason,
             ...(!t.legacy ? { timing: { admittedAt: t.createdAt, resourceAt: t.dispatched ? t.resourceAt : undefined, startedAt: t.startedAt, endedAt: t.endedAt } } : {}),
-            ...(t.dispatched && ['failed','cancelled'].includes(t.state) && !t.reason?.startsWith('CANDIDATE_') ? {process:'stopped'}:{}),
+            ...(t.dispatched && ['failed','cancelled'].includes(t.state)
+                && t.reason !== 'turn_failed' && !t.reason?.startsWith('CANDIDATE_') ? {process:'stopped'}:{}),
             seq: t.seq, messageID: t.messageID, turnID: t.turnID,
             ...(workspace ? { execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch,
                 baseCommit: workspace.baseCommit, resultCommit: t.resultCommit, dirty: t.worktreeDirty, projectID: workspace.projectID, port: workspace.port,

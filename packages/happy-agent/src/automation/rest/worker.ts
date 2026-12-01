@@ -399,6 +399,7 @@ export class ScopedWorker {
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
                 const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
                 const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
+                    laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed',
                     externalRunning: latest === 'running' && (!t.dispatched || latestTurn !== turnID), ...this.schedulingProof(local, state.process) };
                 if (!workspace) return result;
                 if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);

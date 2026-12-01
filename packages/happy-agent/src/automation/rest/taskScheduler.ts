@@ -4,7 +4,7 @@ import type { TestEvidence } from './execution';
 
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
-    outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean;
+    outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
@@ -64,13 +64,16 @@ export class TaskScheduler {
                 } else if (observation.candidateError) {
                     current.state = 'failed'; current.reason = observation.candidateError; current.finishedAt = Date.now();
                 } else if (observation.outcome && observation.outcome !== 'running' && !observation.externalRunning) {
-                    // Partial is a terminal turn outcome, not a process-exit claim.
-                    // CodeBuddy stays alive for the next prompt; close this queue item
-                    // without stopping the process or replaying the completed input.
-                    if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped') { current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed'; }
-                    else {
+                    // A later successful turn confirms the session recovered from the failed turn.
+                    const sessionCanContinue = observation.process === 'running'
+                        || observation.process === 'unknown' && observation.dispatchable === true;
+                    const recoveredFailure = observation.outcome === 'failed' && observation.laterTurnCompleted && sessionCanContinue;
+                    if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
+                        current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed';
+                    } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;
-                        current.finishedAt = Date.now(); current.reason = observation.outcome === 'partial' ? 'partial_success' : undefined;
+                        current.finishedAt = Date.now();
+                        current.reason = observation.outcome === 'partial' ? 'partial_success' : recoveredFailure ? 'turn_failed' : undefined;
                         current.checkoutDigest = observation.checkoutDigest; current.testResult = observation.testResult;
                     }
                 } else if (observation.externalRunning && !current.legacy) {

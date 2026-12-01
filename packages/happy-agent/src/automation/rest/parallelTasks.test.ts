@@ -104,6 +104,51 @@ describe('durable machine queue with actual Git worktrees and session processes'
 });
 
 
+it.each(['current owner', 'previous owner'])('releases a failed turn after a later turn completes under the %s', async owner => {
+    const f = setup();
+    const session = await f.create('session');
+    await f.send(session.sessionID, 'failed', 'missing-directory/failed.txt');
+    await f.tick();
+    f.release('failed');
+    await until(async () => { await f.tick(); return f.state('failed') === 'blocked'; });
+    const blocked = (await f.call('requests.get', { requestID: 'failed' })).data;
+    expect(blocked).toMatchObject({ queueReason: 'turn_ended_process_unconfirmed', turnID: expect.any(String) });
+    const accepted = await f.send(session.sessionID, 'follow-up');
+
+    const liveSession = f.sessions().find(s => s.id === session.sessionID)!;
+    const restarted = owner === 'previous owner';
+    const current = restarted ? fixtureWorker(f.root) : f;
+    if (restarted) {
+        expect(current.worker.processProofs.verify(liveSession)).toBe(true);
+        const rpc = current.transport.rpc;
+        current.transport.rpc = (machine, input, grant) => input.operation === 'status' && input.sessionID === session.sessionID
+            ? Promise.resolve({ version: 1, process: 'unknown' }) : rpc(machine, input, grant);
+    }
+    const tick = () => current.worker.scheduler.tick();
+    const receipt = async (requestID: string) => (await current.call('requests.get', { requestID })).data;
+    await tick();
+    expect(await receipt('follow-up')).toMatchObject({ queueReason: 'session_turn', executionDispatched: false });
+
+    const later = await f.transport.send(liveSession, 'external-input', 'later.txt');
+    await until(() => f.messages(session.sessionID).some(m => m.content?.content?.turn === `turn${later.seq}`));
+    await tick();
+    expect(await receipt('follow-up')).toMatchObject({ queueReason: 'session_turn', executionDispatched: false });
+
+    writeFileSync(join(f.root, 'sessions', session.sessionID, `release-${later.seq}`), '');
+    await until(() => f.messages(session.sessionID).some(m => m.content?.content?.turn === `turn${later.seq}`
+        && m.content.content.ev?.t === 'turn-end'));
+    await tick();
+
+    const failed = await receipt('failed');
+    expect(failed).toMatchObject({ executionState: 'failed', executionDispatched: true, turnID: blocked.turnID, seq: blocked.seq });
+    expect(failed).not.toHaveProperty('process');
+    const resumed = await receipt('follow-up');
+    expect(resumed).toMatchObject({ queueID: accepted.queueID, sessionID: session.sessionID, executionState: 'running' });
+    await tick();
+    expect(f.messages(session.sessionID).filter(m => m.localId).map(m => m.seq)).toEqual([failed.seq, later.seq, resumed.seq]);
+    expect(f.sessions().find(s => s.id === session.sessionID)?.metadata.hostPid).toBe(liveSession.metadata.hostPid);
+});
+
 it('keeps distinct Worker owners separate while sharing the machine ceiling',async()=>{
     const f=setup(),g=JSON.parse(readFileSync(join(f.root,'grants.json'),'utf8'));g['grant-b'].workerID='worker-b';writeFileSync(join(f.root,'grants.json'),JSON.stringify(g));
     const other=fixtureWorker(f.root,'grant-b','worker-b'),a=await f.create('a');await f.send(a.sessionID,'one');
