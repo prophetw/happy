@@ -89,7 +89,8 @@ const pressControl = async (renderer: ReturnType<typeof create>, label: string) 
     expect(control, label).toBeTruthy();
     await act(async () => { control.props.onPress(); });
 };
-it('confirms clear and stays in the current page until the host confirms a replacement session', async () => {
+it.each(['web', 'ios', 'android'])('confirms clear on %s and waits for a replacement session', async platform => {
+    mocks.platform = platform;
     let mounts = 0;
     function Composer() {
         React.useEffect(() => { mounts++; }, []);
@@ -101,6 +102,10 @@ it('confirms clear and stays in the current page until the host confirms a repla
         children: () => React.createElement(Composer) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '活动');
+    expect(renderer.root.findByType('ObservationPanel').props.mode).toBe('activity');
+    await pressControl(renderer, '记忆');
+    expect(renderer.root.findByType('ObservationPanel').props.compactMemory).toBe(true);
     const clear = () => renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === '清空当前对话')!;
 
     await pressControl(renderer, '工作');
@@ -596,8 +601,9 @@ it('dismisses the iOS task sheet before opening its original workspaces', async 
     expect(row.findAllByType('Text').map((node:any)=>node.props.children)).toContain('待合并 · 核实合入后自动收尾');
     task.execution.workspaceState='retired';
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
-    expect(press('查看工作项：任务').findAllByType('Text').map((node:any)=>node.props.children)).toContain('工作区已回收');
-    await act(async () => press('查看工作项：任务').props.onPress());
+    expect(press('查看工作项：任务')).toBeUndefined();
+    await pressControl(renderer, '展开历史工作');
+    await pressControl(renderer, '查看工作项：任务');
     await act(async () => press('workspaces.guidance.open').props.onPress());
     expect(renderer.root.findByType('Modal').props.visible).toBe(false);
     expect(mocks.push).not.toHaveBeenCalled();

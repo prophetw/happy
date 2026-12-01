@@ -95,7 +95,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
     const wide = width >= 920;
-    const compactPanel = Platform.OS === 'web';
+    const compactPanel = Platform.OS === 'web' || Platform.OS === 'ios' || Platform.OS === 'android';
     const wideRef = React.useRef(wide);
     wideRef.current = wide;
     const memoryNonce = React.useRef(0);

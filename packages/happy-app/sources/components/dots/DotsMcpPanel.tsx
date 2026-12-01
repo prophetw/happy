@@ -199,7 +199,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                 } catch { setError('请填写名称和有效的 JSON 配置对象。'); }
             }, saveBlocked, feedback?.phase === 'saving')}{button('取消 MCP 编辑', () => { setForm(false); setRaw(httpExample); setName(''); setToken(''); setClearToken(false); setStoredToken(false); setNeedsToken(false); setFeedback(null); })}
         </View>;
-    const currentDotView = Boolean(dotId && Platform.OS === 'web');
+    const currentDotView = Boolean(dotId);
     const confirmedDot = currentDotView ? view?.dots.find(dot => dot.id === dotId) : undefined;
     return <View style={{ gap: 12 }}>
         <Text accessibilityRole="header" style={{ ...text, fontSize: 19, fontWeight: '600' }}>MCP 工具</Text>
