@@ -13,6 +13,10 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import { Credentials, readSettings } from '@/persistence';
 import { initialMachineMetadata } from '@/daemon/run';
+import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { open, readdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
@@ -555,6 +559,9 @@ export async function runAcp(opts: {
     sandbox: settings.sandboxConfig,
   });
   const reconnectId = isCodeBuddy ? process.env.HAPPY_RECONNECT_SESSION_ID : undefined;
+  const sleepWorkspace = isCodeBuddy ? taskIdleSleepWorkspace(opts.startedBy) : undefined;
+  const wakeAfterSeq = isCodeBuddy ? taskWakeAfterSeq(sleepWorkspace, reconnectId, opts.resumeSessionId) : undefined;
+  if (wakeAfterSeq !== undefined) metadata.codebuddySessionId = opts.resumeSessionId;
   let response: ApiSession | null;
   if (reconnectId) {
     const key = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
@@ -585,7 +592,9 @@ export async function runAcp(opts: {
   const { session: initialSession, reconnectionHandle } = isCodeBuddy && response
     ? {
       session: api.sessionSyncClient(response, {
-        initialReceivedSeq: reconnectId ? readSessionDeliveryCursor(reconnectId) ?? response.seq : ensureSessionDeliveryCursor(response.id),
+        initialReceivedSeq: wakeAfterSeq ?? (reconnectId ? readSessionDeliveryCursor(reconnectId) ?? response.seq : ensureSessionDeliveryCursor(response.id)),
+        ...(sleepWorkspace ? { requireOutboxReceipts: true } : {}),
+        ...(wakeAfterSeq !== undefined ? { deferMessageReception: true } : {}),
       }),
       reconnectionHandle: null,
     }
@@ -603,6 +612,7 @@ export async function runAcp(opts: {
       },
     });
   session = initialSession;
+  const taskSleep = sleepWorkspace && response ? createTaskIdleSleep(session, response, wakeAfterSeq) : undefined;
   if (reconnectId) session.suppressNextArchiveSignal();
 
   const reportSessionStarted = async (ready: ApiSession, readyMetadata = metadata) => {
@@ -645,8 +655,12 @@ export async function runAcp(opts: {
   let changeTitleInstructionSent = !!opts.resumeSessionId;
 
   const happyServer = await startHappyServer(session);
+  const bridgeEntrypoint = join(projectPath(), 'dist', 'codex', 'happyMcpStdioBridge.mjs');
   const mcpServers = {
-    happy: {
+    happy: sleepWorkspace ? {
+      command: process.execPath,
+      args: ['--no-warnings', '--no-deprecation', bridgeEntrypoint, '--url', happyServer.url],
+    } : {
       command: join(projectPath(), 'bin', 'happy-mcp.mjs'),
       args: ['--url', happyServer.url],
     },
@@ -1026,6 +1040,7 @@ export async function runAcp(opts: {
   backend.onMessage(onBackendMessage);
 
   session.onUserMessage((message) => {
+    taskSleep?.received(message.seq);
     if (!message.content.text) {
       return;
     }
@@ -1104,6 +1119,9 @@ export async function runAcp(opts: {
   });
 
   try {
+    if (wakeAfterSeq !== undefined && !await confirmCodeBuddyTranscript(opts.resumeSessionId!)) {
+      throw new Error('Saved CodeBuddy transcript is unavailable.');
+    }
     const started = await backend.startSession();
     acpSessionId = started.sessionId;
     if (isCodeBuddy && response && !shouldExit) {
@@ -1113,17 +1131,22 @@ export async function runAcp(opts: {
       if (opts.initialModel && !(await switchModelIfRequested(opts.initialModel))) {
         throw new Error(`CodeBuddy did not accept model "${opts.initialModel}".`);
       }
-      await session.updateMetadata(current => ({
-        ...current,
-        hostPid: metadata.hostPid,
-        version: metadata.version,
-        lifecycleState: 'running',
-        lifecycleStateSince: Date.now(),
-        codebuddySessionId: started.supportsResume ? started.providerSessionId : undefined,
-        archivedBy: undefined,
-        archiveReason: undefined,
-      }));
-      await reportSessionStarted(response, session.getMetadata() ?? metadata);
+      if (taskSleep && wakeAfterSeq !== undefined) {
+        if (started.providerSessionId !== opts.resumeSessionId) throw new Error('CodeBuddy loaded a different native session.');
+        await taskSleep.wake(started.providerSessionId!);
+      } else {
+        await session.updateMetadata(current => ({
+          ...current,
+          hostPid: metadata.hostPid,
+          version: metadata.version,
+          lifecycleState: 'running',
+          lifecycleStateSince: Date.now(),
+          codebuddySessionId: started.supportsResume ? started.providerSessionId : undefined,
+          archivedBy: undefined,
+          archiveReason: undefined,
+        }));
+        await reportSessionStarted(response, session.getMetadata() ?? metadata);
+      }
     }
     if (verbose) {
       if (!sawSlashCommands) {
@@ -1138,7 +1161,16 @@ export async function runAcp(opts: {
     }
 
     while (!shouldExit) {
-      const waitSignal = abortController.signal;
+      const signal = abortController.signal;
+      if (taskSleep && sleepWorkspace && await taskSleep.trySleep(
+        () => !shouldExit && !signal.aborted && !thinking && !pendingTurn && messageQueue.size() === 0,
+        async id => {
+          const pid = backend.idleProcessPID();
+          return !!pid && await taskBackendIdle(sleepWorkspace, pid, { entrypoint: bridgeEntrypoint, url: happyServer.url })
+            && await confirmCodeBuddyTranscript(id);
+        },
+      )) break;
+      const waitSignal = taskSleep?.waitSignal(signal) ?? signal;
       const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
       if (!batch) {
         if (shouldExit) {
@@ -1197,7 +1229,7 @@ export async function runAcp(opts: {
           }
         }
         if (isCodeBuddy) {
-          if (waitSignal.aborted) throw new TurnCancelledError('CodeBuddy cancelled by user');
+          if (signal.aborted) throw new TurnCancelledError('CodeBuddy cancelled by user');
           await Promise.all([backend.sendPrompt(acpSessionId, promptToSend), turnEnded]);
         } else {
           await backend.sendPrompt(acpSessionId, promptToSend);
@@ -1205,6 +1237,7 @@ export async function runAcp(opts: {
         }
         sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'completed', partialTurn ? 'partialSuccess' : undefined));
         session.sendSessionEvent({ type: 'ready' });
+        if (!partialTurn && !signal.aborted) taskSleep?.completed(batch.seq, session.getMetadata()?.codebuddySessionId);
         if (verbose) {
           logAcp('muted', `Outgoing prompt completion from ${opts.agentName}`);
         }
@@ -1257,18 +1290,41 @@ export async function runAcp(opts: {
     }
 
     try {
-      session.updateMetadata((currentMetadata) => ({
+      if (!taskSleep?.closing && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => ({
         ...currentMetadata,
         lifecycleState: 'archived',
         lifecycleStateSince: Date.now(),
         archivedBy: 'cli',
         archiveReason: 'Session ended',
       }));
-      session.sendSessionDeath();
+      session.sendSessionDeath(taskSleep?.closing);
       await session.flush();
       await session.close();
     } catch (error) {
       logger.debug(`[${opts.agentName}] Session close failed:`, error);
     }
   }
+}
+
+/** CodeBuddy stores completed ACP conversations under the CLI's config home. */
+async function confirmCodeBuddyTranscript(id: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_:-]{0,127}$/.test(id)) return false;
+  const projects = join(process.env.CODEBUDDY_CONFIG_DIR?.trim() || join(homedir(), '.codebuddy'), 'projects');
+  for (const project of await readdir(projects, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    try {
+      const file = await open(join(projects, project.name, id + '.jsonl'), 'r');
+      try {
+        const info = await file.stat();
+        if (!info.isFile() || info.size === 0) return false;
+        await file.sync();
+        return true;
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return false;
 }

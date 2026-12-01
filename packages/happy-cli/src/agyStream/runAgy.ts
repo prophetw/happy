@@ -28,6 +28,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   const engine = resolveAgyEngine(opts.engine, envValue, settings.agyEngine);
 
   if (engine === 'legacy') {
+    if (process.env.HAPPY_TASK_WAKE_AFTER_SEQ !== undefined) throw new Error('AGY legacy mode cannot wake a saved streaming session.');
     const ignored = [
       opts.model ? '--model' : null,
       opts.permissionMode ? '--permission-mode' : null,

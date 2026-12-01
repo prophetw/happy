@@ -890,7 +890,11 @@ export class AcpBackend implements AgentBackend {
           shouldRetry: (error) => !isNonRetryableStartupError(error),
         }
       );
-      const providerSessionId = resumeSessionId ?? ('sessionId' in sessionResponse ? sessionResponse.sessionId : undefined);
+      const reportedSessionId = 'sessionId' in sessionResponse ? sessionResponse.sessionId : undefined;
+      if (resumeSessionId && reportedSessionId !== undefined && reportedSessionId !== resumeSessionId) {
+        throw new Error(`${this.options.agentName} loaded a different ACP session.`);
+      }
+      const providerSessionId = resumeSessionId ?? reportedSessionId;
       if (typeof providerSessionId !== 'string' || !providerSessionId) {
         throw new Error(`${this.options.agentName} did not return an ACP session ID.`);
       }
@@ -1388,6 +1392,12 @@ export class AcpBackend implements AgentBackend {
   async respondToPermission(requestId: string, approved: boolean): Promise<void> {
     logger.debug(`[AcpBackend] Permission response event (UI only): ${requestId} = ${approved}`);
     this.emit({ type: 'permission-response', id: requestId, approved });
+  }
+
+  idleProcessPID(): number | undefined {
+    if (!this.waitingForResponse && !this.pendingPermissions.size && !this.activeToolCalls.size
+        && !this.codeBuddyTools?.hasPending()) return this.process?.pid;
+    return undefined;
   }
 
   async dispose(): Promise<void> {

@@ -1,9 +1,14 @@
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose } from 'happy-agent/automation';
 
 import { ApiClient } from '@/api/api';
+import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { resolveClaudeCodeExecutable } from './sdk/claudeExecutable';
+import { claudeCheckSession } from './utils/claudeCheckSession';
 import { logger } from '@/ui/logger';
 import { loop } from '@/claude/loop';
 import { AgentGoalStatus, AgentState, Metadata } from '@/api/types';
@@ -177,6 +182,16 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
     const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
+    const taskSleepWorkspace = taskIdleSleepWorkspace(options.startedBy);
+    const resumeArg = options.claudeArgs?.indexOf('--resume') ?? -1;
+    const nativeId = resumeArg >= 0 ? options.claudeArgs?.[resumeArg + 1] : undefined;
+    const wakeAfterSeq = taskWakeAfterSeq(taskSleepWorkspace, reconnectSessionId, nativeId);
+    if (wakeAfterSeq !== undefined) {
+        if (!reconnectKeyBase64 || !reconnectVariant || !nativeId || !/^[a-f0-9-]{36}$/i.test(nativeId)
+            || !claudeCheckSession(nativeId, workingDirectory)) throw new Error('Saved Claude session cannot be resumed.');
+        metadata.claudeSessionId = nativeId;
+    }
+
     let response: ApiSession | null;
     if (reconnectSessionId && reconnectKeyBase64 && reconnectVariant) {
         logger.debug(`[START] Reconnecting to existing session ${reconnectSessionId}`);
@@ -275,7 +290,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     logger.debug(`Session created: ${response.id}`);
 
     // Always report to daemon if it exists
-    try {
+    if (wakeAfterSeq === undefined) try {
         logger.debug(`[START] Reporting session ${response.id} to daemon`);
         const result = await notifyDaemonSessionStarted(response.id, metadata, {
             encryptionKey: encodeBase64(response.encryptionKey),
@@ -305,13 +320,15 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const launchWorkspace = options.startedBy==='daemon'?process.env.HAPPY_TASK_ID:undefined;
     const workspaceID = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && workingDirectory.endsWith('/worktrees/'+launchWorkspace) ? launchWorkspace : undefined;
-    const session = api.sessionSyncClient(response, { initialReceivedSeq: deliveryCursor ?? 0,
-        ...(workspaceID ? {requireOutboxReceipts:true} : {}) });
+    const session = api.sessionSyncClient(response, { initialReceivedSeq: wakeAfterSeq ?? deliveryCursor ?? 0,
+        ...(workspaceID || taskSleepWorkspace ? { requireOutboxReceipts: true } : {}),
+        ...(wakeAfterSeq !== undefined ? { deferMessageReception: true } : {}) });
+    const taskSleep = taskSleepWorkspace && createTaskIdleSleep(session, response, wakeAfterSeq);
 
     // On reconnect, un-archive the session and skip replaying old messages only
     // when no delivered cursor exists (upgrading an older session).
-    if (reconnectSessionId) {
-        session.suppressNextArchiveSignal();
+    if (reconnectSessionId) session.suppressNextArchiveSignal();
+    if (reconnectSessionId && wakeAfterSeq === undefined) {
         if (deliveryCursor === null) session.skipExistingMessages();
         session.updateMetadata((meta) => ({
             ...meta,
@@ -682,6 +699,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     let lastUserSequence: number | undefined;
     session.onUserMessage(async (message) => {
         lastUserSequence = message.seq;
+        if (taskSleep) taskSleep.received(message.seq);
 
         // Stamp the prompt so the remote-mode JSONL scanner can dedupe
         // it later — the SDK is about to write this same text to disk
@@ -985,6 +1003,9 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;
     const noPendingInput=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0&&!session.hasPendingAttachments();
     const stillIdle=(sequence:number)=>noPendingInput(sequence)&&session.hasConfirmedOutbox();
+    if (taskSleep && wakeAfterSeq !== undefined) {
+        await taskSleep.wake(nativeId!);
+    }
     // Create claude loop
     const exitCode = await loop({
         path: workingDirectory,
@@ -1011,8 +1032,24 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             currentSession = sessionInstance;
         },
         onAbort: resetCurrentModeDefaults,
-        workspaceIdleClose: workspaceID ? async (sequence,turnID,threadID) => {
-            if (!stillIdle(sequence)) return false;
+        strictResume: wakeAfterSeq !== undefined,
+        workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle) => {
+            if (taskSleep && taskSleepWorkspace) {
+                taskSleep.completed(sequence, threadID);
+                if (await taskSleep.trySleep(() => nativeIdle() && noPendingInput(sequence), async id => {
+                    if (!/^[a-f0-9-]{36}$/i.test(id) || !await taskBackendIdle(taskSleepWorkspace, realpathSync(resolveClaudeCodeExecutable()))) return false;
+                    const file = await open(join(getProjectPath(workingDirectory), id + '.jsonl'), 'r');
+                    try {
+                        const stat = await file.stat();
+                        if (!stat.isFile() || stat.size === 0) return false;
+                        await file.sync();
+                        return true;
+                    } finally {
+                        await file.close();
+                    }
+                })) return 'sleep';
+            }
+            if (!workspaceID || !nativeIdle() || !stillIdle(sequence)) return false;
             try {
                 const close=readWorkspaceIdleClose(process.cwd(),workspaceID,session.sessionId,sequence);
                 if (!close||close.request.turnID!==turnID) return false;
@@ -1044,7 +1081,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     (currentSession as Session | null)?.cleanup();
 
     // Send session death message
-    session.sendSessionDeath();
+    session.sendSessionDeath(Boolean(taskSleep && taskSleep.closing));
 
     // Wait for socket to flush
     logger.debug('Waiting for socket to flush...');

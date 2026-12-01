@@ -391,7 +391,8 @@ export class ScopedWorker {
         if (!live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
-        if (options?.agent !== 'codex' || (workspace.execution.mode !== 'legacy' && options.permissionMode !== 'read-only')) return false;
+        if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
+            || (workspace.execution.mode !== 'legacy' && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
         return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id };
@@ -743,7 +744,9 @@ export class ScopedWorker {
                     }
                 },
                 workspace: w && { id: w.id, temporaryDirectory: w.temporaryDirectory, port: w.port,
-                    restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined },
+                    restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined,
+                    ...(w.execution.mode === 'legacy' && isSleepWorkspace(w) && verifyTaskSleepDirectory(this.queue, w) ? { idleSleep: true } : {}),
+                },
                 grantID: live.id,
             });
             const resumed = w ? await withWorkspaceAccess(this.queue, w.id, resume, true) : await resume();

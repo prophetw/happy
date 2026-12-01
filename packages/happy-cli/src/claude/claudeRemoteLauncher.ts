@@ -29,7 +29,7 @@ interface PermissionsField {
     allowedTools?: string[];
 }
 
-export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?: WorkspaceIdleClose): Promise<'switch' | 'exit'> {
+export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?: WorkspaceIdleClose, strictResume = false): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
 
     // Check if we have a TTY for UI rendering
@@ -338,6 +338,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
+                    strictResume,
                     path: session.path,
                     allowedTools: session.allowedTools ?? [],
                     mcpServers: session.mcpServers,
@@ -357,19 +358,22 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                             return p;
                         }
 
-                        const canClose=()=>workspaceIdleClose&&completed&&!session.thinking&&!ongoingToolCalls.size&&!backgroundTasks.size;
+                        const canCheck = () => Boolean(workspaceIdleClose && completed && !exitReason && !controller.signal.aborted);
+                        const nativeIdle = () => canCheck() && !session.thinking && !ongoingToolCalls.size
+                            && !backgroundTasks.size && !permissionHandler.hasPendingRequests() && session.queue.size() === 0;
                         let msg;
                         for (;;) {
                             const settled=completed, thread=session.sessionId;
-                            if (!exitReason && !controller.signal.aborted && session.queue.size()===0
-                                && canClose() && settled && thread && await workspaceIdleClose!(settled.sequence,settled.turnID,thread)
-                                && !exitReason && !controller.signal.aborted && canClose() && session.queue.size()===0) {
-                                exitReason='exit';
-                                return null; // Close SDK input normally after the settled turn.
+                            if (settled && thread && canCheck()) {
+                                const close = await workspaceIdleClose!(settled.sequence, settled.turnID, thread, nativeIdle);
+                                if (close === 'sleep' || (close && nativeIdle())) {
+                                    exitReason = 'exit';
+                                    return null; // Close SDK input normally after the settled turn.
+                                }
                             }
-                            const signal=canClose()?AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]):controller.signal;
+                            const signal=canCheck()?AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]):controller.signal;
                             msg=await session.queue.waitForMessagesAndGetAsString(signal);
-                            if(msg||controller.signal.aborted||!canClose()||session.queue.isClosed())break;
+                            if(msg||controller.signal.aborted||!canCheck()||session.queue.isClosed())break;
                         }
 
                         // Check if mode has changed
@@ -403,6 +407,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                         return null;
                     },
                     onSessionFound: (sessionId) => {
+                        strictResume = false;
                         // Update converter's session ID when new session is found
                         sdkToLogConverter.updateSessionId(sessionId);
                         session.onSessionFound(sessionId);
@@ -482,6 +487,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
             } catch (e) {
                 logger.debug('[remote]: launch error', e);
                 if (!exitReason) {
+                    if (strictResume) exitReason = 'exit';
                     const authMessage = claudeProviderAuthErrorMessage(e);
                     if (authMessage) await messageQueue.flush();
                     session.client.closeClaudeSessionTurn('failed');

@@ -719,11 +719,16 @@ describe('daemon resume fallback', () => {
     expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
   });
 
-  it('preserves a parked task fence across restart, raw wake and stop requests', async () => {
+  it.each([
+    ['codex', { codexThreadId: 'thread-old', happyTaskRestriction: 'inspect' }],
+    ['claude', { claudeSessionId: 'thread-old' }],
+    ['agy', { agyConversationId: 'thread-old' }],
+    ['codebuddy', { codebuddySessionId: 'thread-old' }],
+  ])('preserves a parked %s task fence across restart, raw wake and stop requests', async (flavor, native) => {
     const savedAt = Date.now();
     const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
     mocks.persisted = { 'old-session': {
-      ...fallback, savedAt, metadata: { ...sleepingCodex, happyTaskRestriction: 'inspect' },
+      ...fallback, savedAt, metadata: { ...codexOwner, flavor, lifecycleState: 'sleeping', ...native },
       codexSleep: { phase: 'ready', ownerPid: 12345, ownerSavedAt: savedAt, afterSeq: 12, threadId: 'thread-old',
         archiveVersion: 0, relayUrl: 'http://test.invalid', task },
     } };

@@ -18,7 +18,9 @@
  *     spawn-time `--model` flag), deferring the restart until the active turn finishes.
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { PermissionMode } from '@/api/types';
 import type {
   AgentBackend,
@@ -48,6 +50,7 @@ export interface AgyBackendOptions {
   models?: DiscoveredModel[];
   /** Optional initial conversation ID to resume. */
   conversationId?: string | null;
+  requireOriginalConversation?: boolean;
   /** Value for `--print-timeout`. Defaults to AGY_PRINT_TIMEOUT. */
   printTimeout?: string;
   /** Optional logger. */
@@ -85,6 +88,7 @@ export class AgyBackend implements AgentBackend {
   private readonly log: (msg: string) => void;
   private readonly spawnFn: SpawnFn;
   private readonly maxRetries: number;
+  private readonly requireOriginalConversation: boolean;
   private readonly onStepUpdate?: (step: AgyStepUpdate) => void;
 
   private permissionMode: PermissionMode;
@@ -110,6 +114,7 @@ export class AgyBackend implements AgentBackend {
     this.models = opts.models;
     this.model = resolveAgyModelName(opts.model, this.models);
     this.conversationId = opts.conversationId ?? null;
+    this.requireOriginalConversation = opts.requireOriginalConversation === true;
     this.printTimeout = opts.printTimeout ?? AGY_PRINT_TIMEOUT;
     this.log = opts.log ?? (() => {});
     this.spawnFn = opts.spawnFn ?? spawn;
@@ -252,6 +257,10 @@ export class AgyBackend implements AgentBackend {
         },
         onResult: (event) => {
           lastResult = event.result;
+          if (this.requireOriginalConversation && this.conversationId && event.result.conversation_id !== this.conversationId) {
+            this.activeTurnReject?.(new Error('AGY returned a different conversation.'));
+            return;
+          }
           if (event.result.conversation_id) {
             this.setConversationId(event.result.conversation_id);
           }
@@ -413,12 +422,16 @@ export class AgyBackend implements AgentBackend {
 
       this.child = child;
       let initialized = false;
+      let startupBuffer = '';
+      const originalId = this.requireOriginalConversation ? this.conversationId : undefined;
 
       child.stdout?.setEncoding('utf8');
       child.stdout?.on('data', (chunk: string) => {
         if (!initialized) {
           // Check for initial init or result event
-          const lines = chunk.split('\n');
+          startupBuffer += chunk;
+          const lines = startupBuffer.split('\n');
+          startupBuffer = lines.pop()!;
           for (const line of lines) {
             const trimmed = line.trim();
             if (!trimmed) continue;
@@ -426,6 +439,11 @@ export class AgyBackend implements AgentBackend {
               const data = JSON.parse(trimmed);
               if (data.event === 'init') {
                 initialized = true;
+                if (originalId && data.conversation_id !== originalId) {
+                  child.stdin?.end();
+                  reject(new Error('AGY failed to load the saved conversation.'));
+                  return;
+                }
                 if (data.conversation_id) {
                   this.setConversationId(data.conversation_id);
                   this.log(`Persistent agy initialized with conversation ID: ${data.conversation_id}`);
@@ -512,9 +530,34 @@ export class AgyBackend implements AgentBackend {
     this.handlers.delete(handler);
   }
 
-  async dispose(): Promise<void> {
+  idleProcessPID(): number | undefined {
+    if (!this.isStartingChild && !this.isTurnRunning && !this.pendingModelRestart && !this.child?.killed) return this.child?.pid;
+    return undefined;
+  }
+
+  async hasSavedConversation(id: string): Promise<boolean> {
+    if (id !== this.conversationId || !/^[a-f0-9-]{36}$/i.test(id)) return false;
+    const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
+      cwd: this.cwd, timeout: 5000, maxBuffer: 1024 * 1024,
+    });
+    return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
+  }
+
+  async dispose(sleeping = false): Promise<void> {
     this.isDisposed = true;
-    await this.cancel();
+    if (sleeping && this.child?.exitCode === null && this.child.signalCode === null) {
+      const child = this.child;
+      const exited = once(child, 'exit');
+      child.stdin?.end();
+      const terminate = setTimeout(() => child.kill('SIGTERM'), 5000);
+      try {
+        await exited;
+      } finally {
+        clearTimeout(terminate);
+      }
+    } else {
+      await this.cancel();
+    }
     this.handlers.clear();
     this.conversationIdListeners.clear();
   }

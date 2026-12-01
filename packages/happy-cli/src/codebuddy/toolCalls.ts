@@ -60,6 +60,10 @@ type ToolState = {
 export class CodeBuddyToolCalls {
   private readonly calls = new Map<string, ToolState>();
 
+  hasPending(): boolean {
+    return [...this.calls.values()].some(call => !call.finished);
+  }
+
   has(id: string): boolean {
     return this.calls.has(id);
   }

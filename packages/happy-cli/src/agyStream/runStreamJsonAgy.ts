@@ -19,6 +19,9 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import React from 'react';
 import { render, type Instance as InkInstance } from 'ink';
+import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { AgyBackend } from './AgyBackend';
 import { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
@@ -160,7 +163,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
   const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
+  const sleepWorkspace = taskIdleSleepWorkspace(opts.startedBy);
+  const wakeAfterSeq = taskWakeAfterSeq(sleepWorkspace, reconnectSessionId, initialConversationId);
   const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
+  if (wakeAfterSeq !== undefined && !reconnecting) throw new Error('AGY task wake is missing the saved session key.');
   let response: ApiSession | null;
   if (reconnecting) {
     logger.debug(`[START] Reconnecting to existing agy session ${reconnectSessionId}`);
@@ -188,7 +194,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     sessionTag,
     metadata,
     state,
-    response: reconnecting && response ? { ...response, metadataVersion: -1 } : response,
+    response: reconnecting && response && wakeAfterSeq === undefined ? { ...response, metadataVersion: -1 } : response,
+    ...(sleepWorkspace ? { sessionOptions: { requireOutboxReceipts: true,
+      ...(wakeAfterSeq !== undefined ? { initialReceivedSeq: wakeAfterSeq, deferMessageReception: true } : {}),
+    } } : {}),
     onSessionSwap: (newSession) => {
       session = newSession;
       if (permissionHandler) {
@@ -197,8 +206,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     },
   });
   session = initialSession;
-  if (reconnecting) {
-    session.suppressNextArchiveSignal();
+  if (reconnecting) session.suppressNextArchiveSignal();
+  if (reconnecting && wakeAfterSeq === undefined) {
     session.updateMetadata(current => ({
       ...current, hostPid: metadata.hostPid, lifecycleState: 'running', lifecycleStateSince: Date.now(), archivedBy: undefined,
     }));
@@ -222,7 +231,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   permissionHandler.reset('Previous CLI process exited before responding');
   permissionHandler.setPermissionMode(initialPermissionMode);
 
-  if (response) {
+  if (response && wakeAfterSeq === undefined) {
     try {
       await notifyDaemonSessionStarted(response.id, metadata, {
         encryptionKey: encodeBase64(response.encryptionKey),
@@ -258,6 +267,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     model: initialModel,
     models: discoveredModels,
     conversationId: initialConversationId,
+    requireOriginalConversation: !!sleepWorkspace,
     forceEngine: opts.forceEngine,
     onStepUpdate: step => tokenSpeed.observeStep(step),
     log,
@@ -284,6 +294,14 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
     },
   });
+
+  const nativeBackend = backend instanceof AgyBackend ? backend : undefined;
+  if (wakeAfterSeq !== undefined && !nativeBackend) {
+    await session.close();
+    throw new Error('AGY task wake requires the native stream-json engine.');
+  }
+  const taskSleep = sleepWorkspace && response && nativeBackend ? createTaskIdleSleep(session, response, wakeAfterSeq) : undefined;
+  const pendingTools = new Set<string>();
 
   // Terminal UI (only with a real TTY; the daemon runs headless).
   const messageBuffer = new MessageBuffer();
@@ -319,6 +337,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   };
 
   const onBackendMessage = (msg: AgentMessage) => {
+    if (taskSleep) {
+      if (msg.type === 'tool-call') pendingTools.add(msg.callId);
+      if (msg.type === 'tool-result') pendingTools.delete(msg.callId);
+    }
     if (verbose) {
       log(`Backend message: ${JSON.stringify(msg).slice(0, 200)}`);
     }
@@ -465,6 +487,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   });
 
   session.onUserMessage(async (message) => {
+    taskSleep?.received(message.seq);
     const attachmentsForThisMessage = await session.drainAttachmentsForUserMessage();
     const hasText = Boolean(message.content.text && message.content.text.trim().length > 0);
     const hasAttachments = Boolean(attachmentsForThisMessage && attachmentsForThisMessage.length > 0);
@@ -511,7 +534,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       messageBuffer.addMessage(`📎 [${attachmentsForThisMessage.length} image attachment(s)]`, 'user');
     }
 
-    messageQueue.push(promptText, mode, attachmentsForThisMessage);
+    messageQueue.push(promptText, mode, attachmentsForThisMessage, taskSleep ? message.seq : undefined);
   });
   session.keepAlive(thinking, 'remote');
 
@@ -548,11 +571,20 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
   try {
     await backend.startSession();
+    if (taskSleep && wakeAfterSeq !== undefined) await taskSleep.wake(initialConversationId!);
     log('Backend ready');
     session.sendSessionEvent({ type: 'ready' });
 
     while (!shouldExit) {
-      const waitSignal = abortController.signal;
+      const signal = abortController.signal;
+      if (taskSleep && sleepWorkspace && nativeBackend && await taskSleep.trySleep(
+        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !pendingTools.size,
+        async id => {
+          const pid = nativeBackend.idleProcessPID();
+          return !!pid && await nativeBackend.hasSavedConversation(id) && await taskBackendIdle(sleepWorkspace, pid);
+        },
+      )) break;
+      const waitSignal = taskSleep?.waitSignal(signal) ?? signal;
       const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
       if (!batch) {
         if (shouldExit) break;
@@ -733,12 +765,14 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       sendEnvelopes(sessionManager.startTurn());
       tokenSpeed.startTurn();
       try {
+        if (taskSleep) session.markUserMessageDelivered(batch.seq);
         await backend.sendPrompt(process.cwd(), promptToSend);
         if (abortCountAtTurnStart === abortCount) {
           sendEnvelopes(sessionManager.endTurn('completed'));
           notifySession('done', { type: 'ready' });
 
           const activeConversationId = metadata.agyConversationId || backend.getConversationId();
+          taskSleep?.completed(batch.seq, activeConversationId);
           if (activeConversationId) {
             cancelActiveTitleSync?.();
             cancelActiveTitleSync = scheduleAgyTitleSync({
@@ -793,18 +827,19 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     unsubscribeQuota();
 
     backend.offMessage(onBackendMessage);
-    await backend.dispose();
+    if (taskSleep?.closing && nativeBackend) await nativeBackend.dispose(true);
+    else await backend.dispose();
     inkInstance?.unmount();
 
     try {
-      session.updateMetadata((currentMetadata) => ({
+      if (!taskSleep?.closing && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => ({
         ...currentMetadata,
         lifecycleState: 'archived',
         lifecycleStateSince: Date.now(),
         archivedBy: 'cli',
         archiveReason: 'Session ended',
       }));
-      session.sendSessionDeath();
+      session.sendSessionDeath(taskSleep?.closing);
       await session.flush();
       await session.close();
     } catch (error) {

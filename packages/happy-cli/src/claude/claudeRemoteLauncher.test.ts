@@ -28,6 +28,7 @@ vi.mock('./utils/permissionHandler', () => ({
         getResponseForToolUseId = vi.fn();
         handleModeChange = vi.fn();
         handleToolCall = vi.fn();
+        hasPendingRequests = () => false;
     },
 }));
 

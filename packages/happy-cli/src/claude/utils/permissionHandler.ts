@@ -36,6 +36,10 @@ export type PermissionResponseLookup = Pick<ReadonlyMap<string, PermissionRespon
 export class PermissionHandler {
     private responses = new Map<string, PermissionResponse>();
     private pendingRequests = new Map<string, PendingRequest>();
+
+    hasPendingRequests(): boolean {
+        return this.pendingRequests.size > 0;
+    }
     private session: Session;
     private allowedTools = new Set<string>();
     private allowedBashLiterals = new Set<string>();

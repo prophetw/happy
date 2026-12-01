@@ -13,7 +13,7 @@ export type TaskResumeContext = {
     directory: string;
     afterSeq: number;
     options?: ResolvedTaskOptions;
-    workspace?: { id: string; temporaryDirectory: string; port: number; restriction?: 'text' | 'inspect' };
+    workspace?: { id: string; temporaryDirectory: string; port: number; restriction?: 'text' | 'inspect'; idleSleep?: boolean };
     beforeLaunch: (parked?: boolean) => Promise<void>;
 };
 

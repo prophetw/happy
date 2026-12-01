@@ -50,6 +50,22 @@ describe('isRetryableAgyError', () => {
 });
 
 describe('AgyBackend persistent single-process', () => {
+  it('requires a matching native conversation before sending a wake prompt', async () => {
+    const { child, stdin, stdout } = makeFakeChild();
+    const spawnFn = vi.fn(() => child) as unknown as SpawnFn;
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'default', spawnFn,
+      conversationId: 'saved', requireOriginalConversation: true });
+    const starting = backend.startSession();
+    stdout.emit('data', '{"event":"init",');
+    stdout.emit('data', '"conversation_id":"fresh"}\n');
+    await expect(starting).rejects.toThrow('failed to load the saved conversation');
+    expect(vi.mocked(spawnFn).mock.calls[0][1]).toEqual(expect.arrayContaining(['--conversation', 'saved']));
+    expect(backend.getConversationId()).toBe('saved');
+    expect(stdin.write).not.toHaveBeenCalled();
+    await backend.dispose();
+  });
+
+
   it('forwards native content timing before the DONE frame emits usage and final text', async () => {
     const { child, stdin, stdout } = makeFakeChild();
     let now = 0;

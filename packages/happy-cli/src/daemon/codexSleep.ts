@@ -25,8 +25,18 @@ export function sameSessionKey(expected: Uint8Array, received: Uint8Array): bool
   return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
-export function codexSleepOwner(metadata: Metadata | undefined, machineId: string, pid: number, workspaceID?: string): metadata is Metadata {
-  return !!metadata && metadata.flavor === 'codex' && metadata.hostPid === pid && metadata.machineId === machineId
+export function nativeSleepSessionId(metadata: Metadata): string | undefined {
+    switch (metadata.flavor) {
+        case 'codex': return metadata.codexThreadId;
+        case 'claude': return metadata.claudeSessionId;
+        case 'agy': return metadata.agyConversationId;
+        case 'codebuddy': return metadata.codebuddySessionId;
+        default: return undefined;
+    }
+}
+
+export function sessionSleepOwner(metadata: Metadata | undefined, machineId: string, pid: number, workspaceID?: string): metadata is Metadata {
+  return !!metadata && (metadata.flavor === 'codex' || !!workspaceID && ['claude', 'agy', 'codebuddy'].includes(metadata.flavor ?? '')) && metadata.hostPid === pid && metadata.machineId === machineId
     && metadata.startedBy === 'daemon' && metadata.startedFromDaemon === true
     && typeof metadata.path === 'string' && isAbsolute(metadata.path)
         && (workspaceID ? !metadata.happyTask || metadata.happyTask.taskId === workspaceID
@@ -36,11 +46,11 @@ export function codexSleepOwner(metadata: Metadata | undefined, machineId: strin
         && !('bot' in metadata && metadata.bot);
 }
 
-export function matchesCodexOwner(
+export function matchesSleepOwner(
     candidate: Metadata, expected: Metadata, machineId: string, pid: number, threadId: string, workspaceID?: string,
 ): boolean {
-    return codexSleepOwner(candidate, machineId, pid, workspaceID)
-        && candidate.codexThreadId === threadId && resolve(candidate.path) === resolve(expected.path)
+    return sessionSleepOwner(candidate, machineId, pid, workspaceID) && candidate.flavor === expected.flavor
+        && nativeSleepSessionId(candidate) === threadId && resolve(candidate.path) === resolve(expected.path)
         && candidate.happyTaskRestriction === expected.happyTaskRestriction
         && candidate.happyTask?.taskId === expected.happyTask?.taskId
         && candidate.happyTask?.origin.path === expected.happyTask?.origin.path

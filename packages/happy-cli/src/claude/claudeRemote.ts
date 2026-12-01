@@ -30,6 +30,7 @@ export async function claudeRemote(opts: {
     canCallTool: (toolName: string, input: unknown, mode: EnhancedMode, options: CanCallToolOptions) => Promise<PermissionResult>,
     /** Called when the Query object is ready — allows permission handler to call setPermissionMode */
     onQueryReady?: (query: { setPermissionMode: (mode: string) => Promise<void> }) => void,
+    strictResume?: boolean,
     /** Registers a synchronous input handler for messages explicitly requested during the active turn. */
     onSteeringReady?: (steer: (message: MessageParam['content']) => boolean) => void,
     /** Path to temporary settings file with SessionStart hook (required for session tracking) */
@@ -84,6 +85,10 @@ export async function claudeRemote(opts: {
                 }
             }
         }
+    }
+
+    if (opts.strictResume && (!startFrom || !claudeCheckSession(startFrom, opts.path))) {
+        throw new Error('Saved Claude session is unavailable.');
     }
 
     // Set environment variables for Claude Code SDK
@@ -355,6 +360,9 @@ export async function claudeRemote(opts: {
 
                 // Session id is still in memory, wait until session file is written to disk
                 // Start a watcher for to detect the session id
+                if (opts.strictResume && systemInit.session_id !== startFrom) {
+                    throw new Error('Claude started a different native session during wake.');
+                }
                 if (systemInit.session_id) {
                     logger.debug(`[claudeRemote] Waiting for session file to be written to disk: ${systemInit.session_id}`);
                     const projectDir = getProjectPath(opts.path);
@@ -408,7 +416,7 @@ export async function claudeRemote(opts: {
                 }
 
                 // Send ready event
-                if (providerAuthFailed) {
+                if (providerAuthFailed || message.is_error) {
                     await opts.onReady('failed');
                 } else {
                     await opts.onReady();
