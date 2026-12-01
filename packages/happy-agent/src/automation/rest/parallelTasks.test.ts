@@ -158,7 +158,7 @@ it.each(['archived', 'inactive'])('resumes an %s session before delivering only 
     await until(async () => { await f.worker.tick(); return f.state('new') === 'completed'; });
     const events = f.messages(sessionID);
     expect(events.slice(0, history.length)).toEqual(history);
-    expect(events.filter(e => e.localId).map(e => e.content.content.text)).toEqual(['old.txt', 'new.txt']);
+    expect(events.filter(e => e.localId).map(e => e.content.content.text.split('\n\n【共享目录协作规则】',1)[0])).toEqual(['old.txt', 'new.txt']);
     expect(f.state('old')).toBe('failed');
 });
 

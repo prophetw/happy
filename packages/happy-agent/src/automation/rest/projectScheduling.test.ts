@@ -77,14 +77,16 @@ it('default policy runs five independent Git worktrees in five overlapping real 
     }
 },30000);
 
-it('ordinary projects and independent worktrees run together while the same checkout remains exclusive',async()=>{
+it('ordinary writes share the same checkout without needing independent worktrees',async()=>{
     const f=setup();
     for(let i=0;i<5;i++) await f.start(i,'legacy'+i);
     await f.start(0,'same-legacy'); await f.start(0,'same-isolated',{mode:'worktree'});
     await f.tick();
-    expect(f.queue.tasks().filter(t=>t.state==='running')).toHaveLength(6);
-    expect(f.state('same-legacy').reason).toBe('resource-wait'); expect(f.state('same-isolated').state).toBe('running');
-    expect(f.workers[0].messages(f.state('same-legacy').sessionID)).toHaveLength(0);
+    expect(f.queue.tasks().filter(t=>t.state==='running')).toHaveLength(7);
+    expect(f.state('same-legacy').state).toBe('running'); expect(f.state('same-isolated').state).toBe('running');
+    const delivered=f.workers[0].messages(f.state('same-legacy').sessionID).filter(m=>m.localId);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].content.content.text).toContain('【共享目录协作规则】');
 },30000);
 
 it('new sends on authorized pre-queue idle sessions also use project-scoped legacy locks',async()=>{
@@ -210,10 +212,10 @@ it('an explicit limit of two is retained; a project waiter does not block anothe
     expect(git(p.directory,'rev-parse','HEAD')).toBe(head); expect(git(p.directory,'status','--porcelain=v1')).toBe(status);
 },30000);
 
-it('runs five writes in one project and lets a pinned read bypass the sixth write in the queue',async()=>{
+it('runs five writes in one checkout and lets a pinned read bypass the sixth write in the queue',async()=>{
     const f=setup(), repo=f.projects[0].directory, head=git(repo,'rev-parse','HEAD'), before=git(repo,'status','--porcelain=v1');
     expect(f.queue.policy).toMatchObject({projectConcurrency:5,machineConcurrency:null});
-    for(let i=0;i<6;i++)await f.start(0,'same-project-'+i,{mode:'worktree'});
+    for(let i=0;i<6;i++)await f.start(0,'same-project-'+i);
     const configPath=join(f.root,'config.json'),config=JSON.parse(readFileSync(configPath,'utf8'));
     config.registration.launchOptions={version:1,agents:[{agent:'codex',models:['fixture-model'],permissionModes:['default','read-only']}]};
     config.fixture={catalog:{version:1,defaultAgent:'codex',agents:[{agent:'codex',models:['fixture-model'],
@@ -228,7 +230,7 @@ it('runs five writes in one project and lets a pinned read bypass the sixth writ
     for(let i=0;i<5;i++)expect(f.state('same-project-'+i).state).toBe('running');
     expect(f.state('same-project-5').reason).toBe('project-limit');
     expect(f.state('pinned-read').state).toBe('running');
-    expect(git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '))).toHaveLength(7);
+    expect(git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '))).toHaveLength(1);
     expect(git(repo,'status','--porcelain=v1')).toBe(before);
 },30000);
 
@@ -246,3 +248,56 @@ it('upgrades only the implicit V2 project default without changing an in-flight 
     expect((await upgraded.call('sessions.send',{requestID:'running',sessionID:active.sessionID,text:'running.txt'})).ok).toBe(true);
     expect(upgraded.messages(active.sessionID).filter(m=>m.localId)).toHaveLength(1);
 });
+
+it('delivers the collaboration rules to concurrent writers in one checkout and keeps unrelated or overlapping edits intact in the scripted executor',async()=>{
+    const f=setup(),repo=f.projects[0].directory;
+    // Committed targets are separate from the user's staged file.
+    writeFileSync(join(repo,'left'),'base left');writeFileSync(join(repo,'right'),'base right');
+    git(repo,'add','--','left','right');git(repo,'commit','--only','-qm','targets','--','left','right');
+    writeFileSync(join(repo,'base'),'user unstaged overlap');
+    writeFileSync(join(repo,'user-untracked'),'user untracked');
+    const head=git(repo,'rev-parse','HEAD'), staged=git(repo,'diff','--cached','--binary');
+    expect(staged).toContain('user-staged');
+    const worktreePaths=()=>git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
+    const worktrees=worktreePaths();
+    const configFile=join(f.root,'config.json'),config=JSON.parse(readFileSync(configFile,'utf8')),turnModule=join(f.root,'shared-edit.cjs');
+    writeFileSync(turnModule,`
+const fs=require('node:fs'), cp=require('node:child_process');
+module.exports=(instruction,cwd)=>{
+  const file=instruction.split('.')[0];
+  const git=(...args)=>cp.execFileSync('git',args,{cwd,encoding:'utf8'});
+  if(git('status','--porcelain','--',file))return 'blocked: overlapping edit';
+  fs.writeFileSync(cwd+'/'+file,'changed by '+file);
+  git('commit','--only','-qm','change '+file,'--',file);
+  return 'committed '+file;
+};`);
+    config.fixture={turnModule};writeFileSync(configFile,JSON.stringify(config));
+    const worker=fixtureWorker(f.root,'grant-0');
+    const start=async(id:string)=>{
+        const created=await worker.call('tasks.create',{requestID:'create-'+id,machineID:'machine',projectID:'project0'});
+        expect(created.data.execution.directory).toBe(repo);
+        const sent=await worker.call('sessions.send',{requestID:id,sessionID:created.data.sessionID,text:id+'.txt'});
+        expect(sent.ok).toBe(true);return created.data.sessionID;
+    };
+    const sessions=await Promise.all(['left','right','base'].map(start));
+    const tick=()=>worker.worker.scheduler.tick();
+    await tick();
+    for(const id of ['left','right','base'])expect(f.state(id).state).toBe('running');
+    for(const id of sessions) {
+        const event=worker.messages(id).filter(row=>row.localId);
+        expect(event).toHaveLength(1);
+        expect(event[0].content.content.text).toContain('【共享目录协作规则】');
+        expect(event[0].content.content.text).toContain('只提交本任务的改动');
+    }
+    for(const id of ['left','right','base']) {
+        f.release(id);await until(async()=>{await tick();return f.state(id).state==='completed';});
+    }
+    const [left,right]=git(repo,'rev-list','--reverse',head+'..HEAD').split('\n');
+    expect(git(repo,'diff-tree','--no-commit-id','--name-only','-r',left)).toBe('left');
+    expect(git(repo,'diff-tree','--no-commit-id','--name-only','-r',right)).toBe('right');
+    expect(git(repo,'diff','--cached','--binary')).toBe(staged);
+    expect(readFileSync(join(repo,'base'),'utf8')).toBe('user unstaged overlap');
+    expect(readFileSync(join(repo,'user-untracked'),'utf8')).toBe('user untracked');
+    expect(worker.messages(sessions[2]).some(m=>m.content?.content?.ev?.text==='blocked: overlapping edit')).toBe(true);
+    expect(worktreePaths()).toEqual(worktrees);
+},30000);

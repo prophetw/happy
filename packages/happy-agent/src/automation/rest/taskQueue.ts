@@ -94,7 +94,17 @@ function validateQueueState(state: unknown): asserts state is State {
 }
 
 export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !['queued', 'waiting-resource'].includes(t.state);
-const conflicts = (a: Resource[], b: Resource[]) => a.some(x => b.some(y => x.key === y.key && (x.mode === 'exclusive' || y.mode === 'exclusive')));
+const cooperativePrefix = 'checkout-cooperative:';
+const checkoutPrefix = 'checkout:';
+export const isCheckoutResource = (key: string) => key.startsWith(checkoutPrefix) || key.startsWith(cooperativePrefix);
+export const cooperativeCheckoutResource = (id: string) => cooperativePrefix + id;
+const checkoutID = (key: string) => key.slice(key.startsWith(cooperativePrefix) ? cooperativePrefix.length : checkoutPrefix.length);
+export const matchesCheckout = (key: string, id: string) => isCheckoutResource(key) && checkoutID(key) === id;
+// Ordinary coordinated writers can overlap. A live snapshot or legacy/exclusive
+// task on that checkout still conflicts, even if its own checkout lease is shared.
+const conflicts = (a: Resource[], b: Resource[]) => a.some(x => b.some(y => x.key === y.key
+    ? x.mode === 'exclusive' || y.mode === 'exclusive'
+    : isCheckoutResource(x.key) && matchesCheckout(y.key, checkoutID(x.key))));
 export const pendingConflict = (task: QueueTask, check: LegacyCheck) => check.sessionID !== task.sessionID && conflicts(task.resources, check.resources);
 const reviewSource = (s: State, workspace?: Workspace) => {
     const candidate = workspace?.execution.candidate;
@@ -110,7 +120,7 @@ const releaseReview = (s: State, reviewer: QueueTask) => {
 function reviewBlockers(s: State, task: QueueTask) {
     const source = reviewSource(s, s.workspaces.find(w => w.id === task.workspaceID));
     return s.tasks.filter(t => holdsReviewCheckout(t) && t.id !== source?.id
-        && conflicts(task.resources, t.resources.filter(r => r.key.startsWith('checkout:'))));
+        && conflicts(task.resources, t.resources.filter(r => isCheckoutResource(r.key))));
 }
 
 /** Short synchronous transactions under the same kernel flock in every process.
@@ -466,7 +476,7 @@ export class TaskQueue {
         const active = s.tasks.filter(other => other.id !== t.id && occupiesSlot(other));
         const blockers = active.filter(other => conflicts(t.resources, other.resources));
         const named = t.resources.filter(r => r.key.startsWith('declared:') && blockers.some(other => conflicts([r], other.resources))).map(r => r.key.slice('declared:'.length));
-        const sameDirectory = blockers.some(other => t.resources.some(r => r.key.startsWith('checkout:') && conflicts([r], other.resources)));
+        const sameDirectory = blockers.some(other => t.resources.some(r => isCheckoutResource(r.key) && conflicts([r], other.resources)));
         // Only identities already visible through this grant may leave the Worker.
         const sessions = [...new Set(blockers.filter(other => other.grantID === t.grantID).map(other => `/session/${other.sessionID}`))].slice(0, 5);
         let recovery: string | undefined;
@@ -483,7 +493,7 @@ export class TaskQueue {
             if (holders.length) recovery += ` 占用会话：${holders.slice(0, 5).map(other => `/session/${other.sessionID}`).join('、')}`;
         } else if (t.reason === 'legacy_observation') {
             const pending = checking.filter(other => pendingConflict(t, other));
-            const directory = workspace && pending.some(other => other.resources.some(r => r.key === `checkout:${hash(workspace.cwd)}`)) ? workspace.cwd : undefined;
+            const directory = workspace && pending.some(other => other.resources.some(r => matchesCheckout(r.key,hash(workspace.cwd)))) ? workspace.cwd : undefined;
             const names = t.resources.filter(r => r.key.startsWith('declared:') && pending.some(other => conflicts([r], other.resources))).map(r => r.key.slice('declared:'.length));
             recovery = `正在核对${directory ? `工作目录 ${directory} 的` : ''}${names.length ? `共享资源 ${names.join('、')} 的` : ''}旧执行会话；确认后自动继续。`;
             if (pending.some(other => other.sessionID === t.sessionID)) recovery += ` 占用会话：/session/${t.sessionID}`;

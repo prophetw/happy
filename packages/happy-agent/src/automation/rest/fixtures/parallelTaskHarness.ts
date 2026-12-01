@@ -16,7 +16,7 @@ const append=content=>{const seq=events().length+1;fs.appendFileSync(path.join(d
 setInterval(()=>{if(current)return;const m=events().find(m=>m.seq>Number(skipThrough)&&m.localId&&!seen.has(m.localId));if(!m)return;seen.add(m.localId);current=m;
  const turn='turn'+m.seq;append({role:'session',content:{role:'agent',turn,ev:{t:'turn-start'}}});
  const timer=setInterval(()=>{if(!fs.existsSync(path.join(dir,'release-'+m.seq)))return;clearInterval(timer);
- try{const file=m.content.content.text;let result=turnModule?require(turnModule)(file,cwd,dir):null;
+ try{const file=m.content.content.text.split('\\n\\n【共享目录协作规则】',1)[0];let result=turnModule?require(turnModule)(file,cwd,dir):null;
  if(result==null){fs.writeFileSync(path.join(cwd,file),'child '+process.pid);cp.execFileSync('git',['add','--',file],{cwd});cp.execFileSync('git',['commit','-m','fixture '+file],{cwd,stdio:'ignore'});result='wrote '+file;}
  if(result&&typeof result==='object'){for(const ev of result.events??[])append({role:'session',content:{role:'agent',turn,ev}});result=result.text;}
  append({role:'session',content:{role:'agent',turn,ev:{t:'text',text:result}}});

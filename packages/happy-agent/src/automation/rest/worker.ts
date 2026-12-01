@@ -1,9 +1,9 @@
 import { join } from 'node:path';
 import { userInfo } from 'node:os';
-import { TaskQueue, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
-    verifyReviewCandidate, checkoutVersion, candidateInstruction, finishTestCheckout } from './taskWorkspaces';
+    verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, finishTestCheckout } from './taskWorkspaces';
 import { restrictedExecution, type TestEvidence } from './execution';
 import { realpathSync, statSync } from 'node:fs';
 import { AutomationControl, projectMessage, type Policy } from '../control';
@@ -275,7 +275,7 @@ export class ScopedWorker {
         const byID = new Map(workspaces.map(w => [w.id, w])), refinements: Promise<void>[] = [];
         for (const task of tasks) {
             if (task.workerID !== this.registration.id || task.legacy || terminalTask(task)
-                || !task.resources.some(r => r.key.startsWith('repo:')) || task.resources.some(r => r.key.startsWith('checkout:'))) continue;
+                || !task.resources.some(r => r.key.startsWith('repo:')) || task.resources.some(r => isCheckoutResource(r.key))) continue;
             const workspace = task.workspaceID ? byID.get(task.workspaceID) : undefined;
             if (workspace?.execution.candidate?.kind === 'commit') continue;
             let work = this.refinements.get(task.id);
@@ -515,7 +515,8 @@ export class ScopedWorker {
             send: async (s, id, text) => {
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
-                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : ''));
+                const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
+                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction);
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {
@@ -707,7 +708,7 @@ export class ScopedWorker {
             const project = session ? projects.find(p=>p.directory===(session.metadata as any)?.path) : undefined;
             const binding = w ?? (project ? {repository:canonicalRepository(project.directory),root:project.directory,cwd:project.directory,execution:{mode:'legacy' as const,resources:[]}} : undefined);
             const task = this.queue.enqueue({ requestID: command.requestID, grantID: live.id, workerID: this.registration.id, sessionID: String(command.sessionID),
-                workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID)) });
+                workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) });
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
         if (!internal && command.method === 'sessions.cancel') {

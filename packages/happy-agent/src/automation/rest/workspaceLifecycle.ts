@@ -9,7 +9,7 @@ import { canonicalBody } from './auth';
 import { ApiError } from './schema';
 import { MetadataStore } from './store';
 import { privateDirectory, privateRead } from './privateFs';
-import { TaskQueue, terminalTask, holdsReviewCheckout, type Workspace, type QueueTask } from './taskQueue';
+import { TaskQueue, matchesCheckout, terminalTask, holdsReviewCheckout, type Workspace, type QueueTask } from './taskQueue';
 import { workspaceGit, workspaceLock } from './taskWorkspaces';
 import { checkoutEvidence, gitWorkspaces, integrationProof, remoteDeliveryRefs, ensureTargetCommit, type GitWorkspace } from './workspaceDeliveryEvidence';
 import { githubDelivery, githubDeliveryPolicySchema, githubRemoteMatches } from './workspaceGithubDelivery';
@@ -120,7 +120,7 @@ export class WorkspaceLifecycle {
             const w = s.workspaces.find(w=>w.id===workspaceID);
             if (!w || w.grantID!==this.policy.grantID || w.projectID!==this.policy.projectID || w.root!==this.policy.root) error('WORKSPACE_SCOPE_DENIED');
             return { workspace: w!, tasks: s.tasks.filter(t=>t.workspaceID===workspaceID&&t.grantID===w.grantID),
-                related: s.tasks.filter(t=>(!terminalTask(t) || holdsReviewCheckout(t)) && (t.sessionID===w!.sessionID || t.resources.some(r=>r.key===`checkout:${hash(w!.cwd)}`
+                related: s.tasks.filter(t=>(!terminalTask(t) || holdsReviewCheckout(t)) && (t.sessionID===w!.sessionID || t.resources.some(r=>matchesCheckout(r.key,hash(w!.cwd))
                     || r.mode==='exclusive'&&(r.key==='machine'||r.key===`repo:${hash(w!.repository)}`)))),
                 others: s.workspaces.filter(other=>other.id!==workspaceID && other.retirement?.phase!=='retired'
                     && overlaps(other.cwd,w!.cwd) && (other.execution.candidate?.kind !== 'checkout' || automatic
@@ -1480,7 +1480,7 @@ export class WorkspaceLifecycle {
                 try {this.queue.transaction(q=>{
                     const current=q.workspaces.find(x=>x.id===w.id)!;
                     if(current.retirement||this.binding(current)!==plan.binding
-                        || automatic && this.taskDigest(this.snapshotFor(q,w.id,true))!==plan.tasks || q.tasks.some(t=>(!terminalTask(t) || holdsReviewCheckout(t))&&(t.workspaceID===w.id||t.sessionID===w.sessionID||t.resources.some(x=>x.key===`checkout:${hash(w.cwd)}`
+                        || automatic && this.taskDigest(this.snapshotFor(q,w.id,true))!==plan.tasks || q.tasks.some(t=>(!terminalTask(t) || holdsReviewCheckout(t))&&(t.workspaceID===w.id||t.sessionID===w.sessionID||t.resources.some(x=>matchesCheckout(x.key,hash(w.cwd))
                         ||x.mode==='exclusive'&&(x.key==='machine'||x.key===`repo:${hash(w.repository)}`)))))error('WORKSPACE_IN_USE');
                     current.retirement={operationID,phase:'retiring',retainedRef:op!.retainedRef!,retainedCommit:op!.head!};
                 });} catch {return this.fail(w,r,op,'WORKSPACE_IN_USE',automatic);}

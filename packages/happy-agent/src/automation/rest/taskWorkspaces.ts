@@ -8,7 +8,7 @@ import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { ApiError } from './schema';
 import { privateDirectory } from './privateFs';
-import { TaskQueue, executionSchema, type Workspace, type Resource } from './taskQueue';
+import { cooperativeCheckoutResource, TaskQueue, executionSchema, type Workspace, type Resource } from './taskQueue';
 import { rememberWorkspaceIdentity } from './workspaceIdentity';
 import { reclaimRecord, rememberReclaimCreation } from './workspaceReclaimState';
 import { readReclaimRequest, reclaimRequestFenced } from './workspaceReclaimRequests';
@@ -192,6 +192,7 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+export const preserveCheckoutInstruction = '\n\n【共享目录协作规则】开工先看 Git 状态和目标文件现有差异；已有暂存、未暂存和未跟踪内容不是本任务的。不要 reset、restore、stash、clean 或擅自切分支，不覆盖无法区分归属的修改。写前重新读取目标内容；与他人的修改重叠或目标内容在执行中变化且无法区分时，保留现场并报告冲突。只有原任务授权提交时才提交；检查待提交差异，只提交本任务的改动，不用 git add -A，不整包提交共享暂存区。一个文件里混有他人的修改且无法可靠拆分时，保留修改并报告，不提交该文件。';
 export function candidateInstruction(w: Workspace) {
     const candidate = w.execution.candidate;
     if (!candidate) return '';
@@ -310,18 +311,21 @@ export function verifyWorkspace(w: Workspace): { branch: string } | null {
         throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
     return { branch };
 }
-export function workspaceResources(w?: Pick<Workspace,'repository'|'root'|'cwd'|'execution'>, sessionID?: string): Resource[] {
+export function workspaceResources(w?: Pick<Workspace,'repository'|'root'|'cwd'|'execution'>, sessionID?: string, cooperative = false): Resource[] {
     // Unknown pre-queue execution remains conservative. Known executions count
     // project slots by repository and serialize writes only to the actual checkout.
     const result: Resource[] = [{ key: 'machine', mode: !w ? 'exclusive' : 'shared' }];
     if (w && w.execution.mode !== 'text') {
-        // Repository identity counts project slots. Only writers sharing an actual
-        // checkout exclude each other; independent worktrees can keep progressing.
+        // Repository identity counts project slots. Ordinary coordinated writes can overlap;
+        // live snapshots, exact handoffs and exclusive operations retain their existing fences.
         result.push({ key: `repo:${hash(w.repository)}`, mode: 'shared' });
         if (w.execution.mode === 'inspect') {
             if (w.execution.source === 'checkout') result.push({ key: `checkout:${hash(w.root)}`, mode: 'shared' });
         } else if (w.execution.candidate?.kind !== 'commit') {
-            result.push({ key: `checkout:${hash(w.cwd)}`, mode: w.execution.mode === 'read-only' ? 'shared' : 'exclusive' });
+            const checkout=hash(w.cwd);
+            const ordinary=cooperative && w.execution.mode==='legacy' && !w.execution.handoff;
+            result.push(ordinary ? {key:cooperativeCheckoutResource(checkout),mode:'shared'}
+                : {key:`checkout:${checkout}`,mode:w.execution.mode==='read-only'?'shared':'exclusive'});
         }
         result.push(...w.execution.resources.map(key => ({ key: `declared:${key}`, mode: 'exclusive' as const })));
     }

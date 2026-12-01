@@ -37,9 +37,9 @@ description: Guides agents through Happy Control MCP connection, project, machin
 ## 并行、资源与交付
 
 - Agent 先按任务结果选模式：直接回显或纯文本用 `text`；不改代码的仓库调查优先 `inspect + baseline`，仅确需未提交内容才用 `inspect + checkout`。前两种不创建 Git worktree；受限执行需要已授权的 Codex 只读能力，不可因证据不足升级成写任务。
-- 普通写任务省略 `execution`，使用原目录和用户原权限。在任务正文明确保留已有暂存、未暂存和未跟踪改动，不得为开工 reset、restore、stash、clean 或切分支；若目标文件与已有改动相冲突，先说明，不能擅自覆盖。对同一任务的追问继续向原 session 发送。确需同时启动且能从已提交基线独立开发的写任务用 `execution: {mode: "worktree"}`。固定基线、任务分支、真实目录从回执读取。
+- 普通写任务省略 `execution`，使用原目录和用户原权限。在任务正文明确保留已有暂存、未暂存和未跟踪改动，不得为开工 reset、restore、stash、clean 或切分支；若目标文件与已有改动相冲突，先说明，不能擅自覆盖。对同一任务的追问继续向原 session 发送。选定不同分支或确实需要隔离时用 `execution: {mode: "worktree"}`。固定基线、任务分支、真实目录从回执读取。
 - 只审提交或差异时，使用 `execution: {mode: "read-only", candidate: {kind: "commit", commit: "<完整提交 ID>"}}`，可选 `baseCommit`。需要单独测试固定候选时用 `candidate: {kind: "test", commit: "<完整提交 ID>", command: "<测试命令>"}`。未提交交付可在执行 create 声明 `handoff: true`，随后用 `candidate: {kind: "checkout", requestID: "<原执行 send ID>", digest: "<回执 checkoutDigest>"}` 独立只读验收。
-- 跨授权项目默认并行，同一 canonical 仓库默认 5 个写名额，跨 Dot/grant/Worker 共计。纯文本和只读调查不占项目写名额；显式机器限额、同会话顺序和真实资源冲突仍生效。相同 checkout 写入互斥。机器硬上限独立配置。机器维护、服务部署、共享数据库及合 main 用 integration 并声明实际命名资源。保存 queued 原回执，按状态查看实际等待对象。
+- 跨授权项目默认并行，同一 canonical 仓库默认 5 个写名额，跨 Dot/grant/Worker 共计。纯文本和只读调查不占项目写名额；显式机器限额、同会话顺序和真实资源冲突仍生效。普通任务可在同一 checkout 并行；确定改同一处先按依赖排序。集成、精确候选交接、当前工作区快照与显式命名资源仍互斥。机器硬上限独立配置。机器维护、服务部署、共享数据库及合 main 用 integration 并声明实际命名资源。保存 queued 原回执，按状态查看实际等待对象。
 - main合并/push使用明确授权的integration任务；部署/重启/迁移声明相同机器资源名（如service:relay、database:orders）以排他串行。锁是调度保证，不拦截任意shell。
 - 独立写任务在分配的 worktree 安装和构建，遵守仓库包源，交付候选 commit 和实际测试状态。端口显式使用 `HAPPY_TASK_PORT` 或声明固定资源。集成与发布需要相应授权。
 - 排队期间先查原send requestID回执，出现真实sentSeq/turnID后才按该轮读取结果；必须读取最新分页，不能把旧running当当前状态。
