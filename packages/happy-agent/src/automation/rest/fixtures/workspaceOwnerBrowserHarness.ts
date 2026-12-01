@@ -19,12 +19,12 @@ const oneClick=process.env.HAPPY_WORKSPACE_ONE_CLICK_FIXTURE==='1';
 const restartTest=process.env.HAPPY_WORKSPACE_RESTART_FIXTURE==='1'||backgroundTest||oneClick;
 if ((socket || root) && (!socket || !root || !isFixtureRoot(root))) throw new Error('Invalid process probe fixture');
 if (restarting && (!restartTest || !isFixtureRoot(restarting) || socket || root)) throw new Error('Invalid restart fixture');
-const f=restarting?null:await workspaceOwnerFixture(socket&&root?{socket,root}:undefined,process.env.HAPPY_WORKSPACE_FINALIZE_FIXTURE==='1'||restartTest&&!backgroundTest&&!oneClick,restartTest&&!backgroundTest&&!oneClick);
+const f=restarting?null:await workspaceOwnerFixture(socket&&root?{socket,root}:undefined,process.env.HAPPY_WORKSPACE_FINALIZE_FIXTURE==='1'||restartTest&&!backgroundTest&&!oneClick,restartTest&&!backgroundTest&&!oneClick,oneClick);
 const assets=process.argv[2];
 const base=f?.root??restarting!;
 const manifest=join(base,'browser-fixture.json');
 const fixtureData=f?{ root:f.root,repo:f.repo,configFile:f.configFile,
-    workspaces:Object.fromEntries(Object.entries(f.workspaces).map(([key,w])=>[key,{id:w.id,cwd:w.cwd}])) }:JSON.parse(readFileSync(manifest,'utf8'));
+    workspaces:Object.fromEntries(Object.entries(f.workspaces).map(([key,w])=>[key,{id:w.id,cwd:w.cwd,temporaryDirectory:w.temporaryDirectory}])) }:JSON.parse(readFileSync(manifest,'utf8'));
 
 if (f&&!backgroundTest) for (const w of Object.values(f.workspaces)) {
     if (!guidanceTest || w.id!==f.workspaces.ready.id) reclaimRecords(f.queue.directory)?.delete(w.id);
@@ -112,7 +112,7 @@ const app=(!backgroundTest&&!oneClick&&f?.app)||createWorkspaceOwnerApi({
     run:async (owner,request,plan)=>{
         try {
             if ((request as {action?:string})?.action==='automatic-reclamation')
-                return {ok:true,data:await executeWorkspaceReclamation(fixtureData.configFile,owner,'fixture-project',async()=>{},activity)};
+                return {ok:true,data:await executeWorkspaceReclamation(fixtureData.configFile,owner,'fixture-project',async()=>{},activity,!!(request as {recover?:boolean}).recover)};
             const data=await executeWorkspaceOwnerJob(fixtureData.configFile,owner,request,plan,{activity});
             // The older UI suites intentionally use the pre-reclaim read contract.
             return {ok:true,data};

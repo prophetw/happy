@@ -318,13 +318,13 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                                 requestID:source.requestID,evidence:deliveryApproval.evidence.trim()||undefined});
                         },busy||unsettled)}{button(t('workspaces.cancel'),()=>setDeliveryApproval(null),busy)}</View>
                     </View>}
-                    {detail.item.state!=='retired'&&detail.item.canRequestReclaim===undefined&&!automaticReclaim(detail.item)&&<View style={row}>{!detail.item.managed&&button(t('workspaces.adopt'),()=>setReview('adopt'),busy||unsettled||!detail.adoptionVerified)}
+                    {detail.item.state!=='retired'&&!detail.item.permanentReclaim&&detail.item.canRequestReclaim===undefined&&!automaticReclaim(detail.item)&&<View style={row}>{!detail.item.managed&&button(t('workspaces.adopt'),()=>setReview('adopt'),busy||unsettled||!detail.adoptionVerified)}
                         {detail.item.managed&&<>{button(t('workspaces.integrated'),()=>setReview('integrated'),busy||unsettled||!detail.inspectedHead)}{button(t('workspaces.noChange'),()=>setReview('no-change'),busy||unsettled||!detail.inspectedHead)}
                             {project?.allowArchive&&button(t('workspaces.archive'),()=>setReview('archived'),busy||unsettled||!detail.inspectedHead)}</>}</View>}
-                    {detail.item.canRequestReclaim===undefined&&!project?.allowArchive&&<Text style={muted}>{t('workspaces.archiveDisabled')}</Text>}
-                    {detail.item.state!=='retired'&&detail.item.canRequestReclaim===undefined&&!automaticReclaim(detail.item)&&detail.item.canFinalizeIntegrated&&button(t('workspaces.finalize'),()=>setAcceptance({workspaceID:detail.item.id,text:''}),busy||unsettled||!detail.inspectedHead)}
+                    {!detail.item.permanentReclaim&&detail.item.canRequestReclaim===undefined&&!project?.allowArchive&&<Text style={muted}>{t('workspaces.archiveDisabled')}</Text>}
+                    {detail.item.state!=='retired'&&detail.item.canFinalizeIntegrated&&button(t('workspaces.finalize'),()=>setAcceptance({workspaceID:detail.item.id,text:''}),busy||unsettled||!detail.inspectedHead)}
                     {acceptance?.workspaceID===detail.item.id&&<View style={{gap:8}}>
-                        <Text style={muted}>{t('workspaces.finalizeHelp')}</Text>
+                        <Text style={muted}>{t(detail.item.permanentReclaim?'workspaces.guidance.deleteWorkspaceHelp':'workspaces.finalizeHelp')}</Text>
                         <TextInput accessibilityLabel={t('workspaces.acceptanceEvidence')} value={acceptance.text} maxLength={16000} multiline
                             style={{...text,borderWidth:1,borderColor:theme.colors.divider,padding:8}} onChangeText={value=>setAcceptance({...acceptance,text:value})}/>
                         <View style={row}>
@@ -338,7 +338,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                 {review&&<View style={card}><Text style={text}>{review==='adopt'?t('workspaces.adoptHelp'):t('workspaces.reviewHelp')}</Text><View style={row}>{button(t('workspaces.confirmReview'),reviewResult,busy||unsettled)}{button(t('workspaces.cancel'),()=>setReview(null),busy)}</View></View>}
                 {detail.result.operations?.map(op=><View key={op.id} style={card}><Text selectable style={muted}>{op.id} · {op.state}{op.head?`\n${op.head}`:''}</Text>{op.reason&&(detail.item.state!=='retired'||op.state==='removed'&&op.id!==detail.result.operation?.id)&&<Text style={muted}>{reason(op.reason)}</Text>}</View>)}
                 {detail.result.rebuild&&!detail.item.reclaimRequest?.archive&&<View style={card}><Text style={{...text,fontWeight:'600'}}>{t('workspaces.recovery')}</Text><Text style={muted}>{t('workspaces.recoveryHelp')}</Text><Text selectable style={muted}>{t('workspaces.recoveryDirectory')} · {detail.result.rebuild.args.at(-2)}{`\n`}{t('workspaces.recoveryBranch')} · {detail.result.rebuild.args[5]}</Text></View>}
-                {detail.item.state!=='retired'&&detail.item.canRequestReclaim===undefined&&!automaticReclaim(detail.item)&&<View style={{gap:8}}>
+                {detail.item.state!=='retired'&&!detail.item.permanentReclaim&&detail.item.canRequestReclaim===undefined&&!automaticReclaim(detail.item)&&<View style={{gap:8}}>
                     {!detail.plan.eligible && <Text style={text}>{t('workspaces.guidance.blocked')} · {t('workspaces.guidance.readOnly')}</Text>}
                     {button(t('workspaces.plan'),createPlan,busy||unsettled)}
                     {button(t('workspaces.guidance.recheck'),()=>recheck(detail.item),busy)}

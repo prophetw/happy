@@ -46,6 +46,8 @@ export const workspaceDeliverySchema = z.object({
 }).strict();
 export const workspaceReclaimProgressSchema = z.strictObject({
     operationID: id, state: z.enum(['waiting','closing','archiving','attention','released']),
+    permanent: z.literal(true).optional(),
+    source: z.strictObject({ repository: z.string().max(4096), commit, ref: z.string().max(256) }).optional(),
     reason: z.string().max(128).optional(), recoveryLocation:z.string().max(4096).optional(), updatedAt: z.number().nonnegative(),
     archive: z.object({ directory:z.string().max(4096), checkout:z.string().max(4096),
         temporary:z.string().max(4096).optional(), commit:commit, indexRef:z.string().max(256),
@@ -69,7 +71,7 @@ export const workspaceItemSchema = z.object({ id: digest, projectID: id, directo
     reasons: z.array(z.string()), taskCount: z.number().int().nonnegative(), tasks: z.array(z.object({ id: digest, requestID: id.optional(), sessionID: id, state: z.string(), resultCommit: commit.optional() })).max(20),
     disposition: workspaceDispositionSchema.optional(), lastVerification: z.number().optional(), lastOperation: workspaceOperationSchema.optional(),
     plan: workspacePlanSchema.optional(), delivery: workspaceDeliverySchema.optional(), reclaimGuidance: workspaceReclaimGuidanceSchema.optional(),
-    canRequestReclaim:z.boolean().optional(), reclaimRequest:workspaceReclaimProgressSchema.optional(),
+    permanentReclaim: z.literal(true).optional(), canRequestReclaim:z.boolean().optional(), reclaimRequest:workspaceReclaimProgressSchema.optional(),
 }).strict();
 export const workspaceResultSchema = z.object({ workspaceID: digest, revision: z.number(), workspaceState: z.enum(['active','retiring','retired']),
     disposition: workspaceDispositionSchema.optional(), operation: workspaceOperationSchema.optional(), operations: z.array(workspaceOperationSchema).max(16).optional(),

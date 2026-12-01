@@ -29,7 +29,7 @@ const humanAction = new Set([
 ]);
 const addressedByReclaim = new Set([temporary, staged, 'ignored_artifacts', 'WORKSPACE_UNSAVED_ARTIFACTS']);
 
-type Item = Pick<WorkspaceItem, 'reasons'|'state'|'delivery'|'lastOperation'|'plan'|'tasks'|'reclaimGuidance'|'reclaimRequest'>;
+type Item = Pick<WorkspaceItem, 'reasons'|'state'|'delivery'|'lastOperation'|'plan'|'tasks'|'reclaimGuidance'|'reclaimRequest'|'permanentReclaim'>;
 type CopyKey = keyof typeof workspacesEn.guidance;
 const copy = (key: CopyKey) => t(`workspaces.guidance.${key}` as TranslationKey);
 export function workspaceReason(code: string) {
@@ -61,6 +61,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
     const dark = rt?.themeName==='dark';
     const status = workspaceReclaimStatus(item);
     const request=item.reclaimRequest, archive=request?.archive;
+    const permanent=request?.permanent ?? (!!request ? false : !!item.permanentReclaim);
     const oneClick=!!reclaim || !!request;
     const inProgress=request && ['waiting','closing','archiving'].includes(request.state);
     const released = request?.state==='released' || status?.state==='released' || item.delivery?.state==='released';
@@ -75,12 +76,12 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
         ...(status?.reason && (!fresh || ['WORKSPACE_NOT_IN_MAIN','WORKSPACE_REMOTE_UNCONFIRMED','workspace_idle_close_pending'].includes(status.reason)) ? [status.reason] : []),
         ...(!fresh && item.delivery?.dirty ? [staged] : []),
     ])].filter(code=>code!=='already_retired' && (!status || !automaticChecks.has(code)));
-    const requiresAction = (code:string) => humanAction.has(code) && (!oneClick || !addressedByReclaim.has(code));
+    const requiresAction = (code:string) => humanAction.has(code) && (!oneClick || permanent || !addressedByReclaim.has(code));
     const hasAction = !inProgress && (request?.state==='attention' || actions.some(requiresAction) || !!error);
     const canRequest = !!reclaim && !request && !hasAction && actions.every(code=>waiting.has(code) || addressedByReclaim.has(code));
     const autoWait = status?.state==='waiting' && !hasAction && actions.every(code=>waiting.has(code));
     const planReady = item.plan?.eligible && (item.plan.expiresAt>Date.now()) && actions.length===0 && !error;
-    const title = released ? 'resolved' : request?.state==='archiving'?'archiving':request?.state==='closing'?'closing':inProgress?'archiveWait' : canRequest?'oneClickAvailable' : hasAction || actions.length || status?.state==='attention'
+    const title = released ? 'resolved' : request?.state==='archiving'?(permanent?'removing':'archiving'):request?.state==='closing'?'closing':inProgress?'archiveWait' : canRequest?'oneClickAvailable' : hasAction || actions.length || status?.state==='attention'
         ? (autoWait?'waiting':'blocked') : autoWait?'waiting':planReady?'ready':fresh?'manual':'unchecked';
     const palette = released || title==='ready' ? (dark?['#d5fbe4','#153729','#42b88a']:['#155440','#eefbf4','#16815c'])
         : title==='waiting'||title==='oneClickAvailable'||title==='manual'||title==='unchecked'||inProgress ? (dark?['#ffe5ad','#3c2b15','#eab562']:['#663a05','#fff5db','#ad680d'])
@@ -103,10 +104,14 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
         </Text>
         {!released && hasAction && <Text style={{...text,fontWeight:'700'}}>{copy('needs')}</Text>}
         {(open || !released && (recheck || reclaim)) && <View style={{flexDirection:'row',flexWrap:'wrap',gap:8}}>
-            {reclaim && !request && !released && button('reclaim',reclaim)}
+            {reclaim && (!request || permanent && request.state==='attention') && !released && button(permanent?'deleteWorkspace':'reclaim',reclaim)}
             {open && button(archive?'archiveOpen':'open',open)}
             {!released && recheck && button('recheck',recheck)}
         </View>}
+        {permanent && <Text style={text}>{copy(released?'deletedWorkspace':'deleteWorkspaceHelp')}</Text>}
+        {permanent && request && <Text selectable style={text}>{t('workspaces.operation')} · {request.operationID}</Text>}
+        {permanent && request?.source && <Text selectable style={text}>{copy('reproductionSource')} · {request.source.repository}
+            {'\n'}{request.source.ref} · {request.source.commit}</Text>}
         {archive && expanded && <View style={{gap:4}}>
             <Text style={{...text,fontWeight:'600'}}>{copy('archiveFolder')}</Text>
             <Text selectable style={text}>{archive.directory}</Text>
@@ -130,7 +135,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
                 {!oneClick && <Text style={text}>{copy('temporaryNext')}</Text>}
                 <Text selectable style={text}>{temp.directory}</Text>
                 {!!temp.names?.length && <Text selectable style={text}>{copy('names')} · {temp.names.join(' · ')}</Text>}
-                {status && <Text style={text}>{copy('knownCache')}</Text>}
+                {status && !permanent && <Text style={text}>{copy('knownCache')}</Text>}
             </View>}
             {!oneClick && expanded && (actions.includes(staged) || actions.includes('WORKSPACE_UNSAVED_ARTIFACTS') || actions.includes('ignored_artifacts'))
                 && <Text style={text}>{copy('dirtyNext')}</Text>}

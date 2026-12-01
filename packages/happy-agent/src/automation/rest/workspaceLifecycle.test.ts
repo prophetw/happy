@@ -22,13 +22,17 @@ import { failedWorkspaceCreate } from '../production/workspaceFailedCreate';
 const roots:string[]=[];
 const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
 afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
-async function fixture(retireAfterIntegration = false) {
+async function fixture(retireAfterIntegration = false, permanent = false) {
     const root=mkdtempSync(join(tmpdir(),'happy-lifecycle-'));roots.push(root);
     const repo=join(root,'repo');mkdirSync(repo);git(repo,'init','-q','-b','main');git(repo,'config','user.name','fixture');git(repo,'config','user.email','fixture@invalid');
     writeFileSync(join(repo,'base.txt'),'base\n');writeFileSync(join(repo,'.gitignore'),'private-note\n');git(repo,'add','base.txt','.gitignore');git(repo,'commit','-qm','base');
     const directory=join(root,'machine'),queue=new TaskQueue(directory,{}, {machineID:'machine'});
     const w=await prepareWorkspace(queue,{requestID:'create',grantID:'grant',projectID:'project',root:repo,execution:{mode:'worktree',...(retireAfterIntegration ? {retireAfterIntegration:true} : {})}});
-    queue.transaction(s=>{s.workspaces.find(x=>x.id===w.id)!.sessionID='session';});
+    queue.transaction(s=>{
+        const workspace=s.workspaces.find(x=>x.id===w.id)!;
+        workspace.sessionID='session';
+        if(!permanent) delete workspace.permanentReclaim;
+    });
     const task=queue.enqueue({requestID:'send',grantID:'grant',workerID:'worker',sessionID:'session',workspaceID:w.id,authorization:'',text:'fixture',resources:workspaceResources(w,'session')});
     let activity:Activity={confirmed:true,blockers:[],fingerprint:'clear'},clock=1000;
     const policy:WorkspacePolicy={version:1,id:'fixture-policy',machineID:'machine',grantID:'grant',projectID:'project',root:repo,mainRef:'refs/heads/main',allowApply:true};
@@ -323,7 +327,7 @@ it('provides scoped, read-only official inventory/plan and explicit resolve/appl
     // The CLI only accepts its derived machine directory; move this fixture queue and registry normally.
     // Use a second fresh fixture registration in that directory instead of importing a manual worktree.
     const queue=new TaskQueue(directory,{}, {machineID:'machine'}),w=await prepareWorkspace(queue,{requestID:'cli-create',grantID:'grant',projectID:'project',root:f.repo,execution:{mode:'worktree'}});
-    queue.transaction(s=>{s.workspaces[0].sessionID='cli-session';});
+    queue.transaction(s=>{s.workspaces[0].sessionID='cli-session';delete s.workspaces[0].permanentReclaim;});
     const task=queue.enqueue({requestID:'cli-send',grantID:'grant',workerID:'worker',sessionID:'cli-session',workspaceID:w.id,authorization:'',text:'fixture',resources:[]});
     queue.update(task.id,t=>{t.state='completed';t.dispatched=true;t.resultCommit=w.baseCommit;});
     const policyPath=join(f.root,'policy.json'),configPath=join(f.root,'worker.json'),planPath=join(f.root,'plan.json');
@@ -1055,4 +1059,115 @@ it.each(['clean','dirty after request','unmerged'] as const)('runs an explicit s
         expect(existsSync(f.w.cwd)).toBe(true);
         if(mode==='dirty after request')expect(readFileSync(join(f.w.cwd,'keep.txt'),'utf8')).toBe('new edit');
     }
+});
+
+async function permanentFixture(accepted = false) {
+    const f = await fixture(accepted, true);
+    const remote = join(f.root, 'remote.git');
+    git(f.repo, 'init', '--bare', remote);
+    git(f.repo, 'remote', 'add', 'origin', remote);
+    git(f.repo, 'push', 'origin', 'main');
+    const manager = (effect = workspaceGit) => f.manager({ remote: 'origin', reclaimRemoteURL: remote, allowArchive: true }, effect);
+    const archive = join(f.root, 'legacy-archives');
+    return { ...f, remote, manager, archive };
+}
+
+it('automatically removes an integrated checkout and task artefacts without copying a shared hardlink or creating a ref', async () => {
+    const f = await permanentFixture(), owner = f.manager();
+    await f.complete();
+    f.save();
+    f.integrate();
+    git(f.repo, 'push', 'origin', 'main');
+    const ignored = join(f.w.cwd, 'private-note'), dependency = join(f.repo, 'shared-dependency');
+    const temporary = join(f.w.temporaryDirectory, 'experiment.bin');
+    mkdirSync(ignored);
+    writeFileSync(dependency, Buffer.alloc(1024 * 1024, 5));
+    linkSync(dependency, join(ignored, 'linked-dependency'));
+    writeFileSync(join(ignored, 'generated.bin'), Buffer.alloc(8 * 1024 * 1024, 1));
+    writeFileSync(temporary, Buffer.alloc(4 * 1024 * 1024, 2));
+    const allocated = [temporary, join(ignored, 'generated.bin')].reduce((total,path)=>total+512*statSync(path).blocks,0);
+    expect(allocated).toBeGreaterThanOrEqual(12 * 1024 * 1024);
+    const shared = statSync(dependency);
+    const admin = git(f.w.cwd, 'rev-parse', '--absolute-git-dir');
+    await owner.reconcileAutomaticReclaims(f.archive, 'owner', true);
+    const receipt = (await f.manager().detail(f.w.id, true, true)).item.reclaimRequest!;
+    expect(receipt).toMatchObject({ state: 'released', permanent: true, source: { repository: f.remote, commit: git(f.repo, 'rev-parse', 'main') } });
+    expect(receipt.archive).toBeUndefined();
+    expect(await f.manager().requestReclaim(f.w.id, 'owner')).toEqual(receipt);
+    for (const path of [f.w.cwd, f.w.temporaryDirectory, admin, f.archive]) expect(existsSync(path)).toBe(false);
+    expect(git(f.repo, 'worktree', 'list', '--porcelain')).not.toContain(f.w.cwd);
+    expect(git(f.repo, 'for-each-ref', 'refs/happy/', 'refs/heads/'+f.w.branch)).toBe('');
+    expect(statSync(dependency)).toMatchObject({ ino: shared.ino, blocks: shared.blocks, nlink: 1 });
+    expect(readFileSync(dependency)).toEqual(Buffer.alloc(1024 * 1024, 5));
+    expect(f.manager().result(f.w.id).rebuild).toBeUndefined();
+    expect(f.queue.receipt(f.task).execution).toMatchObject({ reclaimState:'released', reclaimOperationID:receipt.operationID });
+});
+
+it.each(['completed', 'failed', 'cancelled'] as const)('reuses the original explicit receipt for a %s unchanged experiment after a lost Git reply', async state => {
+    const f = await permanentFixture();
+    await f.complete();
+    f.queue.update(f.task.id, t => { t.state = state; });
+    writeFileSync(join(f.w.temporaryDirectory, 'run.log'), 'synthetic experiment');
+    const removed = f.manager(async (cwd, args, fd, timeout) => {
+        const result = await workspaceGit(cwd,args,fd,timeout);
+        if(args[0] === 'worktree' && args[1] === 'remove') throw new Error('lost reply');
+        return result;
+    });
+    const request = await removed.requestReclaim(f.w.id, 'owner', true);
+    expect(await removed.requestReclaim(f.w.id, 'owner')).toEqual(request);
+    await removed.requestedReclaimDue(f.archive, 'owner', true);
+    expect(readReclaimRequest(f.queue.directory, f.w.id)?.progress.state).toBe('attention');
+    expect(existsSync(f.w.cwd)).toBe(false);
+    expect(f.queue.receipt(f.task).execution?.workspaceState).toBe('retiring');
+    f.advance(60_000);
+    await f.manager().requestedReclaimDue(f.archive, 'owner', true);
+    expect(await f.manager().requestReclaim(f.w.id, 'owner')).toMatchObject({operationID:request.operationID,state:'released'});
+    expect(existsSync(f.w.temporaryDirectory)).toBe(false);
+    expect(existsSync(f.archive)).toBe(false);
+});
+
+it.each(['active', 'dirty', 'unmerged', 'out-of-scope', 'concurrent-source'] as const)('protects a %s checkout in the permanent lane', async blocker => {
+    const f = await permanentFixture();
+    if (blocker !== 'active') await f.complete();
+    if (blocker === 'dirty') writeFileSync(join(f.w.cwd, 'untracked-source.ts'), 'export {};');
+    if (blocker === 'unmerged') f.save();
+    if (blocker === 'out-of-scope') {
+        rmSync(f.w.temporaryDirectory, { recursive:true });
+        symlinkSync(f.repo, f.w.temporaryDirectory);
+        await expect(f.manager().requestReclaim(f.w.id,'owner')).rejects.toThrow('UNSAFE_PRIVATE_DIRECTORY');
+        expect(existsSync(join(f.repo,'base.txt'))).toBe(true);
+        return;
+    }
+    const owner = f.manager(async (cwd, args, fd, timeout) => {
+        if(blocker === 'concurrent-source' && args[0]==='worktree' && args[1]==='remove')
+            writeFileSync(join(f.w.cwd, 'late-source.ts'), 'export {};');
+        return workspaceGit(cwd,args,fd,timeout);
+    });
+    const request = await owner.requestReclaim(f.w.id,'owner');
+    await owner.requestedReclaimDue(f.archive,'owner');
+    expect(readReclaimRequest(f.queue.directory, f.w.id)?.progress).toMatchObject({
+        operationID:request.operationID,
+        reason:{active:'queued_running_or_recovery_reference',dirty:'WORKSPACE_UNSAVED_ARTIFACTS',
+            unmerged:'WORKSPACE_NOT_IN_MAIN','concurrent-source':'WORKTREE_REMOVE_REFUSED'}[blocker],
+    });
+    expect(existsSync(f.w.cwd)).toBe(true);
+    expect(git(f.repo,'for-each-ref','refs/happy/')).toBe('');
+    expect(existsSync(f.archive)).toBe(false);
+});
+
+it('honors explicit business acceptance for a newly managed checkout without an archive policy', async () => {
+    const f = await permanentFixture(true), owner = f.manager();
+    await f.complete();
+    f.save();
+    f.integrate();
+    git(f.repo,'push','origin','main');
+    const head=git(f.repo,'rev-parse','main');
+    writeFileSync(join(f.w.temporaryDirectory,'experiment.txt'),'result');
+    await owner.reconcileAutomaticReclaims(f.archive,'owner',true);
+    expect(existsSync(f.w.cwd)).toBe(true);
+    const removed=await owner.finalizeIntegrated(f.w.id,'accept',head,'Synthetic result verified','owner');
+    expect(removed.state).toBe('removed');
+    expect(await f.manager().finalizeIntegrated(f.w.id,'accept',head,'Synthetic result verified','owner')).toEqual(removed);
+    expect((await owner.detail(f.w.id,false,true)).item.reclaimRequest).toMatchObject({operationID:'accept',state:'released',permanent:true});
+    expect(git(f.repo,'for-each-ref','refs/happy/')).toBe('');
 });

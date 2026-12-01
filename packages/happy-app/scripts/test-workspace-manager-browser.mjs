@@ -63,7 +63,7 @@ const start = async root => {
     return new Promise((resolve,reject)=>{child.once('message',resolve);child.once('exit',code=>reject(Error(`Fixture exited ${code}: ${log}`)));});
 };
 const ready=await start();
-const browser=await chromium.launch({headless:true}),evidence={isolated:true,root:ready.root,scenarios:[],consoleErrors:[],pageErrors:[],httpErrors:[],payloads:[]};
+const browser=await chromium.launch({headless:true,...(process.env.CHROME_EXECUTABLE?{executablePath:process.env.CHROME_EXECUTABLE}:{})}),evidence={isolated:true,root:ready.root,scenarios:[],consoleErrors:[],pageErrors:[],httpErrors:[],payloads:[]};
 const context=await browser.newContext({viewport:{width:1440,height:1000}});
 context.setDefaultTimeout(22_000);
 let page=await context.newPage();
@@ -93,7 +93,7 @@ try {
         await open();
         const row=page.getByTestId('workspace-'+ready.workspaces.live.id);
         if(!await row.count())await button('加载更多').click();
-        const reclaim=row.getByRole('button',{name:'回收',exact:true});
+        const reclaim=row.getByRole('button',{name:'永久回收',exact:true});
         await reclaim.click();
         await row.getByText('正在等待回收',{exact:true}).waitFor();
         assert.equal(evidence.payloads.length,1);
@@ -117,8 +117,9 @@ try {
         await button('回收记录').click();
         const card=page.getByTestId('workspace-'+ready.workspaces.live.id);
         await card.getByText('已回收',{exact:true}).first().waitFor();
-        await card.getByRole('button',{name:'查看／恢复保留资料'}).click();
-        await page.getByText('保留资料位于执行电脑',{exact:true}).waitFor();
+        await card.getByRole('button',{name:'查看回收条件'}).click();
+        await page.getByText('专属检出和临时文件已永久删除。重跑时请参考原任务回报。',{exact:true}).waitFor();
+        assert.equal(await page.getByText('保留资料位于执行电脑',{exact:true}).count(),0);
         await page.getByText('原请求 · send-live',{exact:true}).waitFor();
         const detail=await page.evaluate(async id=>{
             const response=await fetch('/api/workspace-owner/v1/read',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer fixture-owner'},
@@ -126,15 +127,20 @@ try {
             return (await response.json()).data;
         },ready.workspaces.live.id);
         assert.equal(detail.item.reclaimRequest.state,'released');
-        const archive=detail.item.reclaimRequest.archive;
-        assert.deepEqual(readFileSync(join(archive.temporary,'fixture-7.data')),Buffer.from([7,255,2]));
-        const commands=readFileSync(join(archive.directory,'RECOVERY.txt'),'utf8').split('\n').filter(line=>line.startsWith('git ')||line.startsWith('tar '));
-        execFileSync('/bin/bash',['-e','-o','pipefail','-c',commands.join('\n')],{stdio:'pipe'});
-        assert.ok(git(ready.repo,'worktree','list','--porcelain').includes('/restored/'+ready.workspaces.live.id));
+        const receipt=detail.item.reclaimRequest;
+        assert.equal(receipt.permanent,true);
+        assert.equal(receipt.archive,undefined);
+        assert.equal(detail.result.rebuild,undefined);
+        assert.equal(existsSync(ready.workspaces.live.temporaryDirectory),false);
+        assert.equal(existsSync(join(ready.root,'manager','requested-reclamation',receipt.operationID)),false);
+        const clean=join(out,'reproduction');
+        execFileSync('git',['clone','--quiet',receipt.source.repository,clean],{stdio:'pipe'});
+        execFileSync('git',['-C',clean,'checkout','--quiet',receipt.source.commit],{stdio:'pipe'});
+        assert.equal(readFileSync(join(clean,'base.txt'),'utf8'),'synthetic code\n');
         assert.equal(evidence.payloads.length,1);
-        evidence.reclamation={operationID:detail.item.reclaimRequest.operationID,registrationAbsent:true,recoveryTested:true,servicePIDs:[ready.pid,resumed.pid]};
-        evidence.scenarios.push('one list click, close page and restart Owner, cooperative dedicated process saves history and exits, real Git registration removed, temporary bytes restored with documented recovery');
-        await page.screenshot({path:join(out,'released-recovery-440.png'),fullPage:true});
+        evidence.reclamation={operationID:receipt.operationID,registrationAbsent:true,reproductionTested:true,servicePIDs:[ready.pid,resumed.pid]};
+        evidence.scenarios.push('one browser click, close and restart, cooperative exit, original receipt, real Git and temporary directory removed, clean clone reruns the source check');
+        await page.screenshot({path:join(out,'released-permanent-440.png'),fullPage:true});
         evidence.actualFixtureRemoved=1;evidence.realUserDirectoriesRemoved=0;
     } else if (process.env.HAPPY_WORKSPACE_GUIDANCE_FIXTURE==='1') {
         const notice=page.getByTestId('workspace-reclaim-notice');

@@ -122,8 +122,16 @@ export function archiveMove(source:string,destination:string,expected:string|und
 
 /** A normal Git index writer cannot replace the captured index through our
  * durable lock. An existing lock with a different owner is never removed. */
-export async function withArchiveIndexFence<T>(directory:string, fingerprint:string, operationID:string, action:()=>Promise<T>) {
-    const path=join(directory,'index.lock'), marker='happy-reclaim:'+operationID;
+export function withArchiveIndexFence<T>(directory:string, fingerprint:string, operationID:string, action:()=>Promise<T>) {
+    const marker='happy-reclaim:'+operationID;
+    return withWorkspaceIndexFence(directory,marker,async()=>{
+        if(archiveTree(directory,marker)!==fingerprint) throw new ApiError('WORKSPACE_ARCHIVE_CHANGED',409);
+        return action();
+    });
+}
+
+export async function withWorkspaceIndexFence<T>(directory:string, marker:string, action:()=>Promise<T>) {
+    const path=join(directory,'index.lock');
     const owns=()=>!!lstatSync(path,{throwIfNoEntry:false})&&privateRead(path,256).toString()===marker;
     if(!lstatSync(path,{throwIfNoEntry:false})) {
         const fd=openSync(path,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600);
@@ -131,10 +139,7 @@ export async function withArchiveIndexFence<T>(directory:string, fingerprint:str
         syncParent(path);
     }
     if(!owns()) throw new ApiError('WORKSPACE_ARCHIVE_CHANGED',409);
-    try {
-        if(archiveTree(directory,marker)!==fingerprint) throw new ApiError('WORKSPACE_ARCHIVE_CHANGED',409);
-        return await action();
-    } finally {
+    try { return await action(); } finally {
         if(owns()){unlinkSync(path);syncParent(path);}
     }
 }

@@ -1,9 +1,9 @@
-import { closeSync, constants, existsSync, fsyncSync, fstatSync, lstatSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, rmSync, existsSync, fsyncSync, fstatSync, lstatSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { workspacePlanSchema, workspaceDispositionSchema, workspaceOperationSchema, workspaceDeliveryReceiptSchema, type WorkspaceItem, type WorkspaceDelivery, type WorkspaceDeliveryRequest, type WorkspaceDeliveryReceipt, type WorkspaceReclaimGuidance, type WorkspaceReclaimProgress } from '@slopus/happy-wire';
+import { workspacePlanSchema, workspaceDispositionSchema, workspaceOperationSchema, workspaceDeliveryReceiptSchema, workspaceReclaimProgressSchema, type WorkspaceItem, type WorkspaceDelivery, type WorkspaceDeliveryRequest, type WorkspaceDeliveryReceipt, type WorkspaceReclaimGuidance, type WorkspaceReclaimProgress } from '@slopus/happy-wire';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { ApiError } from './schema';
@@ -18,7 +18,7 @@ import { readLinuxProcess, retirementProcessProof } from './sessionProcessProofs
 import { scanWorkspaceProcesses, type Activity, type ProcessScope } from './workspaceProcessScan';
 import { reclaimDueNow, reclaimRecord, rememberReclaimCreation, saveReclaimStatus, type ReclaimStatus } from './workspaceReclaimState';
 import { proveReclaimTarget, readReclaimTarget, type ReclaimTarget } from './workspaceReclaimGit';
-import { archiveMove, archiveTree, withArchiveIndexFence } from './workspaceArchive';
+import { archiveMove, archiveTree, withArchiveIndexFence, withWorkspaceIndexFence } from './workspaceArchive';
 import { dueRequestedReclaims, readReclaimRequest, saveReclaimRequest, workspaceReclaimWoken, type ReclaimRequest } from './workspaceReclaimRequests';
 import { requestWorkspaceIdleClose, workspaceIdleEvidence } from './workspaceIdleProof';
 
@@ -79,8 +79,13 @@ export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<Queu
 
 const dispositionSchema = workspaceDispositionSchema.extend({ retainedRef: z.string().max(256), source: z.string().min(1).max(200) });
 const operationSchema = workspaceOperationSchema;
+const purgeSchema = z.strictObject({
+    operationID:id, tasks:digest, git:digest, gitDirectory:absolute, admin:z.string(), temporary:z.string().optional(),
+    head:commit, branch:z.string(), registry:z.string(), source:workspaceReclaimProgressSchema.shape.source.unwrap(),
+});
+type PermanentReclaim = z.infer<typeof purgeSchema>;
 const recordSchema = z.object({ version: z.literal(1), binding: digest, revision: z.number().int().nonnegative(),
-    disposition: dispositionSchema.optional(), operations: z.array(operationSchema).max(16), checkedAt: z.number().optional(),
+    purge:purgeSchema.optional(), disposition: dispositionSchema.optional(), operations: z.array(operationSchema).max(16), checkedAt: z.number().optional(),
 }).strict();
 type Record = z.infer<typeof recordSchema>;
 const deliveryIntentSchema=z.object({
@@ -217,8 +222,8 @@ export class WorkspaceLifecycle {
         return {commits,digest:hash(bytes.toString('base64')),bytes};
     }
 
-    private reflogMaterial(gitdir:string) {
-        const bytes=this.readGitArchiveFile(join(gitdir,'logs','HEAD'));
+    private reflogMaterial(gitdir:string, path=join(gitdir,'logs','HEAD')) {
+        const bytes=this.readGitArchiveFile(path);
         if(!bytes)return;
         const commits=new Set<string>();
         for(const line of bytes.toString('latin1').split('\n')){
@@ -230,7 +235,7 @@ export class WorkspaceLifecycle {
         return {bytes,digest:hash(bytes.toString('base64')),commits:[...commits]};
     }
 
-    private async inspectGit(w: Workspace, legacy = false, automatic?: ReclaimTarget, localOnly = false, preserveContent = false): Promise<GitState> {
+    private async inspectGit(w: Workspace, legacy = false, automatic?: ReclaimTarget, localOnly = false, preserveContent = false, purgeMarker?:string): Promise<GitState> {
         this.ownership(w,legacy,!preserveContent);
         if (realpathSync(w.cwd)!==w.cwd || lstatSync(w.cwd).uid!==process.getuid!() || !lstatSync(w.cwd).isDirectory()
             || !lstatSync(join(w.cwd,'.git')).isFile()) error('WORKSPACE_PATH_CHANGED');
@@ -247,6 +252,8 @@ export class WorkspaceLifecycle {
         // A real ref, other contents, or a symlink must still retain the checkout.
         const refs=join(gitdir,'refs'), refsStat=lstatSync(refs,{throwIfNoEntry:false});
         if(refsStat?.isDirectory() && readdirSync(refs).length===0)ordinary.add('refs');
+        if(purgeMarker && lstatSync(join(gitdir,'index.lock'),{throwIfNoEntry:false})
+            && privateRead(join(gitdir,'index.lock'),256).toString()===purgeMarker) ordinary.add('index.lock');
         if(readdirSync(gitdir).some(name=>!ordinary.has(name))
             ||existsSync(join(gitdir,'logs'))&&readdirSync(join(gitdir,'logs')).some(name=>name!=='HEAD'))error('WORKSPACE_GITDIR_ARTIFACTS');
         const fetched=preserveContent?await this.fetchedHistory(w.cwd,gitdir):undefined;
@@ -512,9 +519,9 @@ export class WorkspaceLifecycle {
                 const baseSnapshot=async()=>{
                     const latest=this.snapshot(w.id), source=latest.tasks.at(-1);
                     if(source?.requestID!==current.requestID||source.resultCommit!==head||this.runtimeReasons(latest).length) error('WORKSPACE_DELIVERY_CANDIDATE_CHANGED');
-                    const state=await this.inspectGit(w);
+                    const state=await this.inspectGit(w,false,undefined,false,!!w.permanentReclaim);
                     if(state.head!==head||state.branch!==branch) error('WORKSPACE_DELIVERY_CANDIDATE_CHANGED');
-                    if(state.dirty||state.ignored) error('WORKSPACE_UNSAVED_ARTIFACTS');
+                    if(state.dirty||state.ignored&&!w.permanentReclaim) error('WORKSPACE_UNSAVED_ARTIFACTS');
                     return state;
                 };
                 const observe=async()=>{
@@ -670,9 +677,9 @@ export class WorkspaceLifecycle {
         return { id: w.id, projectID: w.projectID, directory: w.cwd, branch: w.branch, baseCommit: w.baseCommit,
             revision: r.revision, managed: !!w.managedBy, state: w.retirement?.phase ?? (!w.managedBy ? 'legacy_unconfirmed' : r.disposition ? 'resolved' : 'pending_disposition'),
             reasons: [...reasons, ...(automatic ? [automatic] : []), ...(!w.managedBy ? ['WORKSPACE_OWNER_UNCONFIRMED'] : [])],
-            taskCount: tasks.length, tasks: this.taskLinks(tasks),
+            taskCount: tasks.length, tasks: this.taskLinks(tasks), permanentReclaim:w.permanentReclaim,
             disposition: r.disposition, lastVerification: r.checkedAt, lastOperation: r.operations.at(-1),
-            ...(w.execution.retireAfterIntegration && w.managedBy && this.policy.allowApply && this.policy.automaticRetirementArchive ? { canFinalizeIntegrated:true } : {}) };
+            ...(w.execution.retireAfterIntegration && w.managedBy && this.policy.allowApply && (this.policy.automaticRetirementArchive || w.permanentReclaim && this.archiveActivity) ? { canFinalizeIntegrated:true } : {}) };
     }
     /** Scoped diagnostics can show simultaneous blockers without changing
      * the deletion plan or relying on a cached previous attempt. */
@@ -694,7 +701,7 @@ export class WorkspaceLifecycle {
                 } finally { directory.closeSync(); }
                 if (count) {
                     temporary = {directory:w.temporaryDirectory,count,bounded:count===1000,...(includeNames?{names}:{})};
-                    reasons.push('WORKSPACE_TEMPORARY_ARTIFACTS');
+                    if(!w.permanentReclaim) reasons.push('WORKSPACE_TEMPORARY_ARTIFACTS');
                 }
             }
             // Occupancy and saved content are separate observations. Scope
@@ -735,9 +742,9 @@ export class WorkspaceLifecycle {
         let state:GitState|undefined;
         if (!retired) {
             try {
-                state=await this.inspectGit(w,false,automatic);
+                state=await this.inspectGit(w,false,automatic,false,!!w.permanentReclaim);
                 if(state.dirty)reasons.push('staged_unstaged_or_untracked');
-                if(state.ignored)reasons.push('ignored_artifacts');
+                if(state.ignored&&!w.permanentReclaim)reasons.push('ignored_artifacts');
                 if(!r.disposition||r.disposition.head!==state.head)reasons.push(state.head===w.baseCommit?'no_change_needs_resolution':'result_needs_disposition');
                 else {
                     if(r.disposition.policy!==this.policyHash)reasons.push('policy_changed_reverify_disposition');
@@ -750,12 +757,13 @@ export class WorkspaceLifecycle {
             } catch(e) {reasons.push(e instanceof ApiError?e.code:'git_or_path_unconfirmed');}
             if (w.retirement) reasons.push('retirement_in_progress');
             if (!this.policy.allowApply) reasons.push('policy_apply_disabled');
+            if (w.permanentReclaim) reasons.push('WORKSPACE_PERMANENT_RECLAIM_REQUIRED');
             if (w.execution.retireAfterIntegration && !acceptedForFinalize) reasons.push('business_acceptance_required');
         }
         const checkedAt=this.now();
         const body:Omit<WorkspacePlan,'id'>={version:1 as const,policy:this.policyHash,workspaceID,revision:r.revision,checkedAt,expiresAt:checkedAt+60000,
             workspaceState:w.retirement?.phase??'active',
-            outcome:(retired&&r.disposition?'resolved':!state?'unknown':state.dirty||state.ignored?'pending_commit':r.disposition?.head===state.head?'resolved':state.head===w.baseCommit?'no_change_unreviewed':'pending_integration') as WorkspacePlan['outcome'],
+            outcome:(retired&&r.disposition?'resolved':!state?'unknown':state.dirty||state.ignored&&!w.permanentReclaim?'pending_commit':r.disposition?.head===state.head?'resolved':state.head===w.baseCommit?'no_change_unreviewed':'pending_integration') as WorkspacePlan['outcome'],
             eligible:reasons.length===0,reasons:[...new Set(reasons)].sort(),binding:this.binding(w),git:state?.digest??fingerprint(null),tasks:this.taskDigest(s),
             head:retired?w.retirement?.retainedCommit:state?.head,branch:state?.branch,mainCommit:state?.mainCommit,remoteCommit:state?.remoteCommit,checkout:state?.checkout};
         return {...body,id:fingerprint(body)};
@@ -766,10 +774,13 @@ export class WorkspaceLifecycle {
     }
     private requestedReclaimProjection(w:Workspace) {
         const record=readReclaimRequest(this.queue.directory,w.id);
+        const finalized=w.permanentReclaim && w.retirement?.phase==='retired' ? this.read(w).purge : undefined;
         const automatic=readReclaimRequest(this.queue.directory,w.id,true);
-        return {canRequestReclaim:this.archiveActivity && w.managedBy && !w.execution.retireAfterIntegration ? this.policy.allowApply && !!w.branch && w.stage==='ready' && w.execution.mode==='worktree' && !w.execution.candidate && !w.retirement
-            && !automatic && (!record || record.progress.state==='attention') : undefined,
-            reclaimRequest:record?.binding===this.binding(w) && record.projectID===this.policy.projectID ? record.progress : undefined};
+        return {canRequestReclaim:this.archiveActivity && w.managedBy && !w.execution.retireAfterIntegration ? this.policy.allowApply && !!w.branch && w.stage==='ready' && w.execution.mode==='worktree' && !w.execution.candidate && (!w.retirement || !!record?.progress.permanent && record.progress.state==='attention')
+            && (!automatic || !!automatic.progress.permanent && automatic.progress.state==='attention')
+            && (!record || record.progress.state==='attention') : undefined,
+            reclaimRequest:record?.binding===this.binding(w) && record.projectID===this.policy.projectID ? record.progress
+                : finalized ? {operationID:finalized.operationID,state:'released' as const,permanent:true as const,source:finalized.source,updatedAt:this.read(w).checkedAt??0} : undefined};
     }
 
     async requestReclaim(workspaceID:string,ownerID:string,automatic=false):Promise<WorkspaceReclaimProgress> {
@@ -784,17 +795,19 @@ export class WorkspaceLifecycle {
                 error('WORKSPACE_APPLY_DISABLED');
             return this.queue.transaction(state=>{
                 const current=this.snapshotFor(state,w.id,true).workspace;
-                const binding=this.binding(current), previous=readReclaimRequest(this.queue.directory,w.id,automatic?true:undefined);
+                const binding=this.binding(current), previous=readReclaimRequest(this.queue.directory,w.id,current.permanentReclaim?undefined:automatic?true:undefined);
                 if (previous) {
                     if(previous.ownerID!==ownerID || previous.binding!==binding || previous.policy!==this.policyHash)
                         error('WORKSPACE_AUTHORIZATION_CHANGED');
-                    if(!automatic && previous.progress.state==='attention' && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))
-                        saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()});
+                    if(previous.progress.state==='attention' && (previous.progress.permanent || !automatic && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))) {
+                        const background=!!readReclaimRequest(this.queue.directory,w.id,true);
+                        saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()},background);
+                    }
                     return previous.progress;
                 }
                 if(current.retirement) error('WORKSPACE_RETIRED');
                 if(automatic && readReclaimRequest(this.queue.directory,w.id)) error('WORKSPACE_RECLAIM_REQUESTED');
-                const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',updatedAt:this.now()};
+                const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',permanent:w.permanentReclaim,updatedAt:this.now()};
                 if(automatic) rememberReclaimCreation(this.queue.directory,current);
                 saveReclaimRequest(this.queue.directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
                     progress,nextAt:this.now(),attempts:0},automatic);
@@ -808,7 +821,7 @@ export class WorkspaceLifecycle {
         const now=this.now(), directory=this.queue.directory;
         const scoped=this.queue.transaction(s=>s.workspaces.filter(w=>w.root===this.policy.root && w.projectID===this.policy.projectID
             && w.grantID===this.policy.grantID && w.execution.mode==='worktree' && !w.execution.candidate && w.managedBy
-            && !w.retirement && w.cwd===join(directory,'worktrees',w.id)),true);
+            && !w.retirement && (!w.permanentReclaim || !w.execution.retireAfterIntegration) && w.cwd===join(directory,'worktrees',w.id)),true);
         const candidates=scoped.flatMap(w=>{
             if(readReclaimRequest(directory,w.id)) return [];
             const record=reclaimRecord(directory,w);
@@ -835,7 +848,7 @@ export class WorkspaceLifecycle {
                 }
                 const binding=this.binding(current), operationID=hash('automatic-archive:v1:'+current.id);
                 saveReclaimRequest(directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
-                    progress:{operationID,state:'waiting',updatedAt:this.now()},nextAt:this.now(),attempts:0},true);
+                    progress:{operationID,state:'waiting',permanent:current.permanentReclaim,updatedAt:this.now()},nextAt:this.now(),attempts:0},true);
                 saveReclaimStatus(directory,{...record,status:{state:'waiting',operationID},nextAt:this.now()});
             });
         }
@@ -853,6 +866,7 @@ export class WorkspaceLifecycle {
                 && !(automatic&&workspaceReclaimWoken(this.queue.directory,request.workspaceID,request.progress.updatedAt)))return;
             let recoveryLocation:string|undefined;
             let workspace:Workspace|undefined;
+            let source:WorkspaceReclaimProgress['source'];
             const publish=(state:WorkspaceReclaimProgress['state'],reason?:string,archive?:WorkspaceReclaimProgress['archive'])=>{
                 const previous=request!;
                 const attempts=previous.progress.reason===reason?Math.min(previous.attempts+1,8):0;
@@ -860,9 +874,9 @@ export class WorkspaceLifecycle {
                 // slower backoff for remote outages and other uncertain checks.
                 const maxDelay=state==='attention'?1_800_000:automatic&&reason==='WORKSPACE_NOT_IN_MAIN'?60_000:300_000;
                 const nextAt=state==='released'?0:this.now()+Math.min(30_000*2**attempts,maxDelay);
-                request={...previous,attempts,nextAt,progress:{operationID:previous.progress.operationID,state,reason,archive,recoveryLocation,updatedAt:this.now()}};
+                request={...previous,attempts,nextAt,progress:{operationID:previous.progress.operationID,state,reason,archive,recoveryLocation,permanent:previous.progress.permanent,source,updatedAt:this.now()}};
                 saveReclaimRequest(this.queue.directory,request,automatic);
-                if (automatic && workspace) {
+                if ((automatic || previous.progress.permanent) && workspace) {
                     const record=reclaimRecord(this.queue.directory,workspace);
                     if(record) saveReclaimStatus(this.queue.directory,{...record,attempt:attempts,nextAt,
                         status:{state:state==='attention'||state==='released'?state:'waiting',reason,operationID:previous.progress.operationID}});
@@ -885,7 +899,14 @@ export class WorkspaceLifecycle {
                 if(!(latestTask||failedCreate) || initial.tasks.some(t=>t.sessionID!==w.sessionID)) error('WORKSPACE_SHARED_TASKS');
                 if(initial.others.length || initial.related.length || initial.tasks.some(t=>!terminalTask(t)))
                     error('queued_running_or_recovery_reference');
-                if(!automatic&&w.execution.retireAfterIntegration) error('business_acceptance_required');
+                if(w.execution.retireAfterIntegration && (!automatic||request.progress.permanent)) error('business_acceptance_required');
+                if(request.progress.permanent) {
+                    if(!w.permanentReclaim) error('WORKSPACE_RECOVERY_UNCONFIRMED');
+                    source=await this.permanentlyReclaim(initial,id,fd,latestTask,failedCreate,()=>publish('archiving'),
+                        ()=>publish('closing','workspace_idle_close_pending'));
+                    if(source) publish('released');
+                    return;
+                }
                 if([w.cwd,w.root,w.repository,w.temporaryDirectory].some(path=>overlaps(path,root))
                     || inside(root,join(this.queue.directory,'worktrees'))) error('WORKSPACE_ARCHIVE_NOT_INDEPENDENT');
                 privateDirectory(root,true);
@@ -1068,12 +1089,167 @@ export class WorkspaceLifecycle {
                 publish('released',undefined,{directory,checkout,temporary:original.temporary?temporaryPath:undefined,
                     commit:original.head,indexRef:original.indexRef,integrated:original.integrated});
             } catch(error) {
-                const reason=error instanceof ApiError?error.code:'WORKSPACE_ARCHIVE_UNAVAILABLE';
+                const reason=error instanceof ApiError?error.code:request.progress.permanent?'WORKSPACE_REMOVAL_UNCONFIRMED':'WORKSPACE_ARCHIVE_UNAVAILABLE';
                 publish(['queued_running_or_recovery_reference','activity_unconfirmed','live_session_or_process','open_file_reference',
                     'process_entrypoint_reference','mount_reference','WORKSPACE_REMOTE_UNCONFIRMED','WORKSPACE_NOT_IN_MAIN','retirement_in_progress','WORKSPACE_ARCHIVE_SETTLING'].includes(reason)
                     ?'waiting':'attention',reason);
             }
         });
+    }
+
+    private async permanentlyReclaim(initial:Snapshot, operationID:string, fd:number, task?:QueueTask, failedCreate?:string,
+        removing:()=>void=()=>{}, closing?:()=>void, acceptedHead?:string, acceptance?:string) {
+        const w=initial.workspace;
+        if(!this.archiveActivity || w.branch!==`dot-task/${w.id}`) error('WORKTREE_NOT_MANAGED');
+        this.ownership(w,false,false);
+        const current=this.read(w), marker='happy-permanent-reclaim:'+operationID;
+        const taskState=this.taskDigest(initial);
+        const snapshot=()=>this.queue.transaction(s=>this.snapshotFor(s,w.id,true),true);
+        const identity=(path:string)=>{
+            const stat=lstatSync(path,{throwIfNoEntry:false});
+            if(!stat) return;
+            if(!stat.isDirectory() || stat.uid!==process.getuid!() || realpathSync(path)!==path)
+                error('WORKSPACE_PATH_CHANGED');
+            return `${stat.dev}:${stat.ino}`;
+        };
+        const validateParents=()=>{
+            privateDirectory(dirname(w.cwd));
+            if(lstatSync(dirname(w.temporaryDirectory),{throwIfNoEntry:false})) privateDirectory(dirname(w.temporaryDirectory));
+        };
+        validateParents();
+        if([w.root,w.repository,realpathSync(process.cwd()),...this.policy.protectedDirectories.map(p=>existsSync(p)?realpathSync(p):p)]
+            .some(path=>overlaps(w.temporaryDirectory,path))) error('WORKSPACE_PROTECTED_DIRECTORY');
+        const activity=async()=>{
+            const live=await this.archiveActivity!(w,initial.tasks,undefined,!!failedCreate);
+            if(!live.confirmed) error('activity_unconfirmed');
+            return live.blockers;
+        };
+        const inspect=async()=>{
+            const git=await this.inspectGit(w,false,undefined,true,true,marker);
+            if(git.branch!==w.branch || acceptedHead&&git.head!==acceptedHead || failedCreate&&git.head!==w.baseCommit)
+                error('WORKSPACE_HEAD_CHANGED');
+            if(git.dirty) error('WORKSPACE_UNSAVED_ARTIFACTS');
+            const gitDirectory=await this.reclaimGitDirectory(w,fd);
+            const admin=identity(gitDirectory);
+            if(!admin) error('WORKSPACE_REGISTRY_CHANGED');
+            // Check both worktree and task branch history before removing either.
+            // Commits integrated as part of the candidate or named by independent
+            // refs survive the cleanup. An abandoned local result needs review.
+            const branchLog=this.reflogMaterial(w.repository,join(w.repository,'logs','refs','heads',w.branch!));
+            const original=this.readGitArchiveFile(join(gitDirectory,'ORIG_HEAD'))?.toString().trim();
+            const branchHeads=(await this.git(w.cwd,['reflog','show','--format=%H','-n','1001','refs/heads/'+w.branch],fd)).split('\n').filter(Boolean);
+            const history=[...new Set([...branchHeads,...(branchLog?.commits??[]),...(git.reflog?.commits??[]),...(git.fetched?.commits??[]),
+                ...(original?[original]:[]),...initial.tasks.flatMap(t=>t.resultCommit?[t.resultCommit]:[])])];
+            if(branchHeads.length>=1001 || history.length>1100) error('WORKSPACE_REFLOG_UNCONFIRMED');
+            if(history.length&&await this.git(w.cwd,['rev-list','--max-count=1',...history,'--not',git.head,
+                '--exclude=refs/heads/'+w.branch,'--branches','--tags','--remotes'],fd)) error('WORKSPACE_REFLOG_ONLY_RESULTS');
+            return { head:git.head, branch:git.branch,
+                git:fingerprint({identity:git.identity,history,branchLog:branchLog?.digest,fetched:git.fetched?.digest}),
+                registry:git.registry, gitDirectory, admin };
+        };
+        let expected=current.purge;
+        let op=current.operations.find(value=>value.id===operationID);
+        const fp=(value:PermanentReclaim)=>fingerprint({value,acceptance,policy:this.policyHash});
+        if(expected && (expected.operationID!==operationID || expected.tasks!==taskState || op?.fingerprint!==fp(expected)))
+            error('WORKSPACE_OPERATION_CONFLICT');
+        if(op?.state==='removed' && expected) return expected.source;
+        if(!expected && (op || w.retirement || current.disposition)) error('retirement_in_progress');
+        const present=!!identity(w.cwd);
+        const temporary=identity(w.temporaryDirectory);
+        if(!present && (!expected || w.retirement?.operationID!==operationID || temporary))
+            error('WORKSPACE_RECOVERY_UNCONFIRMED');
+        const blockers=present?await activity():[];
+        if(blockers.length && (blockers.length!==1 || blockers[0]!=='live_session_or_process' || task?.state!=='completed' || !closing))
+            error(blockers[0]);
+        if(present) {
+            const observed=await inspect();
+            if(expected && Object.entries(observed).some(([key,value])=>expected![key as keyof PermanentReclaim]!==value))
+                error('WORKSPACE_PLAN_CHANGED');
+            if(!w.baseCommit) error('WORKTREE_NOT_MANAGED');
+            const scratch=join(this.queue.directory,'workspace-reclaim-proof',w.id);
+            privateDirectory(scratch,true);
+            let target:ReclaimTarget;
+            try {
+                target=await proveReclaimTarget(this.policy,w.repository,scratch,{head:observed.head,branch:observed.branch,base:w.baseCommit});
+            } finally { rmSync(scratch,{recursive:true,force:true}); }
+            if(blockers.length) {
+                await this.authorize();
+                if(task && requestWorkspaceIdleClose(this.queue.directory,this.policy.machineID,w,task,this.now())) {
+                    closing?.();return;
+                }
+                error(blockers[0]);
+            }
+            if(task && workspaceIdleEvidence(this.queue.directory,w.id,task,this.now())===undefined)
+                error('WORKSPACE_RECOVERY_UNCONFIRMED');
+            await this.authorize();
+            if(!expected) {
+                expected=purgeSchema.parse({...observed,operationID,tasks:taskState,temporary,
+                    source:{repository:target.remoteURL,commit:target.proof==='ancestor'?observed.head:target.commit,ref:this.policy.mainRef}});
+                op={id:operationID,fingerprint:fp(expected),state:'applying',revision:++current.revision,head:expected.head,branch:expected.branch};
+                this.add(current,op);current.purge=expected;this.write(w,current);
+            }
+        }
+        if(!expected || !op || op.state!=='applying') error('WORKSPACE_RECOVERY_UNCONFIRMED');
+        const intent=expected;
+        this.queue.transaction(state=>{
+            const next=this.snapshotFor(state,w.id,true), retirement=next.workspace.retirement;
+            if(this.taskDigest(next)!==intent.tasks || retirement&&retirement.operationID!==operationID)
+                error('WORKSPACE_PLAN_CHANGED');
+            // The existing Control receipt field names an already available
+            // upstream ref. It is never created or moved by reclaim.
+            if(!retirement) next.workspace.retirement={operationID,phase:'retiring',retainedCommit:intent.source.commit,retainedRef:intent.source.ref};
+        });
+        removing();
+        const registered=this.entry(await this.registry(w),w.cwd);
+        if(registered && (registered!==intent.registry || identity(intent.gitDirectory)!==intent.admin))
+            error('WORKSPACE_REGISTRY_CHANGED');
+        if(present&&!registered || !registered&&identity(intent.gitDirectory)) error('WORKSPACE_REGISTRY_CHANGED');
+        const verifyAbsent=()=>{if(lstatSync(w.cwd,{throwIfNoEntry:false})||lstatSync(w.temporaryDirectory,{throwIfNoEntry:false})
+            ||lstatSync(intent.gitDirectory,{throwIfNoEntry:false})) error('WORKSPACE_REMOVAL_UNCONFIRMED');};
+        if(registered) await withWorkspaceIndexFence(intent.gitDirectory,marker,async()=>{
+            await this.authorize();
+            if(present) {
+                const next=await inspect();
+                if(next.git!==intent.git || next.admin!==intent.admin || next.gitDirectory!==intent.gitDirectory)
+                    error('WORKSPACE_PLAN_CHANGED');
+                const live=await activity();
+                if(live.length) error(live[0]);
+            } else if(identity(w.cwd)) error('WORKSPACE_PATH_CHANGED');
+            this.authorizationCurrent();
+            if(this.taskDigest(snapshot())!==intent.tasks) error('WORKSPACE_PLAN_CHANGED');
+            validateParents();
+            const temp=identity(w.temporaryDirectory);
+            if(temp && temp!==intent.temporary) error('WORKSPACE_PATH_CHANGED');
+            if(temp) {
+                await new Promise<void>((resolve,reject)=>{
+                    const child=spawn('/usr/bin/rm',['-rf','--one-file-system','--',w.temporaryDirectory],{stdio:['ignore','ignore','ignore',fd]});
+                    child.once('error',reject);
+                    child.once('close',code=>code===0?resolve():reject(new ApiError('WORKSPACE_REMOVAL_UNCONFIRMED',409)));
+                });
+                if(lstatSync(w.temporaryDirectory,{throwIfNoEntry:false})) error('WORKSPACE_REMOVAL_UNCONFIRMED');
+            }
+            // Non-force Git repeats the tracked and untracked status check and
+            // refuses locks, submodules and unexpected source changes.
+            try { await this.git(w.root,['worktree','remove','--',w.cwd],fd,120_000); }
+            catch { error('WORKTREE_REMOVE_REFUSED'); }
+        });
+        verifyAbsent();
+        const entries=await this.registry(w), branch='refs/heads/'+intent.branch;
+        if(this.entry(entries,w.cwd) || entries.split('\n').includes('branch '+branch)) error('WORKSPACE_REGISTRY_CHANGED');
+        this.authorizationCurrent();
+        const oid=await this.git(w.root,['for-each-ref','--format=%(objectname) %(refname) %(symref)',branch],fd);
+        if(oid && oid!==intent.head+' '+branch) error('WORKSPACE_HEAD_CHANGED');
+        if(oid) await this.git(w.root,['-c','core.fsync=reference','update-ref','--no-deref','-d',branch,intent.head],fd);
+        verifyAbsent();
+        if(this.entry(await this.registry(w),w.cwd) || await this.git(w.root,['for-each-ref','--format=%(refname)',branch],fd))
+            error('WORKSPACE_REMOVAL_UNCONFIRMED');
+        for(const parent of [dirname(w.cwd),dirname(w.temporaryDirectory),dirname(intent.gitDirectory)]) {
+            if(!existsSync(parent)) continue;
+            const directory=openSync(parent,constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_RDONLY);
+            try { fsyncSync(directory); } finally { closeSync(directory); }
+        }
+        this.finish(w,current,op,registered?'git-confirmed':'absence-after-intent');
+        return intent.source;
     }
 
     private writeRecoveryFile(path:string,contents:string) {
@@ -1166,13 +1342,13 @@ export class WorkspaceLifecycle {
             && (!resumeOnly || w.retirement?.phase==='retiring')), true);
         const due = workspaces.flatMap(w => {
             const record = reclaimRecord(this.queue.directory, w);
-            if(readReclaimRequest(this.queue.directory,w.id))return [];
+            if(w.permanentReclaim || readReclaimRequest(this.queue.directory,w.id))return [];
             return record && record.status.state !== 'released' && record.nextAt <= now ? [{w, record}] : [];
         }).sort((a,b) => a.record.nextAt - b.record.nextAt || a.w.id.localeCompare(b.w.id)).slice(0, limit);
         for (const {w} of due) {
             await this.locked(hash('automatic-retirement:' + w.id), async () => {
                 const current = reclaimRecord(this.queue.directory, w);
-                if (!current || current.status.state === 'released' || current.nextAt > this.now() || readReclaimRequest(this.queue.directory,w.id)) return;
+                if (w.permanentReclaim || !current || current.status.state === 'released' || current.nextAt > this.now() || readReclaimRequest(this.queue.directory,w.id)) return;
                 let operationID = hash('automatic-retirement:v1:' + w.id);
                 let reason: string | undefined;
                 try {
@@ -1301,6 +1477,7 @@ export class WorkspaceLifecycle {
         return this.locked(workspaceID,async()=>{
             await this.authorize();
             const s=this.snapshot(workspaceID),w=s.workspace,r=this.read(w),fp=fingerprint({action:'resolve',policy:this.policyHash,workspaceID,...input});
+            if(w.permanentReclaim) error('WORKSPACE_PERMANENT_RECLAIM_REQUIRED');
             const old=this.receipt(r,input.operationID,fp);if(old)return old;
             if(r.operations.length>=16)error('WORKSPACE_OPERATION_LIMIT');
             if(r.revision!==input.expectedRevision||w.retirement)error('WORKSPACE_REVISION_CHANGED');
@@ -1356,6 +1533,23 @@ export class WorkspaceLifecycle {
         const acceptance = z.object({ evidence: z.string().trim().min(1).max(16000), acceptedBy: id }).parse({evidence,acceptedBy});
         await this.authorize();
         const initial = this.snapshot(workspaceID), w = initial.workspace;
+        if(w.permanentReclaim) {
+            if(!w.execution.retireAfterIntegration || !this.policy.allowApply || !this.archiveActivity)
+                error('WORKSPACE_AUTOMATIC_RETIREMENT_DISABLED');
+            if(delivery&&(delivery.operationID!==operationID||delivery.head!==head||delivery.phase!=='merged'||delivery.testExitCode!==0||!delivery.mergedTarget))
+                error('WORKSPACE_DELIVERY_RELEASE_UNCONFIRMED');
+            return this.locked(workspaceID,async fd=>{
+                await this.authorize();
+                const snapshot=this.queue.transaction(state=>this.snapshotFor(state,w.id,true),true);
+                const task=snapshot.tasks.at(-1);
+                if(!task || task.sessionID!==w.sessionID || snapshot.others.length || snapshot.related.length
+                    || snapshot.tasks.some(t=>t.sessionID!==w.sessionID || t.state!=='completed' || !t.dispatched || !t.resultCommit)
+                    || task.resultCommit!==head)
+                    error('WORKSPACE_ACCEPTED_RESULT_UNCONFIRMED');
+                await this.permanentlyReclaim(snapshot,operationID,fd,task,undefined,undefined,undefined,head,fingerprint({acceptance,delivery}));
+                return this.result(workspaceID,operationID).operation!;
+            });
+        }
         if (!w.execution.retireAfterIntegration || !this.policy.allowApply || !this.policy.automaticRetirementArchive)
             error('WORKSPACE_AUTOMATIC_RETIREMENT_DISABLED');
         this.ownership(w);
@@ -1447,6 +1641,7 @@ export class WorkspaceLifecycle {
                 return op;
             }
             if(!this.policy.allowApply)error('WORKSPACE_APPLY_DISABLED');
+            if(w.permanentReclaim) error('WORKSPACE_PERMANENT_RECLAIM_REQUIRED');
             if(readReclaimRequest(this.queue.directory,w.id)) error('WORKSPACE_RECLAIM_REQUESTED');
             if (w.execution.retireAfterIntegration && !verifyArchive) error('WORKSPACE_BUSINESS_ACCEPTANCE_REQUIRED');
             verifyArchive?.();
@@ -1524,7 +1719,7 @@ export class WorkspaceLifecycle {
         const w=this.snapshot(workspaceID).workspace,r=this.read(w),last=operationID?r.operations.find(op=>op.id===operationID):r.operations.at(-1);
         return {workspaceID,revision:r.revision,workspaceState:w.retirement?.phase??'active',disposition:r.disposition,operation:last,
             ...(history?{operations:r.operations}:{}),
-            rebuild:r.disposition?{command:'git',args:['-C',w.root,'worktree','add','-b',`recovered/${w.id}/${r.disposition.head.slice(0,12)}`,
+            rebuild:r.disposition&&!w.permanentReclaim?{command:'git',args:['-C',w.root,'worktree','add','-b',`recovered/${w.id}/${r.disposition.head.slice(0,12)}`,
                 join(this.queue.directory,'restored',`${w.id}-${r.disposition.head.slice(0,12)}`),r.disposition.retainedRef]}:undefined};
     }
 }

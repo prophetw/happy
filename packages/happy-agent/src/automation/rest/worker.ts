@@ -3,7 +3,7 @@ import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
-    verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, finishTestCheckout } from './taskWorkspaces';
+    verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { restrictedExecution, type TestEvidence } from './execution';
 import { realpathSync, statSync } from 'node:fs';
 import { AutomationControl, projectMessage, type Policy } from '../control';
@@ -533,7 +533,7 @@ export class ScopedWorker {
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
                 const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
-                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction);
+                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction + (w?.permanentReclaim ? workspaceReportInstruction : ''));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {

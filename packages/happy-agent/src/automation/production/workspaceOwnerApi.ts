@@ -26,7 +26,7 @@ type Intent = { ownerID: string; fingerprint: string; request: Exclude<Workspace
 const base = '/api/workspace-owner/v1';
 const mcpPath = base + '/mcp';
 const beforeEffect = new Set(['WORKSPACE_MANAGER_BUSY','WORKSPACE_SCOPE_DENIED','OWNER_AUTH_REQUIRED','WORKSPACE_AUTHORIZATION_CHANGED',
-    'WORKSPACE_PLAN_INVALID','WORKSPACE_PLAN_EXPIRED_OR_BLOCKED','WORKSPACE_PLAN_CHANGED','WORKSPACE_REVISION_CHANGED','WORKSPACE_HEAD_CHANGED',
+    'WORKSPACE_PERMANENT_RECLAIM_REQUIRED','WORKSPACE_PLAN_INVALID','WORKSPACE_PLAN_EXPIRED_OR_BLOCKED','WORKSPACE_PLAN_CHANGED','WORKSPACE_REVISION_CHANGED','WORKSPACE_HEAD_CHANGED',
     'WORKSPACE_UNSAVED_ARTIFACTS','WORKSPACE_NOT_IN_MAIN','WORKSPACE_NOT_UNCHANGED','WORKSPACE_EQUIVALENCE_UNCONFIRMED',
     'WORKSPACE_AUTOMATIC_RETIREMENT_DISABLED','WORKSPACE_BUSINESS_ACCEPTANCE_REQUIRED','WORKSPACE_ARCHIVE_NOT_INDEPENDENT','WORKSPACE_RESULT_UNCONFIRMED','WORKSPACE_MAIN_REMOTE_DIVERGED','WORKSPACE_DISPOSITION_NOT_AUTHORIZED','WORKSPACE_OPERATION_LIMIT']);
 const storedIntentSchema=z.object({ownerID:z.string(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
@@ -205,13 +205,13 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             return workspaceListSchema.parse(data);
         }));
         server.registerTool('happy_reclaim_workspace',{
-            description:'Request safe automatic closeout of one managed worktree. Keeps dirty or unmerged changes and never forces removal. A waiting receipt is not success; use happy_workspaces with the same workspaceID to check reclaimRequest and report released only when confirmed.',
+            description:'Request reclamation for one managed worktree. For newly created workspaces this permanently deletes the checkout and its task temporary directory when the task has ended, the workspace is unused, and source is safely delivered. Existing intents keep their recorded semantics. Use happy_workspaces with the same workspaceID to check the original receipt; only released confirms completion.',
             inputSchema:workspaceRequestReclaimSchema,annotations:{destructiveHint:true,idempotentHint:true},
         },input=>tool(async()=>{
             if(!options.reclaimCredential?.())throw new ApiError('WORKSPACE_RECLAIM_UNAVAILABLE',503);
             const data=await checked(false,{action:'request-safe-reclaim',...input});
             const progress=workspaceReclaimProgressSchema.parse(data);
-            if(progress.state==='waiting')schedule(0);
+            if(progress.state==='waiting'||progress.state==='attention')schedule(0);
             return progress;
         }));
         const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
@@ -259,7 +259,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         admitted.add(req);
         const result=workspaceReclaimProgressSchema.parse(await execute(ownerID,{action:'request-reclaim',...request},undefined,req.headers.authorization));
         scope(ownerID,request,new Set(await verifyControl(req.headers.authorization,ownerID)));
-        if(result.state==='waiting')schedule(0);
+        if(result.state==='waiting'||result.state==='attention')schedule(0);
         return ok(result);
     });
     app.post(`${base}/write`,async req => {

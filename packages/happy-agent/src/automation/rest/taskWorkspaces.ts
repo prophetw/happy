@@ -199,6 +199,7 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 export const preserveCheckoutInstruction = '\n\n【共享目录协作规则】开工先看 Git 状态和目标文件现有差异；已有暂存、未暂存和未跟踪内容不是本任务的。不要 reset、restore、stash、clean 或擅自切分支，不覆盖无法区分归属的修改。写前重新读取目标内容；与他人的修改重叠或目标内容在执行中变化且无法区分时，保留现场并报告冲突。只有原任务授权提交时才提交；检查待提交差异，只提交本任务的改动，不用 git add -A，不整包提交共享暂存区。一个文件里混有他人的修改且无法可靠拆分时，保留修改并报告，不提交该文件。';
+export const workspaceReportInstruction = '\n\n【原任务卡回报】专属工作区符合回收条件后会永久删除。请在本轮最终回复用不超过 900 字的纯文本写明：结果；可取得的仓库和提交（无改动则写基线）；所需输入或生成方法；环境和重跑命令；预期或实测结果。失败时写实际失败结果。输入不可再生或未完成验证时说明限制。关键步骤放在回复最前面，只给必要命令和摘要，避免粘贴完整日志、二进制或密钥。';
 export function candidateInstruction(w: Workspace) {
     const candidate = w.execution.candidate;
     if (!candidate) return '';
@@ -253,6 +254,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             }
             const value: Workspace={id,fingerprint,grantID:input.grantID,projectID:input.projectID,root:input.root,repository,
                 ...(queue.access.machineID ? { managedBy: { machineID: queue.access.machineID, uid: process.getuid!() } } : {}),
+                ...(execution.mode === 'worktree' && !candidate ? { permanentReclaim: true as const } : {}),
                 cwd,branch:execution.mode === 'worktree' ? `dot-task/${id}` : undefined,baseCommit,execution,candidateTree,
                 options:input.options as Record<string,unknown>|undefined,temporaryDirectory,port,stage:'preparing',preparationPID:process.pid};
             s.workspaces.push(value);return value;
