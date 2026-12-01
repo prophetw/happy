@@ -4,7 +4,7 @@ import type { TestEvidence } from './execution';
 
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
-    outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean;
+    outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
@@ -49,7 +49,7 @@ export class TaskScheduler {
     private async observe(task: QueueTask) {
         try {
             const observation = await this.executor.observe(task);
-            const current = this.queue.update(task.id, current => {
+            const current = this.queue.update(task.id, (current, tasks) => {
                 if (terminalTask(current)) return;
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;
@@ -64,10 +64,13 @@ export class TaskScheduler {
                 } else if (observation.candidateError) {
                     current.state = 'failed'; current.reason = observation.candidateError; current.finishedAt = Date.now();
                 } else if (observation.outcome && observation.outcome !== 'running' && !observation.externalRunning) {
-                    // A later successful turn confirms the session recovered from the failed turn.
                     const sessionCanContinue = observation.process === 'running'
                         || observation.process === 'unknown' && observation.dispatchable === true;
-                    const recoveredFailure = observation.outcome === 'failed' && observation.laterTurnCompleted && sessionCanContinue;
+                    // Keep the workspace available after a quota failure until a follow-up has actually been accepted.
+                    const queuedContinuation = observation.idleQuotaFailure && tasks.some(other => other.grantID === current.grantID
+                        && other.sessionID === current.sessionID && other.order > current.order && !other.dispatched
+                        && (other.state === 'queued' || other.state === 'waiting-resource'));
+                    const recoveredFailure = observation.outcome === 'failed' && sessionCanContinue && (observation.laterTurnCompleted || queuedContinuation);
                     if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
                         current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed';
                     } else {

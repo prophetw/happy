@@ -274,12 +274,12 @@ export class TaskQueue {
     releaseCandidate(workspace: Workspace) {
         this.transaction(s => { const source = reviewSource(s, workspace); if (source) source.reviewReleased = true; });
     }
-    update(id: string, fn: (t: QueueTask) => void) {
+    update(id: string, fn: (t: QueueTask, tasks: readonly QueueTask[]) => void) {
         const wake = new Set<string>();
         const updated = this.transaction(s => {
             const t = s.tasks.find(t => t.id === id); if (!t) throw new ApiError('NOT_FOUND', 404);
             const wasTerminal = terminalTask(t);
-            fn(t);
+            fn(t, s.tasks);
             if (!wasTerminal && terminalTask(t)) {
                 const source = releaseReview(s, t);
                 if (source) wake.add(source);

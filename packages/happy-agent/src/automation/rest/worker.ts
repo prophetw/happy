@@ -366,6 +366,7 @@ export class ScopedWorker {
         let cursor = 0, sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
         let startedAt = t.startedAt, endedAt = t.endedAt;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined, process = 'unknown';
+        let latestQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
         // Reduce the complete current stream. A turn-end beyond page one is authoritative;
         // a historical running event is not a live lease.
         for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
@@ -378,17 +379,21 @@ export class ScopedWorker {
                 const receipt = await run(t, { version: 1, method: 'requests.get', requestID: t.requestID });
                 if (receipt.ok && receipt.data.seq !== undefined) { sentSeq = receipt.data.seq; messageID = receipt.data.messageID; }
             }
+            const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
             for (const message of data.messages ?? []) {
+                if (message.kind === 'input') lastInput = message.seq;
                 if (message.kind !== 'turn') continue;
+                if (message.state === 'running') lastStart = message.seq;
                 // An interrupted turn from the old process cannot occupy the resumed one.
-                if (message.seq > (t.dispatched ? sentSeq ?? 0 : t.cursor)) {
+                if (message.seq > after) {
                     latest = message.state; latestTurn = message.turnID;
+                    latestQuotaFailure = message.nativeQuotaFailure === true;
                 }
                 if (sentSeq !== undefined && message.seq > sentSeq) {
                     turnID ??= message.turnID;
                     if (turnID && message.turnID === turnID) {
                         outcome = message.state;
-                        if (message.state === 'running') startedAt ??= message.time;
+                        if (message.state === 'running') { startedAt ??= message.time; boundStart = message.seq; }
                         else if (['completed','partial','failed','cancelled'].includes(message.state)) endedAt ??= message.time;
                     }
                 }
@@ -398,9 +403,13 @@ export class ScopedWorker {
                 if (t.processID !== processID) this.queue.update(t.id, current => { current.processID = processID; });
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
                 const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
+                const queuedInput = lastInput > Math.max(lastStart, after);
+                const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
                 const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
-                    laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed',
-                    externalRunning: latest === 'running' && (!t.dispatched || latestTurn !== turnID), ...this.schedulingProof(local, state.process) };
+                    laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput,
+                    idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
+                    externalRunning: latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID),
+                    ...this.schedulingProof(local, state.process) };
                 if (!workspace) return result;
                 if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
                 if (!outcome || outcome === 'running' || result.externalRunning) return result;
@@ -746,7 +755,7 @@ export class ScopedWorker {
                 executionState: tasks.some(t => t.state === 'canceling') ? 'canceling' : 'cancelled' });
             if (sendRequestID) throw new ApiError('NOT_FOUND', 404);
         }
-        const result = await core.handle(command);
+        const result = await core.handle(command, internal);
         await check(true);
         workspace ??= command.method === 'requests.get' ? workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`)) : undefined;
         if (workspace && (result as any)?.data?.sessionID) {

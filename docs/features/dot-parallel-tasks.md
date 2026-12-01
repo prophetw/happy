@@ -85,6 +85,8 @@ Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产�
 
 回执 `executionDispatched=false` 明确证明交办尚未进入发送边界；不把“没有seq”单独当成未执行证据。completed 以所交办轮次结束且最新轮次没有正在执行为证据，允许保留空闲会话。Worker 确认原轮次失败，且同一会话的最新轮次是后续成功完成的轮次时，可以结算旧交办。会话须由当前 daemon 确认运行，或在 daemon 重启后通过已有的进程归属核验，才能将原交办记为 `failed` 并释放占用。已经排队的交办沿用原 requestID 继续。缺少这项恢复证据的失败轮次及取消轮次仍需确认进程停止。queued 取消没有进程副作用；`happy_cancel.sendRequestID` 可只取消一个未来交办。running 取消先持久化意图、请求原 daemon 停止，再经独立 status 证明停止才释放。取消回执也持久化，可用原 requestID 查询。
 
+Codex 因模型额度限制结束后，可在原 Dot 对话要求继续。Dot 向原执行会话提交一笔新的交办。Worker 在已受理同授权、同会话的后续交办时，核对原发送序号对应的轮次起止及 Codex 原生额度失败事件，并确认会话可继续且没有待处理的输入或授权，然后以失败结算原交办，发送排队的续跑。续跑按新请求与新轮次回报。
+
 旧宿主 blocked/not_sent（包括 fe79a2ee-aab6-4d40-bc60-864715a4c5c6）不会自动复活。旧记录和 memory move/Worker startup 成果均保留。新离线 create 仍可能返回 WORKER_UNAVAILABLE；第一版持久队列受理需要机器 Worker 在线，不能把未送达称为已排队。
 
 ## 保留、清理与集成

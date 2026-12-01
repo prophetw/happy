@@ -60,11 +60,16 @@ const serviceError = (event: Record<string, unknown>, includeServiceErrors: bool
     includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
 
 // Deliberate projection, not recursive serialization of decrypted records.
-export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false) {
+export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false, schedulingCodexThread?: string) {
+    if (schedulingCodexThread && obj(row.content).role === 'user') return { ...position(row), kind: 'input' as const };
     const entry = sessionEvent(row.content);
     if (entry) {
         const turn = turnMessage(row, entry);
-        if (turn) return turn;
+        if (turn) {
+            const nativeQuotaFailure = schedulingCodexThread && turn.turnID && turn.state === 'failed'
+                && entry.event.errorCode === 'usageLimitExceeded' && entry.body.id === `${schedulingCodexThread}:${turn.turnID}:end`;
+            return nativeQuotaFailure ? { ...turn, nativeQuotaFailure: true as const } : turn;
+        }
         const { event, turnID } = entry;
         if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) {
             return textMessage(position(row), turnID, event.text);

@@ -161,7 +161,7 @@ export class AutomationControl {
             ...(errorCode ? { errorCode, ...createWorkspaceFailure(errorCode, reply.workspaceFailure) } : {}),
             ...(entry.method === 'tasks.create' && reply.options && typeof reply.options === 'object' ? {options:reply.options} : {}) };
     }
-    async handle(input: unknown): Promise<unknown> {
+    async handle(input: unknown, forScheduling = false): Promise<unknown> {
         let requestID: string | undefined;
         try {
             const req = obj(input);
@@ -178,7 +178,7 @@ export class AutomationControl {
             };
             const allowed = ['version', 'method', 'requestID', ...fields[req.method]];
             if (Object.keys(req).some(k => !allowed.includes(k))) throw new ControlError('INVALID_REQUEST');
-            const result = await this.execute(req);
+            const result = await this.execute(req, forScheduling);
             return { version: 1, ok: true, requestID, data: result };
         } catch (error) {
             // Never serialize Axios/socket errors: they can include Authorization and plaintext.
@@ -186,7 +186,7 @@ export class AutomationControl {
             return { version: 1, ok: false, requestID, error: { code, retryable: false, instruction: 'For mutations, query requests.get with the same requestID; never dispatch with a new ID to retry an uncertain result.' } };
         }
     }
-    private async execute(req: Record<string, unknown>): Promise<unknown> {
+    private async execute(req: Record<string, unknown>, forScheduling: boolean): Promise<unknown> {
         const method = req.method as string;
         if (method === 'machines.list') {
             const limit = integer(req.limit, 100, 200);
@@ -229,7 +229,8 @@ export class AutomationControl {
             const session = await this.session(sessionID!);
             const cursor = integer(req.cursor, 0, Number.MAX_SAFE_INTEGER), limit = integer(req.limit, 100, 500);
             if (!limit || req.view !== undefined && (req.view !== 'compact' || req.cursor !== undefined)) throw new ControlError('INVALID_REQUEST');
-            const includeServiceErrors = obj(session.metadata).flavor === 'codebuddy';
+            const metadata = obj(session.metadata);
+            const includeServiceErrors = metadata.flavor === 'codebuddy';
             if (req.view === 'compact') {
                 const read = this.transport.messagesBefore;
                 if (!read) throw new ControlError('COMPACT_READ_UNAVAILABLE');
@@ -240,7 +241,9 @@ export class AutomationControl {
                 return { sessionID, ...await this.sessionStatus(session, true), turn: turn ?? { state: 'unknown' }, ...page };
             }
             const page = await this.transport.messages(session, cursor, limit);
-            const messages = page.messages.map(message => projectMessage(message, includeServiceErrors));
+            const schedulingCodexThread = forScheduling && method === 'sessions.status' && metadata.flavor === 'codex'
+                && typeof metadata.codexThreadId === 'string' ? metadata.codexThreadId : undefined;
+            const messages = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread));
             if (requestedTurn) {
                 const evidence = messages.filter(m => 'turnID' in m && m.turnID === requestedTurn);
                 const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');

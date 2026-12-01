@@ -149,6 +149,63 @@ it.each(['current owner', 'previous owner'])('releases a failed turn after a lat
     expect(f.sessions().find(s => s.id === session.sessionID)?.metadata.hostPid).toBe(liveSession.metadata.hostPid);
 });
 
+it.each(['native', 'different thread', 'pending input', 'permission prompt'])('uses %s evidence to gate a Dot continuation after a quota failure', async evidence => {
+    const f = setup();
+    const { sessionID } = await f.create('session');
+    const sessions = f.transport.sessions;
+    f.transport.sessions = async (...args) => {
+        const page = await sessions(...args);
+        for (const s of page.sessions.filter(s => s.id === sessionID)) {
+            s.metadata = { ...s.metadata as object, codexThreadId: 'codex-thread' };
+            if (evidence === 'permission prompt') s.agentState = { requests: { approval: {} } };
+        }
+        return page;
+    };
+    const messages = f.transport.messages;
+    f.transport.messages = async (session, cursor, limit) => {
+        const page = await messages(session, cursor, limit);
+        if (session.id === sessionID) {
+            for (const row of page.messages) {
+                const body = (row.content as { content?: { id?: string; turn?: string; ev?: { status?: string; errorCode?: string } } }).content;
+                if (body?.ev?.status !== 'failed') continue;
+                body.id = `${evidence === 'different thread' ? 'other-thread' : 'codex-thread'}:${body.turn}:end`;
+                body.ev.errorCode = 'usageLimitExceeded';
+            }
+        }
+        return page;
+    };
+
+    await f.send(sessionID, 'quota-failed', 'missing-directory/failure.txt');
+    await f.tick();
+    f.release('quota-failed');
+    await until(async () => { await f.tick(); return f.state('quota-failed') === 'blocked'; });
+    const readReceipt = async (requestID: string) => (await f.call('requests.get', { requestID })).data;
+    const failure = await readReceipt('quota-failed');
+    const inputCount = f.messages(sessionID).length;
+    if (evidence === 'pending input') {
+        appendFileSync(join(f.root, 'sessions', sessionID, 'events'), JSON.stringify({ id: 'manual', seq: inputCount + 1,
+            content: { role: 'user', content: { type: 'text', text: 'manual input before a turn starts' } } }) + '\n');
+    }
+    const followup = await f.send(sessionID, 'continue');
+    await f.tick();
+    if (evidence !== 'native') {
+        await f.tick();
+        expect(await readReceipt('continue')).toMatchObject({ queueID: followup.queueID, executionDispatched: false });
+        expect(f.state('quota-failed')).toBe('blocked');
+        return;
+    }
+    const accepted = await readReceipt('continue');
+    expect(accepted).toMatchObject({ queueID: followup.queueID, sessionID, executionState: 'running', seq: expect.any(Number) });
+    expect(await readReceipt('quota-failed')).toMatchObject({ executionState: 'failed', seq: failure.seq, turnID: failure.turnID });
+    f.release('continue');
+    await until(async () => { await f.tick(); return f.state('continue') === 'completed'; });
+    const completed = await readReceipt('continue');
+    expect(completed.turnID).not.toBe(failure.turnID);
+    expect((await f.call('sessions.result', { sessionID, turnID: completed.turnID, cursor: accepted.seq })).data)
+        .toMatchObject({ ready: true, outcome: 'completed', turnID: completed.turnID });
+    expect(f.messages(sessionID).filter(m => m.localId).map(m => m.seq)).toEqual([failure.seq, accepted.seq]);
+});
+
 it('keeps distinct Worker owners separate while sharing the machine ceiling',async()=>{
     const f=setup(),g=JSON.parse(readFileSync(join(f.root,'grants.json'),'utf8'));g['grant-b'].workerID='worker-b';writeFileSync(join(f.root,'grants.json'),JSON.stringify(g));
     const other=fixtureWorker(f.root,'grant-b','worker-b'),a=await f.create('a');await f.send(a.sessionID,'one');
