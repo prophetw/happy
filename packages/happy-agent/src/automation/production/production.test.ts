@@ -460,12 +460,16 @@ describe('service-token HTTP MCP with the existing REST grant boundary', () => {
             return workspaceGit(...args);
         });
         expect(unreadable).toMatchObject({ state: 'object_unavailable', tip: githubTip });
+        const transports: string[] = [];
         const moved = await read(async (...args) => {
+            const command = args[1].find(arg => arg === 'fetch' || arg === 'ls-remote');
+            if (command) transports.push(command);
             const output = await workspaceGit(...args);
             if (args[1].includes('ls-tree')) git(writer, 'push', '-qf', github, originTip + ':' + ref);
             return output;
         });
         expect(moved).toMatchObject({ state: 'ref_moved', tip: githubTip, currentTip: originTip });
+        expect(transports).toEqual(['fetch', 'ls-remote']);
         rmSync(github, { recursive: true });
         expect((await call()).data.state).toBe('remote_unavailable');
         expect(checkout()).toEqual(before);

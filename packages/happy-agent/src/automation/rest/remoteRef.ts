@@ -18,12 +18,13 @@ export async function readRemoteRef(root: string, pin: string, query: RemoteRefQ
     // Read the effective mapping without running a transport in the project checkout.
     const checkPin = async () => {
         try {
-            if (await git(root, ['rev-parse', '--show-toplevel'], undefined, remaining()) === root
-                && await git(root, ['remote', 'get-url', '--all', '--', remote], undefined, remaining()) === pin) return;
+            const [directory, format] = (await git(root, ['rev-parse', '--show-toplevel', '--show-object-format'], undefined, remaining())).split('\n');
+            if (directory === root && (format === 'sha1' || format === 'sha256')
+                && await git(root, ['remote', 'get-url', '--all', '--', remote], undefined, remaining()) === pin) return format;
         } catch { /* An unreadable or changed mapping cannot authorize the transport. */ }
         throw new ApiError('REMOTE_REF_NOT_AUTHORIZED', 403);
     };
-    await checkPin();
+    const localFormat = await checkPin();
     const scratch = await mkdtemp(join(tmpdir(), 'happy-remote-ref-'));
     try {
         const protocol = pin.startsWith('/') ? 'file' : pin.startsWith('https://') ? 'https' : 'ssh';
@@ -42,28 +43,37 @@ export async function readRemoteRef(root: string, pin: string, query: RemoteRefQ
             } catch { /* A failed query is distinct from an empty advertisement. */ }
             return undefined;
         };
+        const fetchTip = async () => {
+            try {
+                await run(['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--no-recurse-submodules',
+                    '--filter=blob:none', ...(ancestor === undefined ? ['--depth=1'] : []), '--', pin, `${ref}:${observedRef}`],
+                    Math.max(1, Math.floor(remaining() * 0.75)));
+                return objectID.parse(await run(['rev-parse', '--verify', observedRef]));
+            } catch { return undefined; }
+        };
         if (protocol === 'file' && await realpath(pin).catch(() => undefined) !== pin) return report({ state: 'remote_unavailable' });
-        await run(['init', '--bare', '--template=', '--object-format=sha1']);
-        const tip = await resolveTip();
-        if (tip === undefined) return report({ state: 'remote_unavailable' });
-        if (tip === null) return report({ state: 'ref_not_found' });
-        if (path === undefined && ancestor === undefined) return report({ state: 'resolved', tip });
+        await run(['init', '--bare', '--template=', `--object-format=${localFormat}`]);
+        const needObjects = path !== undefined || ancestor !== undefined;
+        // An exact fetch gives the advertised branch tip and its objects in one connection.
+        let tip = needObjects ? await fetchTip() : undefined;
+        if (!tip) {
+            await checkPin();
+            const advertised = await resolveTip();
+            if (advertised === undefined) return report({ state: 'remote_unavailable' });
+            if (advertised === null) return report({ state: 'ref_not_found' });
+            if (!needObjects) return report({ state: 'resolved', tip: advertised });
+            const remoteFormat = advertised.length === 40 ? 'sha1' : 'sha256';
+            if (remoteFormat === localFormat) return report({ state: 'object_unavailable', tip: advertised });
+            repository = join(scratch, remoteFormat);
+            await mkdir(repository);
+            await run(['init', '--bare', '--template=', `--object-format=${remoteFormat}`]);
+            tip = await fetchTip();
+            if (!tip) return report({ state: 'object_unavailable', tip: advertised });
+            if (tip !== advertised) return report({ state: 'ref_moved', tip: advertised, currentTip: tip });
+        }
 
         let evidence: TreeEvidence | undefined;
         try {
-            if (tip.length === 64) {
-                repository = join(scratch, 'sha256');
-                await mkdir(repository);
-                await run(['init', '--bare', '--template=', '--object-format=sha256']);
-            }
-            await run(['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--no-recurse-submodules',
-                '--filter=blob:none', ...(ancestor === undefined ? ['--depth=1'] : []), '--', pin, `${ref}:${observedRef}`],
-                Math.max(1, Math.floor(remaining() * 0.75)));
-            const fetched = objectID.parse(await run(['rev-parse', '--verify', observedRef]));
-            if (fetched !== tip) {
-                await checkPin();
-                return report({ state: 'ref_moved', tip, currentTip: fetched });
-            }
             if (await run(['cat-file', '-t', tip]) !== 'commit') throw new Error('expected commit');
             const tree = objectID.parse(await run(['rev-parse', '--verify', `${tip}^{tree}`]));
             if (await run(['cat-file', '-t', tree]) !== 'tree') throw new Error('expected tree');
