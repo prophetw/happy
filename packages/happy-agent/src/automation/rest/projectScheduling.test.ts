@@ -83,7 +83,7 @@ it('ordinary projects and independent worktrees run together while the same chec
     await f.start(0,'same-legacy'); await f.start(0,'same-isolated',{mode:'worktree'});
     await f.tick();
     expect(f.queue.tasks().filter(t=>t.state==='running')).toHaveLength(6);
-    expect(f.state('same-legacy').reason).toBe('project-limit'); expect(f.state('same-isolated').state).toBe('running');
+    expect(f.state('same-legacy').reason).toBe('resource-wait'); expect(f.state('same-isolated').state).toBe('running');
     expect(f.workers[0].messages(f.state('same-legacy').sessionID)).toHaveLength(0);
 },30000);
 
@@ -122,7 +122,7 @@ it('persists canonical project overrides and rejects policy disagreement across 
     const f=setup(), config=JSON.parse(readFileSync(join(f.root,'config.json'),'utf8'));
     config.registration.projectConcurrencyOverrides={[f.projects[0].directory]:1};
     // Only this idle fixture is reconfigured; production migration never drops a ledger.
-    f.queue.configureConcurrency({projectConcurrency:2,projectOverrides:{[join(f.projects[0].directory,'.git')]:1}});
+    f.queue.configureConcurrency({projectConcurrency:5,projectOverrides:{[join(f.projects[0].directory,'.git')]:1}});
     writeFileSync(join(f.root,'config.json'),JSON.stringify(config));
     const owner=fixtureWorker(f.root,'grant-0');
     const tasks=[];
@@ -135,7 +135,7 @@ it('persists canonical project overrides and rejects policy disagreement across 
 });
 
 it('different project IDs and Dot grants for one Git common directory share one project quota across Workers',async()=>{
-    const f=setup(),config=JSON.parse(readFileSync(join(f.root,'config.json'),'utf8')),grants=JSON.parse(readFileSync(join(f.root,'grants.json'),'utf8'));
+    const f=setup({projectConcurrency:2}),config=JSON.parse(readFileSync(join(f.root,'config.json'),'utf8')),grants=JSON.parse(readFileSync(join(f.root,'grants.json'),'utf8'));
     config.registration.projects[1].directory=f.projects[0].directory;
     grants['grant-1'].projectDirectory=f.projects[0].directory; grants['grant-1'].workerID='worker-b';
     writeFileSync(join(f.root,'config.json'),JSON.stringify(config));writeFileSync(join(f.root,'grants.json'),JSON.stringify(grants));
@@ -183,11 +183,11 @@ function writeV1(f: ReturnType<typeof setup>, limit: number) {
     data.value.sealed=Buffer.concat([iv,cipher.getAuthTag(),encrypted]).toString('base64');writeFileSync(file,JSON.stringify(data));
 }
 
-it('migrates the old default into project 2, preserves live global exclusion and idempotent requests, and never widens a non-default machine limit',async()=>{
+it('migrates the old default into project 5, preserves live global exclusion and idempotent requests, and never widens a non-default machine limit',async()=>{
     const f=setup(); const active=await f.start(0,'old-active');await f.tick();
     await f.start(1,'new-project',{mode:'worktree'});writeV1(f,2);
     const upgraded=fixtureWorker(f.root,'grant-0');
-    expect(upgraded.worker.queue.policy).toMatchObject({projectConcurrency:2,machineConcurrency:null});
+    expect(upgraded.worker.queue.policy).toMatchObject({projectConcurrency:5,machineConcurrency:null});
     await upgraded.worker.scheduler.tick();expect(f.state('new-project').reason).toBe('resource-wait');
     const duplicate=await upgraded.call('sessions.send',{requestID:'old-active',sessionID:active.sessionID,text:'old-active.txt'});expect(duplicate.ok).toBe(true);
     f.release('old-active');await until(async()=>{await upgraded.worker.scheduler.tick();return f.state('new-project').state==='running';});
@@ -198,8 +198,8 @@ it('migrates the old default into project 2, preserves live global exclusion and
     expect(new TaskQueue(join(f.root,'queue'),{machineConcurrency:3}).policy.machineConcurrency).toBe(3);
 },30000);
 
-it('two worktrees per project run; a project waiter does not block another project and receipts explain the limit',async()=>{
-    const f=setup(), p=f.projects[0], head=git(p.directory,'rev-parse','HEAD'), status=git(p.directory,'status','--porcelain=v1');
+it('an explicit limit of two is retained; a project waiter does not block another project',async()=>{
+    const f=setup({projectConcurrency:2}), p=f.projects[0], head=git(p.directory,'rev-parse','HEAD'), status=git(p.directory,'status','--porcelain=v1');
     for(const id of ['a','b','c']) await f.start(0,id,{mode:'worktree'});
     await f.start(1,'other',{mode:'worktree'}); await f.tick();
     expect(f.state('a').state).toBe('running'); expect(f.state('b').state).toBe('running');
@@ -209,3 +209,40 @@ it('two worktrees per project run; a project waiter does not block another proje
     await until(async()=>{await f.tick();return f.queue.tasks().every(t=>t.state==='completed');});
     expect(git(p.directory,'rev-parse','HEAD')).toBe(head); expect(git(p.directory,'status','--porcelain=v1')).toBe(status);
 },30000);
+
+it('runs five writes in one project and lets a pinned read bypass the sixth write in the queue',async()=>{
+    const f=setup(), repo=f.projects[0].directory, head=git(repo,'rev-parse','HEAD'), before=git(repo,'status','--porcelain=v1');
+    expect(f.queue.policy).toMatchObject({projectConcurrency:5,machineConcurrency:null});
+    for(let i=0;i<6;i++)await f.start(0,'same-project-'+i,{mode:'worktree'});
+    const configPath=join(f.root,'config.json'),config=JSON.parse(readFileSync(configPath,'utf8'));
+    config.registration.launchOptions={version:1,agents:[{agent:'codex',models:['fixture-model'],permissionModes:['default','read-only']}]};
+    config.fixture={catalog:{version:1,defaultAgent:'codex',agents:[{agent:'codex',models:['fixture-model'],
+        permissionModes:['default','read-only'],efforts:[],defaultModel:'fixture-model',defaultPermissionMode:'default',defaultEffort:''}]}};
+    writeFileSync(configPath,JSON.stringify(config));
+    const w=fixtureWorker(f.root,'grant-0');
+    const read=await w.call('tasks.create',{requestID:'create-pinned',machineID:'machine',projectID:'project0',
+        execution:{mode:'read-only',candidate:{kind:'commit',commit:head}},options:{permissionMode:'read-only'}});
+    expect(read.ok).toBe(true);
+    await w.call('sessions.send',{requestID:'pinned-read',sessionID:read.data.sessionID,text:'inspect objects'});
+    await w.worker.scheduler.tick();
+    for(let i=0;i<5;i++)expect(f.state('same-project-'+i).state).toBe('running');
+    expect(f.state('same-project-5').reason).toBe('project-limit');
+    expect(f.state('pinned-read').state).toBe('running');
+    expect(git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '))).toHaveLength(7);
+    expect(git(repo,'status','--porcelain=v1')).toBe(before);
+},30000);
+
+it('upgrades only the implicit V2 project default without changing an in-flight receipt or its resources',async()=>{
+    const f=setup({projectConcurrency:2,machineConcurrency:3}), active=await f.start(0,'running');
+    await f.tick();
+    const before=f.state('running');
+    expect(before.dispatched).toBe(true);
+    const configFile=join(f.root,'config.json'), config=JSON.parse(readFileSync(configFile,'utf8'));
+    delete config.registration.projectConcurrency;
+    writeFileSync(configFile,JSON.stringify(config));
+    const upgraded=fixtureWorker(f.root,'grant-0'), queue=upgraded.worker.queue;
+    expect(queue.policy).toMatchObject({projectConcurrency:5,machineConcurrency:3});
+    expect(queue.tasks().find(t=>t.requestID==='running')).toEqual(before);
+    expect((await upgraded.call('sessions.send',{requestID:'running',sessionID:active.sessionID,text:'running.txt'})).ok).toBe(true);
+    expect(upgraded.messages(active.sessionID).filter(m=>m.localId)).toHaveLength(1);
+});

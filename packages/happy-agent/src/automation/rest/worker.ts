@@ -60,10 +60,10 @@ export class ScopedWorker {
             projectOverrides[repository]=limit;
         }
         this.queue = new TaskQueue(queueDirectory ?? join(userInfo().homedir, '.local/state/happy-control/machines', hash(registration.machineID)), {
-            projectConcurrency: registration.projectConcurrency ?? 2,
+            projectConcurrency: registration.projectConcurrency,
             machineConcurrency: registration.machineConcurrency === undefined ? registration.maxConcurrency ?? null : registration.machineConcurrency,
             projectOverrides,
-        }, { machineID: registration.machineID });
+        }, { machineID: registration.machineID, upgradeImplicitProjectDefault: registration.projectConcurrency === undefined });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
         const run = (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume') => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
             command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch);
@@ -740,7 +740,7 @@ export class ScopedWorker {
                 try { this.processProofs.recordRunning(await this.localSession((result as any).data.sessionID), 'running'); } catch { /* Missing proof keeps later recovery conservative. */ }
             }
             return { ...(result as any), data: { ...(result as any).data, execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port,
-                workspaceState:workspace.retirement?.phase??'active',retainedRef:workspace.retirement?.retainedRef,retainedCommit:workspace.retirement?.retainedCommit,
+                workspaceState:restrictedExecution(workspace.execution.mode)?undefined:workspace.retirement?.phase??'active',retainedRef:workspace.retirement?.retainedRef,retainedCommit:workspace.retirement?.retainedCommit,
                 checkoutDigest: workspace.execution.candidate?.kind === 'checkout' ? workspace.execution.candidate.digest : undefined,
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
                 candidateTree: workspace.candidateTree, testCleanup: workspace.testCleanup } } };

@@ -36,7 +36,7 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
     if (!existsSync(join(directory, hash('queue') + '.json'))) throw new ApiError('QUEUE_NOT_INITIALIZED');
     const registration = config.registration, projectOverrides: Record<string, number> = {};
     for (const [path, limit] of Object.entries(registration.projectConcurrencyOverrides ?? {})) projectOverrides[canonicalRepository(path)] = limit;
-    const queue = new TaskQueue(directory, { projectConcurrency: registration.projectConcurrency ?? 2,
+    const queue = new TaskQueue(directory, { projectConcurrency: registration.projectConcurrency,
         machineConcurrency: registration.machineConcurrency ?? registration.maxConcurrency ?? null, projectOverrides },
         { machineID: policy.machineID, readOnly: options.readOnly ?? true });
     const probe = options.processProbeSocket ? workspaceProcessProbe(options.processProbeSocket, directory) : undefined;

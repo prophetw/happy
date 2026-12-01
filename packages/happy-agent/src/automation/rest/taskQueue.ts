@@ -8,8 +8,8 @@ import { ApiError, QueueLedgerError } from './schema';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { z } from 'zod';
-import { checkoutDigest, executionSchema, objectID, testEvidenceSchema, type TestEvidence } from './execution';
-import { concurrencyPolicySchema, normalizeConcurrency, type ConcurrencyPolicy } from './concurrency';
+import { checkoutDigest, executionSchema, objectID, testEvidenceSchema, restrictedExecution, usesProjectWriteSlot, type TestEvidence } from './execution';
+import { concurrencyPolicySchema, normalizeConcurrency, DEFAULT_PROJECT_WRITE_CONCURRENCY, type ConcurrencyPolicy } from './concurrency';
 import { decodeDispatch, encodeDispatch } from './taskQueueDispatchCompatibility';
 import { reclaimRecord } from './workspaceReclaimState';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
@@ -122,7 +122,7 @@ export class TaskQueue {
     /** Compatibility for explicit old callers; absent machine limit has no artificial ceiling. */
     get maxConcurrency() { return this.policy.machineConcurrency ?? Infinity; }
     constructor(readonly directory: string, policy: Partial<ConcurrencyPolicy> | number = {},
-        readonly access: { machineID?: string; readOnly?: boolean } = {}) {
+        readonly access: { machineID?: string; readOnly?: boolean; upgradeImplicitProjectDefault?: boolean } = {}) {
         this.policy = normalizeConcurrency(policy);
         this.store = new MetadataStore(directory, 64 * 1024 * 1024, !access.readOnly);
         if (!access.readOnly) this.transaction(() => undefined);
@@ -158,7 +158,7 @@ export class TaskQueue {
                 const old = legacyStateSchema.safeParse(saved);
                 if (!old.success) throw new QueueLedgerError('schema');
                 if (old.data.tasks.some(t => t.fingerprint !== taskFingerprint(t))) throw new QueueLedgerError('identity');
-                // Historical implicit 2 is now the project default. Explicit legacy registration
+                // Historical implicit 2 was not a machine limit. Explicit legacy registration
                 // maxConcurrency is translated to machineConcurrency by the Worker. Never widen
                 // a non-default persisted ceiling without an explicit matching machine policy.
                 if (old.data.maxConcurrency !== 2 && this.policy.machineConcurrency !== old.data.maxConcurrency)
@@ -175,7 +175,16 @@ export class TaskQueue {
                 migrated=true;
             } else state = (saved ?? { version: 2, policy: this.policy, nextOrder: 0, schedulers: {}, cancellations: [], workspaces: [], tasks: [] }) as State;
             validateQueueState(state);
-            if (canonicalBody(state.policy) !== canonicalBody(this.policy)) throw new ApiError('QUEUE_CONFIGURATION_CHANGED',503);
+            if (canonicalBody(state.policy) !== canonicalBody(this.policy)) {
+                // Only the previous implicit project default may change here. Do not
+                // change a configured machine/override limit or release any live lease.
+                if (readOnly || !this.access.upgradeImplicitProjectDefault
+                    || this.policy.projectConcurrency !== DEFAULT_PROJECT_WRITE_CONCURRENCY
+                    || canonicalBody(state.policy) !== canonicalBody({...this.policy,projectConcurrency:2}))
+                    throw new ApiError('QUEUE_CONFIGURATION_CHANGED',503);
+                state.policy=this.policy;
+                migrated=true;
+            }
             decodeCandidates(state);
             decodeDispatch(state);
             const before = readOnly ? '' : JSON.stringify(state);
@@ -382,12 +391,18 @@ export class TaskQueue {
     claim(workerID?: string, checking: readonly LegacyCheck[] = []): QueueTask | null {
         return this.transaction(s => {
             const active = s.tasks.filter(occupiesSlot);
+            const workspaces=new Map(s.workspaces.map(w=>[w.id,w]));
             const project = (t: QueueTask) => {
-                const workspace=s.workspaces.find(w=>w.id===t.workspaceID);
-                if (workspace?.execution.mode === 'text') return 'machine-text';
+                const workspace=t.workspaceID ? workspaces.get(t.workspaceID) : undefined;
+                if (!usesProjectWriteSlot(workspace?.execution)) return undefined;
                 return workspace ? `repo:${hash(workspace.repository)}`
                     : t.resources.find(r=>r.key.startsWith('repo:'))?.key ?? 'unknown-project';
             };
+            const activeProjects = new Map<string,number>();
+            for (const task of active) {
+                const key=project(task);
+                if(key!==undefined)activeProjects.set(key,(activeProjects.get(key)??0)+1);
+            }
             const overrides = new Map(Object.entries(s.policy.projectOverrides).map(([path,limit])=>[`repo:${hash(path)}`,limit]));
             const projectLimit = (key: string) => overrides.get(key) ?? s.policy.projectConcurrency;
             // Include only live owners in reservations. A worker never claims another owner's
@@ -411,13 +426,13 @@ export class TaskQueue {
                 if (s.policy.machineConcurrency !== null && active.length+reservedSlots >= s.policy.machineConcurrency) {
                     task.state='queued';task.reason='machine-limit';continue;
                 }
-                if (active.filter(t=>project(t)===key).length+(reservedProjects.get(key)??0) >= projectLimit(key)) {
-                    task.state='queued';task.reason=key==='machine-text'?'text-limit':'project-limit';continue;
+                if (key !== undefined && (activeProjects.get(key)??0)+(reservedProjects.get(key)??0) >= projectLimit(key)) {
+                    task.state='queued';task.reason='project-limit';continue;
                 }
                 if (active.some(t=>conflicts(task.resources,t.resources))||conflicts(task.resources,reserved)) {
                     task.state='waiting-resource';task.reason='resource-wait';reserved.push(...task.resources);continue;
                 }
-                if(workerID && task.workerID!==workerID){reserved.push(...task.resources);reservedSlots++;reservedProjects.set(key,(reservedProjects.get(key)??0)+1);continue;}
+                if(workerID && task.workerID!==workerID){reserved.push(...task.resources);reservedSlots++;if(key!==undefined)reservedProjects.set(key,(reservedProjects.get(key)??0)+1);continue;}
                 task.state = 'preparing'; task.reason = undefined; delete task.notBefore; task.ownerPID = process.pid;
                 if (task.workspaceID) task.resourceAt = Date.now();
                 return task;
@@ -473,7 +488,7 @@ export class TaskQueue {
             recovery = `正在核对${directory ? `工作目录 ${directory} 的` : ''}${names.length ? `共享资源 ${names.join('、')} 的` : ''}旧执行会话；确认后自动继续。`;
             if (pending.some(other => other.sessionID === t.sessionID)) recovery += ` 占用会话：/session/${t.sessionID}`;
         } else if (t.reason === 'text-limit') recovery = '机器上的纯文本任务名额已用满，较早任务结束后自动继续。';
-        else if (t.reason === 'project-limit') recovery = `本项目 ${workspace ? s.policy.projectOverrides[workspace.repository] ?? s.policy.projectConcurrency : s.policy.projectConcurrency} 个执行名额正在被占用或预留，前序任务推进后自动继续。`;
+        else if (t.reason === 'project-limit') recovery = `本项目 ${workspace ? s.policy.projectOverrides[workspace.repository] ?? s.policy.projectConcurrency : s.policy.projectConcurrency} 个写任务名额正在被占用或预留，前序任务推进后自动继续。`;
         else if (t.reason === 'machine-limit') recovery = '机器配置的执行名额已用满，任务结束后自动继续。';
         else if (t.reason === 'session_turn') recovery = `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
@@ -494,7 +509,8 @@ export class TaskQueue {
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
                 candidateTree: workspace.candidateTree, testResult: t.testResult, testCleanup: workspace.testCleanup,
                 reclaimState:reclaim?.state,reclaimReason:reclaim?.reason,reclaimOperationID:reclaim?.operationID,
-                workspaceState: workspace.retirement?.phase === 'retired' && reclaim && reclaim.state !== 'released'
+                workspaceState: restrictedExecution(workspace.execution.mode) ? undefined
+                    : workspace.retirement?.phase === 'retired' && reclaim && reclaim.state !== 'released'
                     ? 'retiring' : workspace.retirement?.phase ?? 'active', retainedRef: workspace.retirement?.retainedRef,
                 retainedCommit: workspace.retirement?.retainedCommit }, resources: workspace.execution.resources } : {}),
             canCancel: !terminalTask(t), recovery };

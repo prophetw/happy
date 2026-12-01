@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { ApiError } from './schema';
 
 // No machine maximum is inferred from the per-project default.
+export const DEFAULT_PROJECT_WRITE_CONCURRENCY = 5;
 export const concurrencyLimit = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 export const concurrencyPolicySchema = z.object({
-    projectConcurrency: concurrencyLimit.default(2),
+    projectConcurrency: concurrencyLimit.default(DEFAULT_PROJECT_WRITE_CONCURRENCY),
     machineConcurrency: concurrencyLimit.nullable().default(null),
     // Keys are trusted canonical Git common directories (or real non-Git roots).
     projectOverrides: z.record(z.string().startsWith('/'), concurrencyLimit).default({}),

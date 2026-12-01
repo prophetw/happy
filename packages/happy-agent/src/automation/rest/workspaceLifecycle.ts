@@ -320,7 +320,7 @@ export class WorkspaceLifecycle {
     async inventory(limit = 20, after = '') {
         if (!Number.isInteger(limit)||limit<1||limit>50) error('WORKSPACE_PAGE_LIMIT');
         const registered=this.queue.transaction(s=>s.workspaces.filter(w=>w.grantID===this.policy.grantID&&w.projectID===this.policy.projectID&&w.root===this.policy.root
-            && !w.execution.candidate).sort((a,b)=>a.id.localeCompare(b.id)),true);
+            && !w.execution.candidate && !['text','inspect'].includes(w.execution.mode)).sort((a,b)=>a.id.localeCompare(b.id)),true);
         const rows=[...new Map(registered.map(w=>[w.cwd,w])).values()].sort((a,b)=>a.id.localeCompare(b.id));
         const page=rows.filter(w=>w.id>after).slice(0,limit);
         const items=page.map(w=>{const r=this.read(w);return {id:w.id,projectID:w.projectID,directory:w.cwd,baseCommit:w.baseCommit,

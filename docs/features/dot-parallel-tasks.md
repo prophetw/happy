@@ -47,13 +47,13 @@ Worker 使用系统 Git worktree 和 Linux flock，复用既有 MetadataStore、
 
 ## 项目额度、可选机器上限与恢复
 
-Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留1000条任务、40MiB解密状态，不自动删除去重历史；到容量上限是存储故障，不能称已安排。注册配置 `registration.projectConcurrency` 默认 2；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额，机器硬上限若配置则统计所有项目。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
+Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留1000条任务、40MiB解密状态，不自动删除去重历史；到容量上限是存储故障，不能称已安排。注册配置 `registration.projectConcurrency` 默认 5（项目写队列）；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额。纯文本、`inspect` 和固定只读评审不占写额度，执行实际测试命令的独立 checkout 仍占额度。显式机器硬上限、共享资源和会话顺序仍有效。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
 
 配置示例（Worker 与 host 的对应 registration 保持一致）：
 
 ```json
 {
-  "projectConcurrency": 2,
+  "projectConcurrency": 5,
   "machineConcurrency": null,
   "projectConcurrencyOverrides": { "/trusted/repo-a": 3 }
 }
@@ -172,3 +172,9 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 新创建的 worktree 可声明 `retireAfterIntegration: true`。Owner 项目策略同时配置 `allowApply: true` 与存在且权限为 0700 的 `automaticRetirementArchive`，归档目录应在仓库、Git 对象目录和受管理 worktree 目录之外。在 Workspace Owner 详情提交业务验收证据后，由同一个操作核对 Git 集成、工作副本、结果绑定、活动进程及保护目录，保存并回读归档，最后通过原计划与退出围栏自动释放。启用远端核验时仍须满足本地与远端 main 的既有一致性规则。失败回执与工作区核验显示具体保留原因；相同操作 ID 可查询现有回执。需要重新核验已过期计划时，从 Owner 发起新操作。
 
 更新 Worker 队列写入后，旧版严格读取器不能识别新增模式和计时字段。正式升级及回退仍需另行验收兼容产物。没有计划的旧工作区继续使用原 Owner 流程。
+
+### 升级默认值
+
+配置里没有显式写 `projectConcurrency` 的 Worker，首次启动时在账本锁内把旧默认 2 改为 5；只有机器限额及项目覆盖一致才允许这一步，不修改任务、进程、租约或回执。显式配置（含 2）原样保留。先停止同一账本上的旧版 Worker，再更新 Worker 与 Owner，先启动新版 Worker，最后核对账本和原回执。回到旧 Worker 时可给旧配置显式指定账本中的 `projectConcurrency: 5`，不要用旧账本覆盖新回执。
+
+只读调查不进项目工作区列表。Codex 的受限会话仍有内部私有运行目录；`inspect` 在其中准备只读快照，不建 Git worktree，不挂项目写权限。读取固定提交不抢原 checkout 锁；必须读取当前未提交内容时，仍等正在写入的 checkout 稳定后取快照。

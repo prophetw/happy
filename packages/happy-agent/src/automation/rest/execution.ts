@@ -22,3 +22,9 @@ export type TestEvidence = z.infer<typeof testEvidenceSchema>;
 export function restrictedExecution(mode: string | undefined): mode is 'text' | 'inspect' {
     return mode === 'text' || mode === 'inspect';
 }
+
+/** Candidate tests execute commands in a detached checkout and are not pure investigations. */
+export function usesProjectWriteSlot(execution: Execution | undefined) {
+    if (!execution) return true; // No verified workspace binding: stay conservative.
+    return !restrictedExecution(execution.mode) && (execution.mode !== 'read-only' || execution.candidate?.kind === 'test');
+}

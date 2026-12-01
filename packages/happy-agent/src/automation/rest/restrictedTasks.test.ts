@@ -41,3 +41,29 @@ it('isolates text without Git and captures committed and checkout sources withou
     expect(readFileSync(join(checkout.cwd,'source','file.txt'),'utf8')).toBe('unstaged');
     expect(git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '))).toHaveLength(1);
 });
+
+
+it('dispatches every text or baseline inspection even while the configured project write quota is full',async()=>{
+    const root=mkdtempSync(join(tmpdir(),'happy-read-slots-'));roots.push(root);
+    git(root,'init','-q','-b','main');git(root,'config','user.name','fixture');git(root,'config','user.email','test@example.invalid');
+    git(root,'commit','--allow-empty','-qm','initial');const before=git(root,'worktree','list','--porcelain');
+    const queue=new TaskQueue(join(root,'queue'),{projectConcurrency:1},{machineID:'machine'});
+    const add=async(id:string,execution:unknown)=>{
+        const workspace=await prepareWorkspace(queue,{requestID:'create-'+id,grantID:'grant',projectID:'project',root,execution});
+        queue.transaction(s=>{s.workspaces.find(w=>w.id===workspace.id)!.sessionID=id;});
+        return queue.enqueue({requestID:id,sessionID:id,grantID:'grant',workerID:'worker',authorization:'',text:'fixture',workspaceID:workspace.id,
+            resources:workspaceResources(workspace,id)});
+    };
+    const first=await add('first',{mode:'legacy'});await add('second',{mode:'legacy'});
+    for(let i=0;i<6;i++) {
+        await add('inspect-'+i,{mode:'inspect',source:'baseline'});
+        await add('text-'+i,{mode:'text'});
+    }
+    expect(queue.claim('worker')?.id).toBe(first.id);
+    const claimed=[];
+    for(let task=queue.claim('worker');task;task=queue.claim('worker'))claimed.push(task);
+    expect(claimed).toHaveLength(12);
+    expect(claimed.every(task=>queue.receipt(task).execution?.workspaceState===undefined)).toBe(true);
+    expect(queue.tasks().find(t=>t.requestID==='second')?.reason).toBe('project-limit');
+    expect(git(root,'worktree','list','--porcelain')).toBe(before);
+});
