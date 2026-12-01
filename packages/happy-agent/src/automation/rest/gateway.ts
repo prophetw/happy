@@ -9,6 +9,7 @@ import { Grants, type GrantScopeEdit } from './grants';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
 import { openapi } from './openapi';
+import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
 import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
@@ -242,7 +243,7 @@ export function createGateway(options: GatewayOptions) {
         if (result?.ok === false) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
             if (code !== 'UNAVAILABLE_OR_UNKNOWN' || !mutation) {
-                const status = code === 'FORBIDDEN' || code === 'SCOPE_DENIED' || code === 'GRANT_REVOKED' || code === 'OPTION_DENIED' ? 403
+                const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED'].includes(code) ? 403
                     : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED'].includes(code) ? 426
                     : code === 'UNAVAILABLE_OR_UNKNOWN' ? 503 : 400;
                 throw new ApiError(code, status);
@@ -436,6 +437,11 @@ export function createGateway(options: GatewayOptions) {
         if (query.machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
         return invoke(c, { method: 'options.list', machineID: query.machineID });
     });
+    app.get(`${base}/remote-ref`, async req => {
+        const c = active(req, 'tasks.create'), query = remoteRefQuerySchema.parse(req.query);
+        if (!scopeProjectIDs(c).includes(query.projectID)) throw new ApiError('SCOPE_DENIED', 403);
+        return invoke(c, { method: 'projects.remote-ref', ...query });
+    });
     app.get(`${base}/sessions`, async req => invoke(active(req, 'sessions.list'), { method: 'sessions.list', ...querySchema.parse(req.query) }));
     app.post(`${base}/tasks`, async (req, reply) => {
         const c = active(req, 'tasks.create'), body = createTaskSchema.parse(req.body);
@@ -549,7 +555,7 @@ export function createGateway(options: GatewayOptions) {
         const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         grants.active(job.grantID);
-        const result = projectResponse(body.result);
+        const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
         if (job.command.method === 'sessions.send' && !boundSendReceipt(job, result)) {
             // Check or result transport can fail on either side of enqueue. A fault
             // is not an admission receipt. A definitive pre-admission refusal may

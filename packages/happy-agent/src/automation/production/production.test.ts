@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateKeyPairSync } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -21,6 +22,8 @@ import { loadControlSkills } from '../rest/skills';
 import { toolContracts } from '../rest/mcp';
 import { MetadataStore } from '../rest/store';
 import { methods } from '../control';
+import { readRemoteRef } from '../rest/remoteRef';
+import { workspaceGit } from '../rest/taskWorkspaces';
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -390,6 +393,86 @@ describe('service-token HTTP MCP with the existing REST grant boundary', () => {
         await expect(client.callTool({ name: 'happy_projects', arguments: {} })).rejects.toThrow();
         await expect(m.sdk(grant.token)).rejects.toThrow();
     });
+    it('reads distinct live remote trees through service MCP without admitting a task or changing the original Git repository', async () => {
+        const r = await serviceRig(), area = temp(), writer = join(area, 'seed'), github = join(area, 'github.git'), origin = join(area, 'origin.git');
+        const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        git(area, 'init', '-q', '-b', 'main', writer);
+        git(writer, 'config', 'user.name', 'Fixture'); git(writer, 'config', 'user.email', 'fixture@invalid');
+        const ref = 'refs/heads/feature/oauth.v2';
+        const path = 'docs/Guide + * 测试.md';
+        mkdirSync(join(writer, 'docs'));
+        writeFileSync(join(writer, path), 'Base guide\n');
+        git(writer, 'add', '--', path); git(writer, 'commit', '-qm', 'base');
+        const base = git(writer, 'rev-parse', 'HEAD');
+        git(area, 'clone', '-q', writer, r.project);
+        for (const remote of [github, origin]) git(area, 'init', '-q', '--bare', remote);
+        writeFileSync(join(writer, path), 'Guide on github\n');
+        git(writer, 'commit', '-qam', 'github version');
+        const githubTip = git(writer, 'rev-parse', 'HEAD');
+        git(writer, 'push', '-q', github, 'HEAD:' + ref);
+        git(writer, 'switch', '-qc', 'origin-version', base);
+        writeFileSync(join(writer, path), 'Guide on origin\n');
+        git(writer, 'commit', '-qam', 'origin version');
+        const originTip = git(writer, 'rev-parse', 'HEAD');
+        git(writer, 'push', '-q', origin, 'HEAD:' + ref);
+        git(r.project, 'remote', 'set-url', 'origin', origin); git(r.project, 'remote', 'add', 'github', github);
+        git(r.project, 'update-ref', 'refs/remotes/github/feature/oauth.v2', base);
+        git(r.project, 'update-ref', 'refs/remotes/origin/feature/oauth.v2', base);
+        writeFileSync(join(r.project, path), 'Staged'); git(r.project, 'add', '--', path);
+        writeFileSync(join(r.project, path), 'Unstaged'); writeFileSync(join(r.project, 'untracked'), 'Untracked');
+        const checkout = () => ({
+            head: git(r.project, 'rev-parse', 'HEAD'), branch: git(r.project, 'symbolic-ref', 'HEAD'),
+            refs: git(r.project, 'show-ref'), worktrees: git(r.project, 'worktree', 'list', '--porcelain'),
+            status: git(r.project, 'status', '--porcelain'), index: readFileSync(join(r.project, '.git', 'index')),
+            content: readFileSync(join(r.project, path)), untracked: readFileSync(join(r.project, 'untracked')),
+        });
+        const before = checkout();
+        for (const tip of [githubTip, originTip]) expect(() => git(r.project, 'cat-file', '-e', tip)).toThrow();
+
+        const grant = await serviceGrant(r, { methods: ['tasks.create'] }), limited = await serviceGrant(r), m = await serviceMcp(r);
+        await r.startWorker({ [r.project]: { origin, github } });
+        const client = await m.sdk(grant.token), limitedClient = await m.sdk(limited.token);
+        const tools = (await client.listTools()).tools;
+        expect(tools.find(t => t.name === 'happy_create_task')?.description).toContain('happy_remote_ref');
+        expect(tools.find(t => t.name === 'happy_remote_ref')?.inputSchema.required).toEqual(['projectID', 'remote', 'ref']);
+        const input = { projectID: 'projectA', remote: 'github', ref, path, ancestor: githubTip };
+        const call = async (overrides = {}, caller = client) => result(await caller.callTool({ name: 'happy_remote_ref', arguments: { ...input, ...overrides } }));
+        expect((await call()).data).toMatchObject({ state: 'resolved', tip: githubTip, reachable: true,
+            tree: git(writer, 'rev-parse', githubTip + '^{tree}'), entry: { type: 'blob', object: git(writer, 'rev-parse', githubTip + ':' + path) } });
+        expect((await call({ remote: 'origin' })).data).toMatchObject({ state: 'resolved', tip: originTip, reachable: false, entry: { type: 'blob' } });
+        expect((await call({ ancestor: undefined })).data).toMatchObject({ state: 'resolved', tip: githubTip, entry: { type: 'blob' } });
+        expect((await call({ path: undefined, ancestor: undefined })).data).toMatchObject({ state: 'resolved', tip: githubTip });
+        expect((await call({ path: 'docs/absent.md' })).data).toMatchObject({ state: 'resolved', tip: githubTip, entry: null });
+        expect((await call({ ref: 'refs/heads/missing' })).data.state).toBe('ref_not_found');
+        expect((await call({ projectID: 'other' })).error.code).toBe('SCOPE_DENIED');
+        expect((await call({}, limitedClient)).error.code).toBe('SCOPE_DENIED');
+        expect((await call({ remote: 'unapproved' })).error.code).toBe('REMOTE_REF_NOT_AUTHORIZED');
+        expect((await client.callTool({ name: 'happy_remote_ref', arguments: { ...input, url: github } })).isError).toBe(true);
+        git(r.project, 'remote', 'set-url', 'github', origin);
+        expect((await call()).error.code).toBe('REMOTE_REF_NOT_AUTHORIZED');
+        git(r.project, 'remote', 'set-url', 'github', github);
+
+        const read = (runner: typeof workspaceGit) => readRemoteRef(r.project, github, input, Date.now() + 15000, Date.now, runner);
+        const unreadable = await read(async (...args) => {
+            if (args[1].includes('ls-tree')) throw new Error('fixture missing subtree');
+            return workspaceGit(...args);
+        });
+        expect(unreadable).toMatchObject({ state: 'object_unavailable', tip: githubTip });
+        const moved = await read(async (...args) => {
+            const output = await workspaceGit(...args);
+            if (args[1].includes('ls-tree')) git(writer, 'push', '-qf', github, originTip + ':' + ref);
+            return output;
+        });
+        expect(moved).toMatchObject({ state: 'ref_moved', tip: githubTip, currentTip: originTip });
+        rmSync(github, { recursive: true });
+        expect((await call()).data.state).toBe('remote_unavailable');
+        expect(checkout()).toEqual(before);
+        for (const tip of [githubTip, originTip]) expect(() => git(r.project, 'cat-file', '-e', tip)).toThrow();
+        expect(r.spawnCount).toBe(0);
+        expect(r.sendCount).toBe(0);
+    }, 15000);
     it('rejects an expired service token on the next stateless MCP request', async () => {
         let time = Date.now();
         const r = await serviceRig(() => time), grant = await serviceGrant(r), m = await serviceMcp(r);

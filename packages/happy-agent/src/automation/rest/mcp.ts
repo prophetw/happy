@@ -8,6 +8,7 @@ import { ApiError, identifier, scopeSchema, taskTitleSchema } from './schema';
 import { executionSchema } from './execution';
 import { taskOptionsSchema } from './options';
 import { loadControlSkills } from './skills';
+import { remoteRefQuerySchema } from './remoteRefSchema';
 
 const page = { cursor: z.string().max(256).optional(), limit: z.number().int().min(1).max(200).optional() };
 const events = { sessionID: identifier, after_seq: z.number().int().nonnegative().optional(), cursor: z.string().min(1).max(256).optional(), limit: z.number().int().min(1).max(500).optional() };
@@ -15,6 +16,7 @@ export const toolContracts = {
     happy_connection: { method: 'GET', schema: z.object({}).strict(), route: (_: any, grantID: string) => `/connections/${identifier.parse(grantID)}` },
     happy_machines: { method: 'GET', schema: z.object(page).strict(), route: (_: any) => '/machines', query: true },
     happy_projects: { method: 'GET', schema: z.object({}).strict(), route: (_: any) => '/projects' },
+    happy_remote_ref: { method: 'GET', schema: remoteRefQuerySchema, route: (_: any) => '/remote-ref', query: true },
     happy_sessions: { method: 'GET', schema: z.object(page).strict(), route: (_: any) => '/sessions', query: true },
     happy_create_task: { method: 'POST', schema: z.object({ requestID: identifier, machineID: identifier, projectID: identifier, title: taskTitleSchema.optional(), options: taskOptionsSchema.optional(), execution: executionSchema.optional() }).strict(), route: (_: any) => '/tasks' },
     happy_options: { method: 'GET', schema: z.object({ machineID: identifier }).strict(), route: (_: any) => '/options', query: true },
@@ -26,7 +28,8 @@ export const toolContracts = {
     happy_request_status: { method: 'GET', schema: z.object({ requestID: identifier }).strict(), route: (a: any) => `/requests/${a.requestID}`, omit: 'requestID' },
 } as const;
 const toolDescriptions: Record<string, string> = {
-    happy_create_task: 'Classify the requested outcome before creating a session. For text-only work use execution.mode text. To investigate code without editing it, prefer inspect with source baseline (pinned committed HEAD); ask for checkout only when the current uncommitted files matter. These modes use Codex with explicit read-only permission and do not create a Git worktree or use a project write slot. If the authorized read path cannot access the evidence, report it instead of silently promoting the task to a writer. Use happy_options to verify the requested model and effort before creation. For implementation default to the authorized checkout. Independent ordinary writes can overlap in this checkout; sequence known overlapping edits and do not create worktrees just to obtain another slot. In the send instruction, require preserving staged, unstaged and untracked user edits: no resetting, restoring, stashing, cleaning, or switching branches to clear existing work; if a required change overlaps user edits, report the conflict before overwriting. Select worktree only for a write that needs isolation and can start from committed HEAD. Create and send are separate operations; use a stable requestID for each and query the original receipt if an outcome is uncertain.',
+    happy_remote_ref: 'Check a live branch on exactly one authorized Git remote without creating a task or using a project write slot. Use projectID from happy_projects, the configured remote name (for example github or origin), and a full refs/heads/... ref. Call separately for each requested remote. Use path to verify an exact repository-relative Git tree entry at the observed tip and ancestor (full commit SHA) to verify its reachability from that tip. Entry presence cannot establish that a specific commit was merged. Omit both fields for tip only. In resolved, entry null means absent and reachable false means the commit is outside the observed history. Report the checkedAt time, observed tip and any missing evidence. For a denied, unavailable or moved ref, do not substitute local HEAD, the checkout or a remote-tracking ref.',
+    happy_create_task: 'Classify the requested outcome before creating a session. For a remote branch, push or merge question call happy_remote_ref with the named remote and ref before considering task creation. Use a separate local read only if the request needs local evidence as well. Use execution.mode text for text-only work, inspect with source baseline for committed local HEAD, and inspect with source checkout only when uncommitted local content is explicitly in scope. Infer the source from the request. These modes use Codex with explicit read-only permission and do not create a Git worktree or use a project write slot. If the authorized read path cannot access the evidence, report it instead of silently promoting the task to a writer. Use happy_options to verify the requested model and effort before creation. For implementation default to the authorized checkout. Independent ordinary writes can overlap in this checkout; sequence known overlapping edits and do not create worktrees just to obtain another slot. In the send instruction, require preserving staged, unstaged and untracked user edits: no resetting, restoring, stashing, cleaning, or switching branches to clear existing work; if a required change overlaps user edits, report the conflict before overwriting. Select worktree only for a write that needs isolation and can start from committed HEAD. Create and send are separate operations; use a stable requestID for each and query the original receipt if an outcome is uncertain.',
     happy_status: 'Read the process, permission or input waits, and the latest observed turn. Pass only sessionID for the summary. To match a send receipt, check that the turn seq follows the send seq. Use happy_events for raw history.',
     happy_result: 'Read a completed turn in one call. Pass only sessionID and the observed turnID so the Worker can assemble the text. If truncated is true, the compact read covered only part of the history or text. Use explicit after_seq or cursor and limit for paginated evidence.',
     happy_events: 'Read raw event evidence by session and sequence for live progress or debugging. Continue with nextCursor while hasMore is true.',
@@ -47,7 +50,7 @@ export async function callControlTool(client: ControlClient, grantID: string, na
             // A new MCP can be connected to a gateway or Worker that only knows the evidence page.
             if (result?.ok !== false || !['INVALID_REQUEST', 'COMPACT_READ_UNAVAILABLE'].includes(result.error?.code)) return result;
         }
-        if (query.size) route += `?${query}`;
+        if (query.size) route += '?' + query.toString().replaceAll('.', '%2E').replaceAll('+', '%20').replaceAll('*', '%2A');
     }
     return client.request(contract.method, route, contract.method === 'POST' ? values : undefined, grantID);
 }
@@ -75,6 +78,7 @@ export function createControlMcp(client: ControlClient, grant: () => string, opt
     for (const [name, contract] of Object.entries(toolContracts)) server.registerTool(name, {
         description: toolDescriptions[name] ?? `Happy task control: ${name}. Create a session, then send the instruction with a stable requestID. The default continues the authorized original checkout and preserves existing edits; dirty work is allowed. Use the existing session for follow-up on the same task. Select worktree for writes that must start in parallel from committed HEAD. Read-only reviews bind an explicit commit or a completed source request and checkout digest. An independent test can select a pinned commit and command for a temporary detached checkout. Ordinary writes in the same checkout can overlap within the project limit. Live checkout snapshots, explicit handoffs and integration keep checkout exclusion. Declare shared service/database/port resources when used. Queued work starts automatically when its actual conflicts clear. A failed status read does not mean the task stopped. Reconcile the original request before any retry; never repeat an uncertain mutation or cancel/recreate it as recovery. Never change the user's permissionMode. Cancel may target sendRequestID.`,
         inputSchema: contract.schema,
+        ...(name === 'happy_remote_ref' ? { annotations: { readOnlyHint: true, openWorldHint: true } } : {}),
     }, async (input: unknown): Promise<CallToolResult> => {
         try {
             await options.authorize?.(name, input);

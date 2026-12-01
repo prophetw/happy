@@ -16,6 +16,8 @@ import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProject
 import { filterCatalogForGrant, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
+import { readRemoteRef } from './remoteRef';
+import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
 import { SessionProcessProofs, retirementProcessProof } from './sessionProcessProofs';
 
 /**
@@ -49,7 +51,8 @@ export class ScopedWorker {
     constructor(private registration: WorkerRegistration, private transport: Transport, private directory: string,
         private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
         private canonicalDirectory: (path: string) => string = realpathSync,
-        private authorizeGrant?: (grantID: string) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs) {
+        private authorizeGrant?: (grantID: string) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
+        private remoteRefPins?: RemoteRefPins) {
         // This path is independent of Dot, grant, checkout and HAPPY_HOME. All workers
         // for one OS user/machine use one durable machine ledger and kernel lock.
         if (registration.maxConcurrency !== undefined && registration.machineConcurrency !== undefined && registration.maxConcurrency !== registration.machineConcurrency) throw new ApiError('INVALID_CONCURRENCY');
@@ -448,6 +451,8 @@ export class ScopedWorker {
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
     private async run(job: Job, authorize: () => Promise<Connection>, internal = false, launch?: 'check' | 'resume'): Promise<any> {
         const asserted = await authorize();
+        const remoteRef = job.command.method === 'projects.remote-ref';
+        const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
         // Reuse a snapshot within one read, then revalidate before returning it.
         // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
         const check = async (fresh = false) => {
@@ -456,7 +461,7 @@ export class ScopedWorker {
                 || live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
                 || live.workerFingerprint !== hash(this.registration.publicKey)) throw new ApiError('GRANT_REVOKED', 403);
             const projects = checkBoundProjects(live, this.registration, this.now());
-            if (!live.methods.includes(job.command.method as Connection['methods'][number]) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
+            if (!live.methods.includes(method) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
             if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
             if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
             return { live, projects };
@@ -464,6 +469,18 @@ export class ScopedWorker {
         const { live, projects } = await check();
         const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, live.codebuddyLaunch);
         if (job.workerID !== this.registration.id || job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
+        if (remoteRef) {
+            const { method: _method, version, ...args } = job.command;
+            if (version !== 1 || internal) throw new ApiError('UNSUPPORTED_VERSION', 426);
+            const query = remoteRefQuerySchema.parse(args);
+            const project = projects.find(p => p.id === query.projectID);
+            if (!project) throw new ApiError('SCOPE_DENIED', 403);
+            const pins = this.remoteRefPins?.[project.directory];
+            if (!pins || !Object.hasOwn(pins, query.remote)) throw new ApiError('REMOTE_REF_NOT_AUTHORIZED', 403);
+            const data = await readRemoteRef(project.directory, pins[query.remote], query, job.deadline, this.now);
+            await check(true);
+            return { version: 1, ok: true, data };
+        }
         // An authorized durable queue receipt must remain readable even while the
         // native Agent is offline or its protocol is being repaired.
         if (!internal && job.command.version === 1 && job.command.method === 'requests.get'
@@ -765,7 +782,7 @@ export class HTTPWorkerRunner {
     private directoryScopes = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
-        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string) {
+        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins) {
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
@@ -774,7 +791,7 @@ export class HTTPWorkerRunner {
             const response = await client.request('POST', '/worker/authorize', { grantID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
             return response.data as Connection;
-        }, queueDirectory);
+        }, queueDirectory, undefined, remoteRefPins);
     }
     private async poll(busy = false): Promise<Job | null> {
         if (this.projectScopes === undefined || this.compatibilityUntil <= this.now()) {
@@ -807,7 +824,7 @@ export class HTTPWorkerRunner {
             if (error instanceof QueueLedgerError) reportQueueError?.(error);
             result = { version: 1, ok: false, error: { code: error instanceof ApiError || error instanceof ControlError ? error.code : 'UNAVAILABLE_OR_UNKNOWN', retryable: false } };
         }
-        const projected = projectResponse(result);
+        const projected = projectResponse(result, job.command.method === 'projects.remote-ref');
         if (job.createAttempt && canonicalBody((result as {closedCreate?: unknown}).closedCreate) === canonicalBody(job.createAttempt))
             projected.closedCreate = job.createAttempt;
         const ack = await this.client.request('POST', '/worker/result', { jobID: job.id, result: projected });

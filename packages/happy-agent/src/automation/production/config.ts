@@ -3,6 +3,7 @@ import { directorySelectionSchema, externalIdentitySchema, identifier, method, s
 import { launchOptionsPolicySchema } from '../rest/options';
 import { privateRead } from '../rest/privateFs';
 import { concurrencyLimit } from '../rest/concurrency';
+import { remoteRefPinsSchema } from '../rest/remoteRefSchema';
 
 const https = z.string().url().refine(s => { const u = new URL(s); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash; }, 'HTTPS endpoint required');
 const absolute = z.string().startsWith('/').max(4096);
@@ -58,4 +59,8 @@ export function readProductionConfig(path: string) {
     const raw = JSON.parse(privateRead(path, 256 * 1024).toString('utf8'));
     if (raw.role === 'caller') return callerConfigSchema.parse(raw);
     return raw.role === 'worker' ? workerConfigSchema.parse(raw) : hostConfigSchema.parse(raw);
+}
+
+export function readRemoteRefPins(path: string) {
+    return remoteRefPinsSchema.parse(JSON.parse(privateRead(absolute.parse(path), 64 * 1024).toString('utf8')));
 }

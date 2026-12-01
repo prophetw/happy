@@ -36,7 +36,8 @@ description: Guides agents through Happy Control MCP connection, project, machin
 
 ## 并行、资源与交付
 
-- Agent 先按任务结果选模式：直接回显或纯文本用 `text`；不改代码的仓库调查优先 `inspect + baseline`，仅确需未提交内容才用 `inspect + checkout`。前两种不创建 Git worktree；受限执行需要已授权的 Codex 只读能力，不可因证据不足升级成写任务。
+- 远端分支、推送或合入问题直接调用 `happy_remote_ref`。每个指定远端单独传入 `projectID`、远端名 `remote` 与完整分支 `ref`。用 `path` 核对观察到的提交树，用 `ancestor` 核对指定提交的可达性。缺证时报告哪个远端与证据无法确认。
+- 本地已提交 HEAD 用 `inspect + baseline`，明确需要现有未提交内容才用 `inspect + checkout`，纯文本用 `text`。从请求推断所需来源，同时需要本地和远端证据时才分别查。受限执行需要已授权的 Codex 只读能力。
 - 普通写任务省略 `execution`，使用原目录和用户原权限。在任务正文明确保留已有暂存、未暂存和未跟踪改动，不得为开工 reset、restore、stash、clean 或切分支；若目标文件与已有改动相冲突，先说明，不能擅自覆盖。对同一任务的追问继续向原 session 发送。选定不同分支或确实需要隔离时用 `execution: {mode: "worktree"}`。固定基线、任务分支、真实目录从回执读取。
 - 只审提交或差异时，使用 `execution: {mode: "read-only", candidate: {kind: "commit", commit: "<完整提交 ID>"}}`，可选 `baseCommit`。需要单独测试固定候选时用 `candidate: {kind: "test", commit: "<完整提交 ID>", command: "<测试命令>"}`。未提交交付可在执行 create 声明 `handoff: true`，随后用 `candidate: {kind: "checkout", requestID: "<原执行 send ID>", digest: "<回执 checkoutDigest>"}` 独立只读验收。
 - 跨授权项目默认并行，同一 canonical 仓库默认 5 个写名额，跨 Dot/grant/Worker 共计。纯文本和只读调查不占项目写名额；显式机器限额、同会话顺序和真实资源冲突仍生效。普通任务可在同一 checkout 并行；确定改同一处先按依赖排序。集成、精确候选交接、当前工作区快照与显式命名资源仍互斥。机器硬上限独立配置。机器维护、服务部署、共享数据库及合 main 用 integration 并声明实际命名资源。保存 queued 原回执，按状态查看实际等待对象。

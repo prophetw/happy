@@ -1,4 +1,4 @@
-export { hostConfigSchema, workerConfigSchema, callerConfigSchema, readProductionConfig } from './config';
+export { hostConfigSchema, workerConfigSchema, callerConfigSchema, readProductionConfig, readRemoteRefPins } from './config';
 export type { HostConfig, WorkerConfig, CallerConfig } from './config';
 export { EncryptedCredentialProvider } from './secrets';
 export type { SecretProvider } from './secrets';

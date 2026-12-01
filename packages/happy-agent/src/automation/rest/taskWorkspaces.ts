@@ -35,10 +35,16 @@ export function canonicalRepository(root: string): string {
  * The per-workspace flock is inherited by Git, so parent death cannot permit
  * a second checkout while the original Git process is still running.
  */
-export async function workspaceGit(cwd: string, args: string[], lockFD?: number, timeoutMs = 30_000, indexFile?:string): Promise<string> {
+export async function workspaceGit(cwd: string, args: string[], lockFD?: number, timeoutMs = 30_000, indexFile?:string,
+    options: { isolatedConfig?: boolean; input?: string } = {}): Promise<string> {
     return new Promise((resolve, reject) => {
-        const child = spawn('git', ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','gc.auto=0','-c','maintenance.auto=false','-C',cwd,...args], { stdio: lockFD === undefined ? ['ignore','pipe','pipe'] : ['ignore','pipe','pipe',lockFD],
-            detached: true, env: {...gitEnvironment(),...(indexFile?{GIT_INDEX_FILE:indexFile}:{})} });
+        const stdio = [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] as ('ignore' | 'pipe' | number)[];
+        if (lockFD !== undefined) stdio.push(lockFD);
+        const child = spawn('git', ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','gc.auto=0','-c','maintenance.auto=false','-C',cwd,...args], { stdio,
+            detached: true, env: {...gitEnvironment(),...(indexFile?{GIT_INDEX_FILE:indexFile}:{}),
+                ...(options.isolatedConfig ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } : {})} });
+        child.stdin?.on('error', () => { /* Process exit is handled below. */ });
+        child.stdin?.end(options.input);
         let output = '', bytes = 0, timedOut = false;
         let killTimer:ReturnType<typeof setTimeout>|undefined;
         child.stdout?.on('data', data => { bytes += data.length; if (bytes <= 1024*1024) output += data; });

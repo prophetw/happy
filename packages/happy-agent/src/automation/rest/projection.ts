@@ -1,6 +1,7 @@
 import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
 import { ApiError } from './schema';
 import { codeBuddyOptionsDetailsSchema, launchModelValue } from './options';
+import { remoteRefEvidenceSchema } from './remoteRefSchema';
 
 const fields = new Set(['version','ok','requestID','data','error','code','retryable','instruction','taskID','machineID','sessionID','state',
     'messageID','seq','process','safeToRetrySameRequestID','hasMore','reconciliationCursor','machines','sessions','availability','activeAt',
@@ -11,7 +12,7 @@ const fields = new Set(['version','ok','requestID','data','error','code','retrya
     'source','time','timing','admittedAt','resourceAt','startedAt','endedAt','checkoutDigest','reviewPending','candidateCommit','candidateTree','testResult','testCleanup','command','exitCode',
     'reclaimState','reclaimReason','reclaimOperationID']);
 /** Last boundary: never serialize arbitrary worker objects or transport errors to a cloud caller. */
-export function projectResponse(input: unknown): Record<string, unknown> {
+export function projectResponse(input: unknown, remoteRef = false): Record<string, unknown> {
     const project = (value: unknown, depth: number, key = ''): unknown => {
         if (depth > 8) throw new ApiError('INVALID_WORKER_RESPONSE', 502);
         if (typeof value === 'string' && ['directory','branch','recovery'].includes(key)) return redact(value).slice(0, 4096);
@@ -38,5 +39,10 @@ export function projectResponse(input: unknown): Record<string, unknown> {
     };
     const object = input as { version?: unknown; ok?: unknown } | null;
     if (!object || object.version !== 1 || typeof object.ok !== 'boolean') throw new ApiError('INVALID_WORKER_RESPONSE', 502);
+    if (remoteRef && object.ok) {
+        const evidence = remoteRefEvidenceSchema.safeParse((input as { data: unknown }).data);
+        if (!evidence.success) throw new ApiError('INVALID_WORKER_RESPONSE', 502);
+        return { version: 1, ok: true, data: evidence.data };
+    }
     return project(input,0) as Record<string, unknown>;
 }

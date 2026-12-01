@@ -120,7 +120,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
     };
     let abort: AbortController | undefined, running: Promise<void> | undefined, runner: HTTPWorkerRunner | undefined;
     const statuses: unknown[] = [];
-    async function startWorker() {
+    async function startWorker(remoteRefPins?: import('../src/automation/rest/remoteRefSchema').RemoteRefPins) {
         abort = new AbortController();
         // Lose a handoff after the real HTTP request, or before posting a committed queue receipt.
         const workerTransport = new Proxy(workerClient, { get(target, prop, receiver) {
@@ -141,7 +141,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
                 return reply;
             };
         } });
-        runner = new HTTPWorkerRunner(workerTransport, registration, transport, join(dir, 'worker'), now, undefined, queueDirectory);
+        runner = new HTTPWorkerRunner(workerTransport, registration, transport, join(dir, 'worker'), now, undefined, queueDirectory, remoteRefPins);
         await runner.pollOnce(); running = runner.run(abort.signal, options.workerIntervalMs ?? 25, s => { statuses.push(s); });
     }
     async function stopWorker() { abort?.abort(); await running; abort = undefined; running = undefined; }

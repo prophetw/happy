@@ -4,6 +4,7 @@ import { createDaemonTransport, HTTPWorkerRunner, ProofClient, QueueLedgerError,
     type ProofIdentity, type WorkerPresenceEvent, type WorkerRegistration } from 'happy-agent/automation';
 import type { Machine } from '@/api/types';
 import type { TrackedSession } from './types';
+import { readRemoteRefPins } from 'happy-agent/automation/production';
 
 export type DaemonAutomationOptions = {
     endpoint: string; identity: ProofIdentity; registration: WorkerRegistration;
@@ -33,7 +34,12 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     const controller = new AbortController();
     const client = new ProofClient(options.endpoint, options.identity, 'worker', { signal: controller.signal });
     let runner: HTTPWorkerRunner;
-    try { runner = new HTTPWorkerRunner(client, options.registration, transport, join(bindings.happyHomeDir, 'automation-worker')); }
+    try {
+        const pinsFile = process.env.HAPPY_CONTROL_REMOTE_REFS_FILE;
+        const pins = pinsFile ? readRemoteRefPins(pinsFile) : undefined;
+        runner = new HTTPWorkerRunner(client, options.registration, transport, join(bindings.happyHomeDir, 'automation-worker'),
+            Date.now, undefined, undefined, pins);
+    }
     catch (error) {
         if (error instanceof QueueLedgerError) {
             try { options.report({ state: 'unavailable', code: error.code, queuePhase: error.queuePhase }); }

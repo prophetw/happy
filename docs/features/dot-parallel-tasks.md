@@ -20,6 +20,20 @@ create 的可选 `title` 是去空白后1–200字的初始展示标题，不代
 
 执行阶段为 queued、waiting-resource、preparing、running、canceling、completed、failed、cancelled；blocked 表示执行/回执证据不足，不是可自动重试的失败。宿主还保留 created、awaiting_user 和历史 canceled 拼写。业务验收独立于 Agent turn 完成。
 
+## 远端分支证据
+
+询问某分支在指定远端的状态、文件是否已推送或提交是否已合入时，通过 `happy_remote_ref` 直接查证。每个远端调用一次：
+
+```json
+{"projectID":"approved-project","remote":"github","ref":"refs/heads/feature/oauth","path":"docs/guide.md","ancestor":"0123456789abcdef0123456789abcdef01234567"}
+```
+
+`path` 和 `ancestor` 都可省略。省略两者时仅查询远端 tip。`path` 指仓库根目录下的精确 Git 路径，返回固定 tip 的根 `tree` ID 与条目的对象 ID、类型和模式。`entry: null` 表示该路径在该树中缺失。`ancestor` 接受完整提交 SHA，`reachable` 表示该提交是否可从观察到的 tip 到达。文件存在只证明当前树含该文件。查询本地已提交 HEAD 使用 `inspect + baseline`，明确需要未提交改动时使用 `inspect + checkout`。只有问题同时需要两种来源时才分别查询。
+
+结果的 `checkedAt` 为观测时间。`ref_not_found` 表示该远端当前未公布精确分支，`remote_unavailable` 表示缺少实时确认，`ref_moved` 给出初始 `tip` 与后续 `currentTip`（`null` 表示分支已消失）。`object_unavailable` 表示已观察到 tip，但缺少对象证据。发生这些情况时报告缺少的证据。
+
+调用需要该项目的既有 `tasks.create` 授权。Worker 通过 `HAPPY_CONTROL_REMOTE_REFS_FILE` 读取自身用户拥有的私有 JSON 文件，格式为 `{"/canonical/project/root":{"github":"git@github.com:owner/repo.git","origin":"https://git.example.org/owner/repo.git"}}`。每个远端名必须与该项目当前生效的唯一 fetch URL 完全一致。受控隔离环境也可配置绝对路径的 Git 远端。路径或远端未经授权时返回 `SCOPE_DENIED` 或 `REMOTE_REF_NOT_AUTHORIZED`。取证在临时裸库进行，保留原 Git refs、索引和工作目录。该调用无需创建执行会话或加入项目写队列。
+
 ## 自主推进与资源（2026-11-10）
 
 Worker 使用系统 Git worktree 和 Linux flock，复用既有 MetadataStore、Journal 和权限检查。明确需要相互独立且同时启动的写任务时，调用方选 `worktree`，受理 create 时冻结可独立开发的已提交 HEAD。普通写入用原目录，后续追问向原 session 发送新轮次。准备阶段禁用 Git checkout hooks 和 fsmonitor。Git 候选和 worktree 以授权的 Git 仓库顶层为项目边界。路径身份使用 canonical realpath 和 Git common-dir。
