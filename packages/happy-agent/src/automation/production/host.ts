@@ -23,7 +23,9 @@ export async function prepareHost(input: HostConfig, audit: Parameters<typeof cr
             return { ...b, registration, client: new ProofClient(mcp.controlURL, identity, 'client') };
         })) : [];
         gateway = createGateway({ directory: config.stateDirectory, origin: config.origin, additionalBrowserOrigins: config.additionalBrowserOrigins, clients: config.clients, workers: config.workers,
-            httpMcp: !!mcp, maxGrantMs: config.maxGrantMs, serviceTokens: config.serviceTokens, ipRateLimit: config.ipRateLimit, verifyOwner: happyOwnerVerifier(config.relayURL), audit });
+            httpMcp: !!mcp, maxGrantMs: config.maxGrantMs, serviceTokens: config.serviceTokens,
+            ipRateLimit: config.ipRateLimit, serviceClientRateLimit: config.serviceClientRateLimit,
+            verifyOwner: happyOwnerVerifier(config.relayURL), audit });
         if (mcp && 'oauth' in mcp) mountHttpMcp(gateway.app, { resource: mcp.oauth.resource, issuer: mcp.oauth.issuer,
             oauthScope: mcp.oauth.scope, verify: oauthVerifier(mcp.oauth), bindings, skills: skills! });
         else if (mcp) mountHttpMcp(gateway.app, { mode: 'service-token-v1', resource: `${config.origin}/happy-control/mcp`,

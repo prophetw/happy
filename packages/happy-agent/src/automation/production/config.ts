@@ -33,6 +33,7 @@ export const hostConfigSchema = z.object({ version: z.literal(1), role: z.litera
     maxGrantMs: z.number().int().min(1000).max(7 * 24 * 3600000).default(3600000),
     serviceTokens: serviceTokensConfigSchema.optional(),
     ipRateLimit: z.number().int().min(1000).max(100000).default(12000),
+    serviceClientRateLimit: z.number().int().min(1).max(100000).optional(),
     secrets: provider.optional(),
     mcp: z.union([oauthMcp, serviceTokenMcp]).optional(),
 }).strict().superRefine((c, ctx) => {

@@ -116,6 +116,8 @@ Owner 批准接口与 automation API 的认证不同：前者仅通过现有 Hap
 
 生产 launcher 新增可选 `serviceTokens`。不配置则禁用；原 `maxGrantMs` 仍默认 1 小时、配置上限 7 天。服务模式的 `serviceTokens.maxGrantMs` 默认 2592000000（固定 30×24 小时），允许缩短、禁止超过 30 天；有效期从申请时计算，批准或交付不延期。
 
+Host 根配置的可选整数 `serviceClientRateLimit` 控制每个已认证服务客户端注册的 60 秒额度，默认 240。使用同一注册的不同 Token、授权及 HTTP MCP / REST 请求共享额度。MCP 握手会计入额度，调用工具转发到内部 REST 时，MCP 与 REST 各计一次。`ipRateLimit`、签名客户端及 Worker 使用各自的额度。
+
 配置片段见 `deploy/automation/service-tokens.host.fragment.json.example`：只含服务 `id/userID/name/generation` 等非秘密身份，不含密钥。服务身份当前需操作方预登记；网页选择名单中的服务，不提供公开匿名注册或任意机器/项目输入。每个后端独立身份；更改 generation/归属/登记身份、删除身份或关闭模式，会持久撤销旧 grant，重新开启不能恢复旧访问。签名客户端与服务客户端 ID 不得重名。
 
 worker 的既有项目 realpath 和方法白名单仍是上限，网关与 worker 双重检查。每枚令牌绑定一个 user/client/worker/machine/grant、明确项目范围和期限；旧单项目授权保持原范围，新多项目授权见下节，默认只能访问本 grant 新建的专用会话。网页默认只读方法，创建/发送/取消需要明确勾选；本版创建页不选择既有会话，API仅在批准时显式列出且 worker 已准许的 sessionIDs 才可访问。项目 scope 限制控制入口与会话访问，不是操作系统文件沙箱，代理仍使用既有权限确认机制。

@@ -113,6 +113,25 @@ describe('production configuration and safe secret provider', () => {
         expect(denied.statusCode).toBe(401); expect(denied.headers['www-authenticate']).toBe('Bearer');
         expect(denied.headers['www-authenticate']).not.toContain('resource_metadata');
     });
+    it('applies the host quota to authenticated service-client requests', async () => {
+        const r = await serviceRig();
+        const { id, token } = await serviceGrant(r);
+        await r.gateway.app.close();
+        const config = { version: 1 as const, role: 'host' as const, listen: { host: '127.0.0.1' as const, port: 9010 },
+            origin: 'https://fixture.invalid', relayURL: 'https://fixture.invalid/home-relay', stateDirectory: r.gatewayOptions.directory,
+            clients: r.gatewayOptions.clients, workers: [r.registration], serviceTokens: { clients: [serviceClient] } };
+        for (const serviceClientRateLimit of [0, 1.5, 100001, '2500']) {
+            expect(hostConfigSchema.safeParse({ ...config, serviceClientRateLimit }).success).toBe(false);
+        }
+        const host = await prepareHost({ ...config, serviceClientRateLimit: 1 }, () => {});
+        cleanup.push(() => host.app.close());
+        const readGrant = (bearer: string) => host.app.inject({
+            url: `/happy-control/v1/connections/${id}`, headers: { authorization: `Bearer ${bearer}` },
+        });
+        expect((await readGrant('hsvc1.invalid.invalid')).statusCode).toBe(401);
+        expect((await readGrant(token)).statusCode).toBe(200);
+        expect((await readGrant(token)).statusCode).toBe(429);
+    });
     it('loads only encrypted private PKCS8 via a private service credential and returns a signer; rotation/pin failures close access', async () => {
         const dir = temp(), creds = join(dir, 'credentials'); mkdirSync(creds, { mode: 0o700 });
         const keys = generateKeyPairSync('ed25519'), pass = Buffer.from('fixture-only-short-lived-passphrase');

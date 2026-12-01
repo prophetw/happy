@@ -25,7 +25,7 @@ export type GatewayOptions = {
      * the Worker but only its bound durable queue (or legacy submission) receipt settles it. */
     offerRetryMs?: number;
     // Mandatory sink. Only a fixed, non-content projection is passed.
-    ipRateLimit?: number; httpMcp?: boolean;
+    ipRateLimit?: number; serviceClientRateLimit?: number; httpMcp?: boolean;
     serviceTokens?: ServiceTokensConfig;
     audit: (event: { method: string; principalID?: string; status: number;
         requestDigest?: string; claimWaitMs?: number; workerReportMs?: number }) => void;
@@ -130,7 +130,7 @@ export function createGateway(options: GatewayOptions) {
     function authenticateService(header: unknown) {
         if (!serviceTokens) throw new ApiError('SERVICE_TOKENS_DISABLED', 401);
         const auth = serviceTokens.authenticate(header);
-        limit(`service:${auth.registration.id}`, 240);
+        limit(`service:${auth.registration.id}`, options.serviceClientRateLimit ?? 240);
         return auth;
     }
     function clientAuth(req: FastifyRequest) {
