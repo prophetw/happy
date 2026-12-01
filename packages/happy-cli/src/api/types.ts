@@ -473,6 +473,7 @@ export type AgentGoalStatus = {
 );
 
 export type AgentState = {
+  hostedInputStatus?: { queued: string[]; started: string[]; busy: boolean; retrying: boolean; rateLimited: boolean } | null;
   humanIntervention?: HumanIntervention | null;
   completedHumanIntervention?: HumanInterventionReply | null;
   communications?: Record<string, AgentCommunication>

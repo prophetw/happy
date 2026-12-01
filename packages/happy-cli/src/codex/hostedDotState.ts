@@ -38,6 +38,7 @@ export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.op
     idleRestart: z.literal(true).optional(),
     version: z.literal(1), binding: z.string(), epoch: z.number().int().nonnegative(),
     threadId: z.string().nullable(), creating: z.boolean(), afterSeq: z.number().int().nonnegative(),
+    modelRetryNotBefore: z.number().int().nonnegative().optional(),
     retiredUserSeq: z.number().int().positive().optional(),
     historyVersion: z.literal(1).optional(),
     status: z.enum(['starting', 'ready', 'running', 'blocked', 'stopped']), error: z.string().nullable(),

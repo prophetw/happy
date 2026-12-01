@@ -8,6 +8,7 @@ import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdO
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
     attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
+    interrupt: vi.fn(), stateUpdates: [] as any[],
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
 }));
 vi.mock('./codexAppServerClient', async importOriginal => ({ CodexRpcError: (await importOriginal<typeof import('./codexAppServerClient')>()).CodexRpcError, CodexAppServerClient: class {
@@ -19,6 +20,7 @@ vi.mock('./codexAppServerClient', async importOriginal => ({ CodexRpcError: (awa
     resumeThread = h.resume; readThread = async () => ({ thread: { id: 'native-thread', turns: h.history } });
     reconnectAndResumeThread = h.reconnect;
     sendTurnAndWait = h.send; steerTurn = h.steer;
+    interruptTurn = h.interrupt;
     abortTurnWithFallback = async () => { h.event({ type: 'turn_aborted' }); return { forcedRestart: true, resumedThread: true }; };
 } }));
 vi.mock('../api/api', () => ({ ApiClient: { create: async () => ({ attachSession: async (options: unknown) => h.attach(options) ?? {} }) } }));
@@ -29,11 +31,15 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
         this.timer = setInterval(() => { for (const row of h.rows.splice(0)) options.receive.onMessage(row); }, 10);
     }
     rpcHandlerManager = { registerHandler() {} };
-    waitForConnection = async () => {}; updateMetadata = async () => {}; updateAgentState = async () => {};
+    waitForConnection = async () => {}; updateMetadata = async () => {};
+    updateAgentState = async (update: (prev: object) => object) => { h.stateUpdates.push(update({})); };
     sendSessionDeath() {} keepAlive() {} close = async () => { clearInterval(this.timer); };
     sendSessionProtocolMessageVerified = async (envelope: unknown, localId: string) => { await h.flush(); h.sent.push({ localId, envelope }); };
     sendSessionProtocolMessagesVerified = async (rows: any[]) => { await h.flush(); h.sent.push(...rows); return rows.map(row => row.localId); };
 } }));
+vi.mock('./hostedModelRetry', async original => ({
+    ...await original<typeof import('./hostedModelRetry')>(), HOSTED_MODEL_RETRY_BUDGET_MS: 500,
+}));
 import { runHostedDot } from './hostedDotMain';
 import { CodexRpcError } from './codexAppServerClient';
 import { readHostedAdmission, requestHostedAdmission } from './hostedDotAdmission';
@@ -80,6 +86,82 @@ const emit = (method: string, params: any) => {
     });
 };
 beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
+it('accumulates model backoff across recovery, keeps queue disposition, and waits for the exact terminal turn', async () => {
+    h.stateUpdates = [];
+    let finishFirst!: () => void;
+    const firstDone = new Promise<void>(resolve => { finishFirst = resolve; });
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        if (text === 'first') await firstDone;
+        else emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    const target = (turnId: string, fields: object) => h.options.onStderrLine(JSON.stringify({
+        target: 'codex_otel.trace_safe', fields, spans: [{ name: 'run_sampling_request', turn_id: turnId }],
+    }));
+    const retry = (turnId: string, delayMs: number) => target(turnId, { 'event.name': 'codex.retry', 'retry.delay_ms': delayMs });
+    const latest = () => h.stateUpdates.at(-1)?.hostedInputStatus;
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(row(1, 'first'), row(2, 'second'), row(3, 'third'));
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: ['2', '3'], started: ['1'], busy: true, retrying: false }));
+        retry('first', 300);
+        await vi.waitFor(() => expect(latest().retrying).toBe(true));
+        await vi.waitFor(() => expect(latest().retrying).toBe(false));
+        target('first', { 'event.name': 'codex.api_request', endpoint: '/responses', 'http.response.status_code': 200 });
+        emit('item/started', { turnId: 'first', item: { type: 'mcpToolCall' } });
+        await new Promise(resolve => setTimeout(resolve, 550));
+        expect(h.interrupt).not.toHaveBeenCalled();
+        expect(latest()).toMatchObject({ queued: ['2', '3'], started: ['1'], retrying: false });
+        emit('item/completed', { turnId: 'first', item: { type: 'mcpToolCall' } });
+        retry('first', 300);
+        await vi.waitFor(() => expect(h.interrupt).toHaveBeenCalledTimes(1));
+        expect(f.state().inputs[0]).toMatchObject({ status: 'accepted', error: 'hosted_model_retry_budget_exhausted' });
+        emit('turn/completed', { turn: { id: 'stale', status: 'interrupted' } });
+        expect(h.send).toHaveBeenCalledTimes(1);
+        emit('turn/completed', { turn: { id: 'first', status: 'interrupted' } });
+        finishFirst();
+        h.event({ type: 'agent_message', turn_id: 'first', message: 'late native output' });
+        retry('first', 10000);
+        await vi.waitFor(() => expect(f.state().inputs.map(input => input.status)).toEqual(['interrupted', 'completed', 'completed']));
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['first', 'second', 'third']);
+        expect(f.state().outputs.filter(output => output.localId === 'hosted:0:input-rejected:1')).toHaveLength(1);
+        expect(JSON.stringify(f.state().outputs)).not.toContain('late native output');
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: [], started: [], retrying: false }));
+    } finally { finishFirst(); await f.stop(); }
+}, 15_000);
+
+it('recovers a budget interruption by its native turn and keeps the provider deadline across startup', async () => {
+    h.history = [{ id: 'old-turn', status: 'interrupted', items: [] }];
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    const notBefore = Date.now() + 1100;
+    let startedAt = 0;
+    h.send.mockImplementationOnce(async () => {
+        startedAt = Date.now();
+        emit('turn/started', { turn: { id: 'new-turn' } });
+        emit('turn/completed', { turn: { id: 'new-turn', status: 'completed' } });
+    });
+    const f = fixture(false, false, state => {
+        state.threadId = 'native-thread';
+        state.afterSeq = 2;
+        state.modelRetryNotBefore = notBefore;
+        state.inputs = [
+            { id: 'old', seq: 1, epoch: 0, delivery: 'queue', text: 'original', status: 'accepted',
+                turnId: 'old-turn', beforeTurns: [], error: 'hosted_model_retry_budget_exhausted' },
+            { id: 'new', seq: 2, epoch: 0, delivery: 'queue', text: 'queued', status: 'queued' },
+        ];
+    });
+    try {
+        await vi.waitFor(() => expect(f.state().inputs[0]).toMatchObject({ status: 'interrupted', error: 'hosted_model_retry_budget_exhausted' }));
+        expect(h.send).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(f.state().inputs[1].status).toBe('completed'), { timeout: 3000 });
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['queued']);
+        expect(startedAt).toBeGreaterThanOrEqual(notBefore);
+    } finally { await f.stop(); }
+});
 it('persists and dispatches complete ordinary input past the old UTF-16 limit', async () => {
     h.send.mockImplementation(async () => {
         const turn = { id: 'long-' + h.send.mock.calls.length };

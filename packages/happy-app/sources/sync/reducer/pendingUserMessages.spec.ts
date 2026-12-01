@@ -60,6 +60,25 @@ function userMessages(messages: Message[]) {
 }
 
 describe('pending user messages', () => {
+    it.each(['ack', 'echo', 'history'] as const)('binds a Hosted Dot bubble to its Relay id through %s', source => {
+        const state = createReducer();
+        const options = { trackHostedInputStatus: true };
+        const persisted = echo('server-1', 'local-1', 'ordinary Dot input', 1000);
+        if (source === 'history') {
+            expect(reducer(state, [persisted], null, options).messages).toEqual([
+                expect.objectContaining({ serverId: 'server-1', localId: 'local-1' }),
+            ]);
+            return;
+        }
+        const [original] = reducer(state, [optimistic('local-1', 'ordinary Dot input', 1000)], null, options).messages;
+        expect(original).not.toHaveProperty('serverId');
+        const updates = source === 'ack'
+            ? registerUserMessageServerIds(state, [{ serverId: 'server-1', localId: 'local-1' }], true)
+            : reducer(state, [persisted], null, options).messages;
+        expect(updates).toEqual([expect.objectContaining({ id: original.id, serverId: 'server-1' })]);
+        expect(reducer(state, [persisted], null, options).messages).toHaveLength(0);
+    });
+
     it.each([false, true])('preserves the send-time queue display decision through history and acceptance (%s)', (queuedWhileBusy) => {
         const state = createReducer();
         const restored = normalizeRawMessage('server-1', 'local-1', 1000, {

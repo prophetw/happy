@@ -44,6 +44,7 @@ export type ToolCall = {
 export type UserTextMessage = {
     kind: 'user-text';
     id: string;
+    serverId?: string;
     localId: string | null;
     createdAt: number;
     text: string;

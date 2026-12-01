@@ -382,6 +382,10 @@ export type AgentQuestionAnswer = z.infer<typeof AgentQuestionAnswerSchema>;
 export type CompletedAgentCommunication = z.infer<typeof CompletedAgentCommunicationSchema>;
 
 export const AgentStateSchema = z.object({
+    hostedInputStatus: z.object({
+        queued: z.array(z.string()), started: z.array(z.string()),
+        busy: z.boolean(), retrying: z.boolean(), rateLimited: z.boolean(),
+    }).nullish().catch(undefined),
     humanIntervention: HumanInterventionSchema.nullish().catch(undefined),
     completedHumanIntervention: HumanInterventionReplySchema.nullish().catch(undefined),
     controlledByUser: z.boolean().nullish(),

@@ -1,11 +1,13 @@
 // Run from the repo root after exporting Expo web and generating Prisma.
 // TSX_TSCONFIG_PATH=packages/happy-cli/tsconfig.json node --import tsx packages/happy-app/scripts/hosted-dot-chat.e2e.mjs <web-export>
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { createConnection, createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +28,26 @@ const browserErrors = [];
 const badResponses = [];
 const modelCalls = [];
 const modelErrors = [];
+const retryCase = process.env.HAPPY_E2E_RETRY_CASE;
+const coverage = retryCase === 'coverage';
+const retryAfterSeconds = Number(process.env.HAPPY_E2E_RETRY_AFTER ?? 36);
+const timeline = [];
+const mark = (event, data = {}) => timeline.push({ event, at: Date.now(), ...data });
 let chromiumBrowser, running, releaseHeldResponse;
+const fixtureCert = join(temporary, 'model.pem');
+const fixtureKey = join(temporary, 'model-key.pem');
+const fixtureCA = join(temporary, 'model-ca.pem');
+if (retryCase) {
+    const caKey = join(temporary, 'model-ca-key.pem');
+    const csr = join(temporary, 'model.csr');
+    const openssl = args => execFileSync('openssl', args, { stdio: 'ignore' });
+    openssl(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=Happy Dot fixture CA', '-keyout', caKey, '-out', fixtureCA]);
+    openssl(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=127.0.0.1',
+        '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', fixtureKey, '-out', csr]);
+    openssl(['x509', '-req', '-in', csr, '-CA', fixtureCA, '-CAkey', caKey, '-CAcreateserial',
+        '-copy_extensions', 'copy', '-days', '1', '-out', fixtureCert]);
+}
 
 const digest = text => ({
     sha256: createHash('sha256').update(text).digest('hex'),
@@ -36,7 +57,7 @@ const digest = text => ({
 const textCase = (name, text) => `[DOT-TEST:${name}]\n${text}\n[END:${name}]`;
 const identify = text => /^\[DOT-TEST:([a-z-]+)\]/.exec(text)?.[1];
 const syntheticLine = '今天整理旧照片和读书笔记，明天去公园散步。';
-const model = createServer(async (req, res) => {
+const serveModel = async (req, res) => {
     try {
         if (req.url !== '/v1/responses' || req.method !== 'POST') {
             res.writeHead(404).end(); return;
@@ -49,7 +70,15 @@ const model = createServer(async (req, res) => {
         const latest = userInputs.findLast(text => identify(text));
         const tag = identify(latest ?? '');
         assert(tag, 'Model request carried a synthetic input');
-        modelCalls.push({ tag, ...digest(latest) });
+        modelCalls.push(retryCase ? { tag } : { tag, ...digest(latest) });
+        const attempt = modelCalls.filter(call => call.tag === tag).length;
+        mark('responses-request', { tag, attempt });
+        if (tag === 'retry-first' && attempt === 2) {
+            mark('429', { retryAfterSeconds });
+            res.writeHead(429, { 'Retry-After': String(retryAfterSeconds), 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'Isolated fixture' } }));
+            return;
+        }
         if (tag === 'context-limit') {
             res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
                 error: { message: 'The input exceeds the context window', type: 'invalid_request_error', code: 'context_length_exceeded' },
@@ -62,9 +91,33 @@ const model = createServer(async (req, res) => {
         const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         send('response.created', { response: { ...response, status: 'in_progress' } });
+        if (coverage && tag === 'slow-tool' && attempt <= 2) {
+            const call = attempt === 1
+                ? { type: 'tool_search_call', call_id: 'fixture-search', execution: 'client', arguments: { query: 'wait' } }
+                : { type: 'function_call', call_id: 'fixture-wait', namespace: 'mcp__happy_fixture', name: 'wait', arguments: '{}' };
+            if (attempt === 2) assert(body.input.some(item => item.type === 'tool_search_output'
+                && item.call_id === 'fixture-search'), 'Codex answered the tool search');
+            send('response.output_item.done', { item: call, output_index: 0 });
+            send('response.completed', { response: { ...response, output: [call] } });
+            res.end();
+            return;
+        }
+        if (coverage && tag === 'retry-first' && attempt === 3) {
+            mark('model-stream-restored');
+            await new Promise(done => setTimeout(done, 33_000));
+        }
         if (tag === 'hold-for-steer') await new Promise(done => { releaseHeldResponse = done; });
         send('response.output_item.added', { output_index: 0, item });
         const text = `fixture received ${tag}`;
+        if (tag === 'retry-first' && attempt === 1) {
+            send('response.output_text.delta', { item_id: item.id, output_index: 0, content_index: 0, delta: 'fixture partial output' });
+            await new Promise(done => { releaseHeldResponse = done; });
+            mark('stream-cut');
+            res.destroy();
+            return;
+        }
+        if (!coverage && tag === 'retry-first' && attempt === 3) await new Promise(done => setTimeout(done, 5000));
+        if (tag === 'retry-second') await new Promise(done => setTimeout(done, 1500));
         send('response.output_text.delta', { item_id: item.id, output_index: 0, content_index: 0, delta: text });
         const complete = { ...item, status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
         send('response.output_item.done', { output_index: 0, item: complete });
@@ -75,6 +128,25 @@ const model = createServer(async (req, res) => {
         if (!res.headersSent) res.writeHead(500);
         res.end();
     }
+};
+const model = retryCase
+    ? createHttpsServer({ key: await readFile(fixtureKey), cert: await readFile(fixtureCert) }, serveModel)
+    : createServer(serveModel);
+if (retryCase) model.on('upgrade', (_req, socket) => { mark('ws-handshake-failure'); socket.destroy(); });
+const modelSockets = new Set();
+let modelConnections = 0;
+const modelEdge = createTcpServer(socket => {
+    if (++modelConnections <= 2) {
+        mark('tls-handshake-failure');
+        socket.destroy();
+        return;
+    }
+    modelSockets.add(socket);
+    const target = createConnection(model.address().port, '127.0.0.1');
+    socket.pipe(target).pipe(socket);
+    socket.on('error', () => target.destroy());
+    target.on('error', () => socket.destroy());
+    socket.on('close', () => { modelSockets.delete(socket); target.destroy(); });
 });
 
 async function listen(server) {
@@ -105,6 +177,7 @@ async function relayProcess(mode, env) {
 
 try {
     const modelPort = await listen(model);
+    const baseUrl = retryCase ? `https://127.0.0.1:${await listen(modelEdge)}/v1` : `http://127.0.0.1:${modelPort}/v1`;
     const portFinder = createServer();
     const relayPort = await listen(portFinder);
     await new Promise(done => portFinder.close(done));
@@ -129,6 +202,7 @@ try {
     const { authChallenge, decodeBase64, decrypt, encodeBase64, encrypt, libsodiumPublicKeyFromSecretKey } = await import('../../happy-cli/src/api/encryption.ts');
     const { deriveKey } = await import('../../happy-cli/src/utils/deriveKey.ts');
     const { runHostedDot } = await import('../../happy-cli/src/codex/hostedDotMain.ts');
+    const { prepareHostedStorage, readHostedStorage } = await import('../../happy-cli/src/codex/hostedDotStorage.ts');
     const secret = new Uint8Array(randomBytes(32));
     const auth = authChallenge(secret);
     const login = await fetch(`${serverUrl}/v1/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -161,16 +235,50 @@ try {
     } }), { mode: 0o600 });
     const config = {
         version: 1, dotId, sessionId: dot.id, happyHome, serverUrl, directory: join(temporary, 'runtime'),
-        codexHome: join(temporary, 'codex'), executable: 'codex', args: [],
-        model: 'gpt-6.2-sol', effort: 'high', provider: 'fixture', instruction: 'Isolated conversation test.',
-        providerConfig: { 'model_providers.fixture.name': 'Fixture', 'model_providers.fixture.base_url': `http://127.0.0.1:${modelPort}/v1`,
+        codexHome: join(temporary, 'codex'), executable: process.env.HAPPY_E2E_CODEX ?? 'codex',
+        args: retryCase ? [
+            '-c', 'model_provider="fixture"',
+            '-c', 'model_providers.fixture.name="Fixture"',
+            '-c', `model_providers.fixture.base_url="${baseUrl}"`,
+            '-c', 'model_providers.fixture.supports_websockets=true',
+            '-c', 'model_providers.fixture.stream_max_retries=2',
+        ] : [],
+        // The tool fixture uses a model with native function calling enabled.
+        model: coverage ? 'gpt-5.5' : 'gpt-6.2-sol',
+        effort: 'high', provider: 'fixture', instruction: 'Isolated conversation test.',
+        environment: retryCase ? ['CODEX_CA_CERTIFICATE'] : [],
+        providerConfig: { 'model_providers.fixture.name': 'Fixture', 'model_providers.fixture.base_url': baseUrl,
             'model_providers.fixture.wire_api': 'responses', 'model_providers.fixture.requires_openai_auth': false },
     };
     await mkdir(config.directory, { mode: 0o700 });
+    prepareHostedStorage(config.directory);
     await writeFile(join(config.directory, 'config.json'), JSON.stringify(config), { mode: 0o600 });
-    const state = () => readFile(join(config.directory, 'state.json'), 'utf8').then(JSON.parse);
+    const toolEvidence = join(evidence, 'tool.jsonl');
+    if (coverage) await writeFile(join(config.directory, 'task-gateway.json'), JSON.stringify({
+        version: 1, dotId, sessionId: dot.id,
+        servers: { happy_fixture: { command: process.execPath, startup_timeout_sec: 30, tool_timeout_sec: 90,
+            required: true, default_tools_approval_mode: 'approve',
+            args: [fileURLToPath(new URL('./fixtures/hosted-dot-slow-tool.mjs', import.meta.url)), toolEvidence] } },
+    }), { mode: 0o600 });
+    const state = async () => readHostedStorage(join(config.directory, 'state.json'));
     let hostedError;
-    running = runHostedDot(config, controller.signal).catch(error => { hostedError = error; });
+    if (process.env.HAPPY_E2E_HOSTED_ENTRY) {
+        const log = await open(join(evidence, 'producer.log'), 'w', 0o600);
+        const producer = spawn(process.execPath, [process.env.HAPPY_E2E_HOSTED_ENTRY, join(config.directory, 'config.json')], {
+            env: { ...baseEnv, HAPPY_HOME_DIR: happyHome, HAPPY_HOSTED_RETRY_TRACE: '1',
+                ...(retryCase && { CODEX_CA_CERTIFICATE: fixtureCA }) },
+            stdio: ['ignore', log.fd, log.fd],
+        });
+        children.push(producer);
+        producer.on('exit', (code, signal) => { hostedError = Error(`Producer exited: ${code ?? signal}`); });
+        await log.close();
+    } else {
+        if (retryCase) {
+            process.env.HAPPY_HOSTED_RETRY_TRACE = '1';
+            process.env.CODEX_CA_CERTIFICATE = fixtureCA;
+        }
+        running = runHostedDot(config, controller.signal).catch(error => { hostedError = error; });
+    }
     await waitFor(async () => {
         if (hostedError) throw hostedError;
         return (await state().catch(() => null))?.status === 'ready';
@@ -194,7 +302,10 @@ try {
             ev: { t: 'service', text: '这条消息超过12000字符，请拆分后发送。' } } },
     });
 
-    chromiumBrowser = await chromium.launch({ headless: true });
+    chromiumBrowser = await chromium.launch({
+        headless: true,
+        ...(process.env.HAPPY_E2E_BROWSER ? { executablePath: process.env.HAPPY_E2E_BROWSER } : {}),
+    });
     const context = await chromiumBrowser.newContext({ locale: 'zh-CN', viewport: { width: 870, height: 920 } });
     await context.addInitScript(({ secret, token }) => {
         localStorage.setItem('auth_credentials', JSON.stringify({ secret, token }));
@@ -248,6 +359,104 @@ try {
         console.log(`PASS ${tag} ${JSON.stringify(digest(text))}`);
     }
 
+    if (retryCase) {
+        const first = textCase('retry-first', '');
+        const second = textCase('retry-second', '');
+        const third = textCase('retry-third', '');
+        const inputs = async () => (await state()).inputs;
+        const observe = async (text, status, event, timeout) => {
+            let input;
+            await waitFor(async () => {
+                if (hostedError) throw hostedError;
+                input = (await inputs()).find(row => row.text === text);
+                return input && (status === undefined || input.status === status);
+            }, event, timeout);
+            mark(event, { seq: input.seq, turnId: input.turnId, status: input.status, reason: input.error });
+            return input;
+        };
+        await send(first);
+        await observe(first, 'accepted', 'first-started');
+        await page.getByText('fixture partial output', { exact: true }).waitFor();
+        mark('first-partial-visible');
+        await send(second);
+        await observe(second, 'queued', 'second-durable');
+        await send(third);
+        await observe(third, 'queued', 'third-durable');
+        if (retryCase !== 'baseline') {
+            await page.getByTestId('hosted-input-status').getByText('正在等待前一轮', { exact: true }).first().waitFor();
+            mark('waiting-visible');
+            assert.equal(await page.getByText(/模型连接重试中/).count(), 0);
+        }
+        releaseHeldResponse();
+        await waitFor(() => timeline.some(row => row.event === '429'), '429 from the model');
+        if (retryCase !== 'baseline') {
+            await page.getByText('正在等待前一轮 · 模型连接重试中', { exact: true }).first().waitFor();
+            mark('retry-visible');
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.getByText('正在等待前一轮 · 模型连接重试中', { exact: true }).first().waitFor();
+            mark('retry-visible-after-reload');
+            await page.screenshot({ path: join(evidence, 'waiting.png') });
+        }
+        if (coverage) {
+            await waitFor(() => timeline.some(row => row.event === 'model-stream-restored'), 'restored response stream');
+            await page.getByText('正在等待前一轮', { exact: true }).first().waitFor();
+            mark('recovered-waiting-visible');
+            await page.getByText('fixture received retry-first', { exact: true }).waitFor({ timeout: 45_000 });
+            await observe(first, 'completed', 'first-ended');
+        } else if (retryCase !== 'baseline') {
+            const stopped = await observe(first, 'interrupted', 'first-ended', 45_000);
+            assert.equal(stopped.error, 'hosted_model_retry_budget_exhausted');
+            await page.getByText(/已用完本轮 30 秒的等待预算/).waitFor();
+            mark('failure-visible');
+            await page.getByText('fixture partial output', { exact: true }).waitFor();
+            await page.getByText('模型限流 · 等待恢复', { exact: true }).first().waitFor();
+            mark('rate-limit-visible');
+        } else {
+            await observe(first, 'completed', 'first-ended', (retryAfterSeconds + 45) * 1000);
+        }
+        for (const [text, tag] of [[second, 'retry-second'], [third, 'retry-third']]) {
+            if (tag === 'retry-second' && retryCase !== 'baseline') {
+                await page.getByText('已开始处理', { exact: true }).waitFor({ timeout: (retryAfterSeconds + 15) * 1000 });
+                mark('second-started-visible');
+            }
+            await page.getByText(`fixture received ${tag}`, { exact: true }).waitFor();
+            mark('reply-visible', { tag });
+            await observe(text, 'completed', `${tag}-ended`);
+            assert.equal(modelCalls.filter(call => call.tag === tag).length, 1);
+        }
+        if (retryCase !== 'baseline') await page.getByTestId('hosted-input-status').first().waitFor({ state: 'detached' });
+        const deadline = timeline.find(row => row.event === '429').at + retryAfterSeconds * 1000;
+        assert(timeline.find(row => row.tag === 'retry-second').at >= deadline, 'Follow-up honored Retry-After');
+        assert.equal(modelCalls.filter(call => call.tag === 'retry-first').length, retryCase === 'baseline' || coverage ? 3 : 2);
+        assert(timeline.some(row => row.event === 'ws-handshake-failure'));
+        assert(timeline.some(row => row.event === 'tls-handshake-failure'));
+        assert.deepEqual(modelErrors, []);
+        assert.deepEqual(badResponses, []);
+        assert.deepEqual(browserErrors, []);
+        if (coverage) {
+            const toolText = textCase('slow-tool', '');
+            const afterTool = textCase('after-tool', '');
+            await send(toolText);
+            await waitFor(async () => Boolean(await readFile(toolEvidence, 'utf8').catch(() => '')), 'tool started');
+            await send(afterTool);
+            await observe(afterTool, 'queued', 'after-tool-durable');
+            await page.getByText('正在等待前一轮', { exact: true }).first().waitFor();
+            mark('tool-waiting-visible');
+            assert.equal(await page.getByText(/模型连接重试中/).count(), 0);
+            await page.getByText('fixture received slow-tool', { exact: true }).waitFor({ timeout: 45_000 });
+            await observe(toolText, 'completed', 'slow-tool-ended');
+            await page.getByText('fixture received after-tool', { exact: true }).waitFor();
+            await observe(afterTool, 'completed', 'after-tool-ended');
+            assert.equal(modelCalls.filter(call => call.tag === 'after-tool').length, 1);
+            const toolTimes = (await readFile(toolEvidence, 'utf8')).trim().split('\n').map(JSON.parse);
+            assert.deepEqual(toolTimes.map(row => row.event), ['tool-started', 'tool-ended']);
+            assert(toolTimes[1].at - toolTimes[0].at >= 30_000);
+            assert.deepEqual(modelErrors, []);
+            assert.deepEqual(badResponses, []);
+            assert.deepEqual(browserErrors, []);
+        }
+        console.log(`PASS ${retryCase} (browser, Relay, native Codex). Evidence: ${evidence}`);
+    } else {
     const exactOverLegacy = textCase('over-old', '');
     await verifyModel('over-old', textCase('over-old', 'a'.repeat(12001 - exactOverLegacy.length)));
     await verifyModel('han', textCase('han', `${syntheticLine}\n`.repeat(2500)));
@@ -344,16 +553,20 @@ try {
     console.log('PASS Relay byte-budget pagination in both directions');
     await writeFile(join(evidence, 'model-digests.json'), JSON.stringify(modelCalls, null, 2));
     console.log(`PASS isolated Relay, real Codex app-server, loopback model fixture and browser. Evidence: ${evidence}`);
+    }
 } catch (error) {
     console.error(JSON.stringify({ modelCalls, modelErrors, browserErrors, badResponses }, null, 2));
     throw error;
 } finally {
+    if (retryCase) await writeFile(join(evidence, 'timeline.json'), JSON.stringify(timeline, null, 2));
     releaseHeldResponse?.();
     controller.abort();
     await chromiumBrowser?.close();
     await running;
     model.closeAllConnections();
     model.close();
+    for (const socket of modelSockets) socket.destroy();
+    modelEdge.close();
     for (const child of children.reverse()) {
         if (child.exitCode === null && child.signalCode === null) {
             const stopped = once(child, 'exit');

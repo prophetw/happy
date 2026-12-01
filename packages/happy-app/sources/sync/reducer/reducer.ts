@@ -122,6 +122,7 @@ type ReducerMessage = {
     id: string;
     localId?: string | null;
     realID: string | null;
+    serverId?: string;
     createdAt: number;
     role: 'user' | 'agent';
     text: string | null;
@@ -228,6 +229,7 @@ export function createReducer(): ReducerState {
  */
 export type ReducerOptions = {
     holdUserMessagesUntilAccepted?: boolean;
+    trackHostedInputStatus?: boolean;
 };
 
 const ENABLE_LOGGING = false;
@@ -344,16 +346,19 @@ function settleUserMessage(state: ReducerState, internalId: string, receipt: { c
  * knows by `serverId`, and settles it right away when its acceptance receipt
  * got here first. Returns true when the message settled and must be re-emitted.
  */
-function joinUserMessageServerId(state: ReducerState, serverId: string, internalId: string): boolean {
+function joinUserMessageServerId(state: ReducerState, serverId: string, internalId: string, trackHostedInputStatus = false): boolean {
     if (!state.messageIds.has(serverId)) {
         state.messageIds.set(serverId, internalId);
     }
+    const message = state.messages.get(internalId);
+    const identityChanged = trackHostedInputStatus && message?.role === 'user' && message.serverId !== serverId;
+    if (identityChanged) message.serverId = serverId;
     const receipt = state.pendingReceipts.get(serverId);
     if (receipt === undefined) {
-        return false;
+        return identityChanged;
     }
     state.pendingReceipts.delete(serverId);
-    return settleUserMessage(state, internalId, receipt);
+    return settleUserMessage(state, internalId, receipt) || identityChanged;
 }
 
 /**
@@ -366,6 +371,7 @@ function joinUserMessageServerId(state: ReducerState, serverId: string, internal
 export function registerUserMessageServerIds(
     state: ReducerState,
     pairs: readonly { serverId: string; localId: string }[],
+    trackHostedInputStatus = false,
 ): Message[] {
     const settled: Message[] = [];
     for (const pair of pairs) {
@@ -376,7 +382,7 @@ export function registerUserMessageServerIds(
             state.unmatchedAckServerIds.set(pair.localId, pair.serverId);
             continue;
         }
-        if (joinUserMessageServerId(state, pair.serverId, internalId)) {
+        if (joinUserMessageServerId(state, pair.serverId, internalId, trackHostedInputStatus)) {
             const message = state.messages.get(internalId);
             const converted = message ? convertReducerMessageToMessage(message, state) : null;
             if (converted) {
@@ -432,7 +438,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
             // this too, through registerUserMessageServerIds; whichever runs first
             // wins and the other is a no-op.)
             const internalId = state.localIds.get(msg.localId)!;
-            if (joinUserMessageServerId(state, msg.id, internalId)) {
+            if (joinUserMessageServerId(state, msg.id, internalId, options?.trackHostedInputStatus)) {
                 changed.add(internalId);
                 settledIds.add(internalId);
             }
@@ -842,7 +848,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                 // past Phase 0.5's guard — localIds is not written until here —
                 // so this dedupe is its only stop. Record the join it carries.
                 const internalId = state.localIds.get(msg.localId)!;
-                if (joinUserMessageServerId(state, msg.id, internalId)) {
+                if (joinUserMessageServerId(state, msg.id, internalId, options?.trackHostedInputStatus)) {
                     changed.add(internalId);
                     settledIds.add(internalId);
                 }
@@ -869,6 +875,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                 id: mid,
                 localId: msg.localId,
                 realID: msg.id,
+                ...(options?.trackHostedInputStatus && !isOptimisticLocalCopy ? { serverId: msg.id } : {}),
                 role: 'user',
                 createdAt: msg.createdAt,
                 text: msg.content.text,
@@ -893,7 +900,7 @@ export function reducer(state: ReducerState, messages: NormalizedMessage[], agen
                 const ackServerId = state.unmatchedAckServerIds.get(msg.localId);
                 if (ackServerId !== undefined) {
                     state.unmatchedAckServerIds.delete(msg.localId);
-                    joinUserMessageServerId(state, ackServerId, mid);
+                    joinUserMessageServerId(state, ackServerId, mid, options?.trackHostedInputStatus);
                 }
             }
             // A receipt that got here before the row it names — history replay
@@ -1540,6 +1547,7 @@ function convertReducerMessageToMessage(reducerMsg: ReducerMessage, state: Reduc
             createdAt: reducerMsg.createdAt,
             kind: 'user-text',
             text: reducerMsg.text,
+            ...(reducerMsg.serverId && { serverId: reducerMsg.serverId }),
             ...(reducerMsg.meta?.displayText && { displayText: reducerMsg.meta.displayText }),
             ...(reducerMsg.claudeUuid && { claudeUuid: reducerMsg.claudeUuid }),
             ...(reducerMsg.codexItemId && { codexItemId: reducerMsg.codexItemId }),

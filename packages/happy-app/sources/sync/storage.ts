@@ -927,6 +927,7 @@ export const storage = create<StorageState>()((set, get) => {
                 // messages at send time, exactly as before.
                 const reducerResult = reducer(existingSession.reducerState, normalizedMessages, agentState, {
                     holdUserMessagesUntilAccepted: rigSendsMessageReceipts(session?.metadata),
+                    trackHostedInputStatus: session?.metadata?.testloopDots?.kind === 'dot',
                 });
                 const processedMessages = reducerResult.messages;
                 for (let message of processedMessages) {
@@ -1003,7 +1004,8 @@ export const storage = create<StorageState>()((set, get) => {
             };
             // The joins land in the mutable reducer state either way; a state
             // update is only owed when a held message settled and must re-render.
-            const settled = registerUserMessageServerIds(existingSession.reducerState, pairs);
+            const settled = registerUserMessageServerIds(existingSession.reducerState, pairs,
+                state.sessions[sessionId]?.metadata?.testloopDots?.kind === 'dot');
             if (settled.length === 0 && state.sessionMessages[sessionId]) {
                 return state;
             }

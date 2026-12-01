@@ -285,7 +285,7 @@ export class CodexAppServerClient {
         for (const id of ids) this.userInputResolvedHandler?.(String(id));
     }
 
-    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
+    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
         this.sandboxConfig = sandboxConfig;
     }
 
@@ -797,12 +797,17 @@ export class CodexAppServerClient {
             else finishExit();
         });
 
-        // Pipe stderr for debug logging
-        proc.stderr?.on('data', (chunk: Buffer) => {
-            if (this.process !== proc || this.processEpoch !== epoch) return;
-            const text = chunk.toString().trim();
-            if (text) logger.debug(`[CodexAppServer:stderr] ${text}`);
-        });
+        if (this.host?.onStderrLine && proc.stderr) {
+            createInterface({ input: proc.stderr }).on('line', line => {
+                if (this.process === proc && this.processEpoch === epoch) this.host?.onStderrLine?.(line);
+            });
+        } else {
+            proc.stderr?.on('data', (chunk: Buffer) => {
+                if (this.process !== proc || this.processEpoch !== epoch) return;
+                const text = chunk.toString().trim();
+                if (text) logger.debug(`[CodexAppServer:stderr] ${text}`);
+            });
+        }
 
         // Parse newline-delimited JSON from stdout
         this.readline = createInterface({ input: proc.stdout! });

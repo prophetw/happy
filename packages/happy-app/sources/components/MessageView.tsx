@@ -11,7 +11,7 @@ import { ToolView } from "./tools/ToolView";
 import { ToolCallRendererContext } from "./tools/ToolCallRendererContext";
 import { AgentEvent, SessionAuthor } from "@/sync/typesRaw";
 import { sync } from '@/sync/sync';
-import { useSetting } from '@/sync/storage';
+import { storage, useSetting } from '@/sync/storage';
 import { Option } from './markdown/MarkdownView';
 import { layout } from "./layout";
 import { Typography } from '@/constants/Typography';
@@ -111,6 +111,7 @@ function UserMessageFrame(props: {
   queuedWhileBusy?: boolean;
   createdAt: number;
   sendError?: string;
+  hostedStatus?: string;
   author?: SessionAuthor;
   children: React.ReactNode;
 }) {
@@ -126,9 +127,9 @@ function UserMessageFrame(props: {
   // transcript and the chat does not jump when a status appears or clears.
   const statusText = props.sendError !== undefined
     ? t('message.sendFailed', { reason: props.sendError })
-    : showPendingStatus
+    : props.hostedStatus ?? (showPendingStatus
       ? (props.queuedWhileBusy === true ? t('message.sendsAfterThisTurn') : t('message.sending'))
-      : '';
+      : '');
   return (
     <View style={[styles.userMessageContainer, fromOther && styles.userMessageContainerOther]}>
       {fromOther ? <Text numberOfLines={1} style={styles.userMessageAuthorText}>{props.author!.name}</Text> : null}
@@ -145,7 +146,9 @@ function UserMessageFrame(props: {
       >
         {props.children}
       </View>
-      <Text numberOfLines={1} style={[styles.pendingStatusText, props.sendError !== undefined && styles.sendErrorText]}>
+      <Text numberOfLines={1} testID={props.hostedStatus ? 'hosted-input-status' : undefined}
+        accessibilityLiveRegion="polite"
+        style={[styles.pendingStatusText, props.sendError !== undefined && styles.sendErrorText]}>
         {statusText}
       </Text>
       <Text style={styles.userTimestampText}>{formatMessageTimestamp(props.createdAt)}</Text>
@@ -193,6 +196,21 @@ function UserTextBlock(props: {
   }, [props.sessionId]);
 
   const userMessageBubbleColor = useSetting('userMessageBubbleColor');
+  const hostedStatus = storage(state => {
+    if (Platform.OS !== 'web' || !props.message.serverId) return undefined;
+    const session = state.sessions[props.sessionId];
+    const input = session?.agentState?.hostedInputStatus;
+    if (!input) return undefined;
+    const retrying = input.retrying && session.active;
+    if (input.started.includes(props.message.serverId)) {
+      if (session.active) return retrying ? t('message.hostedRetrying') : t('message.hostedStarted');
+    } else if (input.queued.includes(props.message.serverId)) {
+      if (retrying) return t('message.hostedWaitingForRetry');
+      if (input.busy && session.active) return t('message.hostedWaitingForTurn');
+      return input.rateLimited ? t('message.hostedRateLimited') : t('message.hostedDelivered');
+    }
+    return undefined;
+  });
   const { theme } = useUnistyles();
   const bubblePalette = resolveUserMessageBubbleColor(userMessageBubbleColor, theme.dark);
   const bubbleStyle = {
@@ -232,7 +250,7 @@ function UserTextBlock(props: {
   }
   if (parsed.kind === 'goal-run') {
     return (
-      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} author={props.message.author}>
+      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
         <LongPressCopyable style={copyTargetStyle} text={parsed.goal}>
           <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle, styles.goalMessageBubble]}>
             <MarkdownView externalCopyHandler markdown={parsed.goal} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
@@ -248,7 +266,7 @@ function UserTextBlock(props: {
   if (parsed.kind === 'command-run') {
     const commandText = parsed.args ? `/${parsed.commandName} ${parsed.args}` : `/${parsed.commandName}`;
     return (
-      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} author={props.message.author}>
+      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
         <LongPressCopyable style={copyTargetStyle} text={commandText}>
           {parsed.args ? (
             <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle, styles.commandMessageBubble]}>
@@ -264,7 +282,7 @@ function UserTextBlock(props: {
   }
 
   return (
-    <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} author={props.message.author}>
+    <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
       {/* Long-press copies the whole message through our own menu rather than the
           OS selection callout. Rewind remains in session actions. */}
       <LongPressCopyable style={copyTargetStyle} text={parsed.text}>
