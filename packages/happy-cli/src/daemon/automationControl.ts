@@ -203,7 +203,7 @@ export function createAutomationControl(deps: Dependencies) {
             // Fixed key order: idempotency is stable regardless of caller JSON order.
             const requested = { agent: parsed.data.agent, model: parsed.data.model, permissionMode: parsed.data.permissionMode, effort: parsed.data.effort };
             const environment = req.taskEnvironment as Record<string, unknown> | undefined;
-            if (environment && (typeof environment !== 'object' || Array.isArray(environment) || Object.entries(environment).some(([k,v]) => !['TMPDIR','TMP','TEMP','HAPPY_TASK_ID','HAPPY_TASK_PORT','HAPPY_TASK_ROOT','HAPPY_TASK_TITLE','HAPPY_TASK_RESTRICTION'].includes(k) || typeof v !== 'string' || v.length > 4096))) throw new Error('INVALID_REQUEST');
+            if (environment && (typeof environment !== 'object' || Array.isArray(environment) || Object.entries(environment).some(([k,v]) => !['TMPDIR','TMP','TEMP','HAPPY_TASK_ID','HAPPY_TASK_PORT','HAPPY_TASK_ROOT','HAPPY_TASK_TITLE','HAPPY_TASK_RESTRICTION','HAPPY_CODEX_TASK_SLEEP'].includes(k) || typeof v !== 'string' || v.length > 4096))) throw new Error('INVALID_REQUEST');
             const taskTitle = environment?.HAPPY_TASK_TITLE as string | undefined, taskRoot = environment?.HAPPY_TASK_ROOT as string | undefined;
             if ((taskTitle !== undefined || taskRoot !== undefined)
                 && (!taskTitle || taskTitle.trim() !== taskTitle || taskTitle.length > 200 || !taskRoot?.startsWith('/') || !environment?.HAPPY_TASK_ID)) throw new Error('INVALID_REQUEST');

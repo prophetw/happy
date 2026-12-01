@@ -719,6 +719,25 @@ describe('daemon resume fallback', () => {
     expect(mocks.persisted['old-session'].codexSleep).toBeUndefined();
   });
 
+  it('preserves a parked task fence across restart, raw wake and stop requests', async () => {
+    const savedAt = Date.now();
+    const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
+    mocks.persisted = { 'old-session': {
+      ...fallback, savedAt, metadata: { ...sleepingCodex, happyTaskRestriction: 'inspect' },
+      codexSleep: { phase: 'ready', ownerPid: 12345, ownerSavedAt: savedAt, afterSeq: 12, threadId: 'thread-old',
+        archiveVersion: 0, relayUrl: 'http://test.invalid', task },
+    } };
+    await boot();
+    mocks.handlers.wakeSleepingCodex('old-session');
+    expect(await mocks.handlers.resumeSession('old-session')).toMatchObject({
+      type: 'error', errorMessage: expect.stringContaining('original automation grant'),
+    });
+    expect(mocks.handlers.stopSession('old-session')).toBe(true);
+    expect(mocks.persisted['old-session'].codexSleep.task).toEqual(task);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.get).not.toHaveBeenCalled();
+  });
+
   it.each(['archived', 'deleted', 'inaccessible'] as const)('does not wake a %s sleeping session', async outcome => {
     await boot();
     const child = await spawnSleepOwner();

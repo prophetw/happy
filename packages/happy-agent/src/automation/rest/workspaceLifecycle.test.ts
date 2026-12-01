@@ -1101,6 +1101,11 @@ it('automatically removes an integrated checkout and task artefacts without copy
     expect(readFileSync(dependency)).toEqual(Buffer.alloc(1024 * 1024, 5));
     expect(f.manager().result(f.w.id).rebuild).toBeUndefined();
     expect(f.queue.receipt(f.task).execution).toMatchObject({ reclaimState:'released', reclaimOperationID:receipt.operationID });
+    const originalLaunch = { requestID:'create', grantID:'grant', projectID:'project', root:f.repo, execution:{mode:'worktree'} };
+    await expect(prepareWorkspace(f.queue, originalLaunch)).rejects.toThrow('WORKSPACE_RETIRED');
+    expect(() => f.queue.enqueue({ requestID:'follow-up', grantID:'grant', workerID:'worker', sessionID:'session',
+        workspaceID:f.w.id, authorization:'', text:'fixture', resources:workspaceResources(f.w,'session') })).toThrow('WORKSPACE_RETIRED');
+    expect(existsSync(f.w.cwd)).toBe(false);
 });
 
 it.each(['completed', 'failed', 'cancelled'] as const)('reuses the original explicit receipt for a %s unchanged experiment after a lost Git reply', async state => {

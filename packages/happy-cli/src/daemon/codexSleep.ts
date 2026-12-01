@@ -1,9 +1,10 @@
 import axios from 'axios';
 import { timingSafeEqual } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import { sessionAttentionVisibility } from '@/api/sessionAttention';
-import { UserMessageSchema, type Metadata } from '@/api/types';
+import { FileEventMessageSchema, UserMessageSchema, type Metadata } from '@/api/types';
 import type { SessionEncryptionData } from './types';
 
 type SleepState = {
@@ -24,20 +25,26 @@ export function sameSessionKey(expected: Uint8Array, received: Uint8Array): bool
   return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
-export function ordinaryCodexOwner(metadata: Metadata | undefined, machineId: string, pid: number): metadata is Metadata {
+export function codexSleepOwner(metadata: Metadata | undefined, machineId: string, pid: number, workspaceID?: string): metadata is Metadata {
   return !!metadata && metadata.flavor === 'codex' && metadata.hostPid === pid && metadata.machineId === machineId
     && metadata.startedBy === 'daemon' && metadata.startedFromDaemon === true
     && typeof metadata.path === 'string' && isAbsolute(metadata.path)
-    && !metadata.happyTask && !metadata.happyTaskRestriction && !metadata.isSideChat
+        && (workspaceID ? !metadata.happyTask || metadata.happyTask.taskId === workspaceID
+            : !metadata.happyTask && !metadata.happyTaskRestriction && sessionAttentionVisibility(metadata) === 'normal')
+        && !metadata.isSideChat
     && !metadata.parentSessionId && !metadata.forkedFromMessageId
-    && sessionAttentionVisibility(metadata) === 'normal' && !('bot' in metadata && metadata.bot);
+        && !('bot' in metadata && metadata.bot);
 }
 
 export function matchesCodexOwner(
-  candidate: Metadata, expected: Metadata, machineId: string, pid: number, threadId: string,
+    candidate: Metadata, expected: Metadata, machineId: string, pid: number, threadId: string, workspaceID?: string,
 ): boolean {
-  return ordinaryCodexOwner(candidate, machineId, pid)
-    && candidate.codexThreadId === threadId && resolve(candidate.path) === resolve(expected.path);
+    return codexSleepOwner(candidate, machineId, pid, workspaceID)
+        && candidate.codexThreadId === threadId && resolve(candidate.path) === resolve(expected.path)
+        && candidate.happyTaskRestriction === expected.happyTaskRestriction
+        && candidate.happyTask?.taskId === expected.happyTask?.taskId
+        && candidate.happyTask?.origin.path === expected.happyTask?.origin.path
+        && (!workspaceID || isDeepStrictEqual(candidate.sandbox, expected.sandbox));
 }
 
 function validSeq(value: number): boolean {
@@ -67,6 +74,7 @@ export async function readCodexSleepPage(
   if (!metadata) return { kind: 'unavailable' as const };
   let scanSeq = afterSeq;
   let sleepCommand = false;
+  let onlyOutputs = true;
   let blocked = messages.length === 0 && hasMore
     || !hasMore && (messages.at(-1)?.seq ?? afterSeq) < sleepState.seq;
   for (const item of messages) {
@@ -82,15 +90,17 @@ export async function readCodexSleepPage(
       break;
     }
     scanSeq = item.seq;
+    const role = (body as { role?: string }).role;
+    if ((role !== 'agent' && role !== 'session') || FileEventMessageSchema.safeParse(body).success) onlyOutputs = false;
     const user = UserMessageSchema.safeParse(body);
     if (user.success) {
       // The control row can close an idle turn, but repeated /sleep on a
       // parked session is itself not work that should start a native model.
       if (user.data.content.text.trim() !== '/sleep') {
-        return { kind: 'page' as const, sleepState, metadata, hasUserInput: true, scanSeq, sleepCommand, blocked };
+        return { kind: 'page' as const, sleepState, metadata, hasUserInput: true, scanSeq, sleepCommand, blocked, onlyOutputs: false, hasMore };
       }
       sleepCommand = true;
     }
   }
-  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, scanSeq, sleepCommand, blocked };
+  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, scanSeq, sleepCommand, blocked, onlyOutputs, hasMore };
 }

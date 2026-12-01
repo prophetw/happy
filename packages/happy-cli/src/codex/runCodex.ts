@@ -1,4 +1,5 @@
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
+import { taskRunnerProcessesIdle } from './taskSleepProcesses';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { render } from "ink";
 import React from "react";
@@ -213,14 +214,19 @@ export async function runCodex(opts: {
         ...(isSideChat ? { isSideChat: true } : {}),
     });
     if (restriction) metadata.happyTaskRestriction = restriction;
-    const sleepSupported = opts.startedBy === 'daemon' && !process.stdin.isTTY && !process.stdout.isTTY
-        && !isDerivedOrTaskSession(metadata) && !forkedFromSessionId && !forkedFromMessageId && !isSideChat
+    const backgroundRunner = opts.startedBy === 'daemon' && !process.stdin.isTTY && !process.stdout.isTTY
+        && !forkedFromSessionId && !forkedFromMessageId && !isSideChat && !process.env.HAPPY_FORK_CODEX_THREAD_ID;
+    const sleepSupported = backgroundRunner
+        && !isDerivedOrTaskSession(metadata)
         && !process.env.HAPPY_TASK_ID && !process.env.HAPPY_TASK_ROOT && !process.env.HAPPY_TASK_TITLE
-        && !process.env.HAPPY_FORK_CODEX_THREAD_ID && !readAutomationCreateBinding();
+        && !readAutomationCreateBinding();
     const launchWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     const autoCloseWorkspace = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && process.cwd().endsWith('/worktrees/' + launchWorkspace) ? launchWorkspace : undefined;
-    const idleSleepMs = sleepSupported ? readIdleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS) : 0;
+    const taskSleepSupported = backgroundRunner && process.env.HAPPY_CODEX_TASK_SLEEP === '1'
+        && !!launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
+        && !autoCloseWorkspace && process.platform === 'linux';
+    const idleSleepMs = sleepSupported || taskSleepSupported ? readIdleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS) : 0;
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
     metadata.codexCapabilities = { steering: true, asyncUserInput: !restriction };
@@ -241,7 +247,7 @@ export async function runCodex(opts: {
     const rawWakeAfterSeq = process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     const wakeAfterSeq = rawWakeAfterSeq === undefined ? undefined : Number(rawWakeAfterSeq);
-    if (wakeAfterSeq !== undefined && (!sleepSupported || !reconnecting || !opts.resumeThreadId
+    if (wakeAfterSeq !== undefined && ((!sleepSupported && !taskSleepSupported) || !reconnecting || !opts.resumeThreadId
         || !/^[1-9][0-9]*$/.test(rawWakeAfterSeq ?? '') || !Number.isSafeInteger(wakeAfterSeq))) {
         throw new Error('Invalid Codex wake checkpoint');
     }
@@ -285,7 +291,7 @@ export async function runCodex(opts: {
         response: reconnecting && response ? { ...response, metadataVersion: -1 } : response,
         sessionOptions: {
             // Dedicated worktrees use receipts for cooperative closeout, not ordinary sleep.
-            ...(sleepSupported || autoCloseWorkspace ? { requireOutboxReceipts: true } : {}),
+            ...(sleepSupported || taskSleepSupported || autoCloseWorkspace ? { requireOutboxReceipts: true } : {}),
             ...(wakeAfterSeq === undefined ? {} : { initialReceivedSeq: wakeAfterSeq, deferMessageReception: true }),
         },
         onSessionSwap: (newSession) => {
@@ -1068,6 +1074,14 @@ export async function runCodex(opts: {
             args: ['--no-warnings', '--no-deprecation', bridgeEntrypoint, '--url', happyServer!.url]
         }
     };
+    const taskSleepEligible = (current: Metadata) => taskSleepSupported
+        && current.happyTaskRestriction === restriction && (!current.happyTask || current.happyTask.taskId === launchWorkspace)
+        && !current.parentSessionId && !current.forkedFromMessageId && !current.isSideChat
+        && remoteModeState.currentPermissionMode === launchMode.permissionMode
+        && remoteModeState.currentModel === launchMode.model && remoteModeState.currentEffort === launchMode.effort
+        && (!sandboxConfig?.enabled || client.sandboxEnabled) && !currentAppendSystemPrompt;
+    const sleepEligible = (current: Metadata, trigger?: 'idle') => !isArchived(current)
+        && (sleepSupported && !isDerivedOrTaskSession(current) || trigger === 'idle' && taskSleepEligible(current));
     const isIdleAt = (afterSeq: number) => !shouldExit && !killRequested && !thinking && !client.turnId
         && !abortInProgress && pendingGoalActions === 0 && !inputHandlingFailed
         && receivedSequence === afterSeq && inputHandlersPending === 0 && messageQueue.size() === 0
@@ -1083,7 +1097,7 @@ export async function runCodex(opts: {
         const current = session.getMetadata();
         const checkpoint = completedInputCheckpoint();
         if (idleSleepMs === 0 || shouldExit || killRequested || inputHandlingFailed
-            || !response || !current || isDerivedOrTaskSession(current) || isArchived(current) || !checkpoint) return;
+            || !response || !current || !sleepEligible(current, 'idle') || !checkpoint) return;
         const afterSeq = checkpoint.afterSeq;
         if (afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox()) {
             scheduleIdleSleep('sleep', idleSleepMs);
@@ -1124,7 +1138,7 @@ export async function runCodex(opts: {
 
         const threadId = client.threadId;
         const currentMetadata = session.getMetadata();
-        if (!sleepSupported || !response || !currentMetadata || isDerivedOrTaskSession(currentMetadata) || isArchived(currentMetadata)) {
+        if (!response || !currentMetadata || !sleepEligible(currentMetadata, trigger)) {
             showStatus('Sleep is available in ordinary background Codex sessions started by the Happy daemon.');
             return 'running';
         }
@@ -1160,6 +1174,11 @@ export async function runCodex(opts: {
             if (trigger === 'idle' && (cancelled() || !isIdle())) return 'running';
             if (!nativeThread?.path) {
                 showStatus('Codex still has active work or its thread cannot be resumed.');
+                return 'running';
+            }
+            if (taskSleepSupported && (!client.transportPID
+                || !await taskRunnerProcessesIdle(client.transportPID, launchWorkspace!, bridgeEntrypoint))) {
+                showStatus('The task still has processes whose idle state cannot be confirmed.');
                 return 'running';
             }
             const history = await open(nativeThread.path, 'r');
@@ -1198,7 +1217,7 @@ export async function runCodex(opts: {
             };
             try {
                 await session.updateMetadata(current => {
-                    if (isArchived(current) || isDerivedOrTaskSession(current)) throw new Error('Session is ineligible for sleep');
+                    if (!sleepEligible(current, trigger)) throw new Error('Session is ineligible for sleep');
                     return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now() };
                 }, true);
                 if (trigger === 'idle' && isIdle() && !await verifyCheckpoint()) {
@@ -1222,7 +1241,8 @@ export async function runCodex(opts: {
             }).catch(() => ({ status: 'unknown' as const, reason: 'The daemon response was unavailable' }));
             const reason = result.reason ? ` (${result.reason})` : '';
             if (result.status === 'rejected') {
-                return cancelHandoff(`The Happy daemon declined the sleep request${reason}. The session is still running.`);
+                return cancelHandoff(`The Happy daemon declined the sleep request${reason}. The session is still running.`,
+                    trigger === 'idle' && taskSleepSupported ? 'retry-checkpoint' : 'running');
             }
             // Only a definite rejection allows this runner to consume after the checkpoint.
             if (result.status !== 'accepted') {
@@ -1250,6 +1270,9 @@ export async function runCodex(opts: {
         if (wakeAfterSeq === undefined) publishModelCatalog();
 
         if (opts.resumeThreadId) {
+            if (taskSleepSupported && sandboxConfig?.enabled && !client.sandboxEnabled) {
+                throw new Error('The original Happy sandbox did not initialize.');
+            }
             const resumed = await resumeExistingThread({
                 client,
                 session,
@@ -1261,6 +1284,9 @@ export async function runCodex(opts: {
                 announce: !isSideChat && wakeAfterSeq === undefined,
                 publishMetadata: wakeAfterSeq === undefined,
                 restricted: !!restriction,
+                ...(wakeAfterSeq !== undefined && taskSleepSupported && !restriction ? {
+                    launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled), model: launchMode.model },
+                } : {}),
             });
             if (wakeAfterSeq !== undefined) {
                 await session.updateMetadata(current => {

@@ -19,6 +19,7 @@ import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
 import { SessionProcessProofs, retirementProcessProof } from './sessionProcessProofs';
+import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 
 /**
  * Queue lease pins grant identity only. Owner in-place edits (renewal, scope,
@@ -82,8 +83,14 @@ export class ScopedWorker {
                 const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, 'check');
                 if (!result.ok) throw new ApiError(result.error?.code ?? 'EXECUTION_UNAVAILABLE', 503);
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
-                if (workspace?.execution.mode === 'inspect')
-                    await withWorkspaceAccess(this.queue, workspace.id, () => prepareInspection(workspace));
+                if (workspace?.execution.mode === 'inspect') {
+                    await withWorkspaceAccess(this.queue, workspace.id, async () => {
+                        const alreadyUsed = this.queue.transaction(s => s.tasks.some(task => task.workspaceID === workspace.id && task.dispatched), true);
+                        const pinned = pinnedTaskInspection(this.queue, workspace);
+                        await prepareInspection(workspace, !alreadyUsed && !pinned);
+                        if (!alreadyUsed && !pinned) await verifyTaskInspection(this.queue, workspace, true);
+                    });
+                }
             },
             observe: async t => {
                 if (!t.legacy) return this.observeTask(t, run);
@@ -127,7 +134,8 @@ export class ScopedWorker {
     }
     private dispatchSessionState(session: TransportSession, observed: string) {
         const lifecycle = (session.metadata as { lifecycleState?: string } | null)?.lifecycleState;
-        const archived = lifecycle === 'archived' || lifecycle === 'archiveRequested' || session.active === false;
+        const archived = lifecycle === 'archived' || lifecycle === 'archiveRequested'
+            || session.active === false && lifecycle !== 'sleeping';
         // The public status of an external launch may be unknown. Its local
         // daemon can still prove that the previous boot or process group ended.
         const stopped = observed === 'unknown' && archived && this.transport.localSessionStopped?.(session.id);
@@ -362,6 +370,31 @@ export class ScopedWorker {
         }
         return live;
     }
+    /** The runner proves native idleness and Relay persistence. The worker owns
+     * the durable turn receipt and the right to start another turn. */
+    async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number) {
+        const evidence = () => this.queue.transaction(s => {
+            const workspace = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
+            if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready') return;
+            const tasks = s.tasks.filter(t => t.sessionID === sessionID);
+            if (tasks.some(t => !terminalTask(t))) return;
+            const completed = tasks.find(t => t.seq === afterSeq && t.processID === pid && t.state === 'completed' && t.dispatched
+                && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
+                && t.turnID && t.messageID && t.endedAt && t.finishedAt);
+            return completed ? { workspace, completed } : undefined;
+        }, true);
+        const before = evidence();
+        if (!before) return false;
+        const { workspace, completed } = before;
+        const live = await this.currentGrant(completed);
+        if (!live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
+            .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
+        const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
+        if (options?.agent !== 'codex' || (workspace.execution.mode !== 'legacy' && options.permissionMode !== 'read-only')) return false;
+        verifyWorkspace(workspace);
+        if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
+        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id };
+    }
     private async observeTask(t: QueueTask, run: (t: QueueTask, command: Record<string, unknown>) => Promise<any>): Promise<Observation> {
         let cursor = 0, sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
         let startedAt = t.startedAt, endedAt = t.endedAt;
@@ -463,17 +496,20 @@ export class ScopedWorker {
         const asserted = await authorize();
         const remoteRef = job.command.method === 'projects.remote-ref';
         const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
+        const historyOnly = !internal && ['sessions.status', 'sessions.logs', 'sessions.result', 'requests.get'].includes(method);
         // Reuse a snapshot within one read, then revalidate before returning it.
         // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
-        const check = async (fresh = false) => {
+        const check = async (fresh = false, verifyPaths = !historyOnly) => {
             const live = fresh ? await authorize() : asserted;
             if (live.id !== job.grantID || live.id !== asserted.id || canonicalBody(live) !== canonicalBody(asserted)
                 || live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
                 || live.workerFingerprint !== hash(this.registration.publicKey)) throw new ApiError('GRANT_REVOKED', 403);
             const projects = checkBoundProjects(live, this.registration, this.now());
             if (!live.methods.includes(method) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
-            if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
-            if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+            if (verifyPaths) {
+                if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+                if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+            }
             return { live, projects };
         };
         const { live, projects } = await check();
@@ -549,12 +585,17 @@ export class ScopedWorker {
             rpc: async (m, input) => {
                 await check(['create','withdraw-create','cancel'].includes(String(input.operation))); if (m.id !== live.machineID || (input.directory !== undefined && !permittedDirectory(input.directory))) throw new ApiError('SCOPE_DENIED', 403);
                 const workspace = ['create','withdraw-create'].includes(String(input.operation)) ? workspaces.find(w => w.id === hash(`${live.id}\n${input.requestID}`) && w.cwd === input.directory) : undefined;
-                const call = () => this.transport.rpc(m, { ...input, ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
+                const call = () => {
+                    if (workspace && input.operation === 'create') pinTaskSleepDirectory(this.queue, workspace);
+                    return this.transport.rpc(m, { ...input, ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
                     ...(restrictedExecution(workspace.execution.mode) ? { HAPPY_TASK_RESTRICTION: workspace.execution.mode } : {}),
+                    ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
                     live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
+                };
                 const used = workspace ?? (typeof input.sessionID==='string'?workspaces.find(w => w.sessionID === input.sessionID):undefined);
-                return used && input.operation !== 'withdraw-create' ? withWorkspaceAccess(this.queue,used.id,call,input.operation === 'create') : call();
+                return used && (input.operation === 'create' || input.operation === 'cancel')
+                    ? withWorkspaceAccess(this.queue,used.id,call,input.operation === 'create') : call();
             },
         };
         // Map reconciliation localIds back into the core's stable logical requestID space.
@@ -619,6 +660,8 @@ export class ScopedWorker {
             if (!policy.machines[0].directories.includes(workspace.cwd)) policy.machines[0].directories.push(workspace.cwd);
         }
         for (const w of workspaces.filter(w => typeof command.sessionID === 'string' && w.sessionID === command.sessionID)) {
+            if (historyOnly) continue;
+            if (command.method === 'sessions.send' || launch === 'check') verifyTaskSleepDirectory(this.queue, w);
             if (!w.execution.candidate) verifyWorkspace(w);
             else if (command.method === 'sessions.send') {
                 if (w.testCleanup) throw new ApiError('TEST_CHECKOUT_SETTLED', 409);
@@ -673,12 +716,36 @@ export class ScopedWorker {
                     throw error;
                 }
             }
-            const resumed = await this.transport.resumeSession!(session, {
+            const resume = () => this.transport.resumeSession!(session, {
                 directory, options, afterSeq: preparing.cursor,
-                beforeLaunch: async () => { await check(true); preparingTask(); },
+                beforeLaunch: async parked => {
+                    if (parked && w && options) {
+                        const available = await catalog();
+                        try {
+                            const requested = taskOptionsSchema.parse(w.options ?? {});
+                            const ambient = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            const selected = resolveTaskOptions({
+                                ...requested,
+                                ...(options.model !== ambient.model ? { model: options.model } : {}),
+                                ...(options.effort !== ambient.effort ? { effort: options.effort } : {}),
+                            }, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
+                        } catch { throw new ApiError('OPTION_DENIED', 403); }
+                        if (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w))
+                            throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+                    }
+                    await check(true);
+                    preparingTask();
+                    if (w) {
+                        verifyWorkspace(w);
+                        verifyTaskSleepDirectory(this.queue, w);
+                    }
+                },
                 workspace: w && { id: w.id, temporaryDirectory: w.temporaryDirectory, port: w.port,
                     restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined },
+                grantID: live.id,
             });
+            const resumed = w ? await withWorkspaceAccess(this.queue, w.id, resume, true) : await resume();
             await check(true);
             return reply({ sessionID: resumed });
         }
@@ -695,6 +762,7 @@ export class ScopedWorker {
             if (attempt && live.methods.includes('tasks.create') && preparing && projects.some(p => p.id === preparing.projectID && p.directory === preparing.root)
                 && (interrupted || entry?.method === 'tasks.create' && ['unknown','unavailable'].includes(entry.state) && entry.createAttempt && canonicalBody(entry.createAttempt) === canonicalBody(attempt))) {
                 const id = String(command.requestID);
+                await check(true, true);
                 const fence = await wrapped.rpc(machine, {version: 1, operation: 'withdraw-create', requestID: id, createAttempt: attempt,
                     directory: preparing.cwd, options: preparing.options, ...(attempt.titleDigest ? {withdrawRoot:preparing.root} : {})});
                 if (fence.state === 'withdrawn' && fence.requestID === remoteID(id) && canonicalBody(fence.createAttempt) === canonicalBody(attempt)) {

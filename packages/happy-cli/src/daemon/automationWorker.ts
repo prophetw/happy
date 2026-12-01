@@ -48,5 +48,8 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
         throw error;
     }
     const running = runner.run(controller.signal, 250, options.report);
-    return { stop: async () => { controller.abort(); await running; } };
+    return {
+        confirmTaskIdle: runner.worker.confirmTaskIdle.bind(runner.worker),
+        stop: async () => { controller.abort(); await running; },
+    };
 }

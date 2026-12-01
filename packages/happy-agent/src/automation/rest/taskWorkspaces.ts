@@ -439,13 +439,14 @@ else:
  print('sha256:'+hashlib.sha256(value).hexdigest())
 `;
 
-export async function prepareInspection(workspace: Workspace) {
+export async function prepareInspection(workspace: Workspace, allowCreate = true) {
     if (workspace.execution.mode !== 'inspect') return;
     const destination = join(workspace.cwd, 'source');
     if (existsSync(destination)) {
         if (!lstatSync(destination).isDirectory()) throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE',409);
         return;
     }
+    if (!allowCreate) throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE',409);
     const staging = mkdtempSync(join(workspace.cwd, 'source-'));
     try {
         const baseline = workspace.execution.source === 'baseline';

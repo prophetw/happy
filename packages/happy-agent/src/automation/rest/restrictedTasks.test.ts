@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { TaskQueue } from './taskQueue';
 import { prepareInspection, prepareWorkspace, workspaceResources } from './taskWorkspaces';
+import { pinTaskSleepDirectory, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 
 const roots: string[] = [];
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trim();
@@ -40,6 +41,19 @@ it('isolates text without Git and captures committed and checkout sources withou
     await prepareInspection(checkout);
     expect(readFileSync(join(checkout.cwd,'source','file.txt'),'utf8')).toBe('unstaged');
     expect(git(repo,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '))).toHaveLength(1);
+
+    pinTaskSleepDirectory(queue, checkout);
+    await verifyTaskInspection(queue, checkout, true);
+    expect(verifyTaskSleepDirectory(queue, checkout)).toBe(true);
+    expect(await verifyTaskInspection(queue, checkout)).toBe(true);
+    writeFileSync(join(checkout.cwd,'source','file.txt'),'replaced');
+    await expect(verifyTaskInspection(queue, checkout)).rejects.toMatchObject({ code: 'INSPECTION_SOURCE_UNAVAILABLE' });
+    renameSync(join(checkout.cwd,'source'), join(checkout.cwd,'previous'));
+    await expect(prepareInspection(checkout, false)).rejects.toMatchObject({ code: 'INSPECTION_SOURCE_UNAVAILABLE' });
+    expect(existsSync(join(checkout.cwd,'source'))).toBe(false);
+    renameSync(repo, join(root,'previous-repo'));
+    mkdirSync(repo);
+    expect(() => verifyTaskSleepDirectory(queue, checkout)).toThrow('WORKTREE_BINDING_CHANGED');
 });
 
 

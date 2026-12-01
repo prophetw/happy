@@ -1093,6 +1093,10 @@ export class CodexAppServerClient {
         return thread;
     }
 
+    get transportPID(): number | undefined {
+        return this.process?.pid;
+    }
+
     async rollbackThread(opts: {
         threadId: string;
         numTurns: number;

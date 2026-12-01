@@ -9,7 +9,7 @@ export type { ControlClient } from './client';
 export { signedHeaders, happyOwnerVerifier } from './auth';
 export type { Identity, ProofIdentity } from './auth';
 export type { Connection, Registration, WorkerRegistration, ServiceClientRegistration, ServiceTokensConfig } from './schema';
-export { QueueLedgerError } from './schema';
+export { ApiError, QueueLedgerError } from './schema';
 export { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, resolveTaskOptions, filterCatalogForGrant, OptionsDenied } from './options';
 export { codeBuddyOptionsDetailsSchema, policyForCodeBuddyApproval, type CodeBuddyOptionsDetails } from './options';
 export type { LaunchOptionsPolicy, ConnectionOptions, TaskOptions, OptionCatalogEntry, ResolvedTaskOptions } from './options';

@@ -9,11 +9,12 @@ import type { Connection } from './rest/schema';
 import type { ResolvedTaskOptions } from './rest/options';
 
 export type TaskResumeContext = {
+    grantID?: string;
     directory: string;
     afterSeq: number;
     options?: ResolvedTaskOptions;
     workspace?: { id: string; temporaryDirectory: string; port: number; restriction?: 'text' | 'inspect' };
-    beforeLaunch: () => Promise<void>;
+    beforeLaunch: (parked?: boolean) => Promise<void>;
 };
 
 export type MessagePage = { messages: { id: string; seq: number; localId: string | null; content: unknown }[]; hasMore: boolean };

@@ -1,12 +1,14 @@
 import { trimIdent } from '@/utils/trimIdent';
+import type { ApprovalPolicy, SandboxMode } from './codexAppServerTypes';
 
 type ResumeThreadClient = {
     resumeThread: (opts: {
         threadId: string;
         cwd: string;
         mcpServers: Record<string, unknown>;
-        approvalPolicy?: 'never';
-        sandbox?: 'read-only';
+        approvalPolicy?: ApprovalPolicy;
+        sandbox?: SandboxMode;
+        model?: string;
     }) => Promise<{ threadId: string; model: string }>;
 };
 
@@ -34,13 +36,14 @@ export async function resumeExistingThread(opts: {
     announce?: boolean;
     publishMetadata?: boolean;
     restricted?: boolean;
+    launchPolicy?: { approvalPolicy: ApprovalPolicy; sandbox: SandboxMode; model?: string };
 }): Promise<{ threadId: string; model: string }> {
     try {
         const resumedThread = await opts.client.resumeThread({
             threadId: opts.threadId,
             cwd: opts.cwd,
             mcpServers: opts.mcpServers,
-            ...(opts.restricted ? { approvalPolicy: 'never', sandbox: 'read-only' } as const : {}),
+            ...(opts.restricted ? { approvalPolicy: 'never', sandbox: 'read-only' } as const : opts.launchPolicy),
         });
 
         if (resumedThread.threadId !== opts.threadId) {

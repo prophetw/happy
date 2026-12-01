@@ -438,6 +438,11 @@ const persistedCodexSleepSchema = z.object({
   ownerPid: z.number().int().positive(),
   ownerSavedAt: z.number().finite().positive(),
   trigger: z.literal('idle').optional(),
+  task: z.object({
+    workspaceID: z.string().regex(/^[a-f0-9]{64}$/),
+    grantID: z.string().min(1),
+    userID: z.string().min(1),
+  }).strict().optional(),
   phase: z.enum(['sleeping', 'ready', 'dispatching', 'confirmed']),
   dispatchStartedAt: z.number().finite().positive().optional(),
   dispatchPid: z.number().int().positive().optional(),

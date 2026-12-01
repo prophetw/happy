@@ -4,7 +4,7 @@
 
 ## 受理契约
 
-`happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程；并发限制计算活跃交办而非长期存活的空闲 PID。第一版没有 lazy session、立即 steer 或空闲会话自动回收。
+`happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程，项目写额度只计算活跃交办。支持原生恢复的运行器在任务完成后可进入休眠。
 
 新任务指向已归档的会话时，Worker 等待旧进程退出，用原 Happy 会话 ID、原生会话和工作目录执行 resume。原会话重新就绪并解除归档后，Worker 按原 requestID 发送新正文一次。恢复期间可查询到 `session_resuming`。目标无法恢复或进程未确认运行时，回执为 `session_resume_failed` 或 `session_resume_unconfirmed`，且 `executionDispatched=false`。既有失败任务保留原回执。
 
@@ -186,6 +186,14 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 `text` 和 `inspect` 由 Worker、daemon 和执行 CLI 共同约束。两种模式使用同一持久队列和现有并发配置，不创建 Git worktree。Codex 启动为只读、禁止审批，使用独立配置目录；调查只挂载固定的封存来源读取工具。纯文本不挂文件、命令或外部 MCP。当前 checkout 调查从原目录捕获工作文件快照；已提交调查固定创建时的 HEAD。快照只包含普通文本文件，最多 50,000 个文件与 128 MiB，超限时拒绝执行。首 8 KiB 含 NUL 的文件只校验摘要，不复制到调查快照。独立写入、固定提交测试及 main checkout 单独使用已有工作区与调度资源。每个共享服务、端口、数据库需使用与其它作业一致的资源名。
 
 专属 worktree 可声明 `retireAfterIntegration: true`，要求 Workspace Owner 显式提交业务验收。新工作区在项目启用 `allowApply` 且验证 Git 集成、原任务及占用后永久回收。旧登记仍按原归档策略处理。[工作区管理与回执](dots-workspace-management.md)
+
+### 派发会话休眠与续办
+
+Linux Worker 新建的 Codex 原目录任务、`inspect` 和 `text` 复用 `HAPPY_CODEX_IDLE_SLEEP_MS`。默认空闲 30 分钟，设为 `0` 关闭自动休眠。Worker 要求本轮的完成回执、输入序号和运行器 PID 匹配，并且当前会话没有待派发或未结算的交办。运行器核对已持久化的 Relay 输出和原生线程，检查审批、输入、工具、后台终端和子代理状态，再正常退出。
+
+同一 grant 通过 `happy_send` 续办时，Worker 重新核对账号、项目、执行器、启动选项和原目录身份。调查任务还需验证原快照。检查点用于恢复同一个 Happy 会话及 Codex 线程，队列在恢复后按原 requestID 送达。原目录被替换或原快照已失效时拒绝续办。历史、回执和结果查询保留原授权检查，读取期间不会唤醒会话。休眠会话不占项目写名额。
+
+候选、交接、集成和专属 worktree 继续由各自的工作区流程处理。缺少原始目录凭据的旧运行器继续使用原有行为。Claude 和 CodeBuddy 目前缺少用于派发休眠的完整原生空闲及输出交接证据，仍按已有方式运行。
 
 更新 Worker 队列写入后，旧版严格读取器不能识别新增模式和计时字段。正式升级及回退仍需另行验收兼容产物。没有计划的旧工作区继续使用原 Owner 流程。
 

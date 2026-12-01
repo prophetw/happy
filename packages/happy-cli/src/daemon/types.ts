@@ -42,4 +42,6 @@ export interface TrackedSession {
   message?: string;
   /** tmux session identifier (format: session:window) */
   tmuxSessionId?: string;
+  /** Workspace supplied by the daemon's automation create or resume. */
+  taskWorkspaceID?: string;
 }
