@@ -20,6 +20,8 @@ function session(options: {
     path?: string;
     homeDir?: string;
     happyTask?: { originPath: string; displayTitle: string; taskId?: string };
+    happyTaskRestriction?: 'inspect' | 'text';
+    permissionMode?: string;
     summary?: string;
 }): Session {
     const active = options.active ?? true;
@@ -42,6 +44,8 @@ function session(options: {
                 origin: { path: options.happyTask.originPath },
                 displayTitle: options.happyTask.displayTitle,
             } } : {}),
+            ...(options.happyTaskRestriction ? { happyTaskRestriction: options.happyTaskRestriction } : {}),
+            ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
             ...(options.summary ? { summary: { text: options.summary, updatedAt: 1 } } : {}),
             ...(options.projectId === undefined ? {} : {
                 project: { id: options.projectId, kind: 'regular', name: options.projectName ?? 'Repo' },
@@ -146,6 +150,63 @@ describe('buildProjectGroups', () => {
     });
 });
 describe('buildPathProjectGroups', () => {
+    const machineDirectory = `/home/dev/.local/state/happy-control/machines/${'a'.repeat(64)}`;
+    const originPath = '/projects/happy';
+
+    it('puts independent titled inspections and a historical commit snapshot under their project', () => {
+        const groups = buildPathProjectGroups([
+            ...[
+                { id: 'baseline', title: '基线调查', taskId: 'b'.repeat(64), restriction: 'inspect' as const },
+                { id: 'checkout', title: '现有目录调查', taskId: 'c'.repeat(64), restriction: 'inspect' as const },
+                { id: 'commit', title: '历史提交调查', taskId: 'd'.repeat(64), restriction: undefined },
+            ].map(({ id, title, taskId, restriction }) => session({
+                id, path: `${machineDirectory}/temporary/${taskId}`,
+                happyTask: { originPath, taskId, displayTitle: title },
+                happyTaskRestriction: restriction,
+            })),
+            session({ id: 'root', path: originPath }),
+        ], toRow, isActive, 'happy');
+
+        expect(groups).toHaveLength(1);
+        expect(groups[0]).toMatchObject({
+            name: 'happy',
+            sessionCount: 4,
+            workspaces: [{
+                id: '', name: null, sessions: ['baseline', 'checkout', 'commit', 'root'].map(id => ({ id })),
+            }],
+        });
+    });
+
+    it('preserves real worktrees for read-only candidates, including external checkouts', () => {
+        const detached = `${machineDirectory}/worktrees/${'e'.repeat(64)}`;
+        const external = `/vol/reviews/temporary/${'f'.repeat(64)}`;
+        const groups = buildPathProjectGroups([
+            session({
+                id: 'detached', path: detached, permissionMode: 'read-only',
+                happyTask: { originPath, taskId: 'e'.repeat(64), displayTitle: 'Detached test' },
+            }),
+            session({
+                id: 'external', path: external, permissionMode: 'read-only',
+                happyTask: { originPath, taskId: 'f'.repeat(64), displayTitle: 'Existing checkout' },
+            }),
+        ], toRow, isActive, 'happy');
+
+        expect(groups).toHaveLength(1);
+        expect(groups[0].workspaces.map(workspace => workspace.id)).toEqual([detached, external]);
+    });
+
+    it('requires the managed temporary directory to belong to the task', () => {
+        const path = `${machineDirectory}/temporary/${'b'.repeat(64)}`;
+        const groups = buildPathProjectGroups([
+            session({
+                id: 'unbound', path, permissionMode: 'read-only',
+                happyTask: { originPath, taskId: 'c'.repeat(64), displayTitle: 'Other checkout' },
+            }),
+        ], toRow, isActive, 'happy');
+
+        expect(groups[0].workspaces.map(workspace => workspace.id)).toEqual([path]);
+    });
+
     it('groups Happy sessions by machine and working directory', () => {
         const groups = buildPathProjectGroups([
             session({ id: 'a', machineId: 'machine-1', path: '/projects/happy' }),

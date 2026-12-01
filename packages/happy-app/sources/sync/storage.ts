@@ -6,7 +6,7 @@ import { useDeepEqual } from './storeSelectors';
 import { Session, Machine, GitStatus, SessionAgentModesPatch, SessionComposerPatch } from "./storageTypes";
 import type { GitStatusFiles } from "./gitStatusFiles";
 import type { ProjectFilesList } from "./projectFiles";
-import { buildPathProjectGroups, buildProjectGroups, isProjectSession, type ProjectGroupData } from "./projectGroups";
+import { buildPathProjectGroups, buildProjectGroups, isProjectSession, isReadOnlyInvestigation, type ProjectGroupData } from "./projectGroups";
 import { buildTestloopDotsListItem, testloopDotsKind } from './testloopDotsList';
 import { isSessionArchived, isSleepingCodexSession } from './sessionArchive';
 import {
@@ -162,6 +162,7 @@ export interface SessionRowData {
     path: string | null;
     /** Original project directory for a Happy Control task; actual cwd remains in path. */
     originPath?: string | null;
+    readOnlyInvestigation?: boolean;
     homeDir: string | null;
     completedTodosCount: number;
     totalTodosCount: number;
@@ -207,12 +208,15 @@ function buildSessionRowData(
     const projectAvatar = isHappyAgentSession(session) ? linkedProject?.avatar : null;
     const avatar = resolveSessionAvatar(session, projects);
     const dotsKind = testloopDotsKind(session);
+    const readOnlyInvestigation = isReadOnlyInvestigation(session.metadata);
+    const name = getSessionName(session);
     return {
         ...(dotsKind ? { testloopDotsKind: dotsKind } : {}),
+        ...(readOnlyInvestigation ? { readOnlyInvestigation } : {}),
         id: session.id,
         botId: session.metadata?.bot?.id ?? null,
         botUsername: session.metadata?.bot?.username ?? null,
-        name: getSessionName(session),
+        name: readOnlyInvestigation ? `${t('workspaces.readOnlyInvestigation')} · ${name}` : name,
         subtitle: getSessionSubtitle(session),
         avatarId: getSessionAvatarId(session),
         flavor: session.metadata?.flavor ?? null,
@@ -407,8 +411,8 @@ function buildSessionListViewData(
         if (session.metadata?.isSideChat) {
             return;
         }
-        // The archive is a flat chronological tail, not part of any project.
-        if (isSessionArchived(session, archivingSessionIds)) {
+        // Investigation history stays in its project when the archive is shown.
+        if (isSessionArchived(session, archivingSessionIds) && !isReadOnlyInvestigation(session.metadata)) {
             archivedSessions.push(session);
             return;
         }

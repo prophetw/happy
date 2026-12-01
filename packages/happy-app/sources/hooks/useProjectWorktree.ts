@@ -26,6 +26,7 @@ const NONE = { found: false, projectName: '', workspaceName: null, tabCount: 0 }
  */
 export function useProjectWorktreeSummary(sessionId: string): ProjectWorktreeSummary | null {
     const enabled = useSetting('sessionListGrouping') === 'project';
+    const hideArchived = useSetting('hideInactiveSessions');
     // A chat being opened is a tab the strip already draws, and a chat whose
     // session has just arrived is only one tab even while it is briefly both.
     // The count is resolved the same way the strip is, or the header contradicts
@@ -33,7 +34,7 @@ export function useProjectWorktreeSummary(sessionId: string): ProjectWorktreeSum
     const pendingRecords = usePendingChatRecords();
     const summary = storage(useShallow((state) => {
         if (!enabled) return NONE;
-        const found = locateProjectWorkspace(state.sessionListViewData, sessionId);
+        const found = locateProjectWorkspace(state.sessionListViewData, sessionId, hideArchived);
         if (!found) return NONE;
         const sessions = found.workspace.sessions;
         const resolved = resolveWorktreeTabs({
@@ -75,7 +76,7 @@ export function useWorktreeTabSuccessor(sessionId: string): string | null {
     const enabled = useSetting('sessionListGrouping') === 'project';
     return storage((state) => {
         if (!enabled) return null;
-        const found = locateProjectWorkspace(state.sessionListViewData, sessionId);
+        const found = locateProjectWorkspace(state.sessionListViewData, sessionId, state.settings.hideInactiveSessions);
         if (!found) return null;
         return neighbouringTabId(tabOrder(found.workspace.sessions), sessionId);
     });

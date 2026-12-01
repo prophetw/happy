@@ -29,6 +29,19 @@ export function isProjectSession(session: Session): boolean {
     return !!session.metadata?.project?.id;
 }
 
+/** Happy Control puts inspections and commit snapshots in the task's own
+ * temporary directory. This binding also identifies older records that
+ * lack a restriction or permission mode in their session metadata. */
+export function isReadOnlyInvestigation(metadata: Session['metadata']): boolean {
+    const task = metadata?.happyTask;
+    const path = metadata?.path?.trim().replace(/\/+$/, '');
+    if (!task || !path || metadata?.workspace || metadata?.happyTaskRestriction === 'text'
+        || path === task.origin.path.replace(/\/+$/, '')) return false;
+
+    const temporaryTaskId = path.match(/^\/(?:[^/]+\/)*\.local\/state\/happy-control\/machines\/[a-f0-9]{64}\/temporary\/([a-f0-9]{64})$/)?.[1];
+    return temporaryTaskId === task.taskId;
+}
+
 /**
  * Groups sessions without a native project identity by machine and repository
  * path. Happy-created worktree paths are nested under their main checkout,
@@ -51,9 +64,11 @@ export function buildPathProjectGroups(
         const sessionPath = session.metadata?.path?.trim() || '';
         const happyTask = session.metadata?.happyTask;
         const taskOrigin = sessionPath && happyTask ? happyTask.origin.path : null;
-        const worktree = taskOrigin ? taskOrigin !== sessionPath : isWorktreePath(sessionPath);
+        const worktree = taskOrigin
+            ? taskOrigin !== sessionPath && !isReadOnlyInvestigation(session.metadata)
+            : isWorktreePath(sessionPath);
         const projectPath = taskOrigin ?? (worktree ? getRepoPath(sessionPath) : sessionPath);
-        const workspaceId = taskOrigin ? (worktree ? sessionPath : '') : worktree ? sessionPath : '';
+        const workspaceId = worktree ? sessionPath : '';
         const workspaceName = taskOrigin
             ? worktree ? session.metadata?.summary?.text ?? happyTask?.displayTitle ?? pathProjectName(sessionPath, session.metadata?.homeDir) : null
             : worktree ? getWorktreeName(sessionPath) : null;

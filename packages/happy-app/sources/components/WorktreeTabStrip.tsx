@@ -6,7 +6,7 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Text } from '@/components/StyledText';
 import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
-import { storage, useSessionListViewData, type SessionRowData } from '@/sync/storage';
+import { storage, useSessionListViewData, useSetting, type SessionRowData } from '@/sync/storage';
 import {
     openPendingChat,
     usePendingChat,
@@ -94,13 +94,14 @@ export const WorktreeTabStrip = React.memo(({ sessionId }: { sessionId: string }
     const isTablet = useIsTablet();
     const glassEnabled = !isTablet && Platform.OS === 'ios' && !isRunningOnMac();
     const data = useSessionListViewData();
+    const hideArchived = useSetting('hideInactiveSessions');
     // A chat that has not started yet stands in for itself in the route, and
     // belongs to the checkout of the chat it was opened beside. One chat is one
     // chip throughout: `resolveWorktreeTabs` settles which of the stand-in and
     // the arriving session is drawn while both briefly exist.
     const pending = usePendingChat(sessionId);
     const anchorId = pending?.anchorSessionId ?? sessionId;
-    const worktree = React.useMemo(() => findProjectWorktree(data, anchorId), [data, anchorId]);
+    const worktree = React.useMemo(() => findProjectWorktree(data, anchorId, hideArchived), [data, anchorId, hideArchived]);
     const tabIds = React.useMemo(() => worktree?.tabs.map((tab) => tab.id) ?? [], [worktree]);
     const pendingChats = usePendingChatsBeside(tabIds);
     const resolved = React.useMemo(() => resolveWorktreeTabs({
@@ -171,7 +172,8 @@ export const WorktreeTabStrip = React.memo(({ sessionId }: { sessionId: string }
      */
     const handleArchiving = React.useCallback((archivedId: string, neighbourId: string | null) => {
         if (archivedId !== selectedId) return;
-        if (neighbourId && locateProjectWorkspace(storage.getState().sessionListViewData, neighbourId)) {
+        const state = storage.getState();
+        if (neighbourId && locateProjectWorkspace(state.sessionListViewData, neighbourId, state.settings.hideInactiveSessions)) {
             router.setParams({ id: neighbourId });
             return;
         }

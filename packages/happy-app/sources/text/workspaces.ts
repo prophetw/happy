@@ -1,4 +1,5 @@
 export const workspacesEn = {
+    readOnlyInvestigation: 'Read-only investigation',
     reclaimProject:'Reclamation available under project policy',
     reclaimWaiting:'Waiting to reclaim · continues automatically',
     reclaimAttention:'Needs attention · workspace kept',
@@ -161,6 +162,7 @@ export const workspacesEn = {
     },
 };
 export const workspacesZh = {
+    readOnlyInvestigation: '只读调查',
     reclaimProject:'按项目授权回收',
     reclaimWaiting:'等待回收（条件满足后自动继续）',
     reclaimAttention:'需要处理（工作区已保留）',

@@ -436,6 +436,9 @@ const ProjectRow = React.memo(({ project }: {
     const pressHandlers = useSessionPressHandlers(session?.id ?? '');
     const changes = useGitChanges(session);
     const showsTree = project.worktreeCount > 0;
+    const title = session?.readOnlyInvestigation
+        ? `${project.name} · ${t('workspaces.readOnlyInvestigation')}`
+        : project.name;
     // A project whose own checkout has no chat still has worktrees that name
     // its machine, and — for Happy Agent — the project itself, so the card can
     // grow another workspace without a chat of its own to ask from.
@@ -491,7 +494,7 @@ const ProjectRow = React.memo(({ project }: {
             {...(session ? pressHandlers : {})}
             {...menuHandlers}
             accessibilityRole="button"
-            accessibilityLabel={project.name}
+            accessibilityLabel={title}
             style={[styles.projectRow, canCreateWorkspace && { paddingRight: ROW_PADDING_X + 38 }]}
         >
             <View style={styles.avatarLane}>
@@ -507,7 +510,7 @@ const ProjectRow = React.memo(({ project }: {
                 {/* Drops the tree line from the avatar to the first worktree. */}
                 {showsTree && <View style={styles.projectTreeStem} />}
             </View>
-            <RowName text={project.name} working={project.working} style={styles.projectNameText} />
+            <RowName text={title} working={project.working} style={styles.projectNameText} />
             <View style={styles.trailing}>
                 {project.blocked ? (
                     <StatusDot color="#FF9500" isPulsing size={7} />
@@ -671,6 +674,7 @@ function sameDrawnSession(a: SessionRowData, b: SessionRowData): boolean {
         && a.machineId === b.machineId
         && a.path === b.path
         && a.originPath === b.originPath
+        && a.readOnlyInvestigation === b.readOnlyInvestigation
         && a.projectId === b.projectId
         && a.gitBranch === b.gitBranch
         && a.gitChangedFiles === b.gitChangedFiles

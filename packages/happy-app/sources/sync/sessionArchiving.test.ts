@@ -136,3 +136,27 @@ describe('sleeping Codex in the default session list', () => {
         expect(archived()).toContain('sleeping');
     });
 });
+
+it('keeps archived investigation history under its project with the archive flag intact', () => {
+    const taskId = 'b'.repeat(64);
+    const investigation = MetadataSchema.parse({
+        host: 'host',
+        flavor: 'codex',
+        path: `/home/dev/.local/state/happy-control/machines/${'a'.repeat(64)}/temporary/${taskId}`,
+        happyTask: { schemaVersion: 1, taskId, origin: { path: '/work/happy' }, displayTitle: 'Historical review' },
+    });
+    storage.getState().applySessions([
+        session('review', { active: false, metadata: investigation }),
+    ]);
+
+    const project = rows().find(item => item.type === 'project' && item.source === 'happy');
+    expect(project?.type === 'project' && project.project).toMatchObject({
+        name: 'happy',
+        activeCount: 0,
+        workspaces: [{
+            id: '',
+            sessions: [{ id: 'review', archived: true, readOnlyInvestigation: true }],
+        }],
+    });
+    expect(archived()).not.toContain('review');
+});

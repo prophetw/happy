@@ -103,7 +103,7 @@ const WorkspaceSection = React.memo(({ project, workspace, selectedSessionId }: 
     // `setMachineId` clears the path and worktree, so the order matters.
     const handleNewSession = React.useCallback(() => {
         const draft = useNewSessionDraft.getState();
-        const sessionPath = firstSession?.path ?? '';
+        const sessionPath = (firstSession?.readOnlyInvestigation ? firstSession.originPath : firstSession?.path) ?? '';
         const worktree = isWorktreePath(sessionPath);
         const repoPath = worktree ? getRepoPath(sessionPath) : sessionPath;
 

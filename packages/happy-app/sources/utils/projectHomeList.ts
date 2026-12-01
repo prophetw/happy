@@ -456,8 +456,9 @@ export function buildProjectHomeRows({
 export function findProjectWorktree(
     data: readonly SessionListViewItem[] | null,
     sessionId: string,
+    hideArchived = false,
 ): ProjectWorktree | null {
-    const found = locateProjectWorkspace(data, sessionId);
+    const found = locateProjectWorkspace(data, sessionId, hideArchived);
     return found ? toWorktree(found.project, found.workspace) : null;
 }
 
@@ -468,13 +469,17 @@ export function findProjectWorktree(
 export function locateProjectWorkspace(
     data: readonly SessionListViewItem[] | null,
     sessionId: string,
+    hideArchived = false,
 ): { project: ProjectGroupData; workspace: ProjectWorkspaceGroup } | null {
     if (!data) return null;
     for (const item of data) {
         if (item.type !== 'project') continue;
         for (const workspace of item.project.workspaces) {
-            if (workspace.sessions.some((session) => session.id === sessionId)) {
-                return { project: item.project, workspace };
+            if (workspace.sessions.some((session) => session.id === sessionId && (!hideArchived || !session.archived))) {
+                const visibleWorkspace = hideArchived
+                    ? { ...workspace, sessions: workspace.sessions.filter((session) => !session.archived) }
+                    : workspace;
+                return { project: item.project, workspace: visibleWorkspace };
             }
         }
     }
