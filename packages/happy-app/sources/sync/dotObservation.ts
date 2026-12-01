@@ -32,7 +32,7 @@ export const ObservationOverviewSchema = base.extend({ action: z.literal('overvi
 const event = z.object({ sequence: z.number().int().positive(), id: z.string(), at: time,
     kind: z.enum(['dot', 'turn', 'run', 'memory', 'memory-proposal', 'delivery']), entityId: z.string(), status: z.string(), previousStatus: z.string().nullable(),
     reason: z.string().nullable(), workId: id.nullable(), turnId: id.nullable(), keyDigest: hash.nullable(), label: z.string().nullable(),
-    identity: identity.optional(), previousIdentity: identity.optional() });
+    identity: identity.optional(), previousIdentity: identity.optional(), dismissedAt: time.optional() });
 export const ObservationActivitySchema = base.extend({ action: z.literal('activity'), summary, page: page(event) });
 export const ObservationMemoriesSchema = base.extend({ action: z.literal('memories'), scope: memoryScope, summary, page: page(z.object({
     keyDigest: hash, key: z.string().nullable(), revision: z.number(), status: memoryStatus, kind: z.string().optional(),
@@ -68,7 +68,7 @@ export const ObservationMemoryUsageSchema = base.extend({ action: z.literal('mem
     page: page(turnSummary.extend({ memoryRevision: z.number() })) });
 export const ObservationWorkSchema = base.extend({ action: z.literal('work'), work: z.object({ id, title: z.string(), instruction: z.string(),
     timing: workTiming.optional(), waitingSince: z.number().optional(), queueReason: z.string().optional(), recovery: z.string().nullable().optional(),
-    status: z.string(), statusLabel: z.string().min(1).max(80).optional(), needsReview: z.boolean(), goalPhase: z.string().nullable(), businessVerification: z.string(),
+    status: z.string(), statusLabel: z.string().min(1).max(80).optional(), dismissedAt: time.optional(), cancelPending: z.boolean().optional(), needsReview: z.boolean(), goalPhase: z.string().nullable(), businessVerification: z.string(),
     executionSessionId: z.string().nullable(), executionOutcome: z.string().nullable(), reason: z.string().nullable(), result: text,
     steps: z.array(z.object({ id: z.string(), title: z.string(), status: z.string() })), startedAt: time.nullable(), finishedAt: time.nullable(),
 }), page: page(event) });

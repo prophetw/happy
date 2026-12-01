@@ -83,6 +83,24 @@ describe('durable machine queue with actual Git worktrees and session processes'
         await f.call('sessions.cancel',{sessionID:a.sessionID,requestID:'cancel-running',sendRequestID:'one'});expect(f.state('one')).toBe('canceling');
         await until(async()=>{await f.tick();return f.state('one')==='cancelled';});
     });
+    it('guards queued-only cancellation atomically from a same-session turn that already dispatched', async () => {
+        const f = setup(), session = await f.create('queued-only');
+        await f.send(session.sessionID, 'first');
+        await f.tick();
+        await f.send(session.sessionID, 'second');
+        const cancel = { sessionID: session.sessionID, requestID: 'panel-cancel', sendRequestID: 'second', queuedOnly: true };
+        const [a, b] = await Promise.all([f.call('sessions.cancel', cancel), f.call('sessions.cancel', cancel)]);
+        expect(a.data.executionState).toBe('cancelled');
+        expect(b.data.executionState).toBe('cancelled');
+        await expect(f.call('sessions.cancel', { ...cancel, requestID: 'wrong-phase', sendRequestID: 'first' }))
+            .rejects.toThrow('TASK_NO_LONGER_QUEUED');
+        await expect(f.call('sessions.cancel', { ...cancel, requestID: 'no-target', sendRequestID: undefined }))
+            .rejects.toThrow();
+        const original = await f.call('requests.get', {requestID: 'second'});
+        expect(original.data).toMatchObject({sessionID: session.sessionID, requestID: 'second', executionState: 'cancelled'});
+        expect(f.state('first')).toBe('running');
+        expect(f.messages(session.sessionID).filter(m => m.localId)).toHaveLength(1);
+    });
     it('rechecks revoked grants before running, retains dirty/failed worktrees, and validates concurrency',async()=>{
         const f=setup(),a=await f.create('a');await f.send(a.sessionID,'one');const g=JSON.parse(readFileSync(join(f.root,'grants.json'),'utf8'));g['grant-a'].state='revoked';writeFileSync(join(f.root,'grants.json'),JSON.stringify(g));
         await f.tick();expect(f.state('one')).toBe('failed');expect(f.messages(a.sessionID)).toHaveLength(0);

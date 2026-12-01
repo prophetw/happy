@@ -38,6 +38,7 @@ vi.mock('@/sync/testloopDotsNavigation', () => ({ createTestloopDotsNavigationGu
 }) }));
 vi.mock('./DotsConnectionsPanel', () => ({ DotsConnectionsPanel: () => null }));
 vi.mock('./DotsWorkspacesPanel', () => ({ DotsWorkspacesPanel: () => null }));
+vi.mock('./DotRestartControl', () => ({ DotRestartControl: () => null }));
 vi.mock('@/components/NativeOptionsPicker', () => ({
     NativeOptionsPicker: (props: any) => React.createElement('NativeOptionsPicker', props, props.children),
 }));

@@ -2,7 +2,7 @@ import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), submit: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
+const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true }));
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
@@ -51,7 +51,7 @@ vi.mock('./DotRecoveryNotice', () => ({ DotRecoveryNotice: () => null }));
 vi.mock('./DotObservationPanel', async () => {
     const module = await import('react'); return { DotObservationPanel: (props: any) => module.createElement('ObservationPanel', props) };
 });
-vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit,
+vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork,
     projection: { snapshot: { dots: [{ id: '22222222-2222-4222-8222-222222222222', sessionId: 'dot-session' }] }, details: { '22222222-2222-4222-8222-222222222222': { asOf: '2026-11-05T00:00:00Z',
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
     ...(mocks.data ?? {}),
@@ -82,6 +82,7 @@ beforeEach(() => {
     } }; });
     mocks.confirm.mockReset();
     mocks.submit.mockReset();
+    mocks.actOnWork.mockReset();
     mocks.navigate.mockReset();
 });
 const panelControl = (renderer: ReturnType<typeof create>, label: string) => renderer.root.findAllByType('Pressable').find((node: any) =>
@@ -553,10 +554,10 @@ it('ignores a delayed save receipt after switching Dot and rejects the old save 
     await act(async () => f.renderer.unmount());
 });
 
-it('shows queue/resource/location state and routes targeted cancellation through the existing user composer',async()=>{
+it('shows queue/resource/location state and cancels by the original send without writing a conversation message',async()=>{
     const task={id:'11111111-1111-4111-8111-111111111111',title:'隔离代码任务',kind:'delegate',status:'queued',needsReview:false,projectID:'project',goalPhase:null,
         instruction:'写入独立文件',runId:null,reason:null,nextWakeAt:null,finishedAt:null,executionSessionId:'actual-session',executionOutcome:null,businessVerification:'unverified',steps:[],result:null,resultTruncated:false,
-        queueReason:'execution_slot',canCancel:true,execution:{mode:'worktree',directory:'/fixture/worktrees/task-a',branch:'dot-task/task-a',projectID:'project'}};
+        queueReason:'execution_slot',canCancelQueued:true,cancelPending:false,sendRequestID:'original-send',execution:{mode:'worktree',directory:'/fixture/worktrees/task-a',branch:'dot-task/task-a',projectID:'project'}};
     const snapshot={dots:[{id:'22222222-2222-4222-8222-222222222222',sessionId:'dot-session'}]},detail={dotId:'22222222-2222-4222-8222-222222222222',taskTotal:1,tasks:[task],memory:null};
     mocks.data={projection:{snapshot,details:{'22222222-2222-4222-8222-222222222222':{asOf:'2026-11-09T00:00:00Z',data:detail}}}};
     let request:any,renderer!:ReturnType<typeof create>;
@@ -574,11 +575,18 @@ it('shows queue/resource/location state and routes targeted cancellation through
         await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));
         expect(text()).toContain(label);
     }
-    const cancel=renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityLabel==='在对话中取消此工作')!;expect(cancel).toBeDefined();await act(async()=>cancel.props.onPress());
-    expect(request.text).toContain(task.id);expect(request.text).toContain('只取消这一交办');expect(mocks.submit).not.toHaveBeenCalled();
+    mocks.confirm.mockResolvedValueOnce(true);
+    mocks.actOnWork.mockResolvedValueOnce('pending');
+    const cancel = panelControl(renderer, '取消任务')!;
+    await act(async () => { cancel.props.onPress(); cancel.props.onPress(); });
+    expect(mocks.actOnWork).toHaveBeenCalledExactlyOnceWith({ operation: 'cancel', dotId: snapshot.dots[0].id,
+        dotSessionId: 'dot-session', taskId: task.id, sendRequestID: 'original-send' });
+    expect(text()).toContain('尚未确认取消');
+    expect(request).toBeNull();
+    expect(mocks.submit).not.toHaveBeenCalled();
     task.status='waiting-resource';task.queueReason='session_turn';await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));await act(async()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityRole==='tab'&&node.findByType('Text').props.children==='工作').props.onPress());await act(async()=>open().props.onPress());expect(text()).toContain('等待执行资源');expect(text()).toContain('等待同会话前一交办结束');
     task.status='running';task.queueReason='';await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));await act(async()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityRole==='tab'&&node.findByType('Text').props.children==='工作').props.onPress());await act(async()=>open().props.onPress());expect(text()).toContain('执行中');
-    task.status='canceled';task.canCancel=false;await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));expect(text()).toContain('已取消');expect(renderer.root.findAllByType('Pressable').some((node:any)=>node.props.accessibilityLabel==='在对话中取消此工作')).toBe(false);
+    task.status='canceled';task.canCancelQueued=false;await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));expect(text()).toContain('已取消');expect(renderer.root.findAllByType('Pressable').some((node:any)=>node.props.accessibilityLabel==='取消任务')).toBe(false);
     await act(async()=>renderer.unmount());
 });
 

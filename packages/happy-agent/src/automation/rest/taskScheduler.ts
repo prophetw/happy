@@ -164,8 +164,9 @@ export class TaskScheduler {
         if (observed.length) await Promise.all(this.dispatch());
     }
     async drain() { await Promise.allSettled(this.work.values()); }
-    async cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string) {
-        const tasks = this.queue.cancel(grantID, sessionID, mutationID, requestID);
+    async cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
+        const tasks = this.queue.cancel(grantID, sessionID, mutationID, requestID, queuedOnly);
+        if (queuedOnly) return tasks;
         for (const task of tasks.filter(t => t.state === 'canceling')) { try { await this.executor.stop(task); } catch { /* Keep intent and locks until independent exit evidence. */ } }
         return tasks;
     }

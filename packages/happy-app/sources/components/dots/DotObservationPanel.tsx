@@ -197,6 +197,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             </View>
             {title && <Text style={body}>{title}</Text>}
             {event.reason && <Text style={muted}>原因：{testloopWorkQueueReason(event.reason)}</Text>}
+            {event.dismissedAt && <Text style={muted}>已移出待办</Text>}
             {event.previousIdentity && <><Text style={muted}>修改前：{event.previousIdentity.name}</Text><Text selectable style={body}>{event.previousIdentity.instruction}</Text></>}
             {event.identity && <><Text style={muted}>修改后：{event.identity.name}</Text><Text selectable style={body}>{event.identity.instruction}</Text></>}
             {(event.turnId || event.workId || canOpenMemory) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
@@ -460,6 +461,7 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
         </>}
         {result?.action === 'work' && <>
             <Text style={{ ...body, fontWeight: '600', fontSize: 16 }}>{result.work.title} · {testloopWorkStatus(result.work)}</Text>
+            {result.work.dismissedAt && <Text style={muted}>已移出待办</Text>}
             <Text selectable style={body}>{result.work.instruction}</Text>
             {result.work.businessVerification === 'independent_agent_report' && <Text style={muted}>已有独立执行会话提供验收报告</Text>}
             {result.work.reason && <Text style={muted}>原因：{testloopWorkQueueReason(result.work.reason)}</Text>}

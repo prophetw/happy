@@ -373,14 +373,21 @@ export class TaskQueue {
             return { requestID, sessionID: c.sessionID, targeted: !!c.sendRequestID, state: active.length || !c.sendRequestID ? 'cancel_requested' : 'cancelled', executionState: active.length || !c.sendRequestID ? 'canceling' : 'cancelled' };
         });
     }
-    cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string) {
+    cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
         const wake = new Set<string>();
         const cancelled = this.transaction(s => {
-            const fingerprint = hash(canonicalBody({ sessionID, requestID }));
+            if (queuedOnly && !requestID) throw new ApiError('INVALID_REQUEST', 400);
+            const fingerprint = hash(canonicalBody({ sessionID, requestID, ...(queuedOnly ? { queuedOnly } : {}) }));
             const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID);
             if (prior && prior.fingerprint !== fingerprint || s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID) || s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             const tasks = prior ? s.tasks.filter(t => prior.taskIDs.includes(t.id)) : s.tasks.filter(t => t.grantID === grantID && t.sessionID === sessionID && (requestID ? t.requestID === requestID : !terminalTask(t)));
             if (!tasks.length && (prior || requestID || !s.tasks.some(t => t.grantID === grantID && t.sessionID === sessionID))) return [];
+            if (queuedOnly && prior) return tasks;
+            // Check inside the dispatch ledger lock. A stale UI receipt cannot turn
+            // this request into a stop of the entire session or release a held checkout.
+            if (queuedOnly && (tasks.length !== 1 || tasks[0]!.dispatched
+                || !['queued', 'waiting-resource', 'preparing'].includes(tasks[0]!.state)))
+                throw new ApiError('TASK_NO_LONGER_QUEUED', 409);
             if (!prior) s.cancellations.push({ requestID: mutationID, grantID, sessionID, sendRequestID: requestID, fingerprint, taskIDs: tasks.map(t => t.id) });
             for (const t of tasks) {
                 if (terminalTask(t)) {

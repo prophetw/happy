@@ -808,18 +808,19 @@ export class ScopedWorker {
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
         if (!internal && command.method === 'sessions.cancel') {
-            if (Object.keys(command).some(k => !['version','method','sessionID','requestID','sendRequestID'].includes(k))) throw new ApiError('INVALID_REQUEST');
-            cancelSchema.parse({requestID: command.requestID, sendRequestID: command.sendRequestID});
+            if (Object.keys(command).some(k => !['version','method','sessionID','requestID','sendRequestID','queuedOnly'].includes(k))) throw new ApiError('INVALID_REQUEST');
+            const cancel = cancelSchema.parse({ requestID: command.requestID, sendRequestID: command.sendRequestID, queuedOnly: command.queuedOnly });
             const previousCancel=journal.get(String(command.requestID));
             if (previousCancel && !this.queue.cancellation(live.id,String(command.requestID))) {
                 const fingerprint=hash(JSON.stringify({method:'sessions.cancel',sessionID:command.sessionID}));
                 if(previousCancel.method!=='sessions.cancel'||previousCancel.fingerprint!==fingerprint||command.sendRequestID!==undefined) throw new ApiError('REQUEST_ID_CONFLICT',409);
                 return readCore({version:1,method:'requests.get',requestID:command.requestID});
             }
-            const sendRequestID = command.sendRequestID;
+            const { sendRequestID, queuedOnly } = cancel;
             delete command.sendRequestID;
+            delete command.queuedOnly;
             await check(true);
-            const tasks = await this.scheduler.cancel(live.id, String(command.sessionID), String(command.requestID), typeof sendRequestID === 'string' ? sendRequestID : undefined);
+            const tasks = await this.scheduler.cancel(live.id, String(command.sessionID), cancel.requestID, sendRequestID, queuedOnly);
             if (tasks.length && sendRequestID) return reply({ requestID: command.requestID, sessionID: command.sessionID, state: tasks.some(t => t.state === 'canceling') ? 'cancel_requested' : 'cancelled',
                 executionState: tasks.some(t => t.state === 'canceling') ? 'canceling' : 'cancelled' });
             if (sendRequestID) throw new ApiError('NOT_FOUND', 404);

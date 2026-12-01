@@ -7,7 +7,7 @@ import { storage, useRealtimeStatus, useSessionMessages, useSocketStatus } from 
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
 import { readDotDispatchOptions, readDotsWorkspace, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
-import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand,
+import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction, type DotWorkAction,
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
@@ -241,6 +241,26 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         if (ready && active) void refreshDirectory();
     }, [ready, active, refreshDirectory]);
 
+    const actOnWork = async (request: DotWorkAction) => {
+        if (!ready || !active || !validBinding() || detailDotId !== request.dotId) throw new Error('assistant_dot_binding_changed');
+        const epoch = generation.current;
+        const projection = latestProjection.current;
+        if (!projection.snapshot?.ok || !projection.snapshot.dots.some(dot => dot.id === request.dotId && dot.sessionId === request.dotSessionId))
+            throw new Error('assistant_dot_binding_changed');
+        try {
+            return await requestDotWorkAction(sessionId, workspaceId, request);
+        } finally {
+            await inFlightRead.current?.promise;
+            if (mounted.current && epoch === generation.current && validBinding()) await refreshDirectory();
+        }
+    };
+    const waitingForWorkCancel = detailDotId !== undefined && raw.details[detailDotId]?.data.tasks.some(task => task.cancelPending);
+    useFocusEffect(React.useCallback(() => {
+        if (!ready || !active || !waitingForWorkCancel || socketStatus !== 'connected') return;
+        const timer = setInterval(() => void refreshDirectory(), receiptCheckInterval);
+        return () => clearInterval(timer);
+    }, [ready, active, waitingForWorkCancel, socketStatus, refreshDirectory]));
+
     const hasPending = waiting.length > 0;
     useFocusEffect(React.useCallback(() => {
         if (ready && active && socketStatus === 'connected') void checkPending();
@@ -412,6 +432,6 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions,
+        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork,
     };
 }

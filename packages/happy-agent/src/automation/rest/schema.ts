@@ -95,7 +95,9 @@ export const approvalSchema = z.object({ digest: z.string().length(64), challeng
 export const mutationSchema = z.object({ requestID: identifier }).strict();
 export const taskTitleSchema = z.string().trim().min(1).max(200);
 export const createTaskSchema = mutationSchema.extend({ machineID: identifier, projectID: identifier, title: taskTitleSchema.optional(), options: taskOptionsSchema.optional(), execution: executionSchema.optional() }).strict();
-export const cancelSchema = mutationSchema.extend({ sendRequestID: identifier.optional() }).strict();
+export const cancelSchema = mutationSchema.extend({
+    sendRequestID: identifier.optional(), queuedOnly: z.literal(true).optional(),
+}).strict().refine(value => !value.queuedOnly || value.sendRequestID !== undefined);
 export const sendSchema = mutationSchema.extend({ text: z.string().min(1).max(100000) }).strict();
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
 export const workerPollSchema = z.object({ protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional() }).strict();

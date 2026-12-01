@@ -172,7 +172,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
         : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
     const attention = snapshot?.workbench?.dots.flatMap(dot => dot.tasks
-        .filter(task => task.needsReview || ['awaiting_user', 'awaiting_approval', 'blocked', 'failed'].includes(task.status))
+        .filter(task => !task.dismissedAt && (task.needsReview || ['awaiting_user', 'awaiting_approval', 'blocked', 'failed'].includes(task.status)))
         .map(task => ({ ...task, dot: snapshot.dots.find(item => item.id === dot.id)! }))) ?? [];
     const limits = testloopDotsLimitsText(snapshot?.limits);
     const unavailable = snapshot?.workbench?.dots.some(dot => !dot.available);

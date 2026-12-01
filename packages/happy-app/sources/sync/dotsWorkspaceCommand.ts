@@ -132,19 +132,45 @@ function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, 
     return result;
 }
 
+export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
+    { operation: 'dismiss' } | { operation: 'cancel'; sendRequestID: string }
+);
+const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
+    dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(),
+    operation: z.enum(['cancel', 'dismiss']), status: z.enum(['dismissed', 'canceled', 'finished', 'pending']) });
+const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
+    z.object({ ok: z.literal(false), error: z.string() })]);
+
+export async function requestDotWorkAction(sessionId: string, workspaceId: string, action: DotWorkAction) {
+    const result = await dotsCommandRequest(() => apiSocket.sessionRPC(sessionId, 'testloop-dots-command',
+        { schemaVersion: 1, action: 'work-action', workspaceId, ...action }));
+    const envelope = workActionEnvelope.safeParse(result);
+    if (!envelope.success) throw new Error('dots_command_invalid_response');
+    if (!envelope.data.ok) throw new Error(envelope.data.error);
+    const reply = envelope.data.data;
+    if (reply.workspaceId !== workspaceId || reply.dotId !== action.dotId || reply.dotSessionId !== action.dotSessionId
+        || reply.taskId !== action.taskId || reply.operation !== action.operation
+        || (action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || reply.status === 'dismissed'
+            : reply.sendRequestID !== undefined || reply.status !== 'dismissed')) throw new Error('dots_command_invalid_response');
+    return reply.status;
+}
+
 const resultEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: resultSchema }),
     z.object({ ok: z.literal(false), error: z.string().min(1).max(1000) })]);
 
-async function commandRPC(sessionId: string, workspaceId: string, command: DotsWorkspaceCommand, receiptOnly: boolean) {
-    const payload = { schemaVersion: 1, workspaceId, command: checkedCommand(command) };
-    let reply: unknown, timer: ReturnType<typeof setTimeout> | undefined;
+async function dotsCommandRequest(send: () => Promise<unknown>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-        const request = receiptOnly ? apiSocket.sessionRPC(sessionId, 'testloop-dots-read', { ...payload, action: 'receipt' })
-            : apiSocket.sessionRPC(sessionId, 'testloop-dots-command', payload);
-        reply = await Promise.race([request,
+        return await Promise.race([send(),
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 10000); })]);
     } catch { throw new Error('dots_command_transport_unconfirmed'); }
     finally { clearTimeout(timer); }
+}
+
+async function commandRPC(sessionId: string, workspaceId: string, command: DotsWorkspaceCommand, receiptOnly: boolean) {
+    const payload = { schemaVersion: 1, workspaceId, command: checkedCommand(command) };
+    const reply = await dotsCommandRequest(() => receiptOnly ? apiSocket.sessionRPC(sessionId, 'testloop-dots-read', { ...payload, action: 'receipt' })
+        : apiSocket.sessionRPC(sessionId, 'testloop-dots-command', payload));
     const envelope = resultEnvelope.safeParse(reply);
     if (!envelope.success) throw new Error('dots_command_invalid_response');
     if (!envelope.data.ok) throw new Error(envelope.data.error);

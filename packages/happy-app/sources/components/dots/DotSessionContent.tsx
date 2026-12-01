@@ -80,6 +80,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [showDeliveries, setShowDeliveries] = React.useState(false);
     const [showInstruction, setShowInstruction] = React.useState(false);
     const [showTaskDetails, setShowTaskDetails] = React.useState(false);
+    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' };
+    const workActionLock = React.useRef<WorkAction | null>(null);
+    const [workBusy, setWorkBusy] = React.useState<WorkAction | null>(null);
+    const [workFeedback, setWorkFeedback] = React.useState<{ taskId: string; text: string; error?: true; pending?: true } | null>(null);
     const [diagnosticMode, setDiagnosticMode] = React.useState<'activity' | 'basis' | null>(null);
     const [taskId, setTaskId] = React.useState<string | null>(null), [error, setError] = React.useState<string | null>(null);
     const [workspaceAfterDismiss, setWorkspaceAfterDismiss] = React.useState<Href | null>(null);
@@ -118,6 +122,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const view = own ? data.projection?.details[metadata.dotId] : undefined;
     const detail = view?.data.dotId === metadata.dotId ? view.data : undefined;
     const selectedTask = detail?.tasks.find(task => task.id === taskId);
+    const selectedWorkId = React.useRef(selectedTask?.id);
+    selectedWorkId.current = selectedTask?.id;
     const taskMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
     React.useEffect(() => {
         if (workspaceAfterDismiss && !selectedTask) setWorkspaceAfterDismiss(null);
@@ -152,6 +158,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
         setTaskId(null); setShowTools(false); setShowHistory(false); setShowDeliveries(false);
         setShowInstruction(false); setShowTaskDetails(false); setManagingConnections(false);
+        setWorkBusy(null); setWorkFeedback(null);
     }, [memoryBinding]);
     React.useEffect(() => {
         memoryCurrent.current = { binding: memoryBinding, active };
@@ -353,13 +360,56 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         <Text style={body}>⋯</Text>
     </Pressable>;
     type Work = NonNullable<typeof detail>['tasks'][number];
+    const runWorkAction = async (task: Work, operation: WorkAction['operation']) => {
+        if (!active || !own || !data.ready || workActionLock.current?.binding === memoryBinding) return;
+        const sendRequestID = task.sendRequestID;
+        if (operation === 'cancel' ? !sendRequestID || !task.canCancelQueued : !task.canDismiss) return;
+        const attempt = { binding: memoryBinding, taskId: task.id, operation };
+        workActionLock.current = attempt;
+        const current = () => workActionLock.current === attempt && memoryCurrent.current.active && memoryBindingIsCurrent();
+        const cancelling = operation === 'cancel';
+        const title = cancelling ? '取消任务' : '移出待办';
+        try {
+            const confirmed = await GlobalModal.confirm(title, cancelling
+                ? `仅取消「${task.title}」这条尚未派发的任务。同一会话的其他任务会继续。`
+                : `仅将「${task.title}」移出待办。历史、原状态和失败原因会保留。若执行结果仍未确认，此操作只影响展示，不会停止远端执行。`,
+                { confirmText: title, cancelText: '返回' });
+            if (!confirmed || !current() || selectedWorkId.current !== task.id) return;
+            setWorkFeedback(null);
+            setWorkBusy(attempt);
+            const binding = { dotId: metadata.dotId, dotSessionId: session.id, taskId: task.id };
+            const result = await data.actOnWork(operation === 'cancel'
+                ? { ...binding, operation, sendRequestID: sendRequestID! } : { ...binding, operation });
+            if (!current()) return;
+            if (result === 'dismissed') setShowHistory(true);
+            const text = { dismissed: '已移出待办，历史与原原因已保留。', canceled: '已核对原任务的取消回执。',
+                finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。' }[result];
+            setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' ? { pending: true } : {}) });
+        } catch (cause) {
+            if (!current()) return;
+            const error = cause instanceof Error ? cause.message : '';
+            const messages: Record<string, string> = {
+                hosted_task_cancel_no_longer_queued: '任务已离开可取消的队列，请按最新状态处理。',
+                hosted_task_cancel_unavailable: '当前执行端不支持安全的按单取消。',
+                hosted_task_dismissal_unavailable: '任务状态已变化，当前仍需处理，无法移出待办。',
+                assistant_dots_invalid_command: '当前宿主尚未提供按单处置能力。',
+            };
+            setWorkFeedback({ taskId: task.id, error: true,
+                text: messages[error] ?? '暂未确认本次操作，请刷新并核对原任务状态。' });
+        } finally {
+            if (current()) setWorkBusy(null);
+            if (workActionLock.current === attempt) workActionLock.current = null;
+        }
+    };
+    const cancelInFlight = (task: Work) => workBusy?.binding === memoryBinding && workBusy.taskId === task.id && workBusy.operation === 'cancel';
     const sections = { attention: [] as Work[], current: [] as Work[], history: [] as Work[] };
     for (const task of detail?.tasks ?? []) {
         const execution = task.execution;
         const workspaceAttention = execution?.mode === 'worktree' && execution.workspaceState !== 'retired' && execution.reclaimState !== 'released'
             && (execution.reclaimState === 'attention' || execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN');
         // Hosted completion also sets needsReview; only the legacy reason represents a specific pending review.
-        if (workNeedingAttention.has(task.status) || workspaceAttention || task.reason === 'execution_completed_needs_review') sections.attention.push(task);
+        if (task.dismissedAt) sections.history.push(task);
+        else if (workNeedingAttention.has(task.status) || workspaceAttention || task.reason === 'execution_completed_needs_review') sections.attention.push(task);
         else if (finishedWork.has(task.status)) sections.history.push(task);
         else sections.current.push(task);
     }
@@ -371,7 +421,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 ? panelColors.progress : undefined;
         const titleStyle = section === 'history' ? { color: panelColors.secondary } : foreground ? { fontWeight: '600' as const } : undefined;
         const workspace = taskWorkspaceSummary(task.execution);
-        const status = testloopWorkStatus(task);
+        const status = cancelInFlight(task) ? '取消中' : testloopWorkStatus(task);
         const reason = task.queueReason || task.reason;
         const explanation = reason && testloopWorkQueueReason(reason);
         const readableReason = explanation && (explanation !== reason || !/^[a-z\d_-]{2,}$/i.test(explanation)) ? explanation : null;
@@ -388,6 +438,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
             </Text>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
+            {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
             {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
         </Pressable>;
     };
@@ -517,7 +568,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {observationPanel(diagnosticMode)}
         </>)}
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { setTaskId(null); setWorkspaceAfterDismiss(null); }, <>
-            <Text style={body}>{testloopWorkStatus(selectedTask)}</Text>
+            <Text accessibilityLiveRegion="polite" style={body}>{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
             {active && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
@@ -528,7 +580,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
             {selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
-            {selectedTask.canCancel && action('在对话中取消此工作', () => toConversation(`请取消当前 Dot 的工作项 ${selectedTask.id}，只取消这一交办，保留已有改动，并核对停止结果。`))}
+            {selectedTask.canCancelQueued && selectedTask.sendRequestID && !selectedTask.cancelPending && !cancelInFlight(selectedTask)
+                && action('取消任务', () => void runWorkAction(selectedTask, 'cancel'), Boolean(workBusy))}
+            {selectedTask.canDismiss && !selectedTask.dismissedAt && !selectedTask.cancelPending
+                && action('移出待办', () => void runWorkAction(selectedTask, 'dismiss'), Boolean(workBusy))}
+            {selectedTask.cancelUnavailable && <Text style={muted}>当前执行端暂不支持按轮取消已派发的任务。</Text>}
+            {selectedTask.cancelPending && <Text style={muted}>已请求取消，正在核对原任务回执。</Text>}
+            {workFeedback?.taskId === selectedTask.id && !selectedTask.dismissedAt
+                && (!workFeedback.pending || !selectedTask.cancelPending && !selectedTask.cancelUnavailable && !finishedWork.has(selectedTask.status))
+                && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
+                accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
             {selectedTask.reason && <Text style={muted}>状态原因：{testloopWorkQueueReason(selectedTask.reason)}</Text>}
             {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID ? '下次状态检查' : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
