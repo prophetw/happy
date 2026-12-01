@@ -123,9 +123,9 @@ it('accumulates model backoff across recovery, keeps queue disposition, and wait
         finishFirst();
         h.event({ type: 'agent_message', turn_id: 'first', message: 'late native output' });
         retry('first', 10000);
-        await vi.waitFor(() => expect(f.state().inputs.map(input => input.status)).toEqual(['interrupted', 'completed', 'completed']));
+        await vi.waitFor(() => expect(f.state().inputs.map((input: HostedState['inputs'][number]) => input.status)).toEqual(['interrupted', 'completed', 'completed']));
         expect(h.send.mock.calls.map(([text]) => text)).toEqual(['first', 'second', 'third']);
-        expect(f.state().outputs.filter(output => output.localId === 'hosted:0:input-rejected:1')).toHaveLength(1);
+        expect(f.state().outputs.filter((output: HostedState['outputs'][number]) => output.localId === 'hosted:0:input-rejected:1')).toHaveLength(1);
         expect(JSON.stringify(f.state().outputs)).not.toContain('late native output');
         await vi.waitFor(() => expect(latest()).toMatchObject({ queued: [], started: [], retrying: false }));
     } finally { finishFirst(); await f.stop(); }
