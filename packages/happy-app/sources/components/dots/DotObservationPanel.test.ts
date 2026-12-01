@@ -115,6 +115,26 @@ it('opens the frozen context from activity and distinguishes memory locations an
     await f.click('记忆选择原因'); expect(f.text()).toContain('达到条数上限');
     expect(mocks.rpc.mock.calls.every(call => call[1] === 'testloop-dot-observation')).toBe(true);
 });
+it('shows current activity and removes previously authorized entries after a rejected refresh', async () => {
+    const onBasis = vi.fn();
+    const f = await render('activity', { onBasis });
+    expect(f.text()).toContain('对话 · 已处理');
+    expect(f.text()).not.toContain('宿主：');
+    await f.click('本轮依据');
+    expect(onBasis).toHaveBeenCalledOnce();
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'observation_workspace_not_authorized' });
+    await f.click('刷新观察台');
+    expect(f.text()).toContain('当前工作台授权不可用');
+    expect(f.text()).not.toMatch(/对话 · 已处理|暂无活动记录/);
+});
+it('rejects an activity summary bound to another Dot', async () => {
+    const foreign = overview();
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { ...base, action: 'activity', page: paged([event]),
+        summary: { ...foreign, dot: { ...foreign.dot, id: turnId } } } });
+    const f = await render('activity', { onBasis: vi.fn() });
+    expect(f.text()).toContain('观察数据格式无法确认');
+    expect(f.text()).not.toContain('对话 · 已处理');
+});
 it('explains a v3 unrelated memory in the frozen selection details', async () => {
     const normal = mocks.rpc.getMockImplementation()!;
     mocks.rpc.mockImplementation(async (session, method, query) => query.action === 'turn' && query.section === 'selection'
@@ -144,6 +164,38 @@ it('preserves the snapshot token on pagination and reports a stale page', async 
     const f = await render(); await f.click('下一页');
     expect(mocks.rpc.mock.calls.some(call => call[2].snapshotId === snapshotId && call[2].offset === 1)).toBe(true);
     expect(f.text()).toContain('数据已变化'); expect(f.text()).not.toContain('当前没有此类记录');
+});
+it('summarizes confirmed preferences, keeps pending items reachable, and drops private rows on a denied scope switch', async () => {
+    const normal = mocks.rpc.getMockImplementation()!;
+    let finishShared!: (reply: unknown) => void;
+    const items = [
+        { keyDigest, key: '项目偏好', revision: 2, kind: 'preference', status: 'effective', preview: { text: '先做验收', truncated: false } },
+        { keyDigest: 'sha256:' + 'c'.repeat(64), key: '旧条目', revision: 1, kind: 'fact', status: 'expired' },
+        { keyDigest: 'sha256:' + 'd'.repeat(64), key: '需确认的职责', revision: 1, kind: 'commitment', status: 'unconfirmed' },
+    ];
+    mocks.rpc.mockImplementation(async (session, method, query) => {
+        if (query.action !== 'memories') return normal(session, method, query);
+        if (query.scope === 'user') return new Promise(resolve => { finishShared = resolve; });
+        const { memory } = overview();
+        return { ok: true, data: { ...base, action: 'memories', scope: query.scope, summary: {
+            ...overview(), memory: { ...memory, total: items.length, counts: { ...memory.counts, unconfirmed: 1, expired: 1 } },
+        }, page: paged(items.filter(item => query.status === 'all' || item.status === query.status)) } };
+    });
+    const f = await render('memory', { compactMemory: true });
+    expect(mocks.rpc.mock.calls[0][2]).toMatchObject({ scope: 'dot', status: 'effective' });
+    expect(f.text()).toContain('先做验收');
+    expect(f.text()).not.toMatch(/旧条目|记忆共|宿主：|已过期/);
+    await f.click('待确认 1 条');
+    expect(f.button('查看记忆：需确认的职责')).toBeTruthy();
+    await f.click('返回记忆摘要');
+    expect(f.button('添加记忆')).toBeTruthy();
+    await f.click('用户级记忆');
+    expect(f.text()).toContain('正在读取记忆');
+    expect(f.button('查看记忆：项目偏好')).toBeUndefined();
+    expect(f.button('添加记忆')).toBeUndefined();
+    await act(async () => { finishShared({ ok: false, error: 'observation_memory_permission_denied' }); });
+    expect(f.text()).toContain('当前 Dot 未授权读取记忆');
+    expect(f.text()).not.toContain('此范围暂无记忆');
 });
 it('displays unsupported hosts as unavailable rather than an empty directory', async () => {
     mocks.rpc.mockRejectedValue(new Error('RPC missing')); const f = await render();

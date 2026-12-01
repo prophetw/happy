@@ -107,6 +107,8 @@ export async function requestDotObservation<T extends ObservationResponse>(sessi
     const value = result.data;
     if ('scope' in request && 'scope' in value && value.scope !== (request.scope ?? 'dot')
         || value.dotId !== request.dotId || value.action !== request.action
+        || value.action === 'overview' && value.dot.id !== request.dotId
+        || 'summary' in value && value.summary && value.summary.dot.id !== request.dotId
         || request.action === 'turn' && (value.action !== 'turn' || value.turnId !== request.turnId || value.section !== (request.section ?? 'overview'))
         || request.action === 'memory' && (value.action !== 'memory' || value.memory.keyDigest !== request.keyDigest || value.section !== (request.section ?? 'versions'))
         || request.action === 'work' && (value.action !== 'work' || value.work.id !== request.workId))

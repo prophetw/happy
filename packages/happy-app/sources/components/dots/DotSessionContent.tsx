@@ -30,8 +30,11 @@ import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/too
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
-type Tab = 'chat' | 'work' | 'memory';
-const tabLabels = { chat: '对话', work: '工作', memory: '记忆' };
+type SideTab = 'work' | 'memory' | 'activity';
+type Tab = 'chat' | SideTab;
+const tabLabels = { chat: '对话', work: '工作', memory: '记忆', activity: '活动' };
+const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
+const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 type MemoryDraft = { binding: object; action: 'remember' | 'forget'; scope: 'dot' | 'user'; key: string; text: string;
     kind: 'fact' | 'preference' | 'commitment'; json: boolean; expiresAt: string | null; existing: boolean; revision: number; savedText?: string };
 type MemoryTarget = DotMemoryTarget & { nonce: number };
@@ -68,7 +71,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [tab, setTab] = React.useState<Tab>('chat');
     const [managingConnections, setManagingConnections] = React.useState(false);
-    const [sideTab, setSideTab] = React.useState<Exclude<Tab, 'chat'>>('work'), [expanded, setExpanded] = React.useState(true);
+    const [sideTab, setSideTab] = React.useState<SideTab>('work'), [expanded, setExpanded] = React.useState(true);
+    const [showTools, setShowTools] = React.useState(false);
+    const [showHistory, setShowHistory] = React.useState(false);
+    const [showDeliveries, setShowDeliveries] = React.useState(false);
+    const [showInstruction, setShowInstruction] = React.useState(false);
+    const [showTaskDetails, setShowTaskDetails] = React.useState(false);
     const [diagnosticMode, setDiagnosticMode] = React.useState<'activity' | 'basis' | null>(null);
     const [taskId, setTaskId] = React.useState<string | null>(null), [error, setError] = React.useState<string | null>(null);
     const [workspaceAfterDismiss, setWorkspaceAfterDismiss] = React.useState<Href | null>(null);
@@ -87,22 +95,25 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
     const wide = width >= 920;
+    const compactPanel = Platform.OS === 'web';
     const wideRef = React.useRef(wide);
     wideRef.current = wide;
     const memoryNonce = React.useRef(0);
     // Hint targets open the observation panel without touching the chat draft.
     const openMemory = React.useCallback((target: DotMemoryTarget) => {
         setMemoryTarget({ keyDigest: target.keyDigest, scope: target.scope, nonce: ++memoryNonce.current });
-        setMemoryOpen(false); setDiagnosticMode(null); setTaskId(null);
+        setMemoryOpen(false); setDiagnosticMode(null); setTaskId(null); setShowTools(false);
         if (wideRef.current) { setSideTab('memory'); setExpanded(true); } else setTab('memory');
     }, []);
     const renderDotMemoryTool = React.useCallback<ToolCallRenderer>(({ tool }) => {
         const hint = dotMemoryHint(tool);
         return hint ? <DotMemoryToolHint hint={hint} onOpen={openMemory} /> : undefined;
     }, [openMemory]);
-    const own = data.projection?.snapshot?.dots.some(dot => dot.id === metadata.dotId && dot.sessionId === session.id);
+    const ownedDot = data.projection?.snapshot?.dots.find(dot => dot.id === metadata.dotId && dot.sessionId === session.id);
+    const own = Boolean(ownedDot);
+    const instruction = ownedDot?.instruction?.trim();
     const view = own ? data.projection?.details[metadata.dotId] : undefined;
-    const detail = view?.data;
+    const detail = view?.data.dotId === metadata.dotId ? view.data : undefined;
     const selectedTask = detail?.tasks.find(task => task.id === taskId);
     const taskMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
     React.useEffect(() => {
@@ -136,6 +147,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         memoryAttempt.current = null; setMemoryEdit(null); setMemoryOpen(false); setMemoryBusy(false); setMemoryUnknown(false); setMemoryError(null);
         memoryConflictDrafts.current.clear();
         setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
+        setTaskId(null); setShowTools(false); setShowHistory(false); setShowDeliveries(false);
+        setShowInstruction(false); setShowTaskDetails(false); setManagingConnections(false);
     }, [memoryBinding]);
     React.useEffect(() => {
         memoryCurrent.current = { binding: memoryBinding, active };
@@ -301,10 +314,18 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {taskModal ? <SafeAreaProvider>{body}</SafeAreaProvider> : body}
         </Modal>;
     };
+    const panelTab = wide ? sideTab : tab;
+    const sideTabs: SideTab[] = compactPanel ? ['work', 'memory', 'activity'] : ['work', 'memory'];
+    const selectTab = (item: Tab) => {
+        if (wide && item !== 'chat') setSideTab(item);
+        else setTab(item);
+        setShowTools(false);
+    };
     const observationPanel = (mode: 'memory' | 'activity' | 'basis') => <>
         <DotObservationPanel key={`${metadata.dotId}:${mode}:${mode === 'memory' ? memoryTarget?.nonce ?? 0 : 0}`} sessionId={metadata.workspaceSessionId}
-            workspaceId={metadata.workspaceId} dotId={metadata.dotId} dotSessionId={session.id} active={Boolean(active && own && (mode !== 'memory' || (wide ? expanded : tab === 'memory')))}
-            mode={mode}
+            workspaceId={metadata.workspaceId} dotId={metadata.dotId} dotSessionId={session.id}
+            active={active && own && (mode === 'basis' || mode === 'activity' && !compactPanel || (wide ? expanded : tab !== 'chat'))}
+            mode={mode} compactMemory={compactPanel} onBasis={compactPanel && mode === 'activity' ? () => setDiagnosticMode('basis') : undefined}
             presence={session.presence} refreshKey={memoryRefresh}
             initialMemory={mode === 'memory' && memoryTarget ? { keyDigest: memoryTarget.keyDigest, scope: memoryTarget.scope } : null}
             onExecution={id => void openExecution(id)}
@@ -317,48 +338,138 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 beginMemoryEdit({ action: 'remember', scope, key: '', revision: 0, text: '', kind: 'preference', json: false, expiresAt: null, existing: false });
             }} />
     </>;
-    const panel = <View style={{ flex: 1, minHeight: 0 }}>
-        <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            {wide && (['work', 'memory'] as const).map(item => tabButton(item, sideTab === item, () => setSideTab(item)))}
-            {(wide ? sideTab : tab) === 'work' && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
-            {action('诊断详情', () => setDiagnosticMode('activity'), false, !wide)}
-            {action('清空当前对话', () => void clearConversation(), !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
-            {action('可用连接与项目', () => setManagingConnections(true), false, !wide)}
-        </View>
-        <ScrollView contentContainerStyle={{ padding: 16, gap: 14 }}>
-            {data.refreshing && <Text style={body}>正在刷新工作与记忆…</Text>}
+    const workSelected = panelTab === 'work';
+    const tools = <>
+        {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
+        {!compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
+        {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
+        {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
+    </>;
+    const more = <Pressable accessibilityRole="button" accessibilityLabel="更多 Dot 操作" accessibilityState={{ expanded: showTools }}
+        onPress={() => setShowTools(value => !value)} style={[button, { alignItems: 'center', minWidth: 44 }]}>
+        <Text style={body}>⋯</Text>
+    </Pressable>;
+    type Work = NonNullable<typeof detail>['tasks'][number];
+    const sections = { attention: [] as Work[], current: [] as Work[], history: [] as Work[] };
+    for (const task of detail?.tasks ?? []) {
+        const execution = task.execution;
+        const workspaceAttention = execution?.mode === 'worktree' && execution.workspaceState !== 'retired' && execution.reclaimState !== 'released'
+            && (execution.reclaimState === 'attention' || execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN');
+        // Hosted completion also sets needsReview; only the legacy reason represents a specific pending review.
+        if (workNeedingAttention.has(task.status) || workspaceAttention || task.reason === 'execution_completed_needs_review') sections.attention.push(task);
+        else if (finishedWork.has(task.status)) sections.history.push(task);
+        else sections.current.push(task);
+    }
+    const workRow = (task: Work, foreground = false) => {
+        const workspace = taskWorkspaceSummary(task.execution);
+        const status = testloopWorkStatus(task);
+        const reason = task.queueReason || task.reason;
+        const explanation = reason && testloopWorkQueueReason(reason);
+        const readableReason = explanation && (explanation !== reason || !/^[a-z\d_-]{2,}$/i.test(explanation)) ? explanation : null;
+        const hint = !compactPanel ? (task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') ? task.recovery : null)
+            : foreground ? (workspace && workspace !== '任务结束后检查回收' && workspace !== '工作区已回收' ? workspace
+                : task.recovery || readableReason) : null;
+        return <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
+            onPress={() => { setTaskId(task.id); setShowTaskDetails(false); }}
+            style={{ gap: compactPanel ? 2 : 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
+            <Text style={body} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>
+            <Text style={muted}>{status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}</Text>
+            {hint && hint !== status && <Text numberOfLines={2} style={muted}>{hint}</Text>}
+            {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
+        </Pressable>;
+    };
+    const deliveries = detail?.pendingIntegration && <>
+        <Text accessibilityRole="header" style={heading}>交付候选 · {detail.pendingIntegration.total}</Text>
+        {[...pendingByProject].map(([project, items]) => <View key={project} style={{ gap: 8 }}>
+            <Text style={heading}>{project}</Text>{action(t('workspaces.title'), () => openProjectWorkspaces(project))}
+            {items.map(delivery => <View key={delivery.id} style={{ gap: 4, paddingVertical: 8 }}>
+                <Text style={body}>{delivery.title}</Text>
+                <Text selectable style={muted}>{delivery.commit}</Text>
+                <Text selectable style={muted}>{delivery.test ? `${delivery.test.command} · ${delivery.test.exitCode === 0 ? '通过' : '失败'}（退出码 ${delivery.test.exitCode}）` : '未测'}</Text>
+                {delivery.sessionId && action('查看执行会话', () => void openExecution(delivery.sessionId!))}
+            </View>)}
+        </View>)}
+        {detail.pendingIntegration.total > detail.pendingIntegration.items.length && <Text style={muted}>当前展示 {detail.pendingIntegration.items.length} 项。</Text>}
+    </>;
+    const workTruncated = Boolean(detail && detail.taskTotal > detail.tasks.length);
+    const workError = data.error || error;
+    const taskDetails = selectedTask && (selectedTask.dispatchOptions || selectedTask.projectID || selectedTask.execution) && <>
+        {compactPanel && action(showTaskDetails ? '收起技术详情' : '查看技术详情', () => setShowTaskDetails(value => !value), false, true)}
+        {(!compactPanel || showTaskDetails) && <>
+            {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
+                selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
+            ].filter(Boolean).join(' / ')}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
+            {selectedTask.projectID && <Text style={muted}>项目：{selectedTask.projectID}</Text>}
+            {selectedTask.execution && <>
+                <Text selectable style={muted}>执行位置：{selectedTask.execution.directory}</Text>
+                {selectedTask.execution.branch && <Text selectable style={muted}>分支：{selectedTask.execution.branch}</Text>}
+                {selectedTask.execution.resultCommit && <Text selectable style={muted}>提交：{selectedTask.execution.resultCommit}</Text>}
+                {selectedTask.execution.dirty && <Text style={muted}>存在未提交改动，现场已保留</Text>}
+            </>}
+            {selectedTask.execution?.testCleanup && <Text style={muted}>{selectedTask.execution.testCleanup === 'removed' ? '临时测试目录已清理' : '临时测试目录已保留'}</Text>}
+            {selectedTask.execution?.source && <Text style={muted}>{selectedTask.execution.source === 'baseline' ? '固定的已提交基线' : '执行时取得的 checkout 快照'}</Text>}
+        </>}
+    </>;
+    const panel = <View testID="dot-side-panel" style={{ flex: 1, minHeight: 0 }}>
+        {(wide || !compactPanel || showTools) && <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            {wide && <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                {sideTabs.map(item => tabButton(item, sideTab === item, () => selectTab(item)))}
+            </View>}
+            {wide && compactPanel && <View style={{ marginLeft: 'auto' }}>{more}</View>}
+            {!compactPanel && tools}
+            {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
+        </View>}
+        <ScrollView key={compactPanel ? panelTab : 'panel'} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
             {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
-            {(data.error || error) && <Text accessibilityRole="alert" style={body}>{data.error || error}</Text>}
+            {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
             {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
-            {(wide ? sideTab : tab) !== 'work' ? observationPanel('memory') : !detail ? <Text style={muted}>尚未收到这个 Dot 的工作快照，请刷新核对。</Text> : <>
-                    <Text style={heading}>工作项 · {detail.taskTotal}</Text>
-                    <Text style={muted}>不同项目可以同时执行，同一项目默认最多 2 项，其余按排队顺序开始。</Text>
-                    {detail.tasks.map(task => {
-                        const workspace = taskWorkspaceSummary(task.execution);
-                        return <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`} onPress={() => setTaskId(task.id)} style={{ gap: 6, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: colors.divider }}>
-                            <Text style={body}>{task.title}</Text><Text style={muted}>{testloopWorkStatus(task)}{task.projectID ? ` · ${task.projectID}` : ''}</Text>
-                            {task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') && task.recovery
-                                ? <Text numberOfLines={2} style={muted}>{task.recovery}</Text> : null}
-                            {workspace && <Text style={muted}>{workspace}</Text>}
-                        </Pressable>;
-                    })}
-                    {!detail.tasks.length && <Text style={muted}>这个 Dot 还没有可查看的工作项。在对话中交办即可。</Text>}
-                    {detail.taskTotal > detail.tasks.length && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
-                    {detail.pendingIntegration && <>
-                        <Text accessibilityRole="header" style={heading}>交付候选 · {detail.pendingIntegration.total}</Text>
-                        {[...pendingByProject].map(([project, deliveries]) => <View key={project} style={{ gap: 8 }}>
-                            <Text style={heading}>{project}</Text>{action(t('workspaces.title'),()=>openProjectWorkspaces(project))}
-                            {deliveries.map(delivery => <View key={delivery.id} style={{ gap: 4, paddingVertical: 8 }}>
-                                <Text style={body}>{delivery.title}</Text>
-                                <Text selectable style={muted}>{delivery.commit}</Text>
-                                <Text selectable style={muted}>{delivery.test ? `${delivery.test.command} · ${delivery.test.exitCode === 0 ? '通过' : '失败'}（退出码 ${delivery.test.exitCode}）` : '未测'}</Text>
-                                {delivery.sessionId && action('查看执行会话', () => void openExecution(delivery.sessionId!))}
-                            </View>)}
-                        </View>)}
-                        {detail.pendingIntegration.total > detail.pendingIntegration.items.length && <Text style={muted}>当前展示 {detail.pendingIntegration.items.length} 项。</Text>}
+            {compactPanel && panelTab === 'activity' ? <>
+                {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
+            </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : compactPanel ? <>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    {sections.attention.length > 0 || sections.current.length > 0
+                        ? <Text accessibilityRole="header" style={heading}>{sections.attention.length ? '待处理' : '推进中'}</Text>
+                        : <View style={{ flex: 1 }}>
+                            {!detail ? !workError && <Text accessibilityLiveRegion="polite" style={muted}>{own && !data.refreshing ? '尚未收到这个 Dot 的工作记录。' : '正在读取此 Dot 的工作…'}</Text>
+                                : <Text style={muted}>{workTruncated ? '本次快照未发现待处理或进行中的工作' : '当前没有待处理或进行中的工作'}</Text>}
+                        </View>}
+                    {action('刷新工作项', () => void data.refresh(), data.refreshing, true)}
+                </View>
+                {detail && <>
+                    {sections.attention.length > 0 && <View>{sections.attention.map(task => workRow(task, true))}</View>}
+                    {sections.current.length > 0 && <View>
+                        {sections.attention.length > 0 && <Text accessibilityRole="header" style={heading}>推进中</Text>}
+                        {sections.current.map(task => workRow(task, true))}
+                    </View>}
+                    {workTruncated && <Text style={muted}>工作台已读取 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
+                    {detail.pendingIntegration && detail.pendingIntegration.total > 0 && <>
+                        {action(showDeliveries ? '收起交付候选' : `查看交付候选 · ${detail.pendingIntegration.total}`, () => setShowDeliveries(value => !value), false, true)}
+                        {showDeliveries && deliveries}
                     </>}
                 </>}
-            {view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
+                {instruction && <View style={{ gap: 4, paddingVertical: 6 }}>
+                    <Text accessibilityRole="header" style={heading}>Dot 职责</Text>
+                    <Text selectable style={body}>{showInstruction || instruction.length <= 66 ? instruction : `${instruction.slice(0, 66)}…`}</Text>
+                    {instruction.length > 66 && <View style={{ alignItems: 'flex-start' }}>
+                        {action(showInstruction ? '收起职责' : '查看完整职责', () => setShowInstruction(value => !value), false, true)}
+                    </View>}
+                </View>}
+                {sections.history.length > 0 && <>
+                    {action(showHistory ? '收起历史工作' : '展开历史工作', () => setShowHistory(value => !value), false, true)}
+                    {showHistory && <>{sections.history.map(task => workRow(task))}
+                        {view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
+                    </>}
+                </>}
+            </> : !detail ? <Text style={muted}>尚未收到这个 Dot 的工作快照，请刷新核对。</Text> : <>
+                <Text style={heading}>工作项 · {detail.taskTotal}</Text>
+                <Text style={muted}>不同项目可以同时执行，同一项目默认最多 2 项，其余按排队顺序开始。</Text>
+                {detail.tasks.map(task => workRow(task))}
+                {!detail.tasks.length && <Text style={muted}>这个 Dot 还没有可查看的工作项。在对话中交办即可。</Text>}
+                {workTruncated && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
+                {deliveries}
+            </>}
+            {!compactPanel && view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
         </ScrollView>
     </View>;
     if (retired) return <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, paddingTop: topInset, gap: 12 }}>
@@ -372,7 +483,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
         {managingConnections && active && <DotsConnectionsPanel key={`${session.id}:${metadata.dotId}`} sessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId} onClose={() => setManagingConnections(false)} />}
         {wide ? <View style={{ alignItems: 'flex-end', paddingHorizontal: 16 }}>{action(expanded ? '收起工作栏' : '展开工作栏', () => setExpanded(value => !value))}</View>
-            : <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>{(['chat', 'work', 'memory'] as Tab[]).map(item => tabButton(item, tab === item, () => setTab(item), true))}</View>}
+            : <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
+                {(['chat', ...sideTabs] as Tab[]).map(item => tabButton(item, tab === item, () => selectTab(item), true))}
+                {compactPanel && tab !== 'chat' && more}
+            </View>}
         {(data.notice || notice) && <View style={{ marginHorizontal: 14, marginVertical: 4, paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
             <Text accessibilityLiveRegion="polite" style={[muted, { color: colors.textSecondary }]}>{notice || data.notice}</Text>
         </View>}
@@ -383,10 +497,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             </View>
             <View style={{ width: wide ? 320 : '100%', display: wide ? expanded ? 'flex' : 'none' : tab === 'chat' ? 'none' : 'flex', borderLeftWidth: wide ? 1 : 0, borderLeftColor: colors.divider }}>{panel}</View>
         </View>
-        {diagnosticMode && active && own && sheet('诊断详情', () => setDiagnosticMode(null), <>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        {diagnosticMode && active && own && sheet(compactPanel ? '本轮依据' : '诊断详情', () => setDiagnosticMode(null), <>
+            {!compactPanel && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 {action('活动记录', () => setDiagnosticMode('activity'))}{action('本轮依据', () => setDiagnosticMode('basis'))}
-            </View>
+            </View>}
             {observationPanel(diagnosticMode)}
         </>)}
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { setTaskId(null); setWorkspaceAfterDismiss(null); }, <>
@@ -397,14 +511,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     released={selectedTask.execution.workspaceState==='retired' || selectedTask.execution.reclaimState==='released'}
                     state={selectedTask.execution.reclaimState} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             <Text style={body}>{selectedTask.instruction}</Text>
-            {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
-                selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
-            ].filter(Boolean).join(' / ')}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
-            {selectedTask.projectID && <Text style={muted}>项目：{selectedTask.projectID}</Text>}
             {selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
-            {selectedTask.execution && <><Text selectable style={muted}>执行位置：{selectedTask.execution.directory}</Text>{selectedTask.execution.branch && <Text selectable style={muted}>分支：{selectedTask.execution.branch}</Text>}{selectedTask.execution.resultCommit && <Text selectable style={muted}>提交：{selectedTask.execution.resultCommit}</Text>}{selectedTask.execution.dirty && <Text style={muted}>存在未提交改动，现场已保留</Text>}</>}
-            {selectedTask.execution?.testCleanup && <Text style={muted}>{selectedTask.execution.testCleanup === 'removed' ? '临时测试目录已清理' : '临时测试目录已保留'}</Text>}
-            {selectedTask.execution?.source && <Text style={muted}>{selectedTask.execution.source === 'baseline' ? '固定的已提交基线' : '执行时取得的 checkout 快照'}</Text>}
+            {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
             {selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
             {selectedTask.canCancel && action('在对话中取消此工作', () => toConversation(`请取消当前 Dot 的工作项 ${selectedTask.id}，只取消这一交办，保留已有改动，并核对停止结果。`))}
@@ -415,6 +523,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
+            {compactPanel && taskDetails}
         </>, { visible: active && !workspaceAfterDismiss, onDismiss: () => {
             if (!workspaceAfterDismiss) return;
             setWorkspaceAfterDismiss(null);

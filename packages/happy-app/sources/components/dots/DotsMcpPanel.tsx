@@ -38,6 +38,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
     const [token, setToken] = React.useState(''), [clearToken, setClearToken] = React.useState(false), [storedToken, setStoredToken] = React.useState(false);
     const [drafts, setDrafts] = React.useState<SelectionDraft>({}), [needsRefresh, setNeedsRefresh] = React.useState(false);
     const [expanded, setExpanded] = React.useState<string | null>(null), [scopeDot, setScopeDot] = React.useState(dotId ?? null);
+    const [showSharedDetails, setShowSharedDetails] = React.useState(false);
     const [query, setQuery] = React.useState(''), [feedback, setFeedback] = React.useState<Feedback | null>(null);
     const [needsToken, setNeedsToken] = React.useState(false);
     const retrySelection = React.useRef<{ drafts: SelectionDraft; revision: number } | null>(null);
@@ -198,9 +199,12 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                 } catch { setError('请填写名称和有效的 JSON 配置对象。'); }
             }, saveBlocked, feedback?.phase === 'saving')}{button('取消 MCP 编辑', () => { setForm(false); setRaw(httpExample); setName(''); setToken(''); setClearToken(false); setStoredToken(false); setNeedsToken(false); setFeedback(null); })}
         </View>;
+    const currentDotView = Boolean(dotId && Platform.OS === 'web');
+    const confirmedDot = currentDotView ? view?.dots.find(dot => dot.id === dotId) : undefined;
     return <View style={{ gap: 12 }}>
         <Text accessibilityRole="header" style={{ ...text, fontSize: 19, fontWeight: '600' }}>MCP 工具</Text>
-        <Text style={muted}>Dot 可直接发现并调用已授权服务的工具。支持 Streamable HTTP 和本地 stdio；新 Dot 默认不启用。授权服务即允许 Dot 在你的请求范围内使用其工具。</Text>
+        <Text style={muted}>{currentDotView ? '授权与项目范围属于当前 Dot。连接配置由工作台共享。'
+            : 'Dot 可直接发现并调用已授权服务的工具。支持 Streamable HTTP 和本地 stdio；新 Dot 默认不启用。授权服务即允许 Dot 在你的请求范围内使用其工具。'}</Text>
         {busy && !feedback && <ActivityIndicator />}{error && <Text accessibilityRole="alert" style={{ ...text, color: '#b04b36' }}>{error}</Text>}
         {needsRefresh && <Text style={muted}>保存结果待核对，请刷新 MCP 连接后继续修改。</Text>}
         {notice && <Text accessibilityLiveRegion="polite" style={text}>{notice}</Text>}
@@ -217,13 +221,17 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
             const open = expanded === connection.id;
             const endpoint = typeof connection.config.url === 'string' ? connection.config.url : 'stdio · ' + String(connection.config.command);
             const bound = dots.filter(dot => dot.connectionIDs.includes(connection.id)).length;
+            const projectCount = confirmedDot?.projectBindings?.[connection.id]?.length ?? 0;
+            const dotAccess = !confirmedDot ? '当前 Dot 的授权不可用' : confirmedDot.connectionIDs.includes(connection.id)
+                ? (connection.control ? `当前 Dot 已授权 · ${projectCount} 个项目` : '当前 Dot 已授权') : '当前 Dot 未授权';
             return <View key={connection.id} style={{ borderWidth: 1, borderColor: theme.colors.divider, borderRadius: 10 }}>
                 <Pressable accessibilityRole="button" accessibilityLabel={`查看 MCP：${connection.name}`} accessibilityState={{ expanded: open }} aria-expanded={open}
-                    disabled={form || busy} onPress={() => { setExpanded(open ? null : connection.id); setScopeDot(dotId ?? null); }}
+                    disabled={form || busy} onPress={() => { setExpanded(open ? null : connection.id); setScopeDot(dotId ?? null); setShowSharedDetails(false); }}
                     style={{ paddingHorizontal: 12, paddingVertical: 6, minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <View style={{ flex: 1, minWidth: 0 }}>
                         <Text numberOfLines={1} style={{ ...text, fontWeight: '600' }}>{connection.name}</Text>
-                        <Text numberOfLines={1} style={muted}>{connection.control ? `${bound} 个 Dot · ${connection.control.projects.length} 个可用项目 · ${connection.control.machineID}` : `${bound} 个 Dot · ${endpoint}`}</Text>
+                        <Text numberOfLines={1} style={muted}>{currentDotView ? dotAccess : connection.control
+                            ? `${bound} 个 Dot · ${connection.control.projects.length} 个可用项目 · ${connection.control.machineID}` : `${bound} 个 Dot · ${endpoint}`}</Text>
                     </View>
                     <Text numberOfLines={1} style={muted}>{!connection.enabled ? '已停用' : connection.error ? '连接失败' : '检查通过'}</Text>
                     <Text accessible={false} style={muted}>{open ? '⌃' : '⌄'}</Text>
@@ -232,18 +240,20 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                     {form && editing === connection.id && editor}
                     {saveNotice(connection.id)}
                     {(!form || editing !== connection.id) && <>
-                        <Text selectable style={muted}>{endpoint}</Text>
-                        {connection.control && <Text style={muted}>Happy 项目执行 · {connection.control.projects.length} 个项目 · {new Date(connection.control.expiresAt).toLocaleString()} 到期。派工、跟进和取消由后台任务统一处理。</Text>}
-                        {!connection.control && typeof connection.config.url === 'string' && /\/happy-control\/mcp$/.test(connection.config.url)
-                            && <Text style={muted}>后台执行需要 Happy 服务提供完整 MCP 工具及授权信息，请升级服务后重新检查。</Text>}
                         {connection.error && <Text style={{ ...text, color: '#b04b36' }}>{dotsMcpError(new Error(connection.error))}</Text>}
-                        <Text style={muted}>最近检查：{connection.checkedAt ? new Date(connection.checkedAt).toLocaleString() : '尚未检查'}{'\n'}工具（{connection.tools.length}）：{connection.tools.map(tool => tool.name).join('、') || '无'}</Text>
-                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                            {button(`检查 MCP：${connection.name}`, () => mutate({ action: 'check', connectionID: connection.id }))}
-                            {button(`编辑 MCP：${connection.name}`, () => { setForm(true); setEditing(connection.id); setName(connection.name); setRaw(JSON.stringify(connection.config, null, 2)); setToken(''); setClearToken(false); setStoredToken(Boolean(connection.tokenConfigured)); setNeedsToken(false); setFeedback(null); })}
-                            {button(`${connection.enabled ? '停用' : '启用'} MCP：${connection.name}`, () => mutate({ action: 'enable', connectionID: connection.id, enabled: !connection.enabled }))}
-                            {button(`删除 MCP：${connection.name}`, () => mutate({ action: 'delete', connectionID: connection.id }))}
-                        </View>
+                        {(!currentDotView || showSharedDetails) && <>
+                            <Text selectable style={muted}>{endpoint}</Text>
+                            {connection.control && <Text style={muted}>Happy 项目执行 · {connection.control.projects.length} 个项目 · {new Date(connection.control.expiresAt).toLocaleString()} 到期。派工、跟进和取消由后台任务统一处理。</Text>}
+                            {!connection.control && typeof connection.config.url === 'string' && /\/happy-control\/mcp$/.test(connection.config.url)
+                                && <Text style={muted}>后台执行需要 Happy 服务提供完整 MCP 工具及授权信息，请升级服务后重新检查。</Text>}
+                            <Text style={muted}>最近检查：{connection.checkedAt ? new Date(connection.checkedAt).toLocaleString() : '尚未检查'}{'\n'}工具（{connection.tools.length}）：{connection.tools.map(tool => tool.name).join('、') || '无'}</Text>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                {button(`检查 MCP：${connection.name}`, () => mutate({ action: 'check', connectionID: connection.id }))}
+                                {button(`编辑 MCP：${connection.name}`, () => { setForm(true); setEditing(connection.id); setName(connection.name); setRaw(JSON.stringify(connection.config, null, 2)); setToken(''); setClearToken(false); setStoredToken(Boolean(connection.tokenConfigured)); setNeedsToken(false); setFeedback(null); })}
+                                {button(`${connection.enabled ? '停用' : '启用'} MCP：${connection.name}`, () => mutate({ action: 'enable', connectionID: connection.id, enabled: !connection.enabled }))}
+                                {button(`删除 MCP：${connection.name}`, () => mutate({ action: 'delete', connectionID: connection.id }))}
+                            </View>
+                        </>}
                         {dots.map(dot => {
                             const selected = dot.connectionIDs.includes(connection.id);
                             return <View key={dot.id} style={{ gap: 4 }}>
@@ -276,6 +286,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                             </View>}
                             </View>;
                         })}
+                        {currentDotView && button(showSharedDetails ? '收起共享连接设置' : '管理共享连接', () => setShowSharedDetails(value => !value))}
                     </>}
                     {feedback?.connectionID === connection.id && feedback.phase === 'failed' && retrySelection.current?.revision === view?.revision &&
                         button('重试保存选择', () => {

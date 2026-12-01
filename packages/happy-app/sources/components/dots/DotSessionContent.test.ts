@@ -82,6 +82,13 @@ beforeEach(() => {
     mocks.submit.mockReset();
     mocks.navigate.mockReset();
 });
+const panelControl = (renderer: ReturnType<typeof create>, label: string) => renderer.root.findAllByType('Pressable').find((node: any) =>
+    node.props.accessibilityLabel === label || (node.props.accessibilityRole === 'tab' && node.findByType('Text').props.children === label));
+const pressControl = async (renderer: ReturnType<typeof create>, label: string) => {
+    const control = panelControl(renderer, label);
+    expect(control, label).toBeTruthy();
+    await act(async () => { control.props.onPress(); });
+};
 it('confirms clear and stays in the current page until the host confirms a replacement session', async () => {
     let mounts = 0;
     function Composer() {
@@ -96,12 +103,16 @@ it('confirms clear and stays in the current page until the host confirms a repla
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
     const clear = () => renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === '清空当前对话')!;
 
+    await pressControl(renderer, '工作');
+    expect(clear()).toBeUndefined();
+    await pressControl(renderer, '更多 Dot 操作');
     mocks.confirm.mockResolvedValueOnce(false);
     await act(async () => clear().props.onPress());
     expect(mocks.submit).not.toHaveBeenCalled();
     expect(renderer.root.findByType('Composer').props.draft).toBe('不能丢失的草稿');
 
     mocks.confirm.mockResolvedValueOnce(true);
+    await pressControl(renderer, '更多 Dot 操作');
     await act(async () => clear().props.onPress());
     expect(mocks.confirm).toHaveBeenLastCalledWith('清空当前对话？', expect.stringContaining('独立后台任务继续运行'), { confirmText: '清空对话' });
     expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1,
@@ -130,6 +141,8 @@ it('disables clearing while a write to this Dot is pending', async () => {
             children: () => React.createElement('Composer'),
         }));
     });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '更多 Dot 操作');
     const clear = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === '清空当前对话')!;
     expect(clear.props.disabled).toBe(true);
     await act(async () => clear.props.onPress());
@@ -164,6 +177,8 @@ it('does not confirm a clear against a different account after the confirmation 
         children: () => React.createElement('Composer') };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '更多 Dot 操作');
     await act(async () => renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === '清空当前对话')!.props.onPress());
     mocks.credentials = { token: 'another-account', secret: 'another-secret' };
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
@@ -543,7 +558,10 @@ it('shows queue/resource/location state and routes targeted cancellation through
     await act(async()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityRole==='tab'&&node.findByType('Text').props.children==='工作').props.onPress());
     const open=()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityLabel==='查看工作项：隔离代码任务')!;await act(async()=>open().props.onPress());
     const text=()=>JSON.stringify(renderer.root.findAllByType('Text').map((node:any)=>node.props.children));
-    expect(text()).toContain('已排队，尚未开始');expect(text()).toContain('dot-task/task-a');expect(text()).toContain('/fixture/worktrees/task-a');
+    expect(text()).toContain('已排队，尚未开始');
+    expect(text()).not.toContain('dot-task/task-a');
+    await pressControl(renderer, '查看技术详情');
+    expect(text()).toContain('dot-task/task-a');expect(text()).toContain('/fixture/worktrees/task-a');
     for(const [reason,label] of [['project-limit','等待本项目执行名额'],['machine-limit','等待机器硬上限名额'],['resource-wait','等待共享排他资源']]) {
         task.queueReason=reason;
         await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));
@@ -565,7 +583,7 @@ it('dismisses the iOS task sheet before opening its original workspaces', async 
         steps: [], businessVerification: 'unverified' };
     const dotId = '22222222-2222-4222-8222-222222222222';
     mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
-        details: { [dotId]: { data: { tasks: [task], taskTotal: 1, memory: null } } } } };
+        details: { [dotId]: { data: { dotId, tasks: [task], taskTotal: 1, memory: null } } } } };
     const props = { session: { id: 'dot-session', presence: 'online' } as any, active: true,
         metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111',
             workspaceSessionId: 'workspace-session', dotId }, children: () => null };
@@ -586,5 +604,60 @@ it('dismisses the iOS task sheet before opening its original workspaces', async 
     await act(async () => renderer.root.findByType('Modal').props.onDismiss());
     expect(renderer.root.findAllByType('Modal')).toHaveLength(0);
     expect(mocks.push).toHaveBeenCalledExactlyOnceWith('/settings/project-workspaces?projectID=project&requestID=original&machineID=paired-host');
+    await act(async () => renderer.unmount());
+});
+
+it('puts actionable and ongoing work first and preserves history and the original order', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const tasks = [
+        { id: 'live', title: '仍在执行', status: 'running' },
+        { id: 'end', title: '已结束任务', status: 'completed', needsReview: true },
+        { id: 'block', title: '权限待处理', status: 'blocked', reason: 'authorization_revoked' },
+        { id: 'old', title: '过去失败', status: 'failed' },
+    ].map(task => ({ ...task, kind: 'delegate', steps: [], instruction: '原始要求', executionSessionId: 'actual-session' }));
+    const projection = { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session', instruction: '核对发布权限和版本。' }] },
+        details: { [dotId]: { asOf: '2026-11-05T00:00:00Z', data: { dotId, tasks, taskTotal: tasks.length, memory: null } } } };
+    mocks.data = { projection };
+    const props = { session: { id: 'dot-session', presence: 'online' } as any, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '工作');
+    const labels = () => renderer.root.findAllByType('Pressable').map((node: any) => node.props.accessibilityLabel)
+        .filter((label: string | undefined) => label?.startsWith('查看工作项：'));
+    expect(labels()).toEqual(['查看工作项：权限待处理', '查看工作项：仍在执行']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('核对发布权限和版本。');
+    expect(JSON.stringify(renderer.toJSON())).toContain('执行授权已失效，需要更新授权后继续');
+    await pressControl(renderer, '展开历史工作');
+    expect(labels()).toEqual(['查看工作项：权限待处理', '查看工作项：仍在执行', '查看工作项：已结束任务', '查看工作项：过去失败']);
+    await pressControl(renderer, '查看工作项：已结束任务');
+    expect(JSON.stringify(renderer.toJSON())).toContain('原始要求');
+    expect(panelControl(renderer, '查看执行会话')).toBeTruthy();
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '活动');
+    const activity = renderer.root.findByType('ObservationPanel');
+    expect(activity.props).toMatchObject({ mode: 'activity', dotId, active: true });
+    await act(async () => activity.props.onBasis());
+    expect(renderer.root.findAllByType('ObservationPanel').map((node: any) => node.props.mode)).toEqual(['activity', 'basis']);
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '工作');
+
+    // An old projection may be present while the new Dot loads. Its rows must not render.
+    const nextDot = '44444444-4444-4444-8444-444444444444';
+    const next = { ...props, session: { ...props.session, id: 'other-session' }, metadata: { ...props.metadata, dotId: nextDot } };
+    mocks.data = { projection, ready: false };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, next)));
+    expect(labels()).toHaveLength(0);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('核对发布权限和版本。');
+    expect(JSON.stringify(renderer.toJSON())).toContain('正在读取此 Dot 的工作');
+    mocks.data = { error: '读取失败' };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, next)));
+    expect(JSON.stringify(renderer.toJSON())).toContain('读取失败');
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('当前没有待处理');
+    mocks.data = { projection: { snapshot: { dots: [{ id: nextDot, sessionId: 'other-session' }] },
+        details: { [nextDot]: { data: { dotId: nextDot, tasks: [], taskTotal: 0, memory: null } } } } };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, next)));
+    expect(JSON.stringify(renderer.toJSON())).toContain('当前没有待处理或进行中的工作');
     await act(async () => renderer.unmount());
 });

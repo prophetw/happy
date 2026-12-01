@@ -115,8 +115,11 @@ it('rejects invalid JSON before sending a mutation', async () => {
 it('binds only the selected Dot and supports disable/delete management', async () => {
     const f = await render(dotId);
     expect(f.button('为 Dot B 启用 MCP 事实工具')).toBeUndefined();
+    expect(JSON.stringify(f.renderer.toJSON())).toContain('当前 Dot 未授权');
     await f.click('为 Dot A 启用 MCP 事实工具');
     expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'bind', dotId, connectionIDs: ['facts'] });
+    expect(f.button('停用 MCP：事实工具')).toBeUndefined();
+    await f.click('管理共享连接');
     await f.click('停用 MCP：事实工具'); expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'enable', connectionID: 'facts', enabled: false });
     await f.click('删除 MCP：事实工具'); expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'delete', connectionID: 'facts' });
 });
