@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
-import { TaskQueue } from './taskQueue';
+import { afterEach, expect, it, vi } from 'vitest';
+import { callControlTool } from './mcp';
+import { TaskQueue, type QueueTask } from './taskQueue';
 import { prepareInspection, prepareWorkspace, workspaceResources } from './taskWorkspaces';
 import { pinTaskSleepDirectory, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 
@@ -56,6 +57,46 @@ it('isolates text without Git and captures committed and checkout sources withou
     expect(() => verifyTaskSleepDirectory(queue, checkout)).toThrow('WORKTREE_BINDING_CHANGED');
 });
 
+it('refuses inspection follow-ups after the snapshot or original directory changes', async () => {
+    const fixturePath = new URL('../../../examples/rest-fixture.ts', import.meta.url).pathname;
+    const { fixtureRig } = await import(fixturePath);
+    const fixture = await fixtureRig({
+        executeText: (text: string) => text,
+        launchOptions: { version: 1, agents: [{ agent: 'codex', models: [], permissionModes: ['read-only'] }] },
+    });
+    try {
+        git(fixture.project, 'init', '-q', '-b', 'main');
+        writeFileSync(join(fixture.project, 'seed.txt'), 'original');
+        git(fixture.project, 'add', 'seed.txt');
+        git(fixture.project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '-qm', 'initial');
+        const grant = await fixture.connect();
+        await fixture.startWorker();
+        const created = await callControlTool(fixture.client, grant, 'happy_create_task', {
+            requestID: 'create-inspection', machineID: 'machineA', projectID: 'projectA',
+            options: { agent: 'codex', permissionMode: 'read-only' }, execution: { mode: 'inspect', source: 'baseline' },
+        });
+        expect(created.ok, JSON.stringify(created)).toBe(true);
+        const send = (requestID: string) => callControlTool(fixture.client, grant, 'happy_send', {
+            requestID, sessionID: created.data.sessionID, text: requestID,
+        });
+        expect((await send('initial')).data.state).toBe('queued');
+        const receipt = (requestID: string) => (fixture.queueTasks() as QueueTask[]).find(task => task.requestID === requestID);
+        await vi.waitFor(() => expect(receipt('initial')?.state).toBe('completed'), { timeout: 3000 });
+        writeFileSync(join(fixture.launches[0].directory, 'source', 'seed.txt'), 'replaced');
+        expect((await send('follow-up')).data.state).toBe('queued');
+        await vi.waitFor(() => expect(receipt('follow-up')).toMatchObject({
+            state: 'failed', reason: 'INSPECTION_SOURCE_UNAVAILABLE', dispatched: false,
+        }), { timeout: 3000 });
+        renameSync(fixture.project, fixture.project + '-moved');
+        mkdirSync(fixture.project);
+        const rejected = await send('replaced-project');
+        expect(rejected).toMatchObject({ ok: false, error: { code: 'WORKTREE_BINDING_CHANGED' } });
+        expect(receipt('replaced-project')).toBeUndefined();
+        expect(fixture.sendCount).toBe(1);
+    } finally {
+        await fixture.close();
+    }
+}, 10_000);
 
 it('dispatches every text or baseline inspection even while the configured project write quota is full',async()=>{
     const root=mkdtempSync(join(tmpdir(),'happy-read-slots-'));roots.push(root);

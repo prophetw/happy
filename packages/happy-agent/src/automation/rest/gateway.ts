@@ -35,7 +35,8 @@ const base = '/happy-control/v1';
 const failure = (code: string) => ({ version: 1, ok: false, error: { code, retryable: false } });
 // These refusals occur before enqueue (or inside its transaction before insertion).
 // Authorization, storage, and transport errors may also occur after the queue commit.
-const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED']);
+const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
+    'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED']);
 function boundSendReceipt(job: Job, result: Record<string, unknown>) {
     if (result.ok !== true || !result.data || typeof result.data !== 'object') return false;
     const data = result.data as Record<string, unknown>;

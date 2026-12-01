@@ -87,8 +87,9 @@ export class ScopedWorker {
                     await withWorkspaceAccess(this.queue, workspace.id, async () => {
                         const alreadyUsed = this.queue.transaction(s => s.tasks.some(task => task.workspaceID === workspace.id && task.dispatched), true);
                         const pinned = pinnedTaskInspection(this.queue, workspace);
-                        await prepareInspection(workspace, !alreadyUsed && !pinned);
-                        if (!alreadyUsed && !pinned) await verifyTaskInspection(this.queue, workspace, true);
+                        const firstUse = !alreadyUsed && !pinned;
+                        await prepareInspection(workspace, firstUse);
+                        await verifyTaskInspection(this.queue, workspace, firstUse);
                     });
                 }
             },
