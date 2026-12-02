@@ -1,4 +1,5 @@
-import { workspaceOwnerRpcRequestSchema } from '@slopus/happy-wire';
+import { workspaceOwnerRpcRequestSchema, workspaceReclaimPolicySchema, type WorkspaceReclaimScope } from '@slopus/happy-wire';
+import { z } from 'zod';
 
 function localTarget(value: string | undefined): string | undefined {
     if (!value) return;
@@ -33,7 +34,7 @@ export function createWorkspaceOwnerRpc(
             const response = await fetch(`${target}/api/workspace-owner/v1/${route}`, {
                 method: 'POST',
                 redirect: 'error',
-                signal: AbortSignal.timeout(route === 'delivery' ? 155_000 : 24_000),
+                signal: AbortSignal.timeout(route === 'reclaim-policy' ? 3_000 : route === 'delivery' ? 155_000 : 24_000),
                 headers: { Origin: origin, Authorization: `Bearer ${bearer()}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
             });
@@ -44,4 +45,15 @@ export function createWorkspaceOwnerRpc(
                 mayMutate ? 'unknown' : 'not_started');
         }
     };
+}
+
+const policyReply = z.object({ version: z.literal(1), ok: z.literal(true), data: workspaceReclaimPolicySchema });
+export async function readWorkspaceReclaimPolicy(rpc: ReturnType<typeof createWorkspaceOwnerRpc>, target: WorkspaceReclaimScope) {
+    const reply = await rpc?.({ route: 'reclaim-policy', body: target });
+    if (reply?.status !== 200) return 'unknown';
+    const result = policyReply.safeParse(reply.body);
+    if (!result.success) return 'unknown';
+    const policy = result.data.data;
+    if (policy.machineID !== target.machineID || policy.projectID !== target.projectID || policy.grantID !== target.grantID) return 'unknown';
+    return policy.policy;
 }

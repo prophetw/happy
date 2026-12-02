@@ -81,12 +81,14 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
     };
     return { transport, sessions, messages, state };
 }
-export function fixtureWorker(root: string, grantID = 'grant-a', workerID?: string, Worker = ScopedWorker) {
+export function fixtureWorker(root: string, grantID = 'grant-a', workerID?: string, Worker = ScopedWorker,
+    lookupReclaimPolicy?: ConstructorParameters<typeof ScopedWorker>[10]) {
     const config = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'));
     const registration = { ...config.registration, ...(workerID ? { id: workerID } : {}) };
     const { transport, sessions, messages, state } = fixtureSessionTransport(root, registration, config.fixture);
     const grant = (id: string) => JSON.parse(readFileSync(join(root, 'grants.json'), 'utf8'))[id];
-    const worker = new Worker(registration, transport, join(root, 'worker'), async () => grant(grantID), Date.now, undefined, async id => grant(id), join(root, 'queue'));
+    const worker = new Worker(registration, transport, join(root, 'worker'), async () => grant(grantID), Date.now, undefined,
+        async id => grant(id), join(root, 'queue'), undefined, undefined, lookupReclaimPolicy);
     const call = (method: string, values: Record<string, unknown>) => worker.execute({ id: 'job', workerID: registration.id, grantID, deadline: Date.now() + 60000, command: { version: 1, method, ...values } }) as Promise<any>;
     return { worker, call, transport, sessions, messages, state, grant };
 }

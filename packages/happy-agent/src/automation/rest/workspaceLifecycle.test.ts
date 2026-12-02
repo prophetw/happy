@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, symlinkSync, linkSync, truncateSync, renameSync, readlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes, createCipheriv } from 'node:crypto';
@@ -693,6 +694,31 @@ it('can verify a pinned SSH main through a slow handshake',async()=>{
     await expect(readReclaimTarget({root:f.repo,mainRef:'refs/heads/main',remote:'origin',reclaimRemoteURL:url}))
         .resolves.toEqual({commit:git(f.repo,'rev-parse','main'),remoteURL:url});
 },15_000);
+it('requires opt-in and corroboration from both existing Git refs for a pinned HTTP origin', async () => {
+    const f = await fixture(), main = git(f.repo, 'rev-parse', 'main');
+    let advertised = main;
+    const server = createServer((request, response) => {
+        if (request.url?.startsWith('/repo/info/refs')) response.end(advertised + '\trefs/heads/main\n');
+        else { response.statusCode = 404; response.end(); }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw Error('missing test port');
+        const url = 'http://127.0.0.1:' + address.port + '/repo';
+        git(f.repo, 'remote', 'add', 'origin', url);
+        const policy = { root: f.repo, mainRef: 'refs/heads/main', remote: 'origin', reclaimRemoteURL: url };
+        const opted = { ...policy, allowHttpWithLocalMain: true };
+        await expect(readReclaimTarget(opted)).rejects.toThrow('WORKSPACE_REMOTE_UNCONFIRMED'); // no tracking ref
+        git(f.repo, 'update-ref', 'refs/remotes/origin/main', main);
+        await expect(readReclaimTarget(policy)).rejects.toThrow('WORKSPACE_REMOTE_UNCONFIRMED');
+        await expect(readReclaimTarget(opted)).resolves.toEqual({ commit: main, remoteURL: url });
+        git(f.repo, 'commit', '--allow-empty', '-qm', 'local only');
+        await expect(readReclaimTarget(opted)).rejects.toThrow('WORKSPACE_REMOTE_UNCONFIRMED');
+        advertised = git(f.repo, 'rev-parse', 'main');
+        await expect(readReclaimTarget(opted)).rejects.toThrow('WORKSPACE_REMOTE_UNCONFIRMED');
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+});
 it('retires a checkout with ordinary fetched history and pins those objects',async()=>{
     const f=await fixture(),remote=join(f.root,'remote.git'),archive=join(f.root,'archive');
     git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
@@ -1101,6 +1127,11 @@ it('automatically removes an integrated checkout and task artefacts without copy
     expect(readFileSync(dependency)).toEqual(Buffer.alloc(1024 * 1024, 5));
     expect(f.manager().result(f.w.id).rebuild).toBeUndefined();
     expect(f.queue.receipt(f.task).execution).toMatchObject({ reclaimState:'released', reclaimOperationID:receipt.operationID });
+    const wire = projectResponse({ version: 1, ok: true, data: f.queue.receipt(f.task) });
+    const { execution } = wire.data as { execution: Record<string, unknown> };
+    expect(execution).toMatchObject({ reclaimState: 'released', reclaimOperationID: receipt.operationID });
+    expect(execution.retainedRef).toBeUndefined();
+    expect(execution.workspaceState).toBeUndefined();
     const originalLaunch = { requestID:'create', grantID:'grant', projectID:'project', root:f.repo, execution:{mode:'worktree'} };
     await expect(prepareWorkspace(f.queue, originalLaunch)).rejects.toThrow('WORKSPACE_RETIRED');
     expect(() => f.queue.enqueue({ requestID:'follow-up', grantID:'grant', workerID:'worker', sessionID:'session',

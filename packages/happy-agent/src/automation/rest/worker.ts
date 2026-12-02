@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
@@ -48,6 +49,7 @@ type TaskObserveContext = {
     selectCursor: (session: TransportSession) => number;
     onPage: (messages: any[], nextCursor: number, hasMore: boolean) => void;
 };
+type ReclaimPolicyLookup = (target: WorkspaceReclaimScope) => Promise<'automatic' | 'manual' | 'unknown'>;
 
 /** Independent worker-side policy check, not a trusted copy of the caller's scope. */
 export class ScopedWorker {
@@ -68,7 +70,7 @@ export class ScopedWorker {
         private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
         private canonicalDirectory: (path: string) => string = realpathSync,
         private authorizeGrant?: (grantID: string) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
-        private remoteRefPins?: RemoteRefPins) {
+        private remoteRefPins?: RemoteRefPins, private lookupReclaimPolicy?: ReclaimPolicyLookup) {
         // This path is independent of Dot, grant, checkout and HAPPY_HOME. All workers
         // for one OS user/machine use one durable machine ledger and kernel lock.
         if (registration.maxConcurrency !== undefined && registration.machineConcurrency !== undefined && registration.maxConcurrency !== registration.machineConcurrency) throw new ApiError('INVALID_CONCURRENCY');
@@ -925,7 +927,15 @@ export class ScopedWorker {
                 // A corroboration cache failure cannot replace a confirmed create receipt.
                 try { this.processProofs.recordRunning(await this.localSession((result as any).data.sessionID), 'running'); } catch { /* Missing proof keeps later recovery conservative. */ }
             }
-            return { ...(result as any), data: { ...(result as any).data, execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port,
+            let reclaimPolicy: Awaited<ReturnType<ReclaimPolicyLookup>> | undefined;
+            if ((command.method === 'tasks.create' || command.method === 'requests.get')
+                && workspace.permanentReclaim && !workspace.retirement) {
+                const scope = { machineID: this.registration.machineID, projectID: workspace.projectID, grantID: live.id };
+                // An unavailable Owner cannot invalidate a confirmed create or authorize a cleanup.
+                try { reclaimPolicy = await this.lookupReclaimPolicy?.(scope) ?? 'unknown'; }
+                catch { reclaimPolicy = 'unknown'; }
+            }
+            return { ...(result as any), data: { ...(result as any).data, execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port, reclaimPolicy,
                 workspaceState:restrictedExecution(workspace.execution.mode)?undefined:workspace.retirement?.phase??'active',retainedRef:workspace.retirement?.retainedRef,retainedCommit:workspace.retirement?.retainedCommit,
                 checkoutDigest: workspace.execution.candidate?.kind === 'checkout' ? workspace.execution.candidate.digest : undefined,
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
@@ -950,7 +960,7 @@ export class HTTPWorkerRunner {
     private directoryScopes = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
-        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins) {
+        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup) {
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
@@ -959,7 +969,7 @@ export class HTTPWorkerRunner {
             const response = await client.request('POST', '/worker/authorize', { grantID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
             return response.data as Connection;
-        }, queueDirectory, undefined, remoteRefPins);
+        }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy);
     }
     private async poll(busy = false): Promise<Job | null> {
         if (this.projectScopes === undefined || this.compatibilityUntil <= this.now()) {

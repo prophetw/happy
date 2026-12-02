@@ -15,7 +15,9 @@ export const workspaceOwnerConfigSchema = z.object({ version: z.literal(1), work
     processProbeSocket: absolute.optional(),
     listen: z.object({ host: z.literal('127.0.0.1'), port: z.number().int().min(1024).max(65535) }).strict(),
     origins: z.array(z.string().url().refine(s => new URL(s).origin === s)).min(1).max(10),
-    projects: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), name: z.string().min(1).max(100), policyFile: absolute }).strict()).min(1).max(50),
+    projects: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), name: z.string().min(1).max(100), policyFile: absolute,
+        automaticReclaimGrants: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(100).optional(),
+    }).strict()).min(1).max(50),
 }).strict();
 export function readWorkspaceOwnerConfig(file: string) {
     return workspaceOwnerConfigSchema.parse(JSON.parse(privateRead(file, 32768).toString('utf8')));
@@ -30,7 +32,7 @@ export function workspaceOwnerScope(file: string, ownerID: string) {
         if (policy.projectID !== project.id || policy.machineID !== worker.registration.machineID
             || !(known?known.id===policy.projectID:worker.registration.directorySelection&&directoryAllowed(policy.root,worker.registration.directorySelection.roots)
                 &&policy.projectID===directoryProjectID(policy.root))) throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
-        return { ...project, policy };
+        return { ...project, policy, reclaimGrants: new Set([policy.grantID, ...(project.automaticReclaimGrants ?? [])]) };
     });
     return { config, worker, projects };
 }
@@ -57,7 +59,7 @@ export async function workspaceOwnerControlProjects(file:string,authorization:st
             &&p.id===directoryProjectID(p.policy.root);
     }).map(p=>p.id);
 }
-function reclaimPin(projectID:string) {
+export function reclaimPin(projectID:string) {
     return z.record(z.string(),z.string().min(1).max(4096)).parse(JSON.parse(process.env.HAPPY_WORKSPACE_RECLAIM_REMOTE_PINS??'{}'))[projectID];
 }
 
@@ -112,18 +114,20 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
 
 /** Internal Owner child operation. No HTTP or RPC route accepts this request. */
 export async function executeWorkspaceReclamation(file: string, ownerID: string, projectID: string,
-    authorize: () => Promise<void>, activity?: ActivityProbe, recover=false) {
+    authorize: () => Promise<void>, activity?: ActivityProbe, recover=false, requestedGrant?: string) {
     const scope = workspaceOwnerScope(file,ownerID);
     const project = scope.projects.find(p => p.id === projectID);
     if (!project) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+    const grantID = requestedGrant ?? project.policy.grantID;
+    if (!project.reclaimGrants.has(grantID)) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
     const current = () => {
-        const latest=workspaceOwnerScope(file,ownerID),policy=latest.projects.find(p=>p.id===projectID)?.policy;
-        if (latest.worker.registration.machineID!==scope.worker.registration.machineID || !policy
-            || canonicalBody(policy)!==canonicalBody(project.policy)) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+        const latest=workspaceOwnerScope(file,ownerID), entry=latest.projects.find(p=>p.id===projectID);
+        if (latest.worker.registration.machineID!==scope.worker.registration.machineID || !entry?.reclaimGrants.has(grantID)
+            || canonicalBody(entry.policy)!==canonicalBody(project.policy)) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
     };
     const { lifecycle } = openWorkspaceLifecycle(scope.config.workerConfig,project.policyFile,{
         reclaimRemoteURL:reclaimPin(projectID),homeDirectory:scope.config.homeDirectory,processProbeSocket:scope.config.processProbeSocket,readOnly:false,activity,
-        ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
+        automaticReclaimGrant:grantID,ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
     });
     // The privileged occupancy probe is already pinned to this archive root.
     const archive=join(scope.config.stateDirectory,'requested-reclamation');

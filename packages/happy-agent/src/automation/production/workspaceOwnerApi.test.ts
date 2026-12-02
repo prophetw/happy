@@ -2,18 +2,93 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, renameSync, linkSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { WorkspaceLifecycle } from '../rest/workspaceLifecycle';
-import { workspaceGit } from '../rest/taskWorkspaces';
+import { prepareWorkspace, workspaceGit, workspaceResources, workspaceResult } from '../rest/taskWorkspaces';
+import { TaskScheduler } from '../rest/taskScheduler';
 import { dueRequestedReclaims, readReclaimRequest, saveReclaimRequest } from '../rest/workspaceReclaimRequests';
 import { workspaceOwnerFixture, fixtureGit } from '../rest/fixtures/workspaceOwnerFixture';
 import { ApiError } from '../rest/schema';
-import { workspaceOwnerScope, workspaceOwnerControlProjects } from './workspaceOwner';
+import { executeWorkspaceReclamation, workspaceOwnerScope, workspaceOwnerControlProjects } from './workspaceOwner';
 import { openWorkspaceLifecycle } from './workspaces';
 import { directoryProjectID } from '../rest/schema';
 import { createWorkspaceOwnerApi } from './workspaceOwnerApi';
 const fixtures:Awaited<ReturnType<typeof workspaceOwnerFixture>>[]=[];
 const fixture=async()=>{const f=await workspaceOwnerFixture();fixtures.push(f);return f;};
+it('checks the exact automatic reclaim scope with the background credential without scheduling a cleanup', async () => {
+    const f = await fixture();
+    const config = JSON.parse(readFileSync(f.configFile, 'utf8'));
+    const save = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value));
+    const socket = join(f.root, 'probe.sock'), probe = createServer();
+    await new Promise<void>(resolve => probe.listen(socket, resolve));
+    save(f.configFile, { ...config, processProbeSocket: socket,
+        projects: [{ ...config.projects[0], automaticReclaimGrants: ['second-dot'] }] });
+    fixtureGit(f.repo, 'remote', 'add', 'origin', f.repo);
+    const policy = { ...f.policy, remote: 'origin', reclaimRemoteURL: f.repo };
+    save(f.policyFile, policy);
+    const scope = { ...f.scope, grantID: f.policy.grantID };
+    let authorized = true;
+    const verifyControl = vi.fn(async (credential: string | undefined) => {
+        expect(credential).toBe('Bearer background');
+        return authorized ? [scope.projectID] : [];
+    });
+    const run = vi.fn(f.run);
+    const app = createWorkspaceOwnerApi({ configFile: f.configFile, jobEntry: 'unused', verifyControl, run,
+        verifyOwner: async () => 'fixture-owner', reclaimCredential: () => 'Bearer background' });
+    const check = async (target = scope) => (await app.inject({ method: 'POST', url: '/api/workspace-owner/v1/reclaim-policy',
+        headers: f.headers, payload: target })).json();
+    try {
+        expect((await check()).data).toEqual({ ...scope, policy: 'automatic' });
+        expect((await check({ ...scope, grantID: 'second-dot' })).data.policy).toBe('automatic');
+        expect((await check({ ...scope, grantID: 'other' })).data.policy).toBe('manual');
+        expect((await check({ ...scope, projectID: 'unmanaged' })).data.policy).toBe('manual');
+        expect((await check({ ...scope, machineID: 'other' })).error.code).toBe('WORKSPACE_SCOPE_DENIED');
+        authorized = false;
+        expect((await check()).data.policy).toBe('manual');
+        save(f.policyFile, { ...policy, reclaimRemoteURL: undefined });
+        authorized = true;
+        expect((await check()).data.policy).toBe('manual');
+        save(f.policyFile, { ...policy, reclaimRemoteURL: join(f.root, 'wrong-remote') });
+        expect((await check()).data.policy).toBe('manual');
+        expect(verifyControl).toHaveBeenCalledTimes(3);
+        await new Promise<void>(resolve => probe.close(() => resolve()));
+        save(f.policyFile, policy);
+        expect((await check()).error.code).toBe('WORKSPACE_INSPECTION_UNCONFIRMED');
+        expect(run).not.toHaveBeenCalled();
+    } finally { if (probe.listening) probe.close(); await app.close(); }
+});
 afterEach(async()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();for(const f of fixtures.splice(0)){await f.app.close();rmSync(f.root,{recursive:true,force:true});}});
+
+it('reclaims a second Dot on the same repository without consuming another grant’s pending request', async () => {
+    const f = await fixture(), owner = 'fixture-owner';
+    const config = JSON.parse(readFileSync(f.configFile, 'utf8'));
+    config.projects[0].automaticReclaimGrants = ['second-dot'];
+    writeFileSync(f.configFile, JSON.stringify(config));
+    fixtureGit(f.repo, 'remote', 'add', 'origin', f.repo);
+    writeFileSync(f.policyFile, JSON.stringify({ ...f.policy, remote: 'origin', reclaimRemoteURL: f.repo }));
+    const w = await prepareWorkspace(f.queue, { requestID: 'second', grantID: 'second-dot', projectID: f.scope.projectID,
+        root: f.repo, execution: { mode: 'worktree' } });
+    const sessionID = 'second-session';
+    f.queue.transaction(state => { state.workspaces.find(item => item.id === w.id)!.sessionID = sessionID; });
+    const task = f.queue.enqueue({ requestID: 'second-send', grantID: w.grantID, workerID: 'fixture-worker', sessionID,
+        workspaceID: w.id, authorization: '', text: 'work', resources: workspaceResources(w, sessionID) });
+    const scheduler = new TaskScheduler(f.queue, { authorize: async () => {}, send: async () => ({ seq: 1, id: 'second-message' }),
+        observe: async () => ({ process: 'stopped', cursor: 1, seq: 1, outcome: 'completed', ...workspaceResult(w) }), stop: async () => {} });
+    await scheduler.tick(); await scheduler.tick();
+    const activity = async () => ({ confirmed: true, blockers: [], fingerprint: 'fixture-clear' });
+    const scan = (grant: string) => executeWorkspaceReclamation(f.configFile, owner, f.scope.projectID, async () => {}, activity, true, grant);
+    // Create a due request using the second Dot's binding, then run a different grant first.
+    const lifecycle = openWorkspaceLifecycle(f.workerFile, f.policyFile, { homeDirectory: f.home, readOnly: false,
+        activity, automaticReclaimGrant: w.grantID }).lifecycle;
+    const request = await lifecycle.requestReclaim(w.id, owner);
+    await scan(f.policy.grantID);
+    expect(readReclaimRequest(f.queue.directory, w.id)?.progress).toEqual(request);
+    expect(existsSync(w.cwd)).toBe(true);
+    await expect(scan('unregistered')).rejects.toThrow('WORKSPACE_SCOPE_DENIED');
+    await scan(w.grantID);
+    expect(f.queue.receipt(task).execution).toMatchObject({ reclaimState: 'released', reclaimOperationID: request.operationID });
+    expect(existsSync(w.cwd)).toBe(false);
+}, 20_000);
 
 it('uses account-owner auth and exact project scope; rejects model/service credentials and unknown request fields',async()=>{
     const f=await fixture();

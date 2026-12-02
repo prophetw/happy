@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, appendFileSync, readdirSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ import { projectResponse } from './projection';
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
 const roots: string[] = [], dispatchers: ChildProcess[] = [];
 async function until(fn: () => boolean | Promise<boolean>) { const end = Date.now() + 15000; while (!await fn()) { if (Date.now() > end) throw Error('condition_timeout'); await new Promise(r => setTimeout(r, 25)); } }
-function setup(maxConcurrency = 2) {
+function setup(maxConcurrency = 2, lookupReclaimPolicy?: Parameters<typeof fixtureWorker>[4]) {
     const root = mkdtempSync(join(tmpdir(), 'happy-parallel-')); roots.push(root); const repo = join(root, 'repo'); mkdirSync(repo);
     git(repo, 'init', '-q'); git(repo, 'config', 'user.name', 'fixture'); git(repo, 'config', 'user.email', 'fixture@invalid');
     writeFileSync(join(repo, 'baseline'), 'unchanged'); git(repo, 'add', 'baseline'); git(repo, 'commit', '-qm', 'base');
@@ -24,7 +24,7 @@ function setup(maxConcurrency = 2) {
     const grant = { id: 'grant-a', clientID: 'client-a', userID: 'owner', workerID: 'worker', workerFingerprint: hash('fixture-key'), machineID: 'machine', projectID: 'project', projectDirectory: repo, sessionIDs: [], methods: [...methods], expiresAt: Date.now() + 600000, state: 'approved' };
     writeFileSync(join(root, 'config.json'), JSON.stringify({ registration }));
     writeFileSync(join(root, 'grants.json'), JSON.stringify({ 'grant-a': grant, 'grant-b': { ...grant, id: 'grant-b', clientID: 'client-b' } }));
-    const f = fixtureWorker(root);
+    const f = fixtureWorker(root, undefined, undefined, undefined, lookupReclaimPolicy);
     const create = async (requestID: string, execution: unknown = { mode: 'worktree' }) => {
         const result = await f.call('tasks.create', { requestID, machineID: 'machine', projectID: 'project', execution }); expect(result.ok).toBe(true); return result.data;
     };
@@ -46,6 +46,18 @@ afterEach(async () => {
 });
 
 describe('durable machine queue with actual Git worktrees and session processes', () => {
+    it('returns Owner coverage for the exact new worktree and preserves a confirmed create when the Owner is offline', async () => {
+        const lookup = vi.fn<NonNullable<Parameters<typeof fixtureWorker>[4]>>().mockResolvedValueOnce('automatic')
+            .mockRejectedValueOnce(new Error('offline'));
+        const f = setup(2, lookup);
+        const created = await f.create('new-worktree');
+        expect(created.execution.reclaimPolicy).toBe('automatic');
+        expect(lookup).toHaveBeenCalledWith({ machineID: 'machine', projectID: 'project', grantID: 'grant-a' });
+        const replay = await f.call('requests.get', { requestID: 'new-worktree' });
+        expect(replay.data).toMatchObject({ sessionID: created.sessionID, execution: { directory: created.execution.directory, reclaimPolicy: 'unknown' } });
+        expect((await f.create('shared-checkout', { mode: 'legacy' })).execution.reclaimPolicy).toBeUndefined();
+        expect(lookup).toHaveBeenCalledTimes(2);
+    });
     it('runs two distinct worktrees; third waits and auto-starts; main remains byte-for-byte unchanged', async () => {
         const f = setup(), before = git(f.repo, 'status', '--porcelain=v1'), base = git(f.repo, 'rev-parse', 'HEAD');
         writeFileSync(join(f.repo, 'user-dirty'), 'preserve');

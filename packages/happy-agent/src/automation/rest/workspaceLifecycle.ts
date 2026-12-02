@@ -28,7 +28,7 @@ const absolute = z.string().max(4096).refine(s => isAbsolute(s) && resolve(s) ==
 export const workspacePolicySchema = z.object({ version: z.literal(1), id, machineID: id, grantID: id, projectID: id,
     root: absolute, mainRef: z.string().regex(/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9_./-]{0,240}$/)
         .refine(ref=>!ref.includes('..') && !ref.includes('//') && !ref.split('/').some(part=>part.startsWith('.')||part.endsWith('.lock')) && !/[./]$/.test(ref)),
-    remote: id.optional(), reclaimRemoteURL:z.string().min(1).max(4096).optional(), delivery: z.object({
+    remote: id.optional(), reclaimRemoteURL:z.string().min(1).max(4096).optional(), allowHttpWithLocalMain:z.literal(true).optional(), delivery: z.object({
         strategy:z.enum(['direct','pr']), remoteURL:z.string().min(1).max(4096).regex(/^[^\x00-\x1f]+$/),
         github:githubDeliveryPolicySchema.optional(),
         test:z.array(z.string().min(1).max(4096).regex(/^[^\x00-\x1f]+$/)).min(1).max(32),
@@ -872,9 +872,10 @@ export class WorkspaceLifecycle {
 
     async requestedReclaimDue(root:string,ownerID:string,automatic=false) {
         if(this.queue.access.readOnly||!this.policy.allowApply||!this.archiveActivity) return;
-        const discarded=this.queue.transaction(state=>new Set(state.workspaces.filter(w=>w.retirement?.retainedRef==='').map(w=>w.id)),true);
+        const excluded=this.queue.transaction(state=>new Set(state.workspaces.filter(w=>w.projectID===this.policy.projectID
+            && (w.retirement?.retainedRef==='' || w.grantID!==this.policy.grantID)).map(w=>w.id)),true);
         const due=dueRequestedReclaims(this.queue.directory,this.now(),automatic).filter(record=>record.projectID===this.policy.projectID
-            &&record.ownerID===ownerID&&!discarded.has(record.workspaceID))
+            &&record.ownerID===ownerID&&!excluded.has(record.workspaceID))
             .sort((a,b)=>a.nextAt-b.nextAt||a.workspaceID.localeCompare(b.workspaceID));
         if(!due.length)return;
         await this.locked(due[0].workspaceID,async(fd)=>{

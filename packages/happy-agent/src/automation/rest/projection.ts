@@ -10,7 +10,7 @@ const fields = new Set(['version','ok','requestID','data','error','code','retrya
     'options','agents','agent','models','permissionModes','efforts','defaultAgent','defaultModel','defaultPermissionMode','defaultEffort',
     'model','permissionMode','effort','execution','executionState','executionDispatched','queueID','queueReason','blockers','resource','resourceName','since','canCancel','recovery','mode','directory','branch','baseCommit','projectID','port','resources','resultCommit','dirty','workspaceState','retainedRef','retainedCommit',
     'source','time','timing','admittedAt','resourceAt','startedAt','endedAt','checkoutDigest','reviewPending','candidateCommit','candidateTree','testResult','testCleanup','command','exitCode',
-    'reclaimState','reclaimReason','reclaimOperationID']);
+    'reclaimState','reclaimReason','reclaimOperationID','reclaimPolicy']);
 /** Last boundary: never serialize arbitrary worker objects or transport errors to a cloud caller. */
 export function projectResponse(input: unknown, remoteRef = false): Record<string, unknown> {
     const project = (value: unknown, depth: number, key = ''): unknown => {
@@ -25,6 +25,14 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (Array.isArray(value)) { if (value.length > 500) throw new ApiError('INVALID_WORKER_RESPONSE', 502); return value.map(v => project(v, depth+1,key)); }
         if (!value || typeof value !== 'object') return undefined;
         const projected = Object.fromEntries(Object.entries(value).filter(([k]) => fields.has(k)).map(([k,v]) => [k, project(v, depth+1,k)]));
+        // A permanent reclaim records the delivered branch on the Owner. Only archival
+        // retirement creates a retained Git ref. The public progress receipt covers a purge.
+        if (key === 'execution' && projected.reclaimOperationID && projected.reclaimState
+            && String((value as Record<string, unknown>).retainedRef).startsWith('refs/heads/')) {
+            delete projected.workspaceState;
+            delete projected.retainedRef;
+            delete projected.retainedCommit;
+        }
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)
             && projected.agents.some(agent => agent?.agent === 'codebuddy')) {
             const details = codeBuddyOptionsDetailsSchema.safeParse((value as Record<string, unknown>).codebuddy);

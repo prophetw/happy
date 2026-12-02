@@ -2,19 +2,21 @@ import Fastify from 'fastify';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { fork } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { userInfo } from 'node:os';
 import { setTimeout } from 'node:timers';
 import { z, ZodError } from 'zod';
-import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspacePlanSchema,
+import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspacePlanSchema, workspaceReclaimScopeSchema,
     workspaceReadSchema, workspaceResultSchema, workspaceWriteSchema, workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceDeliveryRequestSchema, workspaceDeliveryReceiptSchema, workspaceOperationSchema, type WorkspaceMutation } from '@slopus/happy-wire';
 import { happyOwnerVerifier, canonicalBody } from '../rest/auth';
 import { MetadataStore } from '../rest/store';
 import { ApiError } from '../rest/schema';
 import { isServiceAuthorization } from '../rest/serviceTokens';
 import { hash } from '../journal';
-import { readWorkspaceOwnerConfig, workspaceOwnerScope, workspaceOwnerControlProjects } from './workspaceOwner';
+import { readWorkspaceOwnerConfig, workspaceOwnerScope, workspaceOwnerControlProjects, reclaimPin } from './workspaceOwner';
+import { reclaimRemotePin } from '../rest/workspaceReclaimGit';
 import { readProductionConfig } from './config';
 import { dueRequestedReclaims } from '../rest/workspaceReclaimRequests';
 import { dueReclaimProjects } from '../rest/workspaceReclaimState';
@@ -95,7 +97,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         if (req.headers.authorization?.startsWith('Happy')||isServiceAuthorization(req.headers.authorization)) throw new ApiError('OWNER_AUTH_REQUIRED',401);
         const ownerID = await verifyOwner(req.headers.authorization);
         workspaceOwnerScope(options.configFile, ownerID); owners.set(req, ownerID);
-        if(mcp) return; // Each tool selects its own read or write scope.
+        if(mcp || req.url === `${base}/reclaim-policy`) return; // These routes select their own Control scope.
         allowedProjects.set(req,new Set(await verifyControl(req.headers.authorization,ownerID,req.url===`${base}/read`||req.url===`${base}/catalog`)));
     });
     app.setErrorHandler((error,req,reply) => {
@@ -123,12 +125,14 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
             if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply && project.policy.remote) {
-                // A failed project must not starve the other projects in this pass.
-                try {
-                    const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
-                    if (!result.ok) throw new ApiError(result.error.code,503);
-                } catch(error) {
-                    console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
+                for (const grantID of project.reclaimGrants) {
+                    if (closing) break;
+                    try {
+                        const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,grantID,recover},undefined,authorization);
+                        if (!result.ok) throw new ApiError(result.error.code,503);
+                    } catch(error) {
+                        console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
+                    }
                 }
             }
         }
@@ -228,6 +232,31 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             if(!reply.raw.headersSent) {reply.raw.writeHead(503,{'content-type':'application/json'});reply.raw.end('{"error":"mcp_unavailable"}');}
             await server.close();
         }
+    });
+    app.post(`${base}/reclaim-policy`, async req => {
+        const target = workspaceReclaimScopeSchema.parse(req.body);
+        const ownerID = owners.get(req)!;
+        const { config, worker, projects } = workspaceOwnerScope(options.configFile, ownerID);
+        if (worker.registration.machineID !== target.machineID) throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
+        const project = projects.find(p => p.id === target.projectID);
+        if (!project?.reclaimGrants.has(target.grantID)) return ok({ ...target, policy: 'manual' });
+        const policy = project.policy;
+        if (!policy.allowApply || !config.processProbeSocket) return ok({ ...target, policy: 'manual' });
+        if (!lstatSync(config.processProbeSocket, { throwIfNoEntry: false })?.isSocket())
+            throw new ApiError('WORKSPACE_INSPECTION_UNCONFIRMED', 503);
+        try {
+            await reclaimRemotePin({ ...policy, reclaimRemoteURL: policy.reclaimRemoteURL ?? reclaimPin(target.projectID) });
+        } catch (error) {
+            if (error instanceof ApiError && error.code === 'WORKSPACE_REMOTE_UNCONFIRMED') return ok({ ...target, policy: 'manual' });
+            throw error;
+        }
+        // The background job must have its own credential and write scope, even when the caller can read the catalog.
+        const credential = options.reclaimCredential?.();
+        if (!credential) return ok({ ...target, policy: 'manual' });
+        if (credential !== req.headers.authorization && await verifyOwner(credential) !== ownerID)
+            throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
+        const allowed = await verifyControl(credential, ownerID);
+        return ok({ ...target, policy: allowed.includes(target.projectID) ? 'automatic' : 'manual' });
     });
     app.post(`${base}/catalog`,async req => {
         const s = workspaceOwnerScope(options.configFile,owners.get(req)!);

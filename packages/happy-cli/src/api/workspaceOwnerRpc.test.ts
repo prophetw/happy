@@ -1,10 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWorkspaceOwnerRpc } from './workspaceOwnerRpc';
+import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from './workspaceOwnerRpc';
 
 const config = { url: 'http://127.0.0.1:18989/', origin: 'http://127.0.0.1:8989' };
 afterEach(() => vi.unstubAllGlobals());
 
 describe('paired Workspace Owner RPC', () => {
+    it('accepts only the policy for the exact dispatch and preserves an unknown answer when the Owner is unavailable', async () => {
+        const scope = { machineID: 'machine', projectID: 'project', grantID: 'grant' };
+        const fetch = vi.fn();
+        vi.stubGlobal('fetch', fetch);
+        const rpc = createWorkspaceOwnerRpc(config, scope.machineID, () => 'token');
+        for (const policy of ['automatic', 'manual']) {
+            fetch.mockResolvedValueOnce({ status: 200, json: async () => ({ version: 1, ok: true, data: { ...scope, policy } }) });
+            expect(await readWorkspaceReclaimPolicy(rpc, scope)).toBe(policy);
+        }
+        fetch.mockResolvedValueOnce({ status: 200, json: async () => ({ version: 1, ok: true, data: { ...scope, grantID: 'other', policy: 'automatic' } }) });
+        expect(await readWorkspaceReclaimPolicy(rpc, scope)).toBe('unknown');
+        fetch.mockRejectedValueOnce(new Error('offline'));
+        expect(await readWorkspaceReclaimPolicy(rpc, scope)).toBe('unknown');
+        expect(await readWorkspaceReclaimPolicy(undefined, scope)).toBe('unknown');
+    });
     it('only allows a locally configured Owner and fixed routes on the paired machine', async () => {
         expect(createWorkspaceOwnerRpc({ ...config, url: 'https://owner.example' }, 'machine', () => 'token')).toBeUndefined();
         expect(createWorkspaceOwnerRpc({ ...config, origin: 'http://127.0.0.1:8989/path' }, 'machine', () => 'token')).toBeUndefined();

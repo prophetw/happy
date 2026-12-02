@@ -42,6 +42,10 @@ Happy 设置和 Dots 工作台有 **项目工作区** 入口。Dot 的原工作�
 
 ## 专属任务的后台回收
 
+创建专属 worktree 时，Worker 向配对机器的 Workspace Owner 核对项目和派发授权。原任务卡和续办卡沿用这张创建回执。Owner 确认有自动回收策略、固定远端、占用探针和后台执行权限时显示「工作区可自动回收」。项目或派发授权未纳管、策略不完整时显示「工作区需手动清理」。Owner 离线、版本较旧或创建回执缺少证据时显示「工作区回收方式待确认」。实际进度以工作区后续回执为准。
+
+多个 Dot 共享项目时，在 Owner 的同一条 `projects[]` 中将其他已批准的派发授权填入 `automaticReclaimGrants`。后台按授权分别核对和补扫。项目策略中的 `grantID` 继续用于原有管理操作。对于只能通过 HTTP 访问的 Git 远端，项目管理员可在固定 `reclaimRemoteURL` 的策略中显式设置 `allowHttpWithLocalMain: true`。此时每次核实都要求远端分支、本地主分支及其远端跟踪分支指向相同提交。出现差异时保留工作区。
+
 Worker 在 Git 创建专属 worktree 前先登记收尾。任务完成、失败或取消后，Workspace Owner
 沿已有账户和项目授权核对当前工作区、同会话的其他任务以及远端主干。普通派活无需设置
 `retireAfterIntegration`。仍在其他任务、审阅或恢复中使用的工作区继续保留。

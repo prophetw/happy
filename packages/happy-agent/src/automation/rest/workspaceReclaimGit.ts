@@ -6,26 +6,39 @@ import { integrationProof } from './workspaceDeliveryEvidence';
 import { githubDelivery, type githubDeliveryPolicySchema } from './workspaceGithubDelivery';
 import type { z } from 'zod';
 
-type Policy = { root: string; remote?: string; mainRef: string; reclaimRemoteURL?: string; delivery?: {
+type Policy = { root: string; remote?: string; mainRef: string; reclaimRemoteURL?: string; allowHttpWithLocalMain?: boolean; delivery?: {
     remoteURL: string; github?: z.infer<typeof githubDeliveryPolicySchema>;
 } };
 export type ReclaimTarget = { commit: string; remoteURL: string; head: string; proof: 'ancestor' | 'exact-content' | 'pull-request' };
 
-export async function readReclaimTarget(policy: Policy): Promise<{ commit: string; remoteURL: string }> {
+export async function reclaimRemotePin(policy: Policy): Promise<string> {
     const pin = policy.reclaimRemoteURL ?? policy.delivery?.remoteURL;
     if (!policy.remote || !pin) throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
     const configured = await workspaceGit(policy.root, ['remote', 'get-url', '--all', policy.remote]);
     // Reject rewritten or ambiguous transport and query the already pinned URL.
     if (pin !== configured || /[\x00-\x20]/.test(pin) || pin.includes('::')
         || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(pin) && !/^(?:https|ssh|git|file):\/\//.test(pin)
-        || /^https:\/\/[^/]*@/.test(pin))
+            && !(policy.allowHttpWithLocalMain && pin.startsWith('http://'))
+        || /^https?:\/\/[^/]*@/.test(pin))
         throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
+    return pin;
+}
+
+export async function readReclaimTarget(policy: Policy): Promise<{ commit: string; remoteURL: string }> {
+    const pin = await reclaimRemotePin(policy);
     try {
+        const http = pin.startsWith('http://');
+        // For an explicitly enabled HTTP origin, the live advertisement must match both
+        // independently retained refs in the original checkout. Never follow HTTP redirects.
+        const localTips = http ? await workspaceGit(policy.root, ['rev-parse', policy.mainRef + '^{commit}',
+            'refs/remotes/' + policy.remote + '/' + policy.mainRef.slice('refs/heads/'.length) + '^{commit}']) : undefined;
         // Give the pinned SSH host time to finish a cold connection. The
         // Owner still bounds a probe and retains the checkout on timeout.
-        const result = await workspaceGit(policy.root, ['ls-remote','--refs','--',pin,policy.mainRef],undefined,12_000);
+        const result = await workspaceGit(policy.root, [...(http ? ['-c','http.followRedirects=false'] : []),
+            'ls-remote','--refs','--',pin,policy.mainRef],undefined,12_000);
         const [commit,ref] = result.split('\t');
-        if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(commit) && ref === policy.mainRef)
+        if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(commit) && ref === policy.mainRef
+            && (localTips === undefined || localTips === commit + '\n' + commit))
             return { commit, remoteURL:pin };
     } catch { /* An offline remote cannot prove integration. */ }
     throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
@@ -49,6 +62,7 @@ export async function proveReclaimTarget(policy: Policy, repository: string, scr
         };
         try { await workspaceGit(proofRoot, ['cat-file', '-e', target.commit + '^{commit}']); }
         catch {
+            if (target.remoteURL.startsWith('http://')) throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
             scratch = await mkdtemp(join(scratchRoot, 'git-proof-'));
             const format = await workspaceGit(policy.root, ['rev-parse', '--show-object-format']);
             await workspaceGit(scratch, ['init', '--bare', '--object-format=' + format]);

@@ -47,16 +47,23 @@ type MemoryTarget = DotMemoryTarget & { nonce: number };
 const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.stringify([draft.scope, draft.key.trim().normalize('NFC')]);
 
 function taskWorkspaceSummary(execution?: {
-    mode: string; workspaceState?: string; reclaimState?: string; reclaimReason?: string; dirty?: boolean;
+    mode: string; workspaceState?: string; reclaimState?: string; reclaimReason?: string; reclaimOperationID?: string;
+    reclaimPolicy?: 'automatic' | 'manual' | 'unknown'; dirty?: boolean;
 }) {
     if (execution?.mode !== 'worktree') return;
     if (execution.workspaceState === 'retired' || execution.reclaimState === 'released') return '工作区已回收';
+    if (!execution.reclaimOperationID && execution.workspaceState !== 'retiring') {
+        if (execution.reclaimPolicy === 'manual') return '工作区需手动清理';
+        if (execution.reclaimPolicy !== 'automatic' && (!execution.reclaimReason || execution.reclaimReason === 'task_running'))
+            return '工作区回收方式待确认';
+    }
     if (execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN') return '待合并 · 核实合入后自动收尾';
-    if (execution.reclaimReason === 'task_running') return '任务结束后检查回收';
+    if (execution.reclaimReason === 'task_running') return '工作区可自动回收';
     if (execution.reclaimReason === 'queued_running_or_recovery_reference') return '等待其他任务或恢复操作释放工作区';
     if (execution.reclaimReason === 'workspace_idle_close_pending') return '自动收尾中 · 正在关闭空闲执行会话';
     if (execution.reclaimState === 'attention' || execution.dirty) return '工作区需处理 · 查看原因';
     if (execution.reclaimState === 'waiting' || execution.workspaceState === 'retiring') return '工作区正在自动收尾';
+    return execution.reclaimPolicy === 'automatic' ? '工作区可自动回收' : '工作区回收方式待确认';
 }
 
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
@@ -511,7 +518,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         const explanation = reason && testloopWorkQueueReason(reason);
         const readableReason = explanation && (explanation !== reason || !/^[a-z\d_-]{2,}$/i.test(explanation)) ? explanation : null;
         const hint = preview ? null : !compactPanel ? (task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') ? task.recovery : null)
-            : foreground ? (workspace && workspace !== '任务结束后检查回收' && workspace !== '工作区已回收' ? workspace
+            : foreground ? (workspace && workspace !== '工作区可自动回收' && workspace !== '工作区已回收' ? workspace
                 : task.recovery || readableReason) : null;
         const detailLabel = canCancelWork(task) ? '详情 · 可取消' : canDismissWork(task) ? '详情 · 可移出待办' : '详情';
         const title = <Text style={[body, titleStyle, narrowIos && { flex: 1 }]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>;
@@ -536,7 +543,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             </View>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
-            {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
+            {workspace && workspace !== hint && <Text style={muted}>{workspace}</Text>}
             </Pressable>
             {own && !preview && <View style={{ alignItems: 'flex-start' }}>
                 {section === 'attention' && canDismissWork(task) && action('移出待办', () => void runWorkAction(task, 'dismiss'),
@@ -734,6 +741,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </>)}
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, <>
             <Text accessibilityLiveRegion="polite" style={body}>{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            {!selectedWorkspaceReleased && selectedTask.execution?.mode === 'worktree' &&
+                <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
             {selectedTask.status==='failed' && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
                 key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId}
@@ -749,7 +758,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
                     released={selectedTask.execution.workspaceState==='retired' || selectedTask.execution.reclaimState==='released'}
-                    state={selectedTask.execution.reclaimState} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
+                    state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
+                        ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             <Text style={body}>{selectedTask.instruction}</Text>
             {selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
             {!compactPanel && taskDetails}

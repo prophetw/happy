@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { verifyAutomationWorkerOwner } from '@/api/automationIdentity';
+import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from '@/api/workspaceOwnerRpc';
 import { createDaemonTransport, HTTPWorkerRunner, ProofClient, QueueLedgerError, type DaemonTransportBindings,
     type ProofIdentity, type WorkerPresenceEvent, type WorkerRegistration } from 'happy-agent/automation';
 import type { Machine } from '@/api/types';
@@ -37,8 +38,10 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     try {
         const pinsFile = process.env.HAPPY_CONTROL_REMOTE_REFS_FILE;
         const pins = pinsFile ? readRemoteRefPins(pinsFile) : undefined;
+        const owner = createWorkspaceOwnerRpc({ url: process.env.HAPPY_WORKSPACE_OWNER_RPC_URL,
+            origin: process.env.HAPPY_WORKSPACE_OWNER_RPC_ORIGIN }, machine.id, () => bindings.token);
         runner = new HTTPWorkerRunner(client, options.registration, transport, join(bindings.happyHomeDir, 'automation-worker'),
-            Date.now, undefined, undefined, pins);
+            Date.now, undefined, undefined, pins, target => readWorkspaceReclaimPolicy(owner, target));
     }
     catch (error) {
         if (error instanceof QueueLedgerError) {

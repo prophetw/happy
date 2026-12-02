@@ -113,7 +113,11 @@ export const workspaceDeliveryRequestSchema = z.discriminatedUnion('action', [
     z.object({action:z.literal('resume-delivery'),...scope,workspaceID:digest,operationID:id}).strict(),
 ]);
 export const WORKSPACE_OWNER_MACHINE_RPC = 'workspace-owner-v1';
+export const workspaceReclaimScopeSchema = z.strictObject({ machineID: id, projectID: id, grantID: id });
+export type WorkspaceReclaimScope = z.infer<typeof workspaceReclaimScopeSchema>;
+export const workspaceReclaimPolicySchema = workspaceReclaimScopeSchema.extend({ policy: z.enum(['automatic', 'manual']) });
 export const workspaceOwnerRpcRequestSchema = z.discriminatedUnion('route', [
+    z.strictObject({ route: z.literal('reclaim-policy'), body: workspaceReclaimScopeSchema }),
     z.strictObject({ route: z.literal('catalog'), body: z.strictObject({ ownerDiscard: z.literal(true).optional() }) }),
     z.strictObject({ route: z.literal('read'), body: workspaceReadSchema }),
     z.strictObject({ route: z.literal('write'), body: workspaceWriteSchema }),
