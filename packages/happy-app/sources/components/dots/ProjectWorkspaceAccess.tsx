@@ -30,8 +30,11 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
     const machine = candidates.find(candidate => candidate.id === selectedID)
         ?? (candidates.length === 1 ? candidates[0] : undefined);
     // Prefer encrypted machine RPC whenever a paired machine advertises Workspace Owner
-    // (works across 8989, private/public HTTPS /happy/, and iOS); fall back to local HTTP only when unpaired on Web.
-    const useRpc = native || candidates.length > 0;
+    // (works across 8989, private/public HTTPS /happy/, and iOS); fall back to same-origin
+    // local HTTP proxy only on loopback origins (8989 / local browser fixtures) when unpaired.
+    const localHttpOrigin = !native && typeof window !== 'undefined'
+        && ['127.0.0.1', 'localhost'].includes(window.location.hostname);
+    const useRpc = native || candidates.length > 0 || !localHttpOrigin;
     const machineID = useRpc ? machine?.id : undefined;
     const scope = React.useCallback(() => current() && (!useRpc
         || (!!machineID && !!storage.getState().machines[machineID])), [current, useRpc, machineID]);
