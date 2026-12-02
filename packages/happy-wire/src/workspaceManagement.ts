@@ -2,8 +2,22 @@ import { z } from 'zod';
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
-export const workspaceDiscardTaskSchema = z.strictObject({ requestID:id, sessionID:id, queueID:digest });
+export const workspaceDiscardTaskSchema = z.strictObject({ requestID:id, sessionID:id, queueID:digest, state:z.enum(['completed','cancelled']).optional(), grantID:id.optional() });
 export type WorkspaceDiscardTask = z.infer<typeof workspaceDiscardTaskSchema>;
+export const workspaceCloseoutChoice = z.enum(['keep', 'reclaim', 'deliver']);
+export const workspaceCreationScopeSchema = z.strictObject({
+    machineID: id, projectID: id, grantID: id, createRequestID: id,
+});
+export const workspaceAdmissionSchema = workspaceCreationScopeSchema.extend({
+    ownerID: id, root: z.string().startsWith('/').max(4096), workspaceID: digest, policy: digest,
+    choice: z.enum(['reclaim', 'deliver']),
+});
+export type WorkspaceCreationScope = z.infer<typeof workspaceCreationScopeSchema>;
+export type WorkspaceAdmission = z.infer<typeof workspaceAdmissionSchema>;
+export const workspaceAdmissionRequestSchema = workspaceCreationScopeSchema.extend({
+    projectPolicy:z.strictObject({root:z.string().startsWith('/').max(4096),remote:id,mainBranch:z.string().min(1).max(180),remoteURL:z.string().min(1).max(4096)}).optional(),
+    action: z.enum(['check', 'register']), choice: z.enum(['reclaim','deliver']),
+});
 const commit = z.string().regex(/^[a-f0-9]{40,64}$/);
 export const workspacePlanSchema = z.object({ version: z.literal(1), id: digest, policy: digest, workspaceID: digest,
     purpose: z.literal('discard').optional(), task: workspaceDiscardTaskSchema.optional(),
@@ -25,10 +39,18 @@ export const workspaceDispositionSchema = z.object({ kind: z.enum(['integrated',
     proof: z.enum(['ancestor','patch-equivalent','exact-content','pull-request','retained-ref']), source: z.string(), recordedAt: z.number(), taskDigest: digest,
     sourceTaskID: digest, sourceRequestID: id,
 }).strict();
+export const workspaceCardTargetSchema = workspaceCreationScopeSchema.extend({
+    task: workspaceDiscardTaskSchema, directory: z.string().startsWith('/').max(4096), baseCommit: commit,
+});
+export const workspaceCardActionSchema = workspaceCardTargetSchema.extend({
+    action:z.enum(['adopt-workspace','retain-workspace','retry-closeout']), operationID:id,
+});
+export type WorkspaceCardAction = z.infer<typeof workspaceCardActionSchema>;
+export const workspaceCardReceiptSchema = z.strictObject({workspaceID:digest,operationID:id,action:workspaceCardActionSchema.shape.action});
 export const workspaceDeliveryReceiptSchema = z.object({
     operationID:id, head:commit, phase:z.enum(['authorized','testing','tested','push-intent','pushed','pr-intent','pr-open','merge-intent','merged','released']),
     updatedAt:z.number(), remote:id.optional(), targetRef:z.string().optional(), branch:z.string().optional(),
-    testedOn:commit.optional(), testExitCode:z.number().int().optional(),
+    integrationCommit:commit.optional(), testedOn:commit.optional(), testExitCode:z.number().int().optional(),
     pullRequest:z.number().int().positive().optional(), pullRequestMerge:commit.optional(),
     pushedAt:z.number().optional(), mergedAt:z.number().optional(), mergedTarget:commit.optional(),
     blocker:z.string().max(2048).optional(),
@@ -112,12 +134,16 @@ export const workspaceDeliveryRequestSchema = z.discriminatedUnion('action', [
         head:commit, requestID:id, evidence:z.string().trim().max(16000).optional()}).strict(),
     z.object({action:z.literal('resume-delivery'),...scope,workspaceID:digest,operationID:id}).strict(),
 ]);
+export const WORKSPACE_KEEP_CREATE_RPC = 'workspace-keep-create-v1';
+export const workspaceKeepReceiptSchema = workspaceCreationScopeSchema.extend({ workspaceID:digest, held:z.literal(true) });
 export const WORKSPACE_OWNER_MACHINE_RPC = 'workspace-owner-v1';
 export const workspaceReclaimScopeSchema = z.strictObject({ machineID: id, projectID: id, grantID: id });
 export type WorkspaceReclaimScope = z.infer<typeof workspaceReclaimScopeSchema>;
 export const workspaceReclaimPolicySchema = workspaceReclaimScopeSchema.extend({ policy: z.enum(['automatic', 'manual']) });
 export const workspaceOwnerRpcRequestSchema = z.discriminatedUnion('route', [
     z.strictObject({ route: z.literal('reclaim-policy'), body: workspaceReclaimScopeSchema }),
+    z.strictObject({ route: z.literal('closeout'), body: workspaceCardActionSchema }),
+    z.strictObject({ route: z.literal('admission'), body: workspaceAdmissionRequestSchema }),
     z.strictObject({ route: z.literal('catalog'), body: z.strictObject({ ownerDiscard: z.literal(true).optional() }) }),
     z.strictObject({ route: z.literal('read'), body: workspaceReadSchema }),
     z.strictObject({ route: z.literal('write'), body: workspaceWriteSchema }),

@@ -20,13 +20,13 @@ const attemptSchema = z.strictObject({
 });
 type Attempt = z.infer<typeof attemptSchema>;
 const sameTask = (a: WorkspaceDiscardTask, b: WorkspaceDiscardTask) =>
-    a.queueID === b.queueID && a.requestID === b.requestID && a.sessionID === b.sessionID;
+    a.grantID === b.grantID && a.state === b.state && a.queueID === b.queueID && a.requestID === b.requestID && a.sessionID === b.sessionID;
 const sameTarget = (a: DotWorkDiscardTarget, b: DotWorkDiscardTarget) =>
     a.machineID === b.machineID && a.projectID === b.projectID && sameTask(a.task,b.task);
 
-export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, current, hasBinding, dismissed, dismiss, onReleased }: {
+export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, current, hasBinding, dismissed, dismiss, onReleased, failed = true }: {
     binding: DotWorkDiscardBinding; workspaceSessionId: string; accountScope: string;
-    current: () => boolean; hasBinding: boolean; dismissed: boolean;
+    current: () => boolean; hasBinding: boolean; dismissed: boolean; failed?:boolean;
     dismiss: (task: WorkspaceDiscardTask) => Promise<unknown>;
     onReleased: () => void;
 }) {
@@ -90,7 +90,7 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
             return;
         }
         if (!catalog.taskDiscard) {
-            setError('此执行电脑的 Workspace Owner 尚未提供按失败任务删除。');
+            setError('此执行电脑的 Workspace Owner 尚未提供按原任务回执删除。');
             return;
         }
         const ticket=await client.plan({ action:'task-discard-plan',...target });
@@ -179,6 +179,6 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
                 {button('确认删除并移出待办',confirm,true)}
             </> : preview.ticket.plan.reasons.map(reason=><Text key={reason} style={text}>{workspaceReason(reason)}</Text>)}
             {button('返回',()=>setPreview(undefined))}
-        </View> : !dismissed && hasBinding && button('移出待办并删除工作区',prepare)}
+        </View> : !dismissed && hasBinding && button(failed ? '移出待办并删除工作区' : '放弃本单成果并释放',prepare)}
     </View>;
 }

@@ -1,3 +1,5 @@
+import { taskDiscardReceipt, workspaceCloseoutEvidence } from './workspaceCloseout';
+import { workspaceAdmissionSchema, type WorkspaceAdmission } from '@slopus/happy-wire';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, writeFileSync, fsyncSync } from 'node:fs';
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -29,7 +31,7 @@ export type QueueBlocker = {
 };
 export type LegacyCheck = { sessionID: string; resources: Resource[] };
 export type Workspace = { id: string; grantID: string; projectID: string; root: string; cwd: string;
-    permanentReclaim?: true;
+    permanentReclaim?: true; createRequestID?: string; closeoutOperations?: {id:string;fingerprint:string}[]; admission?: WorkspaceAdmission; closeoutHeld?: boolean;
     managedBy?: { machineID: string; uid: number };
     retirement?: { operationID: string; phase: 'retiring' | 'retired'; retainedRef: string; retainedCommit: string };
     repository: string; stage?: 'preparing' | 'ready'; preparationPID?: number; preparationError?: string; branch?: string; baseCommit?: string; execution: Execution; fingerprint: string;
@@ -39,7 +41,7 @@ export type QueueTask = { id: string; requestID: string; grantID: string; worker
     fingerprint: string; authorization: string; text: string; resources: Resource[]; order: number;
     state: 'queued' | 'waiting-resource' | 'preparing' | 'running' | 'canceling' | 'completed' | 'failed' | 'cancelled' | 'blocked';
     reason?: string; dispatched: boolean; seq?: number; messageID?: string; turnID?: string; cursor: number;
-    notBefore?: number; resultCommit?: string; worktreeDirty?: boolean; ownerPID?: number; processID?: number; legacy?: boolean; createdAt: number; finishedAt?: number;
+    reportDigest?: string; notBefore?: number; resultCommit?: string; worktreeDirty?: boolean; ownerPID?: number; processID?: number; legacy?: boolean; createdAt: number; finishedAt?: number;
     checkoutDigest?: string; reviewReleased?: boolean; testResult?: TestEvidence; resourceAt?: number; startedAt?: number; endedAt?: number };
 type Cancellation = { requestID: string; grantID: string; sessionID: string; sendRequestID?: string; fingerprint: string; taskIDs: string[] };
 type State = { schedulers: Record<string,{lastSeen:number}>; cancellations: Cancellation[]; version: 2; policy: ConcurrencyPolicy; nextOrder: number; workspaces: Workspace[]; tasks: QueueTask[] };
@@ -49,11 +51,11 @@ const taskSchema = z.object({ id: digest, requestID: identifier, grantID: identi
     workspaceID: digest.optional(), fingerprint: digest, authorization: z.string().max(64), text: z.string().max(100000), resources: z.array(resourceSchema).max(36), order: z.number().int().nonnegative(),
     state: z.enum(['queued','waiting-resource','preparing','running','canceling','completed','failed','cancelled','blocked']), reason: z.string().max(256).optional(), dispatched: z.boolean(),
     seq: z.number().int().nonnegative().optional(), messageID: z.string().optional(), turnID: z.string().optional(), cursor: z.number().int().nonnegative(),
-    notBefore: z.number().nonnegative().optional(), resultCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(), worktreeDirty: z.boolean().optional(), ownerPID: z.number().int().positive().optional(), processID: z.number().int().positive().optional(), legacy: z.boolean().optional(), createdAt: z.number().nonnegative(), finishedAt: z.number().nonnegative().optional(),
+    reportDigest: digest.optional(), notBefore: z.number().nonnegative().optional(), resultCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(), worktreeDirty: z.boolean().optional(), ownerPID: z.number().int().positive().optional(), processID: z.number().int().positive().optional(), legacy: z.boolean().optional(), createdAt: z.number().nonnegative(), finishedAt: z.number().nonnegative().optional(),
     checkoutDigest: checkoutDigest.optional(), reviewReleased: z.boolean().optional(), testResult: testEvidenceSchema.optional(),
     resourceAt: z.number().int().positive().optional(), startedAt: z.number().int().positive().optional(), endedAt: z.number().int().positive().optional() }).strict();
 const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: identifier, root: z.string().startsWith('/'), cwd: z.string().startsWith('/'), repository: z.string().startsWith('/'),
-    permanentReclaim: z.literal(true).optional(),
+    permanentReclaim: z.literal(true).optional(), createRequestID: identifier.optional(), closeoutOperations:z.array(z.strictObject({id:identifier,fingerprint:digest})).max(64).optional(), admission: workspaceAdmissionSchema.optional(), closeoutHeld: z.boolean().optional(),
     managedBy: z.object({ machineID: identifier, uid: z.number().int().nonnegative() }).strict().optional(),
     retirement: z.object({ operationID: identifier, phase: z.enum(['retiring','retired']), retainedRef: z.string().max(256), retainedCommit: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict().optional(),
     stage: z.enum(['preparing','ready']).optional(), preparationPID: z.number().int().positive().optional(), preparationError: z.string().optional(), branch: z.string().optional(), baseCommit: z.string().optional(), execution: executionSchema, fingerprint: digest, sessionID: identifier.optional(),
@@ -494,7 +496,10 @@ export class TaskQueue {
         t = s.tasks.find(current => current.id === t.id) ?? t;
         const workspace = s.workspaces.find(w => w.id === t.workspaceID);
         let reclaim;
-        try { if (workspace && workspace.retirement?.retainedRef !== '') reclaim = reclaimRecord(this.directory,workspace)?.status; }
+        try {
+            if (workspace) reclaim = workspace.retirement?.retainedRef==='' ? taskDiscardReceipt(this.directory,workspace,t)
+                : reclaimRecord(this.directory,workspace)?.status;
+        }
         catch { /* Reclamation audit errors must not hide the original execution receipt. */ }
         const active = s.tasks.filter(other => other.id !== t.id && occupiesSlot(other));
         const blockers = active.filter(other => conflicts(t.resources, other.resources));
@@ -583,7 +588,7 @@ export class TaskQueue {
             ...(t.dispatched && ['failed','cancelled'].includes(t.state)
                 && t.reason !== 'turn_failed' && !t.reason?.startsWith('CANDIDATE_') ? {process:'stopped'}:{}),
             seq: t.seq, messageID: t.messageID, turnID: t.turnID,
-            ...(workspace ? { execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch,
+            ...(workspace ? { execution: { ...workspaceCloseoutEvidence(this.directory,workspace,t.requestID), mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch,
                 baseCommit: workspace.baseCommit, resultCommit: t.resultCommit, dirty: t.worktreeDirty, projectID: workspace.projectID, port: workspace.port,
                 checkoutDigest: t.checkoutDigest ?? (workspace.execution.candidate?.kind === 'checkout' ? workspace.execution.candidate.digest : undefined),
                 reviewPending: t.checkoutDigest ? holdsReviewCheckout(t) : undefined,

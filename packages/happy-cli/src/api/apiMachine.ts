@@ -5,7 +5,7 @@
 
 import { io, Socket } from 'socket.io-client';
 import { getServerSocketEndpoint } from '@slopus/happy-wire/serverUrl';
-import { WORKSPACE_OWNER_MACHINE_RPC } from '@slopus/happy-wire';
+import { WORKSPACE_KEEP_CREATE_RPC, WORKSPACE_OWNER_MACHINE_RPC } from '@slopus/happy-wire';
 import { createWorkspaceOwnerRpc } from './workspaceOwnerRpc';
 import { z } from 'zod';
 import { logger } from '@/ui/logger';
@@ -219,6 +219,10 @@ export class ApiMachineClient {
                 this.rpcHandlerManager.registerHandler(WORKSPACE_OWNER_MACHINE_RPC, workspaceOwnerRpc);
             }
         }
+    }
+
+    setWorkspaceKeepHandler(handler:(input:unknown)=>Promise<unknown>) {
+        this.rpcHandlerManager.registerHandler(WORKSPACE_KEEP_CREATE_RPC,handler);
     }
 
     setRPCHandlers({

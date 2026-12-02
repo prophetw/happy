@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { hash } from '../journal';
 import { readProductionConfig } from './config';
 import { privateDirectory, privateRead } from '../rest/privateFs';
-import { TaskQueue } from '../rest/taskQueue';
+import { TaskQueue, type Workspace } from '../rest/taskQueue';
 import { ApiError } from '../rest/schema';
 import { canonicalRepository, workspaceGit } from '../rest/taskWorkspaces';
 import { directoryAllowed, directoryProjectID } from '../rest/schema';
@@ -22,9 +22,10 @@ export const workspaceUsage = 'happy-control workspaces inventory|plan|result|ad
 /** Same owner-authoritative queue for local CLI and authenticated owner UI. */
 export function openWorkspaceLifecycle(workerConfig: string, policyFile: string, options: {
     homeDirectory?: string; activity?: ActivityProbe; processProbeSocket?: string; readOnly?: boolean; authorize?: () => void | Promise<void>;
-    authorizationCurrent?: () => void; ownerDirectorySelection?: boolean; reclaimRemoteURL?:string; automaticReclaimGrant?: string;
+    authorizationCurrent?: () => void; ownerDirectorySelection?: boolean; reclaimRemoteURL?:string; automaticReclaimGrant?:string; explicitAdmissionsOnly?:boolean; policy?: ReturnType<typeof workspacePolicySchema.parse>; verifyAdmission?: (workspace:Workspace)=>Promise<void>;
 } = {}) {
-    const policy = workspacePolicySchema.parse(JSON.parse(privateRead(policyFile, 32768).toString('utf8')));
+    const policy = workspacePolicySchema.parse(options.policy ?? JSON.parse(privateRead(policyFile, 32768).toString('utf8')));
+    const enrolled = options.explicitAdmissionsOnly ?? false;
     if (options.automaticReclaimGrant) policy.grantID = options.automaticReclaimGrant;
     if (options.reclaimRemoteURL && !policy.reclaimRemoteURL) policy.reclaimRemoteURL=options.reclaimRemoteURL;
     const config = readProductionConfig(workerConfig);
@@ -47,7 +48,7 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
     const archiveActivity:ActivityProbe|undefined=options.activity
         ?? (archiveProbe ? (workspace,tasks,archive,unbound)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive),unbound) : undefined);
     return { lifecycle: new WorkspaceLifecycle(queue, policy, activity, Date.now, workspaceGit, options.authorize,
-        options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID)), registration };
+        options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID), enrolled, options.verifyAdmission), registration };
 }
 
 /** Local owner CLI only. No REST/MCP method, credential loading, worker startup or scanner. */

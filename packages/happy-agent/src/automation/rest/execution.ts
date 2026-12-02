@@ -10,9 +10,11 @@ const candidate = z.discriminatedUnion('kind', [
 export const executionSchema = z.object({ mode: z.enum(['legacy', 'worktree', 'integration', 'read-only', 'text', 'inspect']).default('legacy'),
     resources: z.array(z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/)).max(32).default([]),
     handoff: z.literal(true).optional(), candidate: candidate.optional(),
+    closeout: z.enum(['keep','reclaim','deliver']).optional(),
     retireAfterIntegration: z.literal(true).optional(),
     source: z.enum(['baseline', 'checkout']).optional(),
 }).strict().refine(value => (!value.candidate || value.mode === 'read-only') && (!value.handoff || ['legacy', 'integration', 'worktree'].includes(value.mode))
+    && (!value.closeout || value.mode === 'worktree' && !value.retireAfterIntegration)
     && (!value.retireAfterIntegration || value.mode === 'worktree')
     && (value.mode === 'inspect') === (value.source !== undefined)
     && (!restrictedExecution(value.mode) || value.resources.length === 0), 'invalid_execution_candidate');

@@ -134,11 +134,11 @@ function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, 
 }
 
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
-    { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask } | { operation:'restore' } | { operation: 'cancel'; sendRequestID: string }
+    { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask } | { operation:'restore' } | {operation:'refresh-closeout';sendRequestID:string} | {operation:'retry-create';createRequestID:string} | { operation: 'cancel'; sendRequestID: string }
 );
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
-    dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
-    operation: z.enum(['cancel', 'dismiss', 'restore']), status: z.enum(['dismissed', 'restored', 'canceled', 'finished', 'pending']) });
+    dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), createRequestID:z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
+    operation: z.enum(['cancel', 'dismiss', 'restore','retry-create','refresh-closeout']), status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending']) });
 const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
     z.object({ ok: z.literal(false), error: z.string() })]);
 
@@ -153,8 +153,9 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
         || reply.taskId !== action.taskId || reply.operation !== action.operation
         || (reply.releasedTask ? action.operation!=='dismiss'||!action.releasedTask
             || reply.releasedTask.queueID!==action.releasedTask.queueID||reply.releasedTask.requestID!==action.releasedTask.requestID
-            || reply.releasedTask.sessionID!==action.releasedTask.sessionID : action.operation==='dismiss'&&!!action.releasedTask)
-        || (action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
+            || reply.releasedTask.grantID!==action.releasedTask.grantID || reply.releasedTask.state!==action.releasedTask.state || reply.releasedTask.sessionID!==action.releasedTask.sessionID : action.operation==='dismiss'&&!!action.releasedTask)
+        || reply.createRequestID !== (action.operation==='retry-create' ? action.createRequestID : undefined)
+        || (action.operation==='refresh-closeout' ? reply.status!=='checked' || reply.sendRequestID!==action.sendRequestID : action.operation==='retry-create' ? !['pending','finished'].includes(reply.status) || reply.sendRequestID!==undefined : action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
             : reply.sendRequestID !== undefined || reply.status !== (action.operation === 'dismiss' ? 'dismissed' : 'restored')))
         throw new Error('dots_command_invalid_response');
     return reply.status;

@@ -1,0 +1,51 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { workspaceDeliveryReceiptSchema, workspaceDiscardTaskSchema, workspaceOperationSchema } from '@slopus/happy-wire';
+import { z } from 'zod';
+import { hash } from '../journal';
+import { canonicalBody } from './auth';
+import { MetadataStore } from './store';
+import type { Workspace, QueueTask } from './taskQueue';
+
+export function workspaceBinding(w: Workspace) {
+    return hash(canonicalBody({ id:w.id, grant:w.grantID, project:w.projectID, root:w.root, cwd:w.cwd,
+        repository:w.repository, base:w.baseCommit, creationBranch:w.branch, fingerprint:w.fingerprint, session:w.sessionID, manager:w.managedBy }));
+}
+
+/** A retired queue flag can precede the final Owner write. Only return the original completed removal. */
+export function taskDiscardReceipt(directory:string, w:Workspace, task:QueueTask) {
+    const retirement=w.retirement;
+    if (retirement?.phase!=='retired' || retirement.retainedRef!=='' || !w.managedBy || task.workspaceID!==w.id
+        || task.sessionID!==w.sessionID || task.grantID!==w.grantID) return;
+    const store=join(directory,'workspace-lifecycle');
+    if (!existsSync(store)) return;
+    const raw=new MetadataStore(store,128*1024,false).get('workspace:'+w.id);
+    const record=z.object({binding:z.literal(workspaceBinding(w)),discard:z.object({
+        operationID:z.literal(retirement.operationID),task:workspaceDiscardTaskSchema.optional(),
+    }),operations:z.array(workspaceOperationSchema).max(16)}).safeParse(raw);
+    if (!record.success) return;
+    const target=record.data.discard.task;
+    if (target && (target.queueID!==task.id || target.requestID!==task.requestID || target.sessionID!==task.sessionID
+        || target.grantID && target.grantID!==task.grantID)) return;
+    const op=record.data.operations.find(o=>o.id===retirement.operationID);
+    if (op?.state!=='removed' || !op.removal || op.retainedRef!=='' || !op.planID) return;
+    return {state:'released' as const,operationID:op.id,reason:undefined};
+}
+
+export function workspaceCloseoutEvidence(directory:string, w:Workspace, sendRequestID?:string) {
+    if (!w.managedBy || w.execution.mode !== 'worktree' || !w.createRequestID && !w.admission) return;
+    const evidence = { workspaceID:w.id, createRequestID:w.createRequestID ?? w.admission?.createRequestID,
+        closeoutChoice:w.execution.closeout ?? w.admission?.choice, closeoutHeld:w.closeoutHeld,
+        admissionPolicy:w.admission?.policy, workspaceMachineID:w.managedBy?.machineID };
+    const path = join(directory,'workspace-delivery');
+    if (!sendRequestID || !existsSync(path)) return evidence;
+    try {
+        const value = new MetadataStore(path,128*1024,false).get(w.id);
+        if (!value) return evidence;
+        const record = z.object({scope:z.literal(workspaceBinding(w)),requestID:z.string(),receipt:workspaceDeliveryReceiptSchema}).parse(value);
+        if (record.requestID !== sendRequestID) return evidence;
+        const receipt = record.receipt;
+        return {...evidence,deliveryPhase:receipt.phase,deliveryOperationID:receipt.operationID,deliveryTarget:receipt.targetRef,
+            deliveryRemote:receipt.remote,mergedTarget:receipt.mergedTarget,deliveryBlocker:receipt.blocker };
+    } catch { return {...evidence,deliveryBlocker:'WORKSPACE_DELIVERY_UNCONFIRMED'}; }
+}

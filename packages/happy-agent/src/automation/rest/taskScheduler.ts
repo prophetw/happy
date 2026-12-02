@@ -2,7 +2,7 @@ import { TaskQueue, occupiesSlot, terminalTask, type LegacyCheck, type QueueTask
 import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
-export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
+export type Observation = { reportDigest?: string; resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
@@ -51,6 +51,7 @@ export class TaskScheduler {
             const observation = await this.executor.observe(task);
             const current = this.queue.update(task.id, (current, tasks) => {
                 if (terminalTask(current)) return;
+                if (observation.reportDigest) current.reportDigest = observation.reportDigest;
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;
                 current.seq ??= observation.seq; current.messageID ??= observation.messageID; current.turnID ??= observation.turnID;

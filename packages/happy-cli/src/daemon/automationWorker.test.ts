@@ -4,12 +4,12 @@ import { startDaemonAutomation } from './automationWorker';
 import type { DaemonAutomationOptions } from './automationWorker';
 import type { Machine } from '@/api/types';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), transport: vi.fn(), proof: vi.fn(), run: vi.fn() }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), transport: vi.fn(), proof: vi.fn(), run: vi.fn(), keep: vi.fn(), idle: vi.fn() }));
 vi.mock('axios', () => ({ default: { get: mocks.get } }));
 vi.mock('happy-agent/automation', () => ({
     createDaemonTransport: mocks.transport,
     ProofClient: class { constructor(...args: unknown[]) { mocks.proof(...args); } },
-    HTTPWorkerRunner: class { run(signal: AbortSignal) { mocks.run(); return new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); } },
+    HTTPWorkerRunner: class { worker = {keepPendingCreate:mocks.keep,confirmTaskIdle:mocks.idle}; run(signal: AbortSignal) { mocks.run(); return new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); } },
 }));
 beforeEach(() => { vi.clearAllMocks(); mocks.get.mockResolvedValue({ data: { id: 'userA' } }); });
 function setup() {
@@ -38,6 +38,9 @@ describe('explicit daemon worker bootstrap (no credentials/files/network)', () =
         const { options, bindings } = setup(); const handle = await startDaemonAutomation(options, bindings);
         expect(mocks.run).toHaveBeenCalledTimes(1); expect(mocks.transport).toHaveBeenCalledTimes(1);
         expect(mocks.get).toHaveBeenCalledWith('https://relay.invalid/v1/account/profile', expect.objectContaining({ maxRedirects: 0, timeout: 10000 }));
-        expect(Object.keys(handle)).toEqual(['stop']); await handle.stop();
+        expect(Object.keys(handle).sort()).toEqual(['confirmTaskIdle','keepPendingCreate','stop']);
+        await handle.keepPendingCreate({createRequestID:'original'});
+        expect(mocks.keep).toHaveBeenCalledWith({createRequestID:'original'});
+        await handle.stop();
     });
 });

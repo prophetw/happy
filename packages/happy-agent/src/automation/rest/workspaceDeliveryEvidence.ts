@@ -1,6 +1,8 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { lstatSync, realpathSync, mkdtempSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { WorkspaceDelivery } from '@slopus/happy-wire';
+import { privateDirectory } from './privateFs';
+import { ApiError } from './schema';
 import { workspaceGit } from './taskWorkspaces';
 
 const sha = /^[a-f0-9]{40,64}$/;
@@ -41,6 +43,35 @@ export async function remoteDeliveryRefs(target: DeliveryTarget, branches: strin
         if (result.has(target.mainRef)) return result;
     } catch { /* An unavailable remote leaves the merge status unknown. */ }
     return undefined;
+}
+
+/** Test the exact tree that will advance the target. The user's two checkouts and indices stay independent. */
+export async function testIntegratedCandidate(queueDirectory:string, repository:string, target:string, head:string, fd:number,
+    test:(directory:string)=>Promise<number>) {
+    const parent = join(queueDirectory,'integration-tests');
+    privateDirectory(parent,true);
+    const directory = mkdtempSync(join(parent,'candidate-'));
+    try {
+        await workspaceGit(parent,['clone','--quiet','--shared','--no-checkout','--',repository,directory],fd);
+        await workspaceGit(directory,['checkout','--detach',target],fd);
+        const base = await workspaceGit(directory,['merge-base',target,head],fd);
+        if (base === target) await workspaceGit(directory,['merge','--ff-only',head],fd);
+        else if (base !== head) {
+            try {
+                await workspaceGit(directory,['-c','user.name=Happy Workspace Owner','-c','user.email=workspace-owner@localhost',
+                    '-c','commit.gpgSign=false','merge','--no-ff','--no-edit',head],fd);
+            } catch { throw new ApiError('WORKSPACE_INTEGRATION_CONFLICT',409); }
+        }
+        const commit = await workspaceGit(directory,['rev-parse','HEAD'],fd);
+        const exitCode = await test(directory);
+        if (exitCode === 0) {
+            if (await workspaceGit(directory,['rev-parse','HEAD'],fd) !== commit
+                || await workspaceGit(directory,['status','--porcelain','--untracked-files=no'],fd))
+                throw new ApiError('WORKSPACE_DELIVERY_CANDIDATE_CHANGED',409);
+            await workspaceGit(repository,['fetch','--no-tags','--no-write-fetch-head','--refmap=','--',directory,commit],fd);
+        }
+        return {commit,exitCode};
+    } finally { rmSync(directory,{recursive:true,force:true}); }
 }
 
 function rawDiffRows(output: string): Map<string, string> {

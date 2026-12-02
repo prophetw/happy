@@ -1,12 +1,15 @@
+import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
+import { readTurnResult } from '../sessionRead';
+import { workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
-import { prepareInspection, prepareWorkspace, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
+import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { restrictedExecution, type TestEvidence } from './execution';
-import { realpathSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { AutomationControl, projectMessage, type Policy } from '../control';
 import { Journal, hash } from '../journal';
@@ -23,7 +26,7 @@ import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
 import { SessionProcessProofs, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
-import { reclaimRequestFenced } from './workspaceReclaimRequests';
+import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 
 /**
  * Queue lease pins grant identity only. Owner in-place edits (renewal, scope,
@@ -51,6 +54,7 @@ type TaskObserveContext = {
 };
 type ReclaimPolicyLookup = (target: WorkspaceReclaimScope) => Promise<'automatic' | 'manual' | 'unknown'>;
 
+export type AdmitWorkspace = (request: WorkspaceCreationScope & { choice: WorkspaceAdmission['choice'] }) => Promise<WorkspaceAdmission>;
 /** Independent worker-side policy check, not a trusted copy of the caller's scope. */
 export class ScopedWorker {
     readonly queue: TaskQueue;
@@ -70,7 +74,7 @@ export class ScopedWorker {
         private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
         private canonicalDirectory: (path: string) => string = realpathSync,
         private authorizeGrant?: (grantID: string) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
-        private remoteRefPins?: RemoteRefPins, private lookupReclaimPolicy?: ReclaimPolicyLookup) {
+        private remoteRefPins?: RemoteRefPins, private lookupReclaimPolicy?: ReclaimPolicyLookup, private admitWorkspace?: AdmitWorkspace) {
         // This path is independent of Dot, grant, checkout and HAPPY_HOME. All workers
         // for one OS user/machine use one durable machine ledger and kernel lock.
         if (registration.maxConcurrency !== undefined && registration.machineConcurrency !== undefined && registration.maxConcurrency !== registration.machineConcurrency) throw new ApiError('INVALID_CONCURRENCY');
@@ -432,6 +436,47 @@ export class ScopedWorker {
         if (reclaimFenced()) return false;
         return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id && !reclaimFenced() && samePreviousOwner() };
     }
+    /** A paired account can retain one original, still-uncreated checkout while its Owner service is offline. */
+    async keepPendingCreate(raw:unknown) {
+        const scope=workspaceCreationScopeSchema.parse(raw);
+        const id=hash(scope.grantID+'\n'+scope.createRequestID);
+        const check=async()=>{
+            const grant=await this.authorizeGrant?.(scope.grantID);
+            if (!grant || grant.id!==scope.grantID || grant.state!=='approved' || grant.userID!==this.registration.userID
+                || grant.workerFingerprint!==hash(this.registration.publicKey) || scope.machineID!==this.registration.machineID
+                || !grant.methods.includes('tasks.create')) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+            return checkBoundProjects(grant,this.registration,this.now()).find(p=>p.id===scope.projectID)?.directory;
+        };
+        const root=await check();
+        const fd=await workspaceLock(this.queue.directory,id);
+        try {
+            const w=this.queue.workspaces(scope.grantID).find(w=>w.id===id);
+            if (!w || !root || w.root!==root || w.createRequestID!==scope.createRequestID || w.managedBy?.machineID!==scope.machineID
+                || w.projectID!==scope.projectID || w.execution.mode!=='worktree' || !w.execution.closeout || w.execution.candidate)
+                throw new ApiError('WORKSPACE_CREATION_EVIDENCE_REQUIRED',409);
+            const receipt={...scope,workspaceID:id,held:true as const};
+            if (w.closeoutHeld) return receipt;
+            if (w.stage!=='preparing' || w.sessionID || w.retirement || !w.preparationError || !w.branch
+                || lstatSync(w.cwd,{throwIfNoEntry:false}) || (await workspaceGit(root,['worktree','list','--porcelain'],fd)).split('\n').includes('worktree '+w.cwd)
+                || (await workspaceGit(root,['for-each-ref','--format=%(refname)','refs/heads/'+w.branch],fd))) throw new ApiError('WORKSPACE_CREATION_ALREADY_STARTED',409);
+            if (await check()!==root) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+            this.queue.transaction(state=>{
+                const row=state.workspaces.find(item=>item.id===id)!;
+                row.closeoutHeld=true;
+                delete row.permanentReclaim;
+            });
+            return receipt;
+        } finally { closeSync(fd); }
+    }
+
+    private async externalReport(t:QueueTask, session:TransportSession, turnID:string, sentSeq:number, outcome:string) {
+        if (!this.transport.messagesBefore) return;
+        const report = await readTurnResult((before,limit)=>this.transport.messagesBefore!(session,before,limit),turnID,false);
+        const text = report.messages.filter(m=>m.kind==='text' && m.seq>sentSeq && m.text.trim());
+        if (report.ready && !report.truncated && report.outcome===outcome && text.length)
+            return hash(canonicalBody({sessionID:t.sessionID,send:t.requestID,turnID,text}));
+        return undefined;
+    }
     private async observeTask(
         t: QueueTask,
         run: (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume' | 'observe', observeContext?: TaskObserveContext) => Promise<any>,
@@ -529,6 +574,11 @@ export class ScopedWorker {
             await verifyReviewCandidate(workspace);
             Object.assign(result, workspaceResult(workspace));
             if (outcome === 'completed' && workspace.execution.handoff) result.checkoutDigest = await checkoutVersion(workspace.cwd);
+            if (workspace.admission && turnID && sentSeq !== undefined && !workspace.closeoutHeld) {
+                try {
+                    result.reportDigest = await this.externalReport(t,local,turnID,sentSeq,outcome);
+                } catch { /* Missing external output keeps closeout waiting while execution retains its real outcome. */ }
+            }
             const candidate = workspace.execution.candidate;
             if (candidate?.kind === 'test' && turnID && sentSeq !== undefined)
                 result.testResult = await this.observeTest(local, sentSeq, turnID, workspace.cwd, candidate.command);
@@ -608,7 +658,24 @@ export class ScopedWorker {
             && typeof job.command.requestID === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(job.command.requestID)
             && Object.keys(job.command).every(key => ['version', 'method', 'requestID'].includes(key))) {
             const task = this.queue.tasks().find(t => t.grantID === live.id && t.requestID === job.command.requestID);
-            if (task) { await check(true); return { version: 1, ok: true, data: this.queue.receipt(task, this.checking()) }; }
+            if (task) {
+                if (task.state==='completed' && !task.reportDigest && task.turnID && task.seq && live.methods.includes('sessions.result')) {
+                    const w=this.queue.workspaces(live.id).find(w=>w.id===task.workspaceID);
+                    if (w?.admission && !w.closeoutHeld && w.sessionID===task.sessionID) try {
+                        const session=await this.localSession(task.sessionID);
+                        const meta=session.metadata as {path?:string;machineId?:string}|null;
+                        if (meta?.machineId===live.machineID && meta.path===w.cwd) {
+                            const digest=await this.externalReport(task,session,task.turnID,task.seq,'completed');
+                            if (digest) {
+                                await check(true);
+                                this.queue.update(task.id,row=>{if(row.turnID===task.turnID && row.seq===task.seq) row.reportDigest=digest;});
+                                wakeWorkspaceReclaim(this.queue.directory,w.id);
+                            }
+                        }
+                    } catch { /* Recheck on the next receipt read. Execution remains independently readable. */ }
+                }
+                await check(true); return { version: 1, ok: true, data: this.queue.receipt(task, this.checking()) };
+            }
         }
         const command = { ...job.command };
         let workspaces = this.queue.workspaces(live.id);
@@ -654,7 +721,7 @@ export class ScopedWorker {
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
                 const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
-                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction + (w?.permanentReclaim ? workspaceReportInstruction : ''));
+                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction + (w?.admission?.choice === 'deliver' && !w.closeoutHeld ? '\n\n【本单交付】请在本单专属分支验收本单改动，按明确的本单文件列表提交，核对暂存差异。保留无法确定归属的内容并报告阻塞。将候选提交与验收结果写入原卡，由项目 Owner 按批准的策略处理合入及推送。' : '') + (w?.permanentReclaim ? workspaceReportInstruction : ''));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {
@@ -727,8 +794,20 @@ export class ScopedWorker {
             }
             const project = projects.find(p => p.directory === command.directory)!;
             taskTitle = taskTitleSchema.optional().parse(command.title);
+            const original = workspaces.find(w=>w.id===hash(live.id+'\n'+String(command.requestID)));
+            const selected = command.execution as Workspace['execution']|undefined;
+            if (selected?.closeout==='deliver' && options.permissionMode==='read-only') throw new ApiError('WORKSPACE_DELIVERY_PERMISSION_DENIED',403);
+            const disposition = selected?.mode==='worktree' && !selected.closeout && !selected.retireAfterIntegration
+                && (!original || original.execution.closeout==='keep') ? {...selected,closeout:'keep'} : selected;
             workspace = await prepareWorkspace(this.queue, { requestID: String(command.requestID), grantID: live.id, projectID: project.id,
-                root: project.directory, ...(taskTitle ? { title: taskTitle } : {}), execution: command.execution, options: command.options }, async()=>{await check(true);});
+                root: project.directory, ...(taskTitle ? { title: taskTitle } : {}), execution: disposition, options: command.options }, async()=>{await check(true);}, async choice => {
+                    if (!this.admitWorkspace) throw new ApiError('WORKSPACE_OWNER_OFFLINE',503);
+                    await check(true);
+                    const receipt = await this.admitWorkspace({machineID:live.machineID,projectID:project.id,grantID:live.id,
+                        createRequestID:String(command.requestID),choice});
+                    if (receipt.ownerID !== live.userID) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+                    return receipt;
+                });
             await check(); verifyWorkspace(workspace);
             command.directory = workspace.cwd; delete command.execution; delete command.title;
             workspaces = this.queue.workspaces(live.id);
@@ -858,7 +937,7 @@ export class ScopedWorker {
                     directory: preparing.cwd, options: preparing.options, ...(attempt.titleDigest ? {withdrawRoot:preparing.root} : {})});
                 if (fence.state === 'withdrawn' && fence.requestID === remoteID(id) && canonicalBody(fence.createAttempt) === canonicalBody(attempt)) {
                     await check(true);
-                    return { ...reply({requestID: id, state: 'pending', safeToRetrySameRequestID: true, queueReason: 'execution_not_reached'}), closedCreate: attempt };
+                    return { ...reply({requestID: id, state: 'pending', safeToRetrySameRequestID: true, queueReason: 'execution_not_reached', preparationBlocker:preparing.preparationError}), closedCreate: attempt };
                 }
             }
             if (preparing && !entry) {
@@ -929,13 +1008,13 @@ export class ScopedWorker {
             }
             let reclaimPolicy: Awaited<ReturnType<ReclaimPolicyLookup>> | undefined;
             if ((command.method === 'tasks.create' || command.method === 'requests.get')
-                && workspace.permanentReclaim && !workspace.retirement) {
+                && (workspace.permanentReclaim || workspace.execution.closeout === 'keep') && !workspace.retirement) {
                 const scope = { machineID: this.registration.machineID, projectID: workspace.projectID, grantID: live.id };
                 // An unavailable Owner cannot invalidate a confirmed create or authorize a cleanup.
                 try { reclaimPolicy = await this.lookupReclaimPolicy?.(scope) ?? 'unknown'; }
                 catch { reclaimPolicy = 'unknown'; }
             }
-            return { ...(result as any), data: { ...(result as any).data, execution: { mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port, reclaimPolicy,
+            return { ...(result as any), data: { ...(result as any).data, execution: { ...workspaceCloseoutEvidence(this.queue.directory,workspace), mode: workspace.execution.mode, source: workspace.execution.source, directory: workspace.cwd, branch: workspace.branch, baseCommit: workspace.baseCommit, projectID: workspace.projectID, port: workspace.port, reclaimPolicy,
                 workspaceState:restrictedExecution(workspace.execution.mode)?undefined:workspace.retirement?.phase??'active',retainedRef:workspace.retirement?.retainedRef,retainedCommit:workspace.retirement?.retainedCommit,
                 checkoutDigest: workspace.execution.candidate?.kind === 'checkout' ? workspace.execution.candidate.digest : undefined,
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
@@ -960,7 +1039,7 @@ export class HTTPWorkerRunner {
     private directoryScopes = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
-        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup) {
+        private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup, admitWorkspace?: AdmitWorkspace) {
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
@@ -969,7 +1048,7 @@ export class HTTPWorkerRunner {
             const response = await client.request('POST', '/worker/authorize', { grantID });
             if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
             return response.data as Connection;
-        }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy);
+        }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy, admitWorkspace);
     }
     private async poll(busy = false): Promise<Job | null> {
         if (this.projectScopes === undefined || this.compatibilityUntil <= this.now()) {

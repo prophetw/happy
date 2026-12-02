@@ -1,3 +1,4 @@
+export { WorkspaceAdmissionError } from './schema';
 export { AutomationControl, createWorkspaceFailure, methods, redact, redactValue } from '../control';
 export { Journal } from '../journal';
 export { createGateway } from './gateway';

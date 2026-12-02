@@ -1,7 +1,8 @@
-import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspaceMutationResultSchema,
+import { workspaceAdmissionRequestSchema, workspaceAdmissionSchema, workspaceCardActionSchema, workspaceCardReceiptSchema,
+    workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspaceMutationResultSchema,
     workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceResultSchema, workspaceDeliveryReceiptSchema, workspaceDeliveryRequestSchema, type WorkspaceDeliveryRequest, workspaceTicketSchema, workspaceReadSchema, workspaceWriteSchema, workspaceOwnerRpcRequestSchema, WORKSPACE_OWNER_MACHINE_RPC, type WorkspaceOwnerRpcRequest,
     type WorkspaceRead, type WorkspaceMutation, type WorkspacePlanRequest } from '@slopus/happy-wire';
-import type { ZodType } from 'zod';
+import type { z, ZodType } from 'zod';
 function decoded<T>(schema:ZodType<T>,raw:unknown):T {
     const result=schema.safeParse(raw);if(!result.success)throw Error('WORKSPACE_RESULT_UNKNOWN');return result.data;
 }
@@ -13,7 +14,7 @@ export class WorkspaceManagerError extends Error {
 type OwnerTransport = (request: WorkspaceOwnerRpcRequest) => Promise<{ status: number; body: unknown }>;
 
 function unavailable(request: WorkspaceOwnerRpcRequest, readError: string) {
-    const mutates = request.route === 'delivery' || request.route === 'reclaim'
+    const mutates = request.route === 'closeout' || request.route==='admission' && request.body.action==='register' || request.route === 'delivery' || request.route === 'reclaim'
         || request.route === 'write' && !['plan','discard-plan','task-discard-plan'].includes(request.body.action);
     return Error(mutates ? 'WORKSPACE_RESULT_UNKNOWN' : readError);
 }
@@ -85,6 +86,20 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
         }
     };
     return {
+        admission: async (input:z.infer<typeof workspaceAdmissionRequestSchema>, workspaceID:string) => {
+            const receipt=decoded(workspaceAdmissionSchema,await request('admission',input));
+            if (receipt.machineID!==input.machineID || receipt.projectID!==input.projectID || receipt.grantID!==input.grantID
+                || receipt.createRequestID!==input.createRequestID || receipt.choice!==input.choice || receipt.workspaceID!==workspaceID
+                || input.projectPolicy && receipt.root!==input.projectPolicy.root)
+                throw Error('WORKSPACE_SCOPE_CHANGED');
+            return receipt;
+        },
+        closeout: async (input:z.infer<typeof workspaceCardActionSchema>, workspaceID:string) => {
+            const receipt=decoded(workspaceCardReceiptSchema,await request('closeout',input));
+            if (receipt.operationID!==input.operationID || receipt.action!==input.action || receipt.workspaceID!==workspaceID)
+                throw Error('WORKSPACE_SCOPE_CHANGED');
+            return receipt;
+        },
         catalog: async () => {
             let data:unknown;
             try { data=await request('catalog',{ownerDiscard:true}); }
@@ -130,7 +145,7 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
             if(input.action==='task-discard-plan'){
                 const task=data.plan.task;
                 if(data.plan.purpose!=='discard'||!task||task.requestID!==input.task.requestID
-                    ||task.sessionID!==input.task.sessionID||task.queueID!==input.task.queueID) throw Error('WORKSPACE_SCOPE_CHANGED');
+                    ||task.sessionID!==input.task.sessionID||task.queueID!==input.task.queueID||task.state!==input.task.state||task.grantID!==input.task.grantID) throw Error('WORKSPACE_SCOPE_CHANGED');
             } else if(data.plan.workspaceID!==input.workspaceID||(data.plan.purpose==='discard')!==(input.action==='discard-plan')||data.plan.task)
                 throw Error('WORKSPACE_SCOPE_CHANGED');
             return data;

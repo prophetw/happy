@@ -1,3 +1,7 @@
+import { workspaceAdmissionRequestSchema, workspaceCardActionSchema, workspaceCardReceiptSchema } from '@slopus/happy-wire';
+import { registerProjectPolicy, verifyWorkspaceGrant, workspaceAdmission } from './workspaceAdmission';
+import { workspacePolicySchema } from '../rest/workspaceLifecycle';
+import { readReclaimTarget } from '../rest/workspaceReclaimGit';
 import Fastify from 'fastify';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -12,7 +16,7 @@ import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, wor
     workspaceReadSchema, workspaceResultSchema, workspaceWriteSchema, workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceDeliveryRequestSchema, workspaceDeliveryReceiptSchema, workspaceOperationSchema, type WorkspaceMutation } from '@slopus/happy-wire';
 import { happyOwnerVerifier, canonicalBody } from '../rest/auth';
 import { MetadataStore } from '../rest/store';
-import { ApiError } from '../rest/schema';
+import { ApiError, directoryAllowed, directoryProjectID } from '../rest/schema';
 import { isServiceAuthorization } from '../rest/serviceTokens';
 import { hash } from '../journal';
 import { readWorkspaceOwnerConfig, workspaceOwnerScope, workspaceOwnerControlProjects, reclaimPin } from './workspaceOwner';
@@ -63,14 +67,15 @@ export function workspaceOwnerRunner(configFile: string, jobEntry: string): Work
  * as Control owner routes, never persisted/logged/delegated to a model. A fixed
  * trusted backend child receives it only in private IPC for final authorization. */
 export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry: string; verifyOwner?: (authorization: string|undefined) => Promise<string>;
-    verifyControl?: (authorization:string|undefined,ownerID:string,readOnly?:boolean)=>Promise<string[]>; run?: WorkspaceOwnerRunner; now?: () => number;
+    verifyControl?: (authorization:string|undefined,ownerID:string,readOnly?:boolean,proposed?:{id:string;policy:{root:string}})=>Promise<string[]>; run?: WorkspaceOwnerRunner; now?: () => number;
+    verifyGrant?: typeof verifyWorkspaceGrant;
     reclaimCredential?: () => string | undefined }) {
     const config = readWorkspaceOwnerConfig(options.configFile), now = options.now ?? Date.now;
     // Read only registration to select the account verifier; no signing keys loaded.
     const worker = readProductionConfig(config.workerConfig);
     if (worker.role !== 'worker') throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
     const verifyOwner = options.verifyOwner ?? happyOwnerVerifier(worker.relayURL);
-    const verifyControl=options.verifyControl??((authorization,ownerID,readOnly)=>workspaceOwnerControlProjects(options.configFile,authorization,ownerID,readOnly));
+    const verifyControl=options.verifyControl??((authorization,ownerID,readOnly,proposed)=>workspaceOwnerControlProjects(options.configFile,authorization,ownerID,readOnly,proposed));
     const run = options.run ?? workspaceOwnerRunner(options.configFile, options.jobEntry);
     const plans = new MetadataStore(join(config.stateDirectory, 'plans'), 128 * 1024);
     const intents = new MetadataStore(join(config.stateDirectory, 'intents'), 128 * 1024);
@@ -97,7 +102,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         if (req.headers.authorization?.startsWith('Happy')||isServiceAuthorization(req.headers.authorization)) throw new ApiError('OWNER_AUTH_REQUIRED',401);
         const ownerID = await verifyOwner(req.headers.authorization);
         workspaceOwnerScope(options.configFile, ownerID); owners.set(req, ownerID);
-        if(mcp || req.url === `${base}/reclaim-policy`) return; // These routes select their own Control scope.
+        if(mcp || req.url === `${base}/reclaim-policy` || req.url === `${base}/admission`) return; // These routes select their own Control scope.
         allowedProjects.set(req,new Set(await verifyControl(req.headers.authorization,ownerID,req.url===`${base}/read`||req.url===`${base}/catalog`)));
     });
     app.setErrorHandler((error,req,reply) => {
@@ -257,6 +262,59 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
         const allowed = await verifyControl(credential, ownerID);
         return ok({ ...target, policy: allowed.includes(target.projectID) ? 'automatic' : 'manual' });
+    });
+    app.post(`${base}/closeout`,async req=>{
+        const target=workspaceCardActionSchema.parse(req.body),ownerID=owners.get(req)!;
+        scope(ownerID,target,allowedProjects.get(req));
+        admitted.add(req);
+        let receipt;
+        try {
+            receipt=workspaceCardReceiptSchema.parse(await execute(ownerID,target,undefined,req.headers.authorization));
+        } catch (error) {
+            // The child rejects these preconditions before recording the card operation.
+            if (error instanceof ApiError && ['WORKSPACE_TASK_DISCARD_BINDING','WORKSPACE_CREATION_EVIDENCE_REQUIRED',
+                'WORKSPACE_DISCARD_OPERATION_IN_PROGRESS','WORKSPACE_GRANT_NOT_ENROLLED','WORKSPACE_OPERATION_LIMIT',
+                'WORKSPACE_OPERATION_CONFLICT','WORKSPACE_GRANT_UNCONFIRMED','WORKSPACE_AUTHORIZATION_CHANGED'].includes(error.code))
+                admitted.delete(req);
+            throw error;
+        }
+        scope(ownerID,target,new Set(await verifyControl(req.headers.authorization,ownerID)));
+        schedule(0);
+        return ok(receipt);
+    });
+    app.post(`${base}/admission`, async req => {
+        const request = workspaceAdmissionRequestSchema.parse(req.body);
+        const ownerID = owners.get(req)!;
+        const current = workspaceOwnerScope(options.configFile,ownerID);
+        if (current.worker.registration.machineID !== request.machineID) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+        const project = current.projects.find(p => p.id === request.projectID);
+        const input=request.projectPolicy;
+        if (!project && (request.action!=='register' || !input)) throw new ApiError('WORKSPACE_PROJECT_NOT_ENROLLED',403);
+        if (input && (request.action!=='register' || request.choice!=='reclaim' || project && (!project.registered
+            || project.policy.root!==input.root || project.policy.mainRef!=='refs/heads/'+input.mainBranch
+            || project.policy.remote!==input.remote || project.policy.reclaimRemoteURL!==input.remoteURL)))
+            throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+        const policy=project?.policy ?? workspacePolicySchema.parse({version:1,id:request.projectID,machineID:request.machineID,
+            projectID:request.projectID,grantID:request.grantID,root:input!.root,remote:input!.remote,reclaimRemoteURL:input!.remoteURL,
+            mainRef:'refs/heads/'+input!.mainBranch,allowApply:true});
+        const candidate={id:request.projectID,policy};
+        const worker=current.worker.registration, known=worker.projects.find(p=>p.directory===policy.root);
+        if (!(known ? known.id===candidate.id : worker.directorySelection && directoryAllowed(policy.root,worker.directorySelection.roots)
+            && directoryProjectID(policy.root)===candidate.id)) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+        if (!(await verifyControl(req.headers.authorization,ownerID,false,candidate)).includes(candidate.id)) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+        if (!policy.allowApply || !current.config.processProbeSocket || !lstatSync(current.config.processProbeSocket,{throwIfNoEntry:false})?.isSocket()) throw new ApiError('WORKSPACE_RECLAIM_POLICY_REQUIRED',409);
+        if (request.choice === 'deliver' && !policy.delivery?.automatic) throw new ApiError('WORKSPACE_AUTOMATIC_DELIVERY_DISABLED',403);
+        const credential = options.reclaimCredential?.();
+        if (!credential || await verifyOwner(credential) !== ownerID || !(await verifyControl(credential,ownerID,false,candidate)).includes(candidate.id))
+            throw new ApiError('WORKSPACE_OWNER_BACKGROUND_UNAVAILABLE',503);
+        await readReclaimTarget({...policy,reclaimRemoteURL:policy.reclaimRemoteURL ?? reclaimPin(candidate.id)});
+        await (options.verifyGrant ?? verifyWorkspaceGrant)(current.worker.endpoint,credential,current.worker.registration,request,policy.root);
+        const latest = workspaceOwnerScope(options.configFile,ownerID).projects.find(p=>p.id===candidate.id);
+        if (project && !latest || latest && canonicalBody(latest.policy)!==canonicalBody(policy)) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+        if (request.action==='register') admitted.add(req);
+        const evidence = workspaceAdmission(current.config.stateDirectory,ownerID,policy,request,project?.configuredGrants);
+        if (!project) registerProjectPolicy(current.config.stateDirectory,policy);
+        return ok(evidence);
     });
     app.post(`${base}/catalog`,async req => {
         const s = workspaceOwnerScope(options.configFile,owners.get(req)!);

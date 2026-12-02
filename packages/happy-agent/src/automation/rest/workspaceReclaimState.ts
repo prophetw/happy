@@ -45,7 +45,8 @@ export function saveReclaimStatus(directory:string, value:ReclaimRecord) {
 }
 
 export function rememberReclaimCreation(directory: string, workspace: Workspace) {
-    if (workspace.execution.mode !== 'worktree' || workspace.execution.candidate || !workspace.managedBy || workspace.retirement) return;
+    if (workspace.execution.mode !== 'worktree' || workspace.execution.candidate || !workspace.managedBy || workspace.retirement
+        || workspace.closeoutHeld || workspace.execution.closeout && !workspace.admission) return;
     reclaimRecords(directory, true)!.claim(workspace.id, record.parse({
         workspaceID: workspace.id, creation: workspace.fingerprint, projectID: workspace.projectID,
         grantID: workspace.grantID, status: { state: 'waiting', reason: 'task_running' },

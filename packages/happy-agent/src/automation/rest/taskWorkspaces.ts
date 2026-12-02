@@ -1,3 +1,4 @@
+import type { WorkspaceAdmission } from '@slopus/happy-wire';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync, lstatSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
@@ -213,12 +214,15 @@ export function candidateInstruction(w: Workspace) {
 }
 
 /** Worktrees are reserved for write isolation or explicitly requested detached tests. */
-export async function prepareWorkspace(queue: TaskQueue, input: { requestID: string; grantID: string; projectID: string; root: string; title?: string; execution?: unknown; options?: unknown }, authorize: () => Promise<void> = async()=>{}): Promise<Workspace> {
+export async function prepareWorkspace(queue: TaskQueue, input: { requestID: string; grantID: string; projectID: string; root: string; title?: string; execution?: unknown; options?: unknown }, authorize: () => Promise<void> = async()=>{},
+    admit?: (choice: WorkspaceAdmission['choice']) => Promise<WorkspaceAdmission>): Promise<Workspace> {
     const execution = executionSchema.parse(input.execution ?? {}), id = hash(`${input.grantID}\n${input.requestID}`);
     const fingerprint = hash(canonicalBody({ ...input, execution }));
     let workspace = queue.workspaces(input.grantID).find(w=>w.id===id);
     if (workspace?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
     if (workspace && workspace.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT',409);
+    const needsAdmission = execution.closeout && execution.closeout!=='keep' ? execution.closeout
+        : execution.retireAfterIntegration && admit && (!workspace || workspace.createRequestID) ? 'reclaim' : undefined;
     if (!workspace) {
         if (realpathSync(input.root) !== input.root) throw new ApiError('PROJECT_PATH_CHANGED',403);
         const candidate = execution.candidate;
@@ -252,9 +256,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                 if (source!.checkoutDigest && source!.checkoutDigest !== candidate.digest) throw new ApiError('CANDIDATE_CHANGED', 409);
                 cwd = w.cwd;
             }
-            const value: Workspace={id,fingerprint,grantID:input.grantID,projectID:input.projectID,root:input.root,repository,
+            const value: Workspace={id,fingerprint,...(execution.mode === 'worktree' ? {createRequestID:input.requestID} : {}),grantID:input.grantID,projectID:input.projectID,root:input.root,repository,
                 ...(queue.access.machineID ? { managedBy: { machineID: queue.access.machineID, uid: process.getuid!() } } : {}),
-                ...(execution.mode === 'worktree' && !candidate ? { permanentReclaim: true as const } : {}),
+                ...(execution.mode === 'worktree' && !candidate && execution.closeout !== 'keep' ? { permanentReclaim: true as const } : {}),
                 cwd,branch:execution.mode === 'worktree' ? `dot-task/${id}` : undefined,baseCommit,execution,candidateTree,
                 options:input.options as Record<string,unknown>|undefined,temporaryDirectory,port,stage:'preparing',preparationPID:process.pid};
             s.workspaces.push(value);return value;
@@ -265,6 +269,19 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         workspace=queue.workspaces(input.grantID).find(w=>w.id===id)!;
         // Persist the Owner's work before Git creates a directory. The retry
         // can find the same intent even if the process dies after worktree add.
+        if (needsAdmission && !workspace.closeoutHeld && workspace.stage === 'preparing') {
+            if (!admit) throw new ApiError('WORKSPACE_OWNER_OFFLINE', 503);
+            const evidence = await admit(needsAdmission);
+            if (evidence.workspaceID !== id || evidence.createRequestID !== input.requestID || evidence.root !== input.root
+                || evidence.grantID !== input.grantID || evidence.projectID !== input.projectID || evidence.machineID !== queue.access.machineID
+                || evidence.choice !== needsAdmission || workspace.admission && canonicalBody(workspace.admission) !== canonicalBody(evidence))
+                throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED', 403);
+            workspace = queue.transaction(s => {
+                const current = s.workspaces.find(w => w.id === id)!;
+                current.admission = evidence;
+                return current;
+            });
+        }
         rememberReclaimCreation(queue.directory, workspace);
         if(workspace.stage==='preparing') {
             queue.transaction(s=>{s.workspaces.find(w=>w.id===id)!.preparationPID=process.pid;});
@@ -274,6 +291,13 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                 await authorize();
                 const mode = workspace.branch ? ['-b', workspace.branch] : ['--detach'];
                 await gitAsync(input.root,['worktree','add',...mode,workspace.cwd,workspace.baseCommit!],fd);
+            }
+            if (isolated && (execution.closeout || workspace.admission)) {
+                if (verifyWorkspace(workspace)?.branch!==workspace.branch) throw new ApiError('WORKTREE_BINDING_CHANGED',409);
+                const registered = await gitAsync(input.root,['worktree','list','--porcelain'],fd);
+                if (!registered.split('\n\n').some(row => row.startsWith('worktree '+workspace!.cwd+'\n')
+                    && row.split('\n').includes('HEAD '+workspace!.baseCommit) && row.split('\n').includes('branch refs/heads/'+workspace!.branch)))
+                    throw new ApiError('WORKTREE_BINDING_CHANGED',409);
             }
             privateDirectory(workspace.temporaryDirectory,true);
             // A partially checked out/conflicting directory is retained. Never reset/force it.
@@ -285,7 +309,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         rememberWorkspaceIdentity(queue,result);
         return result;
     } catch(e) {
-        queue.transaction(s=>{const w=s.workspaces.find(w=>w.id===id)!;w.preparationError='WORKTREE_PREPARATION_UNCONFIRMED';});
+        queue.transaction(s=>{const w=s.workspaces.find(w=>w.id===id)!;w.preparationError=e instanceof ApiError ? e.code : 'WORKTREE_PREPARATION_UNCONFIRMED';});
         if (e instanceof ApiError && ['CANDIDATE_CHANGED', 'CANDIDATE_UNAVAILABLE'].includes(e.code)) queue.releaseCandidate(workspace);
         throw e;
     } finally {closeSync(fd);}

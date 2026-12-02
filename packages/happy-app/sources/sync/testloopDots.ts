@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -72,14 +73,19 @@ export const workTiming = z.object({
     admittedAt: z.number().optional(), resourceAt: z.number().optional(), startedAt: z.number().optional(),
     endedAt: z.number().optional(), deliveredAt: z.number().optional(),
 });
-const executionLocation = z.object({ mode: z.string(), source: z.enum(['baseline','checkout']).optional(),
+const delivery = workspaceDeliveryReceiptSchema.shape;
+const executionLocation = z.object({ mode: z.string(),
+    workspaceID: z.string().regex(/^[a-f0-9]{64}$/).optional(), closeoutChoice: workspaceCloseoutChoice.optional(), closeoutHeld: z.boolean().optional(),
+    admissionPolicy: z.string().regex(/^[a-f0-9]{64}$/).optional(), deliveryPhase: delivery.phase.optional(), deliveryOperationID: delivery.operationID.optional(),
+    deliveryRemote: delivery.remote, deliveryTarget: delivery.targetRef, mergedTarget: delivery.mergedTarget, deliveryBlocker: delivery.blocker, source: z.enum(['baseline','checkout']).optional(),
     reclaimState: z.enum(['waiting','attention','released']).optional(), reclaimReason: z.string().max(128).optional(),
     reclaimPolicy: z.enum(['automatic','manual','unknown']).optional(),
     reclaimOperationID: z.string().max(128).optional(),
     workspaceState: z.enum(['active','retiring','retired']).optional(), directory: z.string().max(4096), branch: z.string().max(200).optional(), baseCommit: z.string().optional(), resultCommit: z.string().optional(), dirty: z.boolean().optional(), projectID: z.string(), port: z.number().int().optional(),
     checkoutDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(), candidateCommit: gitObjectID.optional(),
     testResult: testResult.optional(), testCleanup: z.enum(['removed', 'retained']).optional() });
-const workDetail = workSummary.extend({ createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
+    requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
     dispatchOptions: dispatchOptions.optional(), nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
@@ -226,11 +232,12 @@ export function mergeDotsWorkspaceReceipt(history: ReturnType<typeof projectTest
     return { ...next, receipts: { ...next.receipts, [request.requestId]: receipt }, deletions };
 }
 
-export function testloopWorkStatus(task: { status: string; statusLabel?: string; cancelPending?: boolean; needsReview: boolean; goalPhase?: string | null }) {
+export function testloopWorkStatus(task: { status: string; statusLabel?: string; cancelPending?: boolean; needsReview: boolean; goalPhase?: string | null; execution?: {closeoutChoice?:string} }) {
     if (task.cancelPending) return '取消中';
     if (task.statusLabel) return task.statusLabel;
     const stopped: Record<string, string> = { paused: '已暂停', canceled: '已取消', failed: '执行失败', blocked: '遇到阻塞' };
     if (stopped[task.status]) return stopped[task.status];
+    if (task.status === 'completed' && task.execution?.closeoutChoice) return '执行已完成';
     if (task.needsReview) return '执行已结束，待验收';
     if (task.goalPhase === 'reviewing') return '独立验收中';
     if (task.goalPhase === 'repairing') return '返工中';

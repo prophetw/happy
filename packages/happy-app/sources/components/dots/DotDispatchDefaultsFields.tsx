@@ -85,6 +85,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
         {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
             <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
         </Pressable>}
+        <Text style={text}>派发专属工作区时，可在指令首行写 /dispatch workspace=keep 创建并保留，workspace=reclaim 在报告可读后安全回收，或 workspace=deliver 按项目策略交付后回收。</Text>
         <Text style={text}>执行器</Text>
         <View style={field}>
             <DispatchPicker title="派活执行器" value={value?.agent ?? ''} {...agentState}

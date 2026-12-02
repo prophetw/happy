@@ -1,7 +1,8 @@
+import { workspaceAdmissionSchema } from '@slopus/happy-wire';
+import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from '@/api/workspaceOwnerRpc';
 import { join } from 'node:path';
 import { verifyAutomationWorkerOwner } from '@/api/automationIdentity';
-import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from '@/api/workspaceOwnerRpc';
-import { createDaemonTransport, HTTPWorkerRunner, ProofClient, QueueLedgerError, type DaemonTransportBindings,
+import { createDaemonTransport, HTTPWorkerRunner, ProofClient, QueueLedgerError, WorkspaceAdmissionError, type DaemonTransportBindings,
     type ProofIdentity, type WorkerPresenceEvent, type WorkerRegistration } from 'happy-agent/automation';
 import type { Machine } from '@/api/types';
 import type { TrackedSession } from './types';
@@ -38,10 +39,15 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     try {
         const pinsFile = process.env.HAPPY_CONTROL_REMOTE_REFS_FILE;
         const pins = pinsFile ? readRemoteRefPins(pinsFile) : undefined;
-        const owner = createWorkspaceOwnerRpc({ url: process.env.HAPPY_WORKSPACE_OWNER_RPC_URL,
-            origin: process.env.HAPPY_WORKSPACE_OWNER_RPC_ORIGIN }, machine.id, () => bindings.token);
+        const owner = createWorkspaceOwnerRpc({url:process.env.HAPPY_WORKSPACE_OWNER_RPC_URL,origin:process.env.HAPPY_WORKSPACE_OWNER_RPC_ORIGIN},
+            machine.id,()=>bindings.token);
         runner = new HTTPWorkerRunner(client, options.registration, transport, join(bindings.happyHomeDir, 'automation-worker'),
-            Date.now, undefined, undefined, pins, target => readWorkspaceReclaimPolicy(owner, target));
+            Date.now, undefined, undefined, pins, target=>readWorkspaceReclaimPolicy(owner,target), async scope => {
+                const reply = await owner?.({route:'admission',body:{...scope,action:'check'}});
+                const received = reply?.body as {ok?:boolean;data?:unknown;error?:{code?:string}} | undefined;
+                if (!received?.ok) throw new WorkspaceAdmissionError(received?.error?.code ?? 'WORKSPACE_OWNER_OFFLINE');
+                return workspaceAdmissionSchema.parse(received.data);
+            });
     }
     catch (error) {
         if (error instanceof QueueLedgerError) {
@@ -52,6 +58,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     }
     const running = runner.run(controller.signal, 250, options.report);
     return {
+        keepPendingCreate: runner.worker.keepPendingCreate.bind(runner.worker),
         confirmTaskIdle: runner.worker.confirmTaskIdle.bind(runner.worker),
         stop: async () => { controller.abort(); await running; },
     };

@@ -49,6 +49,7 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
         machines: async () => [{ id: registration.machineID, active: true } as any],
         sessions: async () => ({ sessions: sessions(), nextCursor: null }),
         messages: async (s, cursor = 0, limit = 100) => { const all = messages(s.id).filter(m => m.seq > cursor); return { messages: all.slice(0, limit), hasMore: all.length > limit }; },
+        messagesBefore: async (s,before,limit) => { const all=messages(s.id).filter(m=>m.seq<before).reverse(); return {messages:all.slice(0,limit),hasMore:all.length>limit}; },
         resumeSession: async (session, context) => {
             if (state(session.id) !== 'stopped') throw Error('fixture_session_is_live');
             await context.beforeLaunch();

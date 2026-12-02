@@ -25,6 +25,7 @@ import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEM
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
+import { DotWorkspaceCloseout } from './DotWorkspaceCloseout';
 import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
 import { DotObservationPanel } from './DotObservationPanel';
@@ -48,11 +49,12 @@ const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.strin
 
 function taskWorkspaceSummary(execution?: {
     mode: string; workspaceState?: string; reclaimState?: string; reclaimReason?: string; reclaimOperationID?: string;
-    reclaimPolicy?: 'automatic' | 'manual' | 'unknown'; dirty?: boolean;
+    reclaimPolicy?: 'automatic' | 'manual' | 'unknown'; dirty?: boolean; closeoutHeld?:boolean; closeoutChoice?:string; admissionPolicy?:string;
 }) {
     if (execution?.mode !== 'worktree') return;
-    if (execution.workspaceState === 'retired' || execution.reclaimState === 'released') return '工作区已回收';
-    if (!execution.reclaimOperationID && execution.workspaceState !== 'retiring') {
+    if (execution.reclaimOperationID && execution.reclaimState === 'released') return '工作区已回收';
+    if (execution.closeoutHeld || execution.closeoutChoice==='keep' && !execution.admissionPolicy) return '工作区已保留';
+    if (!execution.reclaimOperationID && !execution.admissionPolicy && execution.workspaceState !== 'retiring') {
         if (execution.reclaimPolicy === 'manual') return '工作区需手动清理';
         if (execution.reclaimPolicy !== 'automatic' && (!execution.reclaimReason || execution.reclaimReason === 'task_running'))
             return '工作区回收方式待确认';
@@ -146,7 +148,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const selectedWorkspaceReleased=releasedWorkspace?.scope===memoryBinding && releasedWorkspace.taskId===selectedTask?.id;
     const selectedWorkId = React.useRef(selectedTask?.id);
     selectedWorkId.current = selectedTask?.id;
-    const taskMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
+    const sessionMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
+    const taskMachineID = selectedTask?.workspaceCreation?.machineID ?? sessionMachineID;
     React.useEffect(() => {
         if (workspaceAfterDismiss && !selectedTask) setWorkspaceAfterDismiss(null);
     }, [selectedTask, workspaceAfterDismiss]);
@@ -437,7 +440,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 ? { ...binding, operation, sendRequestID: sendRequestID! } : { ...binding, operation });
             if (!current()) return;
             if (!workView && result === 'dismissed') setShowHistory(true);
-            const text = { dismissed: '已移出待办。可从历史恢复，后台观察继续。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
+            const text = { checked: '已核对原收尾回执。', dismissed: '已移出待办。可从历史恢复，后台观察继续。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
                 finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。' }[result];
             setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' ? { pending: true } : {}) });
         } catch (cause) {
@@ -543,6 +546,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             </View>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
+            {task.execution?.deliveryOperationID && <Text style={muted}>{task.execution.mergedTarget && ['merged','released'].includes(task.execution.deliveryPhase??'')
+                ? '交付已合入 '+task.execution.deliveryTarget+' '+task.execution.mergedTarget.slice(0,10)
+                : '交付待处理 · '+(task.execution.deliveryBlocker ?? task.execution.deliveryPhase)}</Text>}
             {workspace && workspace !== hint && <Text style={muted}>{workspace}</Text>}
             </Pressable>
             {own && !preview && <View style={{ alignItems: 'flex-start' }}>
@@ -740,24 +746,32 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {workError && action('重试读取详情', () => void data.selectWorkTask(selectedRow.id), data.refreshing)}
         </>)}
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, <>
-            <Text accessibilityLiveRegion="polite" style={body}>{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {!selectedWorkspaceReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
-            {selectedTask.status==='failed' && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
+            {active && own && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkspaceCloseout
+                key={JSON.stringify([server,sync.encryption.anonID,session.id,selectedTask.id])} task={selectedTask} account={JSON.stringify([server,sync.encryption.anonID])}
+                current={()=>!!memoryIsCurrent() && selectedWorkId.current===selectedTask.id}
+                refresh={()=>selectedTask.workspaceCardTarget && selectedTask.sendRequestID
+                    ? currentDots.current.actOnWork({operation:'refresh-closeout',dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id,sendRequestID:selectedTask.sendRequestID})
+                    : data.selectWorkTask(selectedTask.id)} retryCreate={()=>currentDots.current.actOnWork({operation:'retry-create',dotId:metadata.dotId,
+                    dotSessionId:session.id,taskId:selectedTask.id,createRequestID:selectedTask.createRequestID!})} />}
+            {['failed','completed','canceled'].includes(selectedTask.status) && (selectedTask.status==='failed' || selectedTask.execution?.mode==='worktree') && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
                 key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId}
                 accountScope={JSON.stringify([server,sync.encryption.anonID])} dismissed={!!selectedTask.dismissedAt}
                 binding={{workspaceId:metadata.workspaceId,dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id}}
-                hasBinding={selectedTask.execution?.mode==='worktree' && !!selectedTask.sendRequestID && !!selectedTask.executionSessionId}
+                failed={selectedTask.status==='failed'} hasBinding={selectedTask.execution?.mode==='worktree' && !!selectedTask.sendRequestID && !!selectedTask.executionSessionId}
                 current={()=>!!memoryIsCurrent() && selectedWorkId.current===selectedTask.id}
                 onReleased={()=>setReleasedWorkspace(current=>current?.scope===memoryBinding&&current.taskId===selectedTask.id
                     ? current : {scope:memoryBinding,taskId:selectedTask.id})}
                 dismiss={releasedTask=>currentDots.current.actOnWork({operation:'dismiss',dotId:metadata.dotId,
                     dotSessionId:session.id,taskId:selectedTask.id,releasedTask})} />}
             {active && !selectedWorkspaceReleased && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
+                && !selectedTask.execution.closeoutHeld && (selectedTask.execution.closeoutChoice!=='keep' || !!selectedTask.execution.admissionPolicy)
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
-                    released={selectedTask.execution.workspaceState==='retired' || selectedTask.execution.reclaimState==='released'}
+                    released={!!selectedTask.execution.reclaimOperationID && selectedTask.execution.reclaimState==='released'}
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             <Text style={body}>{selectedTask.instruction}</Text>

@@ -1674,6 +1674,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;
     confirmTaskIdle = automationWorker?.confirmTaskIdle;
+    if (automationWorker) apiMachine.setWorkspaceKeepHandler(automationWorker.keepPendingCreate);
     machineVerified = true;
     apiMachine.connect();
     pollSleepingSessions();

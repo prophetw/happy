@@ -37,7 +37,7 @@ export function retainReclaimRequestsAfterDiscard(directory:string,workspaceID:s
         const pending=store(directory,false,false,automatic),raw=pending?.get(workspaceID);
         if(!raw) continue;
         const request=requestSchema.parse(raw);
-        if(request.progress.state!=='attention') continue;
+        if(!['attention','waiting'].includes(request.progress.state)) continue;
         store(directory,true,true,automatic)!.set(workspaceID,request);
         pending!.delete(workspaceID);
     }

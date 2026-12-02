@@ -41,7 +41,7 @@ export function workspaceReason(code: string) {
 }
 
 export function workspaceReclaimStatus(item: Pick<Item,'reasons'|'state'|'lastOperation'>) {
-    if (item.state==='retired' || item.lastOperation?.state==='removed') return {state:'released',reason:undefined};
+    if (item.lastOperation?.state==='removed') return {state:'released',reason:undefined};
     const [,state,reason] = item.reasons.find(value=>value.startsWith(prefix))?.split(':') ?? [];
     return state ? {state,reason} : undefined;
 }
@@ -65,7 +65,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
     const permanent=request?.permanent ?? (!!request ? false : !!item.permanentReclaim);
     const oneClick=!!reclaim || !!request;
     const inProgress=request && ['waiting','closing','archiving'].includes(request.state);
-    const released = request?.state==='released' || status?.state==='released' || item.delivery?.state==='released';
+    const released = request?.state==='released' || status?.state==='released';
     const fresh = !!item.reclaimGuidance || !!item.plan;
     const planReasons = item.plan?.reasons ?? item.reasons.filter(code=>!code.startsWith(prefix));
     const actions = [...new Set([

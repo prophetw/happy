@@ -13,7 +13,7 @@ import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
 import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
-export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; createTitleDigest?: string };
+export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
 export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; deadline: number };
 type DispatchTiming = { requestDigest: string; receivedAt: number; claimedAt?: number; reportedAt?: number };
 type PendingJob = Job & { intent?: Intent; resolve: (value: any) => void; timer?: ReturnType<typeof setTimeout>; delivered: boolean;
@@ -157,6 +157,7 @@ export function createGateway(options: GatewayOptions) {
     }
     const pendingReceipt = (intent: Intent) => ({ requestID: intent.requestID, sessionID: intent.sessionID,
         state: 'pending', safeToRetrySameRequestID: true,
+        ...(intent.preparationBlocker ? {preparationBlocker:intent.preparationBlocker} : {}),
         queueReason: intent.closedCreateAttempt ? 'execution_not_reached' : 'worker_not_reached',
         ...(intent.method === 'tasks.create' ? { createRetryProof: intent.closedCreateAttempt ? 'withdrawn' : 'unclaimed' } : {}) });
     const unsent = (intent: Intent) => ({ version: 1, ok: false, dispatch: 'not_sent',
@@ -264,6 +265,7 @@ export function createGateway(options: GatewayOptions) {
                 const old = jobs.get(closed);
                 if (old) { clearTimeout(old.timer); jobs.delete(closed); old.resolve(unknown()); }
                 record.closedCreateAttempt = closed;
+                record.preparationBlocker = typeof result.data.preparationBlocker==='string' && /^(WORKSPACE|WORKTREE)_[A-Z_]{1,80}$/.test(result.data.preparationBlocker) ? result.data.preparationBlocker : undefined;
                 record.claimID = null;
                 record.state = 'pending';
                 store.set(intentKey(c, record.requestID), record);

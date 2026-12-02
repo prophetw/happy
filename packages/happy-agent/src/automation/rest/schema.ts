@@ -113,6 +113,11 @@ export const sessionReadQuerySchema = querySchema.safeExtend({ view: z.literal('
 export class ApiError extends Error {
     constructor(readonly code: string, readonly status = 400) { super(code); }
 }
+export class WorkspaceAdmissionError extends ApiError {
+    constructor(code: string) {
+        super(/^WORKSPACE_[A-Z_]+$/.test(code) && code !== 'WORKSPACE_MANAGER_UNAVAILABLE' ? code : 'WORKSPACE_OWNER_OFFLINE',409);
+    }
+}
 export class QueueLedgerError extends ApiError {
     constructor(readonly queuePhase: 'envelope' | 'key' | 'authentication' | 'utf8' | 'json' | 'schema'
         | 'identity' | 'compatibility' | 'content', code = 'QUEUE_CORRUPT') {
