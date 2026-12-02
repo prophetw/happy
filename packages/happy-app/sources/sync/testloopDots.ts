@@ -32,13 +32,18 @@ export const dotDispatchCatalog = z.object({
 });
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const modelSettings = z.object({ agent: z.literal('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
+export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('list') }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('create'),
-        name: z.string().trim().min(1).max(80), instruction: z.string().trim().min(1).max(2000), settings: modelSettings.optional() }).strict(),
+        name: z.string().trim().min(1).max(80), instruction: dotWorkspaceInstruction, settings: modelSettings.optional() }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid,
-        name: z.string().trim().min(1).max(80), instruction: z.string().trim().min(1).max(2000), settings: modelSettings.optional(),
-        dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional() }).strict(),
+        name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction, settings: modelSettings.optional(),
+        dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
+        dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional() }).strict()
+        .refine(value => value.name !== undefined ? value.dotSessionId === undefined && value.expectedInstruction === undefined
+            : !!value.dotSessionId && value.expectedInstruction !== undefined && !value.settings
+                && value.dispatchDefaults === undefined && value.dispatchTarget === undefined),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('clear'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('delete'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('inspect'), dotId: uuid }).strict(),
@@ -106,7 +111,7 @@ const workbench = z.object({ schemaVersion: z.literal(1), revision: z.number().i
 
 export const TestloopDotsSnapshotSchema = z.object({
     schemaVersion: z.literal(1), workspaceId: uuid, revision: z.number().int().nonnegative(), requestId: uuid,
-    ok: z.boolean(), error: z.string().max(1000).optional(),
+    ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),
     deletedDot: z.object({ id: uuid, sessionId }).strict().optional(),

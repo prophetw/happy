@@ -454,17 +454,19 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 || !observed.has(command.requestId) || mirroredUpdates.has(command.requestId)) continue;
             mirroredUpdates.add(command.requestId);
             const dot = result.snapshot?.dots.find(item => item.id === command.dotId);
-            if (!dot || dot.name !== command.name || dot.instruction !== command.instruction) continue;
+            if (!dot || command.name !== undefined && dot.name !== command.name
+                || command.dotSessionId !== undefined && dot.sessionId !== command.dotSessionId
+                || dot.instruction !== command.instruction) continue;
             void sync.ensureSessionReady(dot.sessionId).then(() => {
                 if (!validBinding()) return;
                 const current = latestProjection.current.snapshot;
                 const currentDot = current?.ok ? current.dots.find(item => item.id === dot.id) : undefined;
-                if (!currentDot || currentDot.sessionId !== dot.sessionId || currentDot.name !== dot.name
+                if (!currentDot || currentDot.sessionId !== dot.sessionId || command.name !== undefined && currentDot.name !== dot.name
                     || currentDot.instruction !== dot.instruction) return;
                 const binding = readTestloopDotsMetadata(storage.getState().sessions[dot.sessionId]?.metadata);
                 if (binding?.kind !== 'dot' || binding.dotId !== dot.id || binding.workspaceId !== workspaceId
                     || binding.workspaceSessionId !== sessionId) throw new Error('dot_binding_changed');
-                return sessionUpdateDotIdentity(dot.sessionId, dot.name, dot.instruction);
+                return sessionUpdateDotIdentity(dot.sessionId, command.name, dot.instruction);
             }).catch(error => console.error(`Failed to sync Dot identity for session ${dot.sessionId}`, error));
         }
     }, [active, ready, states, observed, mirroredUpdates, validBinding, sessionId, workspaceId]);
@@ -477,7 +479,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const pendingFor = (dotId?: string) => pendingCommands.find(({ request }) => dotsWorkspaceCommandTarget(request) === dotId);
 
     const feedback = ready ? states.flatMap<CommandFeedback>(({ command, result }) => {
-        if (!result || !visible(command) || !observed.has(command.requestId)) return [];
+        if (!result || !visible(command) || !observed.has(command.requestId) || command.action === 'update' && command.dotSessionId) return [];
         const target = dotsWorkspaceCommandTarget(command);
         if (result.status === 'rejected') return [{ target, error: `后台未接受本次操作（${result.error}）。` }];
         if (command.action === 'delete') {
@@ -509,6 +511,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
+        resultFor: (requestId: string) => ready ? states.find(state => state.command.requestId === requestId && visible(state.command))?.result : undefined,
         submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
     };
 }

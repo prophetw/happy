@@ -990,7 +990,7 @@ async function sessionUpdateMetadata(
  */
 export async function sessionUpdateDotIdentity(
     sessionId: string,
-    name: string,
+    name: string | undefined,
     instruction: string,
     maxRetries: number = 3
 ): Promise<void> {
@@ -1001,7 +1001,7 @@ export async function sessionUpdateDotIdentity(
             ? metadata.testloopDots as Record<string, unknown> : {};
         return {
             ...metadata,
-            summary: { ...summary, text: name, updatedAt: Date.now() },
+            ...(name === undefined ? {} : { summary: { ...summary, text: name, updatedAt: Date.now() } }),
             testloopDots: { ...binding, instruction },
         };
     }, maxRetries);

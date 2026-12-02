@@ -379,7 +379,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const aboutSelected = panelTab === 'about';
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
-            onEdit={active ? () => router.push({ pathname: '/dots', params: { workspace: metadata.workspaceSessionId, manageDot: profileDot.id } }) : undefined} />
+            editor={active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot.id) ? {
+                scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
+                save: (requestId, expectedInstruction, instruction) => {
+                    const current = currentDots.current, directory = current.projection?.snapshot;
+                    if (!memoryIsCurrent() || !directory?.ok || directory.workspaceId !== metadata.workspaceId || current.pendingFor(profileDot.id))
+                        return Promise.resolve(false);
+                    return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
+                        dotSessionId: session.id, expectedInstruction, instruction });
+                },
+            } : undefined} />
         : <Text accessibilityLiveRegion="polite" style={{ ...muted, padding: 8 }}>
             {data.error || error ? '暂时无法读取此 Dot 的资料。' : data.ready && snapshot?.ok
                 ? '当前会话无法查看此 Dot 的资料。' : '正在读取此 Dot 的资料…'}

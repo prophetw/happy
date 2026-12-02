@@ -56,7 +56,7 @@ vi.mock('@/components/markdown/MarkdownView', async () => {
     const { createElement } = await import('react');
     return { MarkdownView: (props: { markdown: string }) => createElement('ReportMarkdown', props) };
 });
-vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork,
+vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, resultFor: () => undefined, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork,
     projection: { snapshot: { dots: [{ id: '22222222-2222-4222-8222-222222222222', sessionId: 'dot-session' }] }, details: { '22222222-2222-4222-8222-222222222222': { asOf: '2026-11-05T00:00:00Z',
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
     ...(mocks.data ?? {}),
@@ -111,7 +111,7 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     const props = { session: { id: first.sessionId, presence: 'online' } as const, active: true,
         metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId },
         children: () => null };
-    mocks.data = { projection: { snapshot: { ok: true, workspaceId, dots: [first, second] }, details: {} } };
+    mocks.data = { projection: { snapshot: { ok: true, workspaceId, instructionEditor: true, dots: [first, second] }, details: {} } };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
     const text = () => renderer.root.findAllByType('Text').map((node: any) => node.props.children);
@@ -126,7 +126,20 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     await pressControl(renderer, '展开完整职责');
     expect(text()).toContain(instruction);
     await pressControl(renderer, '编辑职责');
-    expect(mocks.push).toHaveBeenLastCalledWith({ pathname: '/dots', params: { workspace: 'workspace-session', manageDot: dotId } });
+    const textbox = () => renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 职责')?.props;
+    expect(textbox()).toMatchObject({ value: instruction, multiline: true });
+    expect(mocks.push).not.toHaveBeenCalled();
+    await act(async () => { textbox().onChangeText('修改后取消\n第二行'); });
+    await pressControl(renderer, '取消');
+    expect(text()).toContain(instruction);
+    await pressControl(renderer, '编辑职责');
+    await act(async () => { textbox().onChangeText('保留草稿\n第二行'); });
+    mocks.submit.mockResolvedValueOnce(false);
+    await pressControl(renderer, '保存职责');
+    expect(textbox().value).toBe('保留草稿\n第二行');
+    expect(text()).toContain('职责未能提交。草稿已保留，可以重试。');
+    expect(mocks.submit.mock.calls[0][0]).toEqual({ schemaVersion: 1, requestId: expect.any(String), action: 'update',
+        dotId, dotSessionId: first.sessionId, expectedInstruction: instruction, instruction: '保留草稿\n第二行' });
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props,
         session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
     expect(text()).toContain('回归助理');
