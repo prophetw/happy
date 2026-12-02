@@ -27,17 +27,23 @@ export function sameSessionKey(expected: Uint8Array, received: Uint8Array): bool
   return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
+const PREVIOUS_TASK_SLEEP_FLAVORS = new Set(['codex', 'claude', 'agy', 'codebuddy']);
+
 /** A task marker scopes the lookup. Only the worker's saved identity can corroborate it. */
-export function readPreviousCodexTaskProcess(pid: number, cwd: string) {
+export function readPreviousCodexTaskProcess(pid: number, cwd: string, flavor: Metadata['flavor'] = 'codex') {
+    if (!flavor || !PREVIOUS_TASK_SLEEP_FLAVORS.has(flavor)) return;
     const identity = readLinuxProcess(pid);
     if (!identity || identity.uid !== process.getuid?.() || identity.processGroup !== pid || identity.cwd !== cwd) return;
     try {
         const env = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
         const task = env.filter(line => line.startsWith('HAPPY_TASK_ID='));
-        const sleep = env.filter(line => line.startsWith('HAPPY_CODEX_TASK_SLEEP='));
+        const sleepKey = flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP';
+        const sleep = env.filter(line => line.startsWith(`${sleepKey}=`));
+        const restricted = flavor !== 'codex' && env.some(line => line.startsWith('HAPPY_TASK_RESTRICTION='));
         const workspaceID = task[0]?.slice('HAPPY_TASK_ID='.length);
         if (task.length !== 1 || !workspaceID || !/^[a-f0-9]{64}$/.test(workspaceID)
-            || sleep.length !== 1 || sleep[0] !== 'HAPPY_CODEX_TASK_SLEEP=1'
+            || sleep.length !== 1 || sleep[0] !== `${sleepKey}=1`
+            || restricted
             || !isDeepStrictEqual(readLinuxProcess(pid), identity)) return;
         return { workspaceID, identity };
     } catch {

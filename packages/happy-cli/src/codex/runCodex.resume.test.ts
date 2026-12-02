@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
     resumeThread: vi.fn(),
     readSleepReadyThread: vi.fn(),
     readThread: vi.fn(),
+    taskRunnerProcessesIdle: vi.fn(),
+    transportPID: 12346 as number | undefined,
     readWorkspaceIdleClose: vi.fn(),
     acknowledgeWorkspaceIdleClose: vi.fn(),
     pendingPermission: vi.fn(() => false),
@@ -95,6 +97,9 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
     startHappyServer: async () => ({ url: 'http://test.invalid', stop: vi.fn() }),
 }));
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }));
+vi.mock('./taskSleepProcesses', () => ({
+    taskRunnerProcessesIdle: mocks.taskRunnerProcessesIdle,
+}));
 vi.mock('./codexAppServerClient', () => ({
     CodexAppServerClient: class {
         connect = mocks.connect;
@@ -105,6 +110,7 @@ vi.mock('./codexAppServerClient', () => ({
         setApprovalHandler = vi.fn();
         threadId = 'native-thread';
         get turnId() { return mocks.liveTurnId; }
+        get transportPID() { return mocks.transportPID; }
         steerTurn = mocks.steerTurn;
         hasActiveThread = () => true;
         sendTurnAndWait = mocks.sendTurn;
@@ -128,6 +134,9 @@ describe('Codex resume startup readiness', () => {
         vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', '');
         vi.stubEnv('HAPPY_FORK_CODEX_THREAD_ID', '');
         vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', undefined);
+        mocks.taskRunnerProcessesIdle.mockReset().mockResolvedValue({ idle: true });
+        mocks.transportPID = 12346;
         mocks.setupSession.mockReturnValue({ session: mocks.session });
         mocks.createSession.mockResolvedValue({
             id: 'happy-resumed',
@@ -308,6 +317,9 @@ describe('background Codex sleep handoff', () => {
         vi.clearAllMocks();
         vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', '');
         vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', undefined);
+        mocks.taskRunnerProcessesIdle.mockReset().mockResolvedValue({ idle: true });
+        mocks.transportPID = 12346;
         mocks.eventHandler = null;
         mocks.liveTurnId = null;
         mocks.setupSession.mockReturnValue({ session: mocks.session });
@@ -419,6 +431,71 @@ describe('background Codex sleep handoff', () => {
         await run;
         expect(mocks.sendTurn).toHaveBeenCalledOnce();
         expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it.skipIf(process.platform !== 'linux')('retries in 5 seconds instead of resetting to 30 minutes after a transient process-read check failure', async () => {
+        const workspace = 'b'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const historyPath = join(fixtureDirectory, 'history.jsonl');
+        mocks.readSleepReadyThread.mockImplementation(async (_threadId: string, checkProcesses?: () => Promise<{ idle: boolean }>) => {
+            const probe = await checkProcesses?.();
+            return probe && !probe.idle ? null : { path: historyPath };
+        });
+        mocks.taskRunnerProcessesIdle
+            .mockResolvedValueOnce({ idle: false, reason: 'process-read', pid: 99999 })
+            .mockResolvedValueOnce({ idle: true });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Inspect repo', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.taskRunnerProcessesIdle).toHaveBeenCalledTimes(1));
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        // Must retry in 5 seconds, NOT wait another 30 minutes.
+        await vi.advanceTimersByTimeAsync(5_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            trigger: 'idle', threadId: 'native-thread', afterSeq: 11,
+        })));
+        await run;
+    });
+
+    it.skipIf(process.platform !== 'linux')('restarts the 30-minute idle period when a task still has active child processes', async () => {
+        const workspace = 'c'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const historyPath = join(fixtureDirectory, 'history.jsonl');
+        mocks.readSleepReadyThread.mockImplementation(async (_threadId: string, checkProcesses?: () => Promise<{ idle: boolean }>) => {
+            const probe = await checkProcesses?.();
+            return probe && !probe.idle ? null : { path: historyPath };
+        });
+        mocks.taskRunnerProcessesIdle
+            .mockResolvedValueOnce({ idle: false, reason: 'runner-group', pid: 88888 })
+            .mockResolvedValueOnce({ idle: true });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Run background job', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.taskRunnerProcessesIdle).toHaveBeenCalledTimes(1));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.taskRunnerProcessesIdle).toHaveBeenCalledTimes(1);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledOnce());
+        await run;
     });
 
     it('keeps waiting for permission and starts the idle period when the session is ready', async () => {

@@ -7,6 +7,9 @@ const readProcessStat = async (path: string) => {
 };
 
 const gone = (error: unknown) => ['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '');
+const transientEnvironError = (error: unknown) => (error as NodeJS.ErrnoException).code === 'EACCES';
+const ENVIRON_RETRY_DELAYS_MS = [10, 25, 50] as const;
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const live = (state: string) => state !== 'Z' && state !== 'X';
 const procPath = (pid: number) => `/proc/${pid}`;
 const taskMarker = (workspaceID: string) => Buffer.from(`HAPPY_TASK_ID=${workspaceID}\0`);
@@ -17,6 +20,41 @@ async function hasTaskMarker(path: string, marker: Buffer) {
         if (index === 0 || env[index - 1] === 0) return true;
     }
     return false;
+}
+
+type MarkerProbe = { status: 'ok'; tagged: boolean } | { status: 'gone' } | { status: 'unreadable' };
+
+/** Linux/WSL2 briefly returns EACCES on /proc/<pid>/environ during execve or exit_mm.
+ * Retry briefly to let unrelated transient processes finish transitioning, while still
+ * failing closed on persistently unreadable live processes or PID reuse. */
+async function probeOutsideTaskMarker(pid: number, expectedStart: number, marker: Buffer): Promise<MarkerProbe> {
+    const path = procPath(pid);
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const tagged = await hasTaskMarker(path, marker);
+            if (tagged) return { status: 'ok', tagged: true };
+            if (attempt > 0) {
+                const after = await readLiveProcess(pid);
+                if (after && after.start !== expectedStart) return { status: 'unreadable' };
+            }
+            return { status: 'ok', tagged: false };
+        } catch (error) {
+            let current: Process | undefined;
+            try {
+                current = await readLiveProcess(pid);
+            } catch {
+                return { status: 'unreadable' };
+            }
+            if (!current) {
+                return gone(error) || transientEnvironError(error) ? { status: 'gone' } : { status: 'unreadable' };
+            }
+            if (current.start !== expectedStart || (!gone(error) && !transientEnvironError(error))) {
+                return { status: 'unreadable' };
+            }
+            if (attempt >= ENVIRON_RETRY_DELAYS_MS.length) return { status: 'unreadable' };
+            await delay(ENVIRON_RETRY_DELAYS_MS[attempt]);
+        }
+    }
 }
 
 type Process = { pid: number; parent: number; group: number; start: number };
@@ -96,7 +134,11 @@ export async function taskRunnerProcessesIdle(
                 const child = await readLiveProcess(pid);
                 if (!child) continue;
                 if (child.group !== runnerPID) {
-                    if (child.start >= runner.start) outside.push({ process: child, tagged: await hasTaskMarker(path, marker) });
+                    if (child.start >= runner.start) {
+                        const probe = await probeOutsideTaskMarker(pid, child.start, marker);
+                        if (probe.status === 'unreadable') return blocked('process-read', pid);
+                        if (probe.status === 'ok') outside.push({ process: child, tagged: probe.tagged });
+                    }
                     continue;
                 }
                 const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
@@ -163,7 +205,7 @@ export async function taskRunnerProcessesIdle(
     }
 }
 
-export function taskBackendIdle(workspaceID: string, backend: number | string, bridge?: { entrypoint: string; url: string }) {
+export function taskBackendIdle(workspaceID: string, backend: number | string, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
     return taskProcessesIdle(workspaceID, (pid, path) => typeof backend === 'number'
         ? Promise.resolve(pid === backend)
         : readlink(path + '/exe').then(executable => executable === backend), bridge && typeof backend === 'number' ? { ...bridge, parent: backend } : undefined);
@@ -172,45 +214,50 @@ export function taskBackendIdle(workspaceID: string, backend: number | string, b
 async function taskProcessesIdle(
     workspaceID: string, isBackend: (pid: number, path: string) => Promise<boolean>,
     companion?: { entrypoint: string; url: string; parent: number },
-) {
+): Promise<ProcessProbe> {
     const runnerPID = process.pid;
     const uid = process.getuid?.();
-    if (process.platform !== 'linux' || uid === undefined) return false;
-    const taskEnvironment = Buffer.from(`\0HAPPY_TASK_ID=${workspaceID}\0`);
-    const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
-    const runnerStartedAt = Number((await readProcessStat('/proc/self'))[19]);
-    if (names.length > 32_768 || !Number.isSafeInteger(runnerStartedAt)) return false;
-    let transportSeen = false;
-    for (const name of names) {
-        const pid = Number(name);
-        if (pid === runnerPID) continue;
-        const path = `/proc/${name}`;
-        try {
-            if ((await stat(path)).uid !== uid) continue;
-            const fields = await readProcessStat(path);
-            const [state, parent, group] = fields;
-            if (state === 'Z' || state === 'X') continue;
-            if (!transportSeen && Number(parent) === runnerPID && Number(group) === runnerPID && await isBackend(pid, path)) {
-                transportSeen = true;
-                continue;
+    if (process.platform !== 'linux' || uid === undefined) return blocked('unsupported');
+    let pid = runnerPID;
+    try {
+        const marker = taskMarker(workspaceID);
+        const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+        const runnerStartedAt = Number((await readProcessStat('/proc/self'))[19]);
+        if (names.length > 32_768 || !Number.isSafeInteger(runnerStartedAt)) return blocked('process-limit');
+        let transportSeen = false;
+        for (const name of names) {
+            pid = Number(name);
+            if (pid === runnerPID) continue;
+            const path = `/proc/${name}`;
+            try {
+                if ((await stat(path)).uid !== uid) continue;
+                const child = await readLiveProcess(pid);
+                if (!child) continue;
+                if (!transportSeen && child.parent === runnerPID && child.group === runnerPID && await isBackend(pid, path)) {
+                    transportSeen = true;
+                    continue;
+                }
+                if (child.group === runnerPID) {
+                    if (!companion || child.parent !== companion.parent) return blocked('runner-group', pid);
+                    const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
+                    const exe = basename(await readlink(path + '/exe'));
+                    const node = exe === 'node' || exe === 'nodejs';
+                    if (node && args.includes(companion.entrypoint) && args.includes(companion.url)) continue;
+                    return blocked('runner-group', pid);
+                }
+                // An older process in another group could not inherit this task.
+                if (child.start < runnerStartedAt) continue;
+                const probe = await probeOutsideTaskMarker(pid, child.start, marker);
+                if (probe.status === 'unreadable') return blocked('process-read', pid);
+                if (probe.status === 'ok' && probe.tagged) return blocked('detached-task-process', pid);
+            } catch (error) {
+                if (!gone(error) || await readLiveProcess(pid)) return blocked('process-read', pid);
             }
-            if (Number(group) === runnerPID) {
-                if (!companion || Number(parent) !== companion.parent) return false;
-                const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
-                const exe = basename(await readlink(path + '/exe'));
-                const node = exe === 'node' || exe === 'nodejs';
-                if (node && args.includes(companion.entrypoint) && args.includes(companion.url)) continue;
-                return false;
-            }
-            // An older process in another group could not inherit this task.
-            if (Number(fields[19]) < runnerStartedAt) continue;
-            const env = await readFile(path + '/environ');
-            if (Buffer.concat([Buffer.from([0]), env]).includes(taskEnvironment)) return false;
-        } catch (error) {
-            if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
         }
+        return transportSeen ? { idle: true } : blocked('transport-missing');
+    } catch {
+        return blocked('process-read', pid);
     }
-    return transportSeen;
 }
 
 // A backend can outlive its Happy parent if the runner crashes. A stale
@@ -243,8 +290,11 @@ export async function taskBackendExited(
             // authorize another launch while the old host still lives.
             if (task && marker && (await stat(path)).uid === uid) {
                 const start = Number(fields[19]);
-                if (!(start > 0 && Number.isSafeInteger(start))
-                    || (start >= task.ownerStartTicks && await hasTaskMarker(path, marker))) return false;
+                if (!(start > 0 && Number.isSafeInteger(start))) return false;
+                if (start >= task.ownerStartTicks) {
+                    const probe = await probeOutsideTaskMarker(Number(name), start, marker);
+                    if (probe.status === 'unreadable' || (probe.status === 'ok' && probe.tagged)) return false;
+                }
             }
         } catch (error) {
             if (!gone(error) || (task && await readLiveProcess(Number(name)).catch(() => true))) return false;

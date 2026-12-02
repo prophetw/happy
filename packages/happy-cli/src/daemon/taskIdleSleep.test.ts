@@ -113,4 +113,33 @@ describe('task idle handoff', () => {
         await sleep.trySleep(() => true, async () => true);
         expect(sleep.wakeConfirmed).toBe(true);
     });
+
+    it('preserves the idle deadline across transient retry results without resetting to 30 minutes', async () => {
+        const { client, sleep } = fixture();
+        await sleep.trySleep(() => true, async () => true);
+        now += 30 * 60_000;
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+
+        // Transient process-read retry must NOT clear idleSince.
+        expect(await sleep.trySleep(() => true, async () => 'retry')).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+        now += 5_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
+        expect(requestCodexSessionSleep).toHaveBeenCalledOnce();
+        expect(client.resumeMessageReception).not.toHaveBeenCalled();
+    });
+
+    it('resets the idle deadline when nativeReady reports active work', async () => {
+        const { sleep } = fixture();
+        await sleep.trySleep(() => true, async () => true);
+        now += 30 * 60_000;
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+
+        expect(await sleep.trySleep(() => true, async () => false)).toBe(false);
+        now += 5_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+        now += 30 * 60_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
+    });
 });

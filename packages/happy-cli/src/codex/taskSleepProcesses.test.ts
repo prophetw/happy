@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
-import { taskBackendExited, taskRunnerProcessesIdle } from './taskSleepProcesses';
+import { taskBackendExited, taskBackendIdle, taskRunnerProcessesIdle } from './taskSleepProcesses';
 
 vi.mock('node:fs/promises', () => ({
     readFile: vi.fn(),
@@ -124,5 +124,100 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
         expect(await taskBackendExited(runner, task)).toBe(true);
         rows.get(helper)!.unreadable = true;
         expect(await taskBackendExited(runner, task)).toBe(false);
+    });
+
+    it('retries transient EACCES on unrelated exiting or execing processes across idle and wake checks', async () => {
+        const rows = fixture();
+        const transient = helper + 10;
+        rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/git', args: ['git'], tagged: false });
+        const baseRead = vi.mocked(readFile).getMockImplementation()!;
+        let environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper });
+        expect(environReads).toBe(2);
+
+        // Process finishes exiting after a transient EACCES during exit_mm.
+        environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                rows.delete(transient);
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper });
+
+        // Still declines if the transient EACCES resolves to a tagged process.
+        rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/bash', args: ['bash'], tagged: true });
+        environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: false, reason: 'detached-task-process', pid: transient,
+        });
+
+        // Still fails closed if the PID is reused by a newer process between retries.
+        rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/git', args: ['git'], tagged: false });
+        environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                rows.get(transient)!.start = 121;
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: false, reason: 'process-read', pid: transient,
+        });
+
+        // Wake fence also tolerates transient EACCES on an unrelated process.
+        rows.delete(runner);
+        rows.delete(server);
+        rows.delete(transport);
+        rows.delete(helper);
+        rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/git', args: ['git'], tagged: false });
+        environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskBackendExited(runner, { workspaceID: workspace, ownerStartTicks: 100 })).toBe(true);
+    });
+
+    it('reports process-read vs busy states for non-Codex taskBackendIdle and retries transient EACCES', async () => {
+        const rows = fixture();
+        rows.delete(server);
+        rows.delete(helper);
+        const transient = helper + 10;
+        rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/git', args: ['git'], tagged: false });
+        const baseRead = vi.mocked(readFile).getMockImplementation()!;
+        let environReads = 0;
+        vi.mocked(readFile).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${transient}/environ` && ++environReads === 1) {
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            }
+            return baseRead(...args);
+        });
+        expect(await taskBackendIdle(workspace, transport)).toEqual({ idle: true });
+        expect(environReads).toBe(2);
+
+        rows.get(transient)!.unreadable = true;
+        vi.mocked(readFile).mockImplementation(baseRead);
+        expect(await taskBackendIdle(workspace, transport)).toEqual({ idle: false, reason: 'process-read', pid: transient });
+
+        rows.get(transient)!.unreadable = false;
+        rows.get(transient)!.tagged = true;
+        expect(await taskBackendIdle(workspace, transport)).toEqual({ idle: false, reason: 'detached-task-process', pid: transient });
     });
 });

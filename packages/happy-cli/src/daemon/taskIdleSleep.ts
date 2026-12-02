@@ -77,7 +77,7 @@ export function createTaskIdleSleep(session: ApiSessionClient, response: ApiSess
             if (!ownsWake()) throw new Error('Task session ownership changed while waking');
             session.resumeMessageReception();
         },
-        async trySleep(isIdle: () => boolean, nativeReady: (nativeId: string) => Promise<boolean>) {
+        async trySleep(isIdle: () => boolean, nativeReady: (nativeId: string) => Promise<boolean | 'retry'>) {
             const saved = checkpoint;
             if (!saved) return false;
             const { seq, nativeId } = saved;
@@ -101,7 +101,13 @@ export function createTaskIdleSleep(session: ApiSessionClient, response: ApiSess
                     wakeConfirmed = true;
                 }
                 if (performance.now() - saved.idleSince < delay) return false;
-                if (!await nativeReady(nativeId) || !stillIdle('running')) {
+                const ready = await nativeReady(nativeId);
+                if (!stillIdle('running')) {
+                    saved.idleSince = undefined;
+                    return false;
+                }
+                if (ready === 'retry') return false;
+                if (!ready) {
                     saved.idleSince = undefined;
                     return false;
                 }

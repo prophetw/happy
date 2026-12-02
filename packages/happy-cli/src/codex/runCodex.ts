@@ -1,5 +1,5 @@
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
-import { taskRunnerProcessesIdle } from './taskSleepProcesses';
+import { taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { render } from "ink";
 import React from "react";
@@ -1172,9 +1172,11 @@ export async function runCodex(opts: {
                 showStatus('Codex still has pending input or active work. Try /sleep again when it is idle.');
                 return 'running';
             }
+            let processProbe: ProcessProbe | undefined;
             const nativeThread = await client.readSleepReadyThread(threadId, taskSleepSupported ? async () => {
                 if (cancelled() || !isIdle() || !transportPID) return { idle: false, reason: 'transport-or-input-changed' };
                 const processes = await taskRunnerProcessesIdle(transportPID, launchWorkspace!, bridgeEntrypoint, happyServer?.url);
+                processProbe = processes;
                 if (!processes.idle) {
                     logger.debug('[Codex] Task sleep process check declined', { reason: processes.reason, pid: processes.pid });
                 }
@@ -1182,6 +1184,10 @@ export async function runCodex(opts: {
             } : undefined);
             if (trigger === 'idle' && (cancelled() || !isIdle())) return 'running';
             if (!nativeThread?.path) {
+                if (trigger === 'idle' && processProbe && !processProbe.idle && processProbe.reason === 'process-read' && isIdle()) {
+                    showStatus('Could not read host processes for idle sleep. Will retry shortly.');
+                    return 'retry-checkpoint';
+                }
                 showStatus('Codex still has active work or its thread cannot be resumed.');
                 return 'running';
             }

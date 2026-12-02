@@ -1019,10 +1019,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         try {
           previous = readPersistedSession(sessionId, { strict: true });
           if (!previous || !sameSessionKey(decodeBase64(previous.encryptionKey), requestKey)) return rejected;
-          if (previous.metadata.flavor !== 'codex' || !previousLaunchMatches(previous)) {
+          if (!['codex', 'claude', 'agy', 'codebuddy'].includes(previous.metadata.flavor ?? '') || !previousLaunchMatches(previous)) {
             return declinePrevious('previous-runner-registration');
           }
-          previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path);
+          previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path, previous.metadata.flavor);
           if (!previousProcess) return declinePrevious('previous-runner-identity');
         } catch {
           return declinePrevious('previous-runner-registration-read');
@@ -1072,7 +1072,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, encryption);
         if (tracked && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
         if (previous && (!previousLaunchMatches(previous)
-          || !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path), previousProcess))) {
+          || !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor), previousProcess))) {
           return declinePrevious('previous-runner-identity-changed');
         }
         if (idleTask && !idleTask.stillIdle()) return previous ? declinePrevious('previous-runner-task-changed') : rejected;
@@ -1309,8 +1309,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             }
           }
           if (sleeping && metadata.flavor !== 'codex') {
-            const { ownerPid, dispatchPid } = sleeping.codexSleep;
-            if (!await taskBackendExited(ownerPid) || (dispatchPid && !await taskBackendExited(dispatchPid))) {
+            const { ownerPid, ownerSavedAt, ownerStartTicks, dispatchPid } = sleeping.codexSleep;
+            const taskGuard = parkedTask && ownerStartTicks !== undefined && ownerSavedAt >= bootTimeMs
+              ? { workspaceID: parkedTask.workspaceID, ownerStartTicks } : undefined;
+            if (!await taskBackendExited(dispatchPid ? [ownerPid, dispatchPid] : ownerPid, taskGuard)) {
               return { type: 'error', errorMessage: 'The previous task backend may still be running.' };
             }
           }

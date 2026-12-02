@@ -581,7 +581,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !pendingTools.size,
         async id => {
           const pid = nativeBackend.idleProcessPID();
-          return !!pid && await nativeBackend.hasSavedConversation(id) && await taskBackendIdle(sleepWorkspace, pid);
+          if (!pid || !await nativeBackend.hasSavedConversation(id)) return false;
+          const processes = await taskBackendIdle(sleepWorkspace, pid);
+          if (!processes.idle) {
+            logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
+            return processes.reason === 'process-read' ? 'retry' : false;
+          }
+          return true;
         },
       )) break;
       const waitSignal = taskSleep?.waitSignal(signal) ?? signal;

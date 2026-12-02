@@ -239,3 +239,43 @@ it('restores conservative legacy exclusion when corroboration is lost and the re
     expect(retained.reason).toBe('observation_unavailable'); expect(retained.turnID).toBe(legacy.task.turnID);
     expect(readLinuxProcess(legacy.task.processID!)).not.toBeNull(); expect(f.messages(legacy.id).filter(row => row.localId)).toHaveLength(1);
 }, 20000);
+
+it('confirms previous-owner idle sleep for legacy claude tasks when launch proof matches', async () => {
+    const f = fixture();
+    const created = await f.call(f.worker, 'tasks.create', {
+        requestID: 'legacy-claude-sleep', machineID: 'machine', projectID: 'project',
+        execution: { mode: 'legacy' },
+    });
+    expect(created.ok).toBe(true);
+    const sessionID = created.data.sessionID as string;
+    const pid = f.session(sessionID).metadata.hostPid as number;
+    f.trustPreviousOwnedChild(f.worker, sessionID);
+    const identity = readLinuxProcess(pid)!;
+    const sent = await f.send(f.worker, sessionID, 'claude-sleep-turn');
+    expect(sent.state).toBe('queued');
+    await until(async () => {
+        await f.worker.tick();
+        return f.worker.queue.tasks().find(t => t.requestID === 'claude-sleep-turn')?.state === 'running';
+    });
+    // Mark the turn completed and record claude as the resolved task agent.
+    const running = f.worker.queue.tasks().find(t => t.requestID === 'claude-sleep-turn')!;
+    let workspaceID = '';
+    f.worker.queue.transaction(s => {
+        const ws = s.workspaces.find(w => w.sessionID === sessionID)!;
+        workspaceID = ws.id;
+        ws.resolvedOptions = { agent: 'claude' };
+        const task = s.tasks.find(t => t.id === running.id)!;
+        task.state = 'completed';
+        task.turnID = task.turnID ?? 'turn-1';
+        task.messageID = task.messageID ?? 'msg-1';
+        task.endedAt = Date.now();
+        task.finishedAt = Date.now();
+    });
+    const restarted = f.restore();
+    const idle = await restarted.confirmTaskIdle(sessionID, workspaceID, pid, running.seq!, identity);
+    expect(idle).toBeTruthy();
+    expect(idle && idle.stillIdle()).toBe(true);
+    await expect(
+        restarted.confirmTaskIdle(sessionID, workspaceID, pid, running.seq!, { ...identity, startTicks: '999999999' }),
+    ).rejects.toMatchObject({ code: 'TASK_SLEEP_PREVIOUS_RUNNER_PROOF' });
+}, 20000);

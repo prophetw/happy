@@ -419,7 +419,6 @@ export class ScopedWorker {
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
         if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
-            || (previousOwner && options.agent !== 'codex')
             || (workspace.execution.mode !== 'legacy' && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;

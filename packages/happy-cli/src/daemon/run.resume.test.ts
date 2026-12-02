@@ -539,7 +539,7 @@ describe('daemon resume fallback', () => {
   const attachment = message(13, { role: 'session', content: { type: 'session', data: {
     id: 'asset', role: 'user', time: 123, ev: { t: 'file', ref: 'sessions/old-session/attachments/asset.enc', name: 'asset', size: 1 },
   } } });
-  const ownerPage = (owner = sleepingCodex, messages = [attachment, userLine], archiveVersion = 0) => ({
+  const ownerPage = (owner: Record<string, unknown> = sleepingCodex, messages = [attachment, userLine], archiveVersion = 0) => ({
     status: 200, data: { messages, hasMore: (messages.at(-1)?.seq ?? 0) < 15, sleepState: {
       metadata: encrypted(owner), metadataVersion: 15, agentStateVersion: 4, archiveVersion, seq: 15,
     } },
@@ -566,12 +566,16 @@ describe('daemon resume fallback', () => {
     });
   }
 
-  async function bootWithPreviousTaskOwner() {
+  async function bootWithPreviousTaskOwner(
+    flavor: 'codex' | 'claude' | 'agy' | 'codebuddy' = 'codex',
+    native: Record<string, string> = { codexThreadId: 'thread-old' },
+  ) {
     const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
     const identity = { pid: 12345, uid: process.getuid!(), bootID: 'b20e865a-fee0-4496-ba89-57a3cc93ae1f',
       cwd: '/project', cgroup: '0::/test', startTicks: '100', processGroup: 12345 };
+    const owner = { ...codexOwner, flavor, codexThreadId: undefined, claudeSessionId: undefined, ...native };
     mocks.previousTaskProcess.mockReturnValue({ workspaceID: task.workspaceID, identity });
-    mocks.persisted = { 'old-session': { ...fallback, savedAt: Date.now(), metadata: { ...codexOwner, lifecycleState: 'running' } } };
+    mocks.persisted = { 'old-session': { ...fallback, savedAt: Date.now(), metadata: { ...owner, lifecycleState: 'running' } } };
     const confirmTaskIdle = vi.fn(async () => ({ grantID: task.grantID, stillIdle: (): boolean => true }));
     const restart = () => {
       mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle });
@@ -583,12 +587,19 @@ describe('daemon resume fallback', () => {
       } });
     };
     await restart();
-    return { identity, task, confirmTaskIdle, restart };
+    return { identity, task, confirmTaskIdle, restart, sleeping: { ...owner, lifecycleState: 'sleeping' } };
   }
 
-  it.skipIf(process.platform !== 'linux')('accepts a proved previous Codex task owner only for its sleep handoff', async () => {
-    const { identity, task, confirmTaskIdle, restart } = await bootWithPreviousTaskOwner();
-    expect(await acceptSleep('idle')).toEqual({ status: 'accepted' });
+  it.skipIf(process.platform !== 'linux').each([
+    ['codex', { codexThreadId: 'thread-old' }],
+    ['claude', { claudeSessionId: 'thread-old' }],
+    ['agy', { agyConversationId: 'thread-old' }],
+    ['codebuddy', { codebuddySessionId: 'thread-old' }],
+  ] as const)('accepts a proved previous %s task owner only for its sleep handoff', async (flavor, native) => {
+    const { identity, task, confirmTaskIdle, restart, sleeping } = await bootWithPreviousTaskOwner(flavor, native);
+    mocks.get.mockResolvedValue(ownerPage(sleeping, [completedUserLine]));
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
+    expect(mocks.previousTaskProcess).toHaveBeenCalledWith(12345, '/project', flavor);
     expect(confirmTaskIdle).toHaveBeenCalledWith('old-session', task.workspaceID, 12345, 12, identity);
     expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ ownerStartTicks: 100, task, phase: 'sleeping' });
     expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
@@ -600,7 +611,7 @@ describe('daemon resume fallback', () => {
     expect(mocks.persistCodexSleepSession).toHaveBeenCalledOnce();
     const bindings = mocks.startAutomation.mock.calls.at(-1)![1];
     await expect(bindings.resumeSession({ id: 'old-session' }, {
-      grantID: task.grantID, options: { agent: 'codex' }, workspace: { id: task.workspaceID },
+      grantID: task.grantID, options: { agent: flavor }, workspace: { id: task.workspaceID },
     })).rejects.toThrow('could not be woken safely');
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(vi.mocked(process.kill).mock.calls.every(([, signal]) => signal === 0)).toBe(true);
