@@ -79,15 +79,21 @@ export function useComposerModes(session: Session | null | undefined): ComposerM
         ])
     ), [availableModes, session?.permissionMode, effectiveAgentDefaults.permissionMode, metadata?.currentOperatingModeCode, metadata?.permissionMode, metadata?.session?.permissionMode, isRig]);
 
+    // Agents whose sessions can be launched outside this app report the model
+    // they are actually running in `metadata.currentModelCode`. An Agy session
+    // started by the daemon / automation carries its own `--model`, so the
+    // account default must not mask that running model in the composer — it
+    // only stands in while the session has not reported one.
+    const showsRunningModel = isClaude || flavor === 'agy';
     const modelMode = React.useMemo<ModelMode | null>(() => (
         resolveCurrentOption(availableModels, [
             sessionModelMode,
             isRig ? getRigCurrentModelOptionKey(metadata)
-                : isClaude ? metadata?.currentModelCode : effectiveAgentDefaults.modelMode,
+                : showsRunningModel ? metadata?.currentModelCode : effectiveAgentDefaults.modelMode,
             isRig ? undefined
-                : isClaude ? effectiveAgentDefaults.modelMode : metadata?.currentModelCode,
+                : showsRunningModel ? effectiveAgentDefaults.modelMode : metadata?.currentModelCode,
         ])
-    ), [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, isClaude]);
+    ), [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel]);
 
     const modelKey = modelMode?.key ?? 'default';
     const availableEffortLevels = React.useMemo<EffortLevel[]>(() => (
