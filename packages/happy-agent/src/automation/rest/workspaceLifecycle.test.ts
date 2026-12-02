@@ -251,6 +251,7 @@ it('does not treat a reused launch PID or a prior boot process group as a worksp
     f.queue.update(f.task.id,t=>{t.processID=identity.pid;});
     for(const stale of [
         {...identity,bootID:'00000000-0000-4000-8000-000000000000',processGroup:identity.pid},
+        {...identity,bootID:'00000000-0000-4000-8000-000000000000',processGroup:undefined},
         {...identity,startTicks:String(Number(identity.startTicks)-1),processGroup:identity.pid},
     ]) {
         store.set('session:session',{version:1,machineID:'machine',sessionID:'session',directory:f.w.cwd,
@@ -260,6 +261,12 @@ it('does not treat a reused launch PID or a prior boot process group as a worksp
         expect(scan).toHaveBeenCalledWith(f.w.cwd,{pids:[],groups:[],sessions:['session']});
         expect(result.blockers).toContain('open_file_reference');
     }
+    store.set('session:session',{version:1,machineID:'machine',sessionID:'session',directory:f.w.cwd,
+        repository:f.w.repository,source:'operator-verified',recordedAt:100,identity:{...identity,processGroup:undefined}});
+    const scan=vi.fn();
+    expect(await linuxWorkspaceActivity(f.w,f.queue.tasks(),f.queue.directory,'machine',scan))
+        .toMatchObject({confirmed:false,blockers:['session_mapping_unconfirmed']});
+    expect(scan).not.toHaveBeenCalled();
 });
 
 it('retires an integrated checkout only after the expired close request loses its active holder',async()=>{

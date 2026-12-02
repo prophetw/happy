@@ -81,12 +81,13 @@ const sameIdentity = (a: LinuxProcessIdentity, b: LinuxProcessIdentity) =>
     a.pid === b.pid && a.uid === b.uid && a.bootID === b.bootID && a.startTicks === b.startTicks && a.cwd === b.cwd && a.cgroup === b.cgroup
         && (a.processGroup === undefined || b.processGroup === undefined || a.processGroup === b.processGroup);
 
-/** Read-only mapping, not a stop assertion. Legacy proofs without a process group remain unknown. */
-export function retirementProcessProof(directory: string, machineID: string, sessionID: string, workspace: {cwd:string;repository:string}) {
+/** Read a bound launch identity. Only an independently known newer boot makes the old group unnecessary. */
+export function retirementProcessProof(directory: string, machineID: string, sessionID: string, workspace: {cwd:string;repository:string}, currentBoot?: string) {
     try {
         const proof=proofSchema.parse(new MetadataStore(directory,1024*1024,false).get(`session:${sessionID}`));
         if(proof.machineID!==machineID||proof.sessionID!==sessionID||proof.directory!==workspace.cwd||proof.repository!==workspace.repository
-            ||proof.identity.uid!==process.getuid?.()||!proof.identity.processGroup)return null;
+            ||proof.identity.uid!==process.getuid?.()
+            ||!proof.identity.processGroup&&(!currentBoot||proof.identity.bootID===currentBoot))return null;
         return proof.identity;
     } catch {return null;}
 }

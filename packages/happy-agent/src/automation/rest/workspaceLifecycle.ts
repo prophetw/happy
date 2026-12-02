@@ -57,7 +57,7 @@ export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<Queu
         const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
         const sessions=new Set([...tasks.map(t=>t.sessionID),...(workspace.sessionID?[workspace.sessionID]:[])]);
         for(const sessionID of sessions) {
-            const proof=queueDirectory&&machineID?retirementProcessProof(join(queueDirectory,'session-process-proofs'),machineID,sessionID,workspace):null;
+            const proof=queueDirectory&&machineID?retirementProcessProof(join(queueDirectory,'session-process-proofs'),machineID,sessionID,workspace,boot):null;
             if(!proof)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
             // A ledger PID and a group number can both be reused. Workspace
             // paths, file descriptors and session arguments are scanned independently.
