@@ -6,6 +6,7 @@ import { dotWorkspaceInstruction, type TestloopDot } from '@/sync/testloopDots';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
 import { DotAvatar } from './DotAvatar';
 import { dotPanelColors } from './dotPanelColors';
+import { useDotGlobalInstructions } from '@/sync/dotGlobalInstructions';
 
 const executorNames: Record<string, string> = {
     codex: 'Codex',
@@ -23,11 +24,13 @@ type InstructionEditor = {
 };
 type Draft = { scope: object; original: string; text: string; requestId?: string; error?: string };
 
-export function DotAboutPanel({ dot, editor }: { dot: TestloopDot; editor?: InstructionEditor }) {
+export function DotAboutPanel({ dot, editor, global }: { dot: TestloopDot; editor?: InstructionEditor;
+    global?: { server: string; token: string; openEditor: () => void } }) {
     const { theme } = useUnistyles();
     const { colors } = theme;
     const [expanded, setExpanded] = React.useState(false);
     const [edit, setEdit] = React.useState<Draft | null>(null);
+    const globalInstructions = useDotGlobalInstructions(global?.server ?? '', global?.token);
     const saving = React.useRef<string | null>(null);
     const instruction = dot.instruction ?? '';
     const draft = editor && edit?.scope === editor.scope ? edit : null;
@@ -117,6 +120,14 @@ export function DotAboutPanel({ dot, editor }: { dot: TestloopDot; editor?: Inst
                 </Pressable>}
             </> : <Text style={muted}>尚未设置职责。</Text>}
         </View>
+        {global && <View style={{ gap: 8, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
+            <Text accessibilityRole="header" style={heading}>全局指令</Text>
+            {globalInstructions.value === null ? editButton('读取全局指令失败，重试', globalInstructions.reload)
+                : <Text testID="dot-about-global-instructions" selectable style={{ color: colors.text, fontSize: 15, lineHeight: 25 }}>
+                    {globalInstructions.value === undefined ? '正在读取…' : globalInstructions.value.text || '尚未设置全局指令。'}
+                </Text>}
+            {editButton('编辑全局指令', global.openEditor)}
+        </View>}
         <View style={{ gap: 9, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>派活默认值</Text>
             {dispatch ? <>

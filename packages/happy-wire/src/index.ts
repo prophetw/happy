@@ -9,3 +9,4 @@ export * from './relaySwitch';
 export * from './humanIntervention';
 export * from './workspaceManagement';
 export * from './sessionSleep';
+export * from './dotGlobalInstructions';

@@ -39,6 +39,24 @@ node packages/happy-cli/scripts/hosted-lifecycle.test.mjs
 
 测试涵盖重复启动、正常停止/超时、控制冲突、未知输入、退避、PID 复用、活跃 producer 与 owner 矛盾、孤立 runtime lock、clear fence、清理重试、权限边界、symlink 和保留 auth/memory。
 
+## 账号全局指令
+
+Happy 的「设置 → 全局指令」保存当前认证账号的一份原文，保留换行和缩进。「本 Dot」显示账号原文和当前 Dot 的职责，并保留就地编辑职责的入口。留空保存会撤销全局默认，版本号继续递增。过期编辑会看到当前已保存的内容，可以核对后再保存草稿。
+
+原文保存在受认证保护的 Relay 账号 KV `dots:global-instructions` 中。它独立于 Dot 账本和两层长期记忆，清空对话或删除 Dot 均不触及此记录。存储沿用 Relay KV 的访问边界，编码没有提供端到端加密。
+
+producer 在开始每个原生轮次前使用会话绑定的 Relay 凭据读取该键。Relay 暂不可读时保留原输入排队。运行中的轮次继续使用它开始时的快照，后续编辑从下一轮生效。工作偏好依次采用本轮明确要求、本 Dot 职责、账号全局默认。工具和交办沿用现有授权。
+
+Codex 长线程的历史可能同时含有早期快照。原生轮次的最新快照明确替代旧版，清空也会发出替代快照。历史对话和先前交办保留原始内容。
+
+在 TestLoop 原目录完成构建，在 Happy 构建 CLI 和带 `/happy` 前缀的静态 Web 后，可用以下命令运行隔离验收。它通过浏览器操作真实账号 API 和 Dot 对话，并核对原生 Codex 发送给 Responses 测试端点的输入。
+
+```sh
+TESTLOOP_E2E_WEB_EXPORT=/absolute/happy-web-export node packages/happy-app/scripts/dot-global-instructions.e2e.mjs
+```
+
+验证指定的 TestLoop 构建时，可用 `TESTLOOP_E2E_DIST` 指向它的 `dist`。用例仍创建隔离 Relay、账号和宿主数据目录。
+
 
 ## 2026-11-12：停止回执与终态派发快照修复
 

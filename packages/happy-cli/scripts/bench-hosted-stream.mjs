@@ -83,6 +83,10 @@ for (const variant of variants) {
             const url = new URL(req.url, 'http://localhost');
             const json = value => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(value)); };
             if (url.pathname === '/stats') return json({ completed: accepted.some(row => row.localId.endsWith('fixture-turn:end')) });
+            if (req.method === 'GET' && url.pathname === '/v1/kv/dots%3Aglobal-instructions') {
+                res.statusCode = 404;
+                return json({ error: 'Key not found' });
+            }
             if (!url.pathname.endsWith('/messages')) { res.statusCode = 404; return res.end(); }
             if (req.method === 'POST') {
                 let body = ''; for await (const chunk of req) body += chunk;

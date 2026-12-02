@@ -32,6 +32,9 @@ vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCred
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server }));
+vi.mock('@/sync/dotGlobalInstructions', () => ({ useDotGlobalInstructions: () => ({
+    value: { text: '账号默认\n  保留缩进', version: 1 }, reload: vi.fn(),
+}) }));
 vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('expo-crypto', async () => {
     const { createHash } = await import('node:crypto');
@@ -120,6 +123,7 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     for (const tab of ['对话', '工作', '记忆', '活动', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
     await pressControl(renderer, '本 Dot');
     expect(text()).toContain('交付助理');
+    expect(text()).toContain('账号默认\n  保留缩进');
     expect(text()).toContain('configured-model');
     expect(text()).not.toContain('chat-only-model');
     expect(text()).not.toContain(instruction);
@@ -140,6 +144,8 @@ it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s
     expect(text()).toContain('职责未能提交。草稿已保留，可以重试。');
     expect(mocks.submit.mock.calls[0][0]).toEqual({ schemaVersion: 1, requestId: expect.any(String), action: 'update',
         dotId, dotSessionId: first.sessionId, expectedInstruction: instruction, instruction: '保留草稿\n第二行' });
+    await pressControl(renderer, '编辑全局指令');
+    expect(mocks.push).toHaveBeenCalledWith('/settings/global-instructions');
     await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props,
         session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
     expect(text()).toContain('回归助理');

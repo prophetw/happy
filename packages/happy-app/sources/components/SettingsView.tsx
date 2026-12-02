@@ -345,6 +345,9 @@ export const SettingsView = React.memo(function SettingsView({
                 <Item title="Dots 连接与授权" subtitle="管理 REST 服务与每个助理可用的项目"
                     icon={<Ionicons name="key-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />
+                {auth.isAuthenticated && <Item title="全局指令" subtitle="为当前账号的所有 Dot 设置默认指令"
+                    icon={<Ionicons name="document-text-outline" size={29} color="#6650b7" />}
+                    onPress={() => router.push('/settings/global-instructions' as Href)} />}
                 <Item title="助手连接" subtitle="审查扫码授权、有限范围和有效期，或撤销访问"
                     icon={<Ionicons name="shield-checkmark-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/automation')} />

@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -83,6 +83,38 @@ const emit = (method: string, params: any) => {
     });
 };
 beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
+beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
+});
+afterEach(() => vi.unstubAllGlobals());
+it('keeps the original input queued during an account instruction read outage', async () => {
+    const unavailable = vi.mocked(fetch).mockResolvedValue(Response.json({ error: 'temporary' }, { status: 503 }));
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(row(1, 'original'));
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_global_instructions_unavailable'));
+        expect(f.state().inputs[0]).toMatchObject({ status: 'queued', text: 'original' });
+        expect(h.send).not.toHaveBeenCalled();
+        const text = 'default\n  original indentation';
+        unavailable.mockImplementation(async () => Response.json({ key: 'dots:global-instructions',
+            version: 4, value: Buffer.from(JSON.stringify(text)).toString('base64') }));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 3000 });
+        expect(f.state().error).toBeNull();
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.send.mock.calls[0]).toEqual(['original', expect.objectContaining({
+            developerInstructions: expect.stringContaining(`version="4">\n${text}\n`),
+        })]);
+        expect(unavailable).toHaveBeenCalledWith('http://127.0.0.1:1234/v1/kv/dots%3Aglobal-instructions', expect.objectContaining({
+            headers: expect.objectContaining({ Authorization: 'Bearer fixture-token' }),
+        }));
+    } finally { await f.stop(); }
+});
+
 it('lets Codex retry indefinitely without forced interruption, publishes structured retry details, and clears on recovery', async () => {
     h.stateUpdates = [];
     let finishFirst!: () => void;

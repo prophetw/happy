@@ -410,6 +410,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const aboutSelected = panelTab === 'about';
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
+            global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
+                openEditor: () => router.push('/settings/global-instructions' as Href) } : undefined}
             editor={active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot.id) ? {
                 scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
                 save: (requestId, expectedInstruction, instruction) => {

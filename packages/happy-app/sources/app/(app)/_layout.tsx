@@ -177,6 +177,10 @@ export default function RootLayout() {
                 }}
             />
             <Stack.Screen
+                name="settings/global-instructions"
+                options={{ headerTitle: '全局指令' }}
+            />
+            <Stack.Screen
                 name="settings/appearance"
                 options={{
                     headerTitle: t('settings.appearance'),
