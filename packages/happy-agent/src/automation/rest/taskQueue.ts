@@ -20,6 +20,13 @@ export { executionSchema } from './execution';
 export { holdsReviewCheckout } from './taskQueueCompatibility';
 import type { Execution } from './execution';
 export type Resource = { key: string; mode: 'shared' | 'exclusive' };
+export type QueueBlocker = {
+    kind: 'same_grant_session' | 'external_session' | 'other_grant' | 'reserved_waiter' | 'review_hold' | 'legacy_observation' | 'same_session' | 'machine_maintenance';
+    resource: 'checkout' | 'declared' | 'machine' | 'session';
+    resourceName?: string;
+    sessionID?: string;
+    since?: number;
+};
 export type LegacyCheck = { sessionID: string; resources: Resource[] };
 export type Workspace = { id: string; grantID: string; projectID: string; root: string; cwd: string;
     permanentReclaim?: true;
@@ -104,9 +111,16 @@ const checkoutID = (key: string) => key.slice(key.startsWith(cooperativePrefix) 
 export const matchesCheckout = (key: string, id: string) => isCheckoutResource(key) && checkoutID(key) === id;
 // Ordinary coordinated writers can overlap. A live snapshot or legacy/exclusive
 // task on that checkout still conflicts, even if its own checkout lease is shared.
-const conflicts = (a: Resource[], b: Resource[]) => a.some(x => b.some(y => x.key === y.key
+const conflicts = (a: readonly Resource[], b: readonly Resource[]) => a.some(x => b.some(y => x.key === y.key
     ? x.mode === 'exclusive' || y.mode === 'exclusive'
     : isCheckoutResource(x.key) && matchesCheckout(y.key, checkoutID(x.key))));
+function blockerResource(taskResources: readonly Resource[], otherResources: readonly Resource[]): Pick<QueueBlocker, 'resource' | 'resourceName'> {
+    if (conflicts(taskResources.filter(r => r.key === 'machine'), otherResources)) return { resource: 'machine' };
+    const declared = taskResources.find(r => r.key.startsWith('declared:') && conflicts([r], otherResources));
+    if (declared) return { resource: 'declared', resourceName: declared.key.slice('declared:'.length) };
+    if (conflicts(taskResources.filter(r => isCheckoutResource(r.key)), otherResources)) return { resource: 'checkout' };
+    return { resource: 'session' };
+}
 export const pendingConflict = (task: QueueTask, check: LegacyCheck) => check.sessionID !== task.sessionID && conflicts(task.resources, check.resources);
 const reviewSource = (s: State, workspace?: Workspace) => {
     const candidate = workspace?.execution.candidate;
@@ -329,8 +343,8 @@ export class TaskQueue {
             if (!task || terminalTask(task) || task.fingerprint !== observed.fingerprint || task.processID !== observed.processID || task.turnID !== observed.turnID || task.seq !== observed.seq
                 || !task.legacy || task.grantID !== 'legacy-import' || task.authorization || task.text
                 || task.resources.length !== 1 && (task.resources.some(r => r.key.startsWith('repo:') && !resources.some(next => next.key === r.key))
-                    || canonicalBody(task.resources.filter(r => r.key !== 'machine' && !r.key.startsWith('repo:') && !r.key.startsWith('checkout:')))
-                        !== canonicalBody(resources.filter(r => r.key !== 'machine' && !r.key.startsWith('repo:') && !r.key.startsWith('checkout:'))))
+                    || canonicalBody(task.resources.filter(r => r.key !== 'machine' && !r.key.startsWith('repo:') && !isCheckoutResource(r.key)))
+                        !== canonicalBody(resources.filter(r => r.key !== 'machine' && !r.key.startsWith('repo:') && !isCheckoutResource(r.key))))
                 || !resources.some(r => r.key === 'machine' && r.mode === 'shared') || !resources.some(r => r.key.startsWith('repo:'))) return;
             task.resources = resources;
             task.fingerprint = taskFingerprint(task);
@@ -488,20 +502,63 @@ export class TaskQueue {
         const sameDirectory = blockers.some(other => t.resources.some(r => isCheckoutResource(r.key) && conflicts([r], other.resources)));
         // Only identities already visible through this grant may leave the Worker.
         const sessions = [...new Set(blockers.filter(other => other.grantID === t.grantID).map(other => `/session/${other.sessionID}`))].slice(0, 5);
+        const isWaiting = ['queued', 'waiting-resource'].includes(t.state);
+        const structuredBlockers: QueueBlocker[] = [];
+        const seenBlockers = new Set<string>();
+        const addBlocker = (blocker: QueueBlocker) => {
+            if (!isWaiting || structuredBlockers.length >= 5) return;
+            const key = `${blocker.kind}\0${blocker.resource}\0${blocker.resourceName ?? ''}\0${blocker.sessionID ?? ''}`;
+            if (seenBlockers.has(key)) return;
+            seenBlockers.add(key);
+            structuredBlockers.push(blocker);
+        };
         let recovery: string | undefined;
         if (t.reason === 'resource-wait' || t.reason === 'resource_lock') {
+            for (const other of blockers) {
+                const machineExclusive = other.resources.some(r => r.key === 'machine' && r.mode === 'exclusive');
+                const kind: QueueBlocker['kind'] = other.legacy || other.grantID === 'legacy-import' ? 'external_session'
+                    : other.grantID === t.grantID ? 'same_grant_session' : machineExclusive ? 'machine_maintenance' : 'other_grant';
+                addBlocker({ kind, ...blockerResource(t.resources, other.resources),
+                    ...(other.grantID === t.grantID ? { sessionID: other.sessionID } : {}),
+                    since: other.startedAt ?? other.resourceAt ?? other.createdAt });
+            }
+            const reservedWaiters = s.tasks.filter(other => other.id !== t.id && !terminalTask(other) && !occupiesSlot(other)
+                && other.order < t.order && conflicts(t.resources, other.resources));
+            for (const other of reservedWaiters) {
+                addBlocker({ kind: 'reserved_waiter', ...blockerResource(t.resources, other.resources),
+                    ...(other.grantID === t.grantID ? { sessionID: other.sessionID } : {}), since: other.createdAt });
+            }
             recovery = blockers.some(other => other.resources.some(r => r.key === 'machine' && r.mode === 'exclusive'))
                 ? '正在核对旧执行进程或等待机器维护释放资源；确认后自动继续。'
                 : sameDirectory || named.length
                 ? `${[...(sameDirectory ? [`工作目录${workspace ? ` ${workspace.cwd}` : ''}`] : []), ...(named.length ? [`共享资源 ${named.join('、')}`] : [])].join('、')} 正在被使用；释放后自动继续。`
                 : '正在等待较早任务释放或完成资源申请，系统会自动继续。';
             if (sessions.length) recovery += ` 占用会话：${sessions.join('、')}`;
+            else if (structuredBlockers.length) {
+                const labels: Record<QueueBlocker['kind'], string> = {
+                    external_session: '本机外部会话', other_grant: '其他授权任务', reserved_waiter: '前序等待任务预留',
+                    machine_maintenance: '机器维护任务', same_grant_session: '同授权任务',
+                    review_hold: '候选验收', legacy_observation: '旧会话核对', same_session: '同会话前序轮次',
+                };
+                const sources = [...new Set(structuredBlockers.map(b => labels[b.kind]))];
+                recovery += `（占用源：${sources.join('、')}）`;
+            }
         } else if (t.reason === 'candidate_review') {
-            const holders = reviewBlockers(s, t).filter(other => other.grantID === t.grantID);
+            const allHolders = reviewBlockers(s, t);
+            for (const other of allHolders) {
+                addBlocker({ kind: 'review_hold', resource: 'checkout',
+                    ...(other.grantID === t.grantID ? { sessionID: other.sessionID } : {}),
+                    since: other.finishedAt ?? other.createdAt });
+            }
+            const holders = allHolders.filter(other => other.grantID === t.grantID);
             recovery = `工作目录${workspace ? ` ${workspace.cwd}` : ''} 正在保留独立验收的候选，验收结束后自动继续。`;
             if (holders.length) recovery += ` 占用会话：${holders.slice(0, 5).map(other => `/session/${other.sessionID}`).join('、')}`;
         } else if (t.reason === 'legacy_observation') {
             const pending = checking.filter(other => pendingConflict(t, other));
+            for (const other of pending) {
+                addBlocker({ kind: 'legacy_observation', ...blockerResource(t.resources, other.resources),
+                    ...(other.sessionID === t.sessionID ? { sessionID: t.sessionID } : {}) });
+            }
             const directory = workspace && pending.some(other => other.resources.some(r => matchesCheckout(r.key,hash(workspace.cwd)))) ? workspace.cwd : undefined;
             const names = t.resources.filter(r => r.key.startsWith('declared:') && pending.some(other => conflicts([r], other.resources))).map(r => r.key.slice('declared:'.length));
             recovery = `正在核对${directory ? `工作目录 ${directory} 的` : ''}${names.length ? `共享资源 ${names.join('、')} 的` : ''}旧执行会话；确认后自动继续。`;
@@ -509,7 +566,10 @@ export class TaskQueue {
         } else if (t.reason === 'text-limit') recovery = '机器上的纯文本任务名额已用满，较早任务结束后自动继续。';
         else if (t.reason === 'project-limit') recovery = `本项目 ${workspace ? s.policy.projectOverrides[workspace.repository] ?? s.policy.projectConcurrency : s.policy.projectConcurrency} 个写任务名额正在被占用或预留，前序任务推进后自动继续。`;
         else if (t.reason === 'machine-limit') recovery = '机器配置的执行名额已用满，任务结束后自动继续。';
-        else if (t.reason === 'session_turn') recovery = `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
+        else if (t.reason === 'session_turn') {
+            addBlocker({ kind: 'same_session', resource: 'session', sessionID: t.sessionID });
+            recovery = `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
+        }
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';
         else if (t.reason?.startsWith('execution_unavailable:')) recovery = t.reason.endsWith(':UNSUPPORTED_VERSION')
@@ -518,6 +578,7 @@ export class TaskQueue {
         return { requestID: t.requestID, taskID: t.id, queueID: t.id, sessionID: t.sessionID,
             state: t.state === 'cancelled' ? 'cancelled' : t.seq !== undefined ? 'submitted' : t.state,
             executionState: t.state, executionDispatched: t.dispatched, queueReason: t.reason,
+            ...(structuredBlockers.length ? { blockers: structuredBlockers } : {}),
             ...(!t.legacy ? { timing: { admittedAt: t.createdAt, resourceAt: t.dispatched ? t.resourceAt : undefined, startedAt: t.startedAt, endedAt: t.endedAt } } : {}),
             ...(t.dispatched && ['failed','cancelled'].includes(t.state)
                 && t.reason !== 'turn_failed' && !t.reason?.startsWith('CANDIDATE_') ? {process:'stopped'}:{}),

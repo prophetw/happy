@@ -1,9 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { canonicalBody } from './auth';
 import { HTTPWorkerRunner, ScopedWorker } from './worker';
-import { ApiError, type WorkerRegistration } from './schema';
+import { ApiError, type Connection, type WorkerRegistration } from './schema';
+import { methods } from '../control';
+import { hash } from '../journal';
 import type { DecryptedSession } from '../../api';
 import type { MessagePage, Transport } from '../relay';
 
@@ -214,4 +217,112 @@ it('reports changed channel failures and recovery immediately and survives a thr
     const controller = new AbortController();
     const running = f.runner.run(controller.signal, 250, () => { throw Error('logger_failed'); });
     await vi.advanceTimersByTimeAsync(500); controller.abort(); await running;
+});
+
+function observeTaskFixture(sessionID = 'observed-session') {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'happy-observe-efficiency-')));
+    roots.push(root);
+    const registration: WorkerRegistration = {
+        id: 'worker', userID: 'owner', name: 'Fixture', publicKey: 'fixture-key', machineID: 'machine',
+        projects: [{ id: 'project', directory: root, sessionIDs: [sessionID] }],
+        methods: [...methods], protocol: 1,
+    };
+    const grant: Connection = {
+        id: 'grant-a', clientID: 'client-a', clientName: 'Client A', clientFingerprint: 'client-fp',
+        userID: 'owner', workerID: 'worker',
+        workerFingerprint: hash('fixture-key'), machineID: 'machine', projectID: 'project', projectDirectory: root,
+        sessionIDs: [sessionID], methods: [...methods], expiresAt: Date.now() + 600_000, state: 'approved',
+        createdAt: Date.now(), pendingUntil: Date.now(), digest: '0'.repeat(64), challenge: 'challenge',
+    };
+    const session = {
+        id: sessionID, seq: 1000, createdAt: 0, updatedAt: 0, active: true, activeAt: 0,
+        encryption: { variant: 'dataKey', key: Buffer.alloc(32, 1) },
+        metadata: { machineId: 'machine', path: root, hostPid: 99999999, flavor: 'codex' },
+        agentState: {},
+    } as unknown as DecryptedSession;
+    const messages: MessagePage['messages'] = [];
+    const authorizeGrant = vi.fn(async () => grant);
+    const transport: Transport = {
+        machines: vi.fn(async () => [{ id: 'machine', active: true }] as any),
+        localSessions: () => [session],
+        localSessionStopped: () => false,
+        sessions: vi.fn(async () => ({ sessions: [session], nextCursor: null })),
+        messages: vi.fn(async (_session, cursor = 0, limit = 100) => {
+            const tail = messages.filter(message => message.seq > cursor);
+            return { messages: tail.slice(0, limit), hasMore: tail.length > limit };
+        }),
+        rpc: vi.fn(async (_machine, input) => {
+            if (input.operation === 'capabilities') return { version: 1, operations: ['create', 'request', 'status', 'cancel'] };
+            if (input.operation === 'status') return { version: 1, process: 'running' };
+            return { version: 1, errorCode: 'NOT_FOUND' };
+        }),
+        send: vi.fn(async () => { throw Error('unexpected_send'); }),
+    };
+    const worker = new ScopedWorker(registration, transport, join(root, 'worker'),
+        async () => { throw Error('unexpected_job_auth'); }, Date.now, undefined, authorizeGrant, join(root, 'queue'));
+    const task = worker.queue.enqueue({
+        requestID: 'req-1', grantID: grant.id, workerID: registration.id, sessionID,
+        authorization: hash(canonicalBody({
+            id: grant.id, clientID: grant.clientID, userID: grant.userID, workerID: grant.workerID,
+            machineID: grant.machineID, clientFingerprint: grant.clientFingerprint,
+            workerFingerprint: grant.workerFingerprint, credentialMode: grant.credentialMode,
+        })),
+        text: 'work', resources: [],
+    });
+    worker.queue.update(task.id, current => {
+        current.state = 'running';
+        current.dispatched = true;
+        current.seq = 250;
+    });
+    return { root, session, messages, authorizeGrant, transport, worker, task };
+}
+
+it('starts observeTask at sentSeq, consumes only new tail messages, and minimizes authorize/sessions calls', async () => {
+    const f = observeTaskFixture();
+    f.messages.push(
+        ...Array.from({ length: 249 }, (_, i) => text(i + 1)),
+        input(250),
+        ...Array.from({ length: 250 }, (_, i) => text(251 + i)),
+    );
+    await f.worker.scheduler.tick();
+    expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([250, 350, 450]);
+    expect(f.authorizeGrant).toHaveBeenCalledTimes(2);
+    expect(f.transport.sessions).toHaveBeenCalledTimes(1);
+
+    vi.mocked(f.transport.messages).mockClear();
+    f.authorizeGrant.mockClear();
+    vi.mocked(f.transport.sessions).mockClear();
+    f.messages.push(turn(501, 'turn-1'), text(502));
+    f.session.seq = 1002;
+    await f.worker.scheduler.tick();
+    expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([500]);
+    expect(f.authorizeGrant).toHaveBeenCalledTimes(2);
+    expect(f.transport.sessions).toHaveBeenCalledTimes(1);
+    expect(f.worker.queue.tasks()[0]).toMatchObject({ state: 'running', turnID: 'turn-1' });
+});
+
+it('does not commit partial observeTask cursors on failure and invalidates cache on metadata or seq regression', async () => {
+    const f = observeTaskFixture();
+    f.messages.push(
+        ...Array.from({ length: 249 }, (_, i) => text(i + 1)),
+        input(250),
+        ...Array.from({ length: 150 }, (_, i) => text(251 + i)),
+    );
+    const read = vi.mocked(f.transport.messages).getMockImplementation()!;
+    vi.mocked(f.transport.messages).mockImplementationOnce(read).mockRejectedValueOnce(Error('transient_page_error'));
+    await f.worker.scheduler.tick();
+
+    vi.mocked(f.transport.messages).mockClear();
+    await f.worker.scheduler.tick();
+    expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([250, 350]);
+
+    (f.session.metadata as any).hostPid++;
+    vi.mocked(f.transport.messages).mockClear();
+    await f.worker.scheduler.tick();
+    expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([250, 350]);
+
+    f.session.seq = 10;
+    vi.mocked(f.transport.messages).mockClear();
+    await f.worker.scheduler.tick();
+    expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([250, 350]);
 });

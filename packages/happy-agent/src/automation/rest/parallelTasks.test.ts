@@ -11,6 +11,7 @@ import { canonicalBody } from './auth';
 import { methods } from '../control';
 import { TaskQueue } from './taskQueue';
 import { cleanCompletedWorkspace } from './taskWorkspaces';
+import { projectResponse } from './projection';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
 const roots: string[] = [], dispatchers: ChildProcess[] = [];
@@ -302,7 +303,7 @@ it('scopes an ordinary live legacy turn to its canonical repository instead of b
     appendFileSync(join(f.root,'sessions',old.sessionID,'events'),JSON.stringify({id:'m1',seq:1,content:{role:'session',content:{role:'agent',turn:'ordinary-turn',ev:{t:'turn-start'}}}})+'\n');
     const task=await f.create('new-project');await f.send(task.sessionID,'new-project-send');await f.worker.tick();
     const adopted=f.worker.queue.tasks().find(t=>t.legacy)!;
-    expect(adopted.resources).toEqual([{key:'machine',mode:'shared'},{key:'repo:'+hash(join(other,'.git')),mode:'shared'},{key:'checkout:'+hash(other),mode:'exclusive'},{key:'session:'+old.sessionID,mode:'exclusive'}]);
+    expect(adopted.resources).toEqual([{key:'machine',mode:'shared'},{key:'repo:'+hash(join(other,'.git')),mode:'shared'},{key:'checkout-cooperative:'+hash(other),mode:'shared'},{key:'session:'+old.sessionID,mode:'exclusive'}]);
     expect(adopted.state).toBe('running');expect(f.state('new-project-send')).toBe('running');
 });
 
@@ -380,7 +381,7 @@ it('dispatches after the last conflicting legacy check settles, within the same 
         const promise = new Promise<void>(resolve => { release = resolve; });
         gates.set(String(previous.sessionID), { promise, release });
     }
-    const next = await f.create('after-last-check', { mode: 'legacy' });
+    const next = await f.create('after-last-check', { mode: 'integration' });
     await f.send(next.sessionID, 'after-last-check-send');
     const read = f.transport.messages, entered = new Set<string>();
     f.transport.messages = async (session, cursor, limit) => {
@@ -415,7 +416,7 @@ it('dispatches after the last conflicting legacy check settles, within the same 
 it('holds the checkout while another session on the same path is being checked', async () => {
     const f = setup(4);
     const old = await f.transport.rpc((await f.transport.machines())[0], { version: 1, operation: 'create', requestID: 'same-checkout-old', directory: f.repo });
-    const b = await f.create('same-checkout-b', {mode:'legacy'});
+    const b = await f.create('same-checkout-b', {mode:'integration'});
     await f.send(b.sessionID, 'waiting-b');
     let release!: () => void, entered = false;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -749,3 +750,159 @@ it('uses the existing legacy mode for authorized service work with staged edits 
     expect(readFileSync(join(f.repo, 'baseline'), 'utf8')).toBe('existing staged work');
     expect(readFileSync(join(f.repo, '.git', 'index'))).toEqual(index);
 });
+
+it('allows cooperative legacy writes alongside an ordinary active legacy-import session while blocking exclusive checkout modes with structured external_session blockers', async () => {
+    const f = setup(4), machine = (await f.transport.machines())[0];
+    const old: any = await f.transport.rpc(machine, { version: 1, operation: 'create', requestID: 'ext-session', directory: f.repo });
+    appendFileSync(join(f.root, 'sessions', old.sessionID, 'events'), JSON.stringify({ id: 'm1', seq: 1, content: { role: 'session', content: { role: 'agent', turn: 'ext-turn', ev: { t: 'turn-start' } } } }) + '\n');
+    const coop = await f.create('coop', { mode: 'legacy' });
+    const integ = await f.create('integ', { mode: 'integration' });
+    const handoff = await f.create('handoff', { mode: 'legacy', handoff: true });
+    await f.send(coop.sessionID, 'coop-send');
+    await f.send(integ.sessionID, 'integ-send');
+    await f.send(handoff.sessionID, 'handoff-send');
+    await f.worker.tick();
+    expect(f.state('coop-send')).toBe('running');
+    expect(f.state('integ-send')).toBe('waiting-resource');
+    expect(f.state('handoff-send')).toBe('waiting-resource');
+    const integWait = (await f.call('requests.get', { requestID: 'integ-send' })).data;
+    expect(integWait).toMatchObject({
+        queueReason: 'resource-wait',
+        blockers: [
+            { kind: 'same_grant_session', resource: 'checkout', sessionID: coop.sessionID, since: expect.any(Number) },
+            { kind: 'external_session', resource: 'checkout', since: expect.any(Number) },
+        ],
+    });
+    expect(integWait.blockers[1].sessionID).toBeUndefined();
+    expect(integWait.recovery).not.toContain(old.sessionID);
+
+    const handoffWait = (await f.call('requests.get', { requestID: 'handoff-send' })).data;
+    expect(handoffWait).toMatchObject({
+        queueReason: 'resource-wait',
+        blockers: [
+            { kind: 'same_grant_session', resource: 'checkout', sessionID: coop.sessionID, since: expect.any(Number) },
+            { kind: 'external_session', resource: 'checkout', since: expect.any(Number) },
+            { kind: 'reserved_waiter', resource: 'checkout', sessionID: integ.sessionID, since: expect.any(Number) },
+        ],
+    });
+    expect(handoffWait.blockers[1].sessionID).toBeUndefined();
+    expect(handoffWait.recovery).not.toContain(old.sessionID);
+
+    await until(() => f.messages(coop.sessionID).length >= 2);
+    f.release('coop-send');
+    await until(async () => { await f.worker.tick(); return f.state('coop-send') === 'completed'; });
+    await f.worker.tick();
+    expect(f.state('integ-send')).toBe('waiting-resource');
+    expect(f.state('handoff-send')).toBe('waiting-resource');
+
+    const integAfter = (await f.call('requests.get', { requestID: 'integ-send' })).data;
+    expect(integAfter).toMatchObject({
+        queueReason: 'resource-wait',
+        blockers: [{ kind: 'external_session', resource: 'checkout', since: expect.any(Number) }],
+    });
+    expect(integAfter.blockers[0].sessionID).toBeUndefined();
+    expect(integAfter.recovery).not.toContain(old.sessionID);
+    expect(integAfter.recovery).toContain('本机外部会话');
+    expect(projectResponse({ version: 1, ok: true, data: integAfter }).data).toMatchObject({ blockers: integAfter.blockers });
+
+    const handoffAfter = (await f.call('requests.get', { requestID: 'handoff-send' })).data;
+    expect(handoffAfter).toMatchObject({
+        queueReason: 'resource-wait',
+        blockers: [
+            { kind: 'external_session', resource: 'checkout', since: expect.any(Number) },
+            { kind: 'reserved_waiter', resource: 'checkout', sessionID: integ.sessionID, since: expect.any(Number) },
+        ],
+    });
+    expect(handoffAfter.blockers[0].sessionID).toBeUndefined();
+    expect(handoffAfter.recovery).not.toContain(old.sessionID);
+    expect(projectResponse({ version: 1, ok: true, data: handoffAfter }).data).toMatchObject({ blockers: handoffAfter.blockers });
+});
+
+it('reports structured blockers for same_grant_session, other_grant, reserved_waiter, review_hold, legacy_observation and session_turn through projection', async () => {
+    const f = setup(4), otherGrant = fixtureWorker(f.root, 'grant-b');
+    const a = await f.create('svc-a', { mode: 'worktree', resources: ['service:shared'] });
+    const bSame = await f.create('svc-b-same', { mode: 'worktree', resources: ['service:shared'] });
+    const bOther: any = (await otherGrant.call('tasks.create', { requestID: 'svc-b-other', machineID: 'machine', projectID: 'project', execution: { mode: 'worktree', resources: ['service:shared'] } })).data;
+    const both = await f.create('both-waiter', { mode: 'worktree', resources: ['service:shared', 'service:beta'] });
+    const beta = await f.create('beta-waiter', { mode: 'worktree', resources: ['service:beta'] });
+
+    await f.send(a.sessionID, 'svc-a-send');
+    await otherGrant.call('sessions.send', { requestID: 'svc-b-other-send', sessionID: bOther.sessionID, text: 'other.txt' });
+    await f.send(bSame.sessionID, 'svc-b-same-send');
+    await f.send(both.sessionID, 'both-waiter-send');
+    await f.send(beta.sessionID, 'beta-waiter-send');
+    await f.send(a.sessionID, 'svc-a-followup');
+    await f.worker.tick();
+
+    const sameGrantReceipt = (await f.call('requests.get', { requestID: 'svc-b-same-send' })).data;
+    expect(sameGrantReceipt.blockers).toEqual([
+        { kind: 'same_grant_session', resource: 'declared', resourceName: 'service:shared', sessionID: a.sessionID, since: expect.any(Number) },
+        { kind: 'reserved_waiter', resource: 'declared', resourceName: 'service:shared', since: expect.any(Number) },
+    ]);
+    expect(sameGrantReceipt.blockers[1].sessionID).toBeUndefined();
+    expect(projectResponse({ version: 1, ok: true, data: sameGrantReceipt }).data).toMatchObject({ blockers: sameGrantReceipt.blockers });
+
+    const otherGrantReceipt = (await otherGrant.call('requests.get', { requestID: 'svc-b-other-send' })).data;
+    expect(otherGrantReceipt.blockers).toEqual([
+        { kind: 'other_grant', resource: 'declared', resourceName: 'service:shared', since: expect.any(Number) },
+    ]);
+    expect(otherGrantReceipt.blockers[0].sessionID).toBeUndefined();
+    expect(otherGrantReceipt.recovery).not.toContain(a.sessionID);
+    expect(projectResponse({ version: 1, ok: true, data: otherGrantReceipt }).data).toMatchObject({ blockers: otherGrantReceipt.blockers });
+
+    const betaReceipt = (await f.call('requests.get', { requestID: 'beta-waiter-send' })).data;
+    expect(betaReceipt.blockers).toEqual([
+        { kind: 'reserved_waiter', resource: 'declared', resourceName: 'service:beta', sessionID: both.sessionID, since: expect.any(Number) },
+    ]);
+
+    const sessionTurnReceipt = (await f.call('requests.get', { requestID: 'svc-a-followup' })).data;
+    expect(sessionTurnReceipt).toMatchObject({
+        queueReason: 'session_turn',
+        blockers: [{ kind: 'same_session', resource: 'session', sessionID: a.sessionID }],
+    });
+    expect(projectResponse({ version: 1, ok: true, data: sessionTurnReceipt }).data).toMatchObject({ blockers: sessionTurnReceipt.blockers });
+
+    // Running task must not carry blockers.
+    expect((await f.call('requests.get', { requestID: 'svc-a-send' })).data.blockers).toBeUndefined();
+
+    // Verify review_hold blocker in a clean checkout.
+    const fHandoff = setup(4);
+    const handoffSource = await fHandoff.create('handoff-src', { mode: 'legacy', handoff: true });
+    const writer = await fHandoff.create('handoff-writer', { mode: 'legacy' });
+    await fHandoff.send(handoffSource.sessionID, 'handoff-src-send');
+    await fHandoff.worker.tick();
+    await until(() => fHandoff.messages(handoffSource.sessionID).length >= 2);
+    fHandoff.release('handoff-src-send');
+    await until(async () => { await fHandoff.worker.tick(); return fHandoff.state('handoff-src-send') === 'completed'; });
+    await fHandoff.send(writer.sessionID, 'handoff-waiter-send');
+    await fHandoff.worker.tick();
+    const reviewReceipt = (await fHandoff.call('requests.get', { requestID: 'handoff-waiter-send' })).data;
+    expect(reviewReceipt).toMatchObject({
+        queueReason: 'candidate_review',
+        blockers: [{ kind: 'review_hold', resource: 'checkout', sessionID: handoffSource.sessionID, since: expect.any(Number) }],
+    });
+    expect(projectResponse({ version: 1, ok: true, data: reviewReceipt }).data).toMatchObject({ blockers: reviewReceipt.blockers });
+
+    // Verify legacy_observation blocker in an isolated checkout without review holds.
+    const f2 = setup(4);
+    const ext: any = await f2.transport.rpc((await f2.transport.machines())[0], { version: 1, operation: 'create', requestID: 'obs-ext', directory: f2.repo });
+    const integWaiter = await f2.create('obs-integ', { mode: 'integration' });
+    await f2.send(integWaiter.sessionID, 'obs-integ-send');
+    let releaseRead!: () => void, enteredRead = false;
+    const heldRead = new Promise<void>(resolve => { releaseRead = resolve; });
+    const baseMessages = f2.transport.messages;
+    f2.transport.messages = async (session, cursor, limit) => {
+        if (session.id === ext.sessionID) { enteredRead = true; await heldRead; }
+        return baseMessages(session, cursor, limit);
+    };
+    const tickRound = f2.worker.tick();
+    try {
+        await until(() => enteredRead && f2.state('obs-integ-send') === 'waiting-resource');
+        const obsReceipt = (await f2.call('requests.get', { requestID: 'obs-integ-send' })).data;
+        expect(obsReceipt).toMatchObject({
+            queueReason: 'legacy_observation',
+            blockers: [{ kind: 'legacy_observation', resource: 'checkout' }],
+        });
+        expect(projectResponse({ version: 1, ok: true, data: obsReceipt }).data).toMatchObject({ blockers: obsReceipt.blockers });
+    } finally { releaseRead(); await tickRound; }
+}, 30000);

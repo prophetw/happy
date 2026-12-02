@@ -34,6 +34,17 @@ type LegacyObservation = {
     binding: string; sessionSeq: number; cursor: number; lastInput: number; lastTurn: number;
     turnID?: string; outcome?: Observation['outcome'];
 };
+type TaskObservationCache = {
+    binding: string; sessionSeq: number; cursor: number;
+    turnID?: string; outcome?: Observation['outcome'];
+    startedAt?: number; endedAt?: number;
+    latest?: Observation['outcome']; latestTurn?: string;
+    latestQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
+};
+type TaskObserveContext = {
+    selectCursor: (session: TransportSession) => number;
+    onPage: (messages: any[], nextCursor: number, hasMore: boolean) => void;
+};
 
 /** Independent worker-side policy check, not a trusted copy of the caller's scope. */
 export class ScopedWorker {
@@ -43,6 +54,7 @@ export class ScopedWorker {
     // Only reduced message evidence is cached. Process status and ownership are always fresh.
     // A new worker reconstructs history; no ledger migration or replay rights are introduced.
     private readonly legacyObservations = new Map<string, LegacyObservation>();
+    private readonly taskObservations = new Map<string, TaskObservationCache>();
     private readonly legacyChecks = new Map<string, LegacyCheck>();
     private readonly legacyReads = new Map<string, Promise<void>>();
     private readonly refinements = new Map<string, Promise<void>>();
@@ -69,8 +81,9 @@ export class ScopedWorker {
             projectOverrides,
         }, { machineID: registration.machineID, upgradeImplicitProjectDefault: registration.projectConcurrency === undefined });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
-        const run = (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume') => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
-            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch);
+        const run = (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume' | 'observe',
+            observeContext?: TaskObserveContext) => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
+            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch, observeContext);
         this.scheduler = new TaskScheduler(this.queue, {
             stopped: async t => {
                 // The owner can attest exit after session keys expire. Requiring a
@@ -103,7 +116,7 @@ export class ScopedWorker {
                 if (observed.sessionOwnerVerified && (observed.outcome === 'running' || observed.pendingInput) && pid === t.processID && Number.isInteger(pid) && pid > 0
                     && (observed.turnID !== undefined && observed.turnID === t.turnID
                         || observed.pendingInput && observed.seq !== undefined && observed.seq === t.seq && t.turnID === undefined)) {
-                    if (t.resources.some(r => r.key === 'machine' && r.mode === 'exclusive') || !t.resources.some(r => r.key.startsWith('checkout:')))
+                    if (t.resources.some(r => r.key === 'machine' && r.mode === 'exclusive') || !t.resources.some(r => isCheckoutResource(r.key)))
                         this.queue.refineLegacyResources(t, this.legacyResources(observed.sourceSession));
                 }
                 return observed;
@@ -197,9 +210,9 @@ export class ScopedWorker {
             if (workspace) {
                 if (workspace.cwd !== directory) throw new Error();
                 verifyWorkspace(workspace);
-                return workspaceResources(workspace, session.id);
+                return workspaceResources(workspace, session.id, true);
             }
-            return workspaceResources({ repository: canonicalRepository(directory), root: directory, cwd: directory, execution: { mode: 'legacy', resources: [] } }, session.id);
+            return workspaceResources({ repository: canonicalRepository(directory), root: directory, cwd: directory, execution: { mode: 'legacy', resources: [] } }, session.id, true);
         } catch {
             // Unknown or changed paths retain the conservative machine lease.
             return workspaceResources();
@@ -250,6 +263,12 @@ export class ScopedWorker {
                 const work = this.adoptLegacy(session, check).then(() => {
                     this.legacyChecks.delete(session.id);
                     onRelease(check);
+                }, error => {
+                    if (this.transport.localSessionStopped?.(session.id)) {
+                        this.legacyChecks.delete(session.id);
+                        onRelease(check);
+                    }
+                    throw error;
                 }).finally(() => { this.legacyReads.delete(session.id); });
                 this.legacyReads.set(session.id, work);
                 // A failed read keeps this checkout fenced and is retried on a later poll.
@@ -397,76 +416,113 @@ export class ScopedWorker {
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
         return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id };
     }
-    private async observeTask(t: QueueTask, run: (t: QueueTask, command: Record<string, unknown>) => Promise<any>): Promise<Observation> {
-        let cursor = 0, sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
+    private async observeTask(
+        t: QueueTask,
+        run: (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume' | 'observe', observeContext?: TaskObserveContext) => Promise<any>,
+    ): Promise<Observation> {
+        let sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
         let startedAt = t.startedAt, endedAt = t.endedAt;
-        let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined, process = 'unknown';
+        if (sentSeq === undefined && t.dispatched) {
+            // Core requests.get reconciles the stable localId over every page.
+            const receipt = await run(t, { version: 1, method: 'requests.get', requestID: t.requestID });
+            if (receipt.ok && receipt.data.seq !== undefined) { sentSeq = receipt.data.seq; messageID = receipt.data.messageID; }
+        }
+        const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
+        let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
         let latestQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
-        // Reduce the complete current stream. A turn-end beyond page one is authoritative;
-        // a historical running event is not a live lease.
-        for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
-            const reply = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor, limit: 100 });
-            if (!reply.ok) throw new ApiError(reply.error?.code ?? 'OBSERVATION_UNAVAILABLE', 503);
-            const data = reply.data;
-            process = data.process;
-            if (sentSeq === undefined && t.dispatched) {
-                // Core requests.get reconciles the stable localId over every page.
-                const receipt = await run(t, { version: 1, method: 'requests.get', requestID: t.requestID });
-                if (receipt.ok && receipt.data.seq !== undefined) { sentSeq = receipt.data.seq; messageID = receipt.data.messageID; }
-            }
-            const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
-            for (const message of data.messages ?? []) {
-                if (message.kind === 'input') lastInput = message.seq;
-                if (message.kind !== 'turn') continue;
-                if (message.state === 'running') lastStart = message.seq;
-                // An interrupted turn from the old process cannot occupy the resumed one.
-                if (message.seq > after) {
-                    latest = message.state; latestTurn = message.turnID;
-                    latestQuotaFailure = message.nativeQuotaFailure === true;
-                }
-                if (sentSeq !== undefined && message.seq > sentSeq) {
-                    turnID ??= message.turnID;
-                    if (turnID && message.turnID === turnID) {
-                        outcome = message.state;
-                        if (message.state === 'running') { startedAt ??= message.time; boundStart = message.seq; }
-                        else if (['completed','partial','failed','cancelled'].includes(message.state)) endedAt ??= message.time;
+        let cursor = after, cacheBinding = '', sessionSeq = 0;
+        // Reduce only unread pages from the validated cursor; a turn-end beyond page one
+        // is authoritative and a historical running event is never treated as a live lease.
+        const reply = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 100 }, 'observe', {
+            selectCursor: session => {
+                const metadata = session.metadata as { machineId?: unknown; hostPid?: unknown; path?: unknown; flavor?: unknown; codexThreadId?: unknown } | null;
+                cacheBinding = hash(canonicalBody({
+                    taskID: t.id, sessionID: t.sessionID, dispatched: t.dispatched, after, sentSeq: sentSeq ?? null,
+                    machineID: metadata?.machineId, pid: metadata?.hostPid, path: metadata?.path,
+                    codexThreadId: metadata?.flavor === 'codex' ? metadata?.codexThreadId : undefined,
+                    encryption: session.encryption ? { variant: session.encryption.variant, key: Buffer.from(session.encryption.key).toString('base64') } : undefined,
+                }));
+                sessionSeq = session.seq;
+                const previous = this.taskObservations.get(t.id);
+                const cached = previous?.binding === cacheBinding && !(session.seq < previous.sessionSeq) && (sentSeq !== undefined || !t.dispatched)
+                    ? previous : undefined;
+                turnID = cached ? cached.turnID : t.turnID;
+                outcome = cached?.outcome;
+                startedAt = cached ? cached.startedAt : t.startedAt;
+                endedAt = cached ? cached.endedAt : t.endedAt;
+                latest = cached?.latest;
+                latestTurn = cached?.latestTurn;
+                latestQuotaFailure = cached?.latestQuotaFailure ?? false;
+                lastInput = cached?.lastInput ?? 0;
+                lastStart = cached?.lastStart ?? 0;
+                boundStart = cached?.boundStart ?? 0;
+                cursor = cached ? cached.cursor : after;
+                return cursor;
+            },
+            onPage: (messages, nextCursor) => {
+                for (const message of messages) {
+                    if (message.kind === 'input') lastInput = message.seq;
+                    if (message.kind !== 'turn') continue;
+                    if (message.state === 'running') lastStart = message.seq;
+                    // An interrupted turn from the old process cannot occupy the resumed one.
+                    if (message.seq > after) {
+                        latest = message.state; latestTurn = message.turnID;
+                        latestQuotaFailure = message.nativeQuotaFailure === true;
+                    }
+                    if (sentSeq !== undefined && message.seq > sentSeq) {
+                        turnID ??= message.turnID;
+                        if (turnID && message.turnID === turnID) {
+                            outcome = message.state;
+                            if (message.state === 'running') { startedAt ??= message.time; boundStart = message.seq; }
+                            else if (['completed','partial','failed','cancelled'].includes(message.state)) endedAt ??= message.time;
+                        }
                     }
                 }
-            }
-            if (!data.hasMore) {
-                const local = await this.localSession(t.sessionID), processID = (local.metadata as any)?.hostPid;
-                if (t.processID !== processID) this.queue.update(t.id, current => { current.processID = processID; });
-                const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
-                const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
-                const queuedInput = lastInput > Math.max(lastStart, after);
-                const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
-                const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
-                    laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput,
-                    idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
-                    externalRunning: latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID),
-                    ...this.schedulingProof(local, state.process) };
-                if (!workspace) return result;
-                if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
-                if (!outcome || outcome === 'running' || result.externalRunning) return result;
-                try {
-                    await verifyReviewCandidate(workspace);
-                    Object.assign(result, workspaceResult(workspace));
-                    if (outcome === 'completed' && workspace.execution.handoff) result.checkoutDigest = await checkoutVersion(workspace.cwd);
-                    const candidate = workspace.execution.candidate;
-                    if (candidate?.kind === 'test' && turnID && sentSeq !== undefined)
-                        result.testResult = await this.observeTest(local, sentSeq, turnID, workspace.cwd, candidate.command);
-                } catch (error) {
-                    const reason = candidateError(error);
-                    if (!reason) throw error;
-                    result.candidateError = reason;
-                    delete result.testResult; delete result.resultCommit;
-                }
-                return result;
-            }
-            if (data.nextCursor <= cursor) throw new ApiError('INVALID_CURSOR');
-            cursor = data.nextCursor;
+                cursor = nextCursor;
+            },
+        });
+        if (!reply.ok) throw new ApiError(reply.error?.code ?? 'OBSERVATION_UNAVAILABLE', 503);
+        const data = reply.data;
+        const process = data.process;
+        const local = data.session as TransportSession;
+        const terminalOutcome = outcome !== undefined && ['completed', 'partial', 'failed', 'cancelled'].includes(outcome);
+        if (terminalOutcome) this.taskObservations.delete(t.id);
+        else if (!t.dispatched || sentSeq !== undefined) {
+            this.taskObservations.delete(t.id);
+            this.taskObservations.set(t.id, {
+                binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
+                latest, latestTurn, latestQuotaFailure, lastInput, lastStart, boundStart,
+            });
+            if (this.taskObservations.size > 1000) this.taskObservations.delete(this.taskObservations.keys().next().value!);
         }
-        throw new ApiError('OBSERVATION_PAGE_LIMIT', 503);
+        const processID = (local.metadata as any)?.hostPid;
+        if (t.processID !== processID) this.queue.update(t.id, current => { current.processID = processID; });
+        const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
+        const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
+        const queuedInput = lastInput > Math.max(lastStart, after);
+        const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
+        const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
+            laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput,
+            idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
+            externalRunning: latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID),
+            ...this.schedulingProof(local, state.process) };
+        if (!workspace) return result;
+        if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
+        if (!outcome || outcome === 'running' || result.externalRunning) return result;
+        try {
+            await verifyReviewCandidate(workspace);
+            Object.assign(result, workspaceResult(workspace));
+            if (outcome === 'completed' && workspace.execution.handoff) result.checkoutDigest = await checkoutVersion(workspace.cwd);
+            const candidate = workspace.execution.candidate;
+            if (candidate?.kind === 'test' && turnID && sentSeq !== undefined)
+                result.testResult = await this.observeTest(local, sentSeq, turnID, workspace.cwd, candidate.command);
+        } catch (error) {
+            const reason = candidateError(error);
+            if (!reason) throw error;
+            result.candidateError = reason;
+            delete result.testResult; delete result.resultCommit;
+        }
+        return result;
     }
     private async observeTest(session: TransportSession, cursor: number, turnID: string, cwd: string, command: string): Promise<TestEvidence | undefined> {
         const started = new Set<string>();
@@ -494,7 +550,8 @@ export class ScopedWorker {
         return undefined;
     }
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
-    private async run(job: Job, authorize: () => Promise<Connection>, internal = false, launch?: 'check' | 'resume'): Promise<any> {
+    private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
+        launch?: 'check' | 'resume' | 'observe', observeContext?: TaskObserveContext): Promise<any> {
         const asserted = await authorize();
         const remoteRef = job.command.method === 'projects.remote-ref';
         const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
@@ -689,6 +746,18 @@ export class ScopedWorker {
         const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
         const readCore = async (input: unknown) => { const result=await core.handle(input); await check(true); return result; };
+        if (internal && launch === 'observe') {
+            let observed;
+            try {
+                observed = await core.observeSession(String(command.sessionID), observeContext!.selectCursor, observeContext!.onPage);
+            } catch (error) {
+                if (error instanceof ApiError) throw error;
+                const code = error instanceof ControlError && /^[A-Z_]{1,64}$/.test(error.code) ? error.code : 'OBSERVATION_UNAVAILABLE';
+                throw new ApiError(code, 503);
+            }
+            await check(true);
+            return reply(observed);
+        }
         if (launch === 'resume') {
             const sessionID = String(command.sessionID);
             const allowed = await readCore({ version: 1, method: 'sessions.status', sessionID, cursor: 0, limit: 1 }) as { ok: boolean; data?: { process: string } };

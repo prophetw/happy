@@ -161,6 +161,28 @@ export class AutomationControl {
             ...(errorCode ? { errorCode, ...createWorkspaceFailure(errorCode, reply.workspaceFailure) } : {}),
             ...(entry.method === 'tasks.create' && reply.options && typeof reply.options === 'object' ? {options:reply.options} : {}) };
     }
+    async observeSession(
+        sessionID: string,
+        selectCursor: (session: DecryptedSession) => number,
+        onPage: (messages: ReturnType<typeof projectMessage>[], nextCursor: number, hasMore: boolean) => void,
+    ) {
+        const session = await this.session(sessionID);
+        const metadata = obj(session.metadata);
+        const includeServiceErrors = metadata.flavor === 'codebuddy';
+        const schedulingCodexThread = metadata.flavor === 'codex' && typeof metadata.codexThreadId === 'string'
+            ? metadata.codexThreadId : undefined;
+        let cursor = selectCursor(session);
+        for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
+            const page = await this.transport.messages(session, cursor, 100);
+            const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread));
+            const next = page.messages.at(-1)?.seq ?? cursor;
+            onPage(projected, next, page.hasMore);
+            if (!page.hasMore) return { session, ...await this.sessionStatus(session, true), nextCursor: next };
+            if (next <= cursor) throw new ControlError('INVALID_CURSOR');
+            cursor = next;
+        }
+        throw new ControlError('OBSERVATION_PAGE_LIMIT');
+    }
     async handle(input: unknown, forScheduling = false): Promise<unknown> {
         let requestID: string | undefined;
         try {
