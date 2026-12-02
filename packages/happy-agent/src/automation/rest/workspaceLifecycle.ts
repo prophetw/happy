@@ -943,8 +943,11 @@ export class WorkspaceLifecycle {
         const record=readReclaimRequest(this.queue.directory,w.id);
         const finalized=w.permanentReclaim && w.retirement?.phase==='retired' ? this.read(w).purge : undefined;
         const automatic=readReclaimRequest(this.queue.directory,w.id,true);
-        return {canRequestReclaim:w.retirement?.retainedRef!=='' && this.archiveActivity && w.managedBy && !w.execution.retireAfterIntegration ? this.policy.allowApply && !!w.branch && w.stage==='ready' && w.execution.mode==='worktree' && !w.execution.candidate && (!w.retirement || !!record?.progress.permanent && record.progress.state==='attention')
-            && (!automatic || !!automatic.progress.permanent && automatic.progress.state==='attention')
+        const ownerEligible = Boolean(w.managedBy || this.lifecycleOptions.ownerSelfServiceDiscard && this.verifiableLegacyOwnership(w));
+        const automaticReady = !automatic || automatic.progress.state==='attention'
+            && (!!automatic.progress.permanent || Boolean(this.lifecycleOptions.ownerSelfServiceDiscard));
+        return {canRequestReclaim:w.retirement?.retainedRef!=='' && this.archiveActivity && ownerEligible && !w.execution.retireAfterIntegration ? this.policy.allowApply && !!w.branch && w.stage==='ready' && w.execution.mode==='worktree' && !w.execution.candidate && (!w.retirement || !!record?.progress.permanent && record.progress.state==='attention')
+            && automaticReady
             && (!record || record.progress.state==='attention') : undefined,
             reclaimRequest:record?.binding===this.binding(w) && record.projectID===this.policy.projectID ? record.progress
                 : finalized ? {operationID:finalized.operationID,state:'released' as const,permanent:true as const,source:finalized.source,updatedAt:this.read(w).checkedAt??0} : undefined};
@@ -963,25 +966,37 @@ export class WorkspaceLifecycle {
                 error('WORKSPACE_APPLY_DISABLED');
             return this.queue.transaction(state=>{
                 const current=this.snapshotFor(state,w.id,true).workspace;
+                if (!current.managedBy && this.lifecycleOptions.ownerSelfServiceDiscard && this.verifiableLegacyOwnership(current)) {
+                    this.ensureManagedBy(current);
+                }
                 const binding=this.binding(current);
                 const manual=readReclaimRequest(this.queue.directory,w.id,false);
                 const background=readReclaimRequest(this.queue.directory,w.id,true);
                 const previous=manual??background;
                 if (previous) {
-                    if(previous.ownerID!==ownerID || previous.binding!==binding || previous.policy!==this.policyHash)
+                    if(previous.ownerID!==ownerID || previous.binding!==binding)
+                        error('WORKSPACE_AUTHORIZATION_CHANGED');
+                    const policyRotated = previous.policy !== this.policyHash;
+                    if (policyRotated && (!this.lifecycleOptions.ownerSelfServiceDiscard || !!current.retirement || !!this.read(current).purge))
                         error('WORKSPACE_AUTHORIZATION_CHANGED');
                     if (automatic && manual && !manual.progress.permanent) error('WORKSPACE_RECLAIM_REQUESTED');
                     if (w.execution.retireAfterIntegration && (manual || previous.progress.permanent)) error('business_acceptance_required');
-                    if(previous.progress.state==='attention' && (previous.progress.permanent || !current.retirement)) {
-                        // Wake the original namespace. A legacy automatic intent
-                        // must never acquire the permissions of a manual archive.
-                        saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()},!manual);
+                    const upgradeToPermanent = !automatic && Boolean(this.lifecycleOptions.ownerSelfServiceDiscard)
+                        && !previous.progress.permanent && !current.retirement && !this.read(current).purge;
+                    if (upgradeToPermanent || (previous.progress.state==='attention' && (previous.progress.permanent || !current.retirement)) || policyRotated) {
+                        const updatedProgress: WorkspaceReclaimProgress = upgradeToPermanent || (policyRotated && previous.progress.state==='attention')
+                            ? { ...previous.progress, ...(upgradeToPermanent ? { permanent: true as const } : {}), state: 'waiting', reason: undefined, updatedAt: this.now() }
+                            : previous.progress;
+                        // Wake the original namespace under the exact same operationID.
+                        saveReclaimRequest(this.queue.directory,{...previous,policy:this.policyHash,progress:updatedProgress,nextAt:this.now()},!manual);
+                        return updatedProgress;
                     }
                     return previous.progress;
                 }
                 if (w.execution.retireAfterIntegration) error('business_acceptance_required');
                 if(current.retirement) error('WORKSPACE_RETIRED');
-                const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',permanent:w.permanentReclaim,updatedAt:this.now()};
+                const permanent = current.permanentReclaim || (!automatic && this.lifecycleOptions.ownerSelfServiceDiscard && !this.policy.allowArchive) ? true as const : undefined;
+                const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',...(permanent?{permanent}:{}),updatedAt:this.now()};
                 if(automatic) rememberReclaimCreation(this.queue.directory,current);
                 saveReclaimRequest(this.queue.directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
                     progress,nextAt:this.now(),attempts:0},automatic);
@@ -1197,7 +1212,13 @@ export class WorkspaceLifecycle {
                 const initial=snapshot(), w=initial.workspace;
                 workspace=w;
                 if(this.read(w).discard) return;
-                if(request.binding!==this.binding(w)||request.policy!==this.policyHash) error('WORKSPACE_AUTHORIZATION_CHANGED');
+                if(request.binding!==this.binding(w)) error('WORKSPACE_AUTHORIZATION_CHANGED');
+                if(request.policy!==this.policyHash) {
+                    if(!this.lifecycleOptions.ownerSelfServiceDiscard || !!w.retirement || !!this.read(w).purge)
+                        error('WORKSPACE_AUTHORIZATION_CHANGED');
+                    request={...request,policy:this.policyHash};
+                    saveReclaimRequest(this.queue.directory,request,automatic);
+                }
                 const id=request.progress.operationID;
                 if(w.retirement&&w.retirement.operationID!==id) {
                     if(w.retirement.phase==='retired'&&this.result(w.id).operation?.state==='removed') {publish('released');return;}
@@ -1484,8 +1505,18 @@ export class WorkspaceLifecycle {
             const history=[...new Set([...branchHeads,...(branchLog?.commits??[]),...(git.reflog?.commits??[]),...(git.fetched?.commits??[]),
                 ...(original?[original]:[]),...initial.tasks.flatMap(t=>t.resultCommit?[t.resultCommit]:[])])];
             if(branchHeads.length>=1001 || history.length>1100) error('WORKSPACE_REFLOG_UNCONFIRMED');
-            if(history.length&&await this.git(w.cwd,['rev-list','--max-count=1',...history,'--not',git.head,
-                '--exclude=refs/heads/'+git.branch,'--branches','--tags','--remotes'],fd)) error('WORKSPACE_REFLOG_ONLY_RESULTS');
+            const reflogOrphans = history.length ? (await this.git(w.cwd,['rev-list','--max-count=33',...history,'--not',git.head,
+                '--exclude=refs/heads/'+git.branch,'--branches','--tags','--remotes'],fd)).split('\n').filter(Boolean) : [];
+            if (reflogOrphans.length) {
+                let allSuperseded = Boolean(this.lifecycleOptions.ownerSelfServiceDiscard && reflogOrphans.length <= 32);
+                if (allSuperseded) {
+                    for (const orphan of reflogOrphans) {
+                        const cherry = await this.git(w.cwd, ['cherry', git.head, orphan, `${orphan}^`], fd).catch(() => '');
+                        if (cherry.trim() !== `- ${orphan}`) { allSuperseded = false; break; }
+                    }
+                }
+                if (!allSuperseded) error('WORKSPACE_REFLOG_ONLY_RESULTS');
+            }
             return { head:git.head, branch:git.branch,
                 git:fingerprint({identity:git.identity,history,branchLog:branchLog?.digest,fetched:git.fetched?.digest}),
                 registry:git.registry, gitDirectory, admin };
@@ -1557,7 +1588,7 @@ export class WorkspaceLifecycle {
             } else if (target) {
                 releaseKind = 'merged';
                 source = { repository: target.remoteURL, commit: target.proof === 'ancestor' ? observed.head : target.commit, ref: this.policy.mainRef };
-            } else if (w.permanentReclaim && !w.execution.retireAfterIntegration && this.lifecycleOptions.ownerSelfServiceDiscard) {
+            } else if (!w.execution.retireAfterIntegration && this.lifecycleOptions.ownerSelfServiceDiscard) {
                 // Clean local-branch-only commits: preserve reachable branch + safety ref, release physical checkout.
                 releaseKind = 'branch-retained';
                 preserveBranch = true;

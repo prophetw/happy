@@ -58,9 +58,10 @@ export const workspacesEn = {
     back:'Back to list', expired:'The plan expired. Create a new plan.', unavailable:'The workspace manager is unavailable. Check the connection and retry.',
     taskLimit:'Showing up to 20 linked task identifiers; task messages are not exposed.',
     guidance: {
-        deleteWorkspace:'Permanently reclaim', removing:'Permanently deleting workspace',
+        deleteWorkspace:'Permanently reclaim', releaseKeepBranch:'Keep local branch & release checkout', removing:'Permanently deleting workspace',
         deleteWorkspaceHelp:'Reclaim permanently deletes the dedicated checkout and its temporary files. The original task report and delivered code remain.',
         deletedWorkspace:'This workspace and its temporary files were permanently deleted. Use the original task report to rerun the work.',
+        releasedKeepBranch:'Local branch and commits were preserved; the dedicated checkout and temporary files have been released.',
         reproductionSource:'Repository and available target commit',
         reclaim:'Reclaim', oneClickAvailable:'Ready to request reclamation', archiveWait:'Waiting to reclaim',
         archiving:'Preserving workspace files', closing:'Closing the dedicated idle session',
@@ -247,9 +248,10 @@ export const workspacesZh = {
     back:'返回列表', expired:'计划已过期，请重新生成。', unavailable:'暂时无法连接工作区管理服务，请检查连接后重试。',
     taskLimit:'最多显示20个关联任务标识，不展示任务正文。',
     guidance: {
-        deleteWorkspace:'永久回收', removing:'正在永久清除工作区',
+        deleteWorkspace:'永久回收', releaseKeepBranch:'保留本地分支并释放目录', removing:'正在永久清除工作区',
         deleteWorkspaceHelp:'回收会永久删除任务专属检出和临时文件。原任务回报和已交付代码会保留。',
         deletedWorkspace:'专属检出和临时文件已永久删除。重跑时请参考原任务回报。',
+        releasedKeepBranch:'已保留可达本地分支与提交，物理检出和临时目录已释放；源码随时可从本地分支找回。',
         reproductionSource:'可取得的仓库与目标提交',
         reclaim:'回收', oneClickAvailable:'可申请回收', archiveWait:'正在等待回收',
         archiving:'正在保全文件', closing:'正在释放专属空闲会话',

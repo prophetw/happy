@@ -105,7 +105,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
         </Text>
         {!released && hasAction && <Text style={{...text,fontWeight:'700'}}>{copy('needs')}</Text>}
         {(open || !released && (recheck || reclaim)) && <View style={{flexDirection:'row',flexWrap:'wrap',gap:8}}>
-            {reclaim && (!request || permanent && request.state==='attention') && !released && button(permanent?'deleteWorkspace':'reclaim',reclaim)}
+            {reclaim && (!request || request.state==='attention') && !released && button(item.delivery?.state==='committed-local'?'releaseKeepBranch':permanent?'deleteWorkspace':'reclaim',reclaim)}
             {open && button(archive?'archiveOpen':'open',open)}
             {!released && recheck && button('recheck',recheck)}
         </View>}
@@ -113,7 +113,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
         {discarded && expanded && request && <Text selectable style={text}>
             {t('workspaces.previousReclaim')} · {request.operationID}{request.reason?`\n${workspaceReason(request.reason)}`:''}
         </Text>}
-        {permanent && !discarded && <Text style={text}>{copy(released?'deletedWorkspace':'deleteWorkspaceHelp')}</Text>}
+        {permanent && !discarded && <Text style={text}>{copy(released?(request?.branchRetained||request?.releaseKind==='branch-retained'?'releasedKeepBranch':'deletedWorkspace'):'deleteWorkspaceHelp')}</Text>}
         {permanent && !discarded && request && <Text selectable style={text}>{t('workspaces.operation')} · {request.operationID}</Text>}
         {permanent && request?.source && <Text selectable style={text}>{copy('reproductionSource')} · {request.source.repository}
             {'\n'}{request.source.ref} · {request.source.commit}</Text>}

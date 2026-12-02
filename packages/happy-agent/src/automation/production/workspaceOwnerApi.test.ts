@@ -611,3 +611,47 @@ it('allows discarding a worktree when the main repository root itself is listed 
     expect(existsSync(ready.cwd)).toBe(false);
     expect(existsSync(f.repo)).toBe(true);
 });
+
+it('recovers from policy rotation and releases a legacy rebased local-branch checkout while preserving its branch and original operationID', async () => {
+    const f = await fixture();
+    const w = f.workspaces.ready;
+    // Create a local commit, then amend/rebase it so a superseded commit stays in reflog/ORIG_HEAD.
+    writeFileSync(join(w.cwd, 'unique-local.txt'), 'unique-v1\n');
+    fixtureGit(w.cwd, 'add', 'unique-local.txt');
+    fixtureGit(w.cwd, 'commit', '-qm', 'unique local source');
+    const preAmend = fixtureGit(w.cwd, 'rev-parse', 'HEAD');
+    // Simulate rebase onto same commit history (patch-equivalent superseded commit in reflog).
+    fixtureGit(w.cwd, 'commit', '--amend', '-qm', 'unique local source (amended message)');
+    const finalHead = fixtureGit(w.cwd, 'rev-parse', 'HEAD');
+    expect(finalHead).not.toBe(preAmend);
+    f.queue.transaction(s => {
+        const ws = s.workspaces.find(x => x.id === w.id)!;
+        delete ws.permanentReclaim;
+        const task = s.tasks.find(t => t.workspaceID === w.id)!;
+        task.resultCommit = finalHead;
+    });
+    // Record a pre-rotation legacy automatic reclaim request that stops at WORKSPACE_AUTHORIZATION_CHANGED after policy changes.
+    const { saveReclaimRequest } = await import('../rest/workspaceReclaimRequests');
+    const oldOpID = '6a6a9c0b5430d70de61c1864c197bf48c53e67cb0caac1968394112118f943b8';
+    const binding = (await f.api('/read', { action: 'detail', ...f.scope, workspaceID: w.id, guidance: true, reclaim: true })).body.data.plan.binding;
+    saveReclaimRequest(f.queue.directory, {
+        workspaceID: w.id, binding, projectID: f.policy.projectID, ownerID: 'fixture-owner',
+        policy: '0'.repeat(64), // Old rotated policy digest
+        progress: { operationID: oldOpID, state: 'attention', reason: 'WORKSPACE_AUTHORIZATION_CHANGED', updatedAt: Date.now() - 1000 },
+        nextAt: Date.now() + 60_000, attempts: 3,
+    }, true);
+
+    // Owner clicks reclaim -> reuses exact original operationID, refreshes policy, upgrades to permanent branch-retained release.
+    const reqReply = await f.api('/reclaim', { ...f.scope, workspaceID: w.id });
+    expect(reqReply.status).toBe(200);
+    expect(reqReply.body.data).toMatchObject({ operationID: oldOpID, state: 'waiting', permanent: true });
+
+    await executeWorkspaceReclamation(f.configFile, 'fixture-owner', f.policy.projectID, async () => {}, async () => ({ confirmed: true, blockers: [], fingerprint: 'idle' }), false);
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(existsSync(w.temporaryDirectory)).toBe(false);
+    expect(fixtureGit(f.repo, 'rev-parse', '--verify', `refs/heads/${w.branch}`)).toBe(finalHead);
+    expect(fixtureGit(f.repo, 'rev-parse', '--verify', `refs/happy/workspaces/${w.id}/${finalHead}`)).toBe(finalHead);
+    expect(fixtureGit(f.repo, 'show', `${finalHead}:unique-local.txt`)).toBe('unique-v1');
+    const detail = (await f.api('/read', { action: 'detail', ...f.scope, workspaceID: w.id, guidance: true, reclaim: true })).body.data;
+    expect(detail.item.reclaimRequest).toMatchObject({ operationID: oldOpID, state: 'released', branchRetained: true, retainedBranch: w.branch, releaseKind: 'branch-retained' });
+});
