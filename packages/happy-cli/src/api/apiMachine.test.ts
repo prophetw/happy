@@ -349,6 +349,9 @@ describe('ApiMachineClient keepalive availability republish', () => {
         mockDiscoverAgyModels.mockResolvedValue([{ code: 'Fresh model', value: 'Fresh model' }]);
         await vi.advanceTimersByTimeAsync(300_000);
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Fresh model']);
+        mockDiscoverAgyModels.mockResolvedValue([]);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Fresh model']);
         client.shutdown();
     });
 

@@ -26,6 +26,7 @@ import {
 import { getHarnessName, isRetiredHarness } from '@/utils/harnessCatalog';
 import { t } from '@/text';
 import { Modal } from '@/modal';
+import { selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from '@/sync/agentSettingsCatalog';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { useRouter } from 'expo-router';
@@ -76,10 +77,7 @@ export default function AgentsSettingsScreen() {
     const [expanded, setExpanded] = React.useState<ExpandedField>(null);
     const machines = useAllMachines({ includeOffline: true });
     const machineChoices = React.useMemo(() => (
-        collectMachineChoices(machines).sort((left, right) => (
-            Number(right.online) - Number(left.online)
-            || right.activeAt - left.activeAt
-        ))
+        sortAgentSettingsMachineChoices(collectMachineChoices(machines))
     ), [machines]);
     // The catalog behind dsh's Model rows: whichever connected machine probed
     // one, preferring online (its daemon is the one that can spawn sessions).
@@ -258,11 +256,7 @@ export default function AgentsSettingsScreen() {
                 // (dshModelCatalog.ts), not from a hardcoded table; the field
                 // stays hidden until some machine publishes a catalog.
                 const dshCatalog = agent === 'dsh' ? dshModelCatalog : null;
-                const catalogMachine = machineChoices.find(({ happyMachine }) => {
-                    const metadata = happyMachine?.metadata;
-                    if (agent === 'codebuddy') return metadata?.codebuddyOptions;
-                    return agent === 'codex' ? metadata?.codexModels?.options.length : metadata?.claudeModels;
-                })?.happyMachine?.metadata;
+                const catalogMachine = selectAgentCatalogMetadata(machineChoices, agent);
                 const permissionOptions = agent === 'codebuddy'
                     ? getMachinePermissionModes(agent, catalogMachine, t)
                     : getHardcodedPermissionModes(agent, t);

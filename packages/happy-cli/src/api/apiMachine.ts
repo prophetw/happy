@@ -875,6 +875,9 @@ export class ApiMachineClient {
             const models = await discoverAgyModels({ fallback: 'none' });
             if (this.shutdownRequested) return;
             const options = models.map(m => ({ code: m.code, value: m.value, description: m.description ?? null }));
+            if (options.length === 0 && this.machine.metadata?.agyModels?.options?.length) {
+                return;
+            }
             if (JSON.stringify(this.machine.metadata?.agyModels?.options) !== JSON.stringify(options)) {
                 await this.updateMachineMetadata(metadata => ({ ...(metadata ?? this.machine.metadata),
                     agyModels: { options, currentCode: null, detectedAt: Date.now() },
