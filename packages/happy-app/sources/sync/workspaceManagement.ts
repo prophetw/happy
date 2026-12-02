@@ -13,7 +13,9 @@ export class WorkspaceManagerError extends Error {
 type OwnerTransport = (request: WorkspaceOwnerRpcRequest) => Promise<{ status: number; body: unknown }>;
 
 function unavailable(request: WorkspaceOwnerRpcRequest, readError: string) {
-    return Error(request.route === 'write' || request.route === 'delivery' || request.route === 'reclaim' ? 'WORKSPACE_RESULT_UNKNOWN' : readError);
+    const mutates = request.route === 'delivery' || request.route === 'reclaim'
+        || request.route === 'write' && !['plan','discard-plan','task-discard-plan'].includes(request.body.action);
+    return Error(mutates ? 'WORKSPACE_RESULT_UNKNOWN' : readError);
 }
 
 export function workspaceManagerClient(token: string, current: () => boolean, endpoint = '/api/workspace-owner/v1') {
@@ -43,7 +45,8 @@ export function workspaceManagerRpcClient(machineID: string, current: () => bool
             if (error instanceof Error && /method not available|machine encryption not found/i.test(error.message)) {
                 throw new WorkspaceManagerError('WORKSPACE_MACHINE_UNAVAILABLE', true);
             }
-            throw unavailable(request, 'WORKSPACE_MACHINE_UNAVAILABLE');
+            const offline = error instanceof Error && error.message === 'Not connected to the server';
+            throw unavailable(request, offline ? 'WORKSPACE_RPC_OFFLINE' : 'WORKSPACE_RPC_UNCONFIRMED');
         }
         if (!reply || typeof reply !== 'object' || !('status' in reply) || !('body' in reply) || typeof reply.status !== 'number') {
             throw unavailable(request, 'WORKSPACE_MACHINE_UNAVAILABLE');

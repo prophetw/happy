@@ -81,6 +81,11 @@ export const workspacesEn = {
         readOnly:'This check reads the current conditions. It makes no reclamation plan.',
     },
     reasons: {
+        WORKSPACE_DISCARD_PROJECT_UNAVAILABLE:'This project is outside the current Workspace Owner catalog. Ask the owner of the execution computer to check the project registration and account scope. You can still dismiss the item.',
+        WORKSPACE_DISCARD_HOST_UNAVAILABLE:'The Dot host could not verify the original task binding. Check its connection and retry the check. You can still dismiss the item.',
+        WORKSPACE_DISCARD_PENDING:'Workspace Owner is processing the original request. Check its receipt again shortly.',
+        WORKSPACE_RPC_OFFLINE:'Happy is disconnected from Relay. Reconnect, then retry the check.',
+        WORKSPACE_RPC_UNCONFIRMED:'The paired computer did not return a Workspace Owner response. Check that Happy and Workspace Owner are online, then retry the check.',
         WORKSPACE_TASK_DISCARD_BINDING:'A unique failed task and its dedicated worktree could not be verified.',
         WORKSPACE_DISCARD_OPERATION_IN_PROGRESS:'This workspace has an unfinished disposition or delivery. Check its original receipt.',
         WORKSPACE_PATH_CHANGED:'The workspace or temporary directory changed. Check it again.',
@@ -255,6 +260,11 @@ export const workspacesZh = {
         readOnly:'重新检查只刷新当前证据。',
     },
     reasons: {
+        WORKSPACE_DISCARD_PROJECT_UNAVAILABLE:'此项目不在当前 Workspace Owner 的授权目录中。请执行电脑的所有者检查项目登记和账号授权。仍可普通移出待办。',
+        WORKSPACE_DISCARD_HOST_UNAVAILABLE:'Dot 宿主暂时无法核实原任务绑定。请检查宿主连接后重新核对。仍可普通移出待办。',
+        WORKSPACE_DISCARD_PENDING:'Workspace Owner 正在处理原请求，请稍后再核对原回执。',
+        WORKSPACE_RPC_OFFLINE:'Happy 已断开 Relay。恢复连接后可重新核对。',
+        WORKSPACE_RPC_UNCONFIRMED:'执行电脑未返回 Workspace Owner 响应。请检查电脑上的 Happy 和 Workspace Owner 是否在线，再重新核对。',
         WORKSPACE_TASK_DISCARD_BINDING:'无法核实此失败项和唯一专属工作区的绑定。',
         WORKSPACE_DISCARD_OPERATION_IN_PROGRESS:'此工作区已有待完成的处置或交付，请先核对原回执。',
         WORKSPACE_PATH_CHANGED:'工作区或临时目录已更换，请重新核对。',

@@ -75,3 +75,21 @@ it('leaves legacy paired machines on the original contract after an explicit cat
     expect(catalog.ownerDiscard).toBeUndefined();
     expect(call.mock.calls.map(([, , input])=>input.body)).toEqual([{ownerDiscard:true},{}]);
 });
+
+it('distinguishes a missing Relay connection, preflight timeout and an ambiguous deletion',async()=>{
+    const target={machineID:'paired',projectID:'project'};
+    const task={requestID:'send-original',sessionID:'execution',queueID:'a'.repeat(64)};
+    const original={...target,action:'discard',workspaceID:'b'.repeat(64),operationID:'same-operation',
+        confirmedPlanID:'c'.repeat(64),ticket:'same-ticket'} as const;
+    const call=vi.fn().mockRejectedValueOnce(Error('Not connected to the server'))
+        .mockRejectedValueOnce(Error('The computer did not respond'))
+        .mockRejectedValueOnce(Error('The computer did not respond'))
+        .mockResolvedValueOnce({status:200,body:{version:1,ok:true,data:{operationID:original.operationID,status:'pending'}}});
+    const client=workspaceManagerRpcClient(target.machineID,()=>true,call);
+    await expect(client.catalog()).rejects.toThrow('WORKSPACE_RPC_OFFLINE');
+    await expect(client.plan({action:'task-discard-plan',...target,task})).rejects.toThrow('WORKSPACE_RPC_UNCONFIRMED');
+    await expect(client.mutate(original)).rejects.toThrow('WORKSPACE_RESULT_UNKNOWN');
+    await expect(client.result({action:'result',...target,workspaceID:original.workspaceID,operationID:original.operationID,task}))
+        .resolves.toMatchObject({operationID:original.operationID,status:'pending'});
+    expect(call.mock.calls.map(call=>call[2].route)).toEqual(['catalog','write','write','read']);
+});

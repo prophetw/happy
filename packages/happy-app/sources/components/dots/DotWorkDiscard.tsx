@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Platform, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { randomUUID } from 'expo-crypto';
 import { z } from 'zod';
@@ -9,9 +9,8 @@ import {
     type WorkspaceDiscardTask, type WorkspaceTicket,
 } from '@slopus/happy-wire';
 import { apiSocket } from '@/sync/apiSocket';
-import { storage } from '@/sync/storage';
 import { readDotWorkDiscardTarget, type DotWorkDiscardBinding, type DotWorkDiscardTarget } from '@/sync/dotsWorkspaceRead';
-import { WorkspaceManagerError, workspaceManagerClient, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
+import { WorkspaceManagerError, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
 import { workspaceReason } from './WorkspaceReclaimNotice';
 
 const attemptSchema = z.strictObject({
@@ -25,8 +24,8 @@ const sameTask = (a: WorkspaceDiscardTask, b: WorkspaceDiscardTask) =>
 const sameTarget = (a: DotWorkDiscardTarget, b: DotWorkDiscardTarget) =>
     a.machineID === b.machineID && a.projectID === b.projectID && sameTask(a.task,b.task);
 
-export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, token, current, hasBinding, dismissed, dismiss, onReleased }: {
-    binding: DotWorkDiscardBinding; workspaceSessionId: string; accountScope: string; token: string;
+export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, current, hasBinding, dismissed, dismiss, onReleased }: {
+    binding: DotWorkDiscardBinding; workspaceSessionId: string; accountScope: string;
     current: () => boolean; hasBinding: boolean; dismissed: boolean;
     dismiss: (task: WorkspaceDiscardTask) => Promise<unknown>;
     onReleased: () => void;
@@ -57,11 +56,8 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
         return () => { canceled = true; active.current = false; };
     },[scopeKey]);
 
-    const owner = (machineID: string) => {
-        if (Platform.OS === 'web') return workspaceManagerClient(token,valid);
-        if (!storage.getState().machines[machineID]) throw Error('WORKSPACE_MACHINE_UNAVAILABLE');
-        return workspaceManagerRpcClient(machineID,valid,(id,method,request)=>apiSocket.machineRPC(id,method,request));
-    };
+    const owner = (machineID: string) => workspaceManagerRpcClient(machineID,valid,
+        (id,method,request)=>apiSocket.machineRPC(id,method,request));
     const persist = async (value: Attempt | null) => {
         if (value) await AsyncStorage.setItem(scopeKey,JSON.stringify(value));
         else await AsyncStorage.removeItem(scopeKey);
@@ -88,9 +84,9 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
         const catalog=await client.catalog();
         if (catalog.machineID!==target.machineID) throw Error('WORKSPACE_SCOPE_DENIED');
         const project=catalog.projects.find(project=>project.id===target.projectID);
-        if (!project) throw Error('WORKSPACE_SCOPE_DENIED');
+        if (!project) throw Error('WORKSPACE_DISCARD_PROJECT_UNAVAILABLE');
         if (!project.allowApply || !project.allowDiscard) {
-            setError('此项目未授权永久删除工作区。仍可普通移出待办。');
+            setError('此项目未授权永久删除工作区。请由执行电脑上的 Workspace Owner 检查该项目的 allowApply 和 allowDiscard 策略；你仍可普通移出待办。');
             return;
         }
         if (!catalog.taskDiscard) {
@@ -100,28 +96,12 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
         const ticket=await client.plan({ action:'task-discard-plan',...target });
         if (valid()) setPreview({ target,ticket,project:project.name });
     });
-    const reconcile = async (entry: Attempt, submit: boolean) => {
+    const reconcile = async (entry: Attempt) => {
         const { request, task }=entry;
-        const client=owner(request.machineID);
-        const readReceipt=async()=>workspaceMutationResultSchema.parse(await client.result({action:'result',
+        const state=workspaceMutationResultSchema.parse(await owner(request.machineID).result({action:'result',
             machineID:request.machineID,projectID:request.projectID,workspaceID:request.workspaceID,operationID:request.operationID,task}));
-        let state=await readReceipt();
-        if (submit && entry.phase==='pending' && state.status!=='settled' && valid()) {
-            const latest=await readTarget();
-            if (!latest.target || !sameTarget(latest.target,{machineID:request.machineID,projectID:request.projectID,task}) || !valid())
-                throw Error('WORKSPACE_TASK_DISCARD_BINDING');
-            try { await client.mutate(request); }
-            catch(cause) {
-                state=await readReceipt();
-                if (cause instanceof WorkspaceManagerError && cause.rejected && !state.receipt
-                    && (state.status==='settled'||cause.message==='WORKSPACE_PLAN_EXPIRED_OR_BLOCKED')) {
-                    await persist(null);
-                    throw cause;
-                }
-            }
-            state=await readReceipt();
-        }
         if (!valid()) return;
+        if (state.status==='pending') throw Error('WORKSPACE_DISCARD_PENDING');
         if (state.status!=='settled' || state.receipt?.state!=='removed') {
             if (state.status==='settled' && entry.phase==='pending') await persist(null);
             throw Error(state.error ?? state.receipt?.reason ?? 'WORKSPACE_RESULT_UNKNOWN');
@@ -148,7 +128,7 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
             const existing=attemptSchema.parse(JSON.parse(cached));
             setPreview(undefined);
             setAttempt(existing);
-            if (existing.phase!=='done') await reconcile(existing,false);
+            if (existing.phase!=='done') await reconcile(existing);
             return;
         }
         if (!valid()) return;
@@ -158,7 +138,15 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
         await persist(entry);
         if (!valid()) return;
         setPreview(undefined);
-        await reconcile(entry,true);
+        try { await owner(entry.request.machineID).mutate(entry.request); }
+        catch (cause) {
+            if (cause instanceof WorkspaceManagerError && cause.rejected) {
+                await persist(null);
+                throw cause;
+            }
+            // An ambiguous submission can only be reconciled against the original operation.
+        }
+        await reconcile(entry);
     });
     const button = (label:string, onPress:()=>void, danger=false) =>
         <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled:busy||!ready }}
@@ -178,11 +166,8 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, toke
                     : attempt.phase==='released' ? '工作区已释放，等待补办移出。' : '永久删除已确认，等待 Owner 回执。'}
             </Text>
             <Text selectable style={text}>Owner 回执 · {attempt.request.operationID}</Text>
-            {attempt.phase==='released' && button('仅补办移出待办',()=>void run(()=>reconcile(attempt,false)))}
-            {attempt.phase==='pending' && <View style={{flexDirection:'row',flexWrap:'wrap',gap:8}}>
-                {button('核对释放回执',()=>void run(()=>reconcile(attempt,false)))}
-                {button('继续原删除请求',()=>void run(()=>reconcile(attempt,true)))}
-            </View>}
+            {attempt.phase==='released' && button('仅补办移出待办',()=>void run(()=>reconcile(attempt)))}
+            {attempt.phase==='pending' && button('核对释放回执',()=>void run(()=>reconcile(attempt)))}
         </> : preview ? <View style={{gap:8,padding:12,borderWidth:1,borderColor:colors.divider,borderRadius:10}}>
             <Text accessibilityRole="header" style={{color:colors.text,fontWeight:'600'}}>移出待办并永久删除工作区</Text>
             <Text style={text}>{preview.project}</Text>

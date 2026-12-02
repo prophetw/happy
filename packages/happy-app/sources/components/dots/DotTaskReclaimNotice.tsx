@@ -4,7 +4,6 @@ import { useUnistyles } from 'react-native-unistyles';
 import { useAuth } from '@/auth/AuthContext';
 import { apiSocket } from '@/sync/apiSocket';
 import { getServerUrl } from '@/sync/serverConfig';
-import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { WorkspaceManagerError, workspaceManagerClient, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
 import { t } from '@/text';
@@ -19,13 +18,11 @@ export function DotTaskReclaimNotice({ projectID, requestID, machineID, director
     const {theme}=useUnistyles();
     const server=getServerUrl(), token=credentials?.token, secret=credentials?.secret;
     const target=JSON.stringify([server,projectID,requestID,machineID,directory]);
-    const native=Platform.OS!=='web';
     const current=React.useCallback(()=>!!token && isAuthenticated && server===getServerUrl()
-        && token===sync.getCredentials()?.token && secret===sync.getCredentials()?.secret
-        && (!native || !!machineID && !!storage.getState().machines[machineID]),[token,secret,isAuthenticated,server,native,machineID]);
-    const client=React.useMemo(()=>native
-        ? machineID && workspaceManagerRpcClient(machineID,current,(id,method,request)=>apiSocket.machineRPC(id,method,request))
-        : workspaceManagerClient(token??'',current),[native,machineID,current,token]);
+        && token===sync.getCredentials()?.token && secret===sync.getCredentials()?.secret,[token,secret,isAuthenticated,server]);
+    const client=React.useMemo(()=>machineID
+        ? workspaceManagerRpcClient(machineID,current,(id,method,request)=>apiSocket.machineRPC(id,method,request))
+        : Platform.OS==='web' ? workspaceManagerClient(token??'',current) : undefined,[machineID,current,token]);
     const [sending,setSending]=React.useState(false);
     const [feedback,setFeedback]=React.useState<{target:string;client:typeof client;error?:string;uncertain?:boolean}>();
     const [attempt,setAttempt]=React.useState(0);
@@ -47,7 +44,7 @@ export function DotTaskReclaimNotice({ projectID, requestID, machineID, director
         const saveItem=(result?: {item:WorkspaceItem;machineID:string})=>{if(waiting)save({target,client,attempt,...result});};
         void read().then(saveItem,()=>saveItem());
         return ()=>{waiting=false;};
-    },[client,current,projectID,requestID,machineID,native,directory,released,target,attempt]);
+    },[client,current,projectID,requestID,machineID,directory,released,target,attempt]);
     const matching=checked?.target===target && checked.client===client ? checked : undefined;
     const checking=matching?.attempt!==attempt;
     const item=matching?.item;

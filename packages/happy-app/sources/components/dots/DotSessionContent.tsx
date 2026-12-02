@@ -736,7 +736,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             <Text accessibilityLiveRegion="polite" style={body}>{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
             {selectedTask.status==='failed' && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
-                key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId} token={credentials.token}
+                key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId}
                 accountScope={JSON.stringify([server,sync.encryption.anonID])} dismissed={!!selectedTask.dismissedAt}
                 binding={{workspaceId:metadata.workspaceId,dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id}}
                 hasBinding={selectedTask.execution?.mode==='worktree' && !!selectedTask.sendRequestID && !!selectedTask.executionSessionId}

@@ -94,7 +94,11 @@ export type DotWorkDiscardBinding = Pick<z.infer<typeof workDiscardReply>, 'work
 export type DotWorkDiscardTarget = NonNullable<z.infer<typeof workDiscardReply>['target']>;
 
 export async function readDotWorkDiscardTarget(sessionId:string,requestId:string,binding:DotWorkDiscardBinding) {
-    const raw=await requestWorkspaceRead(sessionId,{schemaVersion:1,action:'work-discard-target',requestId,...binding});
+    let raw:unknown;
+    try { raw=await requestWorkspaceRead(sessionId,{schemaVersion:1,action:'work-discard-target',requestId,...binding}); }
+    catch { throw Error('WORKSPACE_DISCARD_HOST_UNAVAILABLE'); }
+    const error=(raw as {ok?:unknown;error?:unknown}|null)?.error;
+    if(error==='workspace_invalid_request') throw Error('WORKSPACE_DISCARD_HOST_UNAVAILABLE');
     const parsed=workDiscardReply.safeParse(raw);
     if(!parsed.success||parsed.data.requestId!==requestId||parsed.data.workspaceId!==binding.workspaceId
         ||parsed.data.dotId!==binding.dotId||parsed.data.dotSessionId!==binding.dotSessionId||parsed.data.taskId!==binding.taskId)
