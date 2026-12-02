@@ -80,6 +80,13 @@ const workDetail = workSummary.extend({ createRequestID: z.string().max(200).opt
     steps: z.array(z.object({ id: z.string().max(100), title: z.string().max(500), status: z.string().max(80) })).max(10),
     result: z.string().max(1200).nullable(), resultTruncated: z.boolean() });
 const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegative(), tasks: z.array(workDetail).max(10),
+    workView: z.object({
+        currentTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(),
+        history: z.object({ key: z.string().regex(/^sha256:[a-f0-9]{64}$/), offset: z.number().int().nonnegative(),
+            previousOffset: z.number().int().nonnegative().nullable(), nextOffset: z.number().int().nonnegative().nullable() }).optional(),
+        filter: z.object({ section: z.enum(['current', 'attention']), query: z.string().max(200), total: z.number().int().nonnegative() }).optional(),
+    }).optional(),
+    selectedTask: workDetail.optional(),
     workPage: z.object({ activeOffset: z.number().int().nonnegative(), historyOffset: z.number().int().nonnegative(),
         activeTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative() }).optional(),
     pendingIntegration: z.object({ total: z.number().int().nonnegative(), items: z.array(z.object({ id: uuid, title: z.string().max(200),

@@ -6,7 +6,7 @@ import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
-import { readDotDispatchOptions, readDotsWorkspace, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
+import { readDotDispatchOptions, readDotsWorkspace, type DotWorkViewQuery, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
 import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction, type DotWorkAction,
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
@@ -55,6 +55,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const journalRead = React.useRef(0);
     const [live, setLive] = React.useState<{ key: string; snapshot: TestloopDotsSnapshot } | null>(null);
     const workOffsets = React.useMemo(() => ({ activeOffset: 0, historyOffset: 0 }), [readKey]);
+    const workRequest = React.useMemo(() => ({ query: {} as DotWorkViewQuery }), [readKey]);
     const raw = React.useMemo(() => {
         const read = mergeDotsWorkspaceRead(history, live?.key === readKey ? live.snapshot : readResults.get(readKey));
         return states.reduce((projection, { command, result }) => {
@@ -131,6 +132,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const epoch = generation.current;
         if (inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
         const current = () => mounted.current && generation.current === epoch && validBinding();
+        const query = workRequest.query;
         setRefreshing(true); setReadError(null);
         const archiveSessionIds = Object.values(storage.getState().sessions).flatMap(session => {
             const binding = readTestloopDotsMetadata(session.metadata);
@@ -144,6 +146,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
             for (const batch of batches) {
                 const request = { schemaVersion: 1 as const, workspaceId, requestId: randomUUID(),
                     ...(detailDotId ? { action: 'inspect' as const, dotId: detailDotId } : { action: 'list' as const }),
+                    ...(detailDotId ? { workView: query } : {}),
                     ...(detailDotId && (workOffsets.activeOffset || workOffsets.historyOffset) ? { workPage: { ...workOffsets } } : {}),
                     ...(batch.length ? { archiveSessionIds: batch } : {}) };
                 const received = await readDotsWorkspace(sessionId, request);
@@ -157,8 +160,14 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     const { activeOffset, historyOffset } = snapshot.workbench.detail.workPage;
                     Object.assign(workOffsets, { activeOffset, historyOffset });
                 }
-                readResults.delete(readKey); readResults.set(readKey, snapshot);
-                if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
+                const history = snapshot.workbench?.detail?.workView?.history;
+                if (history && workRequest.query === query) {
+                    workRequest.query = { ...query, history: { offset: history.offset, key: history.key } };
+                }
+                if (!query.history && !query.filter && !query.taskId) {
+                    readResults.delete(readKey); readResults.set(readKey, snapshot);
+                    if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
+                }
                 setLive({ key: readKey, snapshot });
             }
         })().catch(() => {
@@ -168,7 +177,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         });
         inFlightRead.current = { epoch, promise };
         return promise;
-    }, [sessionId, workspaceId, detailDotId, readKey, active, validBinding, workOffsets]);
+    }, [sessionId, workspaceId, detailDotId, readKey, active, validBinding, workOffsets, workRequest]);
 
     const checkCommand = React.useCallback((command: DotsWorkspaceCommand): Promise<void> => {
         if (!commandScope || !validBinding()) return Promise.resolve();
@@ -258,7 +267,10 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         try {
             const status = await requestDotWorkAction(sessionId, workspaceId, request);
             await inFlightRead.current?.promise;
-            if (status === 'dismissed') workOffsets.historyOffset = 0;
+            if (status === 'dismissed' || status === 'restored') {
+                workOffsets.historyOffset = 0;
+                if (workRequest.query.history) workRequest.query = { ...workRequest.query, history: { offset: 0 } };
+            }
             if (status === 'restored') workOffsets.activeOffset = 0;
             return status;
         } finally {
@@ -274,7 +286,19 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         workOffsets[section === 'active' ? 'activeOffset' : 'historyOffset'] = offset;
         await refreshDirectory();
     };
-    const waitingForWorkCancel = detailDotId !== undefined && raw.details[detailDotId]?.data.tasks.some(task => task.cancelPending);
+    const updateWorkQuery = async (patch: Partial<DotWorkViewQuery>, read = true) => {
+        if (!ready || !active || !validBinding()) return;
+        const epoch = generation.current;
+        workRequest.query = { ...workRequest.query, ...patch };
+        if (read) await inFlightRead.current?.promise;
+        if (!mounted.current || epoch !== generation.current || !validBinding()) return;
+        if (read) await refreshDirectory();
+    };
+    const loadWorkView = (query: Pick<DotWorkViewQuery, 'history' | 'filter'>) =>
+        updateWorkQuery({ history: query.history, filter: query.filter });
+    const selectWorkTask = (taskId?: string) => updateWorkQuery({ taskId }, Boolean(taskId));
+    const workDetail = detailDotId ? raw.details[detailDotId]?.data : undefined;
+    const waitingForWorkCancel = workDetail?.selectedTask?.cancelPending || workDetail?.tasks.some(task => task.cancelPending);
     useFocusEffect(React.useCallback(() => {
         if (!ready || !active || !waitingForWorkCancel || socketStatus !== 'connected') return;
         const timer = setInterval(() => void refreshDirectory(), receiptCheckInterval);
@@ -452,6 +476,6 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage,
+        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage, loadWorkView, selectWorkTask,
     };
 }

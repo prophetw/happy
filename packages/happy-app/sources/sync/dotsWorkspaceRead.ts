@@ -2,8 +2,13 @@ import { z } from 'zod';
 import { apiSocket } from './apiSocket';
 import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
+export type DotWorkViewQuery = {
+    history?: { offset: number; key?: string };
+    filter?: { section: 'current' | 'attention'; query: string };
+    taskId?: string;
+};
 type ReadRequest = { schemaVersion: 1; workspaceId: string; requestId: string; archiveSessionIds?: string[] } & (
-    { action: 'list' } | { action: 'inspect'; dotId: string; workPage?: { activeOffset: number; historyOffset: number } });
+    { action: 'list' } | { action: 'inspect'; dotId: string; workView?: DotWorkViewQuery; workPage?: { activeOffset: number; historyOffset: number } });
 
 async function requestWorkspaceRead<T>(sessionId: string, request: T, timeout = 10000): Promise<unknown> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -15,13 +20,20 @@ async function requestWorkspaceRead<T>(sessionId: string, request: T, timeout = 
 
 /** Read-only session RPC. Transport success alone never supplies a directory. */
 export async function readDotsWorkspace(sessionId: string, request: ReadRequest): Promise<TestloopDotsSnapshot> {
-    const reply = await requestWorkspaceRead(sessionId, request);
+    const { workView, workPage, ...binding } = request.action === 'inspect' ? request : { ...request, workView: undefined, workPage: undefined };
+    let reply = await requestWorkspaceRead(sessionId, workView ? { ...binding, workView } : request);
+    // Older hosts reject the new inspect field. Keep the previous bounded view during a host rollback.
+    if (workView && (reply as { error?: string } | null)?.error === 'workspace_invalid_request') {
+        reply = await requestWorkspaceRead(sessionId, { ...binding, workPage });
+    }
     const parsed = TestloopDotsSnapshotSchema.safeParse(reply);
+    const detail = parsed.data?.workbench?.detail;
     if (!parsed.success || !parsed.data.ok || parsed.data.workspaceId !== request.workspaceId
         || parsed.data.requestId !== request.requestId
         || parsed.data.deletedDots?.some(deletion => !request.archiveSessionIds?.includes(deletion.sessionId))
         || request.action === 'inspect' && parsed.data.dots.some(dot => dot.id === request.dotId)
-            && parsed.data.workbench?.detail?.dotId !== request.dotId)
+            && detail?.dotId !== request.dotId
+        || detail?.selectedTask && detail.selectedTask.id !== workView?.taskId)
         throw new Error('dots_read_unconfirmed');
     return parsed.data;
 }
