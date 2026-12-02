@@ -17,7 +17,7 @@ import { WorkspaceLifecycle, type WorkspacePolicy, type Activity, linuxWorkspace
 import { archiveTree } from './workspaceArchive';
 import type { WorkspaceLocalMain } from '@slopus/happy-wire';
 import { reconcileLocalMain } from './workspaceLocalMain';
-import { readReclaimTarget } from './workspaceReclaimGit';
+import { proveReclaimTarget, readReclaimTarget } from './workspaceReclaimGit';
 import { readReclaimRequest } from './workspaceReclaimRequests';
 import { reclaimRecord, reclaimRecords } from './workspaceReclaimState';
 import { failedWorkspaceCreate } from '../production/workspaceFailedCreate';
@@ -586,6 +586,22 @@ it('waits for remote, occupied sessions and unknown artifacts, then resumes the 
     expect(status()).toMatchObject({state:'released',operationID:id});expect(existsSync(f.w.cwd)).toBe(false);
 });
 
+it('proves an unchanged checkout whose base was cherry-picked into the live target',async()=>{
+    const f=await fixture(),remote=join(f.root,'remote.git');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);
+    f.save();
+    const head=git(f.w.cwd,'rev-parse','HEAD');
+    git(f.repo,'commit','--allow-empty','-qm','independent main commit');
+    git(f.repo,'cherry-pick','-x',head);git(f.repo,'push','origin','main');
+    const target=git(f.repo,'rev-parse','main'),repository=join(f.repo,'.git');
+    const policy={root:f.repo,remote:'origin',mainRef:'refs/heads/main',reclaimRemoteURL:remote};
+    const candidate={head,base:head,branch:f.w.branch!};
+    expect(target).not.toBe(head);
+    expect(await proveReclaimTarget(policy,repository,f.root,candidate)).toMatchObject({commit:target,proof:'exact-content'});
+    git(f.repo,'revert','--no-edit',target);git(f.repo,'push','origin','main');
+    await expect(proveReclaimTarget(policy,repository,f.root,candidate)).rejects.toThrow('WORKSPACE_NOT_IN_MAIN');
+});
+
 it.each(['lost-ack','refused'] as const)('reconciles an interrupted automatic removal before another Git write (%s)',async scenario=>{
     const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');
     git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
@@ -1134,6 +1150,28 @@ it.each(['clean','dirty after request','unmerged'] as const)('runs an explicit s
         expect(existsSync(f.w.cwd)).toBe(true);
         if(mode==='dirty after request')expect(readFileSync(join(f.w.cwd,'keep.txt'),'utf8')).toBe('new edit');
     }
+});
+
+it('retries an original legacy automatic archive from the Owner without creating a manual request',async()=>{
+    const f=await fixture(),remote=join(f.root,'remote.git'),archive=join(f.root,'owner-archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    await f.complete();
+    const manager=f.manager({remote:'origin',reclaimRemoteURL:remote});
+    const shared=join(f.root,'dependency'),artifact=join(f.w.cwd,'private-note');
+    writeFileSync(shared,'shared cache');linkSync(shared,artifact);
+    const original=await manager.requestReclaim(f.w.id,'owner',true);
+    await manager.requestedReclaimDue(archive,'owner',true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id,true)?.progress).toMatchObject({
+        operationID:original.operationID,state:'attention',reason:'WORKSPACE_ARCHIVE_UNSUPPORTED_FILE'});
+    renameSync(artifact,join(f.root,'retained-dependency'));
+    expect(await manager.requestReclaim(f.w.id,'owner')).toMatchObject({operationID:original.operationID});
+    expect(readReclaimRequest(f.queue.directory,f.w.id,false)).toBeUndefined();
+    await manager.requestedReclaimDue(archive,'owner',true);
+    const released=readReclaimRequest(f.queue.directory,f.w.id,true)!.progress;
+    expect(released).toMatchObject({operationID:original.operationID,state:'released'});
+    expect(await manager.requestReclaim(f.w.id,'owner')).toEqual(released);
+    expect(existsSync(f.w.cwd)).toBe(false);
+    expect(readFileSync(shared,'utf8')).toBe('shared cache');
 });
 
 async function permanentFixture(accepted = false) {

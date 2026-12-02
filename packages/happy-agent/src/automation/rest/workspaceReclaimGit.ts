@@ -75,6 +75,15 @@ export async function proveReclaimTarget(policy: Policy, repository: string, scr
     const proof = await withTargetObjects(policy,repository,scratchRoot,target,async proofRoot=>{
         const result = await integrationProof(proofRoot,candidate.head,target.commit,candidate.base);
         if (result==='ancestor' || result==='exact-content') return result;
+        if (candidate.head === candidate.base) {
+            // An unchanged checkout may have started at a commit that was later
+            // cherry-picked. The single parent must already be on main, and the
+            // complete original delta must still be present on the live target.
+            const [, parent, ...otherParents] = (await workspaceGit(proofRoot,
+                ['rev-list','--parents','-n','1',candidate.head])).split(' ');
+            if (parent && !otherParents.length && await integrationProof(proofRoot,candidate.head,target.commit,parent)==='exact-content')
+                return 'exact-content' as const;
+        }
         if (!policy.delivery?.github) return;
         const pr=await githubDelivery(policy.delivery.github,candidate.branch,policy.mainRef.slice('refs/heads/'.length),candidate.head).read();
         if (pr?.state==='MERGED' && pr.mergeCommit?.oid && await integrationProof(proofRoot,pr.mergeCommit.oid,target.commit)==='ancestor')

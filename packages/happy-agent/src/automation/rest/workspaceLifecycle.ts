@@ -854,24 +854,29 @@ export class WorkspaceLifecycle {
             if(this.read(w).discard) error('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
             this.ownership(w,false,false);
             if (w.execution.mode!=='worktree'||w.execution.candidate) error('WORKTREE_NOT_MANAGED');
-            if(w.execution.retireAfterIntegration)error('business_acceptance_required');
             if (w.admission?.choice==='deliver' && this.storedDelivery(w)?.receipt.phase!=='merged') error('WORKSPACE_DELIVERY_MERGE_UNCONFIRMED');
             if(automatic && (!this.policy.remote || !w.managedBy || w.cwd!==join(this.queue.directory,'worktrees',w.id)))
                 error('WORKSPACE_APPLY_DISABLED');
             return this.queue.transaction(state=>{
                 const current=this.snapshotFor(state,w.id,true).workspace;
-                const binding=this.binding(current), previous=readReclaimRequest(this.queue.directory,w.id,current.permanentReclaim?undefined:automatic?true:undefined);
+                const binding=this.binding(current);
+                const manual=readReclaimRequest(this.queue.directory,w.id,false);
+                const background=readReclaimRequest(this.queue.directory,w.id,true);
+                const previous=manual??background;
                 if (previous) {
                     if(previous.ownerID!==ownerID || previous.binding!==binding || previous.policy!==this.policyHash)
                         error('WORKSPACE_AUTHORIZATION_CHANGED');
-                    if(previous.progress.state==='attention' && (previous.progress.permanent || !automatic && !current.retirement && !readReclaimRequest(this.queue.directory,w.id,true))) {
-                        const background=!!readReclaimRequest(this.queue.directory,w.id,true);
-                        saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()},background);
+                    if (automatic && manual && !manual.progress.permanent) error('WORKSPACE_RECLAIM_REQUESTED');
+                    if (w.execution.retireAfterIntegration && (manual || previous.progress.permanent)) error('business_acceptance_required');
+                    if(previous.progress.state==='attention' && (previous.progress.permanent || !current.retirement)) {
+                        // Wake the original namespace. A legacy automatic intent
+                        // must never acquire the permissions of a manual archive.
+                        saveReclaimRequest(this.queue.directory,{...previous,nextAt:this.now()},!manual);
                     }
                     return previous.progress;
                 }
+                if (w.execution.retireAfterIntegration) error('business_acceptance_required');
                 if(current.retirement) error('WORKSPACE_RETIRED');
-                if(automatic && readReclaimRequest(this.queue.directory,w.id)) error('WORKSPACE_RECLAIM_REQUESTED');
                 const progress:WorkspaceReclaimProgress={operationID:hash(automatic?'automatic-archive:v1:'+w.id:'requested-reclaim:v1:'+binding),state:'waiting',permanent:w.permanentReclaim,updatedAt:this.now()};
                 if(automatic) rememberReclaimCreation(this.queue.directory,current);
                 saveReclaimRequest(this.queue.directory,{workspaceID:w.id,binding,projectID:w.projectID,ownerID,policy:this.policyHash,
