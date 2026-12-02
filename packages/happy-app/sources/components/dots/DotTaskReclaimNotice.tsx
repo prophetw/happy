@@ -10,9 +10,9 @@ import { t } from '@/text';
 import type { WorkspaceItem } from '@slopus/happy-wire';
 import { WorkspaceReclaimNotice } from './WorkspaceReclaimNotice';
 
-export function DotTaskReclaimNotice({ projectID, requestID, machineID, directory, released, state, reason, open }: {
+export function DotTaskReclaimNotice({ projectID, requestID, machineID, directory, released, state, reason, open, onReleased }: {
     projectID: string; requestID: string; machineID?: string; directory: string; released: boolean;
-    state?: string; reason?: string; open: () => void;
+    state?: string; reason?: string; open: () => void; onReleased: () => void;
 }) {
     const {credentials,isAuthenticated}=useAuth();
     const {theme}=useUnistyles();
@@ -48,6 +48,11 @@ export function DotTaskReclaimNotice({ projectID, requestID, machineID, director
     const matching=checked?.target===target && checked.client===client ? checked : undefined;
     const checking=matching?.attempt!==attempt;
     const item=matching?.item;
+    const confirmedRelease=item?.state==='retired' && item.delivery?.directory==='missing' && item.delivery.registration==='missing'
+        && (item.reclaimRequest?.state==='released' || item.lastOperation?.state==='removed' && !!item.lastOperation.retainedRef);
+    React.useEffect(()=>{
+        if(confirmedRelease && current()) onReleased();
+    },[confirmedRelease,current,onReleased]);
     const refresh=()=>setAttempt(value=>value+1);
     React.useEffect(()=>{
         const inProgress=item?.reclaimRequest && ['waiting','archiving','closing'].includes(item.reclaimRequest.state);

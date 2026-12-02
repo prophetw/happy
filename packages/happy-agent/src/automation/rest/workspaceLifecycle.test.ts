@@ -1181,6 +1181,35 @@ it('retries an original legacy automatic archive from the Owner without creating
     expect(readFileSync(shared,'utf8')).toBe('shared cache');
 });
 
+it('finishes the existing legacy archive with Owner patch proof for the current pinned target',async()=>{
+    const f=await fixture(),remote=join(f.root,'remote.git'),archive=join(f.root,'owner-archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);
+    await f.complete();f.save();
+    const head=git(f.w.cwd,'rev-parse','HEAD');
+    git(f.repo,'commit','--allow-empty','-qm','independent main commit');
+    git(f.repo,'cherry-pick',head);
+    writeFileSync(join(f.repo,'feature.txt'),'feature with a follow-up\n');
+    git(f.repo,'commit','-qam','follow-up');git(f.repo,'push','origin','main');
+    const manager=f.manager({remote:'origin',reclaimRemoteURL:remote});
+    const owner=f.manager({remote:'origin'});
+    const original=await manager.requestReclaim(f.w.id,'owner',true);
+    await manager.requestedReclaimDue(archive,'owner',true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id)?.progress).toMatchObject({reason:'WORKSPACE_NOT_IN_MAIN'});
+    await f.resolve(owner);
+    expect(manager.result(f.w.id).disposition?.proof).toBe('patch-equivalent');
+    git(f.repo,'commit','--allow-empty','-qm','target advanced');git(f.repo,'push','origin','main');
+    f.advance(120_000);
+    await manager.requestedReclaimDue(archive,'owner',true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id)?.progress).toMatchObject({operationID:original.operationID,state:'waiting'});
+    expect(existsSync(f.w.cwd)).toBe(true);
+    await owner.resolve(f.w.id,{operationID:'resolve-current',expectedRevision:1,head,kind:'integrated',source:'fixture:review'});
+    f.advance(120_000);
+    await manager.requestedReclaimDue(archive,'owner',true);
+    expect(readReclaimRequest(f.queue.directory,f.w.id)?.progress).toMatchObject({
+        operationID:original.operationID,state:'released',archive:{integrated:true,commit:head}});
+    expect(manager.result(f.w.id).operation).toMatchObject({id:original.operationID,state:'removed'});
+});
+
 async function permanentFixture(accepted = false) {
     const f = await fixture(accepted, true);
     const remote = join(f.root, 'remote.git');

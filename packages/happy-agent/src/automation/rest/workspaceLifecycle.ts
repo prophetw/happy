@@ -1011,6 +1011,22 @@ export class WorkspaceLifecycle {
                 privateDirectory(root,true);
                 const directory=join(root,id);
                 const store=new MetadataStore(directory,128*1024);
+                const proveArchiveTarget=async(head:string,branch:string)=>{
+                    const disposition=this.read(w).disposition;
+                    // The read/resolve job uses the configured policy, while the
+                    // background adds its pinned remote before rechecking it.
+                    const {reclaimRemoteURL,...configuredPolicy}=this.policy;
+                    if(disposition?.kind==='integrated' && disposition.proof==='patch-equivalent'
+                        && disposition.head===head && (disposition.policy===this.policyHash
+                            || reclaimRemoteURL && disposition.policy===fingerprint(configuredPolicy))
+                        && disposition.taskDigest===this.taskDigest(initial) && disposition.remoteCommit) {
+                        const target=await readReclaimTarget(this.policy);
+                        if(target.commit===disposition.remoteCommit
+                            && await this.git(w.root,['rev-parse','--verify',disposition.retainedRef],fd)===head)
+                            return {...target,head,proof:disposition.proof};
+                    }
+                    return proveReclaimTarget(this.policy,w.repository,directory,{head,branch,base:w.baseCommit!});
+                };
                 const preparedSchema=z.strictObject({work:z.string(),temporary:z.string().optional(),index:commit,gitDirectory:absolute,admin:z.string(),
                     head:commit,branch:z.string(),integrated:z.boolean(),proof:dispositionSchema.shape.proof,
                     mainCommit:commit, retainedRef:z.string(),indexRef:z.string(),tasks:digest, thread:z.string().max(128).optional(),
@@ -1032,8 +1048,8 @@ export class WorkspaceLifecycle {
                     const git=await this.inspectGit(w,false,undefined,true,true);
                     if(automatic&&git.dirty)error('WORKSPACE_UNSAVED_ARTIFACTS');
                     if(failedCreate&&git.head!==w.baseCommit)error('WORKSPACE_HEAD_CHANGED');
-                    let target:ReclaimTarget|undefined;
-                    try {target=await proveReclaimTarget(this.policy,w.repository,directory,{head:git.head,branch:git.branch,base:w.baseCommit!});}
+                    let target:Awaited<ReturnType<typeof proveArchiveTarget>>|undefined;
+                    try {target=await proveArchiveTarget(git.head,git.branch);}
                     catch(e) {
                         if(!(e instanceof ApiError)||e.code!=='WORKSPACE_NOT_IN_MAIN') throw e;
                         if (automatic && git.head!==w.baseCommit) {
@@ -1123,8 +1139,7 @@ export class WorkspaceLifecycle {
                 } else if (!w.retirement) error('WORKSPACE_RECOVERY_UNCONFIRMED');
                 if (original.integrated && wExists) {
                     const confirm=await readReclaimTarget(this.policy);
-                    if(confirm.commit!==original.mainCommit) await proveReclaimTarget(this.policy,w.repository,directory,
-                        {head:original.head,base:w.baseCommit!,branch:original.branch});
+                    if(confirm.commit!==original.mainCommit) await proveArchiveTarget(original.head,original.branch);
                 }
                 if(wExists&&!w.retirement&&!this.read(w).operations.some(op=>op.id===id)
                     && !lstatSync(checkout,{throwIfNoEntry:false})&&!lstatSync(temporaryPath,{throwIfNoEntry:false})

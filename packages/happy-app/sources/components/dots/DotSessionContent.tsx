@@ -147,6 +147,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     };
     const [releasedWorkspace, setReleasedWorkspace] = React.useState<{ scope:object; taskId:string }>();
     const selectedWorkspaceReleased=releasedWorkspace?.scope===memoryBinding && releasedWorkspace.taskId===selectedTask?.id;
+    const [ownerReleasedWorkspace,setOwnerReleasedWorkspace] = React.useState<{scope:object;taskId:string}>();
+    const ownerReleased=ownerReleasedWorkspace?.scope===memoryBinding && ownerReleasedWorkspace.taskId===selectedTask?.id;
+    const rememberOwnerRelease=React.useCallback(()=>{
+        if(selectedTask?.id) setOwnerReleasedWorkspace(previous=>previous?.scope===memoryBinding && previous.taskId===selectedTask.id
+            ? previous : {scope:memoryBinding,taskId:selectedTask.id});
+    },[memoryBinding,selectedTask?.id]);
     const selectedWorkId = React.useRef(selectedTask?.id);
     selectedWorkId.current = selectedTask?.id;
     const sessionMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
@@ -749,17 +755,17 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </>)}
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
-            {!selectedWorkspaceReleased && selectedTask.execution?.mode === 'worktree' &&
+            {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
             {active && own && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkspaceCloseout
-                key={JSON.stringify([server,sync.encryption.anonID,session.id,selectedTask.id])} task={selectedTask} account={JSON.stringify([server,sync.encryption.anonID])}
+                key={JSON.stringify([server,sync.encryption.anonID,session.id,selectedTask.id])} task={selectedTask} ownerReleased={ownerReleased} account={JSON.stringify([server,sync.encryption.anonID])}
                 current={()=>!!memoryIsCurrent() && selectedWorkId.current===selectedTask.id}
                 refresh={()=>selectedTask.workspaceCardTarget && selectedTask.sendRequestID
                     ? currentDots.current.actOnWork({operation:'refresh-closeout',dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id,sendRequestID:selectedTask.sendRequestID})
                     : data.selectWorkTask(selectedTask.id)} retryCreate={()=>currentDots.current.actOnWork({operation:'retry-create',dotId:metadata.dotId,
                     dotSessionId:session.id,taskId:selectedTask.id,createRequestID:selectedTask.createRequestID!})} />}
-            {['failed','completed','canceled'].includes(selectedTask.status) && (selectedTask.status==='failed' || selectedTask.execution?.mode==='worktree') && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
+            {!ownerReleased && ['failed','completed','canceled'].includes(selectedTask.status) && (selectedTask.status==='failed' || selectedTask.execution?.mode==='worktree') && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
                 key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId}
                 accountScope={JSON.stringify([server,sync.encryption.anonID])} dismissed={!!selectedTask.dismissedAt}
                 binding={{workspaceId:metadata.workspaceId,dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id}}
@@ -773,6 +779,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 && !selectedTask.execution.closeoutHeld && (selectedTask.execution.closeoutChoice!=='keep' || !!selectedTask.execution.admissionPolicy)
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
+                    onReleased={rememberOwnerRelease}
                     released={!!selectedTask.execution.reclaimOperationID && selectedTask.execution.reclaimState==='released'}
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}

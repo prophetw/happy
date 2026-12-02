@@ -144,7 +144,7 @@ const app=(!backgroundTest&&!oneClick&&f?.app)||createWorkspaceOwnerApi({
         } catch(error) { return {ok:false,error:{code:error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED'}}; }
     },
 });
-app.get('/',async(_req,reply)=>reply.type('text/html').send('<!doctype html><html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dots workspaces · isolated fixture</title><style>html,body,#root{margin:0;min-height:100%;font-family:system-ui}body{background:#fff}</style><div id="root"></div><script src="/fixture.js"></script></html>'));
+app.get('/',async(_req,reply)=>reply.type('text/html').send('<!doctype html><html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>Dots workspaces · isolated fixture</title><style>html,body,#root{margin:0;min-height:100%;font-family:system-ui}body{background:#fff}</style><div id="root"></div><script src="/fixture.js"></script></html>'));
 app.get('/fixture.js',async(_req,reply)=>reply.type('application/javascript').send(readFileSync(join(assets,'fixture.js'))));
 await app.listen({host:'127.0.0.1',port:20082});
 process.send?.({ready:true,...fixtureData,pid:process.pid});

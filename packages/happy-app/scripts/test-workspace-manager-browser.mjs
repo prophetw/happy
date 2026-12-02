@@ -216,6 +216,9 @@ try {
         execFileSync('git',['clone','--quiet',receipt.source.repository,clean],{stdio:'pipe'});
         execFileSync('git',['-C',clean,'checkout','--quiet',receipt.source.commit],{stdio:'pipe'});
         assert.equal(readFileSync(join(clean,'base.txt'),'utf8'),'synthetic code\n');
+        await page.goto(new URL('/?task='+encodeURIComponent(cwd),page.url()).href);
+        await page.locator('[data-testid="fixture-task"][data-owner-released="true"]').waitFor();
+        await page.getByText(receipt.operationID,{exact:false}).waitFor();
         assert.equal(evidence.payloads.length,1);
         evidence.reclamation={operationID:receipt.operationID,registrationAbsent:true,reproductionTested:true,servicePIDs:[ready.pid,resumed.pid]};
         evidence.scenarios.push('one browser click, close and restart, cooperative exit, original receipt, real Git and temporary directory removed, clean clone reruns the source check');

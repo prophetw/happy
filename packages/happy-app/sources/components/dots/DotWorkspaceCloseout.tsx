@@ -39,8 +39,8 @@ const reasons:Record<string,string>={
 };
 function message(code:string) { return reasons[code] ?? code; }
 
-export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh}:{
-    task:TestloopDotWork;account:string;current:()=>boolean;retryCreate:()=>Promise<unknown>;refresh:()=>Promise<unknown>;
+export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh,ownerReleased=false}:{
+    task:TestloopDotWork;account:string;current:()=>boolean;retryCreate:()=>Promise<unknown>;refresh:()=>Promise<unknown>;ownerReleased?:boolean;
 }) {
     const {theme:{colors}}=useUnistyles();
     const scope=task.workspaceCreation, target=task.workspaceCardTarget, execution=task.execution;
@@ -112,7 +112,7 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh}:
         await retryCreate();
         return '执行机已保存创建并保留，正在核对原请求。';
     };
-    const released=!!(execution?.reclaimState==='released' && execution.reclaimOperationID);
+    const released=ownerReleased || !!(execution?.reclaimState==='released' && execution.reclaimOperationID);
     const confirmed=execution?.deliveryOperationID && ['merged','released'].includes(execution.deliveryPhase??'') && execution.mergedTarget;
     const registration=uncreated || !!target && !execution?.admissionPolicy;
     const missing=[!scope && '目标机器、项目或原 grant',!task.createRequestID && '原创建请求',
