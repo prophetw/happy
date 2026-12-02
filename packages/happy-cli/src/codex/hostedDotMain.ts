@@ -5,7 +5,7 @@ import { createHostedAdmission } from './hostedDotAdmission';
 import { hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
 import { HostedTaskInbox } from './hostedTaskInbox';
 import { HostedOutputDelivery } from './hostedOutputDelivery';
-import { HOSTED_MODEL_RETRY_BUDGET_MS, hostedRetryFailure, hostedRetryTraceFilter, readHostedModelTrace } from './hostedModelRetry';
+import { hostedRetryTraceFilter, readHostedModelTrace, type HostedModelRetryReason } from './hostedModelRetry';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 /** Headless Happy host: one Relay consumer, native thread, and durable delivery journal. */
@@ -221,21 +221,35 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (process.env.HAPPY_HOSTED_RETRY_TRACE === '1')
             console.error('[HostedDotRetry]', JSON.stringify({ event, at: Date.now(), seq: row.seq, turnId: row.turnId, ...details }));
     };
+    type ActiveRetry = {
+        reason: HostedModelRetryReason;
+        attempt?: number;
+        maxAttempts?: number;
+        delayMs?: number;
+        retryAt?: number;
+        timer?: ReturnType<typeof setTimeout>;
+    };
     let runningInput: HostedInput | undefined;
     let startedTurnId: string | undefined;
-    let stoppedTurnId = state.inputs.filter(row => row.error === hostedRetryFailure.code).at(-1)?.turnId;
-    let retryWait: { start: number; delay: number; timer: ReturnType<typeof setTimeout> } | undefined;
-    let retrySpent = 0, modelStatus = 0;
+    let retryWait: ActiveRetry | undefined;
+    let modelStatus = 0;
     let publishStatus = false, statusPending = false, sentStatus: string | undefined;
     let statusTimer: ReturnType<typeof setTimeout> | undefined;
-    let rateLimited = false;
     const refreshInputStatus = (after = 0) => {
         if (!publishStatus || stop || statusPending || statusTimer) return;
         statusTimer = setTimeout(async () => {
             statusTimer = undefined;
             if (stop || !publishStatus) return;
+            const retry = retryWait ? {
+                reason: retryWait.reason,
+                ...(retryWait.attempt !== undefined ? { attempt: retryWait.attempt } : {}),
+                ...(retryWait.maxAttempts !== undefined ? { maxAttempts: retryWait.maxAttempts } : {}),
+                ...(retryWait.delayMs !== undefined ? { delayMs: retryWait.delayMs } : {}),
+                ...(retryWait.retryAt !== undefined ? { retryAt: retryWait.retryAt } : {}),
+            } : null;
             const snapshot: NonNullable<AgentState['hostedInputStatus']> = {
-                queued: [], started: [], busy: startedTurnId !== undefined, retrying: Boolean(retryWait), rateLimited,
+                queued: [], started: [], busy: startedTurnId !== undefined, retrying: Boolean(retryWait),
+                rateLimited: retryWait?.reason === 'rate_limit', retry,
             };
             for (const row of state.inputs) {
                 if (row.origin === 'task-result') continue;
@@ -255,53 +269,70 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     };
     const endRetryWait = () => {
         if (!retryWait) return;
-        retrySpent += Math.min(performance.now() - retryWait.start, retryWait.delay);
-        clearTimeout(retryWait.timer);
+        if (retryWait.timer) clearTimeout(retryWait.timer);
         retryWait = undefined;
         refreshInputStatus();
     };
-    const beginRetryWait = (row: HostedInput, delayMs: number) => {
-        endRetryWait();
-        const remaining = Math.max(0, HOSTED_MODEL_RETRY_BUDGET_MS - retrySpent);
-        const timer = setTimeout(() => {
-            endRetryWait();
-            if (delayMs < remaining || stop || runningInput !== row || row.status !== 'accepted') return;
-            // Commit the reason before interrupting so recovery can recognize
-            // the same cancellation after a lost transport or producer restart.
-            try {
-                row.error = hostedRetryFailure.code;
-                addOutput(state, inputRejection(row, hostedRetryFailure.reason));
-                persist();
-                traceRetry(row, 'budget-exhausted');
-                // The interrupt is targeted to the currently bound native turn.
-                // Only a native terminal notification or reconciliation frees it.
-                void client!.interruptTurn({ timeoutMs: 3000 });
-            } catch { /* persist fail-stops the producer. */ }
-        }, Math.min(delayMs, remaining));
-        retryWait = { start: performance.now(), delay: delayMs, timer };
+    const beginRetryWait = (
+        row: HostedInput,
+        update: { reason?: HostedModelRetryReason; attempt?: number; maxAttempts?: number; delayMs?: number },
+    ) => {
+        if (stop || runningInput !== row || row.status !== 'accepted') return;
+        const previous = retryWait;
+        const explicitReason = update.reason && update.reason !== 'connection' ? update.reason : undefined;
+        const previousSpecific = previous?.reason && previous.reason !== 'connection' ? previous.reason : undefined;
+        const reason: HostedModelRetryReason = explicitReason
+            ?? (modelStatus === 429 ? 'rate_limit' : previousSpecific ?? update.reason ?? 'connection');
+        const hasDelay = typeof update.delayMs === 'number' && Number.isFinite(update.delayMs) && update.delayMs >= 0;
+        const delayMs = hasDelay ? update.delayMs : previous?.delayMs;
+        const retryAt = hasDelay
+            ? (update.delayMs! > 0 ? Date.now() + update.delayMs! : undefined)
+            : previous?.retryAt;
+        let timer = previous?.timer;
+        if (hasDelay) {
+            if (timer) clearTimeout(timer);
+            const nextTimer = setTimeout(() => {
+                if (retryWait?.timer === nextTimer) endRetryWait();
+            }, Math.min(update.delayMs!, 2_147_483_647));
+            timer = nextTimer;
+        }
+        retryWait = {
+            reason,
+            attempt: update.attempt ?? previous?.attempt,
+            maxAttempts: update.maxAttempts ?? previous?.maxAttempts,
+            delayMs,
+            retryAt,
+            timer,
+        };
         refreshInputStatus();
     };
     const observeModelRetry = (line: string) => {
         const row = runningInput;
-        if (!row || row.origin === 'task-result' || row.status !== 'accepted' || row.error === hostedRetryFailure.code) return;
+        if (!row || row.status !== 'accepted') return;
         const observation = readHostedModelTrace(line);
         if (!observation || observation.turnId !== row.turnId) return;
         if (observation.kind === 'ready') { modelStatus = 0; endRetryWait(); return; }
-        if (observation.kind === 'failure') { modelStatus = observation.status; return; }
-        if (observation.kind === 'backoff') {
-            const { delayMs } = observation;
-            if (modelStatus === 429 && delayMs > 0) {
-                state.modelRetryNotBefore = Math.max(state.modelRetryNotBefore ?? 0, Date.now() + delayMs + 1);
-                rateLimited = true;
-                persist();
+        if (observation.kind === 'failure') {
+            modelStatus = observation.status;
+            if (observation.status === 429 && retryWait && retryWait.reason === 'connection') {
+                retryWait.reason = 'rate_limit';
+                refreshInputStatus();
             }
-            traceRetry(row, 'retry', { delayMs, status: modelStatus });
-            beginRetryWait(row, delayMs);
+            return;
+        }
+        if (observation.kind === 'retry_info') {
+            if (observation.reason === 'rate_limit') modelStatus = 429;
+            traceRetry(row, 'retry', {
+                reason: observation.reason, attempt: observation.attempt,
+                maxAttempts: observation.maxAttempts, delayMs: observation.delayMs,
+            });
+            beginRetryWait(row, observation);
+        } else if (observation.kind === 'backoff') {
+            traceRetry(row, 'retry', { delayMs: observation.delayMs, attempt: observation.attempt, status: modelStatus });
+            beginRetryWait(row, { delayMs: observation.delayMs, attempt: observation.attempt });
         } else {
             traceRetry(row, 'http-fallback');
-            // Codex can wait for server advice before announcing the transport
-            // change over JSON-RPC. The native trace precedes that wait.
-            beginRetryWait(row, Infinity);
+            beginRetryWait(row, { reason: 'http_fallback' });
         }
     };
     const rejectInput = (row: HostedInput, failure: InputFailure) => {
@@ -311,17 +342,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     };
     const finishInput = (row: HostedInput, terminal: TerminalTurn) => {
         row.status = terminal.status;
-        const failure = row.error === hostedRetryFailure.code && terminal.status !== 'completed'
-            ? hostedRetryFailure : terminal.failure;
-        if (failure) {
-            row.error = failure.code;
-            addOutput(state, inputRejection(row, failure.reason));
-            if (failure === hostedRetryFailure) stoppedTurnId = row.turnId;
+        if (terminal.failure) {
+            row.error = terminal.failure.code;
+            addOutput(state, inputRejection(row, terminal.failure.reason));
         } else delete row.error;
-        if (row === runningInput || failure === hostedRetryFailure) {
-            traceRetry(row, 'terminal', { status: terminal.status, reason: failure?.code });
-        }
         if (row === runningInput) {
+            traceRetry(row, 'terminal', { status: terminal.status, reason: terminal.failure?.code });
+            modelStatus = 0;
             endRetryWait();
             runningInput = undefined;
             startedTurnId = undefined;
@@ -330,7 +357,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     };
     const markUnconfirmed = (row: HostedInput, code: string, showNotice = true) => {
         row.status = 'unknown';
-        if (row.error !== hostedRetryFailure.code) row.error = code;
+        row.error = code;
         state.status = 'blocked';
         if (state.error !== 'hosted_input_journal_full') state.error = code;
         if (showNotice) {
@@ -523,9 +550,16 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             // cannot affect the currently bound turn.
             if (typeof event.turn_id === 'string' && runningInput?.turnId && event.turn_id !== runningInput.turnId
                 && (!event.thread_id || event.thread_id === state.threadId)) return;
-            if (event.turn_id && event.turn_id === stoppedTurnId
-                && event.type !== 'task_complete' && event.type !== 'turn_aborted') return;
-            try { if (!(event.type === 'turn_aborted' && event.status === 'failed') && publish(event)) persist(); } catch { eventError = true; state.status = 'blocked'; state.error = 'hosted_event_persistence_failed'; persist(); }
+            try {
+                if (!(event.type === 'turn_aborted' && event.status === 'failed') && publish(event)) {
+                    persist();
+                    if (runningInput && event.type !== 'task_started' && event.type !== 'task_complete'
+                        && event.type !== 'turn_aborted' && (!event.turn_id || event.turn_id === runningInput.turnId)) {
+                        modelStatus = 0;
+                        endRetryWait();
+                    }
+                }
+            } catch { eventError = true; state.status = 'blocked'; state.error = 'hosted_event_persistence_failed'; persist(); }
             if (event.type === 'turn_aborted' && event.status === 'failed') {
                 transportLost = true;
                 for (const row of state.inputs.filter(r => ['dispatching', 'accepted'].includes(r.status))) {
@@ -534,7 +568,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 persist();
             } else if (event.type === 'turn_aborted') {
                 const interrupted = state.inputs.filter(r => r.status === 'accepted'
-                    && r.error !== hostedRetryFailure.code && (event.turn_id === undefined || event.turn_id === r.turnId));
+                    && (event.turn_id === undefined || event.turn_id === r.turnId));
                 for (const row of interrupted) {
                     const terminal = { status: 'interrupted' } as const;
                     finishInput(row, terminal);
@@ -601,7 +635,6 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         await session.waitForConnection(); await metadata();
         if (state.status !== 'blocked') { state.status = 'ready'; state.error = null; } persist();
         publishStatus = true;
-        rateLimited = Date.now() < (state.modelRetryNotBefore ?? 0);
         refreshInputStatus();
         session.keepAlive(false, 'remote'); heartbeat = setInterval(() => session?.keepAlive(Boolean(active), 'remote'), HEARTBEAT_MS);
         delivery = new HostedOutputDelivery(state.outputs, rows => session!.sendSessionProtocolMessagesVerified(rows), persistAcknowledgements);
@@ -743,9 +776,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 if (deferredNativeRecovery && state.error !== 'hosted_pending_delivery_queue_full' && !stop && !signal?.aborted) {
                     await recoverNativeThread(); deferredNativeRecovery = false; await metadata();
                 }
-                const waitingForProvider = Date.now() < (state.modelRetryNotBefore ?? 0);
-                if (waitingForProvider !== rateLimited) { rateLimited = waitingForProvider; refreshInputStatus(); }
-                if (active && runningInput?.error !== hostedRetryFailure.code && state.status !== 'blocked' && admission.permits(true)) {
+                if (active && state.status !== 'blocked' && admission.permits(true)) {
                     const row = state.inputs.find(r => r.status === 'queued' && r.delivery === 'steer');
                     const running = state.inputs.find(r => r.status === 'accepted');
                     if (row && running?.turnId) {
@@ -766,7 +797,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         refreshInputStatus();
                     }
                 }
-                if (!active && !waitingForProvider && state.status !== 'blocked' && admission.permits(false)) {
+                if (!active && state.status !== 'blocked' && admission.permits(false)) {
                     const row = state.inputs.find(r => r.status === 'queued' && (r.origin ?? 'user') === 'user') ?? state.inputs.find(r => r.status === 'queued');
                     if (row) {
                         // A binding RPC can publish while flush() awaits Relay delivery.
@@ -787,7 +818,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         terminalTurns.clear();
                         row.beforeTurns = state.inputs.filter(r => r.epoch === state.epoch).flatMap(r => r.turnId ? [r.turnId] : []);
                         row.status = 'dispatching'; state.status = 'running'; persist();
-                        runningInput = row; retrySpent = 0; modelStatus = 0;
+                        runningInput = row; modelStatus = 0;
                         refreshInputStatus();
                         active = client.sendTurnAndWait(row.text, { model: settings.model, effort: settings.effort, sandbox: 'read-only', approvalPolicy: 'never',
                             ...(instruction === undefined ? {} : { developerInstructions: instructionsFor(instruction) }),
@@ -814,6 +845,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                             } else if (['dispatching', 'accepted'].includes(row.status)) markUnconfirmed(row, 'hosted_input_unconfirmed');
                         })
                             .finally(() => {
+                                modelStatus = 0;
                                 endRetryWait();
                                 runningInput = undefined;
                                 startedTurnId = undefined;

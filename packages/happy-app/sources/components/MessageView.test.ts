@@ -14,16 +14,24 @@ vi.mock('react-native', async () => {
         Platform: { OS: 'ios', select: (values: any) => values.ios ?? values.default },
     };
 });
-vi.mock('react-native-unistyles', () => ({
-    useUnistyles: () => ({ theme: { dark: false, colors: { text: '#000', textSecondary: 'secondary' } } }),
-    StyleSheet: { create: (factory: (theme: any) => unknown) => factory({ colors: { input: {}, textSecondary: 'secondary' } }) },
-}));
+vi.mock('react-native-unistyles', () => {
+    const errorBox = { background: '#FFF0F0', border: '#FF3B30', text: '#FF3B30' };
+    return {
+        useUnistyles: () => ({ theme: { dark: false, colors: { text: '#000', textSecondary: 'secondary', box: { error: errorBox } } } }),
+        StyleSheet: { create: (factory: (theme: any) => unknown) => factory({ colors: { input: {}, textSecondary: 'secondary', box: { error: errorBox } } }) },
+    };
+});
 vi.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
 vi.mock('expo-clipboard', () => ({ setStringAsync: vi.fn() }));
 vi.mock('@/text', () => ({ t: (key: string) => key }));
 vi.mock('@/sync/sync', () => ({ sync: { sendMessage: vi.fn(async () => true) } }));
 vi.mock('@/modal', () => ({ Modal: { alert: vi.fn() } }));
-vi.mock('@/sync/storage', () => ({ useSetting: () => 'default', storage: { getState: () => ({ sessions: {} }) } }));
+const storageState = vi.hoisted(() => ({ sessions: {} as Record<string, any> }));
+vi.mock('@/sync/storage', () => {
+    const storage = ((selector: (state: any) => unknown) => selector(storageState)) as any;
+    storage.getState = () => storageState;
+    return { useSetting: () => 'default', storage };
+});
 vi.mock('@/utils/userMessageBubbleColor', () => ({ resolveUserMessageBubbleColor: () => ({}) }));
 vi.mock('@/utils/messageTimestamp', () => ({
     formatMessageTimestamp: vi.fn(() => 'message.timestamp'),
@@ -68,6 +76,7 @@ function labels(renderer: ReturnType<typeof create>) {
 }
 
 afterEach(() => {
+    storageState.sessions = {};
     act(() => renderers.splice(0).forEach((renderer) => renderer.unmount()));
     vi.useRealTimers();
     vi.mocked(sync.sendMessage).mockReset();
@@ -143,6 +152,63 @@ describe('user message frame', () => {
         const renderer = render(base);
         const all = renderer.root.findAllByType('Text').map((node: any) => node.props.children);
         expect(all).toContain('message.timestamp');
+    });
+
+    it('renders hosted retry status as a prominent red alert badge on native and web platforms', () => {
+        vi.useFakeTimers();
+        const now = 1_700_000_000_000;
+        vi.setSystemTime(now);
+        storageState.sessions.session = {
+            active: true,
+            agentState: {
+                hostedInputStatus: {
+                    started: ['srv-1'],
+                    queued: ['srv-2'],
+                    busy: true,
+                    retrying: true,
+                    rateLimited: true,
+                    retry: { reason: 'rate_limit', attempt: 1, maxAttempts: 5, delayMs: 25_000, retryAt: now + 25_000 },
+                },
+            },
+        };
+
+        const startedRenderer = render({ ...base, id: 'm1', serverId: 'srv-1', pending: false });
+        const startedStatus = startedRenderer.root.findByProps({ testID: 'hosted-input-status' });
+        expect(startedStatus.props.accessibilityRole).toBe('alert');
+        expect(startedStatus.props.numberOfLines).toBe(2);
+        expect(startedStatus.props.children).toContain('message.hostedRetryingRateLimit');
+        expect(startedStatus.props.children).toContain('message.hostedRetryAttempt');
+        expect(startedStatus.props.children).toContain('message.hostedRetryIn');
+        expect(startedStatus.props.style).toContainEqual(expect.objectContaining({ color: '#FF3B30', fontSize: 13 }));
+        expect(startedStatus.parent.props.style).toMatchObject({ backgroundColor: '#FFF0F0', borderColor: '#FF3B30', borderWidth: 1 });
+
+        const queuedRenderer = render({ ...base, id: 'm2', serverId: 'srv-2', pending: false });
+        const queuedStatus = queuedRenderer.root.findByProps({ testID: 'hosted-input-status' });
+        expect(queuedStatus.props.accessibilityRole).toBe('alert');
+        expect(queuedStatus.props.children).toContain('message.hostedWaitingForTurn · message.hostedRetryingRateLimit');
+        expect(queuedStatus.parent.props.style).toMatchObject({ backgroundColor: '#FFF0F0', borderColor: '#FF3B30', borderWidth: 1 });
+    });
+
+    it('renders non-retry hosted status without red alert styling', () => {
+        storageState.sessions.session = {
+            active: true,
+            agentState: {
+                hostedInputStatus: {
+                    started: ['srv-1'],
+                    queued: ['srv-2'],
+                    busy: true,
+                    retrying: false,
+                    rateLimited: false,
+                    retry: null,
+                },
+            },
+        };
+        const renderer = render({ ...base, id: 'm2', serverId: 'srv-2', pending: false });
+        const status = renderer.root.findByProps({ testID: 'hosted-input-status' });
+        expect(status.props.accessibilityRole).toBeUndefined();
+        expect(status.props.numberOfLines).toBe(1);
+        expect(status.props.children).toBe('message.hostedWaitingForTurn');
+        expect(status.parent.props.style).toBeUndefined();
     });
 });
 

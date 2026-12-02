@@ -37,9 +37,6 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
     sendSessionProtocolMessageVerified = async (envelope: unknown, localId: string) => { await h.flush(); h.sent.push({ localId, envelope }); };
     sendSessionProtocolMessagesVerified = async (rows: any[]) => { await h.flush(); h.sent.push(...rows); return rows.map(row => row.localId); };
 } }));
-vi.mock('./hostedModelRetry', async original => ({
-    ...await original<typeof import('./hostedModelRetry')>(), HOSTED_MODEL_RETRY_BUDGET_MS: 500,
-}));
 import { runHostedDot } from './hostedDotMain';
 import { CodexRpcError } from './codexAppServerClient';
 import { readHostedAdmission, requestHostedAdmission } from './hostedDotAdmission';
@@ -86,7 +83,7 @@ const emit = (method: string, params: any) => {
     });
 };
 beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
-it('accumulates model backoff across recovery, keeps queue disposition, and waits for the exact terminal turn', async () => {
+it('lets Codex retry indefinitely without forced interruption, publishes structured retry details, and clears on recovery', async () => {
     h.stateUpdates = [];
     let finishFirst!: () => void;
     const firstDone = new Promise<void>(resolve => { finishFirst = resolve; });
@@ -95,73 +92,133 @@ it('accumulates model backoff across recovery, keeps queue disposition, and wait
         if (text === 'first') await firstDone;
         else emit('turn/completed', { turn: { id: text, status: 'completed' } });
     });
-    const target = (turnId: string, fields: object) => h.options.onStderrLine(JSON.stringify({
-        target: 'codex_otel.trace_safe', fields, spans: [{ name: 'run_sampling_request', turn_id: turnId }],
+    const emitTrace = (turnId: string, targetName: string, fields: object, extraSpans: object[] = []) => h.options.onStderrLine(JSON.stringify({
+        target: targetName, fields, spans: [{ name: 'run_sampling_request', turn_id: turnId }, ...extraSpans],
     }));
-    const retry = (turnId: string, delayMs: number) => target(turnId, { 'event.name': 'codex.retry', 'retry.delay_ms': delayMs });
+    const retryBackoff = (turnId: string, delayMs: number, attempt?: number) => emitTrace(turnId, 'codex_otel.trace_safe', {
+        'event.name': 'codex.retry', 'retry.delay_ms': delayMs, ...(attempt === undefined ? {} : { 'retry.attempt': attempt }),
+    });
+    const retryWarn = (turnId: string, fields: object) => emitTrace(turnId, 'codex_core::responses_retry', fields, [
+        { name: 'handle_response_stream_error', request: 'Sampling' },
+    ]);
     const latest = () => h.stateUpdates.at(-1)?.hostedInputStatus;
     const f = fixture();
     try {
         await vi.waitFor(() => expect(f.state().status).toBe('ready'));
         h.rows.push(row(1, 'first'), row(2, 'second'), row(3, 'third'));
-        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: ['2', '3'], started: ['1'], busy: true, retrying: false }));
-        retry('first', 300);
-        await vi.waitFor(() => expect(latest().retrying).toBe(true));
-        await vi.waitFor(() => expect(latest().retrying).toBe(false));
-        target('first', { 'event.name': 'codex.api_request', endpoint: '/responses', 'http.response.status_code': 200 });
-        emit('item/started', { turnId: 'first', item: { type: 'mcpToolCall' } });
-        await new Promise(resolve => setTimeout(resolve, 550));
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: ['2', '3'], started: ['1'], busy: true, retrying: false, rateLimited: false, retry: null }));
+        retryWarn('first', {
+            message: 'stream disconnected - retrying sampling request (1/5 in 264.999s)...',
+            retries: 1, max_retries: 5, sampling_error: 'exceeded retry limit, last status: 429 Too Many Requests',
+        });
+        retryBackoff('first', 264999, 1);
+        await vi.waitFor(() => expect(latest()).toMatchObject({
+            queued: ['2', '3'], started: ['1'], busy: true, retrying: true, rateLimited: true,
+            retry: { reason: 'rate_limit', attempt: 1, maxAttempts: 5, delayMs: 264999 },
+        }));
+        expect(latest().retry.retryAt).toBeGreaterThan(Date.now());
+        await new Promise(resolve => setTimeout(resolve, 100));
         expect(h.interrupt).not.toHaveBeenCalled();
-        expect(latest()).toMatchObject({ queued: ['2', '3'], started: ['1'], retrying: false });
-        emit('item/completed', { turnId: 'first', item: { type: 'mcpToolCall' } });
-        retry('first', 300);
-        await vi.waitFor(() => expect(h.interrupt).toHaveBeenCalledTimes(1));
-        expect(f.state().inputs[0]).toMatchObject({ status: 'accepted', error: 'hosted_model_retry_budget_exhausted' });
-        emit('turn/completed', { turn: { id: 'stale', status: 'interrupted' } });
-        expect(h.send).toHaveBeenCalledTimes(1);
-        emit('turn/completed', { turn: { id: 'first', status: 'interrupted' } });
+        expect(f.state().inputs[0]).toMatchObject({ status: 'accepted' });
+        emitTrace('first', 'codex_otel.trace_safe', { 'event.name': 'codex.api_request', endpoint: '/responses', 'http.response.status_code': 200 });
+        await vi.waitFor(() => expect(latest()).toMatchObject({ retrying: false, rateLimited: false, retry: null }));
+
+        // A second retry clears automatically when model text progress arrives.
+        retryWarn('first', {
+            message: 'stream disconnected - retrying sampling request (2/5 in 120s)...',
+            retries: 2, max_retries: 5, sampling_error: 'Selected model is at capacity. Please try a different model.',
+        });
+        await vi.waitFor(() => expect(latest()).toMatchObject({
+            retrying: true, rateLimited: false,
+            retry: { reason: 'capacity', attempt: 2, maxAttempts: 5, delayMs: 120000 },
+        }));
+        h.event({ type: 'agent_message', turn_id: 'first', message: 'resumed reply' });
+        await vi.waitFor(() => expect(latest()).toMatchObject({ retrying: false, retry: null }));
+
+        emit('turn/completed', { turn: { id: 'first', status: 'completed' } });
         finishFirst();
-        h.event({ type: 'agent_message', turn_id: 'first', message: 'late native output' });
-        retry('first', 10000);
-        await vi.waitFor(() => expect(f.state().inputs.map((input: HostedState['inputs'][number]) => input.status)).toEqual(['interrupted', 'completed', 'completed']));
+        await vi.waitFor(() => expect(f.state().inputs.map((input: HostedState['inputs'][number]) => input.status)).toEqual(['completed', 'completed', 'completed']));
+        expect(h.interrupt).not.toHaveBeenCalled();
         expect(h.send.mock.calls.map(([text]) => text)).toEqual(['first', 'second', 'third']);
-        expect(f.state().outputs.filter((output: HostedState['outputs'][number]) => output.localId === 'hosted:0:input-rejected:1')).toHaveLength(1);
-        expect(JSON.stringify(f.state().outputs)).not.toContain('late native output');
-        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: [], started: [], retrying: false }));
+        expect(JSON.stringify(f.state())).not.toContain('hosted_model_retry_budget_exhausted');
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: [], started: [], busy: false, retrying: false, retry: null }));
     } finally { finishFirst(); await f.stop(); }
 }, 15_000);
 
-it('recovers a budget interruption by its native turn and keeps the provider deadline across startup', async () => {
+it('merges backoff before retry_info, observes http-fallback and task-result retries, handles native failure, and loads legacy retry journals', async () => {
     h.history = [{ id: 'old-turn', status: 'interrupted', items: [] }];
+    h.stateUpdates = [];
+    let finishSecond!: () => void;
+    const secondDone = new Promise<void>(resolve => { finishSecond = resolve; });
     h.send.mockImplementation(async (text: string) => {
         emit('turn/started', { turn: { id: text } });
-        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+        if (text === 'second-turn') await secondDone;
+        else emit('turn/completed', { turn: { id: text, status: 'completed' } });
     });
-    const notBefore = Date.now() + 1100;
-    let startedAt = 0;
-    h.send.mockImplementationOnce(async () => {
-        startedAt = Date.now();
-        emit('turn/started', { turn: { id: 'new-turn' } });
-        emit('turn/completed', { turn: { id: 'new-turn', status: 'completed' } });
-    });
+    const latest = () => h.stateUpdates.at(-1)?.hostedInputStatus;
+    const emitTrace = (turnId: string, targetName: string, fields: object, extraSpans: object[] = []) => h.options.onStderrLine(JSON.stringify({
+        target: targetName, fields, spans: [{ name: 'run_sampling_request', turn_id: turnId }, ...extraSpans],
+    }));
     const f = fixture(false, false, state => {
         state.threadId = 'native-thread';
         state.afterSeq = 2;
-        state.modelRetryNotBefore = notBefore;
+        state.modelRetryNotBefore = Date.now() + 60_000;
         state.inputs = [
             { id: 'old', seq: 1, epoch: 0, delivery: 'queue', text: 'original', status: 'accepted',
                 turnId: 'old-turn', beforeTurns: [], error: 'hosted_model_retry_budget_exhausted' },
-            { id: 'new', seq: 2, epoch: 0, delivery: 'queue', text: 'queued', status: 'queued' },
+            { id: 'new', seq: 2, epoch: 0, delivery: 'queue', text: 'queued-after-legacy', status: 'queued' },
         ];
     });
     try {
-        await vi.waitFor(() => expect(f.state().inputs[0]).toMatchObject({ status: 'interrupted', error: 'hosted_model_retry_budget_exhausted' }));
-        expect(h.send).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(f.state().inputs[0].status).toBe('interrupted'));
+        // Must not wait 60s for legacy modelRetryNotBefore.
         await vi.waitFor(() => expect(f.state().inputs[1].status).toBe('completed'), { timeout: 3000 });
-        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['queued']);
-        expect(startedAt).toBeGreaterThanOrEqual(notBefore);
-    } finally { await f.stop(); }
-});
+
+        h.rows.push(row(3, 'second-turn'), row(4, 'third-turn'));
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: ['4'], started: ['3'], busy: true, retrying: false }));
+
+        // Backoff arrives before retry_info, then http-fallback updates the reason.
+        emitTrace('second-turn', 'codex_otel.trace_safe', { 'event.name': 'codex.retry', 'retry.delay_ms': 4000, 'retry.attempt': 1 });
+        await vi.waitFor(() => expect(latest()).toMatchObject({ retrying: true, retry: { reason: 'connection', attempt: 1, delayMs: 4000 } }));
+        emitTrace('second-turn', 'codex_core::responses_retry', {
+            message: 'stream disconnected - retrying sampling request (1/5 in 4s)...',
+            retries: 1, max_retries: 5, sampling_error: 'Selected model is at capacity. Please try a different model.',
+        });
+        await vi.waitFor(() => expect(latest()).toMatchObject({ retrying: true, retry: { reason: 'capacity', attempt: 1, maxAttempts: 5, delayMs: 4000 } }));
+        emitTrace('second-turn', 'codex_core::client', { message: 'falling back to HTTP' }, [{ name: 'handle_response_stream_error' }]);
+        await vi.waitFor(() => expect(latest()).toMatchObject({ retrying: true, retry: { reason: 'http_fallback', attempt: 1, maxAttempts: 5, delayMs: 4000 } }));
+
+        // Codex itself terminates the turn as failed; hosted Dot records native failure and drains queue.
+        emit('turn/completed', { turn: { id: 'second-turn', status: 'failed', error: { message: 'upstream failed' } } });
+        finishSecond();
+        await vi.waitFor(() => expect(f.state().inputs.slice(2).map((input: HostedState['inputs'][number]) => input.status)).toEqual(['failed', 'completed']));
+        expect(f.state().inputs[2].error).toBe('hosted_model_failed');
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: [], started: [], busy: false, retrying: false, retry: null }));
+
+        // Task-result turns also report retry state when a user message is queued behind them.
+        let finishTask!: () => void;
+        const taskDone = new Promise<void>(resolve => { finishTask = resolve; });
+        h.send.mockImplementationOnce(async () => {
+            emit('turn/started', { turn: { id: 'task-turn' } });
+            await taskDone;
+        });
+        f.event('a');
+        await vi.waitFor(() => expect(f.state().inputs.at(-1)?.turnId).toBe('task-turn'));
+        h.rows.push(row(5, 'user-behind-task'));
+        await vi.waitFor(() => expect(latest()).toMatchObject({ queued: ['5'], started: [], busy: true, retrying: false }));
+        emitTrace('task-turn', 'codex_core::responses_retry', {
+            message: 'stream disconnected - retrying sampling request (1/5 in 30s)...',
+            retries: 1, max_retries: 5, sampling_error: 'exceeded retry limit, last status: 429 Too Many Requests',
+        });
+        await vi.waitFor(() => expect(latest()).toMatchObject({
+            queued: ['5'], started: [], busy: true, retrying: true, rateLimited: true,
+            retry: { reason: 'rate_limit', attempt: 1, maxAttempts: 5, delayMs: 30000 },
+        }));
+        emit('turn/completed', { turn: { id: 'task-turn', status: 'completed' } });
+        finishTask();
+        await vi.waitFor(() => expect(f.state().inputs.at(-1)?.status).toBe('completed'));
+    } finally { finishSecond(); await f.stop(); }
+}, 15_000);
 it('persists and dispatches complete ordinary input past the old UTF-16 limit', async () => {
     h.send.mockImplementation(async () => {
         const turn = { id: 'long-' + h.send.mock.calls.length };

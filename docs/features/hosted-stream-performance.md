@@ -7,28 +7,29 @@ Hosted 路径将一个原生 JSONL 通知产生的 raw、计时、文本和终�
 
 ## 交互轮次的模型重试等待
 
-Hosted Dot 的普通用户轮次累计允许 **30 秒**模型连接重试等待。Codex 0.172 的网络退避从
-5 秒起按 5、10、20 秒增长，单次 WebSocket 建连上限为 15 秒。30 秒允许短暂恢复，
-并避免分钟级的退避长期占用同一个原生线程。该数值控制重试等待，实际中断时刻还受
-事件循环调度和原生取消确认影响。
+Hosted Dot 不再设置 30 秒的模型连接重试中断预算：只要 Codex App Server 仍在自行重试
+（例如 429 限流退避、模型满载退避、连接断开重连或切换 HTTP 回退），Hosted Dot 会保持该轮
+继续等待直到连上并完成，或由 Codex 自身终止、用户手动停止，不会强行中断原轮次。
 
-- 以 Codex 0.172 结构化重试记录上的原生 turn ID 关联等待。它覆盖流断开后的退避、HTTP
-  内部重试、首个可能省略 JSON-RPC 通知的 WS 重试，以及 WS 切换到 HTTP 前的等待。
-  每段退避结束或原生报告进展后停止累计。同一轮下一段等待接续原用量。
-- 正常推理、已建立连接后的响应生成、工具和权限等待、后台通知轮次没有这项超时。
-  暂时缺少原生可观测信号的区间不计入预算。升级 Codex 时须重跑隔离重放。
-- 到期先持久化原因，再对已绑定的原生 turn 请求中断。原消息关联的失败说明和已经投递的
-  内容保留。仅在原生终态确认或原线程恢复读取到终态后继续，原工具和原轮不会重派。
-  原生中断未确认时队列继续等待。已从 429 与对应退避推导的限流截止时间随账本持久化，
-  随后轮次也遵守该时间。回退到旧 producer 前等这个截止时间过去。
-- Web 使用现有加密 AgentState 同步已持久接纳的输入 ID 和开始状态。活动轮有明确重试
-  证据时显示重试提示，等速率限制恢复时显示独立状态。刷新从 Relay 恢复最新快照。
-  终态清除进度，已记录的失败说明仍在聊天中。诊断开关
-  `HAPPY_HOSTED_RETRY_TRACE=1` 记录 seq、turn、原因代码与时间，不保存提示词、凭据或原生错误正文。
+- 以 Codex 0.172 结构化重试记录上的原生 turn ID 关联等待，同时解析
+  `codex_core::responses_retry` WARN（含 WebSocket 流内 `429`、模型过载 `at capacity`、
+  流断开、`retries`/`max_retries` 与退避时长）、`codex_otel.trace_safe`（`codex.retry`、
+  `codex.api_request`、`codex.websocket_connect`、`codex.websocket_request`）及
+  `codex_core::client`（`falling back to HTTP`）。
+- 收到原生进展（请求返回 2xx、WS 请求成功、`handle_response_stream_error` 关闭、首条回复
+  事件或轮次结束）后立即清除重试提示；取消强行中断后，不再写入 `hosted_model_retry_budget_exhausted`
+  或以 `modelRetryNotBefore` 拦截后续轮次（旧账本字段仍可兼容读取）。
+- Web 与移动端通过现有加密 `AgentState.hostedInputStatus`（含可选 `retry` 明细：`reason`、
+  `attempt`、`maxAttempts`、`delayMs`、`retryAt`）同步重试状态：
+  - 输入框上方在重试期间显示高对比度红色横幅提示（`HostedRetryBanner`），展示具体原因、
+    重试次数、预计重试倒计时与队列等待数量；
+  - 对应用户消息与排队消息下方以红底红框高亮标签展示明细，会话状态指示同步切为红色；
+  - 刷新页面从 Relay 恢复最新快照；模型恢复或轮次结束后自动清除红色提示。
+  诊断开关 `HAPPY_HOSTED_RETRY_TRACE=1` 记录 seq、turn、原因与时间，不保存提示词、凭据或原生错误正文。
 
 隔离回放入口为 `packages/happy-app/scripts/hosted-dot-chat.e2e.mjs`。
 `HAPPY_E2E_RETRY_CASE=baseline|candidate|coverage` 选择断言，`HAPPY_E2E_HOSTED_ENTRY`
-选择实际 producer，`HAPPY_E2E_RETRY_AFTER=288` 重放长退避。脚本创建独立 Relay、
+选择实际 producer，`HAPPY_E2E_RETRY_AFTER=36`（或 `288`）重放长退避。脚本创建独立 Relay、
 临时账号、原生 home、TLS 证书和模型出口，证据写到 `.e2e-artifacts`。
 
 Hosted 原生输出通过 readline 的有界异步迭代器消费，在帧之间让出 I/O。

@@ -23,6 +23,7 @@ import { formatMessageTimestamp, formatTurnDuration } from '@/utils/messageTimes
 import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
 import { activeHostedToolConfirmation, isToolConfirmationCommand } from './toolConfirmation';
 import { Modal } from '@/modal';
+import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
 
 
 export const MessageView = React.memo((props: {
@@ -112,6 +113,7 @@ function UserMessageFrame(props: {
   createdAt: number;
   sendError?: string;
   hostedStatus?: string;
+  hostedAlert?: boolean;
   author?: SessionAuthor;
   children: React.ReactNode;
 }) {
@@ -146,11 +148,19 @@ function UserMessageFrame(props: {
       >
         {props.children}
       </View>
-      <Text numberOfLines={1} testID={props.hostedStatus ? 'hosted-input-status' : undefined}
-        accessibilityLiveRegion="polite"
-        style={[styles.pendingStatusText, props.sendError !== undefined && styles.sendErrorText]}>
-        {statusText}
-      </Text>
+      <View style={props.hostedAlert ? styles.hostedAlertBadge : undefined}>
+        <Text numberOfLines={props.hostedAlert ? 2 : 1} testID={props.hostedStatus ? 'hosted-input-status' : undefined}
+          accessibilityRole={props.hostedAlert ? 'alert' : undefined}
+          accessibilityLiveRegion="polite"
+          style={[
+            styles.pendingStatusText,
+            !props.hostedAlert && styles.pendingStatusTextSingleLine,
+            props.sendError !== undefined && styles.sendErrorText,
+            props.hostedAlert && styles.hostedAlertText,
+          ]}>
+          {statusText}
+        </Text>
+      </View>
       <Text style={styles.userTimestampText}>{formatMessageTimestamp(props.createdAt)}</Text>
     </View>
   );
@@ -196,21 +206,25 @@ function UserTextBlock(props: {
   }, [props.sessionId]);
 
   const userMessageBubbleColor = useSetting('userMessageBubbleColor');
-  const hostedStatus = storage(state => {
-    if (Platform.OS !== 'web' || !props.message.serverId) return undefined;
-    const session = state.sessions[props.sessionId];
-    const input = session?.agentState?.hostedInputStatus;
-    if (!input) return undefined;
-    const retrying = input.retrying && session.active;
-    if (input.started.includes(props.message.serverId)) {
-      if (session.active) return retrying ? t('message.hostedRetrying') : t('message.hostedStarted');
-    } else if (input.queued.includes(props.message.serverId)) {
-      if (retrying) return t('message.hostedWaitingForRetry');
-      if (input.busy && session.active) return t('message.hostedWaitingForTurn');
-      return input.rateLimited ? t('message.hostedRateLimited') : t('message.hostedDelivered');
-    }
-    return undefined;
-  });
+  const hostedInputStatus = storage(state =>
+    props.message.serverId ? state.sessions[props.sessionId]?.agentState?.hostedInputStatus : undefined
+  );
+  const hostedSessionActive = storage(state =>
+    props.message.serverId ? Boolean(state.sessions[props.sessionId]?.active) : false
+  );
+  const hostedRetryAt = hostedInputStatus?.retry?.retryAt;
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!hostedRetryAt || hostedRetryAt <= Date.now()) return;
+    setNow(Date.now());
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= hostedRetryAt) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hostedRetryAt]);
+  const hostedStatus = getHostedInputMessageStatus(hostedInputStatus, props.message.serverId, hostedSessionActive, now);
   const { theme } = useUnistyles();
   const bubblePalette = resolveUserMessageBubbleColor(userMessageBubbleColor, theme.dark);
   const bubbleStyle = {
@@ -250,7 +264,7 @@ function UserTextBlock(props: {
   }
   if (parsed.kind === 'goal-run') {
     return (
-      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
+      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
         <LongPressCopyable style={copyTargetStyle} text={parsed.goal}>
           <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle, styles.goalMessageBubble]}>
             <MarkdownView externalCopyHandler markdown={parsed.goal} onOptionPress={handleOptionPress} sessionId={props.sessionId} />
@@ -266,7 +280,7 @@ function UserTextBlock(props: {
   if (parsed.kind === 'command-run') {
     const commandText = parsed.args ? `/${parsed.commandName} ${parsed.args}` : `/${parsed.commandName}`;
     return (
-      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
+      <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
         <LongPressCopyable style={copyTargetStyle} text={commandText}>
           {parsed.args ? (
             <View style={[styles.userMessageBubble, styles.userMessageBubbleSolid, bubbleStyle, styles.commandMessageBubble]}>
@@ -282,7 +296,7 @@ function UserTextBlock(props: {
   }
 
   return (
-    <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus} author={props.message.author}>
+    <UserMessageFrame pending={props.message.pending} queuedWhileBusy={props.message.meta?.queuedWhileBusy} createdAt={props.message.createdAt} sendError={props.message.sendError} hostedStatus={hostedStatus?.text} hostedAlert={hostedStatus?.alert} author={props.message.author}>
       {/* Long-press copies the whole message through our own menu rather than the
           OS selection callout. Rewind remains in session actions. */}
       <LongPressCopyable style={copyTargetStyle} text={parsed.text}>
@@ -642,15 +656,36 @@ const styles = StyleSheet.create((theme) => ({
     // Matches the status line above the composer, the app's other place for
     // saying what the session is doing right now.
     fontSize: 11,
+    ...Typography.default(),
+  },
+  pendingStatusTextSingleLine: {
     // Fixed so an empty line and a long error take the same space.
     lineHeight: 14,
     height: 14,
     marginBottom: 4,
     marginTop: 2,
-    ...Typography.default(),
   },
   sendErrorText: {
     color: theme.colors.textDestructive,
+  },
+  hostedAlertBadge: {
+    backgroundColor: theme.colors.box.error.background,
+    borderColor: theme.colors.box.error.border,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    marginTop: 4,
+    marginBottom: 4,
+    maxWidth: '100%',
+  },
+  hostedAlertText: {
+    color: theme.colors.box.error.text,
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 0,
+    marginBottom: 0,
+    ...Typography.default('semiBold'),
   },
   agentEventContainer: {
     marginHorizontal: 8,

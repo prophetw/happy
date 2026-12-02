@@ -385,15 +385,46 @@ try {
         if (retryCase !== 'baseline') {
             await page.getByTestId('hosted-input-status').getByText('正在等待前一轮', { exact: true }).first().waitFor();
             mark('waiting-visible');
-            assert.equal(await page.getByText(/模型连接重试中/).count(), 0);
+            assert.equal(await page.getByText(/模型限流|正在重新连接|模型连接重试中/).count(), 0);
         }
         releaseHeldResponse();
         await waitFor(() => timeline.some(row => row.event === '429'), '429 from the model');
         if (retryCase !== 'baseline') {
-            await page.getByText('正在等待前一轮 · 模型连接重试中', { exact: true }).first().waitFor();
+            const assertRedRetryAlerts = async () => {
+                const banner = page.getByTestId('hosted-retry-banner');
+                await banner.waitFor();
+                await banner.getByText(/模型限流（429）· 正在重新连接/).waitFor();
+                const queuedStatus = page.getByTestId('hosted-input-status').filter({ hasText: /正在等待前一轮 · 模型限流（429）· 正在重新连接/ }).first();
+                await queuedStatus.waitFor();
+                const parseRgb = value => {
+                    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(value);
+                    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+                };
+                const colors = await page.evaluate(() => {
+                    const b = document.querySelector('[data-testid="hosted-retry-banner"]');
+                    const bText = b ? Array.from(b.querySelectorAll('*')).find(el => el.children.length === 0 && (el.textContent || '').includes('模型限流')) : null;
+                    const statuses = Array.from(document.querySelectorAll('[data-testid="hosted-input-status"]'));
+                    const s = statuses.find(el => (el.textContent || '').includes('模型限流'));
+                    return {
+                        bannerBg: b ? getComputedStyle(b).backgroundColor : null,
+                        bannerBorder: b ? getComputedStyle(b).borderTopColor : null,
+                        bannerText: bText ? getComputedStyle(bText).color : null,
+                        statusColor: s ? getComputedStyle(s).color : null,
+                        statusBg: s?.parentElement ? getComputedStyle(s.parentElement).backgroundColor : null,
+                    };
+                });
+                const isRed = rgb => {
+                    const parsed = parseRgb(rgb ?? '');
+                    return Boolean(parsed && parsed[0] >= 200 && parsed[1] < 120 && parsed[2] < 120);
+                };
+                assert(isRed(colors.bannerBorder), `Expected red banner border, got ${colors.bannerBorder}`);
+                assert(isRed(colors.bannerText), `Expected red banner text, got ${colors.bannerText}`);
+                assert(isRed(colors.statusColor), `Expected red status text, got ${colors.statusColor}`);
+            };
+            await assertRedRetryAlerts();
             mark('retry-visible');
             await page.reload({ waitUntil: 'domcontentloaded' });
-            await page.getByText('正在等待前一轮 · 模型连接重试中', { exact: true }).first().waitFor();
+            await assertRedRetryAlerts();
             mark('retry-visible-after-reload');
             await page.screenshot({ path: join(evidence, 'waiting.png') });
         }
@@ -403,16 +434,14 @@ try {
             mark('recovered-waiting-visible');
             await page.getByText('fixture received retry-first', { exact: true }).waitFor({ timeout: 45_000 });
             await observe(first, 'completed', 'first-ended');
-        } else if (retryCase !== 'baseline') {
-            const stopped = await observe(first, 'interrupted', 'first-ended', 45_000);
-            assert.equal(stopped.error, 'hosted_model_retry_budget_exhausted');
-            await page.getByText(/已用完本轮 30 秒的等待预算/).waitFor();
-            mark('failure-visible');
-            await page.getByText('fixture partial output', { exact: true }).waitFor();
-            await page.getByText('模型限流 · 等待恢复', { exact: true }).first().waitFor();
-            mark('rate-limit-visible');
         } else {
-            await observe(first, 'completed', 'first-ended', (retryAfterSeconds + 45) * 1000);
+            const completed = await observe(first, 'completed', 'first-ended', (retryAfterSeconds + 45) * 1000);
+            assert.equal(completed.error, undefined);
+            if (retryCase !== 'baseline') {
+                await page.getByText('fixture received retry-first', { exact: true }).waitFor({ timeout: 15_000 });
+                await page.getByText('fixture partial output', { exact: true }).waitFor();
+                assert.equal(await page.getByText(/等待预算/).count(), 0);
+            }
         }
         for (const [text, tag] of [[second, 'retry-second'], [third, 'retry-third']]) {
             if (tag === 'retry-second' && retryCase !== 'baseline') {
@@ -424,10 +453,13 @@ try {
             await observe(text, 'completed', `${tag}-ended`);
             assert.equal(modelCalls.filter(call => call.tag === tag).length, 1);
         }
-        if (retryCase !== 'baseline') await page.getByTestId('hosted-input-status').first().waitFor({ state: 'detached' });
+        if (retryCase !== 'baseline') {
+            await page.getByTestId('hosted-retry-banner').waitFor({ state: 'detached' });
+            await page.getByTestId('hosted-input-status').first().waitFor({ state: 'detached' });
+        }
         const deadline = timeline.find(row => row.event === '429').at + retryAfterSeconds * 1000;
         assert(timeline.find(row => row.tag === 'retry-second').at >= deadline, 'Follow-up honored Retry-After');
-        assert.equal(modelCalls.filter(call => call.tag === 'retry-first').length, retryCase === 'baseline' || coverage ? 3 : 2);
+        assert.equal(modelCalls.filter(call => call.tag === 'retry-first').length, 3);
         assert(timeline.some(row => row.event === 'ws-handshake-failure'));
         assert(timeline.some(row => row.event === 'tls-handshake-failure'));
         assert.deepEqual(modelErrors, []);

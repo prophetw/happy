@@ -385,6 +385,13 @@ export const AgentStateSchema = z.object({
     hostedInputStatus: z.object({
         queued: z.array(z.string()), started: z.array(z.string()),
         busy: z.boolean(), retrying: z.boolean(), rateLimited: z.boolean(),
+        retry: z.object({
+            reason: z.enum(['rate_limit', 'capacity', 'connection', 'http_fallback']),
+            attempt: z.number().int().positive().optional(),
+            maxAttempts: z.number().int().positive().optional(),
+            delayMs: z.number().int().nonnegative().optional(),
+            retryAt: z.number().int().nonnegative().optional(),
+        }).nullish().catch(undefined),
     }).nullish().catch(undefined),
     humanIntervention: HumanInterventionSchema.nullish().catch(undefined),
     completedHumanIntervention: HumanInterventionReplySchema.nullish().catch(undefined),

@@ -88,6 +88,7 @@ import { DotSessionContent } from '@/components/dots/DotSessionContent';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { isSleepingCodexSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
+import { HostedRetryBanner } from '@/components/HostedRetryBanner';
 
 export const SessionView = React.memo((props: { id: string }) => {
     const routeId = props.id;
@@ -1350,6 +1351,11 @@ export function SessionViewLoaded({
             <AnimatedFade visible={showBottomDockDetails}>
                 <RigActivityBar metadata={session?.metadata ?? null} />
             </AnimatedFade>
+            {session && (
+                <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                    <HostedRetryBanner input={session.agentState?.hostedInputStatus} active={session.active} />
+                </CenteredInputWidth>
+            )}
             {pinnedInputError && session && (
                 <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                     <MessageView message={pinnedInputError} metadata={session.metadata} sessionId={session.id} />

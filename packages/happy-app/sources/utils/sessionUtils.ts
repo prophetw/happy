@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Session } from '@/sync/storageTypes';
 import { resolveSessionState } from '@/sync/sessionState';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
+import { getHostedRetryReasonText } from '@/sync/hostedInputStatus';
 import type { SessionState } from '@/sync/sessionState';
 import { t } from '@/text';
 import { buildResumeCommand, buildResumeCommandBlock, ResumeCommandBlock } from './resumeCommand';
@@ -70,6 +71,18 @@ export function useSessionStatus(session: Session): SessionStatus {
     }
 
     if (state === 'thinking') {
+        const hostedInput = session.agentState?.hostedInputStatus;
+        if (hostedInput?.retrying) {
+            return {
+                state,
+                isConnected: true,
+                statusText: getHostedRetryReasonText(hostedInput),
+                shouldShowStatus: true,
+                statusColor: '#FF3B30',
+                statusDotColor: '#FF3B30',
+                isPulsing: true
+            };
+        }
         return {
             state,
             isConnected: true,

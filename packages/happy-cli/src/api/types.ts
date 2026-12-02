@@ -472,8 +472,25 @@ export type AgentGoalStatus = {
     }
 );
 
+export type HostedModelRetryReason = 'rate_limit' | 'capacity' | 'connection' | 'http_fallback';
+
+export type HostedRetryInfo = {
+  reason: HostedModelRetryReason;
+  attempt?: number;
+  maxAttempts?: number;
+  delayMs?: number;
+  retryAt?: number;
+};
+
 export type AgentState = {
-  hostedInputStatus?: { queued: string[]; started: string[]; busy: boolean; retrying: boolean; rateLimited: boolean } | null;
+  hostedInputStatus?: {
+    queued: string[];
+    started: string[];
+    busy: boolean;
+    retrying: boolean;
+    rateLimited: boolean;
+    retry?: HostedRetryInfo | null;
+  } | null;
   humanIntervention?: HumanIntervention | null;
   completedHumanIntervention?: HumanInterventionReply | null;
   communications?: Record<string, AgentCommunication>
