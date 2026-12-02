@@ -3,11 +3,16 @@ import * as React from 'react';
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
-    credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true }));
+    credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true,
+    modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn() }));
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
-    return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'Modal', 'TextInput'].map(name => [name, host(name)])),
-        Alert: { alert: mocks.nativeAlert },
+    const Modal = (props: any) => {
+        module.useEffect(() => { mocks.modalMounts++; return () => { mocks.modalUnmounts++; }; }, []);
+        return module.createElement('Modal', props, props.children);
+    };
+    return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'TextInput'].map(name => [name, host(name)])),
+        Modal, Alert: { alert: mocks.nativeAlert },
         Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: mocks.push }) }));
@@ -59,7 +64,7 @@ vi.mock('@/components/markdown/MarkdownView', async () => {
     const { createElement } = await import('react');
     return { MarkdownView: (props: { markdown: string }) => createElement('ReportMarkdown', props) };
 });
-vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, resultFor: () => undefined, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork,
+vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, resultFor: () => undefined, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork, selectWorkTask: mocks.selectWorkTask,
     projection: { snapshot: { dots: [{ id: '22222222-2222-4222-8222-222222222222', sessionId: 'dot-session' }] }, details: { '22222222-2222-4222-8222-222222222222': { asOf: '2026-11-05T00:00:00Z',
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
     ...(mocks.data ?? {}),
@@ -78,6 +83,7 @@ beforeEach(() => {
     mocks.data = null;
     mocks.platform = 'web';
     mocks.push.mockReset();
+    mocks.modalMounts = 0; mocks.modalUnmounts = 0; mocks.selectWorkTask.mockReset();
     mocks.credentials = { token: 'account', secret: 'secret' }; mocks.server = 'https://relay.example'; mocks.authenticated = true;
     mocks.ready.mockReset(); mocks.ready.mockResolvedValue(undefined);
     mocks.rpc.mockReset(); mocks.rpc.mockImplementation(async (_session, _method, request) => {
@@ -717,6 +723,63 @@ async function mountNarrowIosWork() {
     await pressControl(renderer, '工作');
     return { renderer, dotId };
 }
+
+it('keeps one sheet mounted while a work item loads and reopens another on narrow iOS', async () => {
+    mocks.platform = 'ios';
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const task = (id: string, title: string, status: string, workSection: 'current' | 'attention') => ({ id, title, kind: 'delegate',
+        status, workSection, needsReview: false,
+        projectID: 'fixture-project', goalPhase: null, instruction: `详情：${title}`, runId: null, reason: null, nextWakeAt: null,
+        finishedAt: null, executionSessionId: null, executionOutcome: null, businessVerification: 'unverified', steps: [],
+        result: null, resultTruncated: false });
+    const first = task('aaaaaaaa-2222-4222-8222-222222222222', '推进中工作', 'running', 'current');
+    const second = task('bbbbbbbb-2222-4222-8222-222222222222', '待处理工作', 'failed', 'attention');
+    const base = { dotId, taskTotal: 2, tasks: [first, second], memory: null,
+        workView: { currentTotal: 1, attentionTotal: 1, historyTotal: 0 } };
+    const projection = (selectedTask?: unknown) => ({ projection: {
+        snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
+        details: { [dotId]: { data: selectedTask ? { ...base, selectedTask } : base } } } });
+    const props = { session: { id: 'dot-session', presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId },
+        children: () => null };
+    mocks.data = projection();
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await act(async () => renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
+        .props.onLayout({ nativeEvent: { layout: { width: 375 } } }));
+    await pressControl(renderer, '工作');
+    const text = () => JSON.stringify(renderer.root.findAllByType('Text').map((node: any) => node.props.children));
+
+    await pressControl(renderer, '查看工作项：推进中工作');
+    expect(mocks.selectWorkTask).toHaveBeenCalledWith(first.id);
+    expect(mocks.modalMounts).toBe(1);
+    expect(mocks.modalUnmounts).toBe(0);
+    expect(text()).toContain('正在读取工作详情…');
+
+    mocks.data = projection({ ...first });
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    // The loaded detail replaces the loading copy inside the same sheet. A second
+    // Modal presented while the first is dismissing is dropped by iOS.
+    expect(mocks.modalMounts).toBe(1);
+    expect(mocks.modalUnmounts).toBe(0);
+    expect(text()).toContain('详情：推进中工作');
+
+    await pressControl(renderer, '关闭');
+    expect(mocks.modalUnmounts).toBe(1);
+    mocks.data = projection();
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+
+    await pressControl(renderer, '查看工作项：待处理工作');
+    expect(mocks.selectWorkTask).toHaveBeenCalledWith(second.id);
+    expect(mocks.modalMounts).toBe(2);
+    expect(text()).toContain('正在读取工作详情…');
+    mocks.data = projection({ ...second });
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(mocks.modalMounts).toBe(2);
+    expect(text()).toContain('详情：待处理工作');
+    await act(async () => renderer.unmount());
+});
 
 it('shows a visible details affordance and identifies dismissible history on narrow iOS', async () => {
     const { renderer } = await mountNarrowIosWork();

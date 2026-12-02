@@ -151,6 +151,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const selectedRow = detail?.tasks.find(task => task.id === taskId);
     const workItem = workView ? detail?.selectedTask : selectedRow;
     const selectedTask = workItem?.id === taskId ? workItem : undefined;
+    // One sheet owns both the loading state and the loaded task so iOS never has to
+    // present a second modal while the first is still being dismissed.
+    const workSheetRow = selectedTask ?? (workView ? selectedRow : undefined);
     const closeWorkTask = () => {
         setTaskId(null);
         if (workView) void data.selectWorkTask();
@@ -761,11 +764,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             </View>}
             {observationPanel(diagnosticMode)}
         </>)}
-        {workView && selectedRow && !selectedTask && active && sheet(selectedRow.title, closeWorkTask, <>
-            <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || '正在读取工作详情…'}</Text>
-            {workError && action('重试读取详情', () => void data.selectWorkTask(selectedRow.id), data.refreshing)}
-        </>)}
-        {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, <>
+        {workSheetRow && (selectedTask ? active || workspaceAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
@@ -816,12 +815,15 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
-        </>, { visible: active && !workspaceAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
+        </> : <>
+            <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || '正在读取工作详情…'}</Text>
+            {workError && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
+        </>, selectedTask ? { visible: active && !workspaceAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
             if (!workspaceAfterDismiss) return;
             setWorkspaceAfterDismiss(null);
             closeWorkTask();
             if (active) router.push(workspaceAfterDismiss);
-        } })}
+        } } : undefined)}
         {!memoryOpen && memoryEdit?.binding === memoryBinding && memoryAttempt.current && <View style={{ padding: 12 }}>
             {action('恢复上次记忆操作', () => setMemoryOpen(true))}
         </View>}
