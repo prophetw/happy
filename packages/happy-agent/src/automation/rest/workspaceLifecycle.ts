@@ -1645,8 +1645,10 @@ export class WorkspaceLifecycle {
         this.discardOwnership(w);
         privateDirectory(dirname(w.cwd));
         if(lstatSync(dirname(w.temporaryDirectory),{throwIfNoEntry:false})) privateDirectory(dirname(w.temporaryDirectory));
+        const protectedPaths=this.policy.protectedDirectories.map(p=>existsSync(p)?realpathSync(p):p);
         const paths=[w.cwd,w.temporaryDirectory,...(gitDirectory?[gitDirectory]:[])];
-        if(paths.some(path=>this.policy.protectedDirectories.some(p=>overlaps(path,existsSync(p)?realpathSync(p):p)))
+        if([w.cwd,w.temporaryDirectory].some(path=>protectedPaths.some(p=>overlaps(path,p)))
+            || (gitDirectory && protectedPaths.some(p=>inside(p,gitDirectory)))
             || overlaps(w.temporaryDirectory,w.root) || overlaps(w.temporaryDirectory,w.repository)
             || inside(realpathSync(process.cwd()),w.temporaryDirectory)) error('WORKSPACE_PROTECTED_DIRECTORY');
         // A bind mount can share a device number. Check mountpoints even

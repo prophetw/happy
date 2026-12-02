@@ -599,3 +599,15 @@ it('schedules in-use discard after task ends under the same operationID and pres
     expect(existsSync(renamedW.cwd)).toBe(false);
     expect(fixtureGit(f.repo, 'rev-parse', '--verify', 'refs/heads/deploy/keep-this-branch')).toBe(keptHead);
 });
+
+it('allows discarding a worktree when the main repository root itself is listed in protectedDirectories', async () => {
+    const f = await fixture();
+    writeFileSync(f.policyFile, JSON.stringify({ ...f.policy, allowDiscard: true, protectedDirectories: [f.repo] }));
+    const ready = f.workspaces.ready;
+    const plan = (await f.api('/write', { action: 'discard-plan', ...f.scope, workspaceID: ready.id })).body.data;
+    expect(plan.plan).toMatchObject({ eligible: true, purpose: 'discard' });
+    const done = (await f.api('/write', { action: 'discard', ...f.scope, workspaceID: ready.id, operationID: 'discard-with-protected-root', ticket: plan.ticket, confirmedPlanID: plan.plan.id })).body.data;
+    expect(done).toMatchObject({ status: 'settled', receipt: { state: 'removed' } });
+    expect(existsSync(ready.cwd)).toBe(false);
+    expect(existsSync(f.repo)).toBe(true);
+});
