@@ -3,7 +3,7 @@ import { apiSocket } from './apiSocket';
 import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 type ReadRequest = { schemaVersion: 1; workspaceId: string; requestId: string; archiveSessionIds?: string[] } & (
-    { action: 'list' } | { action: 'inspect'; dotId: string });
+    { action: 'list' } | { action: 'inspect'; dotId: string; workPage?: { activeOffset: number; historyOffset: number } });
 
 async function requestWorkspaceRead<T>(sessionId: string, request: T): Promise<unknown> {
     let timer: ReturnType<typeof setTimeout> | undefined;

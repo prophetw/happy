@@ -469,9 +469,6 @@ export const SessionView = React.memo((props: { id: string }) => {
     const dotHeaderRight = dotSession && testloopDots?.kind === 'dot'
         ? <DotWorkspaceHeaderLink metadata={testloopDots} sessionId={dotSession.id} active={isFocused} />
         : null;
-    const dotSubtitle = testloopDots?.kind === 'dot'
-        ? testloopDots.instruction?.replace(/\s+/g, ' ').trim() || '专属对话 · 独立任务与记忆'
-        : undefined;
 
     const mainContent = (
         <>
@@ -565,9 +562,9 @@ export const SessionView = React.memo((props: { id: string }) => {
                         title={showTabStrip
                             ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
                             : headerProps.title}
-                        subtitle={dotSubtitle ?? (showTabStrip
+                        subtitle={testloopDots?.kind === 'dot' ? undefined : showTabStrip
                             ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
-                            : headerSession && isDataReady ? headerGit.subtitle : undefined)}
+                            : headerSession && isDataReady ? headerGit.subtitle : undefined}
                         gitChanges={!testloopDots && headerSession && isDataReady ? headerGit.changes : null}
                         backdropVisible={headerBackdropVisible}
                         extraPathSegment={fileViewPath ?? undefined}

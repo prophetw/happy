@@ -3,7 +3,8 @@ import * as React from 'react';
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ confirm: vi.fn(), submit: vi.fn(), navigate: vi.fn(), uuid: vi.fn(), loadDispatchOptions: vi.fn(), data: null as any }));
+const mocks = vi.hoisted(() => ({ confirm: vi.fn(), submit: vi.fn(), navigate: vi.fn(), uuid: vi.fn(), loadDispatchOptions: vi.fn(),
+    data: null as any, params: {} as { manageDot?: string } }));
 const dot = { id: '55555555-5555-4555-8555-555555555555', name: '写作助理', instruction: '整理通知',
     sessionId: 'dot-session', status: 'active' as const };
 const deleteRequest = { schemaVersion: 1 as const, requestId: '33333333-3333-4333-8333-333333333333',
@@ -24,7 +25,7 @@ vi.mock('@expo/vector-icons', async () => {
 vi.mock('@react-navigation/native', async () => {
     const module = await import('react'); return { useFocusEffect: (callback: () => void) => module.useEffect(callback, [callback]) };
 });
-vi.mock('expo-router', () => ({ useLocalSearchParams: () => ({}) }));
+vi.mock('expo-router', () => ({ useLocalSearchParams: () => mocks.params }));
 vi.mock('expo-crypto', () => ({ randomUUID: mocks.uuid }));
 vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
@@ -68,6 +69,7 @@ beforeAll(() => {
 afterAll(() => vi.restoreAllMocks());
 beforeEach(() => {
     mocks.data = null;
+    mocks.params = {};
     mocks.confirm.mockReset();
     mocks.submit.mockReset();
     mocks.navigate.mockReset();
@@ -79,6 +81,27 @@ const press = async (node: any) => act(async () => node.props.onPress());
 const button = (renderer: ReturnType<typeof create>, label: string) =>
     renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === label)!;
 const management = (renderer: ReturnType<typeof create>) => renderer.root.findByType('Modal');
+
+it('opens the existing edit form only for a Dot in the authorized directory', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    let renderer!: ReturnType<typeof create>;
+    mocks.params = { manageDot: '66666666-6666-4666-8666-666666666666' };
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    expect(management(renderer).props.visible).toBe(false);
+    mocks.params = { manageDot: dot.id };
+    mocks.data = { ready: false };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(management(renderer).props.visible).toBe(false);
+    mocks.data = null;
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(management(renderer).props.visible).toBe(true);
+    expect(renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 长期职责').props.value).toBe(dot.instruction);
+    await press(button(renderer, '关闭编辑表单'));
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(management(renderer).props.visible).toBe(false);
+    expect(mocks.submit).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
 
 it.each(['create', 'update'] as const)('keeps the first %s request and receipt when the form is pressed twice before rerender', async action => {
     const projection = { snapshot: { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true,

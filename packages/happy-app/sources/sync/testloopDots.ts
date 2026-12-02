@@ -74,11 +74,14 @@ const executionLocation = z.object({ mode: z.string(), source: z.enum(['baseline
     checkoutDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(), candidateCommit: gitObjectID.optional(),
     testResult: testResult.optional(), testCleanup: z.enum(['removed', 'retained']).optional() });
 const workDetail = workSummary.extend({ sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+    canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
     dispatchOptions: dispatchOptions.optional(), nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
     executionOutcome: z.string().max(80).nullable(), businessVerification: z.string().max(80),
     steps: z.array(z.object({ id: z.string().max(100), title: z.string().max(500), status: z.string().max(80) })).max(10),
     result: z.string().max(1200).nullable(), resultTruncated: z.boolean() });
 const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegative(), tasks: z.array(workDetail).max(10),
+    workPage: z.object({ activeOffset: z.number().int().nonnegative(), historyOffset: z.number().int().nonnegative(),
+        activeTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative() }).optional(),
     pendingIntegration: z.object({ total: z.number().int().nonnegative(), items: z.array(z.object({ id: uuid, title: z.string().max(200),
         projectID: z.string().max(200), commit: gitObjectID, integration:z.literal('unconfirmed').optional(), sessionId: sessionId.nullable(), test: testResult.nullable() })).max(20) }).optional(),
     memory: z.object({ total: z.number().int().nonnegative(), omittedCount: z.number().int().nonnegative(),
@@ -86,6 +89,7 @@ const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegativ
             kind: z.enum(['fact', 'preference', 'commitment']), revision: z.number().int().positive(), verified: z.boolean(),
             expired: z.boolean(), expiresAt: z.string().nullable() })).max(10) }).nullable() });
 const workbench = z.object({ schemaVersion: z.literal(1), revision: z.number().int().nonnegative(), asOf: z.string(),
+    recordRevision: z.number().int().nonnegative().optional(),
     dots: z.array(z.object({ id: uuid, available: z.boolean(), taskTotal: z.number().int().nonnegative().nullable(),
         tasks: z.array(workSummary).max(5), error: z.string().max(200).optional() })).max(9), detail: dotDetail.optional() });
 
@@ -172,15 +176,21 @@ export function projectTestloopDotsMessages(messages: readonly WorkspaceMessage[
 }
 
 /** Reads update the directory and explicit deletion proofs, never an unrelated pending mutation. */
+export function isOlderDotsWorkspaceSnapshot(incoming: TestloopDotsSnapshot, current: TestloopDotsSnapshot) {
+    if (incoming.revision !== current.revision) return incoming.revision < current.revision;
+    const oldView = incoming.workbench, newView = current.workbench;
+    if (oldView?.recordRevision !== undefined && newView?.recordRevision !== undefined
+        && oldView.recordRevision !== newView.recordRevision) return oldView.recordRevision < newView.recordRevision;
+    if ((oldView?.revision ?? -1) !== (newView?.revision ?? -1)) return (oldView?.revision ?? -1) < (newView?.revision ?? -1);
+    return (oldView?.asOf ?? '') < (newView?.asOf ?? '');
+}
+
 export function mergeDotsWorkspaceRead(history: ReturnType<typeof projectTestloopDotsMessages>, live?: TestloopDotsSnapshot) {
     if (!live?.ok) return history;
     if (live.deletedDots?.length) history = { ...history, deletions: { ...history.deletions,
         ...Object.fromEntries(live.deletedDots.map(deletion => [deletion.requestId, deletion])) } };
     const prior = history.snapshot;
-    if (prior && (prior.revision > live.revision
-        || prior.revision === live.revision && (prior.workbench?.revision ?? -1) > (live.workbench?.revision ?? -1)
-        || prior.revision === live.revision && (prior.workbench?.revision ?? -1) === (live.workbench?.revision ?? -1)
-            && (prior.workbench?.asOf ?? '') > (live.workbench?.asOf ?? ''))) return history;
+    if (prior && isOlderDotsWorkspaceSnapshot(live, prior)) return history;
     const details = { ...history.details };
     const view = live.workbench;
     if (view?.detail) details[view.detail.dotId] = { data: view.detail, asOf: view.asOf };

@@ -133,11 +133,11 @@ function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, 
 }
 
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
-    { operation: 'dismiss' } | { operation: 'cancel'; sendRequestID: string }
+    { operation: 'dismiss' | 'restore' } | { operation: 'cancel'; sendRequestID: string }
 );
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
     dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(),
-    operation: z.enum(['cancel', 'dismiss']), status: z.enum(['dismissed', 'canceled', 'finished', 'pending']) });
+    operation: z.enum(['cancel', 'dismiss', 'restore']), status: z.enum(['dismissed', 'restored', 'canceled', 'finished', 'pending']) });
 const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
     z.object({ ok: z.literal(false), error: z.string() })]);
 
@@ -150,8 +150,9 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
     const reply = envelope.data.data;
     if (reply.workspaceId !== workspaceId || reply.dotId !== action.dotId || reply.dotSessionId !== action.dotSessionId
         || reply.taskId !== action.taskId || reply.operation !== action.operation
-        || (action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || reply.status === 'dismissed'
-            : reply.sendRequestID !== undefined || reply.status !== 'dismissed')) throw new Error('dots_command_invalid_response');
+        || (action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
+            : reply.sendRequestID !== undefined || reply.status !== (action.operation === 'dismiss' ? 'dismissed' : 'restored')))
+        throw new Error('dots_command_invalid_response');
     return reply.status;
 }
 

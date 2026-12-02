@@ -17,6 +17,7 @@ import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
 import { DotRestartControl } from './DotRestartControl';
+import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
 import { readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot } from '@/sync/testloopDots';
 
@@ -30,9 +31,7 @@ function DotRow({ dot, onOpen, onEdit, disabled }: {
         <Pressable accessibilityRole="button" accessibilityLabel={`打开 ${dot.name} 的专属对话`} disabled={disabled} onPress={onOpen}
             style={({ pressed }) => ({ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 22,
                 opacity: disabled || pressed ? 0.5 : 1 })}>
-            <View style={{ width: 44, height: 44, borderRadius: 14, backgroundColor: '#6650b7', alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ color: '#fff', fontSize: 18 }}>{Array.from(dot.name)[0]}</Text>
-            </View>
+            <DotAvatar name={dot.name} />
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · codex / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
@@ -52,7 +51,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const data = useDotsWorkspace(session.id, workspaceId, active);
     const currentData = React.useRef(data);
     currentData.current = data;
-    const { connections, workspaces } = useLocalSearchParams<{ connections?: string; workspaces?: string }>();
+    const { connections, workspaces, manageDot } = useLocalSearchParams<{ connections?: string; workspaces?: string; manageDot?: string }>();
     const [managingConnections, setManagingConnections] = React.useState(connections === '1');
     const [managingWorkspaces, setManagingWorkspaces] = React.useState(workspaces === '1');
     React.useEffect(() => { if (connections === '1') setManagingConnections(true); }, [connections]);
@@ -114,11 +113,24 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         }); } catch { if (operation.isCurrent()) setOpenError('暂时无法打开这个 Dot，请刷新后重试。'); }
         finally { if (operation.isCurrent()) setOpening(null); }
     };
-    const openEdit = (dot: TestloopDot) => {
+    const openEdit = React.useCallback((dot: TestloopDot) => {
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
         setDispatch(dot.dispatchDefaults ?? null);
         setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction);
-    };
+    }, []);
+    const managementRequest = typeof manageDot === 'string' ? manageDot : undefined;
+    const openedManagement = React.useRef<string | null>(null);
+    const snapshot = data.projection?.snapshot;
+    React.useEffect(() => {
+        if (!managementRequest) { openedManagement.current = null; return; }
+        if (!active || !data.ready || !snapshot?.ok || snapshot.workspaceId !== workspaceId) return;
+        const key = `${session.id}:${workspaceId}:${managementRequest}`;
+        if (openedManagement.current === key) return;
+        const dot = snapshot.dots.find(candidate => candidate.id === managementRequest);
+        if (!dot) return;
+        openedManagement.current = key;
+        openEdit(dot);
+    }, [active, data.ready, managementRequest, openEdit, session.id, snapshot, workspaceId]);
     const savedDispatch = editing?.dispatchDefaults;
     const launchChanged = dispatch?.agent !== savedDispatch?.agent || dispatch?.model !== savedDispatch?.model || dispatch?.effort !== savedDispatch?.effort;
     const selectedAgent = dispatchOptions.catalog?.agents.find(option => option.agent === dispatch?.agent);
@@ -166,7 +178,6 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
-    const snapshot = data.projection?.snapshot;
     const chatSettingsValid = (editing && !chatSettingsChanged) || snapshot?.modelOptions?.some(o => o.code === model && o.thinkingLevels.includes(effort));
     const canSubmit = data.ready && !formPending && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid

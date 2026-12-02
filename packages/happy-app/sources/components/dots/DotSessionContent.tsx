@@ -23,6 +23,7 @@ import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEM
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
+import { DotAboutPanel } from './DotAboutPanel';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 import { DotMemoryToolHint } from './DotMemoryToolHint';
@@ -31,9 +32,9 @@ import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/too
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
-type SideTab = 'work' | 'memory' | 'activity';
+type SideTab = 'work' | 'memory' | 'activity' | 'about';
 type Tab = 'chat' | SideTab;
-const tabLabels = { chat: '对话', work: '工作', memory: '记忆', activity: '活动' };
+const tabLabels = { chat: '对话', work: '工作', memory: '记忆', activity: '活动', about: '本 Dot' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
@@ -78,9 +79,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [showTools, setShowTools] = React.useState(false);
     const [showHistory, setShowHistory] = React.useState(false);
     const [showDeliveries, setShowDeliveries] = React.useState(false);
-    const [showInstruction, setShowInstruction] = React.useState(false);
     const [showTaskDetails, setShowTaskDetails] = React.useState(false);
-    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' };
+    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' | 'restore' };
     const workActionLock = React.useRef<WorkAction | null>(null);
     const [workBusy, setWorkBusy] = React.useState<WorkAction | null>(null);
     const [workFeedback, setWorkFeedback] = React.useState<{ taskId: string; text: string; error?: true; pending?: true } | null>(null);
@@ -103,6 +103,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
     const wide = width >= 920;
     const compactPanel = Platform.OS === 'web' || Platform.OS === 'ios' || Platform.OS === 'android';
+    const narrowIos = Platform.OS === 'ios' && !wide;
     const wideRef = React.useRef(wide);
     wideRef.current = wide;
     const memoryNonce = React.useRef(0);
@@ -116,9 +117,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         const hint = dotMemoryHint(tool);
         return hint ? <DotMemoryToolHint hint={hint} onOpen={openMemory} /> : undefined;
     }, [openMemory]);
-    const ownedDot = data.projection?.snapshot?.dots.find(dot => dot.id === metadata.dotId && dot.sessionId === session.id);
+    const snapshot = data.projection?.snapshot;
+    const ownedDot = snapshot?.dots.find(dot => dot.id === metadata.dotId && dot.sessionId === session.id);
     const own = Boolean(ownedDot);
-    const instruction = ownedDot?.instruction?.trim();
+    const profileDot = data.ready && snapshot?.ok && snapshot.workspaceId === metadata.workspaceId ? ownedDot : undefined;
     const view = own ? data.projection?.details[metadata.dotId] : undefined;
     const detail = view?.data.dotId === metadata.dotId ? view.data : undefined;
     const selectedTask = detail?.tasks.find(task => task.id === taskId);
@@ -157,7 +159,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         memoryConflictDrafts.current.clear();
         setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
         setTaskId(null); setShowTools(false); setShowHistory(false); setShowDeliveries(false);
-        setShowInstruction(false); setShowTaskDetails(false); setManagingConnections(false);
+        setShowTaskDetails(false); setManagingConnections(false);
         setWorkBusy(null); setWorkFeedback(null);
     }, [memoryBinding]);
     React.useEffect(() => {
@@ -261,13 +263,14 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const muted = { color: colors.textSecondary, fontSize: 12, lineHeight: 21 };
     const heading = { color: colors.text, fontSize: 17, fontWeight: '600' as const };
     const button = { minHeight: 44, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh, justifyContent: 'center' as const };
-    const action = (label: string, onPress: () => void, disabled = false, compact = false) => <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
+    const action = (label: string, onPress: () => void, disabled = false, compact = false, accessibilityLabel = label) => <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} disabled={disabled}
         onPress={onPress} style={[button, compact && { minHeight: 34, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8 }, { opacity: disabled ? 0.5 : 1 }]}><Text style={body}>{label}</Text></Pressable>;
     // The selected tab owns the only filled chip, so the highlight can never be
     // mistaken for the page or another tab: weight and color move with it too.
     const tabButton = (item: Tab, selected: boolean, onPress: () => void, grow = false) => <Pressable key={item}
         accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected }} onPress={onPress}
-        style={[button, { alignItems: 'center', backgroundColor: selected ? colors.surfaceSelected : 'transparent' }, grow && { flexGrow: 1 }]}>
+        style={[button, { paddingHorizontal: 10, paddingVertical: 8, alignItems: 'center',
+            backgroundColor: selected ? colors.surfaceSelected : 'transparent' }, grow && { flexGrow: 1 }]}>
         <Text style={selected ? [body, { fontWeight: '600' as const }] : [body, { color: colors.textSecondary }]}>{tabLabels[item]}</Text></Pressable>;
     const toConversation = (text: string) => {
         setComposeRequest({ id: `${session.id}:${Date.now()}`, text });
@@ -313,19 +316,34 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             navigate(sessionId);
         }); } catch { if (operation.isCurrent()) setError('当前账号或服务器无法打开这条执行会话，请在 Dot 对话中核对执行端。'); }
     };
-    const sheet = (title: string, onClose: () => void, content: React.ReactNode, taskModal?: { visible: boolean; onDismiss: () => void }) => {
+    const sheet = (title: string, onClose: () => void, content: React.ReactNode, taskModal?: {
+        visible: boolean; onDismiss: () => void; footer?: React.ReactNode;
+    }) => {
         const Frame = taskModal ? SafeAreaView : View;
+        const size = { maxHeight: '90%', width: '100%', maxWidth: 620, borderRadius: 18, backgroundColor: colors.surface } as const;
         const body = <Frame style={{ flex: 1, backgroundColor: '#00000066', padding: 18, justifyContent: 'center', alignItems: 'center' }}>
-            <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled" accessibilityViewIsModal style={{ maxHeight: '90%', width: '100%', maxWidth: 620, borderRadius: 18, backgroundColor: colors.surface }} contentContainerStyle={{ padding: 24, gap: 18 }}>
+            {taskModal && narrowIos ? <View accessibilityViewIsModal style={size}>
+                <Text accessibilityRole="header" accessibilityLabel={title} numberOfLines={2}
+                    style={[heading, { paddingHorizontal: 18, paddingTop: 14, paddingBottom: 8 }]}>{title}</Text>
+                <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled"
+                    style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ paddingHorizontal: 18, paddingVertical: 12, gap: 12 }}>
+                    {content}
+                </ScrollView>
+                <View style={{ paddingHorizontal: 18, paddingVertical: 12, gap: 8, borderTopWidth: 1, borderTopColor: colors.divider }}>
+                    {taskModal.footer}
+                    {action('关闭', onClose)}
+                </View>
+            </View> : <ScrollView contentInsetAdjustmentBehavior="never" keyboardShouldPersistTaps="handled" accessibilityViewIsModal
+                style={size} contentContainerStyle={{ padding: 24, gap: 18 }}>
                 <Text accessibilityRole="header" style={heading}>{title}</Text>{content}{action('关闭', onClose)}
-            </ScrollView>
+            </ScrollView>}
         </Frame>;
         return <Modal transparent animationType="fade" visible={taskModal?.visible ?? true} onRequestClose={onClose} onDismiss={taskModal?.onDismiss}>
             {taskModal ? <SafeAreaProvider>{body}</SafeAreaProvider> : body}
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = compactPanel ? ['work', 'memory', 'activity'] : ['work', 'memory'];
+    const sideTabs: SideTab[] = compactPanel ? ['work', 'memory', 'activity', 'about'] : ['work', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -349,6 +367,14 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             }} />
     </>;
     const workSelected = panelTab === 'work';
+    const aboutSelected = panelTab === 'about';
+    const aboutPanel = profileDot
+        ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
+            onEdit={active ? () => router.push({ pathname: '/dots', params: { workspace: metadata.workspaceSessionId, manageDot: profileDot.id } }) : undefined} />
+        : <Text accessibilityLiveRegion="polite" style={{ ...muted, padding: 8 }}>
+            {data.error || error ? '暂时无法读取此 Dot 的资料。' : data.ready && snapshot?.ok
+                ? '当前会话无法查看此 Dot 的资料。' : '正在读取此 Dot 的资料…'}
+        </Text>;
     const tools = <>
         {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
         {!compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
@@ -363,18 +389,18 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const runWorkAction = async (task: Work, operation: WorkAction['operation']) => {
         if (!active || !own || !data.ready || workActionLock.current?.binding === memoryBinding) return;
         const sendRequestID = task.sendRequestID;
-        if (operation === 'cancel' ? !sendRequestID || !task.canCancelQueued : !task.canDismiss) return;
+        if (operation === 'cancel' ? !sendRequestID || !task.canCancelQueued
+            : operation === 'dismiss' ? !task.canDismiss || task.dismissedAt : !task.canRestore || !task.dismissedAt) return;
         const attempt = { binding: memoryBinding, taskId: task.id, operation };
         workActionLock.current = attempt;
         const current = () => workActionLock.current === attempt && memoryCurrent.current.active && memoryBindingIsCurrent();
-        const cancelling = operation === 'cancel';
-        const title = cancelling ? '取消任务' : '移出待办';
         try {
-            const confirmed = await GlobalModal.confirm(title, cancelling
-                ? `仅取消「${task.title}」这条尚未派发的任务。同一会话的其他任务会继续。`
-                : `仅将「${task.title}」移出待办。历史、原状态和失败原因会保留。若执行结果仍未确认，此操作只影响展示，不会停止远端执行。`,
-                { confirmText: title, cancelText: '返回' });
-            if (!confirmed || !current() || selectedWorkId.current !== task.id) return;
+            if (operation === 'cancel') {
+                const confirmed = await GlobalModal.confirm('取消任务',
+                    `仅取消「${task.title}」这条尚未派发的任务。同一会话的其他任务会继续。`,
+                    { confirmText: '取消任务', cancelText: '返回' });
+                if (!confirmed || !current() || selectedWorkId.current !== task.id) return;
+            }
             setWorkFeedback(null);
             setWorkBusy(attempt);
             const binding = { dotId: metadata.dotId, dotSessionId: session.id, taskId: task.id };
@@ -382,7 +408,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 ? { ...binding, operation, sendRequestID: sendRequestID! } : { ...binding, operation });
             if (!current()) return;
             if (result === 'dismissed') setShowHistory(true);
-            const text = { dismissed: '已移出待办，历史与原原因已保留。', canceled: '已核对原任务的取消回执。',
+            const text = { dismissed: '已移出待办。可从历史恢复，后台观察继续。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
                 finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。' }[result];
             setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' ? { pending: true } : {}) });
         } catch (cause) {
@@ -402,17 +428,53 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         }
     };
     const cancelInFlight = (task: Work) => workBusy?.binding === memoryBinding && workBusy.taskId === task.id && workBusy.operation === 'cancel';
+    const canCancelWork = (task: Work) => task.canCancelQueued && Boolean(task.sendRequestID) && !task.cancelPending && !cancelInFlight(task);
+    const canDismissWork = (task: Work) => task.canDismiss && !task.dismissedAt;
+    const canRestoreWork = (task: Work) => task.canRestore && !!task.dismissedAt;
+    const selectedWorkActions = selectedTask && <>
+        {canCancelWork(selectedTask) && action('取消任务', () => void runWorkAction(selectedTask, 'cancel'), Boolean(workBusy))}
+        {own && canDismissWork(selectedTask) && action('移出待办', () => void runWorkAction(selectedTask, 'dismiss'), !data.ready || Boolean(workBusy))}
+        {own && canRestoreWork(selectedTask) && action('恢复到待办', () => void runWorkAction(selectedTask, 'restore'), !data.ready || Boolean(workBusy))}
+    </>;
+    const selectedWorkFeedback = selectedTask && <>
+        {(selectedTask.cancelPending || narrowIos && cancelInFlight(selectedTask)) && <Text accessibilityLiveRegion="polite" style={muted}>
+            {selectedTask.cancelPending ? '已请求取消，正在核对原任务回执。' : '正在提交取消请求…'}
+        </Text>}
+        {narrowIos && !selectedTask.canDismiss && !selectedTask.dismissedAt && !selectedTask.cancelPending
+            && !cancelInFlight(selectedTask) && ['failed', 'blocked', 'observing'].includes(selectedTask.status)
+            && <Text accessibilityLiveRegion="polite" style={muted}>当前记录未确认可移出待办。可在「工作」中刷新核对。</Text>}
+        {workFeedback?.taskId === selectedTask.id && !selectedTask.dismissedAt
+            && (!workFeedback.pending || !selectedTask.cancelPending && !selectedTask.cancelUnavailable && !finishedWork.has(selectedTask.status))
+            && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
+                accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
+    </>;
     const sections = { attention: [] as Work[], current: [] as Work[], history: [] as Work[] };
     for (const task of detail?.tasks ?? []) {
         const execution = task.execution;
         const workspaceAttention = execution?.mode === 'worktree' && execution.workspaceState !== 'retired' && execution.reclaimState !== 'released'
             && (execution.reclaimState === 'attention' || execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN');
         // Hosted completion also sets needsReview; only the legacy reason represents a specific pending review.
-        if (task.dismissedAt) sections.history.push(task);
+        if (task.workSection) sections[task.workSection].push(task);
+        else if (task.dismissedAt) sections.history.push(task);
         else if (workNeedingAttention.has(task.status) || workspaceAttention || task.reason === 'execution_completed_needs_review') sections.attention.push(task);
         else if (finishedWork.has(task.status)) sections.history.push(task);
         else sections.current.push(task);
     }
+    const dismissibleHistory = narrowIos ? sections.history.filter(canDismissWork).length : 0;
+    const page = detail?.workPage;
+    const historyLabel = showHistory ? '收起历史工作' : page ? `展开历史工作 · ${page.historyTotal}`
+        : dismissibleHistory ? `展开历史工作 · ${dismissibleHistory} 项可移出` : '展开历史工作';
+    const pageButtons = (section: 'active' | 'history', count: number) => {
+        if (!page) return null;
+        const offset = section === 'active' ? page.activeOffset : page.historyOffset;
+        const total = section === 'active' ? page.activeTotal : page.historyTotal;
+        const size = section === 'active' ? 10 - Math.min(page.historyTotal, 4) : 10 - Math.min(page.activeTotal, 6);
+        const label = section === 'active' ? '工作' : '历史';
+        return <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+            {offset > 0 && action(`上一页${label}`, () => void data.loadWorkPage(section, Math.max(0, offset - size)), data.refreshing, true)}
+            {count > 0 && offset + count < total && action(`下一页${label}`, () => void data.loadWorkPage(section, offset + count), data.refreshing, true)}
+        </View>;
+    };
     const workRow = (task: Work, section?: keyof typeof sections) => {
         const foreground = section === 'attention' || section === 'current';
         const accent = !section ? undefined : task.status === 'failed' ? panelColors.failure
@@ -428,19 +490,32 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         const hint = !compactPanel ? (task.queueID && (task.status === 'queued' || task.status === 'waiting-resource') ? task.recovery : null)
             : foreground ? (workspace && workspace !== '任务结束后检查回收' && workspace !== '工作区已回收' ? workspace
                 : task.recovery || readableReason) : null;
-        return <Pressable key={task.id} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
+        const detailLabel = canCancelWork(task) ? '详情 · 可取消' : canDismissWork(task) ? '详情 · 可移出待办' : '详情';
+        const title = <Text style={[body, titleStyle, narrowIos && { flex: 1 }]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>;
+        return <View key={task.id} style={[{ gap: 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider },
+            section && dotPanelRowAccent(accent)]}>
+            <Pressable accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
             onPress={() => { setTaskId(task.id); setShowTaskDetails(false); }}
-            accessibilityHint={status}
-            style={[{ gap: compactPanel ? 2 : 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider },
-                section && dotPanelRowAccent(accent)]}>
-            <Text style={[body, titleStyle]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>
+            accessibilityHint={narrowIos ? `${status}，${detailLabel}` : status}
+            style={{ gap: compactPanel ? 2 : 6 }}>
+            {narrowIos ? <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                {title}
+                <Text style={[muted, { flexShrink: 1, color: panelColors.secondary }]}>{detailLabel}</Text>
+            </View> : title}
             <Text style={[muted, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
                 {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
             </Text>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
             {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
-        </Pressable>;
+            </Pressable>
+            {own && <View style={{ alignItems: 'flex-start' }}>
+                {section === 'attention' && canDismissWork(task) && action('移出待办', () => void runWorkAction(task, 'dismiss'),
+                    !data.ready || Boolean(workBusy), false, `移出待办：${task.title}`)}
+                {section === 'history' && canRestoreWork(task) && action('恢复到待办', () => void runWorkAction(task, 'restore'),
+                    !data.ready || Boolean(workBusy), false, `恢复到待办：${task.title}`)}
+            </View>}
+        </View>;
     };
     const deliveries = detail?.pendingIntegration && <>
         <Text accessibilityRole="header" style={heading}>交付候选 · {detail.pendingIntegration.total}</Text>
@@ -483,20 +558,25 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {!compactPanel && tools}
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
-        <ScrollView key={compactPanel ? panelTab : 'panel'} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
-            {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
-            {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
-            {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
-            {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
-            {compactPanel && panelTab === 'activity' ? <>
+        <ScrollView key={compactPanel || aboutSelected ? panelTab : 'panel'} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {!aboutSelected && <>
+                {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
+                {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
+                {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
+                {!selectedTask && workFeedback && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
+                    accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
+                {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
+            </>}
+            {aboutSelected ? aboutPanel : compactPanel && panelTab === 'activity' ? <>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
-            </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : compactPanel ? <>
+            </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : compactPanel || page ? <>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     {sections.attention.length > 0 || sections.current.length > 0
-                        ? <Text accessibilityRole="header" style={heading}>{sections.attention.length ? '待处理' : '推进中'}</Text>
+                        ? <Text accessibilityRole="header" style={heading}>{page?.attentionTotal
+                            ? `待处理 · ${page.attentionTotal}` : sections.attention.length ? '待处理' : '推进中'}</Text>
                         : <View style={{ flex: 1 }}>
                             {!detail ? !workError && <Text accessibilityLiveRegion="polite" style={muted}>{own && !data.refreshing ? '尚未收到这个 Dot 的工作记录。' : '正在读取此 Dot 的工作…'}</Text>
-                                : <Text style={muted}>{workTruncated ? '本次快照未发现待处理或进行中的工作' : '当前没有待处理或进行中的工作'}</Text>}
+                                : <Text style={muted}>{!page && workTruncated ? '本次快照未发现待处理或进行中的工作' : '当前没有待处理或进行中的工作'}</Text>}
                         </View>}
                     {action('刷新工作项', () => void data.refresh(), data.refreshing, true)}
                 </View>
@@ -506,22 +586,17 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                         {sections.attention.length > 0 && <Text accessibilityRole="header" style={heading}>推进中</Text>}
                         {sections.current.map(task => workRow(task, 'current'))}
                     </View>}
-                    {workTruncated && <Text style={muted}>工作台已读取 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
+                    {pageButtons('active', sections.attention.length + sections.current.length)}
+                    {!page && workTruncated && <Text style={muted}>工作台已读取 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
                     {detail.pendingIntegration && detail.pendingIntegration.total > 0 && <>
                         {action(showDeliveries ? '收起交付候选' : `查看交付候选 · ${detail.pendingIntegration.total}`, () => setShowDeliveries(value => !value), false, true)}
                         {showDeliveries && deliveries}
                     </>}
                 </>}
-                {instruction && <View style={{ gap: 4, paddingVertical: 6 }}>
-                    <Text accessibilityRole="header" style={heading}>Dot 职责</Text>
-                    <Text selectable style={body}>{showInstruction || instruction.length <= 66 ? instruction : `${instruction.slice(0, 66)}…`}</Text>
-                    {instruction.length > 66 && <View style={{ alignItems: 'flex-start' }}>
-                        {action(showInstruction ? '收起职责' : '查看完整职责', () => setShowInstruction(value => !value), false, true)}
-                    </View>}
-                </View>}
-                {sections.history.length > 0 && <>
-                    {action(showHistory ? '收起历史工作' : '展开历史工作', () => setShowHistory(value => !value), false, true)}
+                {(page?.historyTotal ?? sections.history.length) > 0 && <>
+                    {action(historyLabel, () => setShowHistory(value => !value), false, true)}
                     {showHistory && <>{sections.history.map(task => workRow(task, 'history'))}
+                        {pageButtons('history', sections.history.length)}
                         {view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
                     </>}
                 </>}
@@ -533,7 +608,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {workTruncated && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
                 {deliveries}
             </>}
-            {!compactPanel && view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
+            {!aboutSelected && !compactPanel && view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
         </ScrollView>
     </View>;
     if (retired) return <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, paddingTop: topInset, gap: 12 }}>
@@ -580,16 +655,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
             {selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
-            {selectedTask.canCancelQueued && selectedTask.sendRequestID && !selectedTask.cancelPending && !cancelInFlight(selectedTask)
-                && action('取消任务', () => void runWorkAction(selectedTask, 'cancel'), Boolean(workBusy))}
-            {selectedTask.canDismiss && !selectedTask.dismissedAt && !selectedTask.cancelPending
-                && action('移出待办', () => void runWorkAction(selectedTask, 'dismiss'), Boolean(workBusy))}
+            {!narrowIos && selectedWorkActions}
             {selectedTask.cancelUnavailable && <Text style={muted}>当前执行端暂不支持按轮取消已派发的任务。</Text>}
-            {selectedTask.cancelPending && <Text style={muted}>已请求取消，正在核对原任务回执。</Text>}
-            {workFeedback?.taskId === selectedTask.id && !selectedTask.dismissedAt
-                && (!workFeedback.pending || !selectedTask.cancelPending && !selectedTask.cancelUnavailable && !finishedWork.has(selectedTask.status))
-                && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
-                accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
+            {!narrowIos && selectedWorkFeedback}
             {selectedTask.reason && <Text style={muted}>状态原因：{testloopWorkQueueReason(selectedTask.reason)}</Text>}
             {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID ? '下次状态检查' : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
@@ -598,7 +666,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
-        </>, { visible: active && !workspaceAfterDismiss, onDismiss: () => {
+        </>, { visible: active && !workspaceAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
             if (!workspaceAfterDismiss) return;
             setWorkspaceAfterDismiss(null);
             setTaskId(null);

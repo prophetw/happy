@@ -11,7 +11,7 @@ import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDots
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
-    mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
+    isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
 type ReceiptCheck = { checking: boolean; message: string };
 type CommandFeedback = { target: string | undefined; error?: string; notice?: string };
@@ -54,6 +54,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const states = journal && journal.scope === commandScope ? journal.states : emptyJournal;
     const journalRead = React.useRef(0);
     const [live, setLive] = React.useState<{ key: string; snapshot: TestloopDotsSnapshot } | null>(null);
+    const workOffsets = React.useMemo(() => ({ activeOffset: 0, historyOffset: 0 }), [readKey]);
     const raw = React.useMemo(() => {
         const read = mergeDotsWorkspaceRead(history, live?.key === readKey ? live.snapshot : readResults.get(readKey));
         return states.reduce((projection, { command, result }) => {
@@ -143,12 +144,19 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
             for (const batch of batches) {
                 const request = { schemaVersion: 1 as const, workspaceId, requestId: randomUUID(),
                     ...(detailDotId ? { action: 'inspect' as const, dotId: detailDotId } : { action: 'list' as const }),
+                    ...(detailDotId && (workOffsets.activeOffset || workOffsets.historyOffset) ? { workPage: { ...workOffsets } } : {}),
                     ...(batch.length ? { archiveSessionIds: batch } : {}) };
                 const received = await readDotsWorkspace(sessionId, request);
                 if (!current()) return;
+                const prior = readResults.get(readKey);
+                if (prior && isOlderDotsWorkspaceSnapshot(received, prior)) continue;
                 for (const deletion of received.deletedDots ?? []) deletions.set(deletion.requestId, deletion);
                 // Each network page is bounded to 50 proofs; the local view combines verified pages.
                 const snapshot = { ...received, ...(deletions.size ? { deletedDots: [...deletions.values()] } : {}) };
+                if (snapshot.workbench?.detail?.workPage) {
+                    const { activeOffset, historyOffset } = snapshot.workbench.detail.workPage;
+                    Object.assign(workOffsets, { activeOffset, historyOffset });
+                }
                 readResults.delete(readKey); readResults.set(readKey, snapshot);
                 if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
                 setLive({ key: readKey, snapshot });
@@ -160,7 +168,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         });
         inFlightRead.current = { epoch, promise };
         return promise;
-    }, [sessionId, workspaceId, detailDotId, readKey, active, validBinding]);
+    }, [sessionId, workspaceId, detailDotId, readKey, active, validBinding, workOffsets]);
 
     const checkCommand = React.useCallback((command: DotsWorkspaceCommand): Promise<void> => {
         if (!commandScope || !validBinding()) return Promise.resolve();
@@ -248,11 +256,23 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         if (!projection.snapshot?.ok || !projection.snapshot.dots.some(dot => dot.id === request.dotId && dot.sessionId === request.dotSessionId))
             throw new Error('assistant_dot_binding_changed');
         try {
-            return await requestDotWorkAction(sessionId, workspaceId, request);
+            const status = await requestDotWorkAction(sessionId, workspaceId, request);
+            await inFlightRead.current?.promise;
+            if (status === 'dismissed') workOffsets.historyOffset = 0;
+            if (status === 'restored') workOffsets.activeOffset = 0;
+            return status;
         } finally {
             await inFlightRead.current?.promise;
             if (mounted.current && epoch === generation.current && validBinding()) await refreshDirectory();
         }
+    };
+    const loadWorkPage = async (section: 'active' | 'history', offset: number) => {
+        if (!ready || !active || !validBinding()) return;
+        const epoch = generation.current;
+        await inFlightRead.current?.promise;
+        if (!mounted.current || epoch !== generation.current || !validBinding()) return;
+        workOffsets[section === 'active' ? 'activeOffset' : 'historyOffset'] = offset;
+        await refreshDirectory();
     };
     const waitingForWorkCancel = detailDotId !== undefined && raw.details[detailDotId]?.data.tasks.some(task => task.cancelPending);
     useFocusEffect(React.useCallback(() => {
@@ -432,6 +452,6 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork,
+        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage,
     };
 }

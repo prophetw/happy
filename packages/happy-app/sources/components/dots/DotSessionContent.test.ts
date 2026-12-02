@@ -2,11 +2,12 @@ import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
+const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true }));
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'Modal', 'TextInput'].map(name => [name, host(name)])),
+        Alert: { alert: mocks.nativeAlert },
         Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: mocks.push }) }));
@@ -81,6 +82,7 @@ beforeEach(() => {
         currentStatus: request.operation.action === 'forget' ? 'deleted' : 'active', duplicate: false, indexing: 'pending',
     } }; });
     mocks.confirm.mockReset();
+    mocks.nativeAlert.mockReset();
     mocks.submit.mockReset();
     mocks.actOnWork.mockReset();
     mocks.navigate.mockReset();
@@ -92,6 +94,49 @@ const pressControl = async (renderer: ReturnType<typeof create>, label: string) 
     expect(control, label).toBeTruthy();
     await act(async () => { control.props.onPress(); });
 };
+
+it.each(['web', 'ios'])('reads only the bound Dot in the shared detail tab on %s', async platform => {
+    mocks.platform = platform;
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const otherId = '33333333-3333-4333-8333-333333333333';
+    const instruction = '第一段说明\n\n' + '持续核对验收证据并汇总后续事项。'.repeat(18) + '\n末段交付说明';
+    const first = { id: dotId, sessionId: 'dot-session', name: '交付助理', instruction,
+        settings: { model: 'chat-only-model' }, dispatchDefaults: { agent: 'codex', model: 'configured-model' } };
+    const second = { id: otherId, sessionId: 'other-session', name: '回归助理', instruction: '  \n  ' };
+    const props = { session: { id: first.sessionId, presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId },
+        children: () => null };
+    mocks.data = { projection: { snapshot: { ok: true, workspaceId, dots: [first, second] }, details: {} } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    const text = () => renderer.root.findAllByType('Text').map((node: any) => node.props.children);
+    await pressControl(renderer, '工作');
+    expect(text().some((value: unknown) => typeof value === 'string' && value.includes('第一段说明'))).toBe(false);
+    for (const tab of ['对话', '工作', '记忆', '活动', '本 Dot']) expect(panelControl(renderer, tab)).toBeTruthy();
+    await pressControl(renderer, '本 Dot');
+    expect(text()).toContain('交付助理');
+    expect(text()).toContain('configured-model');
+    expect(text()).not.toContain('chat-only-model');
+    expect(text()).not.toContain(instruction);
+    await pressControl(renderer, '展开完整职责');
+    expect(text()).toContain(instruction);
+    await pressControl(renderer, '编辑职责');
+    expect(mocks.push).toHaveBeenLastCalledWith({ pathname: '/dots', params: { workspace: 'workspace-session', manageDot: dotId } });
+    await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props,
+        session: { ...props.session, id: second.sessionId }, metadata: { ...props.metadata, dotId: otherId } })));
+    expect(text()).toContain('回归助理');
+    expect(text()).toContain('尚未设置职责。');
+    expect(text()).toContain('未单独配置，派活时使用执行端默认值。');
+    expect(text()).not.toContain(instruction);
+    expect(text()).not.toContain('configured-model');
+    await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props, metadata: { ...props.metadata, dotId: otherId } })));
+    expect(text()).toContain('当前会话无法查看此 Dot 的资料。');
+    expect(text()).not.toContain('回归助理');
+    expect(panelControl(renderer, '编辑职责')).toBeUndefined();
+    await act(async () => renderer.unmount());
+});
+
 it.each(['web', 'ios', 'android'])('confirms clear on %s and waits for a replacement session', async platform => {
     mocks.platform = platform;
     let mounts = 0;
@@ -590,6 +635,119 @@ it('shows queue/resource/location state and cancels by the original send without
     await act(async()=>renderer.unmount());
 });
 
+async function mountNarrowIosWork() {
+    mocks.platform = 'ios';
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const props = { session: { id: 'dot-session', presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    const tasks = [
+        { id: 'queued', title: '同会话排队单', status: 'waiting-resource', executionSessionId: 'actual-session',
+            sendRequestID: 'original-send', queueReason: 'session_turn', canCancelQueued: true },
+        { id: 'dispatched', title: '同会话已派发单', status: 'running', executionSessionId: 'actual-session',
+            sendRequestID: 'other-send', cancelUnavailable: true },
+        { id: 'failed', title: '失败无会话单', status: 'failed', executionSessionId: null, canDismiss: true, reason: 'SPAWN_NOT_STARTED' },
+        { id: 'unknown', title: '阻塞且未核实原请求', status: 'blocked', executionSessionId: null, reason: 'SPAWN_NOT_CONFIRMED' },
+        { id: 'completed', title: '已完成单', status: 'completed', executionSessionId: 'actual-session' },
+        { id: 'dismissed', title: '已移出单', status: 'failed', executionSessionId: null, dismissedAt: '2026-12-01T00:00:00Z', canRestore: true, reason: 'SPAWN_NOT_STARTED' },
+    ].map(task => ({ ...task, kind: 'delegate', projectID: 'fixture-project', steps: [], businessVerification: 'unverified',
+        instruction: '这是一条用于检查详情滚动的原始要求。'.repeat(28) }));
+    mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: props.session.id }] },
+        details: { [dotId]: { data: { dotId, tasks, taskTotal: tasks.length, memory: null } } } } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await act(async () => renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
+        .props.onLayout({ nativeEvent: { layout: { width: 375 } } }));
+    await pressControl(renderer, '工作');
+    return { renderer, dotId };
+}
+
+it('shows a visible details affordance and identifies dismissible history on narrow iOS', async () => {
+    const { renderer } = await mountNarrowIosWork();
+    const copy = (label: string) => panelControl(renderer, label)?.findAllByType('Text').map((node: any) => node.props.children);
+    expect(copy('查看工作项：同会话排队单')).toContain('详情 · 可取消');
+    expect(copy('查看工作项：同会话已派发单')).toContain('详情');
+    expect(panelControl(renderer, '查看工作项：失败无会话单')).toBeUndefined();
+    await pressControl(renderer, '展开历史工作 · 1 项可移出');
+    expect(copy('查看工作项：失败无会话单')).toContain('详情 · 可移出待办');
+    expect(copy('查看工作项：已移出单')).toContain('已移出待办');
+    await act(async () => renderer.unmount());
+});
+
+it('keeps eligible iOS work actions outside the detail scroll and uses native confirmation', async () => {
+    const { renderer, dotId } = await mountNarrowIosWork();
+    const { Modal } = await vi.importActual<typeof import('@/modal/ModalManager')>('@/modal/ModalManager');
+    mocks.confirm.mockImplementation(Modal.confirm.bind(Modal));
+    const nativeSheet = () => renderer.root.findByType('Modal').findByType('SafeAreaView');
+    const insideScroll = () => nativeSheet().findByType('ScrollView').findAllByType('Pressable')
+        .map((item: any) => item.props.accessibilityLabel);
+    await pressControl(renderer, '查看工作项：同会话排队单');
+    expect(nativeSheet().findByType('ScrollView').props.contentInsetAdjustmentBehavior).toBe('never');
+    expect(insideScroll()).not.toContain('取消任务');
+    await pressControl(renderer, '取消任务');
+    const [cancelTitle, cancelMessage, cancelButtons] = mocks.nativeAlert.mock.calls[0];
+    expect(cancelTitle).toBe('取消任务');
+    expect(cancelMessage).toContain('同一会话的其他任务会继续');
+    await act(async () => cancelButtons[0].onPress());
+    expect(mocks.actOnWork).not.toHaveBeenCalled();
+    mocks.actOnWork.mockResolvedValueOnce('pending');
+    await pressControl(renderer, '取消任务');
+    await act(async () => mocks.nativeAlert.mock.calls[1][2][1].onPress());
+    expect(mocks.actOnWork).toHaveBeenCalledExactlyOnceWith({ operation: 'cancel', dotId,
+        dotSessionId: 'dot-session', taskId: 'queued', sendRequestID: 'original-send' });
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '查看工作项：同会话已派发单');
+    expect(panelControl(renderer, '取消任务')).toBeUndefined();
+    expect(panelControl(renderer, '移出待办')).toBeUndefined();
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '展开历史工作 · 1 项可移出');
+    for (const title of ['已完成单', '已移出单']) {
+        await pressControl(renderer, `查看工作项：${title}`);
+        expect(panelControl(renderer, '取消任务')).toBeUndefined();
+        expect(panelControl(renderer, '移出待办')).toBeUndefined();
+        await pressControl(renderer, '关闭');
+    }
+    await pressControl(renderer, '查看工作项：失败无会话单');
+    expect(insideScroll()).not.toContain('移出待办');
+    expect(panelControl(renderer, '查看执行会话')).toBeUndefined();
+    mocks.actOnWork.mockResolvedValueOnce('dismissed');
+    await pressControl(renderer, '移出待办');
+    expect(mocks.nativeAlert).toHaveBeenCalledTimes(2);
+    expect(mocks.actOnWork).toHaveBeenLastCalledWith({ operation: 'dismiss', dotId, dotSessionId: 'dot-session', taskId: 'failed' });
+    expect(JSON.stringify(nativeSheet().findAllByType('Text').map((node: any) => node.props.children))).toContain('SPAWN_NOT_STARTED');
+    await pressControl(renderer, '关闭');
+    mocks.actOnWork.mockResolvedValueOnce('restored');
+    await pressControl(renderer, '恢复到待办：已移出单');
+    expect(mocks.actOnWork).toHaveBeenLastCalledWith({ operation: 'restore', dotId, dotSessionId: 'dot-session', taskId: 'dismissed' });
+    await act(async () => renderer.unmount());
+});
+
+it('explains unavailable dismissal next to the iOS task controls without treating technical details as permission', async () => {
+    const { renderer } = await mountNarrowIosWork();
+    const explanation = '当前记录未确认可移出待办。可在「工作」中刷新核对。';
+    const detailText = () => JSON.stringify(renderer.root.findByType('Modal').findAllByType('Text').map((node: any) => node.props.children));
+    await pressControl(renderer, '查看工作项：阻塞且未核实原请求');
+    await pressControl(renderer, '查看技术详情');
+    expect(detailText()).toContain('fixture-project');
+    expect(panelControl(renderer, '取消任务')).toBeUndefined();
+    expect(panelControl(renderer, '移出待办')).toBeUndefined();
+    expect(detailText()).toContain(explanation);
+    expect(renderer.root.findByType('Modal').findByType('ScrollView').findAllByType('Text')
+        .some((node: any) => node.props.children === explanation)).toBe(false);
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '展开历史工作 · 1 项可移出');
+    await pressControl(renderer, '查看工作项：失败无会话单');
+    expect(panelControl(renderer, '查看技术详情')).toBeTruthy();
+    expect(panelControl(renderer, '移出待办')).toBeTruthy();
+    expect(detailText()).not.toContain(explanation);
+    await pressControl(renderer, '关闭');
+    await pressControl(renderer, '查看工作项：已移出单');
+    expect(detailText()).toContain('已移出待办 · 原状态和原因保留');
+    expect(detailText()).not.toContain(explanation);
+    expect(mocks.actOnWork).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
 it('dismisses the iOS task sheet before opening its original workspaces', async () => {
     mocks.platform = 'ios';
     const task = { id: 'task', title: '任务', kind: 'delegate', status: 'completed', sendRequestID: 'original',
@@ -643,7 +801,7 @@ it('puts actionable and ongoing work first and preserves history and the origina
     const labels = () => renderer.root.findAllByType('Pressable').map((node: any) => node.props.accessibilityLabel)
         .filter((label: string | undefined) => label?.startsWith('查看工作项：'));
     expect(labels()).toEqual(['查看工作项：权限待处理', '查看工作项：仍在执行']);
-    expect(JSON.stringify(renderer.toJSON())).toContain('核对发布权限和版本。');
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('核对发布权限和版本。');
     expect(JSON.stringify(renderer.toJSON())).toContain('执行授权已失效，需要更新授权后继续');
     await pressControl(renderer, '展开历史工作');
     expect(labels()).toEqual(['查看工作项：权限待处理', '查看工作项：仍在执行', '查看工作项：已结束任务', '查看工作项：过去失败']);
