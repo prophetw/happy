@@ -55,7 +55,7 @@ async function run() {
     };
     const extra=request.temporary?[temp]:[];
     if(existsSync(temp)&&request.temporary)own(temp);
-    if(existsSync(cwd)||!request.archive)own(cwd);
+    if(existsSync(cwd)||(!request.archive && !request.temporary))own(cwd);
     if(request.archive) {
         own(archiveRoot);
         const root=join(archiveRoot,request.archive), saved=join(root,'checkout'), auxiliary=join(root,'temporary');

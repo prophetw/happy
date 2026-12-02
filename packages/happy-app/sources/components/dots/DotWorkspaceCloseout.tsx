@@ -120,6 +120,8 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh,o
         !execution?.baseCommit && '创建基线'].filter(Boolean).join('、');
     return <View testID="dot-workspace-closeout" style={{gap:4}}>
         <Text selectable style={label}>交付 · {confirmed ? '已合入 '+execution.deliveryRemote+' '+execution.deliveryTarget+' '+execution.mergedTarget
+            : execution?.releaseKind==='branch-retained' ? `已提交到本地分支（未合入主干 · 物理检出已释放${execution.retainedBranch ? ` · ${execution.retainedBranch}` : ''}）`
+            : execution?.resultCommit && execution.baseCommit && execution.resultCommit !== execution.baseCommit && !execution.dirty ? '已提交到本地分支（未合入主干）'
             : choice==='deliver' || execution?.deliveryPhase ? message(execution?.deliveryBlocker ?? execution?.reclaimReason ?? '等待项目验收及远端合入回执')
             : choice==='reclaim' ? task.result ? '原执行报告可在本卡查看' : '等待原执行报告' : '未请求自动合入'}</Text>
         {confirmed && <Text selectable style={label}>本地主干 · {localMainStatus(execution.localMain)}{localMainEvidence(execution.localMain,fullEvidence)}</Text>}

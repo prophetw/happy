@@ -5,8 +5,8 @@ import { randomUUID } from 'expo-crypto';
 import { z } from 'zod';
 import { useUnistyles } from 'react-native-unistyles';
 import {
-    workspaceDiscardRequestSchema, workspaceDiscardTaskSchema, workspaceMutationResultSchema,
-    type WorkspaceDiscardTask, type WorkspaceTicket,
+    workspaceDiscardCreateSchema, workspaceDiscardRequestSchema, workspaceDiscardTaskSchema, workspaceMutationResultSchema,
+    workspaceScheduleDiscardRequestSchema, type WorkspaceDiscardCreate, type WorkspaceDiscardTask, type WorkspaceTicket,
 } from '@slopus/happy-wire';
 import { apiSocket } from '@/sync/apiSocket';
 import { readDotWorkDiscardTarget, type DotWorkDiscardBinding, type DotWorkDiscardTarget } from '@/sync/dotsWorkspaceRead';
@@ -14,20 +14,23 @@ import { WorkspaceManagerError, workspaceManagerRpcClient } from '@/sync/workspa
 import { workspaceReason } from './WorkspaceReclaimNotice';
 
 const attemptSchema = z.strictObject({
-    request: workspaceDiscardRequestSchema,
-    task: workspaceDiscardTaskSchema,
+    request: z.union([workspaceDiscardRequestSchema, workspaceScheduleDiscardRequestSchema]),
+    task: workspaceDiscardTaskSchema.optional(),
+    create: workspaceDiscardCreateSchema.optional(),
     phase: z.enum(['pending','released','done']),
 });
 type Attempt = z.infer<typeof attemptSchema>;
-const sameTask = (a: WorkspaceDiscardTask, b: WorkspaceDiscardTask) =>
-    a.grantID === b.grantID && a.state === b.state && a.queueID === b.queueID && a.requestID === b.requestID && a.sessionID === b.sessionID;
+const sameTask = (a?: WorkspaceDiscardTask, b?: WorkspaceDiscardTask) =>
+    a?.grantID === b?.grantID && a?.state === b?.state && a?.queueID === b?.queueID && a?.requestID === b?.requestID && a?.sessionID === b?.sessionID;
+const sameCreate = (a?: WorkspaceDiscardCreate, b?: WorkspaceDiscardCreate) =>
+    a?.grantID === b?.grantID && a?.state === b?.state && a?.createRequestID === b?.createRequestID && a?.sessionID === b?.sessionID;
 const sameTarget = (a: DotWorkDiscardTarget, b: DotWorkDiscardTarget) =>
-    a.machineID === b.machineID && a.projectID === b.projectID && sameTask(a.task,b.task);
+    a.machineID === b.machineID && a.projectID === b.projectID && sameTask(a.task, b.task) && sameCreate(a.create, b.create);
 
 export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, current, hasBinding, dismissed, dismiss, onReleased, failed = true }: {
     binding: DotWorkDiscardBinding; workspaceSessionId: string; accountScope: string;
     current: () => boolean; hasBinding: boolean; dismissed: boolean; failed?:boolean;
-    dismiss: (task: WorkspaceDiscardTask) => Promise<unknown>;
+    dismiss: (task?: WorkspaceDiscardTask) => Promise<unknown>;
     onReleased: () => void;
 }) {
     const { theme: { colors } } = useUnistyles();
@@ -85,28 +88,31 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
         if (catalog.machineID!==target.machineID) throw Error('WORKSPACE_SCOPE_DENIED');
         const project=catalog.projects.find(project=>project.id===target.projectID);
         if (!project) throw Error('WORKSPACE_DISCARD_PROJECT_UNAVAILABLE');
-        if (!project.allowApply || !project.allowDiscard) {
-            setError('此项目未授权永久删除工作区。请由执行电脑上的 Workspace Owner 检查该项目的 allowApply 和 allowDiscard 策略；你仍可普通移出待办。');
+        if (!project.allowApply) {
+            setError('此项目暂未开启工作区操作。你仍可普通移出待办。');
             return;
         }
         if (!catalog.taskDiscard) {
             setError('此执行电脑的 Workspace Owner 尚未提供按原任务回执删除。');
             return;
         }
-        const ticket=await client.plan({ action:'task-discard-plan',...target });
+        const ticket = target.task
+            ? await client.plan({ action:'task-discard-plan', machineID:target.machineID, projectID:target.projectID, task:target.task })
+            : await client.plan({ action:'create-discard-plan', machineID:target.machineID, projectID:target.projectID, create:target.create! });
         if (valid()) setPreview({ target,ticket,project:project.name });
     });
     const reconcile = async (entry: Attempt) => {
-        const { request, task }=entry;
+        const { request, task, create }=entry;
         const state=workspaceMutationResultSchema.parse(await owner(request.machineID).result({action:'result',
-            machineID:request.machineID,projectID:request.projectID,workspaceID:request.workspaceID,operationID:request.operationID,task}));
+            machineID:request.machineID,projectID:request.projectID,workspaceID:request.workspaceID,operationID:request.operationID,
+            ...(task ? { task } : {}), ...(create ? { create } : {})}));
         if (!valid()) return;
-        if (state.status==='pending') throw Error('WORKSPACE_DISCARD_PENDING');
+        if (state.status==='pending') throw Error(request.action==='schedule-discard' ? 'scheduled_after_task_end' : 'WORKSPACE_DISCARD_PENDING');
         if (state.status!=='settled' || state.receipt?.state!=='removed') {
             if (state.status==='settled' && entry.phase==='pending') await persist(null);
             throw Error(state.error ?? state.receipt?.reason ?? 'WORKSPACE_RESULT_UNKNOWN');
         }
-        if (state.receipt.planID!==request.confirmedPlanID || state.receipt.retainedRef!=='') throw Error('WORKSPACE_RESULT_UNKNOWN');
+        if (request.action==='discard' && (state.receipt.planID!==request.confirmedPlanID || state.receipt.retainedRef!=='')) throw Error('WORKSPACE_RESULT_UNKNOWN');
         if (!valid()) return;
         if (entry.phase!=='released') await persist({ ...entry,phase:'released' });
         if (!valid()) return;
@@ -132,9 +138,9 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
             return;
         }
         if (!valid()) return;
-        const entry:Attempt={ phase:'pending',task:target.task, request:{ action:'discard',
-            machineID:target.machineID,projectID:target.projectID,workspaceID:ticket.plan.workspaceID,
-            operationID:randomUUID(),ticket:ticket.ticket,confirmedPlanID:ticket.plan.id } };
+        const entry:Attempt={ phase:'pending', ...(target.task ? { task: target.task } : {}), ...(target.create ? { create: target.create } : {}),
+            request:{ action:'discard', machineID:target.machineID, projectID:target.projectID, workspaceID:ticket.plan.workspaceID,
+                operationID:randomUUID(), ticket:ticket.ticket, confirmedPlanID:ticket.plan.id } };
         await persist(entry);
         if (!valid()) return;
         setPreview(undefined);
@@ -147,6 +153,28 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
             // An ambiguous submission can only be reconciled against the original operation.
         }
         await reconcile(entry);
+    });
+    const scheduleAfterEnd = () => void run(async()=>{
+        if (!preview) return;
+        const { target, ticket } = preview;
+        const entry:Attempt={ phase:'pending', ...(target.task ? { task: target.task } : {}), ...(target.create ? { create: target.create } : {}),
+            request:{ action:'schedule-discard', machineID:target.machineID, projectID:target.projectID, workspaceID:ticket.plan.workspaceID,
+                operationID:randomUUID(), ...(target.task ? { task: target.task } : {}), ...(target.create ? { create: target.create } : {}) } };
+        await persist(entry);
+        if (!valid()) return;
+        setPreview(undefined);
+        try {
+            const res = await owner(entry.request.machineID).mutate(entry.request);
+            if (res.status === 'settled' && res.receipt?.state === 'removed') {
+                await reconcile(entry);
+                return;
+            }
+        } catch (cause) {
+            if (cause instanceof WorkspaceManagerError && cause.rejected) {
+                await persist(null);
+                throw cause;
+            }
+        }
     });
     const button = (label:string, onPress:()=>void, danger=false) =>
         <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled:busy||!ready }}
@@ -163,9 +191,11 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
         {attempt ? <>
             <Text style={text} accessibilityLiveRegion="polite">
                 {attempt.phase==='done' ? '工作区已释放。恢复待办不会重建检出。'
-                    : attempt.phase==='released' ? '工作区已释放，等待补办移出。' : '永久删除已确认，等待 Owner 回执。'}
+                    : attempt.phase==='released' ? '工作区已释放，等待补办移出。'
+                    : attempt.request.action==='schedule-discard' ? '已预约在任务结束后自动删除，条件满足后将沿同一回执自动执行。'
+                    : '永久删除已确认，等待 Owner 回执。'}
             </Text>
-            <Text selectable style={text}>Owner 回执 · {attempt.request.operationID}</Text>
+            <Text selectable style={text}>回执编号 · {attempt.request.operationID}</Text>
             {attempt.phase==='released' && button('仅补办移出待办',()=>void run(()=>reconcile(attempt)))}
             {attempt.phase==='pending' && button('核对释放回执',()=>void run(()=>reconcile(attempt)))}
         </> : preview ? <View style={{gap:8,padding:12,borderWidth:1,borderColor:colors.divider,borderRadius:10}}>
@@ -174,11 +204,21 @@ export function DotWorkDiscard({ binding, workspaceSessionId, accountScope, curr
             {preview.ticket.plan.eligible && preview.ticket.plan.discardTarget && preview.ticket.plan.branch ? <>
                 <Text selectable style={text}>检出目录 · {preview.ticket.plan.discardTarget.directory}</Text>
                 <Text selectable style={text}>专属临时目录 · {preview.ticket.plan.discardTarget.temporaryDirectory}</Text>
-                <Text selectable style={text}>本地任务分支 · {preview.ticket.plan.branch}</Text>
-                <Text style={text}>将丢弃该检出、暂存和未提交改动、专属临时文件及上述本地分支。Owner 确认释放后才移出待办。原回报与回执仍可查看。</Text>
+                <Text selectable style={text}>本地分支 · {preview.ticket.plan.branch}</Text>
+                {preview.ticket.plan.discardImpact?.dirty && <Text style={text}>包含未提交或未跟踪改动，确认后将放弃。</Text>}
+                {preview.ticket.plan.discardImpact?.unmerged && <Text style={text}>包含未合入主干的本地提交，确认后将放弃。</Text>}
+                {preview.ticket.plan.discardImpact?.absent && <Text style={text}>目录和 Git 登记已不存在；确认后将核销记录并清理残留分支/临时目录。</Text>}
+                {preview.ticket.plan.discardImpact?.branchPreserved && <Text style={text}>非任务分支将保留，本次只移除物理检出目录。</Text>}
+                <Text style={text}>将丢弃该检出、暂存和未提交改动、专属临时文件及任务分支。确认释放后自动移出待办。原回报与回执仍可查看。</Text>
                 {button('确认删除并移出待办',confirm,true)}
-            </> : preview.ticket.plan.reasons.map(reason=><Text key={reason} style={text}>{workspaceReason(reason)}</Text>)}
+            </> : <>
+                {preview.ticket.plan.reasons.map(reason=><Text key={reason} style={text}>{workspaceReason(reason)}</Text>)}
+                {preview.ticket.plan.canScheduleDiscard && <>
+                    <Text style={text}>工作区仍在使用中。可以预约在任务结束后自动删除。</Text>
+                    {button('任务结束后自动删除',scheduleAfterEnd,true)}
+                </>}
+            </>}
             {button('返回',()=>setPreview(undefined))}
-        </View> : !dismissed && hasBinding && button(failed ? '移出待办并删除工作区' : '放弃本单成果并释放',prepare)}
+        </View> : !dismissed && hasBinding && button(failed ? '移出待办并删除工作区' : '删除工作区',prepare)}
     </View>;
 }

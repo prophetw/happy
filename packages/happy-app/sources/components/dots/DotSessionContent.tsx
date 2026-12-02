@@ -51,16 +51,26 @@ const memoryDraftKey = (draft: Pick<MemoryDraft, 'scope' | 'key'>) => JSON.strin
 function taskWorkspaceSummary(execution?: {
     mode: string; workspaceState?: string; reclaimState?: string; reclaimReason?: string; reclaimOperationID?: string;
     reclaimPolicy?: 'automatic' | 'manual' | 'unknown'; dirty?: boolean; closeoutHeld?:boolean; closeoutChoice?:string; admissionPolicy?:string;
+    releaseKind?: 'merged' | 'branch-retained' | 'no-change' | 'discarded' | 'absent'; retainedBranch?: string;
+    deliveryPhase?: string; resultCommit?: string; baseCommit?: string; branch?: string;
 }) {
     if (execution?.mode !== 'worktree') return;
+    if (execution.releaseKind === 'branch-retained') return `已提交到本地分支（未合入主干 · 检出已释放${execution.retainedBranch ? ` · ${execution.retainedBranch}` : ''}）`;
+    if (execution.releaseKind === 'discarded') return '工作区已删除';
+    if (execution.releaseKind === 'absent') return '工作区记录已核销';
+    if (execution.releaseKind === 'no-change') return '无改动 · 工作区已释放';
+    if (execution.releaseKind === 'merged' || execution.deliveryPhase === 'released') return '已合入主干 · 工作区已释放';
     if (execution.reclaimOperationID && execution.reclaimState === 'released') return '工作区已回收';
     if (execution.closeoutHeld || execution.closeoutChoice==='keep' && !execution.admissionPolicy) return '工作区已保留';
+    if (execution.resultCommit && execution.baseCommit && execution.resultCommit !== execution.baseCommit && !execution.dirty && execution.deliveryPhase !== 'merged') {
+        if (execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN') return '已提交到本地分支（未合入主干）';
+    }
     if (!execution.reclaimOperationID && !execution.admissionPolicy && execution.workspaceState !== 'retiring') {
-        if (execution.reclaimPolicy === 'manual') return '工作区需手动清理';
+        if (execution.reclaimPolicy === 'manual') return '工作区可手动删除或回收';
         if (execution.reclaimPolicy !== 'automatic' && (!execution.reclaimReason || execution.reclaimReason === 'task_running'))
             return '工作区回收方式待确认';
     }
-    if (execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN') return '待合并 · 核实合入后自动收尾';
+    if (execution.reclaimReason === 'WORKSPACE_NOT_IN_MAIN') return '已提交到本地分支（未合入主干）';
     if (execution.reclaimReason === 'task_running') return '工作区可自动回收';
     if (execution.reclaimReason === 'queued_running_or_recovery_reference') return '等待其他任务或恢复操作释放工作区';
     if (execution.reclaimReason === 'workspace_idle_close_pending') return '自动收尾中 · 正在关闭空闲执行会话';
@@ -171,8 +181,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         if (requestID) closeWorkTask();
         router.push(destination);
     };
-    const openSelectedWorkspace = selectedTask?.execution?.mode==='worktree' && selectedTask.sendRequestID
-        ? ()=>openProjectWorkspaces(selectedTask.execution!.projectID,selectedTask.sendRequestID) : undefined;
+    const openSelectedWorkspace = selectedTask?.execution?.mode==='worktree'
+        ? ()=>openProjectWorkspaces(selectedTask.execution!.projectID, selectedTask.sendRequestID) : undefined;
     type Delivery = NonNullable<NonNullable<typeof detail>['pendingIntegration']>['items'][number];
     const pendingByProject = new Map<string, Delivery[]>();
     for (const delivery of detail?.pendingIntegration?.items ?? []) {
@@ -769,12 +779,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId}
                 accountScope={JSON.stringify([server,sync.encryption.anonID])} dismissed={!!selectedTask.dismissedAt}
                 binding={{workspaceId:metadata.workspaceId,dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id}}
-                failed={selectedTask.status==='failed'} hasBinding={selectedTask.execution?.mode==='worktree' && !!selectedTask.sendRequestID && !!selectedTask.executionSessionId}
+                failed={selectedTask.status==='failed'} hasBinding={selectedTask.execution?.mode==='worktree' && (!!selectedTask.sendRequestID && !!selectedTask.executionSessionId || !!selectedTask.createRequestID)}
                 current={()=>!!memoryIsCurrent() && selectedWorkId.current===selectedTask.id}
                 onReleased={()=>setReleasedWorkspace(current=>current?.scope===memoryBinding&&current.taskId===selectedTask.id
                     ? current : {scope:memoryBinding,taskId:selectedTask.id})}
                 dismiss={releasedTask=>currentDots.current.actOnWork({operation:'dismiss',dotId:metadata.dotId,
-                    dotSessionId:session.id,taskId:selectedTask.id,releasedTask})} />}
+                    dotSessionId:session.id,taskId:selectedTask.id,...(releasedTask ? { releasedTask } : {})})} />}
             {active && !selectedWorkspaceReleased && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
                 && !selectedTask.execution.closeoutHeld && (selectedTask.execution.closeoutChoice!=='keep' || !!selectedTask.execution.admissionPolicy)
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}

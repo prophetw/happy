@@ -29,12 +29,15 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
     const [selectedID, select] = React.useState('');
     const machine = candidates.find(candidate => candidate.id === selectedID)
         ?? (candidates.length === 1 ? candidates[0] : undefined);
-    const machineID = native ? machine?.id : undefined;
-    const scope = React.useCallback(() => current() && (!native
-        || (!!machineID && !!storage.getState().machines[machineID])), [current, native, machineID]);
-    const client = React.useMemo(() => native
+    // Prefer encrypted machine RPC whenever a paired machine advertises Workspace Owner
+    // (works across 8989, private/public HTTPS /happy/, and iOS); fall back to local HTTP only when unpaired on Web.
+    const useRpc = native || candidates.length > 0;
+    const machineID = useRpc ? machine?.id : undefined;
+    const scope = React.useCallback(() => current() && (!useRpc
+        || (!!machineID && !!storage.getState().machines[machineID])), [current, useRpc, machineID]);
+    const client = React.useMemo(() => useRpc
         ? machineID && workspaceManagerRpcClient(machineID, scope, (id, method, request) => apiSocket.machineRPC(id, method, request))
-        : workspaceManagerClient(token, scope), [native, machineID, scope, token]);
+        : workspaceManagerClient(token, scope), [useRpc, machineID, scope, token]);
 
     const button = (label: string, action: () => void, active = false) =>
         <Pressable key={label} accessibilityRole="button" accessibilityState={{ selected: active }}
@@ -42,7 +45,7 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
                 borderWidth: 1, borderRadius: 10, borderColor: active ? theme.colors.textLink : theme.colors.divider }}>
             <Text style={{ color: theme.colors.text }}>{label}</Text>
         </Pressable>;
-    const picker = native && candidates.length > 1 && <View style={{ gap: 8 }}>
+    const picker = useRpc && candidates.length > 1 && <View style={{ gap: 8 }}>
         <Text style={{ color: theme.colors.textSecondary }}>{t('workspaces.chooseMachine')}</Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {candidates.map(candidate => <React.Fragment key={candidate.id}>

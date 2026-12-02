@@ -17,7 +17,11 @@ const automaticReclaim = workspaceReclaimStatus;
 const reason = workspaceReason;
 function status(item: WorkspaceItem) {
     const delivery=item.delivery;
-    if (item.state==='retired' || item.lastOperation?.state==='removed') return t('workspaces.reclaimReleased');
+    if (item.state==='retired' || item.lastOperation?.state==='removed') {
+        if (item.releaseKind) return t(`workspaces.releaseKind.${item.releaseKind}`);
+        return t('workspaces.reclaimReleased');
+    }
+    if (item.scheduledDiscard) return t('workspaces.scheduledDiscardStatus');
     if (delivery?.directory==='missing' && delivery.registration==='missing') return t('workspaces.missingStatus');
     if (delivery) return t(`workspaces.deliveryState.${delivery.state}`);
     if (item.plan?.eligible && item.plan.expiresAt > Date.now()) return t('workspaces.ready');
@@ -107,7 +111,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             if(!raw||!valid(version))return;
             const parsed=JSON.parse(raw) as Pending;
             const request=workspaceWriteSchema.parse(parsed.request);
-            if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan'||request.projectID!==projectID||request.machineID!==catalog!.machineID)return;
+            if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan'||request.action==='create-discard-plan'||request.projectID!==projectID||request.machineID!==catalog!.machineID)return;
             const result=parsed.result?workspaceMutationResultSchema.parse(parsed.result):undefined;
             if(result&&result.operationID!==request.operationID)throw Error('WORKSPACE_RESULT_UNKNOWN');
             const restored={request,...(result?{result}:{})};pendingRef.current=restored;setPending(restored);
@@ -229,7 +233,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         void action(()=>client.result({action:'result',...scope,workspaceID:p.request.workspaceID,operationID:p.request.operationID}),value=>{
             if(!('operationID' in value))return;
             const state={request:p.request,result:value};pendingRef.current=state;setPending(state);void AsyncStorage.setItem(cacheKey,JSON.stringify(state));
-            if(p.request.action==='discard'&&value.receipt?.state==='removed'&&view==='pending'){
+            if(p.request.action==='discard'&&value.receipt?.state==='removed'&&view!=='released'){
                 setDetail(null);setSelected(null);
                 if(items.some(row=>row.id===p.request.workspaceID)) {
                     setItems(rows=>rows.filter(row=>row.id!==p.request.workspaceID));
@@ -239,9 +243,8 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             if(value.error&&value.receipt?.state!=='removed')setError(value.error);
         });
     };
-    const canDiscard=(item:WorkspaceItem)=>catalog?.ownerDiscard && project?.allowApply && project.allowDiscard
-        && item.managed && item.state!=='retired' && item.state!=='retiring' && item.projectID===projectID
-        && item.delivery?.directory==='present' && item.delivery.registration==='registered';
+    const canDiscard=(item:WorkspaceItem)=>catalog?.ownerDiscard && project?.allowApply
+        && item.state!=='retired' && item.state!=='retiring' && item.state!=='unclaimed' && item.state!=='mapping-missing' && item.projectID===projectID;
     const startDiscard=(item:WorkspaceItem)=>{
         if(!scope||!canDiscard(item)) return;
         void action(()=>client.plan({action:'discard-plan',...scope,workspaceID:item.id}),ticket=>{
@@ -307,7 +310,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             {catalog&&<><Text style={muted}>{t('workspaces.machine')} · {catalog.machineName} · {catalog.machineID}</Text>
                 <View style={row}>{catalog.projects.map(p=><View key={p.id}>{button(p.name,()=>{if(p.id!==projectID){epoch.current++;setFocused(false);setPendingRestored(false);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setReview(null);setItems([]);setPending(null);pendingRef.current=null;setView('pending');setProjectID(p.id);}},busy)}</View>)}</View>
                 <Text style={muted}>{project?`${project.name} · ${project.allowApply?t('workspaces.reclaimProject'):t('workspaces.disabled')}`:t('workspaces.noProjects')}</Text>
-                {project&&catalog.ownerDiscard&&(!project.allowApply||!project.allowDiscard)&&<Text style={muted}>{t('workspaces.discardDisabled')}</Text>}</>}
+                {project&&catalog.ownerDiscard&&!project.allowApply&&<Text style={muted}>{t('workspaces.discardDisabled')}</Text>}</>}
             <View style={row}>{button(t('workspaces.listing'),()=>switchView('pending'),busy)}{button(t('workspaces.records'),()=>switchView('released'),busy)}
                 {catalog?.ownerDiscard&&button(t('workspaces.missingRecords'),()=>switchView('missing'),busy)}
                 {focused&&button(t('workspaces.showAll'),()=>setFocused(false),busy)}
@@ -320,7 +323,14 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                 <Text style={text}>{project?.name}</Text>
                 <Text selectable style={muted}>{discard.item.directory}</Text>
                 {discard.ticket.plan.branch&&<Text selectable style={muted}>{t('workspaces.branch')} · {discard.ticket.plan.branch}</Text>}
-                {discard.ticket.plan.eligible?<Text style={text}>{t('workspaces.discardEffects')}</Text>:reasons(discard.ticket.plan.reasons)}
+                {discard.ticket.plan.discardImpact?.dirty&&<Text style={text}>{t('workspaces.discardDirtyWarning')}</Text>}
+                {discard.ticket.plan.discardImpact?.unmerged&&<Text style={text}>{t('workspaces.discardUnmergedWarning')}</Text>}
+                {discard.ticket.plan.discardImpact?.absent&&<Text style={text}>{t('workspaces.discardAbsentNotice')}</Text>}
+                {discard.ticket.plan.discardImpact?.branchPreserved&&<Text style={text}>{t('workspaces.discardBranchPreservedNotice')}</Text>}
+                {discard.ticket.plan.eligible?<Text style={text}>{t('workspaces.discardEffects')}</Text>:<>
+                    {reasons(discard.ticket.plan.reasons)}
+                    {discard.ticket.plan.canScheduleDiscard&&<Text style={text}>{t('workspaces.inUseDiscardHint')}</Text>}
+                </>}
                 {clock>=discard.ticket.plan.expiresAt&&<Text accessibilityRole="alert" style={text}>{t('workspaces.expired')}</Text>}
                 <View style={row}>
                     {discard.ticket.plan.eligible&&button(t('workspaces.confirmDiscard'),()=>{
@@ -328,11 +338,22 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                         if(scope&&canDiscard(item)&&ticket.plan.workspaceID===item.id&&ticket.plan.purpose==='discard'&&ticket.plan.expiresAt>Date.now())
                             void write({action:'discard',...scope,workspaceID:item.id,operationID:randomUUID(),ticket:ticket.ticket,confirmedPlanID:ticket.plan.id});
                     },busy||unsettled||clock>=discard.ticket.plan.expiresAt,true)}
+                    {!discard.ticket.plan.eligible&&discard.ticket.plan.canScheduleDiscard&&button(t('workspaces.scheduleDiscard'),()=>{
+                        const {item}=discard;
+                        if(scope&&canDiscard(item))
+                            void write({action:'schedule-discard',...scope,workspaceID:item.id,operationID:randomUUID()});
+                    },busy||unsettled,true)}
+                    {!discard.ticket.plan.eligible&&discard.item.tasks.at(-1)?.sessionID&&openSession&&button(t('workspaces.openSession'),()=>{
+                        const sid=discard.item.tasks.at(-1)?.sessionID;
+                        if(sid) openSession(sid);
+                    },busy)}
+                    {!discard.ticket.plan.eligible&&button(t('workspaces.guidance.recheck'),()=>startDiscard(discard.item),busy)}
                     {button(t('workspaces.cancel'),()=>setDiscard(null),busy)}
                 </View>
             </View>}
             {pending&&<View style={card}><Text style={{...text,fontWeight:'600'}}>{t('workspaces.receipt')}</Text><Text selectable style={muted}>{t('workspaces.operation')} · {pending.request.operationID}</Text>
-                <Text accessibilityLiveRegion="polite" style={text}>{pending.result?.status==='settled'?(receipt?.state==='removed'?t(pending.request.action==='discard'?'workspaces.discarded':'workspaces.removed'):receipt?.state==='resolved'?t('workspaces.resolved'):receipt?.state==='adopted'?t('workspaces.adopted'):t('workspaces.failed'))
+                <Text accessibilityLiveRegion="polite" style={text}>{pending.result?.status==='settled'?(receipt?.state==='removed'?t(pending.request.action==='discard'||pending.request.action==='schedule-discard'?'workspaces.discarded':'workspaces.removed'):receipt?.state==='resolved'?t('workspaces.resolved'):receipt?.state==='adopted'?t('workspaces.adopted'):t('workspaces.failed'))
+                    :pending.request.action==='schedule-discard'&&pending.result?.status==='pending'?t('workspaces.scheduledDiscardStatus')
                     :pending.result?.status==='unknown'?t('workspaces.unknownRequest'):t('workspaces.pendingRequest')}</Text>
                 {receipt?.reason&&reasons(receipt.reason.split(','))}
                 {!!receipt?.retainedRef&&<Text selectable style={muted}>{t('workspaces.retained')} · {receipt.retainedRef}</Text>}
@@ -414,7 +435,8 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             </View>:<><Text style={muted}>{t('workspaces.total')} · {total}</Text>{visible.map(item=><View key={item.id} testID={`workspace-${item.id}`} style={card}>
                 <View style={{...row,justifyContent:'space-between'}}><Text style={{...text,fontWeight:'600'}}>{automaticReclaim(item)?.state!=='released'&&status(item)}</Text><View style={row}>{button(t('workspaces.inspect'),()=>inspect(item),busy)}
                     {canDiscard(item)&&button(t('workspaces.discard'),()=>startDiscard(item),busy||unsettled,true)}</View></View>
-                <Text selectable style={text}>{item.directory}</Text><Text selectable style={muted}>{t('workspaces.branch')} · {item.branch??'—'} · {t('workspaces.task')} {item.taskCount}</Text>
+                <Text selectable style={text}>{item.directory}</Text><Text selectable style={muted}>{t('workspaces.branch')} · {item.retainedBranch??item.branch??'—'} · {t('workspaces.task')} {item.taskCount}</Text>
+                {item.scheduledDiscard&&<Text selectable style={muted}>{t('workspaces.scheduledDiscardStatus')} · {item.scheduledDiscard.operationID}</Text>}
                 <WorkspaceReclaimNotice item={item} error={actionError(item)} busy={busy}
                     open={()=>inspect(item)} reclaim={item.canRequestReclaim?()=>requestReclaim(item):undefined} recheck={item.state!=='unclaimed'&&item.state!=='mapping-missing'?()=>recheck(item):undefined}/>
                 {item.delivery&&deliveryEvidence(item.delivery,false,!!item.reclaimGuidance)}

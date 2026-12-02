@@ -14,7 +14,7 @@ import { checkoutDigest, executionSchema, objectID, testEvidenceSchema, restrict
 import { concurrencyPolicySchema, normalizeConcurrency, DEFAULT_PROJECT_WRITE_CONCURRENCY, type ConcurrencyPolicy } from './concurrency';
 import { decodeDispatch, encodeDispatch } from './taskQueueDispatchCompatibility';
 import { reclaimRecord } from './workspaceReclaimState';
-import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
+import { readReclaimRequest, reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { decodeCandidates, encodeCandidates, holdsReviewCheckout } from './taskQueueCompatibility';
 
@@ -423,6 +423,21 @@ export class TaskQueue {
         this.wakeCloseout(wake);
         return cancelled;
     }
+    /** Record a session-level cancel for a workspace that has no queued/dispatched tasks yet (e.g. canceled before first send) and wake closeout. */
+    markWorkspaceSessionCancelled(grantID: string, sessionID: string, mutationID: string) {
+        const wake = new Set<string>();
+        this.transaction(s => {
+            const matching = s.workspaces.filter(w => w.grantID === grantID && w.sessionID === sessionID && !w.retirement && w.execution.mode === 'worktree');
+            if (!matching.length) return;
+            const fingerprint = hash(canonicalBody({ sessionID }));
+            const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID);
+            if (!prior && !s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID) && !s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) {
+                s.cancellations.push({ requestID: mutationID, grantID, sessionID, fingerprint, taskIDs: [] });
+            }
+            for (const w of matching) wake.add(w.id);
+        });
+        this.wakeCloseout(wake);
+    }
     claim(workerID?: string, checking: readonly LegacyCheck[] = []): QueueTask | null {
         return this.transaction(s => {
             const active = s.tasks.filter(occupiesSlot);
@@ -496,9 +511,27 @@ export class TaskQueue {
         t = s.tasks.find(current => current.id === t.id) ?? t;
         const workspace = s.workspaces.find(w => w.id === t.workspaceID);
         let reclaim;
+        let releaseKind: 'merged'|'branch-retained'|'no-change'|'discarded'|'absent'|undefined;
+        let retainedBranch: string | undefined;
         try {
-            if (workspace) reclaim = workspace.retirement?.retainedRef==='' ? taskDiscardReceipt(this.directory,workspace,t)
-                : reclaimRecord(this.directory,workspace)?.status;
+            if (workspace) {
+                const req = readReclaimRequest(this.directory, workspace.id);
+                if (workspace.retirement?.retainedRef === '') {
+                    reclaim = taskDiscardReceipt(this.directory, workspace, t);
+                    if (reclaim?.state === 'released') releaseKind = reclaim.removal === 'absence-confirmed' ? 'absent' : 'discarded';
+                } else {
+                    reclaim = reclaimRecord(this.directory, workspace)?.status;
+                    if (req?.progress.state === 'released') {
+                        releaseKind = req.progress.releaseKind ?? (req.progress.branchRetained ? 'branch-retained' : undefined);
+                        retainedBranch = req.progress.retainedBranch;
+                        if (!reclaim || reclaim.state !== 'released') reclaim = { state: 'released', operationID: req.progress.operationID, reason: req.progress.reason };
+                    }
+                    if (!releaseKind && reclaim?.state === 'released') {
+                        releaseKind = reclaim.reason === 'branch_retained' ? 'branch-retained' : 'merged';
+                    }
+                    if (releaseKind === 'branch-retained' && !retainedBranch && workspace.branch) retainedBranch = workspace.branch;
+                }
+            }
         }
         catch { /* Reclamation audit errors must not hide the original execution receipt. */ }
         const active = s.tasks.filter(other => other.id !== t.id && occupiesSlot(other));
@@ -595,6 +628,7 @@ export class TaskQueue {
                 candidateCommit: workspace.execution.candidate && workspace.execution.candidate.kind !== 'checkout' ? workspace.execution.candidate.commit : undefined,
                 candidateTree: workspace.candidateTree, testResult: t.testResult, testCleanup: workspace.testCleanup,
                 reclaimState:reclaim?.state,reclaimReason:reclaim?.reason,reclaimOperationID:reclaim?.operationID,
+                ...(releaseKind ? { releaseKind } : {}), ...(retainedBranch ? { retainedBranch } : {}),
                 workspaceState: restrictedExecution(workspace.execution.mode) ? undefined
                     : workspace.retirement?.phase === 'retired' && reclaim && reclaim.state !== 'released'
                     ? 'retiring' : workspace.retirement?.phase ?? 'active', retainedRef: workspace.retirement?.retainedRef || undefined,

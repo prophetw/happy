@@ -3,8 +3,11 @@ import type { Workspace } from '../rest/taskQueue';
 import { hash } from '../journal';
 import { workspacePlanSchema, workspaceCardActionSchema, type WorkspaceAdmission } from '@slopus/happy-wire';
 import { z } from 'zod';
-import { join } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { userInfo } from 'node:os';
 import { workspacePolicySchema, type ActivityProbe } from '../rest/workspaceLifecycle';
+import { TaskQueue } from '../rest/taskQueue';
 import { privateRead } from '../rest/privateFs';
 import { readProductionConfig } from './config';
 import { ApiError, directoryAllowed, directoryProjectID } from '../rest/schema';
@@ -32,17 +35,55 @@ export function workspaceOwnerScope(file: string, ownerID: string) {
     const config = readWorkspaceOwnerConfig(file), worker = readProductionConfig(config.workerConfig);
     if (worker.role !== 'worker' || worker.registration.userID !== ownerID) throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
     const configured = config.projects.map(project=>({...project,
-        policy:workspacePolicySchema.parse(JSON.parse(privateRead(project.policyFile,32768).toString('utf8'))), registered:false}));
+        policy:workspacePolicySchema.parse(JSON.parse(privateRead(project.policyFile,32768).toString('utf8'))), registered:false, discovered:false}));
     const added = registeredProjectPolicies(config.stateDirectory).filter(p=>!configured.some(c=>c.id===p.projectID))
-        .map(policy=>({id:policy.projectID,name:policy.projectID,policyFile:'',policy,automaticReclaimGrants:undefined,localMainCheckout:undefined,registered:true}));
-    const projects = [...configured,...added].map(project => {
+        .map(policy=>({id:policy.projectID,name:policy.projectID,policyFile:'',policy,automaticReclaimGrants:undefined,localMainCheckout:undefined,registered:true,discovered:false}));
+    // Auto-discover owner-authorized projects present in the local machine queue so old/dynamic projects
+    // have real self-service deletion without hand-written policy registration.
+    const queueDir = join(config.homeDirectory ?? userInfo().homedir, '.local/state/happy-control/machines', hash(worker.registration.machineID));
+    const queueGrantsByProject = new Map<string, Set<string>>();
+    const discoveredEntries: typeof added = [];
+    if (existsSync(join(queueDir, hash('queue') + '.json'))) {
+        try {
+            const queue = new TaskQueue(queueDir, {}, { machineID: worker.registration.machineID, readOnly: true });
+            const seen = new Set([...configured, ...added].map(p => p.id));
+            queue.transaction(state => {
+                for (const w of state.workspaces) {
+                    let set = queueGrantsByProject.get(w.projectID);
+                    if (!set) { set = new Set(); queueGrantsByProject.set(w.projectID, set); }
+                    set.add(w.grantID);
+                    if (seen.has(w.projectID) || !w.branch) continue;
+                    const known = worker.registration.projects.find(p => p.directory === w.root);
+                    const allowedRoot = known ? known.id === w.projectID
+                        : Boolean(worker.registration.directorySelection && directoryAllowed(w.root, worker.registration.directorySelection.roots)
+                            && w.projectID === directoryProjectID(w.root));
+                    if (!allowedRoot || !existsSync(w.root)) continue;
+                    try { if (realpathSync(w.root) !== w.root) continue; } catch { continue; }
+                    seen.add(w.projectID);
+                    const mainRef = existsSync(join(w.repository, 'refs/heads/main')) ? 'refs/heads/main'
+                        : existsSync(join(w.repository, 'refs/heads/master')) ? 'refs/heads/master' : 'refs/heads/main';
+                    const policy = workspacePolicySchema.parse({
+                        version: 1, id: `auto-${w.projectID}`.slice(0, 128), machineID: worker.registration.machineID,
+                        grantID: w.grantID, projectID: w.projectID, root: w.root, mainRef,
+                        protectedDirectories: [w.root], allowApply: true, allowArchive: false, allowDiscard: true,
+                    });
+                    discoveredEntries.push({
+                        id: w.projectID, name: basename(w.root) || w.projectID, policyFile: '', policy,
+                        automaticReclaimGrants: undefined, localMainCheckout: undefined, registered: false, discovered: true,
+                    });
+                }
+            }, true);
+        } catch { /* Queue unreadable: fall back to configured and registered projects. */ }
+    }
+    const projects = [...configured,...added,...discoveredEntries].map(project => {
         const {policy}=project;
         const known=worker.registration.projects.find(p=>p.directory===policy.root);
         if (policy.projectID !== project.id || policy.machineID !== worker.registration.machineID
             || !(known?known.id===policy.projectID:worker.registration.directorySelection&&directoryAllowed(policy.root,worker.registration.directorySelection.roots)
                 &&policy.projectID===directoryProjectID(policy.root))) throw new ApiError('WORKSPACE_SCOPE_DENIED', 403);
         const configuredGrants = new Set([policy.grantID,...(project.automaticReclaimGrants??[])]);
-        return { ...project,configuredGrants,reclaimGrants:new Set([...configuredGrants,...enrolledGrants(config.stateDirectory,ownerID,policy)]) };
+        const observedGrants = queueGrantsByProject.get(project.id) ?? new Set<string>();
+        return { ...project,configuredGrants,reclaimGrants:new Set([...configuredGrants,...enrolledGrants(config.stateDirectory,ownerID,policy),...observedGrants]) };
     });
     return { config, worker, projects };
 }
@@ -109,8 +150,9 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
     if (card.success && card.data.action==='adopt-workspace')
         adoption=workspaceAdmission(scope.config.stateDirectory,ownerID,project.policy,{...card.data,action:'check',choice:'reclaim'},project.configuredGrants);
     const task = 'task' in request ? request.task : request.action==='discard' ? workspacePlanSchema.parse(plan).task : undefined;
-    const requestedGrant = card.data?.grantID ?? task?.grantID;
-    if (requestedGrant && !project.reclaimGrants.has(requestedGrant))
+    const create = 'create' in request ? request.create : request.action==='discard' ? workspacePlanSchema.parse(plan).create : undefined;
+    const requestedGrant = card.data?.grantID ?? task?.grantID ?? create?.grantID;
+    if (card.success && requestedGrant && !project.reclaimGrants.has(requestedGrant))
         throw new ApiError('WORKSPACE_GRANT_NOT_ENROLLED',403);
     const { lifecycle } = openWorkspaceLifecycle(scope.config.workerConfig, project.policyFile, {
         automaticReclaimGrant:requestedGrant,policy:project.policy, verifyAdmission:verify,localMainCheckout:project.localMainCheckout,
@@ -119,8 +161,8 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
         activity: dependencies.activity,
         reclaimRemoteURL:reclaim.success?reclaimPin(request.projectID):undefined,
         processProbeSocket: scope.config.processProbeSocket,
-        readOnly: ['inventory','delivery-inventory','detail','result','plan','discard-plan','task-discard-plan'].includes(request.action),
-        ownerDirectorySelection:true,authorizationCurrent:validateLocal,
+        readOnly: ['inventory','delivery-inventory','detail','result','plan','discard-plan','task-discard-plan','create-discard-plan'].includes(request.action),
+        ownerDirectorySelection:true,allProjectGrants:true,ownerSelfServiceDiscard:true,authorizationCurrent:validateLocal,
         authorize: async () => {
             validateLocal();await dependencies.authorize?.();validateLocal();
         },
@@ -144,12 +186,14 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
     }
     if (request.action === 'delivery-inventory') return lifecycle.deliveryInventory(request.limit,request.after,request.view,request.requestID,request.guidance,request.reclaim,request.separateMissing);
     if (request.action === 'detail') return lifecycle.detail(request.workspaceID,request.guidance,request.reclaim);
-    if (request.action === 'result') return lifecycle.result(request.workspaceID, request.operationID, true, request.task);
+    if (request.action === 'result') return lifecycle.result(request.workspaceID, request.operationID, true, request.task, request.create);
     if (request.action === 'request-reclaim' || request.action === 'request-safe-reclaim') return lifecycle.requestReclaim(request.workspaceID,ownerID,request.action==='request-safe-reclaim');
     if (request.action === 'plan') return lifecycle.plan(request.workspaceID);
     if (request.action === 'task-discard-plan') return lifecycle.taskDiscardPlan(request.task);
+    if (request.action === 'create-discard-plan') return lifecycle.createDiscardPlan(request.create);
     if (request.action === 'discard-plan') return lifecycle.discardPlan(request.workspaceID);
     if (request.action === 'discard') return lifecycle.discard(plan,request.operationID);
+    if (request.action === 'schedule-discard') return lifecycle.scheduleDiscard(request.workspaceID,request.operationID,ownerID,request.task,request.create);
     if (request.action === 'adopt') return lifecycle.adopt(request.workspaceID, request.operationID, request.revision, request.head);
     if (request.action === 'resolve') return lifecycle.resolve(request.workspaceID, { operationID: request.operationID,
         expectedRevision: request.revision, head: request.head, kind: request.kind, source: `owner-ui:${request.operationID}` });
@@ -171,9 +215,10 @@ export async function executeWorkspaceReclamation(file: string, ownerID: string,
         if (latest.worker.registration.machineID!==scope.worker.registration.machineID || !entry?.reclaimGrants.has(grantID)
             || canonicalBody(entry.policy)!==canonicalBody(project.policy)) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
     };
+    const allProjectGrants = !requestedGrant;
     const { lifecycle } = openWorkspaceLifecycle(scope.config.workerConfig,project.policyFile,{
         reclaimRemoteURL:reclaimPin(projectID),homeDirectory:scope.config.homeDirectory,processProbeSocket:scope.config.processProbeSocket,readOnly:false,activity,
-        automaticReclaimGrant:grantID, policy:project.policy,localMainCheckout:project.localMainCheckout,currentLocalCheckout:currentLocalCheckout(file,ownerID,project.id),explicitAdmissionsOnly:project.registered || !project.configuredGrants.has(grantID),verifyAdmission:verify ?? verifyAdmission(file,ownerID,credential),ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
+        automaticReclaimGrant:grantID, policy:project.policy,localMainCheckout:project.localMainCheckout,currentLocalCheckout:currentLocalCheckout(file,ownerID,project.id),explicitAdmissionsOnly:requestedGrant ? (project.registered || !project.configuredGrants.has(grantID)) : false,verifyAdmission:verify ?? verifyAdmission(file,ownerID,credential),ownerDirectorySelection:true,allProjectGrants,ownerSelfServiceDiscard:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
     });
     // The privileged occupancy probe is already pinned to this archive root.
     const archive=join(scope.config.stateDirectory,'requested-reclamation');

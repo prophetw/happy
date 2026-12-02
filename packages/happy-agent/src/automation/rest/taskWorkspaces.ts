@@ -228,8 +228,11 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
     let workspace = queue.workspaces(input.grantID).find(w=>w.id===id);
     if (workspace?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
     if (workspace && workspace.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT',409);
-    const needsAdmission = execution.closeout && execution.closeout!=='keep' ? execution.closeout
-        : execution.retireAfterIntegration && admit && (!workspace || workspace.createRequestID) ? 'reclaim' : undefined;
+    const explicitAdmission = execution.closeout && execution.closeout !== 'keep' ? execution.closeout
+        : execution.retireAfterIntegration && admit && (!workspace || workspace.createRequestID) ? 'reclaim' as const : undefined;
+    const autoAdmission = !explicitAdmission && execution.mode === 'worktree' && !execution.candidate
+        && execution.closeout !== 'keep' && admit ? 'reclaim' as const : undefined;
+    const needsAdmission = explicitAdmission ?? autoAdmission;
     if (!workspace) {
         if (realpathSync(input.root) !== input.root) throw new ApiError('PROJECT_PATH_CHANGED',403);
         const candidate = execution.candidate;
@@ -277,17 +280,30 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         // Persist the Owner's work before Git creates a directory. The retry
         // can find the same intent even if the process dies after worktree add.
         if (needsAdmission && !workspace.closeoutHeld && workspace.stage === 'preparing') {
-            if (!admit) throw new ApiError('WORKSPACE_OWNER_OFFLINE', 503);
-            const evidence = await admit(needsAdmission);
-            if (evidence.workspaceID !== id || evidence.createRequestID !== input.requestID || evidence.root !== input.root
-                || evidence.grantID !== input.grantID || evidence.projectID !== input.projectID || evidence.machineID !== queue.access.machineID
-                || evidence.choice !== needsAdmission || workspace.admission && canonicalBody(workspace.admission) !== canonicalBody(evidence))
-                throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED', 403);
-            workspace = queue.transaction(s => {
-                const current = s.workspaces.find(w => w.id === id)!;
-                current.admission = evidence;
-                return current;
-            });
+            if (!admit) {
+                if (explicitAdmission) throw new ApiError('WORKSPACE_OWNER_OFFLINE', 503);
+            } else {
+                let evidence: WorkspaceAdmission | undefined;
+                try { evidence = await admit(needsAdmission); }
+                catch (err) {
+                    const code = err instanceof ApiError ? err.code : '';
+                    const softAutoFailure = !explicitAdmission && ['WORKSPACE_OWNER_OFFLINE', 'WORKSPACE_MANAGER_UNAVAILABLE',
+                        'WORKSPACE_CONTROL_UNAVAILABLE', 'WORKSPACE_REMOTE_UNCONFIRMED', 'WORKSPACE_OWNER_BACKGROUND_UNAVAILABLE',
+                        'WORKSPACE_RECLAIM_POLICY_REQUIRED', 'WORKSPACE_PROJECT_NOT_ENROLLED', 'WORKSPACE_GRANT_NOT_ENROLLED'].includes(code);
+                    if (!softAutoFailure) throw err;
+                }
+                if (evidence) {
+                    if (evidence.workspaceID !== id || evidence.createRequestID !== input.requestID || evidence.root !== input.root
+                        || evidence.grantID !== input.grantID || evidence.projectID !== input.projectID || evidence.machineID !== queue.access.machineID
+                        || evidence.choice !== needsAdmission || workspace.admission && canonicalBody(workspace.admission) !== canonicalBody(evidence))
+                        throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED', 403);
+                    workspace = queue.transaction(s => {
+                        const current = s.workspaces.find(w => w.id === id)!;
+                        current.admission = evidence;
+                        return current;
+                    });
+                }
+            }
         }
         rememberReclaimCreation(queue.directory, workspace);
         if(workspace.stage==='preparing') {

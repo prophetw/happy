@@ -15,7 +15,7 @@ type OwnerTransport = (request: WorkspaceOwnerRpcRequest) => Promise<{ status: n
 
 function unavailable(request: WorkspaceOwnerRpcRequest, readError: string) {
     const mutates = request.route === 'closeout' || request.route==='admission' && request.body.action==='register' || request.route === 'delivery' || request.route === 'reclaim'
-        || request.route === 'write' && !['plan','discard-plan','task-discard-plan'].includes(request.body.action);
+        || request.route === 'write' && !['plan','discard-plan','task-discard-plan','create-discard-plan'].includes(request.body.action);
     return Error(mutates ? 'WORKSPACE_RESULT_UNKNOWN' : readError);
 }
 
@@ -146,7 +146,11 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
                 const task=data.plan.task;
                 if(data.plan.purpose!=='discard'||!task||task.requestID!==input.task.requestID
                     ||task.sessionID!==input.task.sessionID||task.queueID!==input.task.queueID||task.state!==input.task.state||task.grantID!==input.task.grantID) throw Error('WORKSPACE_SCOPE_CHANGED');
-            } else if(data.plan.workspaceID!==input.workspaceID||(data.plan.purpose==='discard')!==(input.action==='discard-plan')||data.plan.task)
+            } else if(input.action==='create-discard-plan'){
+                const create=data.plan.create;
+                if(data.plan.purpose!=='discard'||!create||create.createRequestID!==input.create.createRequestID
+                    ||create.sessionID!==input.create.sessionID||create.grantID!==input.create.grantID||create.state!==input.create.state) throw Error('WORKSPACE_SCOPE_CHANGED');
+            } else if(data.plan.workspaceID!==input.workspaceID||(data.plan.purpose==='discard')!==(input.action==='discard-plan')||data.plan.task||data.plan.create)
                 throw Error('WORKSPACE_SCOPE_CHANGED');
             return data;
         },

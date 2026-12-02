@@ -798,16 +798,15 @@ export class ScopedWorker {
             const selected = command.execution as Workspace['execution']|undefined;
             if (selected?.closeout==='deliver' && options.permissionMode==='read-only') throw new ApiError('WORKSPACE_DELIVERY_PERMISSION_DENIED',403);
             const disposition = selected?.mode==='worktree' && !selected.closeout && !selected.retireAfterIntegration
-                && (!original || original.execution.closeout==='keep') ? {...selected,closeout:'keep'} : selected;
+                && original?.execution.closeout==='keep' ? {...selected,closeout:'keep' as const} : selected;
             workspace = await prepareWorkspace(this.queue, { requestID: String(command.requestID), grantID: live.id, projectID: project.id,
-                root: project.directory, ...(taskTitle ? { title: taskTitle } : {}), execution: disposition, options: command.options }, async()=>{await check(true);}, async choice => {
-                    if (!this.admitWorkspace) throw new ApiError('WORKSPACE_OWNER_OFFLINE',503);
+                root: project.directory, ...(taskTitle ? { title: taskTitle } : {}), execution: disposition, options: command.options }, async()=>{await check(true);}, this.admitWorkspace ? async choice => {
                     await check(true);
-                    const receipt = await this.admitWorkspace({machineID:live.machineID,projectID:project.id,grantID:live.id,
+                    const receipt = await this.admitWorkspace!({machineID:live.machineID,projectID:project.id,grantID:live.id,
                         createRequestID:String(command.requestID),choice});
                     if (receipt.ownerID !== live.userID) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
                     return receipt;
-                });
+                } : undefined);
             await check(); verifyWorkspace(workspace);
             command.directory = workspace.cwd; delete command.execution; delete command.title;
             workspaces = this.queue.workspaces(live.id);
@@ -976,6 +975,7 @@ export class ScopedWorker {
                 workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) });
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
+        let sessionCancelTarget: { sessionID: string; requestID: string } | undefined;
         if (!internal && command.method === 'sessions.cancel') {
             if (Object.keys(command).some(k => !['version','method','sessionID','requestID','sendRequestID','queuedOnly'].includes(k))) throw new ApiError('INVALID_REQUEST');
             const cancel = cancelSchema.parse({ requestID: command.requestID, sendRequestID: command.sendRequestID, queuedOnly: command.queuedOnly });
@@ -993,9 +993,15 @@ export class ScopedWorker {
             if (tasks.length && sendRequestID) return reply({ requestID: command.requestID, sessionID: command.sessionID, state: tasks.some(t => t.state === 'canceling') ? 'cancel_requested' : 'cancelled',
                 executionState: tasks.some(t => t.state === 'canceling') ? 'canceling' : 'cancelled' });
             if (sendRequestID) throw new ApiError('NOT_FOUND', 404);
+            if (!tasks.length && typeof command.sessionID === 'string') {
+                sessionCancelTarget = { sessionID: command.sessionID, requestID: cancel.requestID };
+            }
         }
         const result = await core.handle(command, internal);
         await check(true);
+        if (sessionCancelTarget && (result as { ok?: boolean } | undefined)?.ok !== false) {
+            this.queue.markWorkspaceSessionCancelled(live.id, sessionCancelTarget.sessionID, sessionCancelTarget.requestID);
+        }
         workspace ??= command.method === 'requests.get' ? workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`)) : undefined;
         if (workspace && (result as any)?.data?.sessionID) {
             workspace=this.queue.transaction(s => { const w = s.workspaces.find(w => w.id === workspace!.id)!;

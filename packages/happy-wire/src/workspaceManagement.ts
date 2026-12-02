@@ -4,6 +4,10 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const workspaceDiscardTaskSchema = z.strictObject({ requestID:id, sessionID:id, queueID:digest, state:z.enum(['completed','cancelled']).optional(), grantID:id.optional() });
 export type WorkspaceDiscardTask = z.infer<typeof workspaceDiscardTaskSchema>;
+export const workspaceDiscardCreateSchema = z.strictObject({ createRequestID:id, sessionID:id.optional(), grantID:id.optional(), state:z.enum(['completed','cancelled','failed']).optional() });
+export type WorkspaceDiscardCreate = z.infer<typeof workspaceDiscardCreateSchema>;
+export const workspaceReleaseKindSchema = z.enum(['merged','branch-retained','no-change','discarded','absent']);
+export type WorkspaceReleaseKind = z.infer<typeof workspaceReleaseKindSchema>;
 export const workspaceCloseoutChoice = z.enum(['keep', 'reclaim', 'deliver']);
 export const workspaceCreationScopeSchema = z.strictObject({
     machineID: id, projectID: id, grantID: id, createRequestID: id,
@@ -20,8 +24,12 @@ export const workspaceAdmissionRequestSchema = workspaceCreationScopeSchema.exte
 });
 const commit = z.string().regex(/^[a-f0-9]{40,64}$/);
 export const workspacePlanSchema = z.object({ version: z.literal(1), id: digest, policy: digest, workspaceID: digest,
-    purpose: z.literal('discard').optional(), task: workspaceDiscardTaskSchema.optional(),
-    discardTarget: z.strictObject({ directory:z.string().max(4096), temporaryDirectory:z.string().max(4096) }).optional(), revision: z.number().int().nonnegative(), workspaceState: z.enum(['active','retiring','retired']),
+    purpose: z.literal('discard').optional(), task: workspaceDiscardTaskSchema.optional(), create: workspaceDiscardCreateSchema.optional(),
+    discardTarget: z.strictObject({ directory:z.string().max(4096), temporaryDirectory:z.string().max(4096) }).optional(),
+    discardImpact: z.strictObject({ dirty:z.boolean().optional(), unmerged:z.boolean().optional(), absent:z.boolean().optional(),
+        branchPreserved:z.boolean().optional(), leftoverBranch:z.string().max(256).optional() }).optional(),
+    canScheduleDiscard: z.boolean().optional(),
+    revision: z.number().int().nonnegative(), workspaceState: z.enum(['active','retiring','retired']),
     outcome: z.enum(['unknown','pending_commit','pending_integration','no_change_unreviewed','resolved']),
     checkedAt: z.number().int().nonnegative(), expiresAt: z.number().int().nonnegative(), eligible: z.boolean(),
     reasons: z.array(z.string().max(128)).max(64), binding: digest, git: digest, tasks: digest,
@@ -32,7 +40,7 @@ export const workspacePlanSchema = z.object({ version: z.literal(1), id: digest,
 export const workspaceOperationSchema = z.object({ id, fingerprint: digest,
     state: z.enum(['adopted','resolved','applying','removed','failed']), revision: z.number().int().nonnegative(),
     planID: digest.optional(), head: commit.optional(), branch: z.string().optional(), checkout: digest.optional(),
-    retainedRef: z.string().optional(), reason: z.string().optional(), removal: z.enum(['git-confirmed','absence-after-intent']).optional(),
+    retainedRef: z.string().optional(), reason: z.string().optional(), removal: z.enum(['git-confirmed','absence-after-intent','absence-confirmed']).optional(),
 }).strict();
 export const workspaceDispositionSchema = z.object({ kind: z.enum(['integrated','archived','discarded','no-change']), head: commit,
     policy: digest, mainCommit: commit, remoteCommit: commit.optional(), retainedRef: z.string(),
@@ -70,7 +78,7 @@ export const workspaceDeliverySchema = z.object({
     directory: z.enum(['present','missing','unknown']),
     registration: z.enum(['registered','missing','unknown']),
     ownership: z.enum(['managed','legacy','mapping-missing','unclaimed']),
-    state: z.enum(['unknown','pending-merge','pushed','merged','released','unclaimed']),
+    state: z.enum(['unknown','pending-merge','pushed','merged','committed-local','released','unclaimed']),
     dirty: z.boolean().optional(), untracked: z.boolean().optional(),
     targetRef: z.string(), remote: id.optional(),
     head: commit.optional(), remoteHead: commit.optional(), pushedHead: commit.optional(),
@@ -82,6 +90,9 @@ export const workspaceDeliverySchema = z.object({
 export const workspaceReclaimProgressSchema = z.strictObject({
     operationID: id, state: z.enum(['waiting','closing','archiving','attention','released']),
     permanent: z.literal(true).optional(),
+    branchRetained: z.literal(true).optional(),
+    retainedBranch: z.string().max(256).optional(),
+    releaseKind: workspaceReleaseKindSchema.optional(),
     source: z.strictObject({ repository: z.string().max(4096), commit, ref: z.string().max(256) }).optional(),
     reason: z.string().max(128).optional(), recoveryLocation:z.string().max(4096).optional(), updatedAt: z.number().nonnegative(),
     archive: z.object({ directory:z.string().max(4096), checkout:z.string().max(4096),
@@ -107,6 +118,8 @@ export const workspaceItemSchema = z.object({ id: digest, projectID: id, directo
     disposition: workspaceDispositionSchema.optional(), lastVerification: z.number().optional(), lastOperation: workspaceOperationSchema.optional(),
     plan: workspacePlanSchema.optional(), delivery: workspaceDeliverySchema.optional(), reclaimGuidance: workspaceReclaimGuidanceSchema.optional(),
     permanentReclaim: z.literal(true).optional(), canRequestReclaim:z.boolean().optional(), reclaimRequest:workspaceReclaimProgressSchema.optional(),
+    releaseKind: workspaceReleaseKindSchema.optional(), retainedBranch: z.string().max(256).optional(),
+    scheduledDiscard: z.strictObject({ operationID: id, requestedAt: z.number().int().nonnegative(), reason: z.string().max(128).optional() }).optional(),
 }).strict();
 export const workspaceResultSchema = z.object({ workspaceID: digest, revision: z.number(), workspaceState: z.enum(['active','retiring','retired']),
     disposition: workspaceDispositionSchema.optional(), operation: workspaceOperationSchema.optional(), operations: z.array(workspaceOperationSchema).max(16).optional(),
@@ -125,19 +138,22 @@ export const workspaceReadSchema = z.discriminatedUnion('action', [
     z.object({ action: z.literal('delivery-inventory'), ...scope, after: digest.optional(), limit: z.number().int().min(1).max(5).default(5),
         view: z.enum(['pending','released','missing']).default('pending'), separateMissing:z.literal(true).optional(), requestID:id.optional(), guidance:z.boolean().optional(), reclaim:z.literal(true).optional() }).strict(),
     z.object({ action: z.literal('detail'), ...scope, workspaceID: digest, guidance:z.boolean().optional(), reclaim:z.literal(true).optional() }).strict(),
-    z.object({ action: z.literal('result'), ...scope, workspaceID: digest, operationID: id.optional(), task: workspaceDiscardTaskSchema.optional() }).strict(),
+    z.object({ action: z.literal('result'), ...scope, workspaceID: digest, operationID: id.optional(), task: workspaceDiscardTaskSchema.optional(), create: workspaceDiscardCreateSchema.optional() }).strict(),
 ]);
 export const workspaceDiscardRequestSchema = z.object({ action: z.literal('discard'), ...scope, workspaceID: digest, operationID: id, ticket: id, confirmedPlanID: digest }).strict();
+export const workspaceScheduleDiscardRequestSchema = z.object({ action: z.literal('schedule-discard'), ...scope, workspaceID: digest, operationID: id, task: workspaceDiscardTaskSchema.optional(), create: workspaceDiscardCreateSchema.optional() }).strict();
 export const workspaceWriteSchema = z.discriminatedUnion('action', [
     z.object({ action: z.literal('plan'), ...scope, workspaceID: digest }).strict(),
     z.object({ action: z.literal('discard-plan'), ...scope, workspaceID: digest }).strict(),
     z.object({ action: z.literal('task-discard-plan'), ...scope, task: workspaceDiscardTaskSchema }).strict(),
+    z.object({ action: z.literal('create-discard-plan'), ...scope, create: workspaceDiscardCreateSchema }).strict(),
     z.object({ action: z.literal('adopt'), ...scope, workspaceID: digest, operationID: id, revision: z.number().int().nonnegative(), head: commit }).strict(),
     z.object({ action: z.literal('resolve'), ...scope, workspaceID: digest, operationID: id, revision: z.number().int().nonnegative(), head: commit,
         kind: z.enum(['integrated','no-change','archived']) }).strict(),
     z.object({ action: z.literal('finalize-integrated'), ...scope, workspaceID: digest, operationID: id, head: commit, evidence: z.string().trim().min(1).max(16000) }).strict(),
     z.object({ action: z.literal('apply'), ...scope, workspaceID: digest, operationID: id, ticket: id, confirmedPlanID: digest }).strict(),
     workspaceDiscardRequestSchema,
+    workspaceScheduleDiscardRequestSchema,
 ]);
 export const workspaceDeliveryRequestSchema = z.discriminatedUnion('action', [
     z.object({action:z.literal('start-delivery'),...scope,workspaceID:digest,operationID:id,
@@ -169,7 +185,7 @@ export const workspaceMutationResultSchema = z.object({ operationID: id, status:
     .refine(v=>v.status!=='settled'||v.receipt?.state!=='applying'&&(!!v.receipt||!!v.error),'Unconfirmed settled operation');
 export type WorkspaceRead = z.input<typeof workspaceReadSchema>;
 export type WorkspaceWrite = z.infer<typeof workspaceWriteSchema>;
-export type WorkspacePlanRequest = Extract<WorkspaceWrite,{action:'plan'|'discard-plan'|'task-discard-plan'}>;
+export type WorkspacePlanRequest = Extract<WorkspaceWrite,{action:'plan'|'discard-plan'|'task-discard-plan'|'create-discard-plan'}>;
 export type WorkspaceMutation = Exclude<WorkspaceWrite,WorkspacePlanRequest>;
 export type WorkspaceItem = z.infer<typeof workspaceItemSchema>;
 export type WorkspaceDetail = z.infer<typeof workspaceDetailSchema>;

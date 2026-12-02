@@ -29,7 +29,7 @@ export function taskDiscardReceipt(directory:string, w:Workspace, task:QueueTask
         || target.grantID && target.grantID!==task.grantID)) return;
     const op=record.data.operations.find(o=>o.id===retirement.operationID);
     if (op?.state!=='removed' || !op.removal || op.retainedRef!=='' || !op.planID) return;
-    return {state:'released' as const,operationID:op.id,reason:undefined};
+    return {state:'released' as const,operationID:op.id,reason:undefined,removal:op.removal};
 }
 
 export function workspaceCloseoutEvidence(directory:string, w:Workspace, sendRequestID?:string) {

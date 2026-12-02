@@ -46,7 +46,7 @@ export function saveReclaimStatus(directory:string, value:ReclaimRecord) {
 
 export function rememberReclaimCreation(directory: string, workspace: Workspace) {
     if (workspace.execution.mode !== 'worktree' || workspace.execution.candidate || !workspace.managedBy || workspace.retirement
-        || workspace.closeoutHeld || workspace.execution.closeout && !workspace.admission) return;
+        || workspace.closeoutHeld || workspace.execution.closeout === 'keep' && !workspace.admission) return;
     reclaimRecords(directory, true)!.claim(workspace.id, record.parse({
         workspaceID: workspace.id, creation: workspace.fingerprint, projectID: workspace.projectID,
         grantID: workspace.grantID, status: { state: 'waiting', reason: 'task_running' },
@@ -64,7 +64,8 @@ export function reclaimRecord(directory: string, workspace: Workspace) {
 }
 
 export function reclaimDueNow(directory:string, record:ReclaimRecord, now:number) {
-    return record.nextAt <= now || ['task_running','queued_running_or_recovery_reference','WORKSPACE_RESULT_UNCONFIRMED']
+    return record.nextAt <= now || ['task_running','queued_running_or_recovery_reference','WORKSPACE_RESULT_UNCONFIRMED',
+        'WORKSPACE_NOT_IN_MAIN','live_session_or_process','workspace_idle_close_pending']
         .includes(record.status.reason ?? '') && workspaceReclaimWoken(directory,record.workspaceID,record.nextAt-300_000);
 }
 

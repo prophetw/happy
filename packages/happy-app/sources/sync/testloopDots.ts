@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema } from '@slopus/happy-wire';
+import { workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -81,6 +81,8 @@ const executionLocation = z.object({ mode: z.string(),
     reclaimState: z.enum(['waiting','attention','released']).optional(), reclaimReason: z.string().max(128).optional(),
     reclaimPolicy: z.enum(['automatic','manual','unknown']).optional(),
     reclaimOperationID: z.string().max(128).optional(),
+    releaseKind: workspaceReleaseKindSchema.optional(),
+    retainedBranch: z.string().max(256).optional(),
     workspaceState: z.enum(['active','retiring','retired']).optional(), directory: z.string().max(4096), branch: z.string().max(200).optional(), baseCommit: z.string().optional(), resultCommit: z.string().optional(), dirty: z.boolean().optional(), projectID: z.string(), port: z.number().int().optional(),
     checkoutDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(), candidateCommit: gitObjectID.optional(),
     testResult: testResult.optional(), testCleanup: z.enum(['removed', 'retained']).optional() });

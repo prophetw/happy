@@ -1,10 +1,19 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { workspaceReclaimProgressSchema } from '@slopus/happy-wire';
+import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema, workspaceReclaimProgressSchema } from '@slopus/happy-wire';
 import { MetadataStore } from './store';
 
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
+const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const scheduledDiscardSchema = z.strictObject({
+    workspaceID: hex, projectID: z.string(), ownerID: z.string(),
+    operationID: identifier, binding: hex, requestedAt: z.number().int().nonnegative(),
+    reason: z.string().max(128).optional(),
+    task: workspaceDiscardTaskSchema.optional(),
+    create: workspaceDiscardCreateSchema.optional(),
+});
+export type ScheduledDiscard = z.infer<typeof scheduledDiscardSchema>;
 const requestSchema = z.strictObject({
     workspaceID: hex, binding: hex, policy: hex, projectID: z.string(), ownerID: z.string(),
     progress: workspaceReclaimProgressSchema,
@@ -62,4 +71,22 @@ export function reclaimRequestFenced(directory:string,workspaceID:string) {
     if (manual && !['released','attention'].includes(manual.progress.state)) return true;
     const automatic=readReclaimRequest(directory,workspaceID,true);
     return automatic?.progress.state==='archiving';
+}
+function scheduledDiscardStore(directory: string, create = false) {
+    const path = join(directory, 'workspace-scheduled-discards');
+    return create || existsSync(path) ? new MetadataStore(path, 32 * 1024, create) : undefined;
+}
+export function readScheduledDiscard(directory: string, workspaceID: string): ScheduledDiscard | undefined {
+    const raw = scheduledDiscardStore(directory, false)?.get(workspaceID);
+    return raw ? scheduledDiscardSchema.parse(raw) : undefined;
+}
+export function saveScheduledDiscard(directory: string, entry: ScheduledDiscard) {
+    scheduledDiscardStore(directory, true)!.set(entry.workspaceID, scheduledDiscardSchema.parse(entry));
+}
+export function deleteScheduledDiscard(directory: string, workspaceID: string) {
+    scheduledDiscardStore(directory, false)?.delete(workspaceID);
+}
+export function listScheduledDiscards(directory: string, projectID?: string): ScheduledDiscard[] {
+    const list = (scheduledDiscardStore(directory, false)?.list<unknown>('') ?? []).map(v => scheduledDiscardSchema.parse(v));
+    return projectID ? list.filter(v => v.projectID === projectID) : list;
 }

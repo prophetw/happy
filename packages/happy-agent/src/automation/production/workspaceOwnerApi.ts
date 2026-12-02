@@ -22,7 +22,7 @@ import { hash } from '../journal';
 import { readWorkspaceOwnerConfig, workspaceOwnerScope, workspaceOwnerControlProjects, reclaimPin } from './workspaceOwner';
 import { reclaimRemotePin } from '../rest/workspaceReclaimGit';
 import { readProductionConfig } from './config';
-import { dueRequestedReclaims } from '../rest/workspaceReclaimRequests';
+import { dueRequestedReclaims, listScheduledDiscards } from '../rest/workspaceReclaimRequests';
 import { dueReclaimProjects } from '../rest/workspaceReclaimState';
 
 type JobReply = { ok: true; data: unknown } | { ok: false; error: { code: string } };
@@ -40,7 +40,7 @@ const discardBeforeEffect = new Set(['WORKSPACE_DISCARD_OPERATION_IN_PROGRESS','
     'queued_running_or_recovery_reference','activity_unconfirmed','activity_visibility_unconfirmed','session_mapping_unconfirmed',
     'WORKSPACE_OWNER_UNCONFIRMED','WORKSPACE_OWNER_MISMATCH','WORKSPACE_TEMP_BINDING_CHANGED','UNSAFE_PRIVATE_DIRECTORY','process_visibility_unconfirmed','mount_reference','live_session_or_process','open_file_reference','process_entrypoint_reference']);
 const storedIntentSchema=z.object({ownerID:z.string(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
-    request:workspaceWriteSchema.refine(r=>r.action!=='plan'&&r.action!=='discard-plan'&&r.action!=='task-discard-plan'),status:z.enum(['pending','unknown','settled']),
+    request:workspaceWriteSchema.refine(r=>r.action!=='plan'&&r.action!=='discard-plan'&&r.action!=='task-discard-plan'&&r.action!=='create-discard-plan'),status:z.enum(['pending','unknown','settled']),
     receipt:workspaceOperationSchema.optional(),error:z.string().optional(),plan:workspacePlanSchema.optional()}).strict();
 const storedPlanSchema=z.object({ownerID:z.string(),machineID:z.string(),projectID:z.string(),workspaceID:z.string(),plan:workspacePlanSchema,expiresAt:z.number()}).strict();
 
@@ -120,6 +120,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const at=now(), due = dueReclaimProjects(machineQueue,at);
         for (const automatic of [true,false])
             for(const pending of dueRequestedReclaims(machineQueue,at,automatic)) due.add(pending.projectID);
+        for (const scheduled of listScheduledDiscards(machineQueue)) due.add(scheduled.projectID);
         if (closing || !due.size && config.projects.every(project => (recoveryAt.get(project.id) ?? 0) > at)) return;
         const authorization = options.reclaimCredential?.();
         if (!authorization) return;
@@ -129,15 +130,12 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             if (closing) break;
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
-            if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply && project.policy.remote) {
-                for (const grantID of project.reclaimGrants) {
-                    if (closing) break;
-                    try {
-                        const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,grantID,recover},undefined,authorization);
-                        if (!result.ok) throw new ApiError(result.error.code,503);
-                    } catch(error) {
-                        console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
-                    }
+            if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply) {
+                try {
+                    const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
+                    if (!result.ok) throw new ApiError(result.error.code,503);
+                } catch(error) {
+                    console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
                 }
             }
         }
@@ -312,7 +310,10 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const latest = workspaceOwnerScope(options.configFile,ownerID).projects.find(p=>p.id===candidate.id);
         if (project && !latest || latest && canonicalBody(latest.policy)!==canonicalBody(policy)) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
         if (request.action==='register') admitted.add(req);
-        const evidence = workspaceAdmission(current.config.stateDirectory,ownerID,policy,request,project?.configuredGrants);
+        const allowedGrants = request.choice === 'reclaim'
+            ? new Set([...(project?.configuredGrants ?? [policy.grantID]), request.grantID])
+            : project?.configuredGrants;
+        const evidence = workspaceAdmission(current.config.stateDirectory,ownerID,policy,request,allowedGrants);
         if (!project) registerProjectPolicy(current.config.stateDirectory,policy);
         return ok(evidence);
     });
@@ -320,7 +321,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const s = workspaceOwnerScope(options.configFile,owners.get(req)!);
         return ok(workspaceCatalogSchema.parse({ ownerID:owners.get(req)!, machineID:s.worker.registration.machineID,machineName:s.worker.registration.name,automaticGC:false,
             ...((req.body as {ownerDiscard?:unknown}|undefined)?.ownerDiscard===true?{ownerDiscard:true,taskDiscard:true}:{}),
-            projects:s.projects.filter(p=>allowedProjects.get(req)!.has(p.id)).map(p=>({id:p.id,name:p.name,allowApply:p.policy.allowApply,allowArchive:p.policy.allowArchive,allowDiscard:p.policy.allowDiscard})) }));
+            projects:s.projects.filter(p=>allowedProjects.get(req)!.has(p.id)).map(p=>({id:p.id,name:p.name,allowApply:p.policy.allowApply,allowArchive:p.policy.allowArchive,allowDiscard:p.policy.allowApply})) }));
     });
     app.post(`${base}/read`,async req => {
         const request=workspaceReadSchema.parse(req.body),ownerID=owners.get(req)!;scope(ownerID,request,allowedProjects.get(req));
@@ -330,10 +331,15 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         if(request.action==='detail')return ok(workspaceDetailSchema.parse(data));
         const result=workspaceResultSchema.parse(data);
         if(request.operationID) {
-            const intent=readIntent(`operation:${ownerID}:${request.operationID}`);
+            const intentKey = `operation:${ownerID}:${request.operationID}`;
+            const intent=readIntent(intentKey);
             if(intent && (intent.request.machineID!==request.machineID||intent.request.projectID!==request.projectID||intent.request.workspaceID!==request.workspaceID))throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
-            return ok({operationID:request.operationID,status:result.operation?(result.operation.state==='applying'?'unknown':'settled')
-                :active.has(`operation:${ownerID}:${request.operationID}`)?'pending':intent?.status==='settled'?'settled':'unknown',receipt:result.operation??intent?.receipt,error:result.operation?.state==='removed'?undefined:intent?.error});
+            if (result.operation?.state === 'removed' && intent && intent.status !== 'settled') {
+                intents.set(intentKey, { ...intent, status: 'settled', receipt: result.operation, error: undefined });
+            }
+            const isScheduledPending = result.operation?.state === 'applying' && (intent?.request.action === 'schedule-discard' || result.operation.reason === 'scheduled_after_task_end');
+            return ok({operationID:request.operationID,status:result.operation?(result.operation.state==='applying'?(isScheduledPending?'pending':'unknown'):'settled')
+                :active.has(intentKey)?'pending':intent?.status==='settled'?'settled':'unknown',receipt:result.operation??intent?.receipt,error:result.operation?.state==='removed'?undefined:intent?.error});
         }
         return ok(result);
     });
@@ -356,7 +362,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     });
     app.post(`${base}/write`,async req => {
         const request=workspaceWriteSchema.parse(req.body),ownerID=owners.get(req)!;scope(ownerID,request,allowedProjects.get(req));
-        if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan') {
+        if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan'||request.action==='create-discard-plan') {
             plans.pruneExpired(now());
             if(plans.list('proof:').length>=100)throw new ApiError('WORKSPACE_PLAN_LIMIT',429);
             const plan=workspacePlanSchema.parse(await execute(ownerID,request,undefined,req.headers.authorization)),ticket=randomUUID();
@@ -389,10 +395,15 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         admitted.add(req);
         const current=intent;
         const promise=(async()=>{
-            try {current.receipt=workspaceOperationSchema.parse(await execute(ownerID,request,plan,req.headers.authorization));current.status=current.receipt.state==='applying'?'unknown':'settled';delete current.error;}
+            try {
+                current.receipt=workspaceOperationSchema.parse(await execute(ownerID,request,plan,req.headers.authorization));
+                current.status=current.receipt.state==='applying'?(request.action==='schedule-discard'?'pending':'unknown'):'settled';
+                delete current.error;
+                if (request.action==='schedule-discard' && current.status==='pending') schedule(0);
+            }
             catch(error) {
                 const code=error instanceof ApiError?error.code:'WORKSPACE_RESULT_UNKNOWN';
-                const rejected=beforeEffect.has(code)||request.action==='discard'&&discardBeforeEffect.has(code);
+                const rejected=beforeEffect.has(code)||(request.action==='discard'||request.action==='schedule-discard')&&discardBeforeEffect.has(code);
                 // A discard can report expiry only before it has written any lifecycle intent.
                 const expiredWithoutIntent=request.action==='discard'&&code==='WORKSPACE_PLAN_EXPIRED_OR_BLOCKED';
                 current.status=expiredWithoutIntent||(!previouslyUncertain&&rejected)?'settled':'unknown';

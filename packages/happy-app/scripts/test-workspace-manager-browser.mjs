@@ -99,6 +99,7 @@ try {
         await occupied.getByRole('button',{name:'删除工作区',exact:true}).click();
         await confirmation.getByText('检测到工作区仍被占用',{exact:false}).waitFor();
         assert.equal(await confirmation.getByRole('button',{name:'确认永久删除'}).count(),0);
+        assert.equal(await confirmation.getByRole('button',{name:'任务结束后自动删除',exact:true}).count(),1);
         await confirmation.getByRole('button',{name:'取消',exact:true}).click();
         assert.ok(existsSync(ready.workspaces.live.cwd));
         await workspaceRow('dirty').getByRole('button',{name:'删除工作区',exact:true}).click();
@@ -122,7 +123,7 @@ try {
         await button('缺失记录').click();
         const missing=workspaceRow('unconfirmed');
         await missing.getByText('目录和 Git 登记均缺失',{exact:true}).waitFor();
-        assert.equal(await missing.getByRole('button',{name:'删除工作区'}).count(),0);
+        assert.equal(await missing.getByRole('button',{name:'删除工作区',exact:true}).count(),1);
         await button('回收记录').click();
         await workspaceRow('dirty').getByText('工作区已永久删除',{exact:true}).waitFor();
         assert.equal(await workspaceRow('unconfirmed').count(),0);
@@ -197,6 +198,7 @@ try {
         const card=page.getByTestId('workspace-'+ready.workspaces.live.id);
         await card.getByText('已回收',{exact:true}).first().waitFor();
         await card.getByRole('button',{name:'查看回收条件'}).click();
+        await button('返回列表').waitFor();
         await page.getByText('专属检出和临时文件已永久删除。重跑时请参考原任务回报。',{exact:true}).waitFor();
         assert.equal(await page.getByText('保留资料位于执行电脑',{exact:true}).count(),0);
         await page.getByText('原请求 · send-live',{exact:true}).waitFor();

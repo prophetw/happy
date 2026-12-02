@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { workspaceDiscardTaskSchema } from '@slopus/happy-wire';
+import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
 import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
@@ -89,7 +89,8 @@ export async function readDotWorkReport(sessionId: string, requestId: string, bi
 
 const workDiscardReply = z.strictObject({ schemaVersion:z.literal(1), action:z.literal('work-discard-target'), ok:z.literal(true),
     workspaceId:z.string().uuid(), requestId:z.string().uuid(), dotId:z.string().uuid(), dotSessionId:z.string(), taskId:z.string().uuid(),
-    target:z.strictObject({ machineID:z.string(), projectID:z.string(), task:workspaceDiscardTaskSchema }).optional(), dismissed:z.boolean() });
+    target:z.strictObject({ machineID:z.string(), projectID:z.string(), task:workspaceDiscardTaskSchema.optional(), create:workspaceDiscardCreateSchema.optional() })
+        .refine(v => Boolean(v.task) !== Boolean(v.create), 'discard_target_shape').optional(), dismissed:z.boolean() });
 export type DotWorkDiscardBinding = Pick<z.infer<typeof workDiscardReply>, 'workspaceId'|'dotId'|'dotSessionId'|'taskId'>;
 export type DotWorkDiscardTarget = NonNullable<z.infer<typeof workDiscardReply>['target']>;
 

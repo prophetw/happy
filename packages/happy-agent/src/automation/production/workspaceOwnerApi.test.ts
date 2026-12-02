@@ -328,16 +328,17 @@ it('exposes only the two workspace tools through Owner MCP and routes reclaim th
 });
 
 
-it('requires an exact owner confirmation to discard a dirty, unmerged checkout blocked by old archiving',async()=>{
+it('allows self-service owner confirmation to discard a dirty, unmerged checkout even when policy omits allowDiscard',async()=>{
     const f=await fixture(),w=f.workspaces.dirty;
     expect((await f.api('/catalog',{})).body.data.ownerDiscard).toBeUndefined();
     expect((await f.api('/catalog',{ownerDiscard:true})).body.data.ownerDiscard).toBe(true);
-    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.eligible).toBe(false);
-    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    // Authenticated Owner self-service manual deletion works without manually flipping allowDiscard.
+    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.eligible).toBe(true);
     const old=await f.api('/reclaim',{...f.scope,workspaceID:w.id});
     const pending=readReclaimRequest(f.queue.directory,w.id)!;
     expect(pending.progress.state).toBe('waiting');
-    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
+    // Waiting reclaim (before archiving moves files) does not trap user manual deletion; active archiving still blocks.
+    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.eligible).toBe(true);
     saveReclaimRequest(f.queue.directory,{...pending,progress:{...pending.progress,state:'archiving'}});
     expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
     saveReclaimRequest(f.queue.directory,{...pending,progress:{...pending.progress,state:'attention',reason:'WORKSPACE_ARCHIVE_UNSUPPORTED_FILE'}});
@@ -383,10 +384,15 @@ it('keeps two-sided absence in history; blocks occupied, replaced or out-of-scop
     const list=async(view:string)=> (await f.api('/read',{action:'delivery-inventory',...f.scope,limit:5,view,separateMissing:true})).body.data;
     const occupied=await f.api('/write',f.request('live','discard-plan'));
     expect(occupied.body.data.plan.reasons).toContain('live_session_or_process');
+    expect(occupied.body.data.plan.canScheduleDiscard).toBe(true);
     f.blockers.set(f.workspaces.live.id,['mount_reference']);
     expect((await f.api('/write',f.request('live','discard-plan'))).body.data.plan.reasons).toContain('mount_reference');
+    // Verifiable legacy worktrees auto-verify ownership for self-service deletion; foreign-owned worktrees are rejected.
     const legacy=await f.api('/write',f.request('legacy','discard-plan'));
-    expect(legacy.body.data.plan.reasons).toContain('WORKSPACE_OWNER_UNCONFIRMED');
+    expect(legacy.body.data.plan.eligible).toBe(true);
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === f.workspaces.legacy.id)!.managedBy = { machineID: 'other-machine', uid: 99999 }; });
+    expect((await f.api('/write',f.request('legacy','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_OWNER_MISMATCH');
+    f.queue.transaction(s => { delete s.workspaces.find(x => x.id === f.workspaces.legacy.id)!.managedBy; });
     const w=f.workspaces.ready, peer=f.workspaces.dirty;
     const policy={...f.policy,allowDiscard:true};
     writeFileSync(f.policyFile,JSON.stringify({...policy,protectedDirectories:[w.cwd]}));
@@ -446,8 +452,7 @@ it('derives one failed task workspace from queue evidence and rechecks exact bin
     f.queue.update(failed.id,task=>{task.state='failed';});
     const task={queueID:failed.id,requestID:failed.requestID,sessionID:failed.sessionID};
     const input={action:'task-discard-plan',...f.scope,task};
-    expect((await f.api('/write',input)).body.data.plan).toMatchObject({eligible:false,reasons:['WORKSPACE_DISPOSITION_NOT_AUTHORIZED']});
-    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    expect((await f.api('/write',input)).body.data.plan).toMatchObject({eligible:true,reasons:[]});
     expect((await f.api('/write',{...input,task:{...task,requestID:'foreign'}})).status).toBe(409);
     expect((await f.api('/write',{...input,task:{...task,sessionID:f.workspaces.ready.sessionID??'foreign'}})).status).toBe(409);
     expect((await f.api('/write',{...input,workspaceID:f.workspaces.ready.id})).status).toBe(400);
@@ -486,4 +491,111 @@ it('refuses task discard when a second send has reused the checkout',async()=>{
         task:{queueID:first.id,sessionID:first.sessionID,requestID:first.requestID}});
     expect(plan.body.data.plan).toMatchObject({eligible:false,reasons:['WORKSPACE_TASK_DISCARD_BINDING']});
     expect(existsSync(w.cwd)).toBe(true);
+});
+
+it('releases physical checkout while preserving local branch on clean unmerged permanentReclaim worktrees',async()=>{
+    const f=await fixture();
+    const w=await prepareWorkspace(f.queue,{requestID:'branch-keep-create',grantID:f.policy.grantID,projectID:f.policy.projectID,root:f.repo,execution:{mode:'worktree'}});
+    f.queue.transaction(s=>{s.workspaces.find(x=>x.id===w.id)!.sessionID='session-branch-keep';});
+    writeFileSync(join(w.cwd,'local-only.ts'),'export const kept = 1;\n');
+    fixtureGit(w.cwd,'add','local-only.ts');
+    fixtureGit(w.cwd,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','-qm','local branch commit');
+    const head=fixtureGit(w.cwd,'rev-parse','HEAD');
+    const task=f.queue.enqueue({requestID:'send-branch-keep',grantID:f.policy.grantID,workerID:'fixture-worker',sessionID:'session-branch-keep',workspaceID:w.id,authorization:'',text:'work',resources:workspaceResources(w,'session-branch-keep')});
+    f.queue.update(task.id,t=>{t.state='completed';t.dispatched=true;t.resultCommit=head;t.worktreeDirty=false;});
+    await executeWorkspaceReclamation(f.configFile,'fixture-owner',f.policy.projectID,async()=>{},async()=>({confirmed:true,blockers:[],fingerprint:'idle'}),true);
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(existsSync(w.temporaryDirectory)).toBe(false);
+    expect(fixtureGit(f.repo,'worktree','list','--porcelain')).not.toContain(w.cwd);
+    expect(fixtureGit(f.repo,'rev-parse','--verify','refs/heads/'+w.branch)).toBe(head);
+    expect(fixtureGit(f.repo,'rev-parse','--verify',`refs/happy/workspaces/${w.id}/${head}`)).toBe(head);
+    const detail=(await f.api('/read',{action:'detail',...f.scope,workspaceID:w.id,reclaim:true})).body.data;
+    expect(detail.item).toMatchObject({state:'retired',releaseKind:'branch-retained',retainedBranch:w.branch});
+    expect(f.queue.receipt(task).execution).toMatchObject({reclaimState:'released',releaseKind:'branch-retained',retainedBranch:w.branch});
+});
+
+it('auto-releases canceled-before-first-send worktrees and supports create-discard-plan',async()=>{
+    const f=await fixture();
+    const w1=await prepareWorkspace(f.queue,{requestID:'cancel-before-send-1',grantID:f.policy.grantID,projectID:f.policy.projectID,root:f.repo,execution:{mode:'worktree',retireAfterIntegration:true}});
+    f.queue.transaction(s=>{s.workspaces.find(x=>x.id===w1.id)!.sessionID='session-cancel-1';});
+    f.queue.markWorkspaceSessionCancelled(f.policy.grantID,'session-cancel-1','cancel-req-1');
+    await executeWorkspaceReclamation(f.configFile,'fixture-owner',f.policy.projectID,async()=>{},async()=>({confirmed:true,blockers:[],fingerprint:'idle'}),true);
+    expect(existsSync(w1.cwd)).toBe(false);
+    expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w1.branch)).toBe('');
+
+    const w2=await prepareWorkspace(f.queue,{requestID:'cancel-before-send-2',grantID:f.policy.grantID,projectID:f.policy.projectID,root:f.repo,execution:{mode:'worktree'}});
+    f.queue.transaction(s=>{s.workspaces.find(x=>x.id===w2.id)!.sessionID='session-cancel-2';});
+    const plan=(await f.api('/write',{action:'create-discard-plan',...f.scope,create:{createRequestID:'cancel-before-send-2',sessionID:'session-cancel-2',grantID:f.policy.grantID,state:'cancelled'}})).body.data;
+    expect(plan.plan).toMatchObject({eligible:true,workspaceID:w2.id});
+    const discarded=(await f.api('/write',{action:'discard',...f.scope,workspaceID:w2.id,operationID:'discard-presend',ticket:plan.ticket,confirmedPlanID:plan.plan.id})).body.data;
+    expect(discarded).toMatchObject({status:'settled',receipt:{state:'removed'}});
+    expect(existsSync(w2.cwd)).toBe(false);
+});
+
+it('auto-discovers dynamic unregistered projects and discards legacy cross-grant absent worktree with leftover branch (a7f53e3f2ca9-like)',async()=>{
+    const f=await fixture();
+    const dynamicRoot=join(f.root,'dynamic-console');
+    mkdirSync(dynamicRoot);
+    fixtureGit(dynamicRoot,'init','-qb','main');
+    writeFileSync(join(dynamicRoot,'index.ts'),'export const consoleApp = true;\n');
+    fixtureGit(dynamicRoot,'add','index.ts');
+    fixtureGit(dynamicRoot,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','-qm','init');
+    const workerConfigPath=JSON.parse(readFileSync(f.configFile,'utf8')).workerConfig;
+    const workerCfg=JSON.parse(readFileSync(workerConfigPath,'utf8'));
+    workerCfg.registration.directorySelection={roots:[f.root]};
+    writeFileSync(workerConfigPath,JSON.stringify(workerCfg));
+    const dynProjectID=directoryProjectID(dynamicRoot);
+    const oldGrant='legacy-other-grant';
+    const w=await prepareWorkspace(f.queue,{requestID:'dyn-failed',grantID:oldGrant,projectID:dynProjectID,root:dynamicRoot,execution:{mode:'worktree'}});
+    f.queue.transaction(s=>{const row=s.workspaces.find(x=>x.id===w.id)!; delete row.managedBy; row.sessionID='dyn-session';});
+    const task=f.queue.enqueue({requestID:'dyn-send',grantID:oldGrant,workerID:'fixture-worker',sessionID:'dyn-session',workspaceID:w.id,authorization:'',text:'failed work',resources:workspaceResources(w,'dyn-session')});
+    f.queue.update(task.id,t=>{t.state='failed';t.dispatched=true;});
+    // Simulate a7f53e3f2ca9: checkout directory and Git worktree registration vanished, only dot-task/<id> branch remains.
+    fixtureGit(dynamicRoot,'worktree','remove','--force','--',w.cwd);
+    rmSync(w.temporaryDirectory,{recursive:true,force:true});
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(fixtureGit(dynamicRoot,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('refs/heads/'+w.branch);
+    const app=createWorkspaceOwnerApi({configFile:f.configFile,jobEntry:'unused',verifyOwner:async()=>'fixture-owner',
+        verifyControl:async()=>[f.policy.projectID,dynProjectID],run:f.run});
+    try {
+        const post=async(path:string,payload:object)=>JSON.parse((await app.inject({method:'POST',url:'/api/workspace-owner/v1'+path,headers:f.headers,payload})).body);
+        const cat=await post('/catalog',{ownerDiscard:true});
+        expect(cat.data.projects.some((p:{id:string;allowDiscard:boolean})=>p.id===dynProjectID&&p.allowDiscard)).toBe(true);
+        const plan=await post('/write',{action:'task-discard-plan',machineID:f.scope.machineID,projectID:dynProjectID,
+            task:{requestID:'dyn-send',sessionID:'dyn-session',queueID:task.id,grantID:oldGrant}});
+        expect(plan.data.plan).toMatchObject({eligible:true,workspaceID:w.id,discardImpact:{absent:true,leftoverBranch:w.branch}});
+        const res=await post('/write',{action:'discard',machineID:f.scope.machineID,projectID:dynProjectID,
+            workspaceID:w.id,operationID:'dyn-discard-op',ticket:plan.data.ticket,confirmedPlanID:plan.data.plan.id});
+        expect(res.data).toMatchObject({status:'settled',receipt:{state:'removed',removal:'git-confirmed'}});
+        expect(fixtureGit(dynamicRoot,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('');
+    } finally { await app.close(); }
+});
+
+it('schedules in-use discard after task ends under the same operationID and preserves renamed non-task branches',async()=>{
+    const f=await fixture(), live=f.workspaces.live, renamed=f.workspaces.ready;
+    // 1. In-use workspace offers schedule-discard and settles under the exact same operationID once idle.
+    const blocked=(await f.api('/write',f.request('live','discard-plan'))).body.data;
+    expect(blocked.plan).toMatchObject({eligible:false,canScheduleDiscard:true});
+    const schedReq={action:'schedule-discard',...f.scope,workspaceID:live.id,operationID:'sched-op-1'};
+    const first=await f.api('/write',schedReq);
+    expect(first.body.data).toMatchObject({operationID:'sched-op-1',status:'pending',receipt:{state:'applying'}});
+    expect((await f.api('/write',schedReq)).body.data).toMatchObject({operationID:'sched-op-1',status:'pending'});
+    expect(existsSync(live.cwd)).toBe(true);
+    f.blockers.delete(live.id);
+    await executeWorkspaceReclamation(f.configFile,'fixture-owner',f.policy.projectID,async()=>{},async()=>({confirmed:true,blockers:[],fingerprint:'idle'}),false);
+    expect(existsSync(live.cwd)).toBe(false);
+    const read=(await f.api('/read',{action:'result',...f.scope,workspaceID:live.id,operationID:'sched-op-1'})).body.data;
+    expect(read).toMatchObject({operationID:'sched-op-1',status:'settled',receipt:{id:'sched-op-1',state:'removed'}});
+
+    // 2. Worktree switched to a non-task branch removes physical checkout while preserving the named branch.
+    const renamedW = await prepareWorkspace(f.queue, { requestID: 'renamed-branch-ws', grantID: f.policy.grantID, projectID: f.policy.projectID, root: f.repo, execution: { mode: 'worktree', closeout: 'keep' } });
+    f.queue.transaction(s => { s.workspaces.find(x => x.id === renamedW.id)!.sessionID = 'session-renamed'; });
+    fixtureGit(renamedW.cwd, 'checkout', '-qb', 'deploy/keep-this-branch');
+    const keptHead = fixtureGit(renamedW.cwd, 'rev-parse', 'HEAD');
+    const rPlan = (await f.api('/write', { action: 'discard-plan', ...f.scope, workspaceID: renamedW.id })).body.data;
+    expect(rPlan.plan).toMatchObject({ eligible: true, branch: 'deploy/keep-this-branch', discardImpact: { branchPreserved: true } });
+    const rDone = (await f.api('/write', { action: 'discard', ...f.scope, workspaceID: renamedW.id, operationID: 'discard-renamed', ticket: rPlan.ticket, confirmedPlanID: rPlan.plan.id })).body.data;
+    expect(rDone).toMatchObject({ status: 'settled', receipt: { state: 'removed' } });
+    expect(existsSync(renamedW.cwd)).toBe(false);
+    expect(fixtureGit(f.repo, 'rev-parse', '--verify', 'refs/heads/deploy/keep-this-branch')).toBe(keptHead);
 });

@@ -9,7 +9,7 @@ import type { z } from 'zod';
 type Policy = { root: string; remote?: string; mainRef: string; reclaimRemoteURL?: string; allowHttpWithLocalMain?: boolean; delivery?: {
     remoteURL: string; github?: z.infer<typeof githubDeliveryPolicySchema>;
 } };
-export type ReclaimTarget = { commit: string; remoteURL: string; head: string; proof: 'ancestor' | 'exact-content' | 'pull-request' };
+export type ReclaimTarget = { commit: string; remoteURL: string; head: string; proof: 'ancestor' | 'exact-content' | 'patch-equivalent' | 'pull-request' };
 
 export async function reclaimRemotePin(policy: Policy): Promise<string> {
     const pin = policy.reclaimRemoteURL ?? policy.delivery?.remoteURL;
@@ -70,11 +70,23 @@ export async function withTargetObjects<T>(policy:Pick<Policy,'root'|'mainRef'>,
 }
 
 export async function proveReclaimTarget(policy: Policy, repository: string, scratchRoot: string,
-    candidate: { head: string; base: string; branch: string }): Promise<ReclaimTarget> {
+    candidate: { head: string; base: string; branch: string }, allowPatchEquivalent = false): Promise<ReclaimTarget> {
     const target = await readReclaimTarget(policy);
     const proof = await withTargetObjects(policy,repository,scratchRoot,target,async proofRoot=>{
         const result = await integrationProof(proofRoot,candidate.head,target.commit,candidate.base);
         if (result==='ancestor' || result==='exact-content') return result;
+        if (allowPatchEquivalent && candidate.head !== candidate.base) {
+            // Rebased or cherry-picked linear commits whose patch-ids are all present on main.
+            try {
+                await workspaceGit(proofRoot, ['merge-base', '--is-ancestor', candidate.base, target.commit]);
+                if (!await workspaceGit(proofRoot, ['rev-list', '--merges', `${target.commit}..${candidate.head}`])) {
+                    const cherry = await workspaceGit(proofRoot, ['cherry', target.commit, candidate.head, candidate.base]);
+                    const count = Number(await workspaceGit(proofRoot, ['rev-list', '--count', `${target.commit}..${candidate.head}`]));
+                    if (count > 0 && cherry && cherry.split('\n').length === count && cherry.split('\n').every(line => line.startsWith('- ')))
+                        return 'patch-equivalent' as const;
+                }
+            } catch { /* Fall through to other proofs. */ }
+        }
         if (candidate.head === candidate.base) {
             // An unchanged checkout may have started at a commit that was later
             // cherry-picked. The single parent must already be on main, and the
