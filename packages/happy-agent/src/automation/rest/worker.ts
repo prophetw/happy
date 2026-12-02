@@ -822,7 +822,9 @@ export class ScopedWorker {
                 },
                 workspace: w && { id: w.id, temporaryDirectory: w.temporaryDirectory, port: w.port,
                     restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined,
-                    ...(w.execution.mode === 'legacy' && isSleepWorkspace(w) && verifyTaskSleepDirectory(this.queue, w) ? { idleSleep: true } : {}),
+                    ...((w.execution.mode === 'legacy'
+                        || (options?.agent === 'codex' && options.permissionMode === 'read-only' && (w.execution.mode !== 'inspect' || !!pinnedTaskInspection(this.queue, w))))
+                        && isSleepWorkspace(w) && verifyTaskSleepDirectory(this.queue, w) ? { idleSleep: true } : {}),
                 },
                 grantID: live.id,
             });

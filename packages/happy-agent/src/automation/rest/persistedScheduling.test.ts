@@ -279,3 +279,129 @@ it('confirms previous-owner idle sleep for legacy claude tasks when launch proof
         restarted.confirmTaskIdle(sessionID, workspaceID, pid, running.seq!, { ...identity, startTicks: '999999999' }),
     ).rejects.toMatchObject({ code: 'TASK_SLEEP_PREVIOUS_RUNNER_PROOF' });
 }, 20000);
+
+it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-only codex text/inspect tasks only', async () => {
+    const f = fixture();
+    const origRpc = f.transport.rpc;
+    const origResume = f.transport.resumeSession!;
+    const catalog = {
+        version: 1 as const,
+        defaultAgent: 'codex',
+        agents: [{
+            agent: 'codex',
+            models: ['gpt-5'],
+            permissionModes: ['default', 'read-only'],
+            efforts: ['medium'],
+            defaultModel: 'gpt-5',
+            defaultPermissionMode: 'default',
+            defaultEffort: 'medium',
+        }],
+    };
+    const grantWithOptions = {
+        ...f.grant('grant-a'),
+        options: { agents: [{ agent: 'codex', models: ['gpt-5'], permissionModes: ['default', 'read-only'], efforts: ['medium'] }] },
+    };
+    const workerRegistration = {
+        ...JSON.parse(readFileSync(join(f.root, 'config.json'), 'utf8')).registration,
+        launchOptions: { version: 1, agents: [{ agent: 'codex', models: ['gpt-5'], permissionModes: ['default', 'read-only'], efforts: ['medium'] }] },
+    };
+    const worker = new ScopedWorker(
+        workerRegistration, f.transport, join(f.root, 'worker'),
+        async () => grantWithOptions, Date.now, undefined, async () => grantWithOptions, join(f.root, 'queue'),
+    );
+    f.transport.rpc = async (machine, input) => {
+        if (input.operation === 'capabilities') {
+            return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options', 'restricted-task-v1'] };
+        }
+        if (input.operation === 'options') return catalog;
+        const reply = await origRpc(machine, input);
+        if (input.operation === 'create' && typeof reply.sessionID === 'string') {
+            const opts = (input.options as Record<string, unknown> | undefined) ?? {};
+            return {
+                ...reply,
+                options: {
+                    agent: opts.agent ?? 'codex',
+                    model: opts.model ?? 'gpt-5',
+                    permissionMode: opts.permissionMode ?? 'default',
+                    effort: opts.effort ?? 'medium',
+                },
+            };
+        }
+        return reply;
+    };
+    const resumedWorkspaces = new Map<string, any>();
+    f.transport.resumeSession = async (session, context) => {
+        resumedWorkspaces.set(session.id, context.workspace);
+        return origResume(session, context);
+    };
+
+    const cases = [
+        { key: 'legacy', execution: { mode: 'legacy' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
+        { key: 'text', execution: { mode: 'text' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
+        { key: 'inspect', execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
+        { key: 'worktree', execution: { mode: 'worktree' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: undefined },
+    ] as const;
+
+    const sessionsByKey = new Map<string, string>();
+    for (const c of cases) {
+        const created = await f.call(worker, 'tasks.create', {
+            requestID: `create-${c.key}`, machineID: 'machine', projectID: 'project',
+            execution: c.execution, options: c.options,
+        });
+        expect(created.ok, JSON.stringify(created)).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        sessionsByKey.set(c.key, sessionID);
+        // Stop the created runner so the next send triggers non-parked resumeSession.
+        const pid = f.session(sessionID).metadata.hostPid as number;
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* already stopped */ }
+        await until(() => f.state(sessionID) === 'stopped');
+        // Update status RPC to return 'stopped' cleanly for this session.
+        f.saved.delete(sessionID);
+    }
+
+    // Override status RPC to report live fixture state (stopped -> running after resume).
+    const rpcAfterCreate = f.transport.rpc;
+    f.transport.rpc = async (machine, input) => {
+        if (input.operation === 'status') return { version: 1, process: f.state(String(input.sessionID)) };
+        return rpcAfterCreate(machine, input);
+    };
+
+    for (const c of cases) {
+        const sessionID = sessionsByKey.get(c.key)!;
+        const sent = await f.send(worker, sessionID, `resume-${c.key}`);
+        expect(sent.state).toBe('queued');
+    }
+    await until(async () => {
+        await worker.tick();
+        return cases.every(c => resumedWorkspaces.has(sessionsByKey.get(c.key)!));
+    });
+
+    for (const c of cases) {
+        const ws = resumedWorkspaces.get(sessionsByKey.get(c.key)!);
+        expect(ws, `missing resumed workspace for ${c.key}`).toBeDefined();
+        expect(ws.idleSleep, `unexpected idleSleep for ${c.key}`).toBe(c.expectedIdleSleep);
+    }
+
+    // An inspect workspace that was already used before source-pinning existed (missing ':source' pin) must not receive idleSleep.
+    const unpinnedCreated = await f.call(worker, 'tasks.create', {
+        requestID: 'create-unpinned-inspect', machineID: 'machine', projectID: 'project',
+        execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' },
+    });
+    expect(unpinnedCreated.ok).toBe(true);
+    const unpinnedID = unpinnedCreated.data.sessionID as string;
+    const unpinnedPid = f.session(unpinnedID).metadata.hostPid as number;
+    try { process.kill(-unpinnedPid, 'SIGKILL'); } catch { /* already stopped */ }
+    await until(() => f.state(unpinnedID) === 'stopped');
+    // Simulate a pre-pin workspace that already had a dispatched turn (so authorize will not create ':source').
+    const unpinnedWs = worker.queue.workspaces('grant-a').find(w => w.sessionID === unpinnedID)!;
+    mkdirSync(join(unpinnedWs.cwd, 'source'), { recursive: true });
+    await f.send(worker, unpinnedID, 'prior-turn');
+    const prior = worker.queue.tasks().find(t => t.requestID === 'prior-turn')!;
+    worker.queue.update(prior.id, t => { t.state = 'completed'; t.dispatched = true; t.finishedAt = Date.now(); });
+    await f.send(worker, unpinnedID, 'resume-unpinned-inspect');
+    await until(async () => {
+        await worker.tick();
+        return resumedWorkspaces.has(unpinnedID);
+    });
+    expect(resumedWorkspaces.get(unpinnedID)?.idleSleep).toBeUndefined();
+}, 20000);

@@ -253,6 +253,102 @@ describe('daemon resume fallback', () => {
     expect(await mocks.handlers.automationControl({ version: 1, operation: 'status', sessionID: 'old-session' })).toMatchObject({ process: 'running' });
   });
 
+  it.each([
+    {
+      label: 'codex legacy with idleSleep',
+      flavor: 'codex',
+      native: { codexThreadId: 'native-thread' },
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'high' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, idleSleep: true },
+      expectedEnv: 'HAPPY_CODEX_TASK_SLEEP',
+    },
+    {
+      label: 'codex read-only text with idleSleep',
+      flavor: 'codex',
+      native: { codexThreadId: 'native-thread' },
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'read-only', effort: 'high' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, restriction: 'text' as const, idleSleep: true },
+      expectedEnv: 'HAPPY_CODEX_TASK_SLEEP',
+    },
+    {
+      label: 'codex read-only inspect with idleSleep',
+      flavor: 'codex',
+      native: { codexThreadId: 'native-thread' },
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'read-only', effort: 'high' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, restriction: 'inspect' as const, idleSleep: true },
+      expectedEnv: 'HAPPY_CODEX_TASK_SLEEP',
+    },
+    {
+      label: 'codex non-read-only restricted with idleSleep (guarded)',
+      flavor: 'codex',
+      native: { codexThreadId: 'native-thread' },
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'high' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, restriction: 'inspect' as const, idleSleep: true },
+      expectedEnv: undefined,
+    },
+    {
+      label: 'codex without idleSleep',
+      flavor: 'codex',
+      native: { codexThreadId: 'native-thread' },
+      options: { agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'high' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901 },
+      expectedEnv: undefined,
+    },
+    {
+      label: 'claude legacy with idleSleep',
+      flavor: 'claude',
+      native: { claudeSessionId: 'native-claude' },
+      options: { agent: 'claude', permissionMode: 'default' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, idleSleep: true },
+      expectedEnv: 'HAPPY_TASK_IDLE_SLEEP',
+    },
+    {
+      label: 'agy legacy with idleSleep',
+      flavor: 'agy',
+      native: { agyConversationId: 'native-agy' },
+      options: { agent: 'agy', permissionMode: 'default' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, idleSleep: true },
+      expectedEnv: 'HAPPY_TASK_IDLE_SLEEP',
+    },
+    {
+      label: 'codebuddy legacy with idleSleep',
+      flavor: 'codebuddy',
+      native: { codebuddySessionId: 'native-cb' },
+      options: { agent: 'codebuddy', permissionMode: 'default' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, idleSleep: true },
+      expectedEnv: 'HAPPY_TASK_IDLE_SLEEP',
+    },
+    {
+      label: 'claude restricted with idleSleep (guarded)',
+      flavor: 'claude',
+      native: { claudeSessionId: 'native-claude' },
+      options: { agent: 'claude', permissionMode: 'read-only' },
+      workspace: { id: 'a'.repeat(64), temporaryDirectory: '/tmp/fixture', port: 28901, restriction: 'text' as const, idleSleep: true },
+      expectedEnv: undefined,
+    },
+  ])('propagates non-parked task sleep env on automation resume: $label', async ({ flavor, native, options, workspace, expectedEnv }) => {
+    const saved = { ...metadata, claudeSessionId: undefined, hostPid: 12344, flavor, ...native };
+    mocks.persisted = { 'old-session': { ...fallback, savedAt: 1, metadata: saved } };
+    await boot({ automation: {
+      endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+      identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+      registration: { id: 'worker', userID: 'owner', name: 'Worker', publicKey: 'fixture', machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+    } });
+    const binding = mocks.startAutomation.mock.calls[0][1];
+    const session = { id: 'old-session', metadata: { ...saved, lifecycleState: 'archived' } };
+    mocks.spawn.mockReturnValue({ pid: 12345, on: vi.fn() });
+    const resume = binding.resumeSession(session, {
+      directory: '/project', afterSeq: 41, beforeLaunch: vi.fn(async () => {}),
+      options, workspace,
+    });
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+    const spawnedEnv = mocks.spawn.mock.calls[0][1].env;
+    expect(spawnedEnv.HAPPY_CODEX_TASK_SLEEP).toBe(expectedEnv === 'HAPPY_CODEX_TASK_SLEEP' ? '1' : undefined);
+    expect(spawnedEnv.HAPPY_TASK_IDLE_SLEEP).toBe(expectedEnv === 'HAPPY_TASK_IDLE_SLEEP' ? '1' : undefined);
+    mocks.webhook('old-session', { ...session.metadata, hostPid: 12345 });
+    expect(await resume).toBe('old-session');
+  });
+
   it('passes Codex automation defaults and independent overrides to the session CLI', async () => {
     const home = mkdtempSync(join(tmpdir(), 'happy-automation-spawn-'));
     mocks.happyHomeDir = home;

@@ -1354,8 +1354,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
               ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
                 String(codexWake.session.codexSleep.afterSeq) }),
-              ...(parkedTask && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
-              ...(!parkedTask && workspace?.idleSleep && metadata.flavor !== 'codex' && { HAPPY_TASK_IDLE_SLEEP: '1' }),
+              ...((parkedTask || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
+                && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
               ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
               ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
                 HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id) }),
