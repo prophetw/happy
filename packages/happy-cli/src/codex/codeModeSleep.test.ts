@@ -30,6 +30,7 @@ describe('Code Mode sleep readiness', () => {
         expect(await codeModeHistoryIdle(path)).toBe(false);
         await appendFile(path, rows(output('custom_tool_call_output', 'exec-1', 'Script running with cell ID cell-1')));
         expect(await codeModeHistoryIdle(path)).toBe(false);
+        expect(await codeModeHistoryIdle(path, undefined, { allowOrphanedYieldedCells: true })).toBe(true);
         await appendFile(path, rows(
             { type: 'function_call', name: 'wait', arguments: '{"cell_id":"cell-1"}', call_id: 'wait-1' },
             output('function_call_output', 'wait-1', 'Script terminated'),
@@ -44,5 +45,19 @@ describe('Code Mode sleep readiness', () => {
         expect(await codeModeHistoryIdle(path, resumed)).toBe(true);
         await appendFile(path, rows(exec, output('custom_tool_call_output', 'exec-1', 'Unknown status')));
         expect(await codeModeHistoryIdle(path, resumed)).toBe(false);
+        expect(await codeModeHistoryIdle(path, resumed, { allowOrphanedYieldedCells: true })).toBe(false);
+    });
+
+    it('does not let the orphaned-cell fallback hide unfinished calls or damaged history', async () => {
+        const options = { allowOrphanedYieldedCells: true };
+        const path = await fixture(rows(exec));
+        expect(await codeModeHistoryIdle(path, undefined, options)).toBe(false);
+        await appendFile(path, rows(output('custom_tool_call_output', 'exec-1', 'Script running with cell ID cell-1')));
+        expect(await codeModeHistoryIdle(path, undefined, options)).toBe(true);
+        await appendFile(path, rows({ type: 'function_call', name: 'wait', arguments: '{"cell_id":"cell-1"}', call_id: 'wait-1' }));
+        expect(await codeModeHistoryIdle(path, undefined, options)).toBe(false);
+
+        const damaged = await fixture('{not-json}\n');
+        expect(await codeModeHistoryIdle(damaged, undefined, options)).toBe(false);
     });
 });

@@ -107,7 +107,8 @@ async function isBundledCodeModeHost(pid: number, serverExe: string) {
         && running.dev === installed.dev && running.ino === installed.ino;
 }
 
-export type ProcessProbe = { idle: true; codeModeHost?: number } | { idle: false; reason: string; pid?: number };
+export type ProcessProbe = { idle: true; codeModeHost?: number; codeModeHostsChildless?: true }
+    | { idle: false; reason: string; pid?: number };
 const blocked = (reason: string, pid?: number): ProcessProbe => ({ idle: false, reason, pid });
 
 /** Check for children outside the app-server's own terminal/task inventory. */
@@ -163,6 +164,7 @@ export async function taskRunnerProcessesIdle(
         const detached = outside.filter(entry => entry.tagged || entry.process.parent === transportPID
             || servers.some(server => entry.process.parent === server.process.pid));
         let codeModeHost: number | undefined;
+        const codeModeHosts: Process[] = [];
         if (detached.length) {
             pid = transportPID;
             const path = procPath(transportPID);
@@ -194,15 +196,25 @@ export async function taskRunnerProcessesIdle(
                     return blocked('detached-task-process', pid);
                 }
                 codeModeHost ??= pid;
+                codeModeHosts.push(child);
             }
             pid = server.process.pid;
             if (!await stillSame(server.process) || await readlink(procPath(pid) + '/exe') !== server.exe) {
                 return blocked('app-server-changed', pid);
             }
         }
+        const codeModeHostPids = new Set(codeModeHosts.map(host => host.pid));
+        // Unmarked children in separate groups do not enter `detached`. A live
+        // deep descendant also has a live direct child in this process snapshot.
+        const codeModeChild = outside.find(entry => codeModeHostPids.has(entry.process.parent));
+        if (codeModeChild) return blocked('detached-task-process', codeModeChild.process.pid);
         pid = transportPID;
         if (!await stillSame(transport) || !await stillSame(runner)) return blocked('transport-owner', pid);
-        return { idle: true, codeModeHost };
+        return {
+            idle: true,
+            codeModeHost,
+            ...(codeModeHosts.length > 0 ? { codeModeHostsChildless: true as const } : {}),
+        };
     } catch {
         return blocked('process-read', pid);
     }

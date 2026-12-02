@@ -14,7 +14,7 @@ export async function codeModeHistoryPosition(path: string | null | undefined): 
 
 // The app-server terminal inventory does not list yielded JavaScript cells.
 // Codex records the exec/wait call and the host's status in extended history.
-function codeModeCallsSettled(history: string) {
+function codeModeCallsSettled(history: string, allowOrphanedYieldedCells = false) {
     const calls = new Map<string, string | undefined>();
     const cells = new Set<string>();
     for (const line of history.split('\n')) {
@@ -46,10 +46,14 @@ function codeModeCallsSettled(history: string) {
             calls.delete(item.call_id);
         }
     }
-    return calls.size === 0 && cells.size === 0;
+    return calls.size === 0 && (allowOrphanedYieldedCells || cells.size === 0);
 }
 
-export async function codeModeHistoryIdle(path: string | null | undefined, since?: HistoryPosition | null) {
+export async function codeModeHistoryIdle(
+    path: string | null | undefined,
+    since?: HistoryPosition | null,
+    options: { allowOrphanedYieldedCells?: boolean } = {},
+) {
     if (!path || since === null || (since && since.path !== path)) return false;
     try {
         const history = await open(path, 'r');
@@ -63,7 +67,10 @@ export async function codeModeHistoryIdle(path: string | null | undefined, since
             const { bytesRead } = await history.read(data, 0, length, start);
             const after = await history.stat();
             if (bytesRead !== length || data[length - 1] !== 10 || before.size !== after.size || before.mtimeMs !== after.mtimeMs) return false;
-            return codeModeCallsSettled(data.toString('utf8'));
+            // Only a caller with fresh proof that every Code Mode host has no
+            // live descendants may ignore yielded cells. Every other history
+            // validation remains strict, including unfinished exec/wait calls.
+            return codeModeCallsSettled(data.toString('utf8'), options.allowOrphanedYieldedCells === true);
         } finally {
             await history.close();
         }

@@ -1096,7 +1096,9 @@ export class CodexAppServerClient {
         if (processes && !processes.idle) return null;
         if (processes?.codeModeHost !== undefined) {
             const idle = await Promise.all([
-                codeModeHistoryIdle(thread.path, this.resumedHistory),
+                codeModeHistoryIdle(thread.path, this.resumedHistory, {
+                    allowOrphanedYieldedCells: processes.codeModeHostsChildless === true,
+                }),
                 ...children.map(child => codeModeHistoryIdle(child?.path)),
             ]);
             if (idle.some(value => !value) || this.pending.size > 0) {

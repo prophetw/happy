@@ -1,4 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { SandboxConfig } from '@/persistence';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexTokenSpeedTracker } from '@/utils/tokenSpeed';
@@ -144,6 +147,67 @@ describe('CodexAppServerClient sandbox integration', () => {
             expect(await client.readSleepReadyThread(parentThreadId)).toMatchObject({ id: parentThreadId });
         } finally {
             await client.disconnect();
+        }
+    });
+
+    it('allows only a childless main thread to ignore orphaned yielded cells', async () => {
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const dir = await mkdtemp(join(tmpdir(), 'happy-code-mode-client-sleep-'));
+        const parentThreadId = 'parent-thread';
+        const childThreadId = 'child-thread';
+        const parentPath = join(dir, 'parent.jsonl');
+        const childPath = join(dir, 'child.jsonl');
+        const exec = (call_id: string) => ({ type: 'custom_tool_call', name: 'exec', call_id });
+        const output = (call_id: string, status: string) => ({
+            type: 'custom_tool_call_output', call_id,
+            output: [{ type: 'input_text', text: status + '\nWall time 0.1 seconds\nOutput:\n' }],
+        });
+        const write = (path: string, items: Array<Record<string, unknown>>) => writeFile(path,
+            items.map(payload => JSON.stringify({ type: 'response_item', payload }) + '\n').join(''));
+        const yielded = (id: string) => [exec(id), output(id, 'Script running with cell ID cell-1')];
+        const settled = (id: string) => [exec(id), output(id, 'Script completed')];
+        await write(parentPath, yielded('parent-exec'));
+        await write(childPath, settled('child-exec'));
+        mockSpawn.mockReturnValue(createMockProcess({
+            onRequest(message, stdout) {
+                const threadId = message.params?.threadId ?? parentThreadId;
+                const thread = {
+                    id: threadId,
+                    status: { type: 'idle' },
+                    path: threadId === childThreadId ? childPath : parentPath,
+                };
+                const results: Record<string, unknown> = {
+                    'thread/start': { thread, model: 'model' },
+                    'thread/read': { thread },
+                    'thread/goal/get': { goal: null },
+                    'thread/backgroundTerminals/list': { data: [] },
+                    'thread/loaded/list': { data: [parentThreadId, childThreadId] },
+                };
+                const result = results[message.method ?? ''];
+                if (result) pushJsonLine(stdout, { id: message.id, result });
+            },
+        }));
+        const client = new CodexAppServerClient();
+        try {
+            await client.connect();
+            await client.startThread({ cwd: dir });
+            expect(await client.readSleepReadyThread(parentThreadId,
+                async () => ({ idle: true, codeModeHost: 1 }))).toBeNull();
+            expect(await client.readSleepReadyThread(parentThreadId,
+                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true })))
+                .toMatchObject({ id: parentThreadId });
+
+            await write(childPath, yielded('child-yielded'));
+            expect(await client.readSleepReadyThread(parentThreadId,
+                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true }))).toBeNull();
+
+            await write(childPath, settled('child-settled'));
+            await write(parentPath, [exec('parent-unfinished')]);
+            expect(await client.readSleepReadyThread(parentThreadId,
+                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true }))).toBeNull();
+        } finally {
+            await client.disconnect();
+            await rm(dir, { recursive: true, force: true });
         }
     });
 

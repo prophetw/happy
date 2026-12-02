@@ -53,7 +53,47 @@ function fixture() {
 describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownership', () => {
     it('parks with the packaged app-server helper in its own process group', async () => {
         fixture();
-        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper, codeModeHostsChildless: true });
+    });
+
+    it('declines unmarked direct and deep Code Mode descendants before reporting a childless host', async () => {
+        const rows = fixture();
+        const child = helper + 1;
+        const grandchild = helper + 2;
+        rows.set(child, {
+            parent: helper, group: child, start: 104, exe: '/usr/bin/bash', args: ['bash'], tagged: false,
+        });
+        rows.set(grandchild, {
+            parent: child, group: grandchild, start: 105, exe: '/usr/bin/sleep', args: ['sleep'], tagged: false,
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: false, reason: 'detached-task-process', pid: child,
+        });
+        rows.delete(child);
+        rows.delete(grandchild);
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({
+            idle: true, codeModeHost: helper, codeModeHostsChildless: true,
+        });
+    });
+
+    it('requires every Code Mode host to be childless', async () => {
+        const rows = fixture();
+        const secondHost = helper + 1;
+        const child = helper + 2;
+        rows.set(secondHost, {
+            parent: server, group: secondHost, start: 104,
+            exe: bin + '/codex-code-mode-host', args: ['codex-code-mode-host'], tagged: true,
+        });
+        rows.set(child, {
+            parent: secondHost, group: child, start: 105, exe: '/usr/bin/bash', args: ['bash'], tagged: false,
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: false, reason: 'detached-task-process', pid: child,
+        });
+        rows.delete(child);
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: true, codeModeHostsChildless: true,
+        });
     });
 
     it('supports a directly launched app-server and the manifest resources layout', async () => {
@@ -62,14 +102,16 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
         Object.assign(rows.get(transport)!, { exe: '/release/bin/codex', args: appServer.args });
         Object.assign(rows.get(helper)!, { parent: transport, exe: '/release/codex-resources/codex-code-mode-host' });
         rows.delete(server);
-        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({ idle: true, codeModeHost: helper });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({ idle: true, codeModeHost: helper, codeModeHostsChildless: true });
     });
 
     it('keeps the older transport and backend layout eligible without a helper', async () => {
         const rows = fixture();
         rows.delete(helper);
         rows.get(server)!.args = ['codex', 'app-server'];
-        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({ idle: true });
+        const probe = await taskRunnerProcessesIdle(transport, workspace, bridge);
+        expect(probe).toMatchObject({ idle: true });
+        expect(probe).not.toHaveProperty('codeModeHostsChildless');
     });
 
     it('recognizes this app-server’s unmarked Happy MCP bridge with its bound URL', async () => {
@@ -138,7 +180,7 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
             }
             return baseRead(...args);
         });
-        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper, codeModeHostsChildless: true });
         expect(environReads).toBe(2);
 
         // Process finishes exiting after a transient EACCES during exit_mm.
@@ -150,7 +192,7 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
             }
             return baseRead(...args);
         });
-        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: true, codeModeHost: helper, codeModeHostsChildless: true });
 
         // Still declines if the transient EACCES resolves to a tagged process.
         rows.set(transient, { parent: 1, group: transient, start: 120, exe: '/usr/bin/bash', args: ['bash'], tagged: true });
