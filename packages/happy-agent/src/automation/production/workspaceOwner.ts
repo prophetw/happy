@@ -20,6 +20,7 @@ export const workspaceOwnerConfigSchema = z.object({ version: z.literal(1), work
     listen: z.object({ host: z.literal('127.0.0.1'), port: z.number().int().min(1024).max(65535) }).strict(),
     origins: z.array(z.string().url().refine(s => new URL(s).origin === s)).min(1).max(10),
     projects: z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), name: z.string().min(1).max(100), policyFile: absolute,
+        localMainCheckout:absolute.refine(s=>!/[\x00-\x1f]/.test(s) && s!=='/').optional(),
         automaticReclaimGrants: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(100).optional(),
     }).strict()).max(50),
 }).strict();
@@ -33,7 +34,7 @@ export function workspaceOwnerScope(file: string, ownerID: string) {
     const configured = config.projects.map(project=>({...project,
         policy:workspacePolicySchema.parse(JSON.parse(privateRead(project.policyFile,32768).toString('utf8'))), registered:false}));
     const added = registeredProjectPolicies(config.stateDirectory).filter(p=>!configured.some(c=>c.id===p.projectID))
-        .map(policy=>({id:policy.projectID,name:policy.projectID,policyFile:'',policy,automaticReclaimGrants:undefined,registered:true}));
+        .map(policy=>({id:policy.projectID,name:policy.projectID,policyFile:'',policy,automaticReclaimGrants:undefined,localMainCheckout:undefined,registered:true}));
     const projects = [...configured,...added].map(project => {
         const {policy}=project;
         const known=worker.registration.projects.find(p=>p.directory===policy.root);
@@ -86,6 +87,9 @@ function verifyAdmission(file:string,ownerID:string,credential?:string) {
     };
 }
 
+const currentLocalCheckout=(file:string,ownerID:string,projectID:string)=>()=>
+    workspaceOwnerScope(file,ownerID).projects.find(p=>p.id===projectID)?.localMainCheckout;
+
 export async function executeWorkspaceOwnerJob(file: string, ownerID: string, raw: unknown, plan?: unknown, dependencies: { activity?: ActivityProbe;authorize?:()=>Promise<void>; credential?:string; verifyAdmission?:(workspace:Workspace)=>Promise<void> } = {}) {
     const read = workspaceReadSchema.safeParse(raw), delivery=workspaceDeliveryRequestSchema.safeParse(raw);
     const reclaim=z.discriminatedUnion('action',[
@@ -109,7 +113,8 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
     if (requestedGrant && !project.reclaimGrants.has(requestedGrant))
         throw new ApiError('WORKSPACE_GRANT_NOT_ENROLLED',403);
     const { lifecycle } = openWorkspaceLifecycle(scope.config.workerConfig, project.policyFile, {
-        automaticReclaimGrant:requestedGrant,policy:project.policy, verifyAdmission:verify,
+        automaticReclaimGrant:requestedGrant,policy:project.policy, verifyAdmission:verify,localMainCheckout:project.localMainCheckout,
+        currentLocalCheckout:currentLocalCheckout(file,ownerID,project.id),
         homeDirectory: scope.config.homeDirectory,
         activity: dependencies.activity,
         reclaimRemoteURL:reclaim.success?reclaimPin(request.projectID):undefined,
@@ -126,7 +131,7 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
             if (!workspace) throw new ApiError('WORKSPACE_CREATION_EVIDENCE_REQUIRED',409);
             await verify({...workspace,admission:adoption});
         }
-        return lifecycle.cardAction(card.data,adoption);
+        return lifecycle.cardAction(card.data,adoption,ownerID);
     }
     if (request.action === 'inventory') {
         const page = await lifecycle.inventory(request.limit, request.after);
@@ -168,7 +173,7 @@ export async function executeWorkspaceReclamation(file: string, ownerID: string,
     };
     const { lifecycle } = openWorkspaceLifecycle(scope.config.workerConfig,project.policyFile,{
         reclaimRemoteURL:reclaimPin(projectID),homeDirectory:scope.config.homeDirectory,processProbeSocket:scope.config.processProbeSocket,readOnly:false,activity,
-        automaticReclaimGrant:grantID, policy:project.policy,explicitAdmissionsOnly:project.registered || !project.configuredGrants.has(grantID),verifyAdmission:verify ?? verifyAdmission(file,ownerID,credential),ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
+        automaticReclaimGrant:grantID, policy:project.policy,localMainCheckout:project.localMainCheckout,currentLocalCheckout:currentLocalCheckout(file,ownerID,project.id),explicitAdmissionsOnly:project.registered || !project.configuredGrants.has(grantID),verifyAdmission:verify ?? verifyAdmission(file,ownerID,credential),ownerDirectorySelection:true,authorizationCurrent:current,authorize:async()=>{current();await authorize();current();},
     });
     // The privileged occupancy probe is already pinned to this archive root.
     const archive=join(scope.config.stateDirectory,'requested-reclamation');

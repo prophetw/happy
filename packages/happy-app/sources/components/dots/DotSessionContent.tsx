@@ -25,6 +25,7 @@ import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEM
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
+import { localMainStatus } from './workspaceLocalMainText';
 import { DotWorkspaceCloseout } from './DotWorkspaceCloseout';
 import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
@@ -549,6 +550,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {task.execution?.deliveryOperationID && <Text style={muted}>{task.execution.mergedTarget && ['merged','released'].includes(task.execution.deliveryPhase??'')
                 ? '交付已合入 '+task.execution.deliveryTarget+' '+task.execution.mergedTarget.slice(0,10)
                 : '交付待处理 · '+(task.execution.deliveryBlocker ?? task.execution.deliveryPhase)}</Text>}
+            {task.execution?.mergedTarget && <Text style={muted}>本地主干 · {localMainStatus(task.execution.localMain)}</Text>}
             {workspace && workspace !== hint && <Text style={muted}>{workspace}</Text>}
             </Pressable>
             {own && !preview && <View style={{ alignItems: 'flex-start' }}>

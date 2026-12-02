@@ -15,6 +15,8 @@ import { SessionProcessProofs, readLinuxProcess } from './sessionProcessProofs';
 import { workspaceCommand, workspaceMain } from '../production/workspaces';
 import { WorkspaceLifecycle, type WorkspacePolicy, type Activity, linuxWorkspaceActivity } from './workspaceLifecycle';
 import { archiveTree } from './workspaceArchive';
+import type { WorkspaceLocalMain } from '@slopus/happy-wire';
+import { reconcileLocalMain } from './workspaceLocalMain';
 import { readReclaimTarget } from './workspaceReclaimGit';
 import { readReclaimRequest } from './workspaceReclaimRequests';
 import { reclaimRecord, reclaimRecords } from './workspaceReclaimState';
@@ -484,6 +486,53 @@ async function deliveryFixture(command=['/bin/sh','-c','test "$(cat feature.txt)
     return {...f,archive,remote,overrides,head,begin,resume,
         remoteHead:()=>git(remote,'rev-parse','refs/heads/main')};
 }
+
+it('observes unchecked and ahead main, and fences an active same-directory task and a late user branch change',async()=>{
+    const f=await deliveryFixture(),base=git(f.repo,'rev-parse','main');
+    git(f.repo,'push','origin',f.head+':refs/heads/main');
+    const policy={root:f.repo,remote:'origin',mainRef:'refs/heads/main',delivery:{remoteURL:f.remote}};
+    const receipt={phase:'merged' as const,operationID:'delivery',head:f.head,mergedTarget:f.head,updatedAt:0};
+    const idle=async()=>({confirmed:true,blockers:[],fingerprint:'clear'});
+    const run=async(activity=idle,currentDirectory=()=>f.repo as string|undefined)=>{
+        let result:WorkspaceLocalMain|undefined;
+        await reconcileLocalMain(f.queue,f.w,policy,receipt,{directory:f.repo,activity,currentDirectory},async()=>{},()=>{},v=>{result=v;});
+        return result!;
+    };
+    const other=await prepareWorkspace(f.queue,{requestID:'concurrent',grantID:'grant',projectID:'project',root:f.repo,execution:{mode:'legacy'}});
+    const task=f.queue.enqueue({requestID:'other-send',grantID:'grant',workerID:'worker',sessionID:'other-session',
+        workspaceID:other.id,authorization:'',text:'other',resources:workspaceResources(other,'other-session',true)});
+    expect(await run()).toMatchObject({relation:'behind',localOnly:0,remoteOnly:1,reasons:['checkout_task_in_use']});
+    expect(git(f.repo,'rev-parse','HEAD')).toBe(base);
+    f.queue.update(task.id,t=>{t.state='cancelled';});
+    expect(await run(idle,()=>undefined)).toMatchObject({relation:'behind',reasons:['local_fast_forward_not_authorized']});
+    expect(git(f.repo,'rev-parse','main')).toBe(base);
+    const changed=await run(async()=>{
+        // A user enters a different branch after the first registry read.
+        git(f.repo,'checkout','-qb','user-branch');
+        return {confirmed:true,blockers:[],fingerprint:'clear'};
+    });
+    expect(changed.state).toBe('pending');expect(git(f.repo,'rev-parse','main','HEAD')).toBe(base+'\n'+base);
+    expect(await run()).toMatchObject({relation:'behind',reasons:['main_not_checked_out']});
+    git(f.repo,'checkout','-q','main');
+    expect(await run()).toMatchObject({state:'fast-forwarded',localCommit:f.head,checkoutHead:f.head});
+    git(f.repo,'commit','--allow-empty','-qm','local developer');
+    const local=git(f.repo,'rev-parse','main');
+    expect(await run()).toMatchObject({state:'pending',relation:'ahead',localCommit:local,remoteCommit:f.head,remoteProof:'ancestor',localOnly:1,remoteOnly:0,reasons:['local_ahead']});
+    expect(git(f.repo,'rev-parse','HEAD')).toBe(local);expect(f.remoteHead()).toBe(f.head);
+});
+
+it('protects an ignored personal file when a fast-forward would replace it',async()=>{
+    const f=await deliveryFixture();writeFileSync(join(f.w.cwd,'private-note'),'incoming');
+    git(f.w.cwd,'add','-f','--','private-note');git(f.w.cwd,'commit','-qm','track a new deliverable');
+    const head=git(f.w.cwd,'rev-parse','HEAD'),base=git(f.repo,'rev-parse','main');
+    git(f.repo,'push','origin',head+':refs/heads/main');writeFileSync(join(f.repo,'private-note'),'unique personal content');
+    let receipt:WorkspaceLocalMain|undefined;
+    await reconcileLocalMain(f.queue,f.w,{root:f.repo,remote:'origin',mainRef:'refs/heads/main',delivery:{remoteURL:f.remote}},
+        {operationID:'delivery',phase:'merged',mergedTarget:head,head,updatedAt:0},
+        {directory:f.repo,activity:async()=>({confirmed:true,blockers:[],fingerprint:'idle'})},async()=>{},()=>{},v=>{receipt=v;});
+    expect(receipt).toMatchObject({state:'pending',relation:'behind'});
+    expect(readFileSync(join(f.repo,'private-note'),'utf8')).toBe('unique personal content');expect(git(f.repo,'rev-parse','HEAD')).toBe(base);
+});
 
 it.each(['no-change','fast-forward','squash'] as const)('automatically reclaims %s using the real remote and keeps the original receipt',async kind=>{
     const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');

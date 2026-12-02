@@ -6,7 +6,7 @@ import { ApiError } from './schema';
 import { workspaceGit } from './taskWorkspaces';
 
 const sha = /^[a-f0-9]{40,64}$/;
-export type GitWorkspace = { directory: string; branch?: string; head?: string };
+export type GitWorkspace = { directory: string; branch?: string; head?: string; locked?: boolean };
 export type DeliveryTarget = { root: string; mainRef: string; remote?: string; delivery?: { remoteURL: string } };
 
 export async function gitWorkspaces(root: string): Promise<GitWorkspace[] | undefined> {
@@ -23,7 +23,8 @@ export async function gitWorkspaces(root: string): Promise<GitWorkspace[] | unde
             if (!directory.startsWith('worktree /') || /[\x00-\x1f]/.test(directory)) return [];
             const branch = fields.find(field => field.startsWith('branch refs/heads/'))?.slice(18);
             const head = fields.find(field => field.startsWith('HEAD '))?.slice(5);
-            return [{ directory: directory.slice(9), branch, head: head && sha.test(head) ? head : undefined }];
+            return [{ directory: directory.slice(9), branch, head: head && sha.test(head) ? head : undefined,
+                locked: fields.some(field => field === 'locked' || field.startsWith('locked ')) || undefined }];
         });
     } catch { return undefined; }
 }

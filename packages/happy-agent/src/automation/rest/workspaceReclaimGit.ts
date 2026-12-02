@@ -44,22 +44,12 @@ export async function readReclaimTarget(policy: Policy): Promise<{ commit: strin
     throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
 }
 
-export async function proveReclaimTarget(policy: Policy, repository: string, scratchRoot: string,
-    candidate: { head: string; base: string; branch: string }): Promise<ReclaimTarget> {
-    const target = await readReclaimTarget(policy);
+/** Read missing objects in a disposable bare repository, leaving even FETCH_HEAD in the project untouched. */
+export async function withTargetObjects<T>(policy:Pick<Policy,'root'|'mainRef'>, repository:string, scratchRoot:string,
+    target:{commit:string;remoteURL:string}, compare:(directory:string)=>Promise<T>):Promise<T> {
     let scratch: string | undefined;
     try {
         let proofRoot = policy.root;
-        const compare = async () => {
-            const proof = await integrationProof(proofRoot, candidate.head, target.commit, candidate.base);
-            if (proof === 'ancestor' || proof === 'exact-content') return proof;
-            if (!policy.delivery?.github) return;
-            const pr = await githubDelivery(policy.delivery.github, candidate.branch,
-                policy.mainRef.slice('refs/heads/'.length), candidate.head).read();
-            if (pr?.state === 'MERGED' && pr.mergeCommit?.oid
-                && await integrationProof(proofRoot, pr.mergeCommit.oid, target.commit) === 'ancestor') return 'pull-request' as const;
-            return undefined;
-        };
         try { await workspaceGit(proofRoot, ['cat-file', '-e', target.commit + '^{commit}']); }
         catch {
             if (target.remoteURL.startsWith('http://')) throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
@@ -73,13 +63,27 @@ export async function proveReclaimTarget(policy: Policy, repository: string, scr
             await workspaceGit(scratch, ['cat-file', '-e', target.commit + '^{commit}']);
             proofRoot = scratch;
         }
-        const proof = await compare();
-        const current = await readReclaimTarget(policy);
-        if (target.commit !== current.commit || target.remoteURL !== current.remoteURL)
-            throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
-        if (!proof) throw new ApiError('WORKSPACE_NOT_IN_MAIN', 409);
-        return { ...target, head: candidate.head, proof };
+        return await compare(proofRoot);
     } finally {
         if (scratch) await rm(scratch, { recursive: true, force: true });
     }
+}
+
+export async function proveReclaimTarget(policy: Policy, repository: string, scratchRoot: string,
+    candidate: { head: string; base: string; branch: string }): Promise<ReclaimTarget> {
+    const target = await readReclaimTarget(policy);
+    const proof = await withTargetObjects(policy,repository,scratchRoot,target,async proofRoot=>{
+        const result = await integrationProof(proofRoot,candidate.head,target.commit,candidate.base);
+        if (result==='ancestor' || result==='exact-content') return result;
+        if (!policy.delivery?.github) return;
+        const pr=await githubDelivery(policy.delivery.github,candidate.branch,policy.mainRef.slice('refs/heads/'.length),candidate.head).read();
+        if (pr?.state==='MERGED' && pr.mergeCommit?.oid && await integrationProof(proofRoot,pr.mergeCommit.oid,target.commit)==='ancestor')
+            return 'pull-request' as const;
+        return undefined;
+    });
+    const current = await readReclaimTarget(policy);
+    if (target.commit !== current.commit || target.remoteURL !== current.remoteURL)
+        throw new ApiError('WORKSPACE_REMOTE_UNCONFIRMED', 409);
+    if (!proof) throw new ApiError('WORKSPACE_NOT_IN_MAIN', 409);
+    return { ...target, head: candidate.head, proof };
 }

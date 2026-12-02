@@ -276,6 +276,14 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             {value.receipt&&<><Text selectable style={muted}>{t('workspaces.operation')} · {value.receipt.operationID}</Text>
                 <Text style={text}>{t(`workspaces.deliveryPhase.${value.receipt.phase}`)}</Text>
                 {value.receipt.targetRef&&<Text selectable style={muted}>{t('workspaces.authorizedTarget')} · {value.receipt.remote} / {value.receipt.targetRef} · {value.receipt.branch}</Text>}
+                {value.receipt.localMain&&<Text selectable style={muted}>{[
+                    t('workspaces.localMain')+' · '+t(`workspaces.localRelation.${value.receipt.localMain.relation}`),
+                    value.receipt.localMain.directory,
+                    value.receipt.localMain.localCommit && 'ref '+value.receipt.localMain.localCommit,
+                    value.receipt.localMain.checkoutHead && 'HEAD '+value.receipt.localMain.checkoutHead,
+                    value.receipt.localMain.localOnly!==undefined && t('workspaces.localOnly')+' '+value.receipt.localMain.localOnly+' · '+t('workspaces.remoteOnly')+' '+value.receipt.localMain.remoteOnly,
+                    ...value.receipt.localMain.reasons,
+                ].filter(Boolean).join('\n')}</Text>}
                 {value.receipt.testedOn&&<Text selectable style={muted}>{t('workspaces.testBase')} · {value.receipt.testedOn}</Text>}
                 {value.receipt.testExitCode!==undefined&&<Text selectable style={muted}>{t('workspaces.tested')} · {value.receipt.head} · {value.receipt.testExitCode}</Text>}
                 {value.receipt.pullRequest&&<Text style={muted}>PR #{value.receipt.pullRequest}</Text>}</>}

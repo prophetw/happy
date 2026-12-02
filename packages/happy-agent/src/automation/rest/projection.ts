@@ -1,3 +1,4 @@
+import { workspaceLocalMainSchema } from '@slopus/happy-wire';
 import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
 import { ApiError } from './schema';
 import { codeBuddyOptionsDetailsSchema, launchModelValue } from './options';
@@ -25,6 +26,10 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (Array.isArray(value)) { if (value.length > 500) throw new ApiError('INVALID_WORKER_RESPONSE', 502); return value.map(v => project(v, depth+1,key)); }
         if (!value || typeof value !== 'object') return undefined;
         const projected = Object.fromEntries(Object.entries(value).filter(([k]) => fields.has(k)).map(([k,v]) => [k, project(v, depth+1,k)]));
+        if (key==='execution' && 'localMain' in value && value.localMain) {
+            const proof=workspaceLocalMainSchema.parse(value.localMain);
+            projected.localMain={...proof,directory:proof.directory && redact(proof.directory).slice(0,4096)};
+        }
         // A permanent reclaim records the delivered branch on the Owner. Only archival
         // retirement creates a retained Git ref. The public progress receipt covers a purge.
         if (key === 'execution' && (projected.reclaimOperationID && projected.reclaimState

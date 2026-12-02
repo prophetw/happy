@@ -9,7 +9,8 @@ import { ApiError } from '../rest/schema';
 import { canonicalRepository, workspaceGit } from '../rest/taskWorkspaces';
 import { directoryAllowed, directoryProjectID } from '../rest/schema';
 import { linuxWorkspaceActivity, WorkspaceLifecycle, workspacePolicySchema, type ActivityProbe } from '../rest/workspaceLifecycle';
-import { workspaceProcessProbe } from './workspaceProcessProbe';
+import { scanWorkspaceProcesses } from '../rest/workspaceProcessScan';
+import { localCheckoutProbe, workspaceProcessProbe } from './workspaceProcessProbe';
 import { failedWorkspaceCreate } from './workspaceFailedCreate';
 
 const commands = {
@@ -21,7 +22,7 @@ export const workspaceUsage = 'happy-control workspaces inventory|plan|result|ad
 
 /** Same owner-authoritative queue for local CLI and authenticated owner UI. */
 export function openWorkspaceLifecycle(workerConfig: string, policyFile: string, options: {
-    homeDirectory?: string; activity?: ActivityProbe; processProbeSocket?: string; readOnly?: boolean; authorize?: () => void | Promise<void>;
+    homeDirectory?: string; activity?: ActivityProbe; processProbeSocket?: string; localMainCheckout?:string; currentLocalCheckout?:()=>string|undefined; readOnly?: boolean; authorize?: () => void | Promise<void>;
     authorizationCurrent?: () => void; ownerDirectorySelection?: boolean; reclaimRemoteURL?:string; automaticReclaimGrant?:string; explicitAdmissionsOnly?:boolean; policy?: ReturnType<typeof workspacePolicySchema.parse>; verifyAdmission?: (workspace:Workspace)=>Promise<void>;
 } = {}) {
     const policy = workspacePolicySchema.parse(options.policy ?? JSON.parse(privateRead(policyFile, 32768).toString('utf8')));
@@ -48,7 +49,11 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
     const archiveActivity:ActivityProbe|undefined=options.activity
         ?? (archiveProbe ? (workspace,tasks,archive,unbound)=>linuxWorkspaceActivity(workspace,tasks,directory,policy.machineID,(cwd,scope)=>archiveProbe(cwd,scope,archive),unbound) : undefined);
     return { lifecycle: new WorkspaceLifecycle(queue, policy, activity, Date.now, workspaceGit, options.authorize,
-        options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID), enrolled, options.verifyAdmission), registration };
+        options.authorizationCurrent, archiveActivity, failedWorkspaceCreate(config.happyHomeDirectory,registration.machineID), enrolled, options.verifyAdmission,{
+            directory:options.localMainCheckout,currentDirectory:options.currentLocalCheckout,
+            activity:(cwd,w)=>options.activity ? options.activity({...w,cwd},[]) : options.processProbeSocket
+                ? localCheckoutProbe(options.processProbeSocket,policy.projectID,cwd) : scanWorkspaceProcesses(cwd,{pids:[],groups:[],sessions:[]}),
+        }), registration };
 }
 
 /** Local owner CLI only. No REST/MCP method, credential loading, worker startup or scanner. */

@@ -273,13 +273,13 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         } catch (error) {
             // The child rejects these preconditions before recording the card operation.
             if (error instanceof ApiError && ['WORKSPACE_TASK_DISCARD_BINDING','WORKSPACE_CREATION_EVIDENCE_REQUIRED',
-                'WORKSPACE_DISCARD_OPERATION_IN_PROGRESS','WORKSPACE_GRANT_NOT_ENROLLED','WORKSPACE_OPERATION_LIMIT',
+                'WORKSPACE_DISCARD_OPERATION_IN_PROGRESS','WORKSPACE_GRANT_NOT_ENROLLED','WORKSPACE_OPERATION_LIMIT','WORKSPACE_DELIVERY_AUTHORIZATION_REQUIRED','WORKSPACE_DELIVERY_MERGE_UNCONFIRMED',
                 'WORKSPACE_OPERATION_CONFLICT','WORKSPACE_GRANT_UNCONFIRMED','WORKSPACE_AUTHORIZATION_CHANGED'].includes(error.code))
                 admitted.delete(req);
             throw error;
         }
         scope(ownerID,target,new Set(await verifyControl(req.headers.authorization,ownerID)));
-        schedule(0);
+        if (target.action!=='sync-local-main') schedule(0);
         return ok(receipt);
     });
     app.post(`${base}/admission`, async req => {

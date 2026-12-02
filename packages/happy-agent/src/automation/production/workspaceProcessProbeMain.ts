@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { privateRead } from '../rest/privateFs';
 import { existsSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { processProbeLimit, scanWorkspaceProcesses, type ProcessScope } from '../rest/workspaceProcessScan';
@@ -18,8 +20,25 @@ function readRequest(): unknown {
 const ids = (values: unknown): values is number[] => Array.isArray(values)
     && values.every(value => Number.isSafeInteger(value) && value > 0 && value <= 2147483647);
 
+/** A local checkout request contains no path. Resolve only the Owner-configured project on this probe instance. */
+function localCheckout(request:{project?:unknown;checkout?:unknown}) {
+    const config=process.env.HAPPY_WORKSPACE_PROBE_OWNER_CONFIG;
+    if (!config || Object.keys(request).length!==2 || typeof request.project!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(request.project)
+        || typeof request.checkout!=='string' || !/^[a-f0-9]{64}$/.test(request.checkout)) throw Error('invalid project scope');
+    const projects=JSON.parse(privateRead(config,32768).toString('utf8')).projects;
+    if (!Array.isArray(projects) || projects.length>50) throw Error('invalid Owner projects');
+    const entries=projects.filter(p=>p.id===request.project);
+    const path=entries.length===1 && entries[0].localMainCheckout;
+    if (typeof path!=='string' || !path.startsWith('/') || path==='/' || path!==realpathSync(path)
+        || createHash('sha256').update(path).digest('hex')!==request.checkout) throw Error('checkout scope changed');
+    const stat=statSync(path);
+    if (!stat.isDirectory() || stat.uid!==process.getuid?.()) throw Error('invalid checkout');
+    return scanWorkspaceProcesses(path,{pids:[],groups:[],sessions:[]});
+}
+
 async function run() {
-    const root = process.argv[2], request = readRequest() as Partial<ProcessScope> & { id?: string; temporary?:true; archive?:string };
+    const root = process.argv[2], request = readRequest() as Partial<ProcessScope> & { id?: string; temporary?:true; archive?:string;project?:string;checkout?:string };
+    if (request?.project!==undefined) return localCheckout(request);
     const archiveRoot=process.argv[3];
     if (![3,4].includes(process.argv.length) || root !== realpathSync(root) || !request
         || Object.keys(request).length !== (request.temporary===true?5:4)+(request.archive!==undefined?1:0)

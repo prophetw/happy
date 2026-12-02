@@ -1,6 +1,9 @@
 import {afterEach,expect,it,vi} from 'vitest';
 import {existsSync,mkdirSync,mkdtempSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
+import {execFileSync} from 'node:child_process';
 import {hash} from '../journal';
 import {fixtureGit as git} from './fixtures/workspaceOwnerFixture';
 import {TaskQueue} from './taskQueue';
@@ -23,6 +26,20 @@ function setup(){
     const directory=join(root,'queue'),open=()=>new TaskQueue(directory,{},{machineID:scope.machineID}),queue=open();
     return {root,scope,repo,input,workspaceID,admission,open,queue,path:join(directory,'worktrees',workspaceID)};
 }
+it('limits a local-main process probe to the configured Owner checkout and returns occupancy without exposing process details',()=>{
+    const f=setup(),config=join(f.root,'owner.json');
+    writeFileSync(config,JSON.stringify({projects:[{id:'project',localMainCheckout:f.repo}]}),{mode:0o600});
+    const entry=fileURLToPath(new URL('../production/workspaceProcessProbeMain.ts',import.meta.url));
+    const loader=createRequire(import.meta.url).resolve('tsx');
+    const probe=(request:object)=>JSON.parse(execFileSync(process.execPath,['--import',loader,entry,f.queue.directory],{
+        cwd:f.repo,input:JSON.stringify(request)+'\n',encoding:'utf8',env:{...process.env,HAPPY_WORKSPACE_PROBE_OWNER_CONFIG:config},
+    }));
+    const allowed=probe({project:'project',checkout:hash(f.repo)});
+    expect(allowed.blockers).toContain('live_session_or_process'); // The probe's own cwd is the fixture checkout.
+    expect(Object.keys(allowed).sort()).toEqual(['blockers','confirmed','fingerprint']);
+    for (const request of [{project:'other',checkout:hash(f.repo)},{project:'project',checkout:hash(f.root)},{project:'project',checkout:hash(f.repo),path:f.root}])
+        expect(probe(request)).toEqual({confirmed:false,blockers:['activity_visibility_unconfirmed'],fingerprint:''});
+});
 it('rechecks live write permission after admission and before Git; replays one bound checkout after ready persistence fails',async()=>{
     const f=setup(),args=f.input,grant=vi.fn(async()=>f.admission);
     await expect(prepareWorkspace(f.queue,args,async()=>{throw new ApiError('GRANT_REVOKED',403);},grant)).rejects.toThrow('GRANT_REVOKED');

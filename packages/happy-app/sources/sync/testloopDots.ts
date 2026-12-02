@@ -77,7 +77,7 @@ const delivery = workspaceDeliveryReceiptSchema.shape;
 const executionLocation = z.object({ mode: z.string(),
     workspaceID: z.string().regex(/^[a-f0-9]{64}$/).optional(), closeoutChoice: workspaceCloseoutChoice.optional(), closeoutHeld: z.boolean().optional(),
     admissionPolicy: z.string().regex(/^[a-f0-9]{64}$/).optional(), deliveryPhase: delivery.phase.optional(), deliveryOperationID: delivery.operationID.optional(),
-    deliveryRemote: delivery.remote, deliveryTarget: delivery.targetRef, mergedTarget: delivery.mergedTarget, deliveryBlocker: delivery.blocker, source: z.enum(['baseline','checkout']).optional(),
+    deliveryRemote: delivery.remote, deliveryTarget: delivery.targetRef, localMain: delivery.localMain, mergedTarget: delivery.mergedTarget, deliveryBlocker: delivery.blocker, source: z.enum(['baseline','checkout']).optional(),
     reclaimState: z.enum(['waiting','attention','released']).optional(), reclaimReason: z.string().max(128).optional(),
     reclaimPolicy: z.enum(['automatic','manual','unknown']).optional(),
     reclaimOperationID: z.string().max(128).optional(),

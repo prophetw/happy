@@ -1,3 +1,4 @@
+import { reconcileLocalMain, type LocalMainAccess } from './workspaceLocalMain';
 import { workspaceBinding } from './workspaceCloseout';
 import { closeSync, constants, rmSync, existsSync, fsyncSync, fstatSync, lstatSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -116,7 +117,9 @@ export class WorkspaceLifecycle {
     constructor(readonly queue: TaskQueue, policy: WorkspacePolicy,
         activity?: ActivityProbe, private now = Date.now,
         private git = workspaceGit, private authorize: () => void | Promise<void> = () => {}, private authorizationCurrent: () => void = () => {},
-        private archiveActivity?: ActivityProbe, private failedCreate?: (w:Workspace)=>string|undefined, private enrolledGrant = false, private verifyAdmission?: (workspace:Workspace)=>Promise<void>) {
+        private archiveActivity?: ActivityProbe, private failedCreate?: (w:Workspace)=>string|undefined, private enrolledGrant = false, private verifyAdmission?: (workspace:Workspace)=>Promise<void>, private localMain:LocalMainAccess = {
+            activity:directory=>scanWorkspaceProcesses(directory,{pids:[],groups:[],sessions:[]}),
+        }) {
         this.policy = workspacePolicySchema.parse(policy); this.policyHash = fingerprint(this.policy);
         this.activity=activity??((w,t)=>linuxWorkspaceActivity(w,t,queue.directory,this.policy.machineID));
         if (queue.access.machineID !== this.policy.machineID) error('WORKSPACE_MACHINE_MISMATCH');
@@ -468,6 +471,18 @@ export class WorkspaceLifecycle {
         return { ...delivery, remote };
     }
 
+    /** Caller holds the original workspace operation lock. Persist local observations independently of remote delivery and removal. */
+    private async checkLocalMain(w:Workspace,intent:DeliveryIntent) {
+        const {delivery,remote}=this.policy;
+        if (!delivery || !remote || !intent.receipt.mergedTarget || !['merged','released'].includes(intent.receipt.phase))
+            error('WORKSPACE_DELIVERY_MERGE_UNCONFIRMED');
+        await reconcileLocalMain(this.queue,w,{...this.policy,remote,delivery},intent.receipt,this.localMain,
+            ()=>this.authorizeCloseout(w),this.authorizationCurrent,localMain=>{
+                intent.receipt=workspaceDeliveryReceiptSchema.parse({...intent.receipt,localMain,updatedAt:this.now()});
+                this.deliveryStore(true)!.set(w.id,intent);
+            },this.now);
+    }
+
     private async runDeliveryTest(directory:string, argv:string[], fd:number) {
         return new Promise<number>((resolve,reject)=>{
             const child=spawn(argv[0],argv.slice(1),{cwd:directory,stdio:['ignore','ignore','ignore',fd],detached:true,
@@ -532,7 +547,7 @@ export class WorkspaceLifecycle {
                 return current;
             };
             const { head }=current.receipt;
-            if (w.admission?.choice === 'deliver' && current.receipt.phase === 'merged' && current.receipt.mergedTarget) return current;
+            if (current.receipt.mergedTarget && (current.receipt.phase==='released' || w.admission?.choice==='deliver' && current.receipt.phase==='merged')) return current;
             if(w.retirement?.phase==='retired') return this.result(w.id,operationID).operation?.state==='removed'
                 ? save({phase:'released'}):save({blocker:'WORKSPACE_DELIVERY_RELEASE_UNCONFIRMED'});
             if(w.retirement?.phase==='retiring') return current;
@@ -664,10 +679,19 @@ export class WorkspaceLifecycle {
                 return save({phase:'merged',mergedAt:this.now(),mergedTarget:confirmed.target,pushedAt:current.receipt.pushedAt??this.now()});
             } catch(e) { return save({blocker:e instanceof ApiError?e.code:'WORKSPACE_DELIVERY_UNCONFIRMED'}); }
         });
-        const receipt=progression.receipt;
-        if(receipt.phase!=='merged'||receipt.blocker) return receipt;
+        let receipt=progression.receipt;
+        if(!['merged','released'].includes(receipt.phase)||receipt.blocker) return receipt;
         const check=this.snapshot(workspaceID).workspace;
-        if (check.admission?.choice === 'deliver') return receipt;
+        if (receipt.mergedTarget && (!receipt.localMain || receipt.localMain.reasons.includes('fast_forward_in_progress'))) {
+            receipt=await this.locked(workspaceID,async()=>{
+                const latest=this.storedDelivery(check)!;
+                if (latest.receipt.operationID!==operationID) error('WORKSPACE_OPERATION_CONFLICT');
+                if (!latest.receipt.localMain || latest.receipt.localMain.reasons.includes('fast_forward_in_progress'))
+                    await this.checkLocalMain(check,latest);
+                return latest.receipt;
+            });
+        }
+        if (receipt.phase==='released' || check.admission?.choice === 'deliver') return receipt;
         let blocker:string|undefined;
         try {
             if(!progression.evidence) error('WORKSPACE_BUSINESS_ACCEPTANCE_REQUIRED');
@@ -1348,7 +1372,7 @@ export class WorkspaceLifecycle {
         return !!marker;
     }
 
-    async cardAction(request: WorkspaceCardAction, adoption?:WorkspaceAdmission) {
+    async cardAction(request: WorkspaceCardAction, adoption?:WorkspaceAdmission, ownerID?:string) {
         const workspaceID=hash(request.grantID+'\n'+request.createRequestID);
         const receipt={workspaceID,operationID:request.operationID,action:request.action};
         const fp=fingerprint(request);
@@ -1381,6 +1405,15 @@ export class WorkspaceLifecycle {
             const created=recoverWorkspaceIdentity(this.queue,w,workspaceID);
             if(!created || created.directory!==w.cwd || created.repository!==w.repository || created.branch!==w.branch || created.baseCommit!==w.baseCommit)
                 error('WORKSPACE_CREATION_EVIDENCE_REQUIRED');
+            if (request.action==='sync-local-main') {
+                const delivery=this.storedDelivery(w);
+                if (!ownerID || !delivery || delivery.ownerID!==ownerID || delivery.policy!==this.policyHash
+                    || delivery.requestID!==t.requestID || delivery.receipt.operationID!==request.operationID || delivery.receipt.head!==t.resultCommit)
+                    error('WORKSPACE_DELIVERY_AUTHORIZATION_REQUIRED');
+                await this.authorizeCloseout(w);
+                await this.checkLocalMain(w,delivery);
+                return receipt;
+            }
             const record=this.read(w), pending=readReclaimRequest(this.queue.directory,w.id);
             if (record.discard || request.action!=='retry-closeout' && (w.retirement || record.purge || pending && ['archiving','closing','released'].includes(pending.progress.state)))
                 error('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');

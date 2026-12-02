@@ -57,14 +57,14 @@ export async function workspaceGit(cwd: string, args: string[], lockFD?: number,
         child.once('close', code => { clearTimers(); code === 0 && !timedOut && bytes <= 1024*1024 ? resolve(output.trim()) : reject(new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503)); });
     });
 }
-export async function workspaceLock(directory: string, id: string): Promise<number> {
+export async function workspaceLock(directory: string, id: string, shared = false): Promise<number> {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new ApiError('WORKTREE_NOT_MANAGED');
     const locks = join(directory,'workspace-locks'); privateDirectory(locks,true);
     const fd = openSync(join(locks,id),constants.O_CREAT|constants.O_RDWR|constants.O_NOFOLLOW,0o600);
     try {
         const stat=fstatSync(fd);if(!stat.isFile()||stat.nlink!==1||stat.uid!==process.getuid?.()||(stat.mode&0o077))throw new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503);
         await new Promise<void>((resolve,reject) => {
-            const child = spawn('flock',['--exclusive','--timeout','30','3'],{stdio:['ignore','ignore','ignore',fd]});
+            const child = spawn('flock',[shared?'--shared':'--exclusive','--timeout','30','3'],{stdio:['ignore','ignore','ignore',fd]});
             child.once('error',()=>reject(new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503)));
             child.once('close',code=>code===0?resolve():reject(new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503)));
         });
@@ -81,6 +81,9 @@ async function useLaunchLease<T>(lease: LaunchLease, action: () => Promise<T>) {
     try { return await action(); }
     finally { if (--lease.users === 0) closeSync(lease.fd); }
 }
+/** A project checkout can have several Dot workspaces. Fence only this physical directory during a local fast-forward. */
+export const checkoutAccessID = (directory:string) => hash('checkout-access:v1:'+directory);
+
 export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, action: () => Promise<T>, forLaunch = false): Promise<T> {
     const fd = await workspaceLock(queue.directory,id);
     const lease = { directory: resolve(queue.directory), id, fd, users: 0 };
@@ -92,7 +95,11 @@ export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, actio
         // prevents an owner retirement between that verification and the RPC; no
         // extra Git traversal is added to each worker status poll.
         if(w.testCleanup !== 'removed' && realpathSync(w.cwd)!==w.cwd)throw new ApiError('PROJECT_PATH_CHANGED',403);
-        return forLaunch ? workerLease.run(lease, action) : action();
+        const run = () => forLaunch ? workerLease.run(lease, action) : action();
+        const directory=w.execution.mode==='inspect' && w.execution.source==='checkout' ? w.root : w.cwd;
+        if (directory!==w.root && w.execution.candidate?.kind!=='checkout') return run();
+        const checkout = await workspaceLock(queue.directory,checkoutAccessID(directory),true);
+        try { return await run(); } finally { closeSync(checkout); }
     });
 }
 

@@ -43,15 +43,25 @@ export const workspaceCardTargetSchema = workspaceCreationScopeSchema.extend({
     task: workspaceDiscardTaskSchema, directory: z.string().startsWith('/').max(4096), baseCommit: commit,
 });
 export const workspaceCardActionSchema = workspaceCardTargetSchema.extend({
-    action:z.enum(['adopt-workspace','retain-workspace','retry-closeout']), operationID:id,
+    action:z.enum(['adopt-workspace','retain-workspace','retry-closeout','sync-local-main']), operationID:id,
 });
 export type WorkspaceCardAction = z.infer<typeof workspaceCardActionSchema>;
 export const workspaceCardReceiptSchema = z.strictObject({workspaceID:digest,operationID:id,action:workspaceCardActionSchema.shape.action});
+export const workspaceLocalMainSchema = z.strictObject({
+    state:z.enum(['current','fast-forwarded','pending']), relation:z.enum(['equal','behind','ahead','diverged','unknown']),
+    directory:z.string().startsWith('/').max(4096).optional(), checkoutHead:commit.optional(), localCommit:commit.optional(), remoteCommit:commit.optional(),
+    localOnly:z.number().int().nonnegative().optional(), remoteOnly:z.number().int().nonnegative().optional(), previousLocal:commit.optional(),
+    remoteProof:z.enum(['ancestor','exact-content','pull-request','unconfirmed']).optional(),
+    reasons:z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(24), observedAt:z.number().int().nonnegative(),
+}).refine(x=>x.state==='pending' || x.relation==='equal' && !!x.directory && !!x.localCommit && x.localCommit===x.checkoutHead
+    && x.localCommit===x.remoteCommit && x.localOnly===0 && x.remoteOnly===0 && !!x.remoteProof && x.remoteProof!=='unconfirmed','Local main readback required');
+export type WorkspaceLocalMain = z.infer<typeof workspaceLocalMainSchema>;
 export const workspaceDeliveryReceiptSchema = z.object({
     operationID:id, head:commit, phase:z.enum(['authorized','testing','tested','push-intent','pushed','pr-intent','pr-open','merge-intent','merged','released']),
     updatedAt:z.number(), remote:id.optional(), targetRef:z.string().optional(), branch:z.string().optional(),
     integrationCommit:commit.optional(), testedOn:commit.optional(), testExitCode:z.number().int().optional(),
     pullRequest:z.number().int().positive().optional(), pullRequestMerge:commit.optional(),
+    localMain:workspaceLocalMainSchema.optional(),
     pushedAt:z.number().optional(), mergedAt:z.number().optional(), mergedTarget:commit.optional(),
     blocker:z.string().max(2048).optional(),
 }).strict();

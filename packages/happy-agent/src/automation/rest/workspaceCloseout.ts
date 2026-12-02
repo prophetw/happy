@@ -46,6 +46,6 @@ export function workspaceCloseoutEvidence(directory:string, w:Workspace, sendReq
         if (record.requestID !== sendRequestID) return evidence;
         const receipt = record.receipt;
         return {...evidence,deliveryPhase:receipt.phase,deliveryOperationID:receipt.operationID,deliveryTarget:receipt.targetRef,
-            deliveryRemote:receipt.remote,mergedTarget:receipt.mergedTarget,deliveryBlocker:receipt.blocker };
+            deliveryRemote:receipt.remote,mergedTarget:receipt.mergedTarget,deliveryBlocker:receipt.blocker,localMain:receipt.localMain };
     } catch { return {...evidence,deliveryBlocker:'WORKSPACE_DELIVERY_UNCONFIRMED'}; }
 }

@@ -6,6 +6,7 @@ import { useUnistyles } from 'react-native-unistyles';
 import { workspaceCardActionSchema, workspaceKeepReceiptSchema, WORKSPACE_KEEP_CREATE_RPC, type WorkspaceCardAction } from '@slopus/happy-wire';
 import { apiSocket } from '@/sync/apiSocket';
 import { workspaceManagerRpcClient, WorkspaceManagerError } from '@/sync/workspaceManagement';
+import { localMainStatus, localMainEvidence } from './workspaceLocalMainText';
 import type { TestloopDotWork } from '@/sync/testloopDots';
 
 const reasons:Record<string,string>={
@@ -44,6 +45,7 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh}:
     const {theme:{colors}}=useUnistyles();
     const scope=task.workspaceCreation, target=task.workspaceCardTarget, execution=task.execution;
     const [feedback,setFeedback]=React.useState(''), [busy,setBusy]=React.useState(false);
+    const [fullEvidence,setFullEvidence]=React.useState(false);
     const [projectForm,setProjectForm]=React.useState(false);
     const [project,setProject]=React.useState({root:'',remote:'origin',mainBranch:'main',remoteURL:''});
     const lock=React.useRef(false), alive=React.useRef(true), check=React.useRef(current);
@@ -79,6 +81,11 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh}:
     };
     const card=async(action:WorkspaceCardAction['action'])=>{
         if(!scope || !target) throw Error('WORKSPACE_CREATION_EVIDENCE_REQUIRED');
+        if (action==='sync-local-main') {
+            if (!execution?.deliveryOperationID) throw Error('WORKSPACE_DELIVERY_AUTHORIZATION_REQUIRED');
+            await owner().closeout({...target,action,operationID:execution.deliveryOperationID},await wsID());
+            return '已按原交付编号核对本地主干。';
+        }
         const key='dot-workspace-action:'+JSON.stringify([account,scope,task.id]);
         const saved=await AsyncStorage.getItem(key);
         const input=saved ? workspaceCardActionSchema.parse(JSON.parse(saved)) : {...target,action,operationID:randomUUID()};
@@ -115,6 +122,12 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh}:
         <Text selectable style={label}>交付 · {confirmed ? '已合入 '+execution.deliveryRemote+' '+execution.deliveryTarget+' '+execution.mergedTarget
             : choice==='deliver' || execution?.deliveryPhase ? message(execution?.deliveryBlocker ?? execution?.reclaimReason ?? '等待项目验收及远端合入回执')
             : choice==='reclaim' ? task.result ? '原执行报告可在本卡查看' : '等待原执行报告' : '未请求自动合入'}</Text>
+        {confirmed && <Text selectable style={label}>本地主干 · {localMainStatus(execution.localMain)}{localMainEvidence(execution.localMain,fullEvidence)}</Text>}
+        {confirmed && <View style={{flexDirection:'row',flexWrap:'wrap',columnGap:20}}>
+            {target && button('核对并同步本地主干',()=>card('sync-local-main'))}
+            {execution.localMain && <Pressable accessibilityRole="button" accessibilityState={{expanded:fullEvidence}} onPress={()=>setFullEvidence(v=>!v)}
+                style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.textLink}}>{fullEvidence?'收起 Git 回执':'查看完整 Git 回执'}</Text></Pressable>}
+        </View>}
         {uncreated && <Text style={label}>工作区 · 等待原创建回执{task.reason || task.queueReason ? ' · '+message(task.reason??task.queueReason!) : ''}</Text>}
         {scope && !released && registration && (!uncreated || choice!=='keep') && <>
             {projectForm && <View style={{gap:4}}>
