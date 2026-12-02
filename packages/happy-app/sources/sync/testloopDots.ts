@@ -84,7 +84,11 @@ const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegativ
         currentTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(),
         history: z.object({ key: z.string().regex(/^sha256:[a-f0-9]{64}$/), offset: z.number().int().nonnegative(),
             previousOffset: z.number().int().nonnegative().nullable(), nextOffset: z.number().int().nonnegative().nullable() }).optional(),
-        filter: z.object({ section: z.enum(['current', 'attention']), query: z.string().max(200), total: z.number().int().nonnegative() }).optional(),
+        filter: z.object({
+            section: z.enum(['current', 'attention']), query: z.string().max(200), total: z.number().int().nonnegative(),
+            page: z.object({ key: z.string().regex(/^sha256:[a-f0-9]{64}$/), offset: z.number().int().nonnegative(),
+                nextOffset: z.number().int().nonnegative().nullable() }).optional(),
+        }).optional(),
     }).optional(),
     selectedTask: workDetail.optional(),
     workPage: z.object({ activeOffset: z.number().int().nonnegative(), historyOffset: z.number().int().nonnegative(),

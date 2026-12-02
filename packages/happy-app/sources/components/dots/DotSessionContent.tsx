@@ -503,7 +503,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         const title = <Text style={[body, titleStyle, narrowIos && { flex: 1 }]} numberOfLines={compactPanel ? 2 : undefined}>{task.title}</Text>;
         return <View key={task.id} style={[{ gap: 6, paddingVertical: compactPanel ? 9 : 14, borderBottomWidth: 1, borderBottomColor: colors.divider },
             section && dotPanelRowAccent(accent)]}>
-            <Pressable accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
+            <Pressable testID={`dot-work-task-${task.id}`} accessibilityRole="button" accessibilityLabel={`查看工作项：${task.title}`}
             onPress={() => {
                 setTaskId(task.id); setShowTaskDetails(false);
                 if (workView) void data.selectWorkTask(task.id);
@@ -584,18 +584,20 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {action('筛选工作项', () => setWorkView({ filter: { section: filter.section, query: workFilter.trim() } }), data.refreshing, true)}
             {sections[filter.section].map(task => workRow(task, filter.section))}
             {!filter.total && <Text style={muted}>没有符合条件的工作。</Text>}
-            {filter.total > sections[filter.section].length && <Text style={muted}>当前显示 {sections[filter.section].length} 项，可缩小筛选范围。</Text>}
+            {filter.total > 0 && <Text style={muted}>已显示 {sections[filter.section].length} / 共 {filter.total}</Text>}
+            {filter.page?.nextOffset != null && action('加载更多工作项', () => void data.loadMoreWork(), data.refreshing, true)}
         </> : <>
             {groups.map(section => {
                 const total = section === 'current' ? workView.currentTotal : workView.attentionTotal;
                 return <View key={section} style={{ gap: 2 }}>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <Text accessibilityRole="header" style={heading}>{workGroupLabel[section]} · {total}</Text>
-                        {total > sections[section].length && action('筛选', () => setWorkView({ filter: { section, query: '' } }),
-                            data.refreshing, true, `筛选${workGroupLabel[section]}`)}
+                        {total > sections[section].length && action('查看全部', () => setWorkView({ filter: { section, query: '' } }),
+                            data.refreshing, true, `查看全部${workGroupLabel[section]}`)}
                     </View>
                     {total === 0 ? <Text style={muted}>{section === 'current' ? '暂无推进中的工作。' : '暂无待处理的工作。'}</Text>
                         : sections[section].map(task => workRow(task, section, true))}
+                    {total > sections[section].length && <Text style={muted}>已显示 {sections[section].length} / 共 {total}</Text>}
                 </View>;
             })}
             {deliveryToggle}

@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { apiSocket } from './apiSocket';
 import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
+export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
     history?: { offset: number; key?: string };
-    filter?: { section: 'current' | 'attention'; query: string };
+    filter?: { section: 'current' | 'attention'; query: string; page?: DotWorkGroupPage };
     taskId?: string;
 };
 type ReadRequest = { schemaVersion: 1; workspaceId: string; requestId: string; archiveSessionIds?: string[] } & (

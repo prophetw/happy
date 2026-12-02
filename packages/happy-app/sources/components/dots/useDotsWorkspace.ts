@@ -6,7 +6,7 @@ import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
-import { readDotDispatchOptions, readDotsWorkspace, type DotWorkViewQuery, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
+import { readDotDispatchOptions, readDotsWorkspace, type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
 import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction, type DotWorkAction,
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
@@ -37,6 +37,29 @@ function confirmedDeletionsOf(raw: ReturnType<typeof projectTestloopDotsMessages
     return [...byDot.values()];
 }
 
+function mergeWorkGroupPage(snapshot: TestloopDotsSnapshot, previous: TestloopDotsSnapshot | undefined, keepExpanded: boolean) {
+    const view = snapshot.workbench;
+    const detail = view?.detail, work = detail?.workView, filter = work?.filter, page = filter?.page;
+    if (!view || !detail || !work || !filter || !page) return snapshot;
+    const prior = previous?.workbench?.detail, previousFilter = prior?.workView?.filter;
+    const sameGroup = prior?.dotId === detail.dotId && previousFilter?.section === filter.section
+        && previousFilter.query === filter.query && previousFilter.page?.key === page.key;
+    let tasks = detail.tasks, nextOffset = page.nextOffset;
+    if (page.offset > 0) {
+        if (!sameGroup || prior.tasks.length !== page.offset) throw new Error('dots_work_group_offset_changed');
+        tasks = [...prior.tasks, ...tasks];
+    } else if (keepExpanded && sameGroup && prior.tasks.length > tasks.length) {
+        tasks = [...tasks, ...prior.tasks.slice(tasks.length)];
+        nextOffset = previousFilter.page!.nextOffset;
+    }
+    if (new Set(tasks.map(task => task.id)).size !== tasks.length || tasks.length > filter.total) {
+        throw new Error('dots_work_group_rows_changed');
+    }
+    return { ...snapshot, workbench: { ...view, detail: { ...detail, tasks,
+        workView: { ...work, filter: { ...filter, page: { key: page.key, offset: 0, nextOffset } } },
+    } } };
+}
+
 /** The UI reads encrypted host receipts; sending a message is never a business success receipt. */
 export function useDotsWorkspace(sessionId: string, workspaceId: string, active: boolean, detailDotId?: string) {
     const auth = useAuth();
@@ -55,7 +78,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const journalRead = React.useRef(0);
     const [live, setLive] = React.useState<{ key: string; snapshot: TestloopDotsSnapshot } | null>(null);
     const workOffsets = React.useMemo(() => ({ activeOffset: 0, historyOffset: 0 }), [readKey]);
-    const workRequest = React.useMemo(() => ({ query: {} as DotWorkViewQuery }), [readKey]);
+    const workRequest = React.useMemo<{ query: DotWorkViewQuery; snapshot?: TestloopDotsSnapshot }>(() => ({ query: {} }), [readKey]);
     const raw = React.useMemo(() => {
         const read = mergeDotsWorkspaceRead(history, live?.key === readKey ? live.snapshot : readResults.get(readKey));
         return states.reduce((projection, { command, result }) => {
@@ -127,12 +150,14 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const realtime = useRealtimeStatus();
     const { status: socketStatus } = useSocketStatus();
     useSessionVisibility(sessionId, active && ready, Boolean(detailDotId), realtime);
-    const refreshDirectory = React.useCallback((): Promise<void> => {
+    const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean } = {}): Promise<void> => {
         if (!validBinding() || !active) return Promise.resolve();
         const epoch = generation.current;
         if (inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
         const current = () => mounted.current && generation.current === epoch && validBinding();
         const query = workRequest.query;
+        const prior = workRequest.snapshot ?? readResults.get(readKey);
+        const workView = options.append && query.filter ? { ...query, filter: { ...query.filter, page: options.append } } : query;
         setRefreshing(true); setReadError(null);
         const archiveSessionIds = Object.values(storage.getState().sessions).flatMap(session => {
             const binding = readTestloopDotsMetadata(session.metadata);
@@ -146,16 +171,17 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
             for (const batch of batches) {
                 const request = { schemaVersion: 1 as const, workspaceId, requestId: randomUUID(),
                     ...(detailDotId ? { action: 'inspect' as const, dotId: detailDotId } : { action: 'list' as const }),
-                    ...(detailDotId ? { workView: query } : {}),
+                    ...(detailDotId ? { workView } : {}),
                     ...(detailDotId && (workOffsets.activeOffset || workOffsets.historyOffset) ? { workPage: { ...workOffsets } } : {}),
                     ...(batch.length ? { archiveSessionIds: batch } : {}) };
                 const received = await readDotsWorkspace(sessionId, request);
                 if (!current()) return;
-                const prior = readResults.get(readKey);
                 if (prior && isOlderDotsWorkspaceSnapshot(received, prior)) continue;
                 for (const deletion of received.deletedDots ?? []) deletions.set(deletion.requestId, deletion);
                 // Each network page is bounded to 50 proofs; the local view combines verified pages.
-                const snapshot = { ...received, ...(deletions.size ? { deletedDots: [...deletions.values()] } : {}) };
+                const snapshot = mergeWorkGroupPage(
+                    { ...received, ...(deletions.size ? { deletedDots: [...deletions.values()] } : {}) },
+                    prior, Boolean(options.keepExpanded));
                 if (snapshot.workbench?.detail?.workPage) {
                     const { activeOffset, historyOffset } = snapshot.workbench.detail.workPage;
                     Object.assign(workOffsets, { activeOffset, historyOffset });
@@ -168,6 +194,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     readResults.delete(readKey); readResults.set(readKey, snapshot);
                     if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
                 }
+                workRequest.snapshot = snapshot;
                 setLive({ key: readKey, snapshot });
             }
         })().catch(() => {
@@ -292,11 +319,17 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         workRequest.query = { ...workRequest.query, ...patch };
         if (read) await inFlightRead.current?.promise;
         if (!mounted.current || epoch !== generation.current || !validBinding()) return;
-        if (read) await refreshDirectory();
+        if (read) await refreshDirectory({ keepExpanded: Boolean(patch.taskId) });
     };
     const loadWorkView = (query: Pick<DotWorkViewQuery, 'history' | 'filter'>) =>
         updateWorkQuery({ history: query.history, filter: query.filter });
     const selectWorkTask = (taskId?: string) => updateWorkQuery({ taskId }, Boolean(taskId));
+    const loadMoreWork = () => {
+        const filter = workRequest.snapshot?.workbench?.detail?.workView?.filter;
+        const query = workRequest.query.filter, page = filter?.page;
+        if (!ready || !page || page.nextOffset === null || filter?.section !== query?.section || filter?.query !== query?.query) return;
+        return refreshDirectory({ append: { key: page.key, offset: page.nextOffset } });
+    };
     const workDetail = detailDotId ? raw.details[detailDotId]?.data : undefined;
     const waitingForWorkCancel = workDetail?.selectedTask?.cancelPending || workDetail?.tasks.some(task => task.cancelPending);
     useFocusEffect(React.useCallback(() => {
@@ -476,6 +509,6 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage, loadWorkView, selectWorkTask,
+        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
     };
 }
