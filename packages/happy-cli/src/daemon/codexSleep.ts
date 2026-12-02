@@ -1,11 +1,13 @@
 import axios from 'axios';
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import { sessionAttentionVisibility } from '@/api/sessionAttention';
 import { FileEventMessageSchema, UserMessageSchema, type Metadata } from '@/api/types';
 import type { SessionEncryptionData } from './types';
+import { readLinuxProcess } from 'happy-agent/automation';
 
 type SleepState = {
   metadata: string;
@@ -23,6 +25,24 @@ type SleepMessagePage = {
 
 export function sameSessionKey(expected: Uint8Array, received: Uint8Array): boolean {
   return expected.length === received.length && timingSafeEqual(expected, received);
+}
+
+/** A task marker scopes the lookup. Only the worker's saved identity can corroborate it. */
+export function readPreviousCodexTaskProcess(pid: number, cwd: string) {
+    const identity = readLinuxProcess(pid);
+    if (!identity || identity.uid !== process.getuid?.() || identity.processGroup !== pid || identity.cwd !== cwd) return;
+    try {
+        const env = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+        const task = env.filter(line => line.startsWith('HAPPY_TASK_ID='));
+        const sleep = env.filter(line => line.startsWith('HAPPY_CODEX_TASK_SLEEP='));
+        const workspaceID = task[0]?.slice('HAPPY_TASK_ID='.length);
+        if (task.length !== 1 || !workspaceID || !/^[a-f0-9]{64}$/.test(workspaceID)
+            || sleep.length !== 1 || sleep[0] !== 'HAPPY_CODEX_TASK_SLEEP=1'
+            || !isDeepStrictEqual(readLinuxProcess(pid), identity)) return;
+        return { workspaceID, identity };
+    } catch {
+        return;
+    }
 }
 
 export function nativeSleepSessionId(metadata: Metadata): string | undefined {

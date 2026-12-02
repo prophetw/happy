@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   clearManagedState: vi.fn(),
   releaseManagedLock: vi.fn(),
   startAutomation: vi.fn(),
+  previousTaskProcess: vi.fn(),
   logger: { debug: vi.fn(), debugLargeJson: vi.fn(), warn: vi.fn() },
 }));
 
@@ -61,6 +62,10 @@ vi.mock('@/utils/tmux', () => ({
 vi.mock('@/resume/localHappyAgentAuth', () => ({ detectResumeSupport: () => ({}), hasLocalHappyAgentAuth: () => false }));
 vi.mock('./happyTerminalBoot', () => ({ startHappyTerminalDaemon: vi.fn() }));
 vi.mock('./automationWorker', () => ({ startDaemonAutomation: mocks.startAutomation }));
+vi.mock('./codexSleep', async original => ({
+  ...await original<typeof import('./codexSleep')>(),
+  readPreviousCodexTaskProcess: mocks.previousTaskProcess,
+}));
 vi.mock('./automationBootstrap', async importOriginal => ({
   ...await importOriginal<typeof import('./automationBootstrap')>(),
   acquireAutomationDaemonLock: async () => ({}),
@@ -139,6 +144,7 @@ describe('daemon resume fallback', () => {
     mocks.tmuxAvailable = false;
     mocks.tmuxSpawn.mockResolvedValue({ success: true, pid: 12345, sessionId: 'test-window' });
     mocks.persistSession.mockReset();
+    mocks.previousTaskProcess.mockReset();
     mocks.persistCodexSleepSession.mockReset().mockImplementation((id, record) => { mocks.persisted[id] = record; });
     mocks.access.mockReset().mockResolvedValue(undefined);
     mocks.stat.mockReset().mockResolvedValue({ isDirectory: () => true });
@@ -559,6 +565,66 @@ describe('daemon resume fallback', () => {
       return true;
     });
   }
+
+  async function bootWithPreviousTaskOwner() {
+    const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
+    const identity = { pid: 12345, uid: process.getuid!(), bootID: 'b20e865a-fee0-4496-ba89-57a3cc93ae1f',
+      cwd: '/project', cgroup: '0::/test', startTicks: '100', processGroup: 12345 };
+    mocks.previousTaskProcess.mockReturnValue({ workspaceID: task.workspaceID, identity });
+    mocks.persisted = { 'old-session': { ...fallback, savedAt: Date.now(), metadata: { ...codexOwner, lifecycleState: 'running' } } };
+    const confirmTaskIdle = vi.fn(async () => ({ grantID: task.grantID, stillIdle: (): boolean => true }));
+    const restart = () => {
+      mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle });
+      return boot({ automation: {
+        endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+        identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+        registration: { id: 'worker', userID: task.userID, name: 'Fixture Worker', publicKey: 'fixture',
+          machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+      } });
+    };
+    await restart();
+    return { identity, task, confirmTaskIdle, restart };
+  }
+
+  it.skipIf(process.platform !== 'linux')('accepts a proved previous Codex task owner only for its sleep handoff', async () => {
+    const { identity, task, confirmTaskIdle, restart } = await bootWithPreviousTaskOwner();
+    expect(await acceptSleep('idle')).toEqual({ status: 'accepted' });
+    expect(confirmTaskIdle).toHaveBeenCalledWith('old-session', task.workspaceID, 12345, 12, identity);
+    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ ownerStartTicks: 100, task, phase: 'sleeping' });
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
+    expect(mocks.persistCodexSleepSession).toHaveBeenCalledOnce();
+    expect(mocks.children()).toEqual([]);
+    expect(mocks.handlers.stopSession('PID-12345')).toBe(false);
+    await restart();
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
+    expect(mocks.persistCodexSleepSession).toHaveBeenCalledOnce();
+    const bindings = mocks.startAutomation.mock.calls.at(-1)![1];
+    await expect(bindings.resumeSession({ id: 'old-session' }, {
+      grantID: task.grantID, options: { agent: 'codex' }, workspace: { id: task.workspaceID },
+    })).rejects.toThrow('could not be woken safely');
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(vi.mocked(process.kill).mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+  });
+
+  it.skipIf(process.platform !== 'linux').each(['process changed', 'new work', 'newer registration'])(
+    'declines a previous task runner when %s during the handoff', async change => {
+      const { identity, task, confirmTaskIdle } = await bootWithPreviousTaskOwner();
+      mocks.get.mockImplementationOnce(async () => {
+        if (change === 'process changed') {
+          mocks.previousTaskProcess.mockReturnValue({ workspaceID: task.workspaceID, identity: { ...identity, startTicks: '101' } });
+        } else if (change === 'newer registration') {
+          mocks.persisted['old-session'] = { ...mocks.persisted['old-session'], savedAt: Date.now() + 1 };
+        }
+        return ownerPage(sleepingCodex, [completedUserLine]);
+      });
+      if (change === 'new work') {
+        confirmTaskIdle.mockResolvedValueOnce({ grantID: task.grantID, stillIdle: () => false });
+      }
+      expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toMatchObject({ status: 'rejected' });
+      expect(mocks.persistCodexSleepSession).not.toHaveBeenCalled();
+      expect(mocks.children()).toEqual([]);
+    },
+  );
 
   it.each([undefined, 'idle'] as const)('waits for a detached owner and wakes the same session/thread for trigger %s', async (trigger) => {
     await boot();

@@ -6,6 +6,7 @@ import { prepareInspection, prepareWorkspace, verifyWorkspace, workspaceResource
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { restrictedExecution, type TestEvidence } from './execution';
 import { realpathSync, statSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { AutomationControl, projectMessage, type Policy } from '../control';
 import { Journal, hash } from '../journal';
 import { ControlError, type Transport, type TransportSession } from '../relay';
@@ -18,7 +19,7 @@ import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
-import { SessionProcessProofs, retirementProcessProof } from './sessionProcessProofs';
+import { SessionProcessProofs, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 
 /**
@@ -392,7 +393,7 @@ export class ScopedWorker {
     }
     /** The runner proves native idleness and Relay persistence. The worker owns
      * the durable turn receipt and the right to start another turn. */
-    async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number) {
+    async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
         const evidence = () => this.queue.transaction(s => {
             const workspace = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready') return;
@@ -406,15 +407,23 @@ export class ScopedWorker {
         const before = evidence();
         if (!before) return false;
         const { workspace, completed } = before;
+        // Read the proof written while the old daemon still owned this runner.
+        // A current PID and a completed receipt alone cannot establish its birth.
+        // For inspect/text the proof records the runner's scratch directory.
+        const samePreviousOwner = () => !previousOwner || (previousOwner.pid === pid && previousOwner.processGroup === pid
+            && isDeepStrictEqual(previousOwner, retirementProcessProof(this.processProofs.directory, this.registration.machineID,
+                sessionID, { cwd: workspace.cwd, repository: canonicalRepository(workspace.cwd) })));
+        if (!samePreviousOwner()) throw new ApiError('TASK_SLEEP_PREVIOUS_RUNNER_PROOF', 409);
         const live = await this.currentGrant(completed);
         if (!live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
         if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
+            || (previousOwner && options.agent !== 'codex')
             || (workspace.execution.mode !== 'legacy' && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
-        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id };
+        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id && samePreviousOwner() };
     }
     private async observeTask(
         t: QueueTask,

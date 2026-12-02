@@ -7,6 +7,7 @@ import { ApiError, managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch,
 import os from 'os';
 import * as tmp from 'tmp';
 import axios from 'axios';
+import { isDeepStrictEqual } from 'node:util';
 
 import { ApiClient } from '@/api/api';
 import { TrackedSession, SessionEncryptionData, type CodexSessionSleepRequest, type CodexSessionSleepDecision } from './types';
@@ -45,7 +46,7 @@ import { AUTOMATION_DEFAULT_AGENT, buildAutomationCatalog } from './automationOp
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
-import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, sameSessionKey } from './codexSleep';
+import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readPreviousCodexTaskProcess, sameSessionKey } from './codexSleep';
 
 // Keep the on-disk codexSleep shape and the local hibernate endpoint from
 // the original protocol. Scoped checkpoints derive their executor from metadata.
@@ -994,22 +995,63 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const onCodexSessionSleep = async ({ sessionId, pid, threadId, afterSeq, proof, trigger }: CodexSessionSleepRequest): Promise<CodexSessionSleepDecision> => {
       const rejected = { status: 'rejected', reason: 'Session could not be handed off to this daemon.' } as const;
       const tracked = pidToTrackedSession.get(pid);
-      const local = tracked?.happySessionMetadataFromLocalWebhook;
-      const workspaceID = tracked?.taskWorkspaceID;
       const userID = automationUserID;
+      const declinePrevious = (reason: string) => {
+        logger.debug('[DAEMON RUN] Previous Codex task sleep handoff declined', { sessionId, pid, reason });
+        return { ...rejected, reason };
+      };
       if (shutdownRequested || configuration.serverUrl !== sleepRelayUrl
-        || tracked?.startedBy !== 'daemon' || tracked.tmuxSessionId
-        || (!workspaceID && automationCreateByPid.has(pid)) || registeringPids.has(pid) || stoppingPids.has(pid)
+        || registeringPids.has(pid) || stoppingPids.has(pid)
+        || !Number.isSafeInteger(afterSeq) || afterSeq <= 0 || !threadId || !isPidAlive(pid)) return rejected;
+
+      // A previous daemon's task runner may still be consuming this session.
+      // Resolve it only for this checkpoint, without registering or signalling it.
+      let previous: PersistedSession | undefined;
+      let previousProcess: ReturnType<typeof readPreviousCodexTaskProcess>;
+      const requestKey = decodeBase64(proof);
+      const previousLaunchMatches = (saved: PersistedSession) => {
+        const launch = readPersistedSessionProcess(sessionId);
+        return !findTrackedSessionById(sessionId)?.pid && launch?.metadata.machineId === machineId
+          && launch.metadata.hostPid === pid && launch.savedAt === saved.savedAt && launch.savedAt >= bootTimeMs;
+      };
+      if (!tracked) {
+        if (trigger !== 'idle' || !confirmTaskIdle || !userID || process.platform !== 'linux') return rejected;
+        try {
+          previous = readPersistedSession(sessionId, { strict: true });
+          if (!previous || !sameSessionKey(decodeBase64(previous.encryptionKey), requestKey)) return rejected;
+          if (previous.metadata.flavor !== 'codex' || !previousLaunchMatches(previous)) {
+            return declinePrevious('previous-runner-registration');
+          }
+          previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path);
+          if (!previousProcess) return declinePrevious('previous-runner-identity');
+        } catch {
+          return declinePrevious('previous-runner-registration-read');
+        }
+      }
+
+      const local = tracked?.happySessionMetadataFromLocalWebhook ?? previous?.metadata;
+      const encryption = tracked?.encryption ?? (previous && sleepEncryption(previous));
+      const workspaceID = tracked?.taskWorkspaceID ?? previousProcess?.workspaceID;
+      if ((tracked && (tracked.startedBy !== 'daemon' || tracked.tmuxSessionId || tracked.happySessionId !== sessionId))
+        || (!workspaceID && automationCreateByPid.has(pid))
         || (workspaceID && (trigger !== 'idle' || !confirmTaskIdle || !userID || process.platform !== 'linux'))
-        || tracked.happySessionId !== sessionId || !tracked.encryption || !isPidAlive(pid)
-        || !sessionSleepOwner(local, machineId, pid, workspaceID)
+        || !encryption || !sessionSleepOwner(local, machineId, pid, workspaceID)
         || (nativeSleepSessionId(local) && nativeSleepSessionId(local) !== threadId)
-        || !Number.isSafeInteger(afterSeq) || afterSeq <= 0 || !threadId
-        || !sameSessionKey(tracked.encryption.encryptionKey, decodeBase64(proof))) return rejected;
+        || !sameSessionKey(encryption.encryptionKey, requestKey)) {
+        return previous ? declinePrevious('previous-runner-session-binding') : rejected;
+      }
+      let ownerStartTicks = previousProcess ? Number(previousProcess.identity.startTicks) : undefined;
+      if (ownerStartTicks !== undefined && (!Number.isSafeInteger(ownerStartTicks) || ownerStartTicks <= 0)) {
+        return declinePrevious('previous-runner-identity');
+      }
+      const sameHandoff = (sleep: PersistedCodexSleep | undefined) =>
+        sleep?.phase === 'sleeping' && sleep.threadId === threadId && sleep.ownerPid === pid
+        && sleep.afterSeq === afterSeq && sleep.trigger === trigger && sleep.task?.workspaceID === workspaceID
+        && (!workspaceID || sleep.task?.userID === userID)
+        && (!previous || sleep.ownerStartTicks === ownerStartTicks);
       const existingSession = sleepingSessions.get(sessionId);
       const existing = existingSession?.codexSleep;
-      if (existing?.phase === 'sleeping' && existing.threadId === threadId && existing.ownerPid === pid
-        && existing.afterSeq === afterSeq && existing.trigger === trigger) {
+      if (sameHandoff(existing)) {
         if (sleepHandoffsNeedingSync.has(sessionId)) saveSleepingSession(sessionId, existingSession!);
         return { status: 'accepted' };
       }
@@ -1017,31 +1059,35 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || resumesInFlight.has(sessionId)) return rejected;
       let page: Awaited<ReturnType<typeof readCodexSleepPage>>;
       let idleTask;
-      let ownerStartTicks: number | undefined;
       try {
         if (workspaceID) {
-          if (local.flavor === 'codex') {
+          if (tracked && local.flavor === 'codex') {
             if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
             ownerStartTicks = await taskRunnerStartTicks(pid);
             if (ownerStartTicks === undefined) return rejected;
           }
-          idleTask = await confirmTaskIdle!(sessionId, workspaceID, pid, afterSeq);
-          if (!idleTask) return rejected;
+          idleTask = await confirmTaskIdle!(sessionId, workspaceID, pid, afterSeq, previousProcess?.identity);
+          if (!idleTask) return previous ? declinePrevious('previous-runner-task-not-idle-or-authorized') : rejected;
         }
-        page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, tracked.encryption);
-        if (ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
-        if (idleTask && !idleTask.stillIdle()) return rejected;
-      } catch {
-        return rejected;
+        page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, encryption);
+        if (tracked && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
+        if (previous && (!previousLaunchMatches(previous)
+          || !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path), previousProcess))) {
+          return declinePrevious('previous-runner-identity-changed');
+        }
+        if (idleTask && !idleTask.stillIdle()) return previous ? declinePrevious('previous-runner-task-changed') : rejected;
+      } catch (error) {
+        if (!previous) return rejected;
+        return declinePrevious(error instanceof ApiError && error.code === 'TASK_SLEEP_PREVIOUS_RUNNER_PROOF'
+          ? 'previous-runner-proof' : 'previous-runner-verification');
       }
       if (shutdownRequested || configuration.serverUrl !== sleepRelayUrl || pidToTrackedSession.get(pid) !== tracked
-        || (ownerStartTicks !== undefined && (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null))
+        || (tracked && ownerStartTicks !== undefined && (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null))
         || stoppingPids.has(pid) || registeringPids.has(pid) || !isPidAlive(pid) || resumesInFlight.has(sessionId)) return rejected;
       const concurrent = sleepingSessions.get(sessionId)?.codexSleep;
       if (concurrent !== existing) {
         if (sleepHandoffsNeedingSync.has(sessionId)) throw new Error('Codex sleep handoff publication is unconfirmed.');
-        return concurrent?.phase === 'sleeping' && concurrent.threadId === threadId && concurrent.ownerPid === pid
-          && concurrent.afterSeq === afterSeq && concurrent.trigger === trigger ? { status: 'accepted' } : rejected;
+        return sameHandoff(concurrent) ? { status: 'accepted' } : rejected;
       }
       if (page.kind !== 'page' || page.blocked || page.scanSeq !== afterSeq
         // A manual handoff names the /sleep row itself. The trusted idle owner
@@ -1049,11 +1095,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || !(trigger === 'idle' ? page.hasUserInput : trigger === undefined && page.sleepCommand)
         || page.sleepState.seq < afterSeq || page.sleepState.archiveVersion >= afterSeq
         || !matchesSleepOwner(page.metadata, local, machineId, pid, threadId, workspaceID)
-        || page.metadata.lifecycleState !== 'sleeping') return rejected;
-      const previous = readPersistedSession(sessionId);
-      const ownerSavedAt = previous?.metadata?.hostPid === pid ? previous.savedAt : Date.now();
+        || page.metadata.lifecycleState !== 'sleeping') return previous ? declinePrevious('previous-runner-relay-checkpoint') : rejected;
+      const current = readPersistedSession(sessionId);
+      if (previous && !isDeepStrictEqual(previous, current)) return declinePrevious('previous-runner-registration-changed');
+      const ownerSavedAt = current?.metadata?.hostPid === pid ? current.savedAt : Date.now();
       const record: SleepingSession = {
-        encryptionKey: encodeBase64(tracked.encryption.encryptionKey), encryptionVariant: tracked.encryption.encryptionVariant,
+        encryptionKey: encodeBase64(encryption.encryptionKey), encryptionVariant: encryption.encryptionVariant,
         seq: page.sleepState.seq, metadataVersion: page.sleepState.metadataVersion, agentStateVersion: page.sleepState.agentStateVersion,
         metadata: page.metadata, savedAt: ownerSavedAt, lastAliveAt: Date.now(),
         codexSleep: {
