@@ -189,11 +189,11 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 
 ### 派发会话休眠与续办
 
-Linux Worker 通过原目录派发的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入及尚未持久化的输出都会阻止交接。Codex 的 `inspect`、`text` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
+Linux Worker 派发的原目录（`legacy`）、集成（`integration`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。Codex 的 `inspect`、`text` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
 
 同一 grant 通过 `happy_send` 续办时，Worker 重新核对账号、项目、执行器、原启动选项和目录身份。调查任务还会核验首次封存的快照。Daemon 使用持久检查点恢复同一个 Happy 会话以及 Codex 线程、Claude JSONL 会话、AGY conversation 或 CodeBuddy ACP session。原生会话通过各 CLI 现有的本机认证上下文打开。恢复确认后，Worker 按原 requestID 发送。结果或交接回执不确定时，队列保留原记录，等待可验证的结果。历史、回执和结果查询沿用原授权，休眠期间不会占用项目写名额。
 
-候选、交接、集成和专属 worktree 由各自现有的工作区流程处理。原目录被替换、快照失效或工作区已永久退休时拒绝续办。旧工作区缺少目录绑定凭据时保留原行为。AGY legacy 和 Python SDK 引擎沿用已有运行方式，自动休眠要求原生 CLI 能证明保存并恢复同一个 conversation。CodeBuddy 需要 ACP `loadSession` 能力和持久化会话文件。
+候选评审（`candidate`）和待验收交接（`handoff`）由各自现有的工作区流程处理；已进入休眠的专属 `worktree` 仍可由 Workspace Owner 正常回收或丢弃，且回收后继续返回 `WORKSPACE_RETIRED`。原目录被替换、快照失效或工作区已永久退休时拒绝续办。旧工作区缺少目录绑定凭据时保留原行为。AGY legacy 和 Python SDK 引擎沿用已有运行方式，自动休眠要求原生 CLI 能证明保存并恢复同一个 conversation。CodeBuddy 需要 ACP `loadSession` 能力和持久化会话文件。
 
 [本地候选验收记录](dot-session-sleep-verification.md)
 

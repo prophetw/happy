@@ -21,6 +21,8 @@ import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
 import { SessionProcessProofs, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
+import { workspaceIdleCloseFenced } from './workspaceIdleProof';
+import { reclaimRequestFenced } from './workspaceReclaimRequests';
 
 /**
  * Queue lease pins grant identity only. Owner in-place edits (renewal, scope,
@@ -394,6 +396,8 @@ export class ScopedWorker {
     /** The runner proves native idleness and Relay persistence. The worker owns
      * the durable turn receipt and the right to start another turn. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
+        const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, workspaceID)
+            || reclaimRequestFenced(this.queue.directory, workspaceID);
         const evidence = () => this.queue.transaction(s => {
             const workspace = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready') return;
@@ -404,6 +408,7 @@ export class ScopedWorker {
                 && t.turnID && t.messageID && t.endedAt && t.finishedAt);
             return completed ? { workspace, completed } : undefined;
         }, true);
+        if (reclaimFenced()) return false;
         const before = evidence();
         if (!before) return false;
         const { workspace, completed } = before;
@@ -419,10 +424,11 @@ export class ScopedWorker {
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
         if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
-            || (workspace.execution.mode !== 'legacy' && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
+            || (restrictedExecution(workspace.execution.mode) && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
-        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id && samePreviousOwner() };
+        if (reclaimFenced()) return false;
+        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id && !reclaimFenced() && samePreviousOwner() };
     }
     private async observeTask(
         t: QueueTask,
@@ -728,12 +734,12 @@ export class ScopedWorker {
         }
         for (const w of workspaces.filter(w => typeof command.sessionID === 'string' && w.sessionID === command.sessionID)) {
             if (historyOnly) continue;
-            if (command.method === 'sessions.send' || launch === 'check') verifyTaskSleepDirectory(this.queue, w);
             if (!w.execution.candidate) verifyWorkspace(w);
             else if (command.method === 'sessions.send') {
                 if (w.testCleanup) throw new ApiError('TEST_CHECKOUT_SETTLED', 409);
                 if (internal && w.execution.candidate.kind !== 'checkout') verifyWorkspace(w);
             }
+            if (command.method === 'sessions.send' || launch === 'check') verifyTaskSleepDirectory(this.queue, w);
             if (internal && (command.method === 'sessions.send' || launch === 'check') && w.resolvedOptions) {
                 const available = await catalog();
                 try {
@@ -822,7 +828,7 @@ export class ScopedWorker {
                 },
                 workspace: w && { id: w.id, temporaryDirectory: w.temporaryDirectory, port: w.port,
                     restriction: restrictedExecution(w.execution.mode) ? w.execution.mode : undefined,
-                    ...((w.execution.mode === 'legacy'
+                    ...((!restrictedExecution(w.execution.mode)
                         || (options?.agent === 'codex' && options.permissionMode === 'read-only' && (w.execution.mode !== 'inspect' || !!pinnedTaskInspection(this.queue, w))))
                         && isSleepWorkspace(w) && verifyTaskSleepDirectory(this.queue, w) ? { idleSleep: true } : {}),
                 },

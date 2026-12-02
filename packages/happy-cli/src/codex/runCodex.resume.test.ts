@@ -400,6 +400,71 @@ describe('background Codex sleep handoff', () => {
         }
     });
 
+    it.skipIf(process.platform !== 'linux')('sleeps an idle managed worktree after 30 minutes when HAPPY_CODEX_TASK_SLEEP=1 is set and no idle-close request is pending', async () => {
+        const workspace = 'd'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const cwd = vi.spyOn(process, 'cwd').mockReturnValue(join(fixtureDirectory, 'worktrees', workspace));
+        mocks.readWorkspaceIdleClose.mockReturnValue(undefined);
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        try {
+            const run = runCodex({ credentials, startedBy: 'daemon' });
+            await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+            sendUserMessage('Build feature in worktree', 11);
+            await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+
+            await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+            expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+                trigger: 'idle', threadId: 'native-thread', afterSeq: 11,
+            })));
+            await run;
+            expect(mocks.acknowledgeWorkspaceIdleClose).not.toHaveBeenCalled();
+            expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
+        } finally {
+            cwd.mockRestore();
+            mocks.readWorkspaceIdleClose.mockReset();
+        }
+    });
+
+    it.skipIf(process.platform !== 'linux')('prioritizes an active workspace idle-close request over 30-minute worktree sleep', async () => {
+        const workspace = 'e'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const cwd = vi.spyOn(process, 'cwd').mockReturnValue(join(fixtureDirectory, 'worktrees', workspace));
+        const close = { request: { turnID: 'turn-completed', sequence: 11, expiresAt: Date.now() + 60 * 60_000 } };
+        let closePending = false;
+        mocks.readWorkspaceIdleClose.mockImplementation(() => closePending ? close : undefined);
+        mocks.session.confirmNoLaterUserInput.mockResolvedValue(true);
+        mocks.readThread.mockResolvedValue({ thread: { id: 'native-thread', path: join(fixtureDirectory, 'history.jsonl'),
+            turns: [{ id: 'turn-completed', status: 'completed' }] } });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        try {
+            const run = runCodex({ credentials, startedBy: 'daemon' });
+            await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+            sendUserMessage('Wait for reclaim', 11);
+            await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+
+            // Activate workspace idle-close just as the 30-minute sleep deadline fires.
+            closePending = true;
+            await vi.advanceTimersByTimeAsync(30 * 60_000);
+            await run;
+            expect(mocks.acknowledgeWorkspaceIdleClose).toHaveBeenCalledExactlyOnceWith(close, 'native-thread');
+            expect(mocks.requestSleep).not.toHaveBeenCalled();
+        } finally {
+            cwd.mockRestore();
+            mocks.readWorkspaceIdleClose.mockReset();
+            mocks.readThread.mockReset();
+            mocks.session.confirmNoLaterUserInput.mockReset();
+        }
+    });
+
     it.each([undefined, '2147483648', '-1'])('uses 30 minutes from durable receipts for an unset or invalid timeout (%s)', async value => {
         vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', value);
         vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });

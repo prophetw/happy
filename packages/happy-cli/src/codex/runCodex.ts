@@ -225,7 +225,7 @@ export async function runCodex(opts: {
         && process.cwd().endsWith('/worktrees/' + launchWorkspace) ? launchWorkspace : undefined;
     const taskSleepSupported = backgroundRunner && process.env.HAPPY_CODEX_TASK_SLEEP === '1'
         && !!launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
-        && !autoCloseWorkspace && process.platform === 'linux';
+        && process.platform === 'linux';
     const idleSleepMs = sleepSupported || taskSleepSupported ? readIdleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS) : 0;
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
@@ -1374,7 +1374,11 @@ export async function runCodex(opts: {
             if (scheduled?.signal.aborted) {
                 cancelIdleSleep();
                 const afterSeq = completedInputCheckpoint()?.afterSeq;
-                if (scheduled.phase === 'sleep' && afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox()) {
+                const pendingWorkspaceClose = Boolean(
+                    autoCloseWorkspace && afterSeq !== undefined
+                    && readWorkspaceIdleClose(process.cwd(), autoCloseWorkspace, session.sessionId, afterSeq),
+                );
+                if (scheduled.phase === 'sleep' && afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox() && !pendingWorkspaceClose) {
                     const probe: IdleSleepProbe = { ready: new AbortController() };
                     idleSleepProbe = probe;
                     void prepareSleep(afterSeq, 'idle', () => idleSleepProbe !== probe).then(result => {
@@ -1385,7 +1389,7 @@ export async function runCodex(opts: {
                         probe.result = 'running';
                         probe.ready.abort();
                     });
-                } else {
+                } else if (!pendingWorkspaceClose) {
                     armIdleSleep();
                 }
             }
@@ -1416,7 +1420,12 @@ export async function runCodex(opts: {
                     } catch { /* No verified close or history means keep the session. */ }
                 }
                 // Capture the current signal to distinguish idle-abort from queue close
-                const idleSignal = canClose() ? AbortSignal.timeout(5000) : idleSleep?.signal ?? idleSleepProbe?.ready.signal;
+                const sleepSignal = idleSleep?.signal ?? idleSleepProbe?.ready.signal;
+                const idleSignals = [
+                    ...(canClose() ? [AbortSignal.timeout(5000)] : []),
+                    ...(sleepSignal ? [sleepSignal] : []),
+                ];
+                const idleSignal = idleSignals.length > 1 ? AbortSignal.any(idleSignals) : idleSignals[0];
                 const waitSignal = idleSignal ? AbortSignal.any([abortController.signal, idleSignal]) : abortController.signal;
                 const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
                 if (!batch) {

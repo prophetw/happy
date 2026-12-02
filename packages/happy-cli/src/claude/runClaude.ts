@@ -1034,6 +1034,21 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         onAbort: resetCurrentModeDefaults,
         strictResume: wakeAfterSeq !== undefined,
         workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle) => {
+            if (workspaceID && nativeIdle() && stillIdle(sequence)) {
+                try {
+                    const close=readWorkspaceIdleClose(process.cwd(),workspaceID,session.sessionId,sequence);
+                    if (close&&close.request.turnID===turnID) {
+                        const history=realpathSync(join(getProjectPath(workingDirectory),threadID+'.jsonl'));
+                        const stat=lstatSync(history);
+                        if (!history.startsWith(workingDirectory+'/')&&stat.isFile()&&stat.size>0
+                            && await session.confirmNoLaterUserInput(sequence) && stillIdle(sequence)
+                            && close.request.expiresAt>=Date.now()) {
+                            idleClose={close,threadID};
+                            return true;
+                        }
+                    }
+                } catch { /* fall through to idle sleep check */ }
+            }
             if (taskSleep && taskSleepWorkspace) {
                 taskSleep.completed(sequence, threadID);
                 if (await taskSleep.trySleep(() => nativeIdle() && noPendingInput(sequence), async id => {
@@ -1054,18 +1069,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
                     }
                 })) return 'sleep';
             }
-            if (!workspaceID || !nativeIdle() || !stillIdle(sequence)) return false;
-            try {
-                const close=readWorkspaceIdleClose(process.cwd(),workspaceID,session.sessionId,sequence);
-                if (!close||close.request.turnID!==turnID) return false;
-                const history=realpathSync(join(getProjectPath(workingDirectory),threadID+'.jsonl'));
-                const stat=lstatSync(history);
-                if (history.startsWith(workingDirectory+'/')||!stat.isFile()||stat.size===0
-                    || !await session.confirmNoLaterUserInput(sequence) || !stillIdle(sequence)
-                    || close.request.expiresAt<Date.now()) return false;
-                idleClose={close,threadID};
-                return true;
-            } catch { return false; }
+            return false;
         } : undefined,
         mcpServers: {
             'happy': {

@@ -8,8 +8,8 @@ import type { TaskQueue, Workspace } from './taskQueue';
 
 export function isSleepWorkspace(w: Workspace) {
     const { mode, candidate, handoff } = w.execution;
-    return !candidate && !handoff && !w.permanentReclaim && !w.retirement
-        && ['legacy', 'inspect', 'text'].includes(mode);
+    return !candidate && !handoff && !w.retirement
+        && ['legacy', 'integration', 'worktree', 'inspect', 'text'].includes(mode);
 }
 
 const directoryIdentity = (path: string) => {

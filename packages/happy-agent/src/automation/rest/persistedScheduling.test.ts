@@ -9,6 +9,8 @@ const { createAutomationControl, observeOwnedProcess, observePersistedProcess } 
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { ScopedWorker } from './worker';
 import { SessionProcessProofs, readLinuxProcess } from './sessionProcessProofs';
+import { requestWorkspaceIdleClose } from './workspaceIdleProof';
+import { saveReclaimRequest } from './workspaceReclaimRequests';
 import { methods } from '../control';
 import { hash } from '../journal';
 
@@ -280,7 +282,7 @@ it('confirms previous-owner idle sleep for legacy claude tasks when launch proof
     ).rejects.toMatchObject({ code: 'TASK_SLEEP_PREVIOUS_RUNNER_PROOF' });
 }, 20000);
 
-it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-only codex text/inspect tasks only', async () => {
+it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration, worktree and read-only codex text/inspect tasks', async () => {
     const f = fixture();
     const origRpc = f.transport.rpc;
     const origResume = f.transport.resumeSession!;
@@ -309,6 +311,7 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
         workerRegistration, f.transport, join(f.root, 'worker'),
         async () => grantWithOptions, Date.now, undefined, async () => grantWithOptions, join(f.root, 'queue'),
     );
+    const createdTaskEnv = new Map<string, Record<string, string> | undefined>();
     f.transport.rpc = async (machine, input) => {
         if (input.operation === 'capabilities') {
             return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options', 'restricted-task-v1'] };
@@ -316,6 +319,7 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
         if (input.operation === 'options') return catalog;
         const reply = await origRpc(machine, input);
         if (input.operation === 'create' && typeof reply.sessionID === 'string') {
+            createdTaskEnv.set(reply.sessionID, input.taskEnvironment as Record<string, string> | undefined);
             const opts = (input.options as Record<string, unknown> | undefined) ?? {};
             return {
                 ...reply,
@@ -337,9 +341,11 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
 
     const cases = [
         { key: 'legacy', execution: { mode: 'legacy' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
+        { key: 'integration', execution: { mode: 'integration', resources: ['service:fixture'] }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
+        { key: 'worktree', execution: { mode: 'worktree' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
         { key: 'text', execution: { mode: 'text' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
         { key: 'inspect', execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
-        { key: 'worktree', execution: { mode: 'worktree' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: undefined },
+        { key: 'handoff', execution: { mode: 'legacy', handoff: true }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: undefined },
     ] as const;
 
     const sessionsByKey = new Map<string, string>();
@@ -351,6 +357,8 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
         expect(created.ok, JSON.stringify(created)).toBe(true);
         const sessionID = created.data.sessionID as string;
         sessionsByKey.set(c.key, sessionID);
+        expect(createdTaskEnv.get(sessionID)?.HAPPY_CODEX_TASK_SLEEP, `create env for ${c.key}`)
+            .toBe(c.expectedIdleSleep ? '1' : undefined);
         // Stop the created runner so the next send triggers non-parked resumeSession.
         const pid = f.session(sessionID).metadata.hostPid as number;
         try { process.kill(-pid, 'SIGKILL'); } catch { /* already stopped */ }
@@ -370,11 +378,16 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
         const sessionID = sessionsByKey.get(c.key)!;
         const sent = await f.send(worker, sessionID, `resume-${c.key}`);
         expect(sent.state).toBe('queued');
+        if (['legacy', 'integration'].includes(c.key)) {
+            writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
+        }
+        await until(async () => {
+            await worker.tick();
+            const task = worker.queue.tasks().find(t => t.requestID === `resume-${c.key}`);
+            return resumedWorkspaces.has(sessionID)
+                && (!['legacy', 'integration'].includes(c.key) || task?.state === 'completed');
+        });
     }
-    await until(async () => {
-        await worker.tick();
-        return cases.every(c => resumedWorkspaces.has(sessionsByKey.get(c.key)!));
-    });
 
     for (const c of cases) {
         const ws = resumedWorkspaces.get(sessionsByKey.get(c.key)!);
@@ -404,4 +417,83 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy and read-onl
         return resumedWorkspaces.has(unpinnedID);
     });
     expect(resumedWorkspaces.get(unpinnedID)?.idleSleep).toBeUndefined();
+}, 20000);
+
+it('confirms idle sleep for integration and worktree tasks, respects reclaim fences, and preserves WORKSPACE_RETIRED after retirement', async () => {
+    const f = fixture();
+    const createAndComplete = async (key: string, execution: Record<string, unknown>, agent: 'codex' | 'claude') => {
+        const created = await f.call(f.worker, 'tasks.create', {
+            requestID: `create-${key}`, machineID: 'machine', projectID: 'project', execution,
+        });
+        expect(created.ok, JSON.stringify(created)).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        const pid = f.session(sessionID).metadata.hostPid as number;
+        f.trustPreviousOwnedChild(f.worker, sessionID);
+        const identity = readLinuxProcess(pid)!;
+        await f.send(f.worker, sessionID, `turn-${key}`);
+        writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
+        await until(async () => {
+            await f.worker.tick();
+            return f.worker.queue.tasks().find(t => t.requestID === `turn-${key}`)?.state === 'completed';
+        });
+        const finished = f.worker.queue.tasks().find(t => t.requestID === `turn-${key}`)!;
+        let workspaceID = '';
+        f.worker.queue.transaction(s => {
+            const ws = s.workspaces.find(w => w.sessionID === sessionID)!;
+            workspaceID = ws.id;
+            ws.resolvedOptions = { agent, permissionMode: 'yolo' };
+            const task = s.tasks.find(t => t.id === finished.id)!;
+            task.endedAt ??= Date.now();
+            task.finishedAt ??= Date.now();
+        });
+        const ws = f.worker.queue.workspaces('grant-a').find(w => w.id === workspaceID)!;
+        const completed = f.worker.queue.tasks().find(t => t.id === finished.id)!;
+        return { sessionID, workspaceID, pid, identity, ws, completed };
+    };
+
+    const integ = await createAndComplete('integ', { mode: 'integration', resources: ['service:db'] }, 'codex');
+    const wt = await createAndComplete('wt', { mode: 'worktree' }, 'codex');
+    const wtClaude = await createAndComplete('wt-claude', { mode: 'worktree' }, 'claude');
+    expect(wt.ws.permanentReclaim).toBe(true);
+
+    const restarted = f.restore();
+    for (const item of [integ, wt, wtClaude]) {
+        const idle = await restarted.confirmTaskIdle(item.sessionID, item.workspaceID, item.pid, item.completed.seq!, item.identity);
+        expect(idle, `confirmTaskIdle failed for ${item.ws.execution.mode}/${item.ws.resolvedOptions}`).toBeTruthy();
+        expect(idle && idle.stillIdle()).toBe(true);
+    }
+
+    // Active workspace idle-close request must fence 30-min sleep so reclaim closeout wins.
+    const beforeFence = await restarted.confirmTaskIdle(wt.sessionID, wt.workspaceID, wt.pid, wt.completed.seq!, wt.identity);
+    expect(beforeFence).toBeTruthy();
+    expect(requestWorkspaceIdleClose(restarted.queue.directory, 'machine', wt.ws, wt.completed, Date.now())).toBe(true);
+    expect(beforeFence && beforeFence.stillIdle()).toBe(false);
+    expect(await restarted.confirmTaskIdle(wt.sessionID, wt.workspaceID, wt.pid, wt.completed.seq!, wt.identity)).toBe(false);
+
+    // Active manual reclaim request must also fence 30-min sleep.
+    const beforeReclaim = await restarted.confirmTaskIdle(wtClaude.sessionID, wtClaude.workspaceID, wtClaude.pid, wtClaude.completed.seq!, wtClaude.identity);
+    expect(beforeReclaim).toBeTruthy();
+    saveReclaimRequest(restarted.queue.directory, {
+        workspaceID: wtClaude.workspaceID,
+        binding: 'a'.repeat(64),
+        policy: 'b'.repeat(64),
+        projectID: 'project',
+        ownerID: 'owner',
+        progress: { state: 'archiving', operationID: 'reclaim-op', updatedAt: Date.now(), permanent: true },
+        nextAt: Date.now(),
+        attempts: 1,
+    }, false);
+    expect(beforeReclaim && beforeReclaim.stillIdle()).toBe(false);
+    expect(await restarted.confirmTaskIdle(wtClaude.sessionID, wtClaude.workspaceID, wtClaude.pid, wtClaude.completed.seq!, wtClaude.identity)).toBe(false);
+
+    // Retiring a pinned worktree and removing its directory must still report WORKSPACE_RETIRED on sessions.send.
+    restarted.queue.transaction(s => {
+        s.workspaces.find(w => w.id === wt.workspaceID)!.retirement = {
+            operationID: 'retire-op', phase: 'retired', retainedRef: '', retainedCommit: 'c'.repeat(40),
+        };
+    });
+    rmSync(wt.ws.cwd, { recursive: true, force: true });
+    await expect(f.call(restarted, 'sessions.send', { sessionID: wt.sessionID, requestID: 'after-retire', text: 'follow-up' }))
+        .rejects.toMatchObject({ code: 'WORKSPACE_RETIRED', status: 409 });
+    expect(await restarted.confirmTaskIdle(wt.sessionID, wt.workspaceID, wt.pid, wt.completed.seq!, wt.identity)).toBe(false);
 }, 20000);
