@@ -54,6 +54,8 @@ import type {
 } from './codexAppServerTypes';
 import type { SandboxConfig } from '@/persistence';
 import { initializeSandbox, wrapForMcpTransport } from '@/sandbox/manager';
+import { codeModeHistoryIdle, codeModeHistoryPosition } from './codeModeSleep';
+import type { ProcessProbe } from './taskSleepProcesses';
 import packageJson from '../../package.json';
 
 type PendingRequest = {
@@ -235,6 +237,7 @@ export class CodexAppServerClient {
     // Session state
     private _threadId: string | null = null;
     private _turnId: string | null = null;
+    private resumedHistory: Awaited<ReturnType<typeof codeModeHistoryPosition>> | undefined;
     private threadDefaults: {
         model?: string;
         cwd?: string;
@@ -285,7 +288,7 @@ export class CodexAppServerClient {
         for (const id of ids) this.userInputResolvedHandler?.(String(id));
     }
 
-    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
+    constructor(sandboxConfig?: SandboxConfig, private readonly host?: { executable?: string; args?: string[]; env?: Record<string, string>; cwd?: string; config?: Record<string, unknown>; instructions?: string; excludeResumeTurns?: boolean; taskSleep?: boolean; disableApplyPatch?: boolean; onNotification?: (method: string, params: any) => void; onStderrLine?: (line: string) => void; onExit?: () => void; notificationTransaction?: (dispatch: () => void) => void }) {
         this.sandboxConfig = sandboxConfig;
     }
 
@@ -867,12 +870,10 @@ export class CodexAppServerClient {
         } catch { /* ignore */ }
 
         // Force kill after 2s (unref so timer doesn't block process exit)
-        if (pid) {
+        if (proc && pid) {
             const killTimer = setTimeout(() => {
-                try {
-                    process.kill(pid, 0); // check alive
-                    process.kill(pid, 'SIGKILL');
-                } catch { /* already dead */ }
+                if (proc.exitCode !== null || proc.signalCode !== null) return;
+                try { proc.kill('SIGKILL'); } catch { /* already dead */ }
             }, 2000);
             killTimer.unref();
         }
@@ -963,6 +964,7 @@ export class CodexAppServerClient {
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
         this._turnId = null;
+        this.resumedHistory = undefined;
         this.rawSubagentActivitySignaturesByItemId.clear();
         this.rememberThreadDefaults(opts);
         logger.debug('[CodexAppServer] Thread started:', this._threadId);
@@ -1000,6 +1002,7 @@ export class CodexAppServerClient {
         const result = await this.request('thread/resume', params) as ResumeConversationResponse;
         this._threadId = result.thread.id;
         this._turnId = null;
+        if (this.host?.taskSleep) this.resumedHistory = await codeModeHistoryPosition(result.thread.path);
         this.rawSubagentActivitySignaturesByItemId.clear();
         this.rememberThreadDefaults({
             model: opts?.model ?? defaults.model,
@@ -1064,7 +1067,8 @@ export class CodexAppServerClient {
         return await this.request('thread/read', params) as ReadConversationResponse;
     }
 
-    async readSleepReadyThread(threadId: string): Promise<Thread | null> {
+    async readSleepReadyThread(threadId: string, checkProcesses?: () => Promise<ProcessProbe>): Promise<Thread | null> {
+        const transport = this.process;
         const timeoutMs = 5_000;
         const readIdleThread = async (id: string): Promise<Thread | null> => {
             const [read, goal, terminals] = await Promise.all([
@@ -1088,13 +1092,26 @@ export class CodexAppServerClient {
         // Child threads can outlive the parent turn, including their terminals.
         const children = await Promise.all(loaded.data.filter(id => id !== threadId).map(readIdleThread));
         if (children.some(child => !child)) return null;
-        if (!this.connected || this._threadId !== threadId || this._turnId || this.pendingTurnCompletion
+        const processes = await checkProcesses?.();
+        if (processes && !processes.idle) return null;
+        if (processes?.codeModeHost !== undefined) {
+            const idle = await Promise.all([
+                codeModeHistoryIdle(thread.path, this.resumedHistory),
+                ...children.map(child => codeModeHistoryIdle(child?.path)),
+            ]);
+            if (idle.some(value => !value) || this.pending.size > 0) {
+                logger.debug('[Codex] Code Mode sleep readiness could not be confirmed', { pid: processes.codeModeHost });
+                return null;
+            }
+        }
+        if (!this.connected || this.process !== transport || this._threadId !== threadId || this._turnId || this.pendingTurnCompletion
             || this.pendingInterrupt || this.pendingApprovalCallIds.size > 0 || this.pendingUserInputIds.size > 0) return null;
         return thread;
     }
 
     get transportPID(): number | undefined {
-        return this.process?.pid;
+        const transport = this.process;
+        return transport && transport.exitCode === null && transport.signalCode === null ? transport.pid : undefined;
     }
 
     async rollbackThread(opts: {

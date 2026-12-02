@@ -44,7 +44,7 @@ import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode, spawnWebh
 import { AUTOMATION_DEFAULT_AGENT, buildAutomationCatalog } from './automationOptions';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
-import { taskBackendExited } from '@/codex/taskSleepProcesses';
+import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
 import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, sameSessionKey } from './codexSleep';
 
 // Keep the on-disk codexSleep shape and the local hibernate endpoint from
@@ -1017,17 +1017,25 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || resumesInFlight.has(sessionId)) return rejected;
       let page: Awaited<ReturnType<typeof readCodexSleepPage>>;
       let idleTask;
+      let ownerStartTicks: number | undefined;
       try {
         if (workspaceID) {
+          if (local.flavor === 'codex') {
+            if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
+            ownerStartTicks = await taskRunnerStartTicks(pid);
+            if (ownerStartTicks === undefined) return rejected;
+          }
           idleTask = await confirmTaskIdle!(sessionId, workspaceID, pid, afterSeq);
           if (!idleTask) return rejected;
         }
         page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, tracked.encryption);
+        if (ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
         if (idleTask && !idleTask.stillIdle()) return rejected;
       } catch {
         return rejected;
       }
       if (shutdownRequested || configuration.serverUrl !== sleepRelayUrl || pidToTrackedSession.get(pid) !== tracked
+        || (ownerStartTicks !== undefined && (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null))
         || stoppingPids.has(pid) || registeringPids.has(pid) || !isPidAlive(pid) || resumesInFlight.has(sessionId)) return rejected;
       const concurrent = sleepingSessions.get(sessionId)?.codexSleep;
       if (concurrent !== existing) {
@@ -1051,6 +1059,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         codexSleep: {
           threadId, afterSeq, relayUrl: sleepRelayUrl, archiveVersion: page.sleepState.archiveVersion,
           ownerPid: pid, ownerSavedAt, trigger, phase: 'sleeping',
+          ...(ownerStartTicks !== undefined ? { ownerStartTicks } : {}),
           ...(workspaceID && idleTask && userID ? { task: { workspaceID, grantID: idleTask.grantID, userID } } : {}),
         },
       };
@@ -1243,6 +1252,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         await fs.access(launch.cwd, sleeping ? constants.R_OK | constants.X_OK : undefined);
 
         return await withManagedWorkspaceLaunch(launch.cwd, async () => {
+          if (sleeping && parkedTask && metadata.flavor === 'codex') {
+            const { ownerPid, ownerSavedAt, ownerStartTicks, dispatchPid } = sleeping.codexSleep;
+            if (ownerStartTicks !== undefined && ownerSavedAt >= bootTimeMs
+                && !await taskBackendExited(dispatchPid ? [ownerPid, dispatchPid] : ownerPid, {
+                  workspaceID: parkedTask.workspaceID, ownerStartTicks,
+                })) {
+              return { type: 'error', errorMessage: 'The previous Codex task backend may still be running.' };
+            }
+          }
           if (sleeping && metadata.flavor !== 'codex') {
             const { ownerPid, dispatchPid } = sleeping.codexSleep;
             if (!await taskBackendExited(ownerPid) || (dispatchPid && !await taskBackendExited(dispatchPid))) {

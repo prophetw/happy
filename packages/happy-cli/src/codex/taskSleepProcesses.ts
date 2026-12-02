@@ -1,25 +1,176 @@
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const readProcessStat = async (path: string) => {
     const row = await readFile(path + '/stat', 'utf8');
     return row.slice(row.lastIndexOf(')') + 2).split(' ');
 };
 
+const gone = (error: unknown) => ['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '');
+const live = (state: string) => state !== 'Z' && state !== 'X';
+const procPath = (pid: number) => `/proc/${pid}`;
+const taskMarker = (workspaceID: string) => Buffer.from(`HAPPY_TASK_ID=${workspaceID}\0`);
+
+async function hasTaskMarker(path: string, marker: Buffer) {
+    const env = await readFile(path + '/environ');
+    for (let index = env.indexOf(marker); index !== -1; index = env.indexOf(marker, index + 1)) {
+        if (index === 0 || env[index - 1] === 0) return true;
+    }
+    return false;
+}
+
+type Process = { pid: number; parent: number; group: number; start: number };
+async function readLiveProcess(pid: number): Promise<Process | undefined> {
+    try {
+        const fields = await readProcessStat(procPath(pid));
+        if (!live(fields[0])) return undefined;
+        const [parent, group, start] = [fields[1], fields[2], fields[19]].map(Number);
+        if (!Number.isSafeInteger(parent) || !Number.isSafeInteger(group) || !(start > 0 && Number.isSafeInteger(start))) {
+            throw new Error('Invalid process identity');
+        }
+        return { pid, parent, group, start };
+    } catch (error) {
+        if (!gone(error)) throw error;
+        return undefined;
+    }
+}
+
+async function stillSame(process: Process) {
+    const now = await readLiveProcess(process.pid);
+    return now?.start === process.start && now.parent === process.parent && now.group === process.group;
+}
+
+function isStdioAppServer(args: string[]) {
+    return args[1] === 'app-server' && args[2] === '--listen' && args[3] === 'stdio://';
+}
+
+async function isBundledCodeModeHost(pid: number, serverExe: string) {
+    const path = procPath(pid) + '/exe';
+    const exe = await readlink(path);
+    const bin = dirname(serverExe);
+    const root = dirname(bin);
+    const sibling = exe === join(bin, 'codex-code-mode-host');
+    const resource = basename(bin) === 'bin' && exe === join(root, 'codex-resources', 'codex-code-mode-host');
+    const npmVendor = sibling && basename(bin) === 'bin' && basename(dirname(root)) === 'vendor'
+        && /\/node_modules\/@openai\/codex(?:-[^/]+)?\/vendor\/[^/]+\/bin\/codex$/.test(serverExe);
+    if (!npmVendor) {
+        if (!(resource || sibling && basename(bin) === 'bin')) return false;
+        const manifest = JSON.parse(await readFile(join(root, 'codex-package.json'), 'utf8'));
+        if (manifest.layoutVersion !== 1 || manifest.entrypoint !== 'bin/codex') return false;
+    }
+    // /proc/exe resolves the executable mapping, including symlink targets.
+    // Compare its inode with the package file so an updated/deleted binary
+    // cannot be confused with a replacement at the same path.
+    const [running, installed] = await Promise.all([stat(path), stat(exe)]);
+    return installed.isFile() && (installed.mode & 0o111) !== 0
+        && running.dev === installed.dev && running.ino === installed.ino;
+}
+
+export type ProcessProbe = { idle: true; codeModeHost?: number } | { idle: false; reason: string; pid?: number };
+const blocked = (reason: string, pid?: number): ProcessProbe => ({ idle: false, reason, pid });
+
 /** Check for children outside the app-server's own terminal/task inventory. */
-export function taskRunnerProcessesIdle(transportPID: number, workspaceID: string, bridgeEntrypoint: string) {
-    return taskProcessesIdle(workspaceID, pid => Promise.resolve(pid === transportPID), { transportPID, bridgeEntrypoint });
+export async function taskRunnerProcessesIdle(
+    transportPID: number, workspaceID: string, bridgeEntrypoint: string, bridgeUrl?: string,
+): Promise<ProcessProbe> {
+    const runnerPID = process.pid;
+    const uid = process.getuid?.();
+    if (process.platform !== 'linux' || uid === undefined) return blocked('unsupported');
+    let pid = transportPID;
+    try {
+        const runner = await readLiveProcess(runnerPID);
+        const transport = await readLiveProcess(transportPID);
+        if (runner?.group !== runnerPID || transport?.parent !== runnerPID || transport.group !== runnerPID
+            || transport.start < runner.start) return blocked('transport-owner', transportPID);
+        const marker = taskMarker(workspaceID);
+        const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+        if (names.length > 32_768) return blocked('process-limit');
+        const outside: { process: Process; tagged: boolean }[] = [];
+        const servers: { process: Process; exe: string }[] = [];
+        for (const name of names) {
+            pid = Number(name);
+            if (pid === runnerPID || pid === transportPID) continue;
+            const path = procPath(pid);
+            try {
+                if ((await stat(path)).uid !== uid) continue;
+                const child = await readLiveProcess(pid);
+                if (!child) continue;
+                if (child.group !== runnerPID) {
+                    if (child.start >= runner.start) outside.push({ process: child, tagged: await hasTaskMarker(path, marker) });
+                    continue;
+                }
+                const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
+                const exe = await readlink(path + '/exe');
+                const name = basename(exe);
+                if (child.parent === transportPID && name === 'codex' && args.includes('app-server')) {
+                    if (isStdioAppServer(args) && child.start >= transport.start) servers.push({ process: child, exe });
+                    continue;
+                }
+                if ((name === 'node' || name === 'nodejs') && args.includes(bridgeEntrypoint)) continue;
+                return blocked('runner-group', pid);
+            } catch (error) {
+                if (!gone(error) || await readLiveProcess(pid)) return blocked('process-read', pid);
+            }
+        }
+
+        // Allow only the packaged host owned by this transport's stdio
+        // app-server, either launched directly or via the Codex wrapper.
+        const detached = outside.filter(entry => entry.tagged || entry.process.parent === transportPID
+            || servers.some(server => entry.process.parent === server.process.pid));
+        let codeModeHost: number | undefined;
+        if (detached.length) {
+            pid = transportPID;
+            const path = procPath(transportPID);
+            const exe = await readlink(path + '/exe');
+            if (basename(exe) === 'codex' && isStdioAppServer((await readFile(path + '/cmdline', 'utf8')).split('\0'))) {
+                servers.push({ process: transport, exe });
+            }
+            if (servers.length !== 1) return blocked('detached-task-process', detached[0].process.pid);
+            const server = servers[0];
+            for (const owner of [runner, transport, server.process]) {
+                pid = owner.pid;
+                if ((await stat(procPath(pid))).uid !== uid || !await hasTaskMarker(procPath(pid), marker)) {
+                    return blocked('app-server-owner', pid);
+                }
+            }
+            for (const { process: child, tagged } of detached) {
+                pid = child.pid;
+                if (child.parent !== server.process.pid || child.start < server.process.start) {
+                    return blocked('detached-task-process', pid);
+                }
+                // Codex's MCP launcher strips the task environment and may
+                // give this session's own Happy bridge a separate group.
+                if (!tagged && bridgeUrl && await readlink(procPath(pid) + '/exe') === process.execPath) {
+                    const args = (await readFile(procPath(pid) + '/cmdline', 'utf8')).split('\0');
+                    if (args.includes(bridgeEntrypoint) && args[args.indexOf('--url') + 1] === bridgeUrl
+                        && await stillSame(child)) continue;
+                }
+                if (!tagged || !await isBundledCodeModeHost(pid, server.exe) || !await stillSame(child)) {
+                    return blocked('detached-task-process', pid);
+                }
+                codeModeHost ??= pid;
+            }
+            pid = server.process.pid;
+            if (!await stillSame(server.process) || await readlink(procPath(pid) + '/exe') !== server.exe) {
+                return blocked('app-server-changed', pid);
+            }
+        }
+        pid = transportPID;
+        if (!await stillSame(transport) || !await stillSame(runner)) return blocked('transport-owner', pid);
+        return { idle: true, codeModeHost };
+    } catch {
+        return blocked('process-read', pid);
+    }
 }
 
 export function taskBackendIdle(workspaceID: string, backend: number | string, bridge?: { entrypoint: string; url: string }) {
     return taskProcessesIdle(workspaceID, (pid, path) => typeof backend === 'number'
         ? Promise.resolve(pid === backend)
-        : readlink(path + '/exe').then(executable => executable === backend), undefined, bridge && typeof backend === 'number' ? { ...bridge, parent: backend } : undefined);
+        : readlink(path + '/exe').then(executable => executable === backend), bridge && typeof backend === 'number' ? { ...bridge, parent: backend } : undefined);
 }
 
 async function taskProcessesIdle(
     workspaceID: string, isBackend: (pid: number, path: string) => Promise<boolean>,
-    codex?: { transportPID: number; bridgeEntrypoint: string },
     companion?: { entrypoint: string; url: string; parent: number },
 ) {
     const runnerPID = process.pid;
@@ -44,13 +195,11 @@ async function taskProcessesIdle(
                 continue;
             }
             if (Number(group) === runnerPID) {
-                if (!codex && (!companion || Number(parent) !== companion.parent)) return false;
+                if (!companion || Number(parent) !== companion.parent) return false;
                 const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
                 const exe = basename(await readlink(path + '/exe'));
                 const node = exe === 'node' || exe === 'nodejs';
-                if (codex && (Number(parent) === codex.transportPID && exe === 'codex' && args.includes('app-server')
-                    || node && args.includes(codex.bridgeEntrypoint))) continue;
-                if (companion && node && args.includes(companion.entrypoint) && args.includes(companion.url)) continue;
+                if (node && args.includes(companion.entrypoint) && args.includes(companion.url)) continue;
                 return false;
             }
             // An older process in another group could not inherit this task.
@@ -66,15 +215,39 @@ async function taskProcessesIdle(
 
 // A backend can outlive its Happy parent if the runner crashes. A stale
 // process group is still an owner even when the leader's PID has disappeared.
-export async function taskBackendExited(group: number) {
+export async function taskRunnerStartTicks(pid: number) {
+    const runner = await readLiveProcess(pid);
+    return runner?.group === pid && runner.parent === process.pid ? runner.start : undefined;
+}
+
+export async function taskBackendExited(
+    group: number | readonly number[],
+    task?: { workspaceID: string; ownerStartTicks: number },
+) {
     if (process.platform !== 'linux') return false;
+    const groups = typeof group === 'number' ? [group] : group;
+    const marker = task && taskMarker(task.workspaceID);
+    const uid = process.getuid?.();
+    if (marker && uid === undefined) return false;
     const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
+    if (marker && names.length > 32_768) return false;
     for (const name of names) {
+        const path = `/proc/${name}`;
         try {
-            const [state, , processGroup] = await readProcessStat('/proc/' + name);
-            if (Number(processGroup) === group && state !== 'Z' && state !== 'X') return false;
+            const fields = await readProcessStat(path);
+            const [state, , processGroup] = fields;
+            if (!live(state)) continue;
+            if (groups.includes(Number(processGroup))) return false;
+            // A Code Mode host retains the task marker after reparenting.
+            // Check it again at wake so a runner or daemon crash cannot
+            // authorize another launch while the old host still lives.
+            if (task && marker && (await stat(path)).uid === uid) {
+                const start = Number(fields[19]);
+                if (!(start > 0 && Number.isSafeInteger(start))
+                    || (start >= task.ownerStartTicks && await hasTaskMarker(path, marker))) return false;
+            }
         } catch (error) {
-            if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+            if (!gone(error) || (task && await readLiveProcess(Number(name)).catch(() => true))) return false;
         }
     }
     return true;

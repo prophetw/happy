@@ -734,8 +734,8 @@ export async function runCodex(opts: {
     //
 
     client = restriction
-        ? createRestrictedTaskClient()
-        : new CodexAppServerClient(sandboxConfig, wakeAfterSeq === undefined ? undefined : { excludeResumeTurns: true });
+        ? createRestrictedTaskClient(taskSleepSupported)
+        : new CodexAppServerClient(sandboxConfig, { excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
     async function trySteer(text: string, attachments?: PendingAttachment[], seq?: number): Promise<boolean> {
         if (!client.turnId) return false;
         const images = await prepareCodexImageInputItems(attachments, { sessionId: session.sessionId });
@@ -1150,8 +1150,10 @@ export async function runCodex(opts: {
 
         const observedInput = receivedInput;
         const observedGoalRevision = goalRevision;
+        const transportPID = client.transportPID;
         const isIdle = () => isIdleAt(afterSeq) && receivedInput === observedInput
-            && client.threadId === threadId && goalRevision === observedGoalRevision;
+            && client.threadId === threadId && goalRevision === observedGoalRevision
+            && (!taskSleepSupported || client.transportPID === transportPID);
         const verifyCheckpoint = async () => {
             try {
                 return await (trigger === 'idle'
@@ -1170,15 +1172,17 @@ export async function runCodex(opts: {
                 showStatus('Codex still has pending input or active work. Try /sleep again when it is idle.');
                 return 'running';
             }
-            const nativeThread = await client.readSleepReadyThread(threadId);
+            const nativeThread = await client.readSleepReadyThread(threadId, taskSleepSupported ? async () => {
+                if (cancelled() || !isIdle() || !transportPID) return { idle: false, reason: 'transport-or-input-changed' };
+                const processes = await taskRunnerProcessesIdle(transportPID, launchWorkspace!, bridgeEntrypoint, happyServer?.url);
+                if (!processes.idle) {
+                    logger.debug('[Codex] Task sleep process check declined', { reason: processes.reason, pid: processes.pid });
+                }
+                return processes;
+            } : undefined);
             if (trigger === 'idle' && (cancelled() || !isIdle())) return 'running';
             if (!nativeThread?.path) {
                 showStatus('Codex still has active work or its thread cannot be resumed.');
-                return 'running';
-            }
-            if (taskSleepSupported && (!client.transportPID
-                || !await taskRunnerProcessesIdle(client.transportPID, launchWorkspace!, bridgeEntrypoint))) {
-                showStatus('The task still has processes whose idle state cannot be confirmed.');
                 return 'running';
             }
             const history = await open(nativeThread.path, 'r');

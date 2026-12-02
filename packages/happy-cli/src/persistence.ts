@@ -437,6 +437,7 @@ const persistedCodexSleepSchema = z.object({
   archiveVersion: z.number().int().nonnegative(),
   ownerPid: z.number().int().positive(),
   ownerSavedAt: z.number().finite().positive(),
+  ownerStartTicks: z.number().int().positive().optional(),
   trigger: z.literal('idle').optional(),
   task: z.object({
     workspaceID: z.string().regex(/^[a-f0-9]{64}$/),

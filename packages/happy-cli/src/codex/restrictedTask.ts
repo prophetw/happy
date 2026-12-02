@@ -9,7 +9,7 @@ import { startSessionMcp } from '@/claude/utils/startHappyServer';
 import { CodexAppServerClient } from './codexAppServerClient';
 import { disabledTaskFeatures } from './restrictedTaskFeatures';
 
-export function createRestrictedTaskClient() {
+export function createRestrictedTaskClient(taskSleep = false) {
     // Use the normal account credentials, without loading its project tools,
     // plugins, hooks, rules or MCP configuration into this restricted task.
     const home = join(process.cwd(), 'codex-home');
@@ -21,7 +21,7 @@ export function createRestrictedTaskClient() {
         chmodSync(target, 0o600);
     }
     return new CodexAppServerClient(undefined, {
-        env: { CODEX_HOME: home }, disableApplyPatch: true,
+        env: { CODEX_HOME: home }, disableApplyPatch: true, taskSleep,
         config: {
             features: { ...Object.fromEntries(disabledTaskFeatures.map(feature => [feature, false])), skip_host_skill_discovery: true },
             web_search: 'disabled', project_doc_max_bytes: 0,
