@@ -1,5 +1,6 @@
 import { DotTaskTiming } from './DotTaskTiming';
 import { DotWorkReport } from './DotWorkReport';
+import { formatWorkItemTimestamp } from '@/utils/messageTimestamp';
 import * as React from 'react';
 import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -502,6 +503,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         const titleStyle = section === 'history' ? { color: panelColors.secondary } : foreground ? { fontWeight: '600' as const } : undefined;
         const workspace = taskWorkspaceSummary(task.execution);
         const status = cancelInFlight(task) ? '取消中' : testloopWorkStatus(task);
+        const timestamp = formatWorkItemTimestamp(task);
         const reason = task.queueReason || task.reason;
         const explanation = reason && testloopWorkQueueReason(reason);
         const readableReason = explanation && (explanation !== reason || !/^[a-z\d_-]{2,}$/i.test(explanation)) ? explanation : null;
@@ -517,15 +519,18 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 setTaskId(task.id); setShowTaskDetails(false);
                 if (workView) void data.selectWorkTask(task.id);
             }}
-            accessibilityHint={narrowIos ? `${status}，${detailLabel}` : status}
+            accessibilityHint={[status, timestamp, narrowIos && detailLabel].filter(Boolean).join('，')}
             style={{ gap: compactPanel ? 2 : 6 }}>
             {narrowIos ? <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                 {title}
                 <Text style={[muted, { flexShrink: 1, color: panelColors.secondary }]}>{detailLabel}</Text>
             </View> : title}
-            <Text style={[muted, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
-                {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 8 }}>
+                <Text style={[muted, { maxWidth: '100%' }, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
+                    {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
+                </Text>
+                {timestamp && <Text style={muted}>{timestamp}</Text>}
+            </View>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
             {!compactPanel && workspace && <Text style={muted}>{workspace}</Text>}
@@ -675,7 +680,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     {action(historyLabel, () => setShowHistory(value => !value), false, true)}
                     {showHistory && <>{sections.history.map(task => workRow(task, 'history'))}
                         {pageButtons('history', sections.history.length)}
-                        {view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
+                        {view && <Text style={muted}>列表读取于 {new Date(view.asOf).toLocaleString()}</Text>}
                     </>}
                 </>}
             </> : !detail ? <Text style={muted}>尚未收到这个 Dot 的工作快照，请刷新核对。</Text> : <>
@@ -686,7 +691,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {workTruncated && <Text style={muted}>当前展示 {detail.tasks.length} 项，其余工作可在对话中按名称或编号查询。</Text>}
                 {deliveries}
             </>}
-            {!aboutSelected && !compactPanel && view && <Text style={muted}>更新于 {new Date(view.asOf).toLocaleString()}</Text>}
+            {!aboutSelected && !compactPanel && view && <Text style={muted}>列表读取于 {new Date(view.asOf).toLocaleString()}</Text>}
         </ScrollView>
     </View>;
     if (retired) return <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, paddingTop: topInset, gap: 12 }}>

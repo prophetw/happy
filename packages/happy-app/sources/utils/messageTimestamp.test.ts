@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { formatMessageTimestamp, formatTurnDuration } from './messageTimestamp';
+import { formatMessageTimestamp, formatTurnDuration, formatWorkItemTimestamp } from './messageTimestamp';
+
+describe('formatWorkItemTimestamp', () => {
+    const now = new Date(2026, 11, 2, 18).getTime();
+    const previousYear = new Date(2025, 11, 31, 23, 5).toISOString();
+
+    it('always shows a local date and the 24-hour clock, including midnight', () => {
+        expect(formatWorkItemTimestamp({ updatedAt: new Date(2026, 11, 2, 0, 5).toISOString() }, now)).toBe('更新于 12月2日 00:05');
+        expect(formatWorkItemTimestamp({ updatedAt: new Date(2026, 11, 2, 14, 35).toISOString() }, now)).toBe('更新于 12月2日 14:35');
+    });
+
+    it('uses the year when needed and identifies a creation-only record', () => {
+        expect(formatWorkItemTimestamp({ createdAt: previousYear }, now)).toBe('创建于 2025年12月31日 23:05');
+        expect(formatWorkItemTimestamp({ createdAt: previousYear, updatedAt: 'unknown' }, now)).toBe('创建于 2025年12月31日 23:05');
+        expect(formatWorkItemTimestamp({}, now)).toBe('');
+    });
+});
 
 describe('formatMessageTimestamp', () => {
     it('returns empty string for invalid timestamp', () => {
