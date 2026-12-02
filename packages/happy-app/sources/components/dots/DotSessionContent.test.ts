@@ -52,6 +52,10 @@ vi.mock('./DotRecoveryNotice', () => ({ DotRecoveryNotice: () => null }));
 vi.mock('./DotObservationPanel', async () => {
     const module = await import('react'); return { DotObservationPanel: (props: any) => module.createElement('ObservationPanel', props) };
 });
+vi.mock('@/components/markdown/MarkdownView', async () => {
+    const { createElement } = await import('react');
+    return { MarkdownView: (props: { markdown: string }) => createElement('ReportMarkdown', props) };
+});
 vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork,
     projection: { snapshot: { dots: [{ id: '22222222-2222-4222-8222-222222222222', sessionId: 'dot-session' }] }, details: { '22222222-2222-4222-8222-222222222222': { asOf: '2026-11-05T00:00:00Z',
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
@@ -597,6 +601,39 @@ it('ignores a delayed save receipt after switching Dot and rejects the old save 
     expect(mocks.rpc.mock.calls[1][2]).toMatchObject({ dotId: newDot, dotSessionId: 'second-session', operation: { key: '第二条', revision: 4 } });
     expect(f.requests).toHaveLength(0);
     await act(async () => f.renderer.unmount());
+});
+
+it.each(['web', 'ios'])('replaces old hosted fragments with one static report after the turn ends on %s', async platform => {
+    mocks.platform = platform;
+    const dotId = '22222222-2222-4222-8222-222222222222', workspaceId = '11111111-1111-4111-8111-111111111111';
+    const task = { id: '66666666-6666-4666-8666-666666666666', title: '实际回报样例', kind: 'delegate',
+        status: 'running', workSection: 'current', createRequestID: 'original-create', executionSessionId: 'actual-session',
+        instruction: '核对报告', steps: [], result: '收到\n的\n输出', resultTruncated: true };
+    mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
+        details: { [dotId]: { data: { dotId, taskTotal: 1, tasks: [task], memory: null } } } } };
+    const props = { session: { id: 'dot-session', presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    const markdown = '保留已收到的输出，并中断原生旧轮。\n\n- https://example.com/path\n\n```text\n  a  b\n```';
+    mocks.rpc.mockImplementation(async (_session, _method, request) => ({ ...request, ok: true,
+        report: { status: 'ready', markdown, truncated: false } }));
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '查看工作项：实际回报样例');
+    const text = () => JSON.stringify(renderer.root.findAllByType('Text').map((node: any) => node.props.children));
+    expect(text()).toContain('本轮结束后显示完整回报');
+    expect(text()).not.toContain('收到\\n的\\n输出');
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    task.status = 'completed';
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith('workspace-session', 'testloop-dots-read', expect.objectContaining({
+        action: 'work-report', workspaceId, dotId, dotSessionId: 'dot-session', taskId: task.id }));
+    expect(renderer.root.findByType('ReportMarkdown').props).toMatchObject({ markdown, preserveWhitespace: true });
+    expect(text()).not.toContain('已截断');
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findAllByType('ReportMarkdown')).toHaveLength(1);
+    await act(async () => renderer.unmount());
 });
 
 it('shows queue/resource/location state and cancels by the original send without writing a conversation message',async()=>{

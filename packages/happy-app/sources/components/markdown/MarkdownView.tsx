@@ -27,6 +27,7 @@ export type Option = {
 
 export const MarkdownView = React.memo((props: { 
     markdown: string;
+    preserveWhitespace?: boolean;
     onOptionPress?: (option: Option) => void;
     /** Exact command from the current host preview; never a new authorization. */
     toolConfirmation?: string;
@@ -38,7 +39,7 @@ export const MarkdownView = React.memo((props: {
      */
     externalCopyHandler?: boolean;
 }) => {
-    const blocks = React.useMemo(() => parseMarkdown(props.markdown), [props.markdown]);
+    const blocks = React.useMemo(() => parseMarkdown(props.markdown, props.preserveWhitespace), [props.markdown, props.preserveWhitespace]);
     
     // Backwards compatibility: The original version just returned the view, wrapping the list of blocks.
     // It made each of the individual text elements selectable. When we enable the markdownCopyV2 feature,
@@ -77,7 +78,7 @@ export const MarkdownView = React.memo((props: {
             <View style={{ width: '100%' }}>
                 {blocks.map((block, index) => {
                     if (block.type === 'text') {
-                        return <RenderTextBlock spans={block.content} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
+                        return <RenderTextBlock spans={block.content} preserveWhitespace={props.preserveWhitespace} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
                     } else if (block.type === 'header') {
                         return <RenderHeaderBlock level={block.level} spans={block.content} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onLinkPress={handleLinkPress} />;
                     } else if (block.type === 'horizontal-rule') {
@@ -137,8 +138,9 @@ type RenderSpanProps = {
     onLinkPress: (url: string) => void;
 };
 
-function RenderTextBlock(props: { spans: MarkdownSpan[], first: boolean, last: boolean, selectable: boolean, onLinkPress: (url: string) => void }) {
-    return <Text selectable={props.selectable} style={[style.text, props.first && style.first, props.last && style.last]}><RenderSpans spans={props.spans} baseStyle={style.text} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
+function RenderTextBlock(props: { spans: MarkdownSpan[], preserveWhitespace?: boolean, first: boolean, last: boolean, selectable: boolean, onLinkPress: (url: string) => void }) {
+    const whitespace = props.preserveWhitespace && Platform.OS === 'web' ? { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } as const : undefined;
+    return <Text selectable={props.selectable} style={[style.text, whitespace, props.first && style.first, props.last && style.last]}><RenderSpans spans={props.spans} baseStyle={style.text} selectable={props.selectable} onLinkPress={props.onLinkPress} /></Text>;
 }
 
 function RenderHeaderBlock(props: { level: 1 | 2 | 3 | 4 | 5 | 6, spans: MarkdownSpan[], first: boolean, last: boolean, selectable: boolean, onLinkPress: (url: string) => void }) {

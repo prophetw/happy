@@ -65,10 +65,10 @@ function parseTable(lines: string[], startIndex: number): { table: MarkdownBlock
     return { table, nextIndex: index };
 }
 
-export function parseMarkdownBlock(markdown: string) {
+export function parseMarkdownBlock(markdown: string, preserveWhitespace = false) {
     const blocks: MarkdownBlock[] = [];
     const lines = markdown.split('\n');
-    let index = 0;
+    let index = 0, lastTextLine = -2;
     outer: while (index < lines.length) {
         const line = lines[index];
         index++;
@@ -193,7 +193,14 @@ export function parseMarkdownBlock(markdown: string) {
 
         // Fallback
         if (trimmed.length > 0) {
-            blocks.push({ type: 'text', content: parseMarkdownSpans(trimmed, false) });
+            const content = parseMarkdownSpans(preserveWhitespace ? line : trimmed, false);
+            const previous = blocks.at(-1);
+            if (preserveWhitespace && previous?.type === 'text' && lastTextLine === index - 2) {
+                previous.content.push({ text: '\n', styles: [], url: null }, ...content);
+            } else {
+                blocks.push({ type: 'text', content });
+            }
+            lastTextLine = index - 1;
         }
     }
     return blocks;

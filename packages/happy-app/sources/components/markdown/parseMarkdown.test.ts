@@ -7,6 +7,21 @@ const item = (spans: { styles: string[]; text: string; url: string | null }[]) =
 });
 
 describe('parseMarkdown', () => {
+    it('preserves prose line breaks, whitespace, links and code for a static report', () => {
+        const url = 'https://example.com/path?a=1&b=2';
+        const markdown = '保留已收到的输出，并中断原生旧轮。  \n  保留  空格。\n\n下一段\n\n- ' + url + '\n\n```text\n  a  b\n```';
+        const blocks = parseMarkdown(markdown, true);
+        expect(blocks.map(block => block.type)).toEqual(['text', 'text', 'list', 'code-block']);
+        expect(blocks[0]).toEqual({ type: 'text', content: [
+            { text: '保留已收到的输出，并中断原生旧轮。  ', styles: [], url: null },
+            { text: '\n', styles: [], url: null },
+            { text: '  保留  空格。', styles: [], url: null },
+        ] });
+        expect(blocks[2]).toEqual({ type: 'list', items: [item([{ text: url, styles: [], url }])] });
+        expect(blocks[3]).toEqual({ type: 'code-block', language: 'text', content: '  a  b' });
+        expect(parseMarkdown(markdown).map(block => block.type)).toEqual(['text', 'text', 'text', 'list', 'code-block']);
+    });
+
     it('parses unordered lists across common markdown bullet markers and preserves clickable links', () => {
         const blocks = parseMarkdown([
             '* first item',

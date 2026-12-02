@@ -1,4 +1,5 @@
 import { DotTaskTiming } from './DotTaskTiming';
+import { DotWorkReport } from './DotWorkReport';
 import * as React from 'react';
 import { ActivityIndicator, Modal, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -662,7 +663,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID ? '下次状态检查' : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
             {['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
-            {selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
+            {selectedTask.createRequestID || selectedTask.sendRequestID
+                ? active && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
+                    workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}
+                    dotSessionId={session.id} taskId={selectedTask.id} finished={finishedWork.has(selectedTask.status)}
+                    scope={memoryBinding} heading={heading} muted={muted} />
+                : selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}

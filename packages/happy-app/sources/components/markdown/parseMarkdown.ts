@@ -41,6 +41,6 @@ export type MarkdownSpan = {
     url: string | null
 }
 
-export function parseMarkdown(markdown: string) {
-    return parseMarkdownBlock(markdown);
+export function parseMarkdown(markdown: string, preserveWhitespace = false) {
+    return parseMarkdownBlock(markdown, preserveWhitespace);
 }

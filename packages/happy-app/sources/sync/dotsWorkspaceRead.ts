@@ -5,11 +5,11 @@ import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type
 type ReadRequest = { schemaVersion: 1; workspaceId: string; requestId: string; archiveSessionIds?: string[] } & (
     { action: 'list' } | { action: 'inspect'; dotId: string; workPage?: { activeOffset: number; historyOffset: number } });
 
-async function requestWorkspaceRead<T>(sessionId: string, request: T): Promise<unknown> {
+async function requestWorkspaceRead<T>(sessionId: string, request: T, timeout = 10000): Promise<unknown> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         return await Promise.race([apiSocket.sessionRPC<unknown, T>(sessionId, 'testloop-dots-read', request),
-            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('dots_read_timeout')), 10000); })]);
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('dots_read_timeout')), timeout); })]);
     } finally { clearTimeout(timer); }
 }
 
@@ -49,4 +49,25 @@ export async function readDotDispatchOptions(sessionId: string, workspaceId: str
         throw new Error('dots_dispatch_read_unconfirmed');
     }
     return parsed.data;
+}
+
+const dotWorkReport = z.discriminatedUnion('status', [
+    z.object({ status: z.literal('ready'), markdown: z.string().max(48200), truncated: z.boolean() }).strict(),
+    z.object({ status: z.literal('waiting') }).strict(),
+    z.object({ status: z.literal('unavailable') }).strict(),
+]);
+const workReportReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-report'), ok: z.literal(true),
+    workspaceId: z.string().uuid(), requestId: z.string().uuid(), dotId: z.string().uuid(), dotSessionId: z.string(),
+    taskId: z.string().uuid(), report: dotWorkReport }).strict();
+export type DotWorkReportData = z.infer<typeof dotWorkReport>;
+export type DotWorkReportRequest = Pick<z.infer<typeof workReportReply>, 'workspaceId' | 'dotId' | 'dotSessionId' | 'taskId'>;
+
+export async function readDotWorkReport(sessionId: string, requestId: string, binding: DotWorkReportRequest) {
+    const reply = await requestWorkspaceRead(sessionId, { schemaVersion: 1, action: 'work-report', requestId, ...binding }, 20_000);
+    const parsed = workReportReply.safeParse(reply);
+    if (!parsed.success || parsed.data.requestId !== requestId || parsed.data.workspaceId !== binding.workspaceId
+        || parsed.data.dotId !== binding.dotId || parsed.data.dotSessionId !== binding.dotSessionId || parsed.data.taskId !== binding.taskId) {
+        throw new Error('dots_work_report_unconfirmed');
+    }
+    return parsed.data.report;
 }
