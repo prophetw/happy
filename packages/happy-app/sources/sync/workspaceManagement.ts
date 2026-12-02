@@ -1,6 +1,6 @@
 import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspaceMutationResultSchema,
     workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceResultSchema, workspaceDeliveryReceiptSchema, workspaceDeliveryRequestSchema, type WorkspaceDeliveryRequest, workspaceTicketSchema, workspaceReadSchema, workspaceWriteSchema, workspaceOwnerRpcRequestSchema, WORKSPACE_OWNER_MACHINE_RPC, type WorkspaceOwnerRpcRequest,
-    type WorkspaceRead, type WorkspaceWrite } from '@slopus/happy-wire';
+    type WorkspaceRead, type WorkspaceMutation, type WorkspacePlanRequest } from '@slopus/happy-wire';
 import type { ZodType } from 'zod';
 function decoded<T>(schema:ZodType<T>,raw:unknown):T {
     const result=schema.safeParse(raw);if(!result.success)throw Error('WORKSPACE_RESULT_UNKNOWN');return result.data;
@@ -83,7 +83,13 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
     };
     return {
         catalog: async () => {
-            const catalog = decoded(workspaceCatalogSchema, await request('catalog', {}));
+            let data:unknown;
+            try { data=await request('catalog',{ownerDiscard:true}); }
+            catch(error) {
+                if (!(error instanceof WorkspaceManagerError) || error.message!=='INVALID_REQUEST') throw error;
+                data=await request('catalog',{});
+            }
+            const catalog = decoded(workspaceCatalogSchema,data);
             if (machineID && catalog.machineID !== machineID) throw Error('WORKSPACE_SCOPE_DENIED');
             return catalog;
         },
@@ -92,7 +98,7 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
             try {
                 data=decoded(workspaceListSchema,await guidedRead(input));
             } catch(error) {
-                if(input.action!=='delivery-inventory'||!(error instanceof WorkspaceManagerError)||error.message!=='INVALID_REQUEST')throw error;
+                if(input.action!=='delivery-inventory'||input.view==='missing'||!(error instanceof WorkspaceManagerError)||error.message!=='INVALID_REQUEST')throw error;
                 const {machineID,projectID,limit,after,requestID}=input;
                 if(requestID)return {total:0,returned:0,items:[],next:null};
                 data=decoded(workspaceListSchema,await request('read',workspaceReadSchema.parse({action:'inventory',machineID,projectID,limit,after})));
@@ -116,11 +122,17 @@ function workspaceClient(send: OwnerTransport, current: () => boolean, machineID
         },
         reclaim: async (input: {machineID:string;projectID:string;workspaceID:string}) =>
             decoded(workspaceReclaimProgressSchema,await request('reclaim',workspaceRequestReclaimSchema.parse(input))),
-        plan: async (input: Extract<WorkspaceWrite,{action:'plan'}>) => {
+        plan: async (input: WorkspacePlanRequest) => {
             const data=decoded(workspaceTicketSchema,await request('write',workspaceWriteSchema.parse(input)));
-            if(data.plan.workspaceID!==input.workspaceID)throw Error('WORKSPACE_SCOPE_CHANGED');return data;
+            if(input.action==='task-discard-plan'){
+                const task=data.plan.task;
+                if(data.plan.purpose!=='discard'||!task||task.requestID!==input.task.requestID
+                    ||task.sessionID!==input.task.sessionID||task.queueID!==input.task.queueID) throw Error('WORKSPACE_SCOPE_CHANGED');
+            } else if(data.plan.workspaceID!==input.workspaceID||(data.plan.purpose==='discard')!==(input.action==='discard-plan')||data.plan.task)
+                throw Error('WORKSPACE_SCOPE_CHANGED');
+            return data;
         },
-        mutate: async (input: Exclude<WorkspaceWrite,{action:'plan'}>) => {
+        mutate: async (input: WorkspaceMutation) => {
             const data = decoded(workspaceMutationResultSchema,await request('write',workspaceWriteSchema.parse(input)));
             if (data.operationID !== input.operationID) throw Error('WORKSPACE_RESULT_UNKNOWN');
             return data;

@@ -3,7 +3,7 @@
 Happy 设置和 Dots 工作台有 **项目工作区** 入口。Dot 的原工作项也可以按同一个 send requestID 打开工作区。
 日常先看原 Dot 的「工作」列表：原工作项显示「待合并」「正在自动收尾」「需处理」或「已回收」。
 这些状态来自原回执，不在列表逐个扫描 Git。仅在需要处理时点开原工作项即可查看原因。
-“待合并 / 待处理”使用持久队列、Workspace Owner 记录和本机 Git 登记，每页最多核对 5 个工作区。
+“待合并 / 待处理”使用持久队列、Workspace Owner 记录和本机 Git 登记，每页最多核对 5 个工作区。支持新清单的客户端把目录和 Git 登记均缺失的历史放到“缺失记录”，单边缺失留待核对。
 即使关联执行会话已退出，列表仍能显示工作区及原任务或会话。每张卡分别标明目录、Git 登记、归属、脏状态与下一步。
 测试记录显示实际对应的提交和结果。选配远端可查询分支 SHA 和目标 SHA，无法读取远端或相关历史时显示未知。
 
@@ -61,6 +61,15 @@ Owner 启动时及每五分钟按原授权补查。仍在审阅、占用或恢�
 
 列表、详情与 Dot 原任务卡的「永久回收」使用同一个 Owner 回执，可从「回收记录」查看。来自聊天的 Owner MCP 工具使用同一后台检查。新请求获准后会永久删除任务专属检出和临时目录。任务历史、原回报和正常交付代码保留；旧回执仍可查看此前保留的文件。显式请求也会等待无占用、已合入或无改动，以及适用的业务验收。
 
+## 账号所有者主动删除
+
+项目策略同时允许 `allowApply` 和 `allowDiscard` 时，已纳管且现场可确认的专属工作区在项目列表和详情提供“删除工作区”。确认页列出项目、检出路径和实际本地任务分支。一次确认会丢弃当前检出、暂存与未提交内容、专属临时文件和该分支，原任务回报、原回执、主仓及远端分支保留。此入口适合用户明确选择放弃未合并实验的场景。
+
+Owner 复核本机账号权限、确认票据和同一对象，检查任务/恢复引用、进程、挂载及在途处置。旧归档已进入待处理且没有归档步骤在途时，可以对同一工作区单独确认删除。执行中断后通过原操作编号续查或重试。检出、临时目录、Git 登记和该本地分支均核对消失后才记为永久删除。
+
+失败任务详情中的「移出待办并删除工作区」会先核对该 Dot 的原派发回执，再由 Owner 按执行会话、原请求和队列编号查找唯一专属工作区。此入口使用同一项目删除策略。Owner 回读确认四项实际消失后，才提交原任务的待办显示处置。释放后移出失败可以单独补办。历史中的恢复待办仅恢复显示。
+
+
 ## 授权与责任
 
 `WorkspaceLifecycle`与Worker `TaskQueue`仍是唯一成果/目录权威。新增本机owner管理API，浏览器不拼shell或调用CLI。
@@ -72,12 +81,12 @@ Owner 启动时及每五分钟按原授权补查。仍在审阅、占用或恢�
 检查通过固定可信子进程执行，最多2个；每页5项，不在HTTP请求主线程同步扫描Git/proc。
 账号Bearer仅用于服务器内存、固定后台进程的私有IPC及Control的最终核验，不写入状态、日志、argv/env或交给模型。
 写操作在起始和最后检查前复核Control授权；网络检查之后再复核文件/占用、本地注册/policy和原计划期限。
-TaskQueue retiring fence阻止新的合法派发，普通非force Git删除拒绝发生变化的目录。永久回收只删除经过绑定和精确 SHA 核验的任务分支；旧手动回收保留已有的恢复引用。
+TaskQueue 的 retiring 标记阻止新的派发，保留性回收使用 Git 的非强制删除。永久回收只删除经过绑定和精确 SHA 核验的任务分支；旧手动回收保留已有的恢复引用。
 
 计划ticket和owner操作意图是有界UI协议元数据；实际处置、回收与重建证据仍存于既有lifecycle。
 相同操作编号/参数幂等，不同参数冲突；旧未知操作的重试被拒绝不能结清原操作。已提交后撤权导致回执被隐藏，
 API明确返回dispatch=unknown，页面保留原编号。正常前置拒绝才会标not_started，允许重新检查。
-策略、HEAD、revision、任务/会话/恢复引用、dirty/ignored、保留ref、进程/挂载、计划期限均不能由前端确认绕过。
+策略、HEAD、revision、任务/会话/恢复引用、进程/挂载及计划期限由 Owner 复核。保留性回收还校验脏文件、忽略文件策略和保留 ref。
 
 ## 本地服务接入
 
@@ -85,7 +94,7 @@ API明确返回dispatch=unknown，页面保留原编号。正常前置拒绝才�
 在同一台机器的 Happy daemon 服务配置 `HAPPY_WORKSPACE_OWNER_RPC_URL`（Owner 的 HTTP 回环监听地址）和 `HAPPY_WORKSPACE_OWNER_RPC_ORIGIN`（Owner 已允许的本机 Web origin）。仅在两者有效时登记 `workspace-owner-v1`。App 无需输入宿主地址。
 daemon 只接收既有 Owner 路径与协议，使用它当前 Relay 账号的凭据调用本地服务。Owner 继续核验账号、机器、项目、策略与每次操作。换账号或机器后重新读取清单；手机端的长操作超过 Relay 等待窗口时可能显示结果未知，可通过原工作区与回执续查。
 管理服务的私有配置包括已核验worker配置、批准的policy文件、机器项目显示名、精确Origin、loopback监听与独立协议元数据目录。
-policy每次请求重新读取；allowApply由原策略控制，不改allowArchive/allowDiscard，不启用定时GC。
+每次请求重新读取项目策略。归档、主动永久删除分别按对应策略授权，主动删除只接受界面单项确认。
 服务入口为 `happy-agent/bin/happy-workspace-owner.mjs --config <private config>`，它是运维入口，用户正常流程无需终端。
 该服务复用兼容队列读写格式。新工作区的独立创建身份记录由 Worker 写入。Control 无法确认项目、或写操作无法验明 Worker 授权时，显示错误并保留目录。
 
@@ -105,6 +114,8 @@ policy每次请求重新读取；allowApply由原策略控制，不改allowArchi
 与真实账号/业务模型验收分开。临时夹具仅监听20082，截图不包含真实机器目录或用户内容。
 设置 `HAPPY_WORKSPACE_FIXTURE_ROOT` 与 `HAPPY_WORKSPACE_FIXTURE_SOCKET` 可通过仅指向该夹具的独立 socket 验证真实进程核验。夹具根为新建的 `/tmp/happy-owner-ui-*`，单元的工作区根对应夹具内的 `fixture-machine`。
 
+设置 `HAPPY_WORKSPACE_DISCARD_FIXTURE=1` 测试桌面、390px 单项删除和响应丢失后的回执查询。已有隔离 Chromium 时，可用 `HAPPY_WORKSPACE_CDP` 连接该浏览器。
+
 设置 `HAPPY_WORKSPACE_RESTART_FIXTURE=1` 测试恢复列表。专用浏览器入口、Owner 服务进程和 SQLite 之外的队列文件都在隔离目录中，远端为本地 bare Git。脚本强制重启 Owner，验证未提交、已推、已合入待收尾、目录和归属缺失，再执行一次实际自测、推送、合入、归档释放和回执丢失后的读取。
 
 ### 通过 Agent 盘点和安全回收，不打开 UI
@@ -117,7 +128,7 @@ MCP 不需要浏览器 Origin；如果客户端发送 Origin，仍必须在 Owne
 不要把此 Owner 端口公开到网络。
 
 - `happy_workspaces(machineID, projectID)`：按项目盘点，每页最多 5 项，
-  用 `after=next` 继续；可设 `view=released` 查历史，或传 `workspaceID` 追踪单项。
+  用 `after=next` 继续；可设 `view=released` 查已回收回执，或设 `view=missing` 查目录及 Git 登记均缺失的历史。传 `workspaceID` 追踪单项。
 - `happy_reclaim_workspace(machineID, projectID, workspaceID)`：提交原工作区回收请求。新工作区永久清除专属检出及临时文件，使用同一回收操作 ID。Owner 后台实际执行时会重新检查，
   只有无未提交改动、没改过或已确认合入、且没有未决任务或进程占用才会回收。
   已收到 `waiting` 只代表受理；通过 `happy_workspaces` 读同一 `reclaimRequest.operationID`，

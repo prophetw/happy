@@ -31,6 +31,17 @@ export function saveReclaimRequest(directory:string,request:ReclaimRequest,autom
     history.set(entry.workspaceID,entry);
     if (requestSchema.parse(history.get(entry.workspaceID)).progress.state==='released') pending.delete(entry.workspaceID);
 }
+/** Keep the original blocked receipt without leaving a background job due. */
+export function retainReclaimRequestsAfterDiscard(directory:string,workspaceID:string) {
+    for(const automatic of [false,true]) {
+        const pending=store(directory,false,false,automatic),raw=pending?.get(workspaceID);
+        if(!raw) continue;
+        const request=requestSchema.parse(raw);
+        if(request.progress.state!=='attention') continue;
+        store(directory,true,true,automatic)!.set(workspaceID,request);
+        pending!.delete(workspaceID);
+    }
+}
 function wakeStore(directory:string,create=false) {
     const path=join(directory,'workspace-closeout-wake');
     return create || existsSync(path) ? new MetadataStore(path,8192,create) : undefined;

@@ -8,7 +8,7 @@ import { userInfo } from 'node:os';
 import { setTimeout } from 'node:timers';
 import { z, ZodError } from 'zod';
 import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspacePlanSchema,
-    workspaceReadSchema, workspaceResultSchema, workspaceWriteSchema, workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceDeliveryRequestSchema, workspaceDeliveryReceiptSchema, workspaceOperationSchema, type WorkspaceWrite } from '@slopus/happy-wire';
+    workspaceReadSchema, workspaceResultSchema, workspaceWriteSchema, workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceDeliveryRequestSchema, workspaceDeliveryReceiptSchema, workspaceOperationSchema, type WorkspaceMutation } from '@slopus/happy-wire';
 import { happyOwnerVerifier, canonicalBody } from '../rest/auth';
 import { MetadataStore } from '../rest/store';
 import { ApiError } from '../rest/schema';
@@ -21,7 +21,7 @@ import { dueReclaimProjects } from '../rest/workspaceReclaimState';
 
 type JobReply = { ok: true; data: unknown } | { ok: false; error: { code: string } };
 export type WorkspaceOwnerRunner = (ownerID: string, request: unknown, plan?: unknown, authorization?:string) => Promise<JobReply>;
-type Intent = { ownerID: string; fingerprint: string; request: Exclude<WorkspaceWrite,{action:'plan'}>;
+type Intent = { ownerID: string; fingerprint: string; request: WorkspaceMutation;
     status: 'pending'|'unknown'|'settled'; receipt?: z.infer<typeof workspaceOperationSchema>; error?: string; plan?: z.infer<typeof workspacePlanSchema> };
 const base = '/api/workspace-owner/v1';
 const mcpPath = base + '/mcp';
@@ -29,8 +29,12 @@ const beforeEffect = new Set(['WORKSPACE_MANAGER_BUSY','WORKSPACE_SCOPE_DENIED',
     'WORKSPACE_PERMANENT_RECLAIM_REQUIRED','WORKSPACE_PLAN_INVALID','WORKSPACE_PLAN_EXPIRED_OR_BLOCKED','WORKSPACE_PLAN_CHANGED','WORKSPACE_REVISION_CHANGED','WORKSPACE_HEAD_CHANGED',
     'WORKSPACE_UNSAVED_ARTIFACTS','WORKSPACE_NOT_IN_MAIN','WORKSPACE_NOT_UNCHANGED','WORKSPACE_EQUIVALENCE_UNCONFIRMED',
     'WORKSPACE_AUTOMATIC_RETIREMENT_DISABLED','WORKSPACE_BUSINESS_ACCEPTANCE_REQUIRED','WORKSPACE_ARCHIVE_NOT_INDEPENDENT','WORKSPACE_RESULT_UNCONFIRMED','WORKSPACE_MAIN_REMOTE_DIVERGED','WORKSPACE_DISPOSITION_NOT_AUTHORIZED','WORKSPACE_OPERATION_LIMIT']);
+const discardBeforeEffect = new Set(['WORKSPACE_DISCARD_OPERATION_IN_PROGRESS','WORKSPACE_TASK_DISCARD_BINDING','WORKSPACE_PATH_CHANGED',
+    'WORKSPACE_REGISTRY_CHANGED','WORKSPACE_PROTECTED_DIRECTORY','WORKTREE_NOT_MANAGED','WORKTREE_PREPARATION_UNCONFIRMED','WORKSPACE_RECOVERY_UNCONFIRMED',
+    'queued_running_or_recovery_reference','activity_unconfirmed','activity_visibility_unconfirmed','session_mapping_unconfirmed',
+    'WORKSPACE_OWNER_UNCONFIRMED','WORKSPACE_OWNER_MISMATCH','WORKSPACE_TEMP_BINDING_CHANGED','UNSAFE_PRIVATE_DIRECTORY','process_visibility_unconfirmed','mount_reference','live_session_or_process','open_file_reference','process_entrypoint_reference']);
 const storedIntentSchema=z.object({ownerID:z.string(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
-    request:workspaceWriteSchema.refine(r=>r.action!=='plan'),status:z.enum(['pending','unknown','settled']),
+    request:workspaceWriteSchema.refine(r=>r.action!=='plan'&&r.action!=='discard-plan'&&r.action!=='task-discard-plan'),status:z.enum(['pending','unknown','settled']),
     receipt:workspaceOperationSchema.optional(),error:z.string().optional(),plan:workspacePlanSchema.optional()}).strict();
 const storedPlanSchema=z.object({ownerID:z.string(),machineID:z.string(),projectID:z.string(),workspaceID:z.string(),plan:workspacePlanSchema,expiresAt:z.number()}).strict();
 
@@ -171,7 +175,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         const list=workspaceScope.extend({
             workspaceID:workspaceRequestReclaimSchema.shape.workspaceID.optional(),
             after:workspaceRequestReclaimSchema.shape.workspaceID.optional(),
-            view:z.enum(['pending','released']).optional(),
+            view:z.enum(['pending','released','missing']).optional(),
         }).strict();
         const checked=async(readOnly:boolean,request:{machineID:string;projectID:string;action:string;[key:string]:unknown})=>{
             const check=async()=>scope(ownerID,request,new Set(await verifyControl(authorization,ownerID,readOnly)));
@@ -192,7 +196,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             return {content:[{type:'text',text:JSON.stringify(result)}],structuredContent:result,isError};
         };
         server.registerTool('happy_workspaces',{
-            description:'List managed workspaces and blockers for one machine and project. Use next as after to paginate, view released for history, or pass workspaceID to check the original reclaim receipt. Missing observations do not establish reclaim eligibility.',
+            description:'List managed workspaces and blockers for one machine and project. Use next as after to paginate, view released for confirmed releases, view missing for historical absences, or pass workspaceID to check the original reclaim receipt. Missing observations do not establish reclaim eligibility.',
             inputSchema:list,annotations:{readOnlyHint:true},
         },input=>tool(async()=>{
             const {machineID,projectID,workspaceID,after,view}=input;
@@ -201,7 +205,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
                 const data=await checked(true,{action:'detail',machineID,projectID,workspaceID,guidance:true,reclaim:true});
                 return workspaceDetailSchema.parse(data).item;
             }
-            const data=await checked(true,{action:'delivery-inventory',machineID,projectID,after,view,guidance:true,reclaim:true});
+            const data=await checked(true,{action:'delivery-inventory',machineID,projectID,after,view,guidance:true,reclaim:true,separateMissing:true});
             return workspaceListSchema.parse(data);
         }));
         server.registerTool('happy_reclaim_workspace',{
@@ -228,6 +232,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     app.post(`${base}/catalog`,async req => {
         const s = workspaceOwnerScope(options.configFile,owners.get(req)!);
         return ok(workspaceCatalogSchema.parse({ ownerID:owners.get(req)!, machineID:s.worker.registration.machineID,machineName:s.worker.registration.name,automaticGC:false,
+            ...((req.body as {ownerDiscard?:unknown}|undefined)?.ownerDiscard===true?{ownerDiscard:true,taskDiscard:true}:{}),
             projects:s.projects.filter(p=>allowedProjects.get(req)!.has(p.id)).map(p=>({id:p.id,name:p.name,allowApply:p.policy.allowApply,allowArchive:p.policy.allowArchive,allowDiscard:p.policy.allowDiscard})) }));
     });
     app.post(`${base}/read`,async req => {
@@ -264,12 +269,12 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     });
     app.post(`${base}/write`,async req => {
         const request=workspaceWriteSchema.parse(req.body),ownerID=owners.get(req)!;scope(ownerID,request,allowedProjects.get(req));
-        if(request.action==='plan') {
+        if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan') {
             plans.pruneExpired(now());
             if(plans.list('proof:').length>=100)throw new ApiError('WORKSPACE_PLAN_LIMIT',429);
             const plan=workspacePlanSchema.parse(await execute(ownerID,request,undefined,req.headers.authorization)),ticket=randomUUID();
             scope(ownerID,request,new Set(await verifyControl(req.headers.authorization,ownerID)));
-            plans.set(`proof:${ticket}`,{ownerID,machineID:request.machineID,projectID:request.projectID,workspaceID:request.workspaceID,plan,expiresAt:plan.expiresAt});
+            plans.set(`proof:${ticket}`,{ownerID,machineID:request.machineID,projectID:request.projectID,workspaceID:plan.workspaceID,plan,expiresAt:plan.expiresAt});
             return ok({ticket,plan});
         }
         const key=`operation:${ownerID}:${request.operationID}`,fp=hash(canonicalBody(request));
@@ -279,24 +284,33 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
         if(intent?.status==='settled')return ok({operationID:request.operationID,status:intent.status,receipt:intent.receipt,error:intent.error});
         if(active.has(key))return active.get(key);
         let plan: unknown;
-        if(request.action==='apply') {
+        if(request.action==='apply'||request.action==='discard') {
             const raw=plans.get<unknown>(`proof:${request.ticket}`),saved=raw?storedPlanSchema.parse(raw):null;
             if(saved && (saved.ownerID!==ownerID||saved.machineID!==request.machineID||saved.projectID!==request.projectID||saved.workspaceID!==request.workspaceID))throw new ApiError('WORKSPACE_PLAN_INVALID',409);
             plan=saved?.plan ?? intent?.plan;
-            if(!plan||workspacePlanSchema.parse(plan).id!==request.confirmedPlanID)throw new ApiError('WORKSPACE_PLAN_INVALID',409);
-            if(now()>workspacePlanSchema.parse(plan).expiresAt && !intent)throw new ApiError('WORKSPACE_PLAN_EXPIRED_OR_BLOCKED',409);
+            const proof=workspacePlanSchema.safeParse(plan);
+            if(!proof.success||proof.data.id!==request.confirmedPlanID || proof.data.workspaceID!==request.workspaceID
+                || (proof.data.purpose==='discard')!==(request.action==='discard'))throw new ApiError('WORKSPACE_PLAN_INVALID',409);
+            if((request.action==='discard'&&!proof.data.eligible || now()>proof.data.expiresAt) && !intent)throw new ApiError('WORKSPACE_PLAN_EXPIRED_OR_BLOCKED',409);
         }
         const previouslyUncertain=!!intent;
         if(!intent) {
             if(intents.list('operation:').length>=2000)throw new ApiError('WORKSPACE_OPERATION_LIMIT',409);
-            intent={ownerID,fingerprint:fp,request,status:'pending',...(request.action==='apply'?{plan:workspacePlanSchema.parse(plan)}:{})};
+            intent={ownerID,fingerprint:fp,request,status:'pending',...(plan?{plan:workspacePlanSchema.parse(plan)}:{})};
             if(!intents.claim(key,intent))throw new ApiError('WORKSPACE_OPERATION_CONFLICT',409);
         }
         admitted.add(req);
         const current=intent;
         const promise=(async()=>{
             try {current.receipt=workspaceOperationSchema.parse(await execute(ownerID,request,plan,req.headers.authorization));current.status=current.receipt.state==='applying'?'unknown':'settled';delete current.error;}
-            catch(error) {current.status=!previouslyUncertain&&error instanceof ApiError&&beforeEffect.has(error.code)?'settled':'unknown';current.error=error instanceof ApiError?error.code:'WORKSPACE_RESULT_UNKNOWN';}
+            catch(error) {
+                const code=error instanceof ApiError?error.code:'WORKSPACE_RESULT_UNKNOWN';
+                const rejected=beforeEffect.has(code)||request.action==='discard'&&discardBeforeEffect.has(code);
+                // A discard can report expiry only before it has written any lifecycle intent.
+                const expiredWithoutIntent=request.action==='discard'&&code==='WORKSPACE_PLAN_EXPIRED_OR_BLOCKED';
+                current.status=expiredWithoutIntent||(!previouslyUncertain&&rejected)?'settled':'unknown';
+                current.error=code;
+            }
             intents.set(key,current);
             // Revocation/account/project changes while a job ran do not return content.
             scope(ownerID,request,new Set(await verifyControl(req.headers.authorization,ownerID)));

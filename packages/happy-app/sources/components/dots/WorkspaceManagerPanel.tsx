@@ -4,13 +4,13 @@ import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { t } from '@/text';
-import type { WorkspaceCatalog, WorkspaceDetail, WorkspaceDelivery, WorkspaceDeliveryRequest, WorkspaceItem, WorkspaceTicket, WorkspaceWrite, WorkspaceMutationResult } from '@slopus/happy-wire';
+import type { WorkspaceCatalog, WorkspaceDetail, WorkspaceDelivery, WorkspaceDeliveryRequest, WorkspaceItem, WorkspaceTicket, WorkspaceMutation, WorkspaceMutationResult } from '@slopus/happy-wire';
 import { workspaceWriteSchema, workspaceMutationResultSchema } from '@slopus/happy-wire';
 import type { WorkspaceManagerClient } from '@/sync/workspaceManagement';
 import { WorkspaceManagerError } from '@/sync/workspaceManagement';
 
-type Mutation = Exclude<WorkspaceWrite,{action:'plan'}>;
-type Pending = { request: Mutation; result?: WorkspaceMutationResult };
+type WorkspaceView = 'pending'|'released'|'missing';
+type Pending = { request: WorkspaceMutation; result?: WorkspaceMutationResult };
 import { WorkspaceReclaimNotice, workspaceReason, workspaceReclaimStatus } from './WorkspaceReclaimNotice';
 const reclaimPrefix = 'automatic_reclaim:';
 const automaticReclaim = workspaceReclaimStatus;
@@ -18,6 +18,7 @@ const reason = workspaceReason;
 function status(item: WorkspaceItem) {
     const delivery=item.delivery;
     if (item.state==='retired' || item.lastOperation?.state==='removed') return t('workspaces.reclaimReleased');
+    if (delivery?.directory==='missing' && delivery.registration==='missing') return t('workspaces.missingStatus');
     if (delivery) return t(`workspaces.deliveryState.${delivery.state}`);
     if (item.plan?.eligible && item.plan.expiresAt > Date.now()) return t('workspaces.ready');
     if (item.reasons.includes('staged_unstaged_or_untracked') || item.reasons.includes('ignored_artifacts')) return t('workspaces.dirty');
@@ -35,9 +36,11 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
     const [catalog,setCatalog] = React.useState<WorkspaceCatalog|null>(null), [projectID,setProjectID] = React.useState('');
     const [renderScope,setRenderScope] = React.useState({client,contextKey});
     const [items,setItems] = React.useState<WorkspaceItem[]>([]), [total,setTotal] = React.useState(0), [next,setNext] = React.useState<string|null>(null);
-    const [operationBusy,setBusy] = React.useState(false), [catalogLoading,setCatalogLoading] = React.useState(true), [error,setError] = React.useState<string|null>(null), [records,setRecords] = React.useState(false);
+    const [operationBusy,setBusy] = React.useState(false), [catalogLoading,setCatalogLoading] = React.useState(true), [error,setError] = React.useState<string|null>(null), [view,setView] = React.useState<WorkspaceView>('pending');
+    const records=view==='released';
     const busy=operationBusy||catalogLoading;
     const [detail,setDetail] = React.useState<WorkspaceDetail|null>(null), [selected,setSelected] = React.useState<WorkspaceItem|null>(null), [ticket,setTicket] = React.useState<WorkspaceTicket|null>(null);
+    const [discard,setDiscard] = React.useState<{item:WorkspaceItem; ticket:WorkspaceTicket}|null>(null);
     const [agreed,setAgreed] = React.useState(false), [pending,setPending] = React.useState<Pending|null>(null);
     const [checkedAfterOperation,setCheckedAfterOperation] = React.useState<string>();
     const [pendingRestored,setPendingRestored] = React.useState(false);
@@ -61,20 +64,21 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         if (initialProjectID && !next) setError('WORKSPACE_PROJECT_UNAVAILABLE');
     };
     React.useEffect(() => { scroll.current?.scrollTo({ y: 0, animated: false }); }, [selected?.id]);
+    React.useEffect(() => { if(discard) scroll.current?.scrollTo({y:0,animated:false}); }, [discard]);
     React.useEffect(() => { mounted.current=true; return()=>{mounted.current=false;epoch.current++;}; },[]);
     React.useEffect(() => { const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer); },[]);
     React.useEffect(() => {
         epoch.current++;const attempt=++catalogAttempt.current;const validCatalog=()=>mounted.current&&catalogAttempt.current===attempt&&current();
-        locked.current=false;setBusy(false);setCatalogLoading(true);setError(null);setCatalog(null);setProjectID('');setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setItems([]);setPending(null);pendingRef.current=null;
-        setRenderScope({client,contextKey});setAcceptance(null);
+        locked.current=false;setBusy(false);setCatalogLoading(true);setError(null);setCatalog(null);setProjectID('');setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setItems([]);setPending(null);pendingRef.current=null;
+        setRenderScope({client,contextKey});setAcceptance(null);setView('pending');
         void client.catalog().then(value=>{if(validCatalog())displayCatalog(value);})
             .catch(e=>{if(validCatalog())setError(e instanceof Error?e.message:'WORKSPACE_MANAGER_UNAVAILABLE');})
             .finally(()=>{if(validCatalog())setCatalogLoading(false);});
         return()=>{epoch.current++;catalogAttempt.current++;};
     },[client,contextKey,initialProjectID]);
-    const load = async (after?: string, readRecords = records) => {
+    const load = async (after?: string, readView = view) => {
         if(!scope||locked.current||!current())return;
-        const version=epoch.current;locked.current=true;setBusy(true);setError(null);setTicket(null);setAgreed(false);
+        const version=epoch.current;locked.current=true;setBusy(true);setError(null);setTicket(null);setDiscard(null);setAgreed(false);
         try {
             const authority=await client.catalog();
             if(!valid(version))return;
@@ -83,12 +87,14 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                 setItems([]);setSelected(null);setDeliveryApproval(null);setDetail(null);setProjectID('');
                 setError('WORKSPACE_PROJECT_UNAVAILABLE');return;
             }
-            const input={action:'delivery-inventory' as const,...scope,guidance:true,reclaim:true as const,
+            const input={action:'delivery-inventory' as const,...scope,guidance:true,reclaim:true as const,separateMissing:authority.ownerDiscard,
                 requestID:focused&&projectID===initialProjectID?originalRequestID:undefined,limit:5,...(after?{after}:{})};
-            let page=await client.inventory({...input,view:readRecords?'released':'pending'});
-            if(input.requestID && !after && !readRecords && !page.total && valid(version)) {
-                const history=await client.inventory({...input,view:'released'});
-                if(history.total&&valid(version)){page=history;setRecords(true);}
+            let page=await client.inventory({...input,view:readView});
+            if(input.requestID && !after && readView==='pending' && !page.total && valid(version)) {
+                for(const historyView of authority.ownerDiscard?['released','missing'] as const:['released'] as const) {
+                    const history=await client.inventory({...input,view:historyView});
+                    if(history.total&&valid(version)){page=history;setView(historyView);break;}
+                }
             }
             if(valid(version)){setItems(old=>[...new Map([...(after?old:[]),...page.items].map(item=>[item.id,item])).values()]);setTotal(page.total);setNext(page.next);}}
         catch(e){if(valid(version))setError(e instanceof Error?e.message:'WORKSPACE_MANAGER_UNAVAILABLE');}
@@ -96,12 +102,12 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
     };
     React.useEffect(()=>{
         if(!cacheKey||renderScope.client!==client||renderScope.contextKey!==contextKey)return;
-        const version=++epoch.current;locked.current=false;pendingRef.current=null;setPendingRestored(false);setPending(null);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setReview(null);setAgreed(false);setItems([]);setNext(null);
+        const version=++epoch.current;locked.current=false;pendingRef.current=null;setPendingRestored(false);setPending(null);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setReview(null);setAgreed(false);setItems([]);setNext(null);
         void AsyncStorage.getItem(cacheKey).then(raw=>{
             if(!raw||!valid(version))return;
             const parsed=JSON.parse(raw) as Pending;
             const request=workspaceWriteSchema.parse(parsed.request);
-            if(request.action==='plan'||request.projectID!==projectID||request.machineID!==catalog!.machineID)return;
+            if(request.action==='plan'||request.action==='discard-plan'||request.action==='task-discard-plan'||request.projectID!==projectID||request.machineID!==catalog!.machineID)return;
             const result=parsed.result?workspaceMutationResultSchema.parse(parsed.result):undefined;
             if(result&&result.operationID!==request.operationID)throw Error('WORKSPACE_RESULT_UNKNOWN');
             const restored={request,...(result?{result}:{})};pendingRef.current=restored;setPending(restored);
@@ -141,7 +147,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         });
     };
     React.useEffect(()=>{
-        if(!scope||busy||delivering||records||selected) return;
+        if(!scope||busy||delivering||view!=='pending'||selected||discard) return;
         const item=items.find(row=>row.delivery?.receipt
             && (!row.delivery.receipt.blocker||['WORKSPACE_DELIVERY_PR_CI_WAIT','WORKSPACE_DELIVERY_PR_APPROVAL','WORKSPACE_DELIVERY_PR_NOT_READY'].includes(row.delivery.receipt.blocker))
             && row.delivery.receipt.phase!=='released' && !resumed.current.has(row.delivery.receipt.operationID));
@@ -149,11 +155,11 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         if(!item||!receipt) return;
         resumed.current.add(receipt.operationID);
         updateDelivery({action:'resume-delivery',...scope,workspaceID:item.id,operationID:receipt.operationID});
-    },[items, busy, delivering, cacheKey, records, selected]);
+    },[items, busy, delivering, cacheKey, view, selected, discard]);
     const inspect = (item:WorkspaceItem) => {
         if(item.state==='unclaimed'||item.state==='mapping-missing') { setSelected(item);return; }
         if(scope)void action(()=>client.detail({action:'detail',...scope,guidance:true,reclaim:true as const,workspaceID:item.id}),value=>{
-            setSelected(item);setDetail(value);setTicket(null);setAgreed(false);setReview(null);
+            setSelected(item);setDetail(value);setTicket(null);setDiscard(null);setAgreed(false);setReview(null);
         });
     };
     const recheck = (item:WorkspaceItem) => {
@@ -165,7 +171,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             setItems(old=>old.map(update));
             setSelected(old=>old&&update(old));
             setDetail(old=>old?.item.id===item.id?currentDetail:old);
-            setTicket(null);setAgreed(false);setReview(null);
+            setTicket(null);setDiscard(null);setAgreed(false);setReview(null);
             setCheckedAfterOperation(pendingRef.current?.request.operationID);
         });
     };
@@ -183,7 +189,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             setItems(old=>old.map(update));
             setSelected(old=>old&&update(old));
             setDetail(old=>old?.item.id===item.id?{...old,item:update(old.item)}:old);
-            setTicket(null);setAgreed(false);setReview(null);
+            setTicket(null);setDiscard(null);setAgreed(false);setReview(null);
         });
     };
     const runningRequest=(detail?.item?[detail.item]:items).find(item=>item.reclaimRequest
@@ -193,17 +199,22 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         const timer=setTimeout(()=>recheck(runningRequest),25_000);
         return ()=>clearTimeout(timer);
     },[runningRequest,busy,cacheKey]);
-    const write = async (request:Mutation, retry=false) => {
+    const write = async (request:WorkspaceMutation, retry=false) => {
         if(!scope||!pendingRestored||locked.current||!current()||(!retry&&pendingRef.current&&pendingRef.current.result?.status!=='settled'))return;
         const version=epoch.current,key=cacheKey;locked.current=true;setBusy(true);setError(null);
-        const state:Pending={request};pendingRef.current=state;setPending(state);setReview(null);setAcceptance(null);setTicket(null);setAgreed(false);
+        const state:Pending={request};pendingRef.current=state;setPending(state);setReview(null);setAcceptance(null);setTicket(null);setDiscard(null);setAgreed(false);
         let known:WorkspaceMutationResult|undefined;
         try {
             await AsyncStorage.setItem(key,JSON.stringify(state)); // Persist identity before any write request.
             const result=await client.mutate(request);known=result;const value={request,result};
             await AsyncStorage.setItem(key,JSON.stringify(value));
-            if(valid(version)){pendingRef.current=value;setPending(value);if(result.error && result.receipt?.state!=='removed')setError(result.error);
-                if(result.receipt&&detail?.item.id===request.workspaceID)void client.detail({action:'detail',...scope,guidance:true,reclaim:true as const,workspaceID:request.workspaceID})
+            if(valid(version)){pendingRef.current=value;setPending(value);
+                if(request.action==='discard'&&result.receipt?.state==='removed'){
+                    setDetail(null);setSelected(null);setItems(rows=>rows.filter(row=>row.id!==request.workspaceID));
+                    if(items.some(row=>row.id===request.workspaceID)) setTotal(value=>Math.max(0,value-1));
+                }
+                if(result.error && result.receipt?.state!=='removed')setError(result.error);
+                if((request.action!=='discard'||result.receipt?.state!=='removed')&&result.receipt&&detail?.item.id===request.workspaceID)void client.detail({action:'detail',...scope,guidance:true,reclaim:true as const,workspaceID:request.workspaceID})
                     .then(v=>{if(valid(version))setDetail(v);}).catch(()=>{if(valid(version))setError('WORKSPACE_MANAGER_UNAVAILABLE');});}
         } catch(e) {
             const rejected=!retry&&e instanceof WorkspaceManagerError&&e.rejected;
@@ -218,8 +229,28 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         void action(()=>client.result({action:'result',...scope,workspaceID:p.request.workspaceID,operationID:p.request.operationID}),value=>{
             if(!('operationID' in value))return;
             const state={request:p.request,result:value};pendingRef.current=state;setPending(state);void AsyncStorage.setItem(cacheKey,JSON.stringify(state));
+            if(p.request.action==='discard'&&value.receipt?.state==='removed'&&view==='pending'){
+                setDetail(null);setSelected(null);
+                if(items.some(row=>row.id===p.request.workspaceID)) {
+                    setItems(rows=>rows.filter(row=>row.id!==p.request.workspaceID));
+                    setTotal(count=>Math.max(0,count-1));
+                }
+            }
             if(value.error&&value.receipt?.state!=='removed')setError(value.error);
         });
+    };
+    const canDiscard=(item:WorkspaceItem)=>catalog?.ownerDiscard && project?.allowApply && project.allowDiscard
+        && item.managed && item.state!=='retired' && item.state!=='retiring' && item.projectID===projectID
+        && item.delivery?.directory==='present' && item.delivery.registration==='registered';
+    const startDiscard=(item:WorkspaceItem)=>{
+        if(!scope||!canDiscard(item)) return;
+        void action(()=>client.plan({action:'discard-plan',...scope,workspaceID:item.id}),ticket=>{
+            setTicket(null);setDiscard({item,ticket});
+        });
+    };
+    const switchView=(nextView:WorkspaceView)=>{
+        setView(nextView);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);
+        void load(undefined,nextView);
     };
     const createPlan = () => {if(scope&&detail)void action(()=>client.plan({action:'plan',...scope,workspaceID:detail.item.id}),value=>{setTicket(value);setAgreed(false);});};
     const reviewResult = () => {
@@ -257,7 +288,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
     const actionError = (item:WorkspaceItem) => pending?.request.workspaceID===item.id && pending.request.action==='apply'
         && pending.result?.status==='settled' && receipt?.state!=='removed'
         && checkedAfterOperation!==pending.request.operationID ? pending.result.error ?? receipt?.reason : undefined;
-    const shownDetail=detail ? {...detail.item,plan:detail.plan} : undefined;
+    const shownDetail=detail ? {...detail.item,plan:detail.plan,delivery:selected?.delivery} : undefined;
     const visible=records?items.filter(item=>item.delivery?.state==='released'||!item.delivery
         &&(item.state==='retired'||['removed','failed','applying'].includes(item.lastOperation?.state??''))):items;
     if(renderScope.client!==client||renderScope.contextKey!==contextKey||!current())return <View style={{padding:18,gap:12}}><Text style={muted}>{t('workspaces.loading')}</Text>{button(t('workspaces.close'),onClose,false)}</View>;
@@ -266,19 +297,37 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
             <View style={{...row,justifyContent:'space-between'}}><View style={{flex:1,minWidth:160}}><Text accessibilityRole="header" style={{...text,fontSize:26,fontWeight:'600'}}>{t('workspaces.title')}</Text><Text style={muted}>{t('workspaces.subtitle')}</Text></View>{button(t('workspaces.close'),onClose,false)}</View>
             {machinePicker}
             {catalog&&<><Text style={muted}>{t('workspaces.machine')} · {catalog.machineName} · {catalog.machineID}</Text>
-                <View style={row}>{catalog.projects.map(p=><View key={p.id}>{button(p.name,()=>{if(p.id!==projectID){epoch.current++;setFocused(false);setPendingRestored(false);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setReview(null);setItems([]);setPending(null);pendingRef.current=null;setProjectID(p.id);}},busy)}</View>)}</View>
-                <Text style={muted}>{project?`${project.name} · ${project.allowApply?t('workspaces.reclaimProject'):t('workspaces.disabled')}`:t('workspaces.noProjects')}</Text></>}
-            <View style={row}>{button(t('workspaces.listing'),()=>{setRecords(false);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);void load(undefined,false);},busy)}{button(t('workspaces.records'),()=>{setRecords(true);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);void load(undefined,true);},busy)}
+                <View style={row}>{catalog.projects.map(p=><View key={p.id}>{button(p.name,()=>{if(p.id!==projectID){epoch.current++;setFocused(false);setPendingRestored(false);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setReview(null);setItems([]);setPending(null);pendingRef.current=null;setView('pending');setProjectID(p.id);}},busy)}</View>)}</View>
+                <Text style={muted}>{project?`${project.name} · ${project.allowApply?t('workspaces.reclaimProject'):t('workspaces.disabled')}`:t('workspaces.noProjects')}</Text>
+                {project&&catalog.ownerDiscard&&(!project.allowApply||!project.allowDiscard)&&<Text style={muted}>{t('workspaces.discardDisabled')}</Text>}</>}
+            <View style={row}>{button(t('workspaces.listing'),()=>switchView('pending'),busy)}{button(t('workspaces.records'),()=>switchView('released'),busy)}
+                {catalog?.ownerDiscard&&button(t('workspaces.missingRecords'),()=>switchView('missing'),busy)}
                 {focused&&button(t('workspaces.showAll'),()=>setFocused(false),busy)}
-                {button(t('workspaces.refresh'),()=>{setSelected(null);setDeliveryApproval(null);setDetail(null);if(scope)void load();else void action(()=>client.catalog(),displayCatalog);},busy)}</View>
+                {button(t('workspaces.refresh'),()=>{setSelected(null);setDeliveryApproval(null);setDetail(null);setDiscard(null);if(scope)void load();else void action(()=>client.catalog(),displayCatalog);},busy)}</View>
             {busy&&<View accessibilityLiveRegion="polite" style={row}><ActivityIndicator/><Text style={muted}>{detail?t('workspaces.loadingDetail'):t('workspaces.loading')}</Text></View>}
             {delivering&&<Text accessibilityLiveRegion="polite" style={muted}>{t('workspaces.deliveryRunning')}</Text>}
-            {error&&receipt?.state!=='removed'&&<Text accessibilityRole="alert" style={{...text,color:'#a34036'}}>{reason(error)}</Text>}
+            {error&&<Text accessibilityRole="alert" style={{...text,color:'#a34036'}}>{reason(error)}</Text>}
+            {discard&&<View testID="workspace-discard-confirmation" style={{...card,borderColor:'#bc8265'}}>
+                <Text accessibilityRole="header" style={{...text,fontSize:18,fontWeight:'600'}}>{t('workspaces.discardTitle')}</Text>
+                <Text style={text}>{project?.name}</Text>
+                <Text selectable style={muted}>{discard.item.directory}</Text>
+                {discard.ticket.plan.branch&&<Text selectable style={muted}>{t('workspaces.branch')} · {discard.ticket.plan.branch}</Text>}
+                {discard.ticket.plan.eligible?<Text style={text}>{t('workspaces.discardEffects')}</Text>:reasons(discard.ticket.plan.reasons)}
+                {clock>=discard.ticket.plan.expiresAt&&<Text accessibilityRole="alert" style={text}>{t('workspaces.expired')}</Text>}
+                <View style={row}>
+                    {discard.ticket.plan.eligible&&button(t('workspaces.confirmDiscard'),()=>{
+                        const {item,ticket}=discard;
+                        if(scope&&canDiscard(item)&&ticket.plan.workspaceID===item.id&&ticket.plan.purpose==='discard'&&ticket.plan.expiresAt>Date.now())
+                            void write({action:'discard',...scope,workspaceID:item.id,operationID:randomUUID(),ticket:ticket.ticket,confirmedPlanID:ticket.plan.id});
+                    },busy||unsettled||clock>=discard.ticket.plan.expiresAt,true)}
+                    {button(t('workspaces.cancel'),()=>setDiscard(null),busy)}
+                </View>
+            </View>}
             {pending&&<View style={card}><Text style={{...text,fontWeight:'600'}}>{t('workspaces.receipt')}</Text><Text selectable style={muted}>{t('workspaces.operation')} · {pending.request.operationID}</Text>
-                <Text accessibilityLiveRegion="polite" style={text}>{pending.result?.status==='settled'?(receipt?.state==='removed'?t('workspaces.removed'):receipt?.state==='resolved'?t('workspaces.resolved'):receipt?.state==='adopted'?t('workspaces.adopted'):t('workspaces.failed'))
+                <Text accessibilityLiveRegion="polite" style={text}>{pending.result?.status==='settled'?(receipt?.state==='removed'?t(pending.request.action==='discard'?'workspaces.discarded':'workspaces.removed'):receipt?.state==='resolved'?t('workspaces.resolved'):receipt?.state==='adopted'?t('workspaces.adopted'):t('workspaces.failed'))
                     :pending.result?.status==='unknown'?t('workspaces.unknownRequest'):t('workspaces.pendingRequest')}</Text>
                 {receipt?.reason&&reasons(receipt.reason.split(','))}
-                {receipt?.retainedRef&&<Text selectable style={muted}>{t('workspaces.retained')} · {receipt.retainedRef}</Text>}
+                {!!receipt?.retainedRef&&<Text selectable style={muted}>{t('workspaces.retained')} · {receipt.retainedRef}</Text>}
                 <View style={row}>{button(t('workspaces.query'),query,busy)}{unsettled&&button(t('workspaces.retry'),()=>{void write(pending.request,true);},busy)}</View>
             </View>}
             {(selected?.state==='unclaimed'||selected?.state==='mapping-missing')?<View style={card}>
@@ -287,7 +336,10 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                 {selected.delivery&&deliveryEvidence(selected.delivery,true)}
                 {selected.tasks.map(task=><View key={task.id}><Text selectable style={muted}>{t('workspaces.request')} · {task.requestID}</Text>
                     {openSession&&button(t('workspaces.openSession'),()=>openSession(task.sessionID),busy)}</View>)}
-            </View>:detail?<View style={{gap:14}}>{button(t('workspaces.back'),()=>{setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setReview(null);void load();},busy)}
+            </View>:detail?<View style={{gap:14}}><View style={row}>
+                {button(t('workspaces.back'),()=>{setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setReview(null);void load();},busy)}
+                {shownDetail&&canDiscard(shownDetail)&&button(t('workspaces.discard'),()=>startDiscard(shownDetail),busy||unsettled,true)}
+                </View>
                 <WorkspaceReclaimNotice item={shownDetail!} expanded error={actionError(detail.item)} busy={busy}
                     recheck={()=>recheck(detail.item)} reclaim={detail.item.canRequestReclaim?()=>requestReclaim(detail.item):undefined} openSession={openSession}/>
                 <View style={card}><Text style={{...text,fontWeight:'600'}}>{automaticReclaim(detail.item)?.state!=='released'&&status({...detail.item,plan:detail.plan,delivery:selected?.delivery})}</Text><Text selectable style={text}>{detail.item.directory}</Text><Text selectable style={muted}>{t('workspaces.branch')} · {detail.item.branch??'—'}</Text>
@@ -349,17 +401,18 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                         error={actionError(detail.item)} busy={busy} recheck={()=>recheck(detail.item)}/>}
                     {clock>=ticket.plan.expiresAt?<Text accessibilityRole="alert" style={text}>{t('workspaces.expired')}</Text>:!ticket.plan.eligible?<Text style={text}>{t('workspaces.blocked')}</Text>:<Pressable accessibilityRole="checkbox" accessibilityLabel={t('workspaces.agree')} accessibilityState={{checked:agreed,disabled:busy}}
                         disabled={busy} onPress={()=>setAgreed(!agreed)} style={{minHeight:48,padding:12}}><Text style={text}>{agreed?'☑':'☐'} {t('workspaces.agree')}</Text></Pressable>}
-                    <View style={row}>{button(t('workspaces.apply'),()=>{if(scope&&agreed&&ticket.plan.eligible&&ticket.plan.expiresAt>Date.now()&&ticket.plan.workspaceID===detail.item.id)void write({action:'apply',...scope,workspaceID:detail.item.id,operationID:randomUUID(),ticket:ticket.ticket,confirmedPlanID:ticket.plan.id});},busy||unsettled||!agreed||!ticket.plan.eligible||clock>=ticket.plan.expiresAt,true)}{button(t('workspaces.cancel'),()=>{setTicket(null);setAgreed(false);},busy)}</View>
+                    <View style={row}>{button(t('workspaces.apply'),()=>{if(scope&&agreed&&ticket.plan.eligible&&ticket.plan.expiresAt>Date.now()&&ticket.plan.workspaceID===detail.item.id)void write({action:'apply',...scope,workspaceID:detail.item.id,operationID:randomUUID(),ticket:ticket.ticket,confirmedPlanID:ticket.plan.id});},busy||unsettled||!agreed||!ticket.plan.eligible||clock>=ticket.plan.expiresAt,true)}{button(t('workspaces.cancel'),()=>{setTicket(null);setDiscard(null);setAgreed(false);},busy)}</View>
                 </View>}
             </View>:<><Text style={muted}>{t('workspaces.total')} · {total}</Text>{visible.map(item=><View key={item.id} testID={`workspace-${item.id}`} style={card}>
-                <View style={{...row,justifyContent:'space-between'}}><Text style={{...text,fontWeight:'600'}}>{automaticReclaim(item)?.state!=='released'&&status(item)}</Text>{button(t('workspaces.inspect'),()=>inspect(item),busy)}</View>
+                <View style={{...row,justifyContent:'space-between'}}><Text style={{...text,fontWeight:'600'}}>{automaticReclaim(item)?.state!=='released'&&status(item)}</Text><View style={row}>{button(t('workspaces.inspect'),()=>inspect(item),busy)}
+                    {canDiscard(item)&&button(t('workspaces.discard'),()=>startDiscard(item),busy||unsettled,true)}</View></View>
                 <Text selectable style={text}>{item.directory}</Text><Text selectable style={muted}>{t('workspaces.branch')} · {item.branch??'—'} · {t('workspaces.task')} {item.taskCount}</Text>
                 <WorkspaceReclaimNotice item={item} error={actionError(item)} busy={busy}
                     open={()=>inspect(item)} reclaim={item.canRequestReclaim?()=>requestReclaim(item):undefined} recheck={item.state!=='unclaimed'&&item.state!=='mapping-missing'?()=>recheck(item):undefined}/>
                 {item.delivery&&deliveryEvidence(item.delivery,false,!!item.reclaimGuidance)}
 
                 <Text style={muted}>{t('workspaces.checked')} · {item.delivery||item.lastVerification?new Date(item.delivery?.observedAt??item.lastVerification!).toLocaleString():t('workspaces.never')}</Text>
-            </View>)}{!busy&&!visible.length&&<Text style={muted}>{t(records?'workspaces.noRecords':'workspaces.noItems')}</Text>}{next&&button(t('workspaces.loadMore'),()=>{void load(next);},busy)}</>}
+            </View>)}{!busy&&!visible.length&&<Text style={muted}>{t(records?'workspaces.noRecords':view==='missing'?'workspaces.noMissing':'workspaces.noItems')}</Text>}{next&&button(t('workspaces.loadMore'),()=>{void load(next);},busy)}</>}
         </ScrollView>
     </View>;
 }

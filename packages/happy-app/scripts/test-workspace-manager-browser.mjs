@@ -63,7 +63,9 @@ const start = async root => {
     return new Promise((resolve,reject)=>{child.once('message',resolve);child.once('exit',code=>reject(Error(`Fixture exited ${code}: ${log}`)));});
 };
 const ready=await start();
-const browser=await chromium.launch({headless:true,...(process.env.CHROME_EXECUTABLE?{executablePath:process.env.CHROME_EXECUTABLE}:{})}),evidence={isolated:true,root:ready.root,scenarios:[],consoleErrors:[],pageErrors:[],httpErrors:[],payloads:[]};
+const browser=process.env.HAPPY_WORKSPACE_CDP?await chromium.connectOverCDP(process.env.HAPPY_WORKSPACE_CDP):
+    await chromium.launch({headless:true,...(process.env.CHROME_EXECUTABLE?{executablePath:process.env.CHROME_EXECUTABLE}:{})});
+const evidence={isolated:true,root:ready.root,scenarios:[],consoleErrors:[],pageErrors:[],httpErrors:[],payloads:[]};
 const context=await browser.newContext({viewport:{width:1440,height:1000}});
 context.setDefaultTimeout(22_000);
 let page=await context.newPage();
@@ -86,7 +88,84 @@ const find=async name=>{const id=ready.workspaces[name].id,card=page.getByTestId
 const resolveNoChange=async()=>{await button('核验无代码改动').click();await button('确认核验并记录证据').click();await page.getByText('成果证据已记录',{exact:true}).waitFor();await button('生成回收计划').waitFor();};
 const finalize = process.env.HAPPY_WORKSPACE_FINALIZE_FIXTURE === '1';
 try {
-    if (process.env.HAPPY_WORKSPACE_ONE_CLICK_FIXTURE==='1') {
+    if (process.env.HAPPY_WORKSPACE_DISCARD_FIXTURE==='1') {
+        const git=(cwd,...args)=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:'pipe'}).trim();
+        const workspaceRow=name=>page.getByTestId(`workspace-${ready.workspaces[name].id}`);
+        const confirmation=page.getByTestId('workspace-discard-confirmation');
+        await open();
+        assert.equal(git(ready.repo,'merge-base','main',ready.discardHead),ready.originalMain);
+        assert.notEqual(ready.discardHead,ready.originalMain);
+        const occupied=workspaceRow('live');
+        await occupied.getByRole('button',{name:'删除工作区',exact:true}).click();
+        await confirmation.getByText('检测到工作区仍被占用',{exact:false}).waitFor();
+        assert.equal(await confirmation.getByRole('button',{name:'确认永久删除'}).count(),0);
+        await confirmation.getByRole('button',{name:'取消',exact:true}).click();
+        assert.ok(existsSync(ready.workspaces.live.cwd));
+        await workspaceRow('dirty').getByRole('button',{name:'删除工作区',exact:true}).click();
+        await confirmation.getByText(ready.workspaces.dirty.cwd,{exact:true}).waitFor();
+        await confirmation.getByText('Fixture Project',{exact:true}).waitFor();
+        await confirmation.getByText('分支 · '+ready.branch,{exact:true}).waitFor();
+        await confirmation.scrollIntoViewIfNeeded();
+        await page.screenshot({path:join(out,'discard-confirm-desktop.png')});
+        const desktop=confirmation.getByRole('button',{name:'确认永久删除',exact:true});
+        await desktop.dblclick();
+        await page.getByText('工作区已永久删除',{exact:true}).first().waitFor();
+        assert.equal(evidence.payloads.filter(p=>p.action==='discard').length,1);
+        assert.equal(existsSync(ready.workspaces.dirty.cwd),false);
+        assert.equal(existsSync(ready.workspaces.dirty.temporaryDirectory),false);
+        assert.ok(!git(ready.repo,'worktree','list','--porcelain').includes(ready.workspaces.dirty.cwd));
+        assert.equal(git(ready.repo,'for-each-ref','--format=%(refname)','refs/heads/'+ready.branch),'');
+        assert.equal(git(ready.repo,'rev-parse','main'),ready.originalMain);
+        assert.equal(git(ready.remote,'rev-parse','refs/heads/'+ready.branch),ready.originalMain);
+        assert.ok(existsSync(join(ready.repo,'base.txt')));
+        assert.ok(existsSync(ready.workspaces.ready.cwd));
+        await button('缺失记录').click();
+        const missing=workspaceRow('unconfirmed');
+        await missing.getByText('目录和 Git 登记均缺失',{exact:true}).waitFor();
+        assert.equal(await missing.getByRole('button',{name:'删除工作区'}).count(),0);
+        await button('回收记录').click();
+        await workspaceRow('dirty').getByText('工作区已永久删除',{exact:true}).waitFor();
+        assert.equal(await workspaceRow('unconfirmed').count(),0);
+
+        await page.setViewportSize({width:390,height:844});
+        await open();
+        await find('ready');
+        await button('删除工作区').click();
+        await confirmation.getByText(ready.workspaces.ready.cwd,{exact:true}).waitFor();
+        await confirmation.scrollIntoViewIfNeeded();
+        const bounds=await confirmation.boundingBox();
+        assert.ok(bounds && bounds.y>=0 && bounds.y+bounds.height<=844,'complete confirmation visible at 390px');
+        await page.screenshot({path:join(out,'discard-confirm-390.png')});
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+        phase='unknown';
+        await page.route('**/api/workspace-owner/v1/write',async route=>{
+            if(route.request().postDataJSON().action!=='discard') return route.continue();
+            await route.fetch();
+            await route.abort('failed');
+        });
+        await confirmation.getByRole('button',{name:'确认永久删除',exact:true}).click();
+        const uncertain=page.getByText('操作结果尚不明确，请核对原请求，不要换编号重复提交。',{exact:true});
+        await uncertain.waitFor();
+        await page.unroute('**/api/workspace-owner/v1/write');
+        await open();
+        await uncertain.waitFor();
+        await button('核对原请求回执').click();
+        await page.getByText('工作区已永久删除',{exact:true}).first().waitFor();
+        phase='normal';
+        assert.equal(evidence.payloads.filter(p=>p.action==='discard').length,2);
+        assert.equal(existsSync(ready.workspaces.ready.cwd),false);
+        assert.equal(existsSync(ready.workspaces.ready.temporaryDirectory),false);
+        assert.ok(!git(ready.repo,'worktree','list','--porcelain').includes(ready.workspaces.ready.cwd));
+        assert.equal(git(ready.repo,'for-each-ref','--format=%(refname)','refs/heads/dot-task/'+ready.workspaces.ready.id),'');
+        await open();
+        await button('回收记录').click();
+        await workspaceRow('ready').getByText('工作区已永久删除',{exact:true}).waitFor();
+        await workspaceRow('dirty').getByText('工作区已永久删除',{exact:true}).waitFor();
+        evidence.scenarios.push('desktop list: explicit owned checkout, blocked archive, dirty and unmerged files, discard once',
+            '390px details: authorized discard, lost response, refresh and exact receipt query without resending',
+            'occupied case cannot confirm; Git registrations, branch refs and temporary trees verified; absent-only history stays separate');
+        evidence.actualFixtureRemoved=2;evidence.realUserDirectoriesRemoved=0;
+    } else if (process.env.HAPPY_WORKSPACE_ONE_CLICK_FIXTURE==='1') {
         const git=(cwd,...args)=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:'pipe'}).trim();
         await page.setViewportSize({width:440,height:956});
         await page.emulateMedia({colorScheme:'dark'});
@@ -404,5 +483,5 @@ try {
     assert.deepEqual(evidence.consoleErrors,[]);assert.deepEqual(evidence.pageErrors,[]);assert.deepEqual(evidence.httpErrors,[]);
     evidence.passed=true;
 } catch(error) {evidence.failure=String(error);await page.screenshot({path:join(out,'failure.png'),fullPage:true}).catch(()=>{});throw error;
-} finally {await browser.close();child.send('stop');await new Promise(r=>child.once('exit',r));writeFileSync(join(out,'browser.json'),JSON.stringify(evidence,null,2),{mode:0o600});writeFileSync(join(out,'harness.log'),log,{mode:0o600});}
-console.log(JSON.stringify({passed:evidence.passed,scenarios:evidence.scenarios,screenshots:finalize?2:10,actualFixtureRemoved:evidence.actualFixtureRemoved}));
+} finally {await context.close();await browser.close();child.send('stop');await new Promise(r=>child.once('exit',r));writeFileSync(join(out,'browser.json'),JSON.stringify(evidence,null,2),{mode:0o600});writeFileSync(join(out,'harness.log'),log,{mode:0o600});}
+console.log(JSON.stringify({passed:evidence.passed,scenarios:evidence.scenarios,screenshots:finalize||process.env.HAPPY_WORKSPACE_DISCARD_FIXTURE==='1'?2:10,actualFixtureRemoved:evidence.actualFixtureRemoved}));

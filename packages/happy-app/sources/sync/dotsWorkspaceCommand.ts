@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { workspaceDiscardTaskSchema, type WorkspaceDiscardTask } from '@slopus/happy-wire';
 import { MMKV } from 'react-native-mmkv';
 import { AsyncLock } from '@/utils/lock';
 import { apiSocket } from './apiSocket';
@@ -133,10 +134,10 @@ function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, 
 }
 
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
-    { operation: 'dismiss' | 'restore' } | { operation: 'cancel'; sendRequestID: string }
+    { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask } | { operation:'restore' } | { operation: 'cancel'; sendRequestID: string }
 );
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
-    dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(),
+    dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
     operation: z.enum(['cancel', 'dismiss', 'restore']), status: z.enum(['dismissed', 'restored', 'canceled', 'finished', 'pending']) });
 const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
     z.object({ ok: z.literal(false), error: z.string() })]);
@@ -150,6 +151,9 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
     const reply = envelope.data.data;
     if (reply.workspaceId !== workspaceId || reply.dotId !== action.dotId || reply.dotSessionId !== action.dotSessionId
         || reply.taskId !== action.taskId || reply.operation !== action.operation
+        || (reply.releasedTask ? action.operation!=='dismiss'||!action.releasedTask
+            || reply.releasedTask.queueID!==action.releasedTask.queueID||reply.releasedTask.requestID!==action.releasedTask.requestID
+            || reply.releasedTask.sessionID!==action.releasedTask.sessionID : action.operation==='dismiss'&&!!action.releasedTask)
         || (action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
             : reply.sendRequestID !== undefined || reply.status !== (action.operation === 'dismiss' ? 'dismissed' : 'restored')))
         throw new Error('dots_command_invalid_response');

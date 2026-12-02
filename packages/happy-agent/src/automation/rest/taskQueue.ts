@@ -494,7 +494,7 @@ export class TaskQueue {
         t = s.tasks.find(current => current.id === t.id) ?? t;
         const workspace = s.workspaces.find(w => w.id === t.workspaceID);
         let reclaim;
-        try { if (workspace) reclaim = reclaimRecord(this.directory,workspace)?.status; }
+        try { if (workspace && workspace.retirement?.retainedRef !== '') reclaim = reclaimRecord(this.directory,workspace)?.status; }
         catch { /* Reclamation audit errors must not hide the original execution receipt. */ }
         const active = s.tasks.filter(other => other.id !== t.id && occupiesSlot(other));
         const blockers = active.filter(other => conflicts(t.resources, other.resources));
@@ -592,8 +592,8 @@ export class TaskQueue {
                 reclaimState:reclaim?.state,reclaimReason:reclaim?.reason,reclaimOperationID:reclaim?.operationID,
                 workspaceState: restrictedExecution(workspace.execution.mode) ? undefined
                     : workspace.retirement?.phase === 'retired' && reclaim && reclaim.state !== 'released'
-                    ? 'retiring' : workspace.retirement?.phase ?? 'active', retainedRef: workspace.retirement?.retainedRef,
-                retainedCommit: workspace.retirement?.retainedCommit }, resources: workspace.execution.resources } : {}),
+                    ? 'retiring' : workspace.retirement?.phase ?? 'active', retainedRef: workspace.retirement?.retainedRef || undefined,
+                retainedCommit: workspace.retirement?.retainedRef ? workspace.retirement.retainedCommit : undefined }, resources: workspace.execution.resources } : {}),
             canCancel: !terminalTask(t), recovery };
         },true);
     }

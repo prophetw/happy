@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, renameSync, linkSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { WorkspaceLifecycle } from '../rest/workspaceLifecycle';
+import { workspaceGit } from '../rest/taskWorkspaces';
+import { dueRequestedReclaims, readReclaimRequest, saveReclaimRequest } from '../rest/workspaceReclaimRequests';
 import { workspaceOwnerFixture, fixtureGit } from '../rest/fixtures/workspaceOwnerFixture';
 import { ApiError } from '../rest/schema';
 import { workspaceOwnerScope, workspaceOwnerControlProjects } from './workspaceOwner';
@@ -246,4 +250,165 @@ it('exposes only the two workspace tools through Owner MCP and routes reclaim th
         expect(calls.filter(x=>x==='request-safe-reclaim')).toHaveLength(1);
         expect(calls).not.toContain('request-reclaim');
     } finally {await app.close();}
+});
+
+
+it('requires an exact owner confirmation to discard a dirty, unmerged checkout blocked by old archiving',async()=>{
+    const f=await fixture(),w=f.workspaces.dirty;
+    expect((await f.api('/catalog',{})).body.data.ownerDiscard).toBeUndefined();
+    expect((await f.api('/catalog',{ownerDiscard:true})).body.data.ownerDiscard).toBe(true);
+    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.eligible).toBe(false);
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    const old=await f.api('/reclaim',{...f.scope,workspaceID:w.id});
+    const pending=readReclaimRequest(f.queue.directory,w.id)!;
+    expect(pending.progress.state).toBe('waiting');
+    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
+    saveReclaimRequest(f.queue.directory,{...pending,progress:{...pending.progress,state:'archiving'}});
+    expect((await f.api('/write',f.request('dirty','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
+    saveReclaimRequest(f.queue.directory,{...pending,progress:{...pending.progress,state:'attention',reason:'WORKSPACE_ARCHIVE_UNSUPPORTED_FILE'}});
+    const base=fixtureGit(f.repo,'rev-parse','main');
+    writeFileSync(join(w.cwd,'local.txt'),'unmerged commit');
+    fixtureGit(w.cwd,'add','local.txt');fixtureGit(w.cwd,'commit','-qm','local only');
+    writeFileSync(join(w.cwd,'base.txt'),'staged material');fixtureGit(w.cwd,'add','base.txt');
+    writeFileSync(join(w.cwd,'base.txt'),'unstaged material');
+    const outside=join(f.repo,'base.txt');
+    symlinkSync(f.repo,join(w.temporaryDirectory,'outside'));
+    linkSync(outside,join(w.temporaryDirectory,'hardlink'));
+    execFileSync('mkfifo',[join(w.temporaryDirectory,'pipe')]);
+    const protectedFile=readFileSync(outside,'utf8');
+    const head=fixtureGit(w.cwd,'rev-parse','HEAD');
+    const proof=(await f.api('/write',f.request('dirty','discard-plan'))).body.data;
+    expect(proof.plan).toMatchObject({eligible:true,head,branch:w.branch,purpose:'discard'});
+    const confirm=f.request('dirty','discard',{operationID:'owner-discard',ticket:proof.ticket,confirmedPlanID:proof.plan.id});
+    expect((await f.api('/write',{...confirm,workspaceID:f.workspaces.ready.id})).status).toBe(409);
+    expect((await f.api('/write',confirm,{authorization:'Bearer other-owner'})).status).toBe(403);
+    expect((await f.api('/write',{...confirm,action:'apply'})).status).toBe(409);
+    const ordinary=(await f.api('/write',f.request('dirty','plan'))).body.data;
+    expect((await f.api('/write',{...confirm,ticket:ordinary.ticket,confirmedPlanID:ordinary.plan.id})).status).toBe(409);
+    const applied=await f.api('/write',confirm), replay=await f.api('/write',confirm);
+    expect(applied.body.data).toMatchObject({status:'settled',receipt:{state:'removed',head,branch:w.branch}});
+    expect(replay.body.data).toEqual(applied.body.data);
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(existsSync(w.temporaryDirectory)).toBe(false);
+    expect(fixtureGit(f.repo,'worktree','list','--porcelain')).not.toContain(w.cwd);
+    expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('');
+    expect(fixtureGit(f.repo,'rev-parse','main')).toBe(base);
+    expect(readFileSync(outside,'utf8')).toBe(protectedFile);
+    expect(existsSync(f.workspaces.ready.cwd)).toBe(true);
+    const history=await f.api('/read',f.request('dirty','detail',{reclaim:true}));
+    expect(history.body.data.item).toMatchObject({state:'retired',tasks:[{requestID:'send-dirty',state:'completed'}],
+        reclaimRequest:{operationID:old.body.data.operationID,state:'attention',reason:'WORKSPACE_ARCHIVE_UNSUPPORTED_FILE'}});
+    expect(history.body.data.result.rebuild).toBeUndefined();
+    expect(dueRequestedReclaims(f.queue.directory,Date.now()+120000).map(r=>r.workspaceID)).not.toContain(w.id);
+});
+
+it('keeps two-sided absence in history; blocks occupied, replaced or out-of-scope objects',async()=>{
+    const f=await fixture();
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    const list=async(view:string)=> (await f.api('/read',{action:'delivery-inventory',...f.scope,limit:5,view,separateMissing:true})).body.data;
+    const occupied=await f.api('/write',f.request('live','discard-plan'));
+    expect(occupied.body.data.plan.reasons).toContain('live_session_or_process');
+    f.blockers.set(f.workspaces.live.id,['mount_reference']);
+    expect((await f.api('/write',f.request('live','discard-plan'))).body.data.plan.reasons).toContain('mount_reference');
+    const legacy=await f.api('/write',f.request('legacy','discard-plan'));
+    expect(legacy.body.data.plan.reasons).toContain('WORKSPACE_OWNER_UNCONFIRMED');
+    const w=f.workspaces.ready, peer=f.workspaces.dirty;
+    const policy={...f.policy,allowDiscard:true};
+    writeFileSync(f.policyFile,JSON.stringify({...policy,protectedDirectories:[w.cwd]}));
+    expect((await f.api('/write',f.request('ready','discard-plan'))).body.data.plan.reasons).toContain('WORKSPACE_PROTECTED_DIRECTORY');
+    writeFileSync(f.policyFile,JSON.stringify(policy));
+    const proof=(await f.api('/write',f.request('ready','discard-plan'))).body.data;
+    renameSync(w.temporaryDirectory,w.temporaryDirectory+'-preserved');
+    symlinkSync(peer.temporaryDirectory,w.temporaryDirectory);
+    const result=await f.api('/write',f.request('ready','discard',{operationID:'changed-dir',ticket:proof.ticket,confirmedPlanID:proof.plan.id}));
+    expect(result.body.data).toMatchObject({status:'settled',error:'WORKSPACE_PATH_CHANGED'});
+    expect(existsSync(w.cwd)).toBe(true);expect(existsSync(peer.temporaryDirectory)).toBe(true);
+    const both=f.workspaces.unconfirmed, one=f.workspaces.live;
+    fixtureGit(f.repo,'worktree','remove','--',both.cwd);
+    renameSync(one.cwd,one.cwd+'-alone');
+    expect((await list('missing')).items.map((i:{id:string})=>i.id)).toEqual([both.id]);
+    expect((await list('released')).total).toBe(0);
+    const pending=await list('pending');
+    expect(pending.total).toBe(5);
+    expect(pending.items.at(-1)).toMatchObject({id:one.id,delivery:{directory:'missing',registration:'registered'}});
+});
+
+it.each(['worktree-registration','branch-ref'])('resumes the confirmed discard after interruption at %s',async step=>{
+    const f=await fixture(),w=f.workspaces.ready;
+    const policy={...f.policy,allowDiscard:true};
+    const clear=async()=>({confirmed:true,blockers:[],fingerprint:'fixture-idle'});
+    let abort=true, attempts=0;
+    const io:typeof workspaceGit=async(cwd,args,...rest)=>{
+        if(step==='worktree-registration'?args[0]==='worktree'&&args[1]==='remove':args.includes('update-ref')&&args.includes('--no-deref')) {
+            attempts++;
+            if(abort) {
+                if(step==='worktree-registration') rmSync(w.cwd,{recursive:true});
+                throw Error('fixture interrupted before Git metadata cleanup');
+            }
+        }
+        return workspaceGit(cwd,args,...rest);
+    };
+    const active=new WorkspaceLifecycle(f.queue,policy,clear,Date.now,io,undefined,undefined,clear);
+    const plan=await active.discardPlan(w.id);
+    const first=await active.discard(plan,'same-operator-intent');
+    expect(first.state).toBe('applying');
+    expect(active.result(w.id,'same-operator-intent')).toMatchObject({workspaceState:'retiring',operation:{state:'applying'}});
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(fixtureGit(f.repo,'worktree','list','--porcelain').includes(w.cwd)).toBe(step==='worktree-registration');
+    expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).not.toBe('');
+    abort=false;
+    const newOwner=new WorkspaceLifecycle(f.queue,policy,clear,()=>plan.expiresAt+1000,io,undefined,undefined,clear);
+    expect((await newOwner.discard(plan,'same-operator-intent')).state).toBe('removed');
+    expect((await newOwner.discard(plan,'same-operator-intent')).state).toBe('removed');
+    expect(attempts).toBe(2);
+    expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('');
+    expect(newOwner.result(w.id)).toMatchObject({workspaceState:'retired'});
+});
+
+it('derives one failed task workspace from queue evidence and rechecks exact binding before removing it',async()=>{
+    const f=await fixture(),w=f.workspaces.dirty;
+    const failed=f.queue.tasks().find(task=>task.workspaceID===w.id)!;
+    f.queue.update(failed.id,task=>{task.state='failed';});
+    const task={queueID:failed.id,requestID:failed.requestID,sessionID:failed.sessionID};
+    const input={action:'task-discard-plan',...f.scope,task};
+    expect((await f.api('/write',input)).body.data.plan).toMatchObject({eligible:false,reasons:['WORKSPACE_DISPOSITION_NOT_AUTHORIZED']});
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    expect((await f.api('/write',{...input,task:{...task,requestID:'foreign'}})).status).toBe(409);
+    expect((await f.api('/write',{...input,task:{...task,sessionID:f.workspaces.ready.sessionID??'foreign'}})).status).toBe(409);
+    expect((await f.api('/write',{...input,workspaceID:f.workspaces.ready.id})).status).toBe(400);
+    expect((await f.api('/write',input,{authorization:'Bearer other-owner'})).status).toBe(403);
+    const proof=(await f.api('/write',input)).body.data;
+    expect(proof.plan).toMatchObject({eligible:true,workspaceID:w.id,task,branch:w.branch,
+        discardTarget:{directory:w.cwd,temporaryDirectory:w.temporaryDirectory}});
+    const confirm={...f.scope,workspaceID:w.id,action:'discard',operationID:'task-confirmed-discard',
+        ticket:proof.ticket,confirmedPlanID:proof.plan.id};
+    f.queue.update(failed.id,task=>{task.state='completed';});
+    expect((await f.api('/write',{...confirm,operationID:'state-changed'})).body.data).toMatchObject({
+        status:'settled',error:'WORKSPACE_TASK_DISCARD_BINDING'});
+    expect(existsSync(w.cwd)).toBe(true);
+    f.queue.update(failed.id,task=>{task.state='failed';});
+    const [one,two]=await Promise.all([f.api('/write',confirm),f.api('/write',confirm)]);
+    expect(two.body.data).toEqual(one.body.data);
+    expect(one.body.data).toMatchObject({status:'settled',receipt:{state:'removed',planID:proof.plan.id}});
+    const read={action:'result',...f.scope,workspaceID:w.id,operationID:confirm.operationID,task};
+    expect((await f.api('/read',read)).body.data).toMatchObject({status:'settled',receipt:{state:'removed',id:confirm.operationID}});
+    expect((await f.api('/read',{...read,task:{...task,sessionID:'wrong'}})).status).toBe(409);
+    expect(existsSync(w.cwd)).toBe(false);
+    expect(existsSync(w.temporaryDirectory)).toBe(false);
+    expect(existsSync(f.workspaces.ready.cwd)).toBe(true);
+    expect(fixtureGit(f.repo,'for-each-ref','--format=%(refname)','refs/heads/'+w.branch)).toBe('');
+});
+
+it('refuses task discard when a second send has reused the checkout',async()=>{
+    const f=await fixture(),w=f.workspaces.ready;
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    const first=f.queue.tasks().find(task=>task.workspaceID===w.id)!;
+    f.queue.update(first.id,t=>{t.state='failed';});
+    const next=f.queue.enqueue({requestID:'second',grantID:first.grantID,workerID:first.workerID,sessionID:first.sessionID,
+        workspaceID:w.id,authorization:'',text:'isolated second request',resources:first.resources});
+    f.queue.update(next.id,t=>{t.state='completed';});
+    const plan=await f.api('/write',{action:'task-discard-plan',...f.scope,
+        task:{queueID:first.id,sessionID:first.sessionID,requestID:first.requestID}});
+    expect(plan.body.data.plan).toMatchObject({eligible:false,reasons:['WORKSPACE_TASK_DISCARD_BINDING']});
+    expect(existsSync(w.cwd)).toBe(true);
 });

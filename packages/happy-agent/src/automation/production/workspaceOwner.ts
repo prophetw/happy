@@ -79,7 +79,7 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
         activity: dependencies.activity,
         reclaimRemoteURL:reclaim.success?reclaimPin(request.projectID):undefined,
         processProbeSocket: scope.config.processProbeSocket,
-        readOnly: ['inventory','delivery-inventory','detail','result','plan'].includes(request.action),
+        readOnly: ['inventory','delivery-inventory','detail','result','plan','discard-plan','task-discard-plan'].includes(request.action),
         ownerDirectorySelection:true,authorizationCurrent:validateLocal,
         authorize: async () => {
             validateLocal();await dependencies.authorize?.();validateLocal();
@@ -94,11 +94,14 @@ export async function executeWorkspaceOwnerJob(file: string, ownerID: string, ra
         }
         return { total: page.total, returned: items.length, next: page.next, items };
     }
-    if (request.action === 'delivery-inventory') return lifecycle.deliveryInventory(request.limit,request.after,request.view,request.requestID,request.guidance,request.reclaim);
+    if (request.action === 'delivery-inventory') return lifecycle.deliveryInventory(request.limit,request.after,request.view,request.requestID,request.guidance,request.reclaim,request.separateMissing);
     if (request.action === 'detail') return lifecycle.detail(request.workspaceID,request.guidance,request.reclaim);
-    if (request.action === 'result') return lifecycle.result(request.workspaceID, request.operationID, true);
+    if (request.action === 'result') return lifecycle.result(request.workspaceID, request.operationID, true, request.task);
     if (request.action === 'request-reclaim' || request.action === 'request-safe-reclaim') return lifecycle.requestReclaim(request.workspaceID,ownerID,request.action==='request-safe-reclaim');
     if (request.action === 'plan') return lifecycle.plan(request.workspaceID);
+    if (request.action === 'task-discard-plan') return lifecycle.taskDiscardPlan(request.task);
+    if (request.action === 'discard-plan') return lifecycle.discardPlan(request.workspaceID);
+    if (request.action === 'discard') return lifecycle.discard(plan,request.operationID);
     if (request.action === 'adopt') return lifecycle.adopt(request.workspaceID, request.operationID, request.revision, request.head);
     if (request.action === 'resolve') return lifecycle.resolve(request.workspaceID, { operationID: request.operationID,
         expectedRevision: request.revision, head: request.head, kind: request.kind, source: `owner-ui:${request.operationID}` });

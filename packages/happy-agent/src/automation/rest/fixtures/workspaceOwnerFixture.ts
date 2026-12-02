@@ -16,11 +16,11 @@ export const fixtureGit=(cwd:string,...args:string[])=>execFileSync('git',['-C',
 /** No live config, account, credentials, messages or databases. Every Git path
  * is created beneath this single mkdtemp root. With a probe socket, real Linux
  * session processes exercise the same occupancy checks as the production API. */
-export async function workspaceOwnerFixture(processProbe?: { root: string; socket: string }, autoRetire = false, includeDelivery = false, permanent = false) {
+export async function workspaceOwnerFixture(processProbe?: { root: string; socket: string }, autoRetire = false, includeDelivery = false, permanent = false, target?: {machineID:string;projectID:string}) {
     const root=processProbe?.root??mkdtempSync('/tmp/happy-owner-ui-'),repo=join(root,'repo'),home=join(root,'home');mkdirSync(repo);mkdirSync(home);
     fixtureGit(repo,'init','-qb','main');fixtureGit(repo,'config','user.name','Fixture');fixtureGit(repo,'config','user.email','fixture@invalid');
     writeFileSync(join(repo,'base.txt'),'synthetic code\n');fixtureGit(repo,'add','base.txt');fixtureGit(repo,'commit','-qm','base');
-    const machineID='fixture-machine',projectID='fixture-project',ownerID='fixture-owner';
+    const machineID=target?.machineID??'fixture-machine',projectID=target?.projectID??'fixture-project',ownerID='fixture-owner';
     const queue=new TaskQueue(join(home,'.local/state/happy-control/machines',hash(machineID)),{}, {machineID});
     const workspaces:Record<string,Awaited<ReturnType<typeof prepareWorkspace>>>={};
     for(const name of ['ready','unknown-reply','dirty','live','legacy','unconfirmed',...(includeDelivery?['delivery']:[])]) {
@@ -41,7 +41,7 @@ export async function workspaceOwnerFixture(processProbe?: { root: string; socke
     }
     const archive=join(root,'business-archive');
     if(autoRetire)mkdirSync(archive,{mode:0o700});
-    const policy={...(autoRetire ? {automaticRetirementArchive:archive} : {}),version:1,id:'fixture-policy',machineID,grantID:'fixture-grant',projectID,root:repo,mainRef:'refs/heads/main',allowApply:true,allowArchive:false,allowDiscard:false};
+    const policy={...(autoRetire ? {automaticRetirementArchive:archive} : {}),version:1 as const,id:'fixture-policy',machineID,grantID:'fixture-grant',projectID,root:repo,mainRef:'refs/heads/main',allowApply:true,allowArchive:false,allowDiscard:false};
     const policyFile=join(root,'policy.json'),workerFile=join(root,'worker.json'),configFile=join(root,'owner.json');
     const save=(file:string,value:unknown)=>writeFileSync(file,JSON.stringify(value),{mode:0o600});save(policyFile,policy);
     save(workerFile,{version:1,role:'worker',endpoint:'https://fixture.invalid/happy-control/v1',relayURL:'https://fixture.invalid',happyHomeDirectory:home,identityRef:'unused',

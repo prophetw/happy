@@ -60,6 +60,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
     const {rt} = useUnistyles();
     const dark = rt?.themeName==='dark';
     const status = workspaceReclaimStatus(item);
+    const discarded=item.lastOperation?.state==='removed' && item.lastOperation.retainedRef==='';
     const request=item.reclaimRequest, archive=request?.archive;
     const permanent=request?.permanent ?? (!!request ? false : !!item.permanentReclaim);
     const oneClick=!!reclaim || !!request;
@@ -100,7 +101,7 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
     return <View testID="workspace-reclaim-notice" accessibilityLiveRegion="polite"
         style={{backgroundColor,borderColor,borderWidth:1,borderStartWidth:5,borderRadius:12,padding:12,gap:7}}>
         <Text accessibilityRole={title==='blocked'?'alert':'header'} style={{...text,fontWeight:'700',fontSize:17}}>
-            {copy(title)}
+            {discarded?t('workspaces.discarded'):copy(title)}
         </Text>
         {!released && hasAction && <Text style={{...text,fontWeight:'700'}}>{copy('needs')}</Text>}
         {(open || !released && (recheck || reclaim)) && <View style={{flexDirection:'row',flexWrap:'wrap',gap:8}}>
@@ -108,8 +109,12 @@ export function WorkspaceReclaimNotice({item, expanded=false, error, busy=false,
             {open && button(archive?'archiveOpen':'open',open)}
             {!released && recheck && button('recheck',recheck)}
         </View>}
-        {permanent && <Text style={text}>{copy(released?'deletedWorkspace':'deleteWorkspaceHelp')}</Text>}
-        {permanent && request && <Text selectable style={text}>{t('workspaces.operation')} · {request.operationID}</Text>}
+        {discarded && expanded && <Text selectable style={text}>{t('workspaces.operation')} · {item.lastOperation?.id}</Text>}
+        {discarded && expanded && request && <Text selectable style={text}>
+            {t('workspaces.previousReclaim')} · {request.operationID}{request.reason?`\n${workspaceReason(request.reason)}`:''}
+        </Text>}
+        {permanent && !discarded && <Text style={text}>{copy(released?'deletedWorkspace':'deleteWorkspaceHelp')}</Text>}
+        {permanent && !discarded && request && <Text selectable style={text}>{t('workspaces.operation')} · {request.operationID}</Text>}
         {permanent && request?.source && <Text selectable style={text}>{copy('reproductionSource')} · {request.source.repository}
             {'\n'}{request.source.ref} · {request.source.commit}</Text>}
         {archive && expanded && <View style={{gap:4}}>

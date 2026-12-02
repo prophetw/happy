@@ -1,4 +1,9 @@
 export const workspacesEn = {
+    discard:'Delete workspace', discardTitle:'Permanently delete this workspace', confirmDiscard:'Permanently delete',
+    discardEffects:'Delete this local checkout, staged and uncommitted changes, temporary files and the local task branch shown above. Task reports and receipts remain available.',
+    discardDisabled:'Permanent deletion is disabled by project policy.', discarded:'Workspace permanently deleted', missingRecords:'Missing workspace records', previousReclaim:'Previous reclamation receipt',
+    missingStatus:'Directory and Git registration missing', noMissing:'No missing workspace records.',
+
     readOnlyInvestigation: 'Read-only investigation',
     reclaimProject:'Reclamation available under project policy',
     reclaimWaiting:'Waiting to reclaim · continues automatically',
@@ -76,6 +81,12 @@ export const workspacesEn = {
         readOnly:'This check reads the current conditions. It makes no reclamation plan.',
     },
     reasons: {
+        WORKSPACE_TASK_DISCARD_BINDING:'A unique failed task and its dedicated worktree could not be verified.',
+        WORKSPACE_DISCARD_OPERATION_IN_PROGRESS:'This workspace has an unfinished disposition or delivery. Check its original receipt.',
+        WORKSPACE_PATH_CHANGED:'The workspace or temporary directory changed. Check it again.',
+        WORKSPACE_REGISTRY_CHANGED:'The Git registration or branch association changed. Check it again.',
+        mount_reference:'A mount still refers to this workspace or its temporary directory.',
+
         WORKSPACE_RECLAIM_REQUESTED:'A reclaim request is reserving this workspace. Its original receipt shows the current progress.',
         WORKSPACE_ARCHIVE_CHANGED:'The workspace or preserved files changed during verification. The files have been kept. Check the recovery location.',
         WORKSPACE_ARCHIVE_UNSUPPORTED_FILE:'Some files require separate preservation, such as special files or hard links.',
@@ -105,11 +116,9 @@ export const workspacesEn = {
         business_acceptance_required:'Workspace Owner still needs verified business acceptance.',
         WORKTREE_NOT_MANAGED:'This registration is not a verified managed Git worktree. It cannot be reclaimed.',
         WORKSPACE_OWNER_MISMATCH:'Workspace ownership does not match this machine or user.',
-        WORKSPACE_PATH_CHANGED:'The workspace path or filesystem identity changed. Check its registration.',
         WORKSPACE_TEMP_BINDING_CHANGED:'The temporary-directory binding does not match this workspace.',
         WORKSPACE_TEMPORARY_ARTIFACTS:'Save the files you need from the temporary directory, then clear only files you have verified.',
         WORKSPACE_OBJECT_STORE_UNCONFIRMED:'The shared Git object store or its dependencies cannot be verified.',
-        WORKSPACE_REGISTRY_CHANGED:'Git registration changed, is locked or is incomplete.',
         WORKSPACE_GITDIR_ARTIFACTS:'Git metadata contains files that still need to be retained.',
         WORKSPACE_GITDIR_ONLY_RESULTS:'An earlier result exists only in workspace-local Git metadata. Preserve it first.',
         WORKSPACE_HEAD_UNREFERENCED:'The checkout has no confirmed retained branch.',
@@ -143,7 +152,6 @@ export const workspacesEn = {
         activity_unconfirmed:'Process or mount occupancy could not be confirmed.', session_mapping_unconfirmed:'The session process mapping is unconfirmed.',
         live_session_or_process:'A live or idle session/process still holds this directory.', process_entrypoint_reference:'A process entry point references the directory.',
         open_file_reference:'A process still has files open here.', process_visibility_unconfirmed:'Some processes could not be inspected.',
-        mount_reference:'A mount still references this directory.', policy_apply_disabled:'Machine policy does not allow reclamation.',
         already_retired:'This workspace has already been reclaimed.', retirement_in_progress:'An earlier reclamation operation is unresolved.',
         WORKSPACE_PROTECTED_DIRECTORY:'This is a protected development, service or current execution directory.',
         WORKSPACE_NOT_IN_MAIN:'The server could not prove these commits are integrated into main.',
@@ -166,6 +174,11 @@ export const workspacesEn = {
     },
 };
 export const workspacesZh = {
+    discard:'删除工作区', discardTitle:'永久删除这个工作区', confirmDiscard:'确认永久删除',
+    discardEffects:'将删除此本地检出、暂存和未提交的文件、验证临时文件，以及上方列出的本地任务分支。任务回报和操作回执仍可查看。',
+    discardDisabled:'此项目的策略未开启永久删除。', discarded:'工作区已永久删除', missingRecords:'缺失记录', previousReclaim:'先前的回收回执',
+    missingStatus:'目录和 Git 登记均缺失', noMissing:'没有缺失的工作区记录。',
+
     readOnlyInvestigation: '只读调查',
     reclaimProject:'按项目授权回收',
     reclaimWaiting:'等待回收（条件满足后自动继续）',
@@ -242,6 +255,12 @@ export const workspacesZh = {
         readOnly:'重新检查只刷新当前证据。',
     },
     reasons: {
+        WORKSPACE_TASK_DISCARD_BINDING:'无法核实此失败项和唯一专属工作区的绑定。',
+        WORKSPACE_DISCARD_OPERATION_IN_PROGRESS:'此工作区已有待完成的处置或交付，请先核对原回执。',
+        WORKSPACE_PATH_CHANGED:'工作区或临时目录已更换，请重新核对。',
+        WORKSPACE_REGISTRY_CHANGED:'Git 登记或分支归属已变更，请重新核对。',
+        mount_reference:'工作区或临时目录仍包含或关联挂载。',
+
         WORKSPACE_RECLAIM_REQUESTED:'此工作区正在收尾，请查看原回执了解进度。',
         WORKSPACE_ARCHIVE_CHANGED:'核验时内容发生变化，资料已保留。请查看工作区和保留位置。',
         WORKSPACE_ARCHIVE_UNSUPPORTED_FILE:'存在需要单独保全的资料，例如特殊文件或硬链接。',
@@ -271,11 +290,9 @@ export const workspacesZh = {
         business_acceptance_required:'等待 Workspace Owner 确认业务验收。',
         WORKTREE_NOT_MANAGED:'此登记尚不符合托管 Git 工作区条件，不能回收。',
         WORKSPACE_OWNER_MISMATCH:'工作区的机器或用户归属不匹配。',
-        WORKSPACE_PATH_CHANGED:'目录路径或文件身份发生变化，需要核对登记。',
         WORKSPACE_TEMP_BINDING_CHANGED:'临时目录与工作区的绑定不匹配。',
         WORKSPACE_TEMPORARY_ARTIFACTS:'请先从临时目录保全需要的资料，再处理已核实可以清理的文件。',
         WORKSPACE_OBJECT_STORE_UNCONFIRMED:'共享 Git 对象库或依赖尚未核实。',
-        WORKSPACE_REGISTRY_CHANGED:'Git 登记已变化、被锁定或不完整。',
         WORKSPACE_GITDIR_ARTIFACTS:'Git 元数据中仍有需要保留的资料。',
         WORKSPACE_GITDIR_ONLY_RESULTS:'旧成果仅存在于工作区自身的 Git 元数据中，请先保全。',
         WORKSPACE_HEAD_UNREFERENCED:'当前检出状态没有已核实的保留分支。',
@@ -306,7 +323,7 @@ export const workspacesZh = {
         ignored_artifacts:'存在被忽略文件或本地资料，需要先保全。', no_change_needs_resolution:'无改动成果尚需核验。', result_needs_disposition:'成果尚未证明已合主线或明确归档。',
         activity_unconfirmed:'进程或挂载占用无法确认。', session_mapping_unconfirmed:'会话与进程映射尚未确认。',
         live_session_or_process:'活跃或空闲会话、进程仍占用目录。', process_entrypoint_reference:'进程入口仍引用此目录。', open_file_reference:'进程仍打开此目录中的文件。',
-        process_visibility_unconfirmed:'部分进程无法读取，占用尚不明确。', mount_reference:'仍有挂载引用此目录。', policy_apply_disabled:'机器策略未开启回收。',
+        process_visibility_unconfirmed:'部分进程无法读取，占用尚不明确。', policy_apply_disabled:'机器策略未开启回收。',
         already_retired:'该工作区已经回收。', retirement_in_progress:'之前的回收操作尚未归约。',
         WORKSPACE_PROTECTED_DIRECTORY:'这是受保护的日常开发、服务或当前执行目录。', WORKSPACE_NOT_IN_MAIN:'服务端无法证明这些提交已经合入 main。',
         WORKSPACE_UNSAVED_ARTIFACTS:'有未提交或忽略内容，请先保全。', WORKSPACE_RESULT_UNCONFIRMED:'任务、结果或恢复引用尚未核实，不能回收。',

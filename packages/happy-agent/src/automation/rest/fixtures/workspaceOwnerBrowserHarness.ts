@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { SessionProcessProofs, readLinuxProcess } from '../sessionProcessProofs';
@@ -8,6 +8,7 @@ import { createWorkspaceOwnerApi } from '../../production/workspaceOwnerApi';
 import { executeWorkspaceReclamation, executeWorkspaceOwnerJob } from '../../production/workspaceOwner';
 import { ApiError } from '../schema';
 import { reclaimRecords } from '../workspaceReclaimState';
+import { readReclaimRequest, saveReclaimRequest } from '../workspaceReclaimRequests';
 import { openWorkspaceLifecycle } from '../../production/workspaces';
 
 const socket=process.env.HAPPY_WORKSPACE_FIXTURE_SOCKET,root=process.env.HAPPY_WORKSPACE_FIXTURE_ROOT;
@@ -28,6 +29,30 @@ const fixtureData=f?{ root:f.root,repo:f.repo,configFile:f.configFile,
 
 if (f&&!backgroundTest) for (const w of Object.values(f.workspaces)) {
     if (!guidanceTest || w.id!==f.workspaces.ready.id) reclaimRecords(f.queue.directory)?.delete(w.id);
+}
+if (f && process.env.HAPPY_WORKSPACE_DISCARD_FIXTURE==='1') {
+    const {ready,dirty,unconfirmed}=f.workspaces;
+    const remote=join(f.root,'discard-remote.git');
+    fixtureGit(f.repo,'init','--bare',remote);
+    fixtureGit(f.repo,'push',remote,'refs/heads/main','refs/heads/main:refs/heads/'+dirty.branch);
+    writeFileSync(f.policyFile,JSON.stringify({...f.policy,allowDiscard:true}));
+    const clear=async()=>({confirmed:true,blockers:[],fingerprint:'isolated-fixture'});
+    const {lifecycle}=openWorkspaceLifecycle(f.workerFile,f.policyFile,{homeDirectory:f.home,readOnly:false,activity:clear});
+    await lifecycle.requestReclaim(dirty.id,'fixture-owner');
+    const blocked=readReclaimRequest(f.queue.directory,dirty.id)!;
+    saveReclaimRequest(f.queue.directory,{...blocked,progress:{...blocked.progress,state:'attention',reason:'WORKSPACE_ARCHIVE_UNSUPPORTED_FILE'}});
+    writeFileSync(join(dirty.cwd,'local.txt'),'unmerged local work');
+    fixtureGit(dirty.cwd,'add','local.txt');fixtureGit(dirty.cwd,'commit','-qm','unique fixture commit');
+    const head=fixtureGit(dirty.cwd,'rev-parse','HEAD');
+    writeFileSync(join(dirty.cwd,'base.txt'),'staged fixture');
+    fixtureGit(dirty.cwd,'add','base.txt');
+    writeFileSync(join(dirty.cwd,'base.txt'),'unstaged fixture');
+    writeFileSync(join(dirty.temporaryDirectory,'experiment.txt'),'disposable fixture');
+    symlinkSync(f.repo,join(dirty.temporaryDirectory,'keep-outside-tree'));
+    writeFileSync(join(ready.temporaryDirectory,'second-experiment.txt'),'separate disposable fixture');
+    fixtureGit(f.repo,'worktree','remove','--',unconfirmed.cwd);
+    Object.assign(fixtureData,{remote,discardHead:head,branch:dirty.branch,originalReceipt:blocked.progress.operationID,
+        originalMain:fixtureGit(f.repo,'rev-parse','main')});
 }
 const temporaryFixture = f && join(f.workspaces.live.temporaryDirectory,'keep-report.txt');
 if (f && guidanceTest) {

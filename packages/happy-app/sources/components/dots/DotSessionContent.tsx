@@ -25,6 +25,7 @@ import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEM
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { DotsConnectionsPanel } from './DotsConnectionsPanel';
+import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
@@ -134,6 +135,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         setTaskId(null);
         if (workView) void data.selectWorkTask();
     };
+    const [releasedWorkspace, setReleasedWorkspace] = React.useState<{ scope:object; taskId:string }>();
+    const selectedWorkspaceReleased=releasedWorkspace?.scope===memoryBinding && releasedWorkspace.taskId===selectedTask?.id;
     const selectedWorkId = React.useRef(selectedTask?.id);
     selectedWorkId.current = selectedTask?.id;
     const taskMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
@@ -732,7 +735,17 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         {selectedTask && (active || workspaceAfterDismiss) && sheet(selectedTask.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, <>
             <Text accessibilityLiveRegion="polite" style={body}>{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}
-            {active && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
+            {selectedTask.status==='failed' && own && active && !retired && isAuthenticated && credentials?.token && sync.encryption?.anonID && <DotWorkDiscard
+                key={JSON.stringify([server,sync.encryption.anonID,metadata.workspaceId,metadata.dotId,session.id,selectedTask.id])} workspaceSessionId={metadata.workspaceSessionId} token={credentials.token}
+                accountScope={JSON.stringify([server,sync.encryption.anonID])} dismissed={!!selectedTask.dismissedAt}
+                binding={{workspaceId:metadata.workspaceId,dotId:metadata.dotId,dotSessionId:session.id,taskId:selectedTask.id}}
+                hasBinding={selectedTask.execution?.mode==='worktree' && !!selectedTask.sendRequestID && !!selectedTask.executionSessionId}
+                current={()=>!!memoryIsCurrent() && selectedWorkId.current===selectedTask.id}
+                onReleased={()=>setReleasedWorkspace(current=>current?.scope===memoryBinding&&current.taskId===selectedTask.id
+                    ? current : {scope:memoryBinding,taskId:selectedTask.id})}
+                dismiss={releasedTask=>currentDots.current.actOnWork({operation:'dismiss',dotId:metadata.dotId,
+                    dotSessionId:session.id,taskId:selectedTask.id,releasedTask})} />}
+            {active && !selectedWorkspaceReleased && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
                     released={selectedTask.execution.workspaceState==='retired' || selectedTask.execution.reclaimState==='released'}

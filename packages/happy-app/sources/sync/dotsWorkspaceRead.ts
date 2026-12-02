@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
 import { dotDispatchCatalog, dotDispatchTarget, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
@@ -83,4 +84,20 @@ export async function readDotWorkReport(sessionId: string, requestId: string, bi
         throw new Error('dots_work_report_unconfirmed');
     }
     return parsed.data.report;
+}
+
+
+const workDiscardReply = z.strictObject({ schemaVersion:z.literal(1), action:z.literal('work-discard-target'), ok:z.literal(true),
+    workspaceId:z.string().uuid(), requestId:z.string().uuid(), dotId:z.string().uuid(), dotSessionId:z.string(), taskId:z.string().uuid(),
+    target:z.strictObject({ machineID:z.string(), projectID:z.string(), task:workspaceDiscardTaskSchema }).optional(), dismissed:z.boolean() });
+export type DotWorkDiscardBinding = Pick<z.infer<typeof workDiscardReply>, 'workspaceId'|'dotId'|'dotSessionId'|'taskId'>;
+export type DotWorkDiscardTarget = NonNullable<z.infer<typeof workDiscardReply>['target']>;
+
+export async function readDotWorkDiscardTarget(sessionId:string,requestId:string,binding:DotWorkDiscardBinding) {
+    const raw=await requestWorkspaceRead(sessionId,{schemaVersion:1,action:'work-discard-target',requestId,...binding});
+    const parsed=workDiscardReply.safeParse(raw);
+    if(!parsed.success||parsed.data.requestId!==requestId||parsed.data.workspaceId!==binding.workspaceId
+        ||parsed.data.dotId!==binding.dotId||parsed.data.dotSessionId!==binding.dotSessionId||parsed.data.taskId!==binding.taskId)
+        throw Error('WORKSPACE_TASK_DISCARD_BINDING');
+    return parsed.data;
 }

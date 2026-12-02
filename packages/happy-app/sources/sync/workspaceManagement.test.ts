@@ -34,7 +34,7 @@ it('uses the paired machine for the first catalog and the original-request inven
     await expect(client.catalog()).resolves.toMatchObject({ machineID: 'paired' });
     await client.inventory({ action: 'delivery-inventory', machineID: 'paired', projectID: 'project', requestID: 'original' });
     expect(call.mock.calls).toEqual([
-        ['paired', 'workspace-owner-v1', { route: 'catalog', body: {} }],
+        ['paired', 'workspace-owner-v1', { route: 'catalog', body: {ownerDiscard:true} }],
         ['paired', 'workspace-owner-v1', { route: 'read', body: {
             action: 'delivery-inventory', machineID: 'paired', projectID: 'project', requestID: 'original', view: 'pending', limit: 5,
         } }],
@@ -62,4 +62,16 @@ it('retries opt-in guidance over an older paired Worker using only the same scop
     expect(first.body.guidance).toBe(true);
     expect(second.route).toBe('read');
     expect(second.body).toEqual({action:'delivery-inventory',machineID:'paired',projectID:'project',requestID:'original',view:'pending',limit:5});
+});
+
+
+it('leaves legacy paired machines on the original contract after an explicit catalog schema rejection',async()=>{
+    const call=vi.fn().mockResolvedValueOnce({status:400,body:{version:1,ok:false,error:{code:'INVALID_REQUEST'},dispatch:'not_started'}})
+        .mockResolvedValueOnce({status:200,body:{version:1,ok:true,data:{
+            ownerID:'owner',machineID:'paired',machineName:'Host',automaticGC:false,projects:[],
+        }}});
+    const client=workspaceManagerRpcClient('paired',()=>true,call);
+    const catalog=await client.catalog();
+    expect(catalog.ownerDiscard).toBeUndefined();
+    expect(call.mock.calls.map(([, , input])=>input.body)).toEqual([{ownerDiscard:true},{}]);
 });
