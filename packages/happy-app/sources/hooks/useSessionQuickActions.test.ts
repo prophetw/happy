@@ -279,7 +279,7 @@ it('archives a sleeping Codex without a runner and keeps the worktree of another
     useSessionQuickActions(session);
 
     await actionMocks.handlers[1]();
-    expect(actionMocks.sessionArchive).toHaveBeenCalledWith(session.id, { wasSleepingCodex: true });
+    expect(actionMocks.sessionArchive).toHaveBeenCalledWith(session.id, { wasSleeping: true });
     expect(actionMocks.sessionKill).not.toHaveBeenCalled();
     expect(actionMocks.machineBash).not.toHaveBeenCalled();
 });

@@ -25,7 +25,7 @@ import { rigComposerSetMode } from './rigComposer';
 import type { HappyAgentSpawnTarget } from './happyAgentSpawn';
 import { encodeBase64 } from '@/encryption/base64';
 import { readTestloopDotsMetadata } from './testloopDots';
-import { isSleepingCodexSession } from './sessionArchive';
+import { isSleepingSession } from './sessionArchive';
 
 export type { SessionAgentModesPatch };
 
@@ -1384,7 +1384,7 @@ export async function sessionKill(sessionId: string): Promise<SessionKillRespons
  */
 export async function sessionArchive(
     sessionId: string,
-    options?: { wasSleepingCodex?: boolean },
+    options?: { wasSleeping?: boolean },
 ): Promise<{ success: boolean; message?: string }> {
     const metadata = storage.getState().sessions[sessionId]?.metadata;
     if (metadata?.bot) {
@@ -1397,7 +1397,7 @@ export async function sessionArchive(
         if (!response.ok) {
             return { success: false, message: `Server error: ${response.status}` };
         }
-        if (options?.wasSleepingCodex || isSleepingCodexSession(metadata)) {
+        if (options?.wasSleeping || isSleepingSession(metadata)) {
             await sessionUpdateMetadata(sessionId, current => ({
                 ...current,
                 lifecycleState: 'archived',

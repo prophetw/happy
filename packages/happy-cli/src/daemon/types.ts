@@ -21,6 +21,7 @@ export interface CodexSessionSleepRequest {
   proof: string;
   /** Absent for the explicit /sleep command. */
   trigger?: 'idle';
+  resume?: { permissionMode?: string; model?: string; effort?: string };
 }
 
 export type CodexSessionSleepDecision =
@@ -37,6 +38,7 @@ export interface TrackedSession {
   encryption?: SessionEncryptionData;
   pid: number;
   childProcess?: ChildProcess;
+  sleepGeneration?: string;
   error?: string;
   directoryCreated?: boolean;
   message?: string;

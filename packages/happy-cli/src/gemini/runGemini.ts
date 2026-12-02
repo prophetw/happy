@@ -16,6 +16,7 @@ import { ApiClient } from '@/api/api';
 import { logger } from '@/ui/logger';
 import { Credentials, readSettings } from '@/persistence';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
+import { sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
 import { initialMachineMetadata } from '@/daemon/run';
 import { configuration } from '@/configuration';
 import packageJson from '../../package.json';
@@ -131,6 +132,7 @@ export async function runGemini(opts: {
     startedBy: opts.startedBy,
     sandbox: sandboxConfig,
   });
+  metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: false });
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
 
   // Handle server unreachable case - create offline stub with hot reconnection

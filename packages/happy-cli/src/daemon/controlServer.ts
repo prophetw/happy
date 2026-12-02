@@ -68,6 +68,8 @@ export function startDaemonControlServer({
           afterSeq: z.number().int().positive(),
           proof: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
           trigger: z.literal('idle').optional(),
+          resume: z.object({ permissionMode: z.string().min(1).max(128).optional(), model: z.string().min(1).max(256).optional(),
+            effort: z.string().min(1).max(32).optional() }).strict().optional(),
         }),
         response: { 200: z.object({ status: z.enum(['accepted', 'rejected']), reason: z.string().optional() }) },
       },

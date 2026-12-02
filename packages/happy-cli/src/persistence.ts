@@ -438,6 +438,10 @@ const persistedCodexSleepSchema = z.object({
   ownerPid: z.number().int().positive(),
   ownerSavedAt: z.number().finite().positive(),
   ownerStartTicks: z.number().int().positive().optional(),
+  ownerGeneration: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+  dispatchGeneration: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+  directoryIdentity: z.string().regex(/^\d+:\d+$/).optional(),
+  resume: z.object({ permissionMode: z.string().optional(), model: z.string().optional(), effort: z.string().optional() }).strict().optional(),
   trigger: z.literal('idle').optional(),
   task: z.object({
     workspaceID: z.string().regex(/^[a-f0-9]{64}$/),
@@ -474,6 +478,7 @@ export type PersistedSession = {
   lastAliveAt?: number;
   /** Explicit owner handoff. Retained independently of the stopped-session cache. */
   codexSleep?: PersistedCodexSleep;
+  sleepGeneration?: string;
 };
 
 type SessionsFile = {

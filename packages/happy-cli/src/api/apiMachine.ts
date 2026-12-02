@@ -59,6 +59,8 @@ interface ServerToDaemonEvents {
 }
 
 interface DaemonToServerEvents {
+    'update-metadata': (data: { sid: string; metadata: string; expectedVersion: number },
+        callback: (response: { result: string }) => void) => void;
     'machine-alive': (data: {
         machineId: string;
         time: number;
@@ -160,6 +162,12 @@ async function withCodexAppServerClient<T>(handler: (client: CodexAppServerClien
 }
 
 export class ApiMachineClient {
+    async updateSessionMetadata(serverUrl: string, sid: string, metadata: string, expectedVersion: number): Promise<boolean> {
+        if (this.serverUrl !== serverUrl || !this.socket?.connected) return false;
+        const result = await this.socket.timeout(5_000).emitWithAck('update-metadata', { sid, metadata, expectedVersion });
+        return result?.result === 'success';
+    }
+
     private serverUrl = configuration.serverUrl;
     private relayGeneration = 0;
     private metadataLock = new AsyncLock();

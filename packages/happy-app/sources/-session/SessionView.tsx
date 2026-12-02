@@ -86,7 +86,7 @@ import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink } from './DotsWorkspacePanel';
 import { DotSessionContent } from '@/components/dots/DotSessionContent';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
-import { isSleepingCodexSession } from '@/sync/sessionArchive';
+import { isSleepingSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
 import { HostedRetryBanner } from '@/components/HostedRetryBanner';
 
@@ -1317,7 +1317,7 @@ export function SessionViewLoaded({
         <AnimatedFade visible={showBottomDockDetails}>
             <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <InactiveArchivedHint
-                    sleeping={isSleepingCodexSession(session.metadata)}
+                    sleeping={isSleepingSession(session.metadata)}
                     resumeCommandBlock={resumeCommandBlock}
                     canResume={canResume}
                     resuming={resumingSession}

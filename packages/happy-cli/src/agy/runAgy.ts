@@ -22,6 +22,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { Credentials, readSettings } from '@/persistence';
 import { initialMachineMetadata } from '@/daemon/run';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
+import { sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
@@ -78,6 +79,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     machineId: settings.machineId,
     startedBy: opts.startedBy,
   });
+  metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: false });
   const response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
   if (response) {
     log(`Happy Session ID: ${response.id}`);

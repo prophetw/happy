@@ -8,7 +8,7 @@ import type { GitStatusFiles } from "./gitStatusFiles";
 import type { ProjectFilesList } from "./projectFiles";
 import { buildPathProjectGroups, buildProjectGroups, isProjectSession, isReadOnlyInvestigation, type ProjectGroupData } from "./projectGroups";
 import { buildTestloopDotsListItem, testloopDotsKind } from './testloopDotsList';
-import { isSessionArchived, isSleepingCodexSession } from './sessionArchive';
+import { isSessionArchived, isSleepingSession } from './sessionArchive';
 import {
     selectAgentFormCommunication,
     selectPendingCommunications,
@@ -76,7 +76,7 @@ function persistRigComposerDraft(session: Session): void {
  * Checks if a session should be shown in the active sessions group
  */
 function isSessionActive(session: Pick<Session, 'active' | 'metadata'>): boolean {
-    return session.active && !isSleepingCodexSession(session.metadata);
+    return session.active && !isSleepingSession(session.metadata);
 }
 
 /** For the handful of reads that happen outside a rebuild. */

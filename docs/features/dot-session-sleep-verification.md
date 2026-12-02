@@ -1,5 +1,26 @@
 # Dot 派发会话休眠本地验收
 
+## 普通后台会话
+
+普通后台会话由手机或 Web 通过 daemon 创建。在 Linux 上，Claude Code、Codex 和 CodeBuddy 可以在完成一轮、确认 Relay 输出收据并核对空闲后休眠，默认持续空闲 30 分钟。留在原对话发普通消息即可续办。会话与原生上下文仍保存在各自原位置。手动归档和工作区关闭继续走各自的入口。
+
+有更晚输入、待发附件、待确认输出、审批、原生待答问题或后台工作时，运行器会保留当前进程，并在重新取得空闲证据后起算。交接先记录最后处理的输入序号，再关闭该代进程的接收。daemon 在开始下一代前核对旧 runner 和后端已退出，从 Relay 的持久消息续接。普通后台进程使用独立于派单的代际标记，Dot 交接保留原 grant 和任务绑定。
+
+| 路径 | 续办依据 |
+| --- | --- |
+| Claude Code | SDK 使用原项目 JSONL 与显式原生会话 ID。续办校验原目录、权限配置和原生 ID。 |
+| Codex | app-server 用原 thread ID 与持久线程。原有普通聊天、手动 `/sleep` 和托管任务交接继续使用同一个检查点。 |
+| CodeBuddy | ACP `session/load` 读取原会话与本地历史。运行器核对原会话 ID，并复用已有权限与模型选项。 |
+| Antigravity | 保留原托管 stream-json 路径。普通会话等待带登录的原生恢复验证。SDK 和 legacy 路径保持原生命周期。 |
+| Gemini、OpenClaw、dsh、通用 ACP | 当前 Happy 路径缺少通过真实启动与原 ID 回读验证的续办。 |
+| 交互终端、tmux、旁聊、分叉、Hosted Dot、专有认证或启动环境 | 保留对应入口的生命周期和认证。 |
+
+会话详情与现有授权的 `happy_status` 读取相同的休眠摘要。摘要记录适用性、有效阈值、起算和计划时间、实际探测、阻塞、进程退出确认和唤醒时间。旧记录的缺失证据显示为未知。进程代际标记、会话密钥和派发绑定留在本机。会话详情沿用账号会话访问权限，Dot 查询沿用原 grant 及会话归属。
+
+普通路径的隔离浏览器验收使用 `packages/happy-app/scripts/codex-session-sleep.e2e.mjs`。脚本支持对照旧 CLI、Claude 和 CodeBuddy 的自然探测，另外覆盖 Codex 的手动休眠路径。隔离验收使用真实执行器进程与本地模型接口，生产默认阈值及真机结果单独记录。
+
+## 已有托管任务验收
+
 2026-12-02，使用独立目录、Happy HOME、Relay、Worker、Dot grant 和回环模型服务。串行通过真实 HTTP MCP `happy_create_task`、`happy_send`、`happy_request_status`、`happy_status`、`happy_result` 验证。测试为休眠设置 4 秒阈值，生产默认 30 分钟。
 
 ## 执行器与认证

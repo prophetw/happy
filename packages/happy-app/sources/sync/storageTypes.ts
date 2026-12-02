@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RigBotSchema, HumanInterventionSchema, HumanInterventionReplySchema } from '@slopus/happy-wire';
+import { RigBotSchema, HumanInterventionSchema, HumanInterventionReplySchema, sessionSleepSchema } from '@slopus/happy-wire';
 import type { SessionAvatarDescriptor } from './sessionAvatarTypes';
 import type { ProjectAvatar } from './projectTypes';
 import { TestloopDotsMetadataSchema } from './testloopDots';
@@ -216,6 +216,7 @@ export const MetadataSchema = z.object({
     dangerouslySkipPermissions: z.boolean().nullish(), // Claude --dangerously-skip-permissions mode (or null when unknown)
     lifecycleState: z.string().optional(),
     lifecycleStateSince: z.number().optional(),
+    sleep: sessionSleepSchema.optional().catch(undefined),
     archivedBy: z.string().optional(),
     archiveReason: z.string().optional(),
     /**

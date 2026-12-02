@@ -12,7 +12,7 @@
  */
 
 import { storage } from '@/sync/storage';
-import { isSleepingCodexSession } from '@/sync/sessionArchive';
+import { isSleepingSession } from '@/sync/sessionArchive';
 import { machineBash } from '@/sync/ops';
 import { isWorktreePath, removeWorktree } from '@/utils/worktree';
 import { Modal } from '@/modal';
@@ -35,7 +35,7 @@ export async function maybeCleanupWorktree(
 
     // 1. A sleeping Codex will resume in its original worktree.
     const otherOnSameWorktree = Object.values(storage.getState().sessions).some(
-        s => s.id !== sessionId && s.metadata?.path === sessionPath && (s.active || isSleepingCodexSession(s.metadata)),
+        s => s.id !== sessionId && s.metadata?.path === sessionPath && (s.active || isSleepingSession(s.metadata)),
     );
     if (otherOnSameWorktree) {
         return;

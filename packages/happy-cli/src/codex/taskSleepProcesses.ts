@@ -13,6 +13,9 @@ const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 const live = (state: string) => state !== 'Z' && state !== 'X';
 const procPath = (pid: number) => `/proc/${pid}`;
 const taskMarker = (workspaceID: string) => Buffer.from(`HAPPY_TASK_ID=${workspaceID}\0`);
+type RunnerScope = string | { generation: string };
+const scopeMarker = (scope: RunnerScope) => typeof scope === 'string' ? taskMarker(scope)
+    : Buffer.from(`HAPPY_SESSION_SLEEP_GENERATION=${scope.generation}\0`);
 
 async function hasTaskMarker(path: string, marker: Buffer) {
     const env = await readFile(path + '/environ');
@@ -109,7 +112,7 @@ const blocked = (reason: string, pid?: number): ProcessProbe => ({ idle: false, 
 
 /** Check for children outside the app-server's own terminal/task inventory. */
 export async function taskRunnerProcessesIdle(
-    transportPID: number, workspaceID: string, bridgeEntrypoint: string, bridgeUrl?: string,
+    transportPID: number, scope: RunnerScope, bridgeEntrypoint: string, bridgeUrl?: string,
 ): Promise<ProcessProbe> {
     const runnerPID = process.pid;
     const uid = process.getuid?.();
@@ -120,7 +123,7 @@ export async function taskRunnerProcessesIdle(
         const transport = await readLiveProcess(transportPID);
         if (runner?.group !== runnerPID || transport?.parent !== runnerPID || transport.group !== runnerPID
             || transport.start < runner.start) return blocked('transport-owner', transportPID);
-        const marker = taskMarker(workspaceID);
+        const marker = scopeMarker(scope);
         const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
         if (names.length > 32_768) return blocked('process-limit');
         const outside: { process: Process; tagged: boolean }[] = [];
@@ -205,14 +208,14 @@ export async function taskRunnerProcessesIdle(
     }
 }
 
-export function taskBackendIdle(workspaceID: string, backend: number | string, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
-    return taskProcessesIdle(workspaceID, (pid, path) => typeof backend === 'number'
+export function taskBackendIdle(scope: RunnerScope, backend: number | string, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
+    return taskProcessesIdle(scope, (pid, path) => typeof backend === 'number'
         ? Promise.resolve(pid === backend)
         : readlink(path + '/exe').then(executable => executable === backend), bridge && typeof backend === 'number' ? { ...bridge, parent: backend } : undefined);
 }
 
 async function taskProcessesIdle(
-    workspaceID: string, isBackend: (pid: number, path: string) => Promise<boolean>,
+    scope: RunnerScope, isBackend: (pid: number, path: string) => Promise<boolean>,
     companion?: { entrypoint: string; url: string; parent: number },
 ): Promise<ProcessProbe> {
     const runnerPID = process.pid;
@@ -220,7 +223,7 @@ async function taskProcessesIdle(
     if (process.platform !== 'linux' || uid === undefined) return blocked('unsupported');
     let pid = runnerPID;
     try {
-        const marker = taskMarker(workspaceID);
+        const marker = scopeMarker(scope);
         const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
         const runnerStartedAt = Number((await readProcessStat('/proc/self'))[19]);
         if (names.length > 32_768 || !Number.isSafeInteger(runnerStartedAt)) return blocked('process-limit');
@@ -237,7 +240,7 @@ async function taskProcessesIdle(
                     transportSeen = true;
                     continue;
                 }
-                if (child.group === runnerPID) {
+                if (child.group === runnerPID || child.parent === runnerPID || child.parent === companion?.parent) {
                     if (!companion || child.parent !== companion.parent) return blocked('runner-group', pid);
                     const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
                     const exe = basename(await readlink(path + '/exe'));
@@ -269,11 +272,11 @@ export async function taskRunnerStartTicks(pid: number) {
 
 export async function taskBackendExited(
     group: number | readonly number[],
-    task?: { workspaceID: string; ownerStartTicks: number },
+    task?: { workspaceID: string; ownerStartTicks: number } | { generation: string; ownerStartTicks?: number },
 ) {
     if (process.platform !== 'linux') return false;
     const groups = typeof group === 'number' ? [group] : group;
-    const marker = task && taskMarker(task.workspaceID);
+    const marker = task && scopeMarker('generation' in task ? task : task.workspaceID);
     const uid = process.getuid?.();
     if (marker && uid === undefined) return false;
     const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
@@ -291,7 +294,7 @@ export async function taskBackendExited(
             if (task && marker && (await stat(path)).uid === uid) {
                 const start = Number(fields[19]);
                 if (!(start > 0 && Number.isSafeInteger(start))) return false;
-                if (start >= task.ownerStartTicks) {
+                if (start >= (task.ownerStartTicks ?? 0)) {
                     const probe = await probeOutsideTaskMarker(Number(name), start, marker);
                     if (probe.status === 'unreadable' || (probe.status === 'ok' && probe.tagged)) return false;
                 }

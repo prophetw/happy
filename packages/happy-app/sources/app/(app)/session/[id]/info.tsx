@@ -5,6 +5,7 @@ import { Ionicons, Octicons } from '@expo/vector-icons';
 import { Typography } from '@/constants/Typography';
 import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
+import { SessionSleepDetails } from '@/components/SessionSleepDetails';
 import { ItemList } from '@/components/ItemList';
 import { GitLineChanges } from '@/components/GitLineChanges';
 import { useSession, useIsDataReady, useSessionGitStatus, useSessionGitStatusFiles } from '@/sync/storage';
@@ -28,7 +29,7 @@ import { getRigIdentity, isRigMetadata } from '@/sync/rig';
 import { MOBILE_GLASS_HEADER_HEIGHT } from '@/components/navigation/headerMetrics';
 import { navigateToSession } from '@/hooks/useNavigateToSession';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
-import { isSleepingCodexSession } from '@/sync/sessionArchive';
+import { isSleepingSession } from '@/sync/sessionArchive';
 
 function formatSandboxMetadata(sandbox: unknown, homeDir?: string): string {
     if (sandbox === null || sandbox === undefined) {
@@ -149,14 +150,14 @@ function SessionInfoContent({ session }: { session: Session }) {
         }
 
         // Try to kill the CLI process; if it's already dead, force-archive via server
-        const wasSleepingCodex = isSleepingCodexSession(session.metadata);
-        const killResult = wasSleepingCodex ? undefined : await sessionKill(session.id);
+        const wasSleeping = isSleepingSession(session.metadata);
+        const killResult = wasSleeping ? undefined : await sessionKill(session.id);
         if (!killResult?.success) {
             if (session.metadata?.bot) {
                 throw new HappyError(killResult?.message || 'Connect to the bot’s machine to archive it.', false);
             }
-            const result = await sessionArchive(session.id, { wasSleepingCodex });
-            if (wasSleepingCodex && !result.success) {
+            const result = await sessionArchive(session.id, { wasSleeping });
+            if (wasSleeping && !result.success) {
                 throw new HappyError(result.message || t('sessionInfo.failedToArchiveSession'), false);
             }
         }
@@ -328,6 +329,8 @@ function SessionInfoContent({ session }: { session: Session }) {
                         />
                     </ItemGroup>
                 )}
+
+                <SessionSleepDetails session={session} />
 
                 {/* Session Details */}
                 <ItemGroup>

@@ -5,7 +5,7 @@ import { open } from 'node:fs/promises';
 import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose } from 'happy-agent/automation';
 
 import { ApiClient } from '@/api/api';
-import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
 import { taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { resolveClaudeCodeExecutable } from './sdk/claudeExecutable';
 import { claudeCheckSession } from './utils/claudeCheckSession';
@@ -182,10 +182,11 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
     const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
-    const taskSleepWorkspace = taskIdleSleepWorkspace(options.startedBy);
+    const { policy: sleepPolicy, scope: sleepScope } = backendIdleSleep(metadata, options.startingMode === 'remote');
+    metadata.sleep = sleepPolicy;
     const resumeArg = options.claudeArgs?.indexOf('--resume') ?? -1;
     const nativeId = resumeArg >= 0 ? options.claudeArgs?.[resumeArg + 1] : undefined;
-    const wakeAfterSeq = taskWakeAfterSeq(taskSleepWorkspace, reconnectSessionId, nativeId);
+    const wakeAfterSeq = taskWakeAfterSeq(sleepScope, reconnectSessionId, nativeId);
     if (wakeAfterSeq !== undefined) {
         if (!reconnectKeyBase64 || !reconnectVariant || !nativeId || !/^[a-f0-9-]{36}$/i.test(nativeId)
             || !claudeCheckSession(nativeId, workingDirectory)) throw new Error('Saved Claude session cannot be resumed.');
@@ -321,9 +322,13 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const workspaceID = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && workingDirectory.endsWith('/worktrees/'+launchWorkspace) ? launchWorkspace : undefined;
     const session = api.sessionSyncClient(response, { initialReceivedSeq: wakeAfterSeq ?? deliveryCursor ?? 0,
-        ...(workspaceID || taskSleepWorkspace ? { requireOutboxReceipts: true } : {}),
+        ...(workspaceID || sleepScope ? { requireOutboxReceipts: true } : {}),
         ...(wakeAfterSeq !== undefined ? { deferMessageReception: true } : {}) });
-    const taskSleep = taskSleepWorkspace && createTaskIdleSleep(session, response, wakeAfterSeq);
+    const taskSleep = sleepScope && createTaskIdleSleep(session, response, wakeAfterSeq, {
+        policy: sleepPolicy,
+        ordinary: typeof sleepScope !== 'string',
+        resume: () => ({ permissionMode: currentPermissionMode, model: currentModel }),
+    });
 
     // On reconnect, un-archive the session and skip replaying old messages only
     // when no delivered cursor exists (upgrading an older session).
@@ -1001,7 +1006,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     registerKillSessionHandler(session.rpcHandlerManager, () => cleanup({ archive: true }));
 
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;
-    const noPendingInput=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0&&!session.hasPendingAttachments();
+    const noPendingInput=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0&&!session.hasPendingAttachments()
+        && !pendingClaudeGoalAction;
     const stillIdle=(sequence:number)=>noPendingInput(sequence)&&session.hasConfirmedOutbox();
     if (taskSleep && wakeAfterSeq !== undefined) {
         await taskSleep.wake(nativeId!);
@@ -1049,14 +1055,14 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
                     }
                 } catch { /* fall through to idle sleep check */ }
             }
-            if (taskSleep && taskSleepWorkspace) {
+            if (taskSleep && sleepScope) {
                 taskSleep.completed(sequence, threadID);
                 if (await taskSleep.trySleep(() => nativeIdle() && noPendingInput(sequence), async id => {
                     if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
-                    const processes = await taskBackendIdle(taskSleepWorkspace, realpathSync(resolveClaudeCodeExecutable()));
+                    const processes = await taskBackendIdle(sleepScope, realpathSync(resolveClaudeCodeExecutable()));
                     if (!processes.idle) {
                         logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-                        return processes.reason === 'process-read' ? 'retry' : false;
+                        return processes.reason === 'process-read' ? 'retry' : 'background-process';
                     }
                     const file = await open(join(getProjectPath(workingDirectory), id + '.jsonl'), 'r');
                     try {

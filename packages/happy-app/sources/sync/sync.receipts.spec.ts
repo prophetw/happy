@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
 import { createReducer, reducer, registerUserMessageServerIds } from './reducer/reducer';
-import { isSleepingCodexSession } from './sessionArchive';
+import { isSleepingSession } from './sessionArchive';
 import { messageSortKey } from './typesMessage';
 import { normalizeRawMessage, type NormalizedMessage } from './typesRaw';
 
@@ -74,7 +74,7 @@ function transport(state: ReturnType<typeof createReducer>, sleeping = false) {
         target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
     });
     const dependencies = {
-        apiSocket, storage, normalizeRawMessage, isSleepingCodexSession, log: { log() {} }, getServerUrl: () => 'https://test.invalid',
+        apiSocket, storage, normalizeRawMessage, isSleepingSession, log: { log() {} }, getServerUrl: () => 'https://test.invalid',
         SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT,
         require: (path: string) => {
             if (path === './relayMigrations') return { waitForRelaySessionMigration: async () => {} };
@@ -151,7 +151,9 @@ describe('receipt transport races', () => {
         }
         visit(parsed);
         expect(adapter).toBeDefined();
-        const state: { sessionMessages: Record<string, { reducerState: ReturnType<typeof createReducer> }> } = { sessionMessages: {} };
+        const state: { sessions: Record<string, never>; sessionMessages: Record<string, { reducerState: ReturnType<typeof createReducer> }> } = {
+            sessions: {}, sessionMessages: {},
+        };
         const set = (update: (current: typeof state) => Partial<typeof state>) => Object.assign(state, update(state));
         const javascript = ts.transpile(`const apply = ${adapter!.getText(parsed)}; return apply;`, { target: ts.ScriptTarget.ES2022 });
         const apply = new Function('set', 'createReducer', 'registerUserMessageServerIds', 'messageSortKey', javascript)(

@@ -77,7 +77,15 @@ describe('independent approval/authentication', () => {
     });
     it('permits only explicit existing sessions in the bound project', async () => {
         const r = await setup(), grant = await r.connect({ sessionIDs: ['existing'] }); await r.startWorker();
-        expect((await r.client.request('GET', '/sessions/existing/status', undefined, grant)).ok).toBe(true);
+        const model = (await r.transport.sessions()).sessions.find((s: { id: string }) => s.id === 'existing');
+        model.metadata.lifecycleState = 'sleeping';
+        model.metadata.sleep = { applicable: true, reason: 'managed-task', idleMs: 1800000, sleepingAt: Date.now(), generation: 'local-only' };
+        r.setProcess('stopped');
+        const status = await r.client.request('GET', '/sessions/existing/status', undefined, grant);
+        expect(status.data).toMatchObject({ process: 'stopped', sleep: { phase: 'sleeping', idleMs: 1800000 } });
+        expect(status.data.sleep).not.toHaveProperty('generation');
+        const other = new ProofClient(`${r.address}${base}`, r.otherIdentity, 'client', { allowLoopback: true });
+        expect((await other.request('GET', '/sessions/existing/status', undefined, grant)).error.code).toBe('SCOPE_DENIED');
         const denied = await r.client.request('POST', '/connections', { workerID: 'worker', machineID: 'machineA', projectID: 'projectA', methods: ['sessions.send'], sessionIDs: ['foreign'], expiresAt: Date.now()+60000 });
         expect(denied.error.code).toBe('SCOPE_DENIED');
     });

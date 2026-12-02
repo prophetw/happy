@@ -2,13 +2,14 @@ import type { Session } from './storageTypes';
 import { isRigMetadata } from './rig';
 import { testloopDotsKind } from './testloopDotsList';
 
-export function isSleepingCodexSession(metadata: Session['metadata'] | undefined): boolean {
-    return metadata?.flavor === 'codex' && metadata.lifecycleState === 'sleeping';
+export function isSleepingSession(metadata: Session['metadata'] | undefined): boolean {
+    return metadata?.lifecycleState === 'sleeping'
+        && ['claude', 'codex', 'codebuddy', 'agy'].includes(metadata.flavor ?? '');
 }
 
 /**
  * A session the agent retired, or a Happy CLI session that has ended.
- * Disconnected Rig sessions, hosted Dots, and sleeping Codex chats remain
+ * Disconnected Rig sessions, hosted Dots, and sleeping chats remain
  * available without a heartbeat.
  *
  * Archived sessions never sit inside a project card: they trail the list as
@@ -24,5 +25,5 @@ export function isSessionArchived(session: Session, archiving: ReadonlySet<strin
     return archiving.has(session.id)
         || session.metadata?.lifecycleState === 'archived'
         || (!isRigMetadata(session.metadata) && !testloopDotsKind(session)
-            && !isSleepingCodexSession(session.metadata) && !session.active);
+            && !isSleepingSession(session.metadata) && !session.active);
 }

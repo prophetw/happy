@@ -8,3 +8,4 @@ export * from './rigMetadata';
 export * from './relaySwitch';
 export * from './humanIntervention';
 export * from './workspaceManagement';
+export * from './sessionSleep';

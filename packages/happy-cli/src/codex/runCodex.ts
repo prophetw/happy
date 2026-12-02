@@ -1,5 +1,7 @@
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
 import { taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
+import { idleSleepDelay, isOrdinarySleepSession, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
+import type { SessionSleep } from '@slopus/happy-wire';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { render } from "ink";
 import React from "react";
@@ -96,22 +98,10 @@ function hasCodexSubagentReference(message: Record<string, unknown>): boolean {
 
 const SLEEP_COMMAND_NAME = 'sleep';
 const SLEEP_COMMAND = `/${SLEEP_COMMAND_NAME}`;
-const DEFAULT_IDLE_SLEEP_MS = 30 * 60_000;
 const IDLE_SLEEP_RECHECK_MS = 5_000;
-
-function readIdleSleepDelay(raw: string | undefined): number {
-    if (raw === undefined || !/^[0-9]+$/.test(raw)) return DEFAULT_IDLE_SLEEP_MS;
-    const delay = Number(raw);
-    return delay <= 2_147_483_647 ? delay : DEFAULT_IDLE_SLEEP_MS;
-}
 
 function isArchived(metadata: Metadata): boolean {
     return metadata.lifecycleState === 'archived' || metadata.lifecycleState === 'archiveRequested';
-}
-
-function isDerivedOrTaskSession(metadata: Metadata): boolean {
-    return Boolean(metadata.happyTask || metadata.happyTaskRestriction || metadata.parentSessionId
-        || metadata.forkedFromMessageId || metadata.isSideChat);
 }
 
 const DEFAULT_CODEX_MODEL = 'gpt-6.1-sol';
@@ -217,16 +207,22 @@ export async function runCodex(opts: {
     const backgroundRunner = opts.startedBy === 'daemon' && !process.stdin.isTTY && !process.stdout.isTTY
         && !forkedFromSessionId && !forkedFromMessageId && !isSideChat && !process.env.HAPPY_FORK_CODEX_THREAD_ID;
     const sleepSupported = backgroundRunner
-        && !isDerivedOrTaskSession(metadata)
+        && isOrdinarySleepSession(metadata)
         && !process.env.HAPPY_TASK_ID && !process.env.HAPPY_TASK_ROOT && !process.env.HAPPY_TASK_TITLE
-        && !readAutomationCreateBinding();
+        && !readAutomationCreateBinding() && process.env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH !== '1';
     const launchWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     const autoCloseWorkspace = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && process.cwd().endsWith('/worktrees/' + launchWorkspace) ? launchWorkspace : undefined;
     const taskSleepSupported = backgroundRunner && process.env.HAPPY_CODEX_TASK_SLEEP === '1'
         && !!launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && process.platform === 'linux';
-    const idleSleepMs = sleepSupported || taskSleepSupported ? readIdleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS) : 0;
+    const sleepPolicy = sessionSleepPolicy(metadata, {
+        managed: taskSleepSupported, nativeSupported: true, idleMs: idleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS, true),
+    });
+    metadata.sleep = sleepPolicy;
+    const idleSleepMs = sleepSupported || taskSleepSupported ? sleepPolicy.idleMs ?? 0 : 0;
+    const generation = sleepSupported ? ordinarySleepGeneration() : undefined;
+    const sleepProcessScope = taskSleepSupported ? launchWorkspace : generation && { generation };
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
     metadata.codexCapabilities = { steering: true, asyncUserInput: !restriction };
@@ -247,6 +243,7 @@ export async function runCodex(opts: {
     const rawWakeAfterSeq = process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     const wakeAfterSeq = rawWakeAfterSeq === undefined ? undefined : Number(rawWakeAfterSeq);
+    const previousSleep = wakeAfterSeq === undefined ? undefined : previousSleepSummary();
     if (wakeAfterSeq !== undefined && ((!sleepSupported && !taskSleepSupported) || !reconnecting || !opts.resumeThreadId
         || !/^[1-9][0-9]*$/.test(rawWakeAfterSeq ?? '') || !Number.isSafeInteger(wakeAfterSeq))) {
         throw new Error('Invalid Codex wake checkpoint');
@@ -307,7 +304,7 @@ export async function runCodex(opts: {
 
     const runningMetadata = (current: Metadata): Metadata => {
         const slashCommands = new Set(current.slashCommands ?? []);
-        if (sleepSupported && !isDerivedOrTaskSession(current)) slashCommands.add(SLEEP_COMMAND_NAME);
+        if (sleepSupported && isOrdinarySleepSession(current)) slashCommands.add(SLEEP_COMMAND_NAME);
         else slashCommands.delete(SLEEP_COMMAND_NAME);
         return {
             ...current,
@@ -397,6 +394,17 @@ export async function runCodex(opts: {
         const timer = setTimeout(() => deadline.abort(), delay);
         timer.unref();
         idleSleep = { phase, signal: deadline.signal, timer };
+    };
+    type SleepObservation = Pick<SessionSleep, 'idleSince' | 'dueAt' | 'probedAt' | 'block'>;
+    let sleepObservation: SleepObservation = { block: 'awaiting-completed-turn' };
+    const observeSleep = (change: SleepObservation) => {
+        if (!sleepPolicy.applicable) return;
+        const next = { ...sleepObservation, ...change };
+        if (Object.keys(next).every(key => next[key as keyof SleepObservation] === sleepObservation[key as keyof SleepObservation])) return;
+        sleepObservation = next;
+        void session.updateMetadata(current => current.hostPid === process.pid && current.lifecycleState === 'running'
+            ? { ...current, sleep: { ...sleepPolicy, ...current.sleep, ...next } } : current, true)
+            .catch(error => logger.debug('[Codex] Could not publish idle state:', error));
     };
 
     session.onFileEvent((fileEvent) => {
@@ -507,6 +515,7 @@ export async function runCodex(opts: {
     let receivedSequence: number | undefined;
     session.onUserMessage(message => {
         cancelIdleSleep();
+        observeSleep({ idleSince: undefined, dueAt: undefined, block: 'pending-input' });
         receivedInput++;
         receivedSequence = message.seq;
         inputHandlersPending++;
@@ -1081,7 +1090,7 @@ export async function runCodex(opts: {
         && remoteModeState.currentModel === launchMode.model && remoteModeState.currentEffort === launchMode.effort
         && (!sandboxConfig?.enabled || client.sandboxEnabled) && !currentAppendSystemPrompt;
     const sleepEligible = (current: Metadata, trigger?: 'idle') => !isArchived(current)
-        && (sleepSupported && !isDerivedOrTaskSession(current) || trigger === 'idle' && taskSleepEligible(current));
+        && (sleepSupported && isOrdinarySleepSession(current) || trigger === 'idle' && taskSleepEligible(current));
     const isIdleAt = (afterSeq: number) => !shouldExit && !killRequested && !thinking && !client.turnId
         && !abortInProgress && pendingGoalActions === 0 && !inputHandlingFailed
         && receivedSequence === afterSeq && inputHandlersPending === 0 && messageQueue.size() === 0
@@ -1100,8 +1109,14 @@ export async function runCodex(opts: {
             || !response || !current || !sleepEligible(current, 'idle') || !checkpoint) return;
         const afterSeq = checkpoint.afterSeq;
         if (afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox()) {
+            const idleSince = Date.now();
+            observeSleep({ idleSince, dueAt: idleSince + idleSleepMs, block: undefined });
             scheduleIdleSleep('sleep', idleSleepMs);
         } else if ((afterSeq !== undefined && afterSeq === receivedSequence) || inputHandlersPending > 0) {
+            observeSleep({ idleSince: undefined, dueAt: undefined,
+                block: permissionHandler.hasPendingRequests() ? 'pending-approval'
+                    : inputHandlersPending || session.hasPendingAttachments() ? 'pending-input'
+                    : !isIdleAt(afterSeq ?? -1) ? 'native-work' : 'unconfirmed-output' });
             // Receipts and any outstanding steer can settle after the native turn.
             scheduleIdleSleep('confirm', IDLE_SLEEP_RECHECK_MS);
         }
@@ -1153,7 +1168,7 @@ export async function runCodex(opts: {
         const transportPID = client.transportPID;
         const isIdle = () => isIdleAt(afterSeq) && receivedInput === observedInput
             && client.threadId === threadId && goalRevision === observedGoalRevision
-            && (!taskSleepSupported || client.transportPID === transportPID);
+            && (!sleepProcessScope || client.transportPID === transportPID);
         const verifyCheckpoint = async () => {
             try {
                 return await (trigger === 'idle'
@@ -1173,9 +1188,9 @@ export async function runCodex(opts: {
                 return 'running';
             }
             let processProbe: ProcessProbe | undefined;
-            const nativeThread = await client.readSleepReadyThread(threadId, taskSleepSupported ? async () => {
+            const nativeThread = await client.readSleepReadyThread(threadId, sleepProcessScope ? async () => {
                 if (cancelled() || !isIdle() || !transportPID) return { idle: false, reason: 'transport-or-input-changed' };
-                const processes = await taskRunnerProcessesIdle(transportPID, launchWorkspace!, bridgeEntrypoint, happyServer?.url);
+                const processes = await taskRunnerProcessesIdle(transportPID, sleepProcessScope, bridgeEntrypoint, happyServer?.url);
                 processProbe = processes;
                 if (!processes.idle) {
                     logger.debug('[Codex] Task sleep process check declined', { reason: processes.reason, pid: processes.pid });
@@ -1183,6 +1198,10 @@ export async function runCodex(opts: {
                 return processes;
             } : undefined);
             if (trigger === 'idle' && (cancelled() || !isIdle())) return 'running';
+            observeSleep({ probedAt: Date.now(),
+                block: nativeThread?.path ? undefined : processProbe && !processProbe.idle
+                    ? processProbe.reason === 'process-read' ? 'process-check-unavailable' : 'background-process'
+                    : 'native-session-unavailable' });
             if (!nativeThread?.path) {
                 if (trigger === 'idle' && processProbe && !processProbe.idle && processProbe.reason === 'process-read' && isIdle()) {
                     showStatus('Could not read host processes for idle sleep. Will retry shortly.');
@@ -1228,7 +1247,8 @@ export async function runCodex(opts: {
             try {
                 await session.updateMetadata(current => {
                     if (!sleepEligible(current, trigger)) throw new Error('Session is ineligible for sleep');
-                    return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now() };
+                    return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now(),
+                        ...(current.sleep && { sleep: { ...current.sleep, sleepingAt: undefined, block: undefined } }) };
                 }, true);
                 if (trigger === 'idle' && isIdle() && !await verifyCheckpoint()) {
                     return cancelHandoff('Could not confirm that Codex is still idle.', 'retry-checkpoint');
@@ -1248,6 +1268,8 @@ export async function runCodex(opts: {
                 afterSeq,
                 proof: encodeBase64(response.encryptionKey),
                 ...(trigger ? { trigger } : {}),
+                ...(generation && { resume: { permissionMode: remoteModeState.currentPermissionMode,
+                    model: remoteModeState.currentModel, effort: remoteModeState.currentEffort } }),
             }).catch(() => ({ status: 'unknown' as const, reason: 'The daemon response was unavailable' }));
             const reason = result.reason ? ` (${result.reason})` : '';
             if (result.status === 'rejected') {
@@ -1294,14 +1316,15 @@ export async function runCodex(opts: {
                 announce: !isSideChat && wakeAfterSeq === undefined,
                 publishMetadata: wakeAfterSeq === undefined,
                 restricted: !!restriction,
-                ...(wakeAfterSeq !== undefined && taskSleepSupported && !restriction ? {
+                ...(wakeAfterSeq !== undefined && (taskSleepSupported || previousSleep?.reason === 'background-session') && !restriction ? {
                     launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled), model: launchMode.model },
                 } : {}),
             });
             if (wakeAfterSeq !== undefined) {
                 await session.updateMetadata(current => {
                     if (!current || isArchived(current)) throw new Error('Codex session was archived while waking');
-                    return { ...runningMetadata(current), codexThreadId: resumed.threadId };
+                    return { ...runningMetadata(current), codexThreadId: resumed.threadId,
+                        sleep: { ...previousSleep, ...sleepPolicy, wokeAt: Date.now(), idleSince: undefined, dueAt: undefined, block: 'pending-input' } };
                 }, true);
             }
             // Wake ownership must be acknowledged before this process consumes input.

@@ -13,7 +13,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import { Credentials, readSettings } from '@/persistence';
 import { initialMachineMetadata } from '@/daemon/run';
-import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
 import { taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -559,7 +559,8 @@ export async function runAcp(opts: {
     sandbox: settings.sandboxConfig,
   });
   const reconnectId = isCodeBuddy ? process.env.HAPPY_RECONNECT_SESSION_ID : undefined;
-  const sleepWorkspace = isCodeBuddy ? taskIdleSleepWorkspace(opts.startedBy) : undefined;
+  const { policy: sleepPolicy, scope: sleepWorkspace } = backendIdleSleep(metadata, isCodeBuddy, isCodeBuddy);
+  metadata.sleep = sleepPolicy;
   const wakeAfterSeq = isCodeBuddy ? taskWakeAfterSeq(sleepWorkspace, reconnectId, opts.resumeSessionId) : undefined;
   if (wakeAfterSeq !== undefined) metadata.codebuddySessionId = opts.resumeSessionId;
   let response: ApiSession | null;
@@ -612,7 +613,11 @@ export async function runAcp(opts: {
       },
     });
   session = initialSession;
-  const taskSleep = sleepWorkspace && response ? createTaskIdleSleep(session, response, wakeAfterSeq) : undefined;
+  const taskSleep = sleepWorkspace && response ? createTaskIdleSleep(session, response, wakeAfterSeq, {
+    policy: sleepPolicy,
+    ordinary: typeof sleepWorkspace !== 'string',
+    resume: () => ({ permissionMode: currentPermissionMode, model: currentModel ?? undefined }),
+  }) : undefined;
   if (reconnectId) session.suppressNextArchiveSignal();
 
   const reportSessionStarted = async (ready: ApiSession, readyMetadata = metadata) => {
@@ -1170,7 +1175,7 @@ export async function runAcp(opts: {
           const processes = await taskBackendIdle(sleepWorkspace, pid, { entrypoint: bridgeEntrypoint, url: happyServer.url });
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-            return processes.reason === 'process-read' ? 'retry' : false;
+            return processes.reason === 'process-read' ? 'retry' : 'background-process';
           }
           return await confirmCodeBuddyTranscript(id);
         },

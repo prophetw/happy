@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { decodeBase64, decrypt } from '@/api/encryption';
-import { sessionAttentionVisibility } from '@/api/sessionAttention';
 import { FileEventMessageSchema, UserMessageSchema, type Metadata } from '@/api/types';
 import type { SessionEncryptionData } from './types';
 import { readLinuxProcess } from 'happy-agent/automation';
+import { isOrdinarySleepSession, sleepGenerationPattern } from './sessionSleepPolicy';
 
 type SleepState = {
   metadata: string;
@@ -61,12 +61,28 @@ export function nativeSleepSessionId(metadata: Metadata): string | undefined {
     }
 }
 
+/** The PID and inherited marker must match the launch that this daemon recorded. */
+export function readOrdinarySleepProcess(pid: number, cwd: string, generation: string | undefined) {
+    if (!generation || !sleepGenerationPattern.test(generation)) return;
+    try {
+        const identity = readLinuxProcess(pid);
+        if (!identity || identity.uid !== process.getuid?.() || identity.processGroup !== pid || identity.cwd !== cwd) return;
+        const marker = `HAPPY_SESSION_SLEEP_GENERATION=${generation}`;
+        if (!readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').includes(marker)
+            || !isDeepStrictEqual(readLinuxProcess(pid), identity)) return;
+        return identity;
+    } catch {
+        return;
+    }
+}
+
 export function sessionSleepOwner(metadata: Metadata | undefined, machineId: string, pid: number, workspaceID?: string): metadata is Metadata {
-  return !!metadata && (metadata.flavor === 'codex' || !!workspaceID && ['claude', 'agy', 'codebuddy'].includes(metadata.flavor ?? '')) && metadata.hostPid === pid && metadata.machineId === machineId
+  return !!metadata && (['codex', 'claude', 'codebuddy'].includes(metadata.flavor ?? '') || !!workspaceID && metadata.flavor === 'agy')
+    && metadata.hostPid === pid && metadata.machineId === machineId
     && metadata.startedBy === 'daemon' && metadata.startedFromDaemon === true
     && typeof metadata.path === 'string' && isAbsolute(metadata.path)
         && (workspaceID ? !metadata.happyTask || metadata.happyTask.taskId === workspaceID
-            : !metadata.happyTask && !metadata.happyTaskRestriction && sessionAttentionVisibility(metadata) === 'normal')
+            : isOrdinarySleepSession(metadata))
         && !metadata.isSideChat
     && !metadata.parentSessionId && !metadata.forkedFromMessageId
         && !('bot' in metadata && metadata.bot);

@@ -20,7 +20,7 @@ import { DuplicateSheet } from '@/components/DuplicateSheet';
 import type { SessionActionShortcutId } from '@/keyboard/shortcuts';
 import { isRigMetadata } from '@/sync/rig';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
-import { isSleepingCodexSession } from '@/sync/sessionArchive';
+import { isSleepingSession } from '@/sync/sessionArchive';
 
 export interface SessionActionItem {
     id: SessionActionShortcutId;
@@ -261,7 +261,7 @@ export function useSessionQuickActions(
 
     const [archivingSession, performArchive] = useHappyAction(async () => {
         const liveMetadata = storage.getState().sessions[session.id]?.metadata ?? session.metadata;
-        const wasSleepingCodex = isSleepingCodexSession(liveMetadata);
+        const wasSleeping = isSleepingSession(liveMetadata);
         if (readTestloopDotsMetadata(liveMetadata)) {
             throw new HappyError('请在 Dots 工作台中管理此 Dot 或工作台；通用归档不会代替 Dot 生命周期操作。', false);
         }
@@ -287,11 +287,11 @@ export function useSessionQuickActions(
 
             // A sleeping chat has no runner to answer a kill RPC. Archive it
             // directly so a later message cannot start a new one.
-            if (wasSleepingCodex || !(await sessionKill(session.id)).success) {
+            if (wasSleeping || !(await sessionKill(session.id)).success) {
                 // Checked, where it used to be fire-and-forget: the row has
                 // already left the list on the strength of this working, and a
                 // fallback that fails quietly would leave a live chat hidden.
-                const archiveResult = await sessionArchive(session.id, { wasSleepingCodex });
+                const archiveResult = await sessionArchive(session.id, { wasSleeping });
                 if (!archiveResult.success) {
                     throw new HappyError(archiveResult.message || t('sessionInfo.failedToArchiveSession'), false);
                 }

@@ -8,8 +8,10 @@ import os from 'os';
 import * as tmp from 'tmp';
 import axios from 'axios';
 import { isDeepStrictEqual } from 'node:util';
+import { randomBytes } from 'node:crypto';
 
 import { ApiClient } from '@/api/api';
+import type { ApiMachineClient } from '@/api/apiMachine';
 import { TrackedSession, SessionEncryptionData, type CodexSessionSleepRequest, type CodexSessionSleepDecision } from './types';
 import { MachineMetadata, DaemonState, Metadata } from '@/api/types';
 import { spawnAgents, type SpawnSessionOptions, type SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
@@ -33,7 +35,7 @@ import { expandEnvironmentVariables } from '@/utils/expandEnvVars';
 import { detectCLIAvailability } from '@/utils/detectCLI';
 import { buildResumeLaunch } from '@/resume/handleResumeCommand';
 import { detectResumeSupport } from '@/resume/localHappyAgentAuth';
-import { encodeBase64, decodeBase64, decrypt } from '@/api/encryption';
+import { encodeBase64, decodeBase64, decrypt, encrypt } from '@/api/encryption';
 import type { ResumeSessionOptions } from '@/api/apiMachine';
 import {
   buildSessionChildEnvironment,
@@ -46,7 +48,7 @@ import { AUTOMATION_DEFAULT_AGENT, buildAutomationCatalog } from './automationOp
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
-import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readPreviousCodexTaskProcess, sameSessionKey } from './codexSleep';
+import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readOrdinarySleepProcess, readPreviousCodexTaskProcess, sameSessionKey } from './codexSleep';
 
 // Keep the on-disk codexSleep shape and the local hibernate endpoint from
 // the original protocol. Scoped checkpoints derive their executor from metadata.
@@ -213,12 +215,13 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const automationUserID = options.automation?.registration.userID;
     let confirmTaskIdle: Awaited<ReturnType<typeof startDaemonAutomation>>['confirmTaskIdle'] | undefined;
     let requestWakeCheck: (id: string) => void = () => {};
+    let updateSleepMetadata: ApiMachineClient['updateSessionMetadata'] | undefined;
 
     const rememberSleepingSession = (id: string, session: PersistedSession) => {
       const sleep = session.codexSleep;
       if (sleep) {
         sleepingSessions.set(id, { ...session, codexSleep: sleep });
-        if (sleep.phase === 'confirmed' || sleep.task) {
+        if (sleep.phase === 'confirmed' || (sleep.task && !session.metadata.sleep)) {
           sleepPollIds.delete(id);
           sleepScanSeqs.delete(id);
         } else {
@@ -339,6 +342,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             metadata: sessionMetadata,
             savedAt: Date.now(),
             lastAliveAt: Date.now(),
+            ...(existingSession?.sleepGeneration && { sleepGeneration: existingSession.sleepGeneration }),
+            ...(sleeping?.codexSleep.dispatchGeneration && { sleepGeneration: sleeping.codexSleep.dispatchGeneration }),
           };
           if (sleeping) {
             try {
@@ -731,7 +736,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           return spawnTrackedHappyProcess({
             args,
             cwd: directory,
-            env: buildSessionChildEnvironment(ambientEnvironment, extraEnv),
+            env: buildSessionChildEnvironment(ambientEnvironment, {
+              ...extraEnv,
+              ...(!automationCreate && (options.token || Object.keys(extraEnv).some(key => key !== 'TMUX_SESSION_NAME'))
+                && { HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH: '1' }),
+            }),
             automationCreate,
             directoryCreated,
             message: directoryCreated ? `The path '${directory}' did not exist. We created a new folder and spawned a new session there.` : undefined,
@@ -776,11 +785,18 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         try { automationCreate?.report(code); }
         catch { logger.warn(`[DAEMON RUN] Could not persist automation create evidence: ${code}`); }
       };
+      const sleepGeneration = process.platform === 'linux' && !automationCreate && !env.HAPPY_TASK_ID
+        && !env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH && ['claude', 'codex', 'codebuddy'].includes(args[0])
+        ? codexWake?.session.codexSleep.dispatchGeneration ?? randomBytes(16).toString('hex') : undefined;
       const happyProcess = spawnHappyCLI(args, {
         cwd,
         detached: true,
         stdio: automationCreate ? ['ignore', 'ignore', 'ignore', 'pipe'] : 'ignore',
-        env: automationCreate ? { ...env, [AUTOMATION_CREATE_ENV]: `${automationCreate.binding.requestID}:${automationCreate.binding.launchID}` } : env,
+        env: {
+          ...env,
+          ...(automationCreate && { [AUTOMATION_CREATE_ENV]: `${automationCreate.binding.requestID}:${automationCreate.binding.launchID}` }),
+          ...(sleepGeneration && { HAPPY_SESSION_SLEEP_GENERATION: sleepGeneration }),
+        },
       });
 
       // A failed spawn can emit error even when no PID was assigned.
@@ -807,6 +823,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         childProcess: happyProcess,
         directoryCreated,
         message,
+        sleepGeneration,
         ...(env.HAPPY_TASK_ID ? { taskWorkspaceID: env.HAPPY_TASK_ID } : {}),
         ...reconnect,
       };
@@ -828,6 +845,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           metadata: { ...reconnect.happySessionMetadataFromLocalWebhook, hostPid: happyProcess.pid },
           savedAt: Date.now(),
           lastAliveAt: Date.now(),
+          ...(sleepGeneration && { sleepGeneration }),
         };
         if (codexWake) {
           const { happySessionId } = reconnect;
@@ -977,10 +995,20 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       }, machineId, bootTimeMs) === 'stopped';
     };
 
-    const confirmSleepingOwnerExit = (id: string, session: SleepingSession): SleepingSession | undefined => {
+    const confirmSleepingOwnerExit = async (id: string, session: SleepingSession): Promise<SleepingSession | undefined> => {
       if (session.codexSleep.phase === 'ready' || session.codexSleep.phase === 'confirmed') return session;
-      if (!recordedOwnerStopped(session, session.codexSleep.phase === 'dispatching')) return;
-      saveSleepingSession(id, { ...session, codexSleep: { ...session.codexSleep, phase: 'ready' } });
+      const sleep = session.codexSleep;
+      const dispatching = sleep.phase === 'dispatching';
+      const generation = dispatching ? sleep.dispatchGeneration : sleep.ownerGeneration;
+      const pid = dispatching ? sleep.dispatchPid : sleep.ownerPid;
+      const since = dispatching ? sleep.dispatchStartedAt : sleep.ownerSavedAt;
+      if (generation && since && since >= bootTimeMs) {
+        if (!await taskBackendExited(pid ? [pid] : [], { generation, ownerStartTicks: sleep.ownerStartTicks })) return;
+      } else if (!recordedOwnerStopped(session, dispatching)) return;
+      if (sleepingSessions.get(id) !== session || shutdownRequested) return;
+      const metadata = session.metadata.sleep && !session.metadata.sleep.sleepingAt
+        ? { ...session.metadata, sleep: { ...session.metadata.sleep, sleepingAt: Date.now() } } : session.metadata;
+      saveSleepingSession(id, { ...session, metadata, codexSleep: { ...sleep, phase: 'ready' } });
       return sleepingSessions.get(id);
     };
 
@@ -992,7 +1020,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       agentStateVersion: session.agentStateVersion,
     });
 
-    const onCodexSessionSleep = async ({ sessionId, pid, threadId, afterSeq, proof, trigger }: CodexSessionSleepRequest): Promise<CodexSessionSleepDecision> => {
+    const onCodexSessionSleep = async ({ sessionId, pid, threadId, afterSeq, proof, trigger, resume }: CodexSessionSleepRequest): Promise<CodexSessionSleepDecision> => {
       const rejected = { status: 'rejected', reason: 'Session could not be handed off to this daemon.' } as const;
       const tracked = pidToTrackedSession.get(pid);
       const userID = automationUserID;
@@ -1008,6 +1036,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       // Resolve it only for this checkpoint, without registering or signalling it.
       let previous: PersistedSession | undefined;
       let previousProcess: ReturnType<typeof readPreviousCodexTaskProcess>;
+      const currentRegistration = readPersistedSession(sessionId);
+      const generation = tracked?.sleepGeneration ?? currentRegistration?.sleepGeneration;
+      let ordinaryProcess: ReturnType<typeof readOrdinarySleepProcess>;
       const requestKey = decodeBase64(proof);
       const previousLaunchMatches = (saved: PersistedSession) => {
         const launch = readPersistedSessionProcess(sessionId);
@@ -1015,15 +1046,18 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           && launch.metadata.hostPid === pid && launch.savedAt === saved.savedAt && launch.savedAt >= bootTimeMs;
       };
       if (!tracked) {
-        if (trigger !== 'idle' || !confirmTaskIdle || !userID || process.platform !== 'linux') return rejected;
+        if (trigger !== 'idle' || process.platform !== 'linux') return rejected;
         try {
           previous = readPersistedSession(sessionId, { strict: true });
           if (!previous || !sameSessionKey(decodeBase64(previous.encryptionKey), requestKey)) return rejected;
           if (!['codex', 'claude', 'agy', 'codebuddy'].includes(previous.metadata.flavor ?? '') || !previousLaunchMatches(previous)) {
             return declinePrevious('previous-runner-registration');
           }
-          previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path, previous.metadata.flavor);
-          if (!previousProcess) return declinePrevious('previous-runner-identity');
+          if (!generation) {
+            if (!confirmTaskIdle || !userID) return rejected;
+            previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path, previous.metadata.flavor);
+            if (!previousProcess) return declinePrevious('previous-runner-identity');
+          }
         } catch {
           return declinePrevious('previous-runner-registration-read');
         }
@@ -1036,11 +1070,18 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || (!workspaceID && automationCreateByPid.has(pid))
         || (workspaceID && (trigger !== 'idle' || !confirmTaskIdle || !userID || process.platform !== 'linux'))
         || !encryption || !sessionSleepOwner(local, machineId, pid, workspaceID)
+        || (!workspaceID && local.flavor !== 'codex' && (!generation || trigger !== 'idle'))
+        || (resume && (!generation || workspaceID))
         || (nativeSleepSessionId(local) && nativeSleepSessionId(local) !== threadId)
         || !sameSessionKey(encryption.encryptionKey, requestKey)) {
         return previous ? declinePrevious('previous-runner-session-binding') : rejected;
       }
-      let ownerStartTicks = previousProcess ? Number(previousProcess.identity.startTicks) : undefined;
+      if (generation && !workspaceID) {
+        ordinaryProcess = readOrdinarySleepProcess(pid, local.path, generation);
+        if (!ordinaryProcess) return rejected;
+      }
+      let ownerStartTicks = ordinaryProcess ? Number(ordinaryProcess.startTicks)
+        : previousProcess ? Number(previousProcess.identity.startTicks) : undefined;
       if (ownerStartTicks !== undefined && (!Number.isSafeInteger(ownerStartTicks) || ownerStartTicks <= 0)) {
         return declinePrevious('previous-runner-identity');
       }
@@ -1048,7 +1089,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         sleep?.phase === 'sleeping' && sleep.threadId === threadId && sleep.ownerPid === pid
         && sleep.afterSeq === afterSeq && sleep.trigger === trigger && sleep.task?.workspaceID === workspaceID
         && (!workspaceID || sleep.task?.userID === userID)
-        && (!previous || sleep.ownerStartTicks === ownerStartTicks);
+        && sleep.ownerGeneration === generation && (!previous || sleep.ownerStartTicks === ownerStartTicks);
       const existingSession = sleepingSessions.get(sessionId);
       const existing = existingSession?.codexSleep;
       if (sameHandoff(existing)) {
@@ -1059,7 +1100,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         || resumesInFlight.has(sessionId)) return rejected;
       let page: Awaited<ReturnType<typeof readCodexSleepPage>>;
       let idleTask;
+      let directoryIdentity: string | undefined;
       try {
+        if (ordinaryProcess) {
+          const directory = await fs.stat(local.path, { bigint: true });
+          directoryIdentity = `${directory.dev}:${directory.ino}`;
+        }
         if (workspaceID) {
           if (tracked && local.flavor === 'codex') {
             if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
@@ -1070,9 +1116,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (!idleTask) return previous ? declinePrevious('previous-runner-task-not-idle-or-authorized') : rejected;
         }
         page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, encryption);
-        if (tracked && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
+        if (tracked && !ordinaryProcess && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
+        if (ordinaryProcess && !isDeepStrictEqual(readOrdinarySleepProcess(pid, local.path, generation), ordinaryProcess)) return rejected;
         if (previous && (!previousLaunchMatches(previous)
-          || !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor), previousProcess))) {
+          || (previousProcess && !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor), previousProcess)))) {
           return declinePrevious('previous-runner-identity-changed');
         }
         if (idleTask && !idleTask.stillIdle()) return previous ? declinePrevious('previous-runner-task-changed') : rejected;
@@ -1082,7 +1129,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           ? 'previous-runner-proof' : 'previous-runner-verification');
       }
       if (shutdownRequested || configuration.serverUrl !== sleepRelayUrl || pidToTrackedSession.get(pid) !== tracked
-        || (tracked && ownerStartTicks !== undefined && (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null))
+        || (tracked?.childProcess && ownerStartTicks !== undefined && (tracked.childProcess.exitCode !== null || tracked.childProcess.signalCode !== null))
         || stoppingPids.has(pid) || registeringPids.has(pid) || !isPidAlive(pid) || resumesInFlight.has(sessionId)) return rejected;
       const concurrent = sleepingSessions.get(sessionId)?.codexSleep;
       if (concurrent !== existing) {
@@ -1103,10 +1150,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         encryptionKey: encodeBase64(encryption.encryptionKey), encryptionVariant: encryption.encryptionVariant,
         seq: page.sleepState.seq, metadataVersion: page.sleepState.metadataVersion, agentStateVersion: page.sleepState.agentStateVersion,
         metadata: page.metadata, savedAt: ownerSavedAt, lastAliveAt: Date.now(),
+        ...(generation && { sleepGeneration: generation }),
         codexSleep: {
           threadId, afterSeq, relayUrl: sleepRelayUrl, archiveVersion: page.sleepState.archiveVersion,
           ownerPid: pid, ownerSavedAt, trigger, phase: 'sleeping',
           ...(ownerStartTicks !== undefined ? { ownerStartTicks } : {}),
+          ...(ordinaryProcess && { ownerGeneration: generation, directoryIdentity, ...(resume && { resume }) }),
           ...(workspaceID && idleTask && userID ? { task: { workspaceID, grantID: idleTask.grantID, userID } } : {}),
         },
       };
@@ -1152,7 +1201,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           || automationUserID !== parkedTask.userID || task.options?.agent !== pendingSleep.metadata.flavor)) {
           return { type: 'error', errorMessage: 'The parked task requires its original automation grant and executor.' };
         }
-        let sleeping = pendingSleep && confirmSleepingOwnerExit(happySessionId, pendingSleep);
+        let sleeping = pendingSleep && await confirmSleepingOwnerExit(happySessionId, pendingSleep);
         if (pendingSleep && !sleeping) {
           return { type: 'error', errorMessage: 'This session may still have a running owner.' };
         }
@@ -1288,6 +1337,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           }
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: task.options?.model,
             permissionMode: task.options?.permissionMode, effortLevel: task.options?.effort }, launch.args[0]);
+        } else if (sleeping?.codexSleep.resume) {
+          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: sleeping.codexSleep.resume.model,
+            permissionMode: sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, launch.args[0]);
+          if (launch.args[0] === 'claude' && sleeping.codexSleep.resume.permissionMode === 'default') {
+            launch.args.push('--permission-mode', 'default');
+          }
         } else {
           if (options?.model) launch.args.push('--model', options.model);
           if (shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
@@ -1299,6 +1354,16 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         await fs.access(launch.cwd, sleeping ? constants.R_OK | constants.X_OK : undefined);
 
         return await withManagedWorkspaceLaunch(launch.cwd, async () => {
+          if (sleeping?.codexSleep.directoryIdentity) {
+            const directory = await fs.stat(launch.cwd, { bigint: true });
+            if (`${directory.dev}:${directory.ino}` !== sleeping.codexSleep.directoryIdentity) {
+              return { type: 'error', errorMessage: 'The saved session directory has changed.' };
+            }
+            const sandbox = (await readSettings())?.sandboxConfig;
+            if (!isDeepStrictEqual(sandbox?.enabled ? sandbox : null, metadata.sandbox ?? null)) {
+              return { type: 'error', errorMessage: 'The saved session sandbox settings have changed.' };
+            }
+          }
           if (sleeping && parkedTask && metadata.flavor === 'codex') {
             const { ownerPid, ownerSavedAt, ownerStartTicks, dispatchPid } = sleeping.codexSleep;
             if (ownerStartTicks !== undefined && ownerSavedAt >= bootTimeMs
@@ -1308,7 +1373,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               return { type: 'error', errorMessage: 'The previous Codex task backend may still be running.' };
             }
           }
-          if (sleeping && metadata.flavor !== 'codex') {
+          if (sleeping && metadata.flavor !== 'codex' && !sleeping.codexSleep.ownerGeneration) {
             const { ownerPid, ownerSavedAt, ownerStartTicks, dispatchPid } = sleeping.codexSleep;
             const taskGuard = parkedTask && ownerStartTicks !== undefined && ownerSavedAt >= bootTimeMs
               ? { workspaceID: parkedTask.workspaceID, ownerStartTicks } : undefined;
@@ -1334,6 +1399,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             // an uncertain launch, which the automatic wake path must never repeat.
             const dispatch: SleepingSession = { ...sleeping, codexSleep: {
               ...sleeping.codexSleep, phase: 'dispatching', dispatchStartedAt: Date.now(), dispatchPid: undefined,
+              ...(sleeping.codexSleep.ownerGeneration && { dispatchGeneration: randomBytes(16).toString('hex') }),
               ...(parkedTask && metadata.hostPid === sleeping.codexSleep.dispatchPid
                 ? { ownerPid: metadata.hostPid!, ownerSavedAt: sleeping.codexSleep.dispatchStartedAt! } : {}),
             } };
@@ -1354,6 +1420,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
               ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
                 String(codexWake.session.codexSleep.afterSeq) }),
+              ...(sleeping?.metadata.sleep && { HAPPY_SESSION_SLEEP_PREVIOUS: JSON.stringify(sleeping.metadata.sleep) }),
               ...((parkedTask || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
                 && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
               ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
@@ -1381,19 +1448,30 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     const checkSleepingSession = async (id: string) => {
       const pending = sleepingSessions.get(id);
-      if (shutdownRequested || !pending || pending.codexSleep.phase === 'confirmed' || pending.codexSleep.task
+      if (shutdownRequested || !pending || pending.codexSleep.phase === 'confirmed'
         || pending.codexSleep.relayUrl !== sleepRelayUrl || configuration.serverUrl !== sleepRelayUrl
         || resumesInFlight.has(id) || pollingSleep.has(id)) return;
       const { phase, dispatchStartedAt } = pending.codexSleep;
       if (phase === 'dispatching' && dispatchStartedAt
-        && Date.now() - dispatchStartedAt < spawnWebhookTimeoutMs('codex', true)) return;
+        && Date.now() - dispatchStartedAt < spawnWebhookTimeoutMs(pending.metadata.flavor ?? 'codex', true)) return;
       pollingSleep.add(id);
       try {
-        const session = confirmSleepingOwnerExit(id, pending);
+        const session = await confirmSleepingOwnerExit(id, pending);
         if (!session || resumeConflict(id)) return;
         const scanSeq = Math.max(sleepScanSeqs.get(id) ?? 0, session.codexSleep.afterSeq);
         const page = await readCodexSleepPage(sleepRelayUrl, credentials.token, id, scanSeq, 50, sleepEncryption(session));
         if (!usableSleepPage(id, session, page)) return;
+        const sleptAt = session.metadata.sleep?.sleepingAt;
+        if (sleptAt && page.metadata.lifecycleState === 'sleeping' && page.metadata.sleep?.sleepingAt !== sleptAt) {
+          const metadata = { ...page.metadata, sleep: { ...session.metadata.sleep, ...page.metadata.sleep, sleepingAt: sleptAt } };
+          const key = sleepEncryption(session);
+          const published = await updateSleepMetadata?.(sleepRelayUrl, id,
+            encodeBase64(encrypt(key.encryptionKey, key.encryptionVariant, metadata)), page.sleepState.metadataVersion);
+          if (session.codexSleep.task && published) sleepPollIds.delete(id);
+        } else if (session.codexSleep.task) {
+          sleepPollIds.delete(id);
+        }
+        if (session.codexSleep.task) return;
         if (page.hasUserInput) {
           const result = await resumeSession(id, undefined, { wakeup: { session, page } });
           if (result.type === 'error') logger.debug(`[DAEMON RUN] Codex wake could not resume session ${id}: ${result.errorMessage}`);
@@ -1596,6 +1674,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     // Create realtime machine session
     const apiMachine = api.machineSyncClient(machine);
+    updateSleepMetadata = apiMachine.updateSessionMetadata.bind(apiMachine);
     connectionReady = () => apiMachine.isReady();
 
     const observeAutomationSession = (sessionID: string) => {

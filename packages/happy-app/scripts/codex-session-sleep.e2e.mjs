@@ -2,11 +2,13 @@
 // built Happy CLI, Playwright Chromium and a native Codex executable. An
 // optional second argument selects the checkout containing the built CLI/Relay.
 // HAPPY_SLEEP_CODEX_BINARY=/absolute/native/codex node packages/happy-app/scripts/codex-session-sleep.e2e.mjs <web-export> [checkout]
+// For ordinary Claude/CodeBuddy, set HAPPY_SLEEP_TEST_AGENT and HAPPY_SLEEP_NATIVE_BINARY.
+// HAPPY_SLEEP_BASELINE_CLI can point to a pre-change CLI to reproduce the old behavior.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { access, cp, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -19,19 +21,24 @@ const repo = fileURLToPath(new URL('../../../', import.meta.url));
 assert(process.argv[2], 'Pass the path to a local Expo web export');
 const webExport = resolve(process.argv[2]);
 const checkout = process.argv[3] ? resolve(process.argv[3]) : repo;
-const cli = join(checkout, 'packages/happy-cli/dist/index.mjs');
+const baseline = process.env.HAPPY_SLEEP_BASELINE_CLI;
+const cli = baseline ?? join(checkout, 'packages/happy-cli/dist/index.mjs');
+const agent = process.env.HAPPY_SLEEP_TEST_AGENT ?? 'codex';
+assert.ok(['claude', 'codebuddy', 'codex'].includes(agent));
 const codexBinary = process.env.HAPPY_SLEEP_CODEX_BINARY;
-assert.ok(codexBinary && isAbsolute(codexBinary), 'Set HAPPY_SLEEP_CODEX_BINARY to the absolute path to the native Codex executable');
-await Promise.all([access(join(webExport, 'index.html')), access(cli), access(codexBinary)]);
+const nativeBinary = agent === 'codex' ? codexBinary : process.env.HAPPY_SLEEP_NATIVE_BINARY;
+assert.ok(nativeBinary && isAbsolute(nativeBinary), 'Set the absolute path to the native executable');
+await Promise.all([access(join(webExport, 'index.html')), access(cli), access(nativeBinary)]);
 
-const artifacts = join(repo, '.e2e-artifacts', `codex-sleep-${Date.now()}`);
-const temporary = await mkdtemp(join(tmpdir(), 'happy-codex-sleep-'));
+const artifacts = join(repo, '.e2e-artifacts', `${agent}-sleep-${Date.now()}`);
+const temporary = await mkdtemp(join(tmpdir(), `happy-${agent}-sleep-`));
 const happyHome = join(temporary, 'happy');
 const codexHome = join(temporary, 'codex');
 const project = join(temporary, 'project');
 const bin = join(temporary, 'bin');
 const scratch = join(temporary, 'scratch');
 const nativeTrace = join(artifacts, 'codex-protocol.jsonl');
+const handoffGate = join(temporary, 'hold-handoff');
 const baseEnv = { PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter), HOME: temporary,
     LANG: 'C.UTF-8', TMPDIR: scratch, HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1',
     ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost' };
@@ -46,14 +53,61 @@ const resumed = 'After sleep fixture prompt';
 const late = 'Late message after archive';
 const modelCalls = [];
 const modelErrors = [];
+const duringHandoff = 'Handoff fixture prompt';
+const concurrent = 'Concurrent fixture prompt';
+const nativeContext = [];
+const nonCodexResult = async (req, res, body) => {
+    const history = (body.messages ?? []).filter(item => item.role === 'user')
+        .flatMap(item => Array.isArray(item.content) ? item.content.map(part => part.text ?? '') : [item.content]);
+    const prompt = history.at(-1) ?? '';
+    const input = [first, resumed, duringHandoff, concurrent].filter(text => prompt.includes(text));
+    if (input.length && (agent !== 'codebuddy' || body.tools?.length)) {
+        modelCalls.push(...input);
+        nativeContext.push({ input, prior: history.slice(0, -1).some(text => text.includes(first)) });
+    }
+    const text = input.map(message => `Fixture received ${message}`).join('\n') || 'Fixture auxiliary response';
+    const id = randomUUID();
+    if (req.url.startsWith('/v1/messages')) {
+        const message = { id: `msg_${id}`, type: 'message', role: 'assistant', model: body.model,
+            content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 32, output_tokens: 8 } };
+        if (!body.stream) {
+            res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(message));
+            return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const send = (type, data = {}) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        send('message_start', { message: { ...message, content: [], stop_reason: null } });
+        send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+        send('content_block_delta', { index: 0, delta: { type: 'text_delta', text } });
+        send('content_block_stop', { index: 0 });
+        send('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 8 } });
+        send('message_stop');
+        res.end();
+        return;
+    }
+    assert.equal(req.url, '/chat/completions');
+    const completion = { id: `chatcmpl-${id}`, created: Math.floor(Date.now() / 1000), model: body.model };
+    if (!body.stream) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ...completion, object: 'chat.completion',
+            choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 32, completion_tokens: 8, total_tokens: 40 } }));
+        return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (choices, usage) => res.write(`data: ${JSON.stringify({ ...completion, object: 'chat.completion.chunk', choices, usage })}\n\n`);
+    send([{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }]);
+    send([{ index: 0, delta: {}, finish_reason: 'stop' }], { prompt_tokens: 32, completion_tokens: 8, total_tokens: 40 });
+    res.end('data: [DONE]\n\n');
+};
 const model = createServer(async (req, res) => {
     try {
         assert.equal(req.method, 'POST');
-        assert.equal(req.url, '/v1/responses');
-        assert.equal(req.headers.authorization, undefined, 'Fixture model received an authorization header');
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks));
+        if (agent !== 'codex') return await nonCodexResult(req, res, body);
+        assert.equal(req.url, '/v1/responses');
+        assert.equal(req.headers.authorization, undefined, 'Fixture model received an authorization header');
         const prompt = body.input.filter(item => item.role === 'user')
             .flatMap(item => item.content.filter(part => part.type === 'input_text'))
             .map(part => part.text.split('\n')[0]).findLast(text => [first, resumed, late, '/sleep'].includes(text));
@@ -124,6 +178,20 @@ function isAlive(pid) {
     catch (error) { if (error.code === 'ESRCH') return false; throw error; }
 }
 
+async function groupMembers(group) {
+    const rows = await Promise.all((await readdir('/proc')).filter(name => /^\d+$/.test(name)).map(async name => {
+        const file = await readFile(`/proc/${name}/stat`, 'utf8').catch(error => {
+            if (['ENOENT', 'ESRCH'].includes(error.code)) return '';
+            throw error;
+        });
+        const parts = file.slice(file.lastIndexOf(')') + 2).split(' ');
+        if (Number(parts[2]) !== group || ['Z', 'X'].includes(parts[0])) return null;
+        const rollup = await readFile(`/proc/${name}/smaps_rollup`, 'utf8').catch(() => '');
+        return { pid: Number(name), startTicks: parts[19], pssKiB: Number(/^Pss:\s+(\d+) kB/m.exec(rollup)?.[1]) || null };
+    }));
+    return rows.filter(Boolean);
+}
+
 function happyMcpPid(codexPid) {
     const result = spawnSync('ps', ['-o', 'pid=,args=', '--ppid', String(codexPid)], { env: baseEnv, encoding: 'utf8' });
     if (result.error) throw result.error;
@@ -190,35 +258,73 @@ base_url = "${modelUrl}/v1"
 wire_api = "responses"
 requires_openai_auth = false
 `, { mode: 0o600 });
-    await writeFile(join(bin, 'codex'), `#!/bin/sh
+    if (agent === 'codex') await writeFile(join(bin, 'codex'), `#!/bin/sh
 if [ "$1" = app-server ]; then
     exec "$HAPPY_SLEEP_NODE" "$HAPPY_SLEEP_APP_SERVER" "$@"
 fi
 exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
 `, { mode: 0o700 });
+    else await writeFile(join(bin, agent), '#!/bin/sh\nexec "$HAPPY_SLEEP_NATIVE_BINARY" "$@"\n', { mode: 0o700 });
+    const sandboxHome = join(temporary, 'home.cjs');
+    await writeFile(sandboxHome, `
+const os = require('node:os');
+const userInfo = os.userInfo;
+os.userInfo = (...args) => ({ ...userInfo(...args), homedir: process.env.HOME });
+const mod = require('node:module');
+const resolve = mod._resolveFilename;
+mod._resolveFilename = function(id, ...args) {
+    if (process.env.FIXTURE_CLAUDE_BIN && id === '@anthropic-ai/claude-agent-sdk-linux-x64/claude') return process.env.FIXTURE_CLAUDE_BIN;
+    return resolve.call(this, id, ...args);
+};
+mod.syncBuiltinESMExports();
+const fs = require('node:fs');
+const gate = process.env.HAPPY_SLEEP_HANDOFF_GATE;
+const fetch = globalThis.fetch;
+globalThis.fetch = async (url, options) => {
+    const response = await fetch(url, options);
+    if (gate && String(url).endsWith('/session-hibernate') && fs.existsSync(gate)
+        && (await response.clone().json()).status === 'accepted') {
+        fs.writeFileSync(gate + '.accepted', String(process.pid));
+        while (fs.existsSync(gate)) await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return response;
+};
+`, { mode: 0o600 });
     const cliEnv = { ...baseEnv, HAPPY_HOME_DIR: happyHome, CODEX_HOME: codexHome, HAPPY_DISABLE_CAFFEINATE: '1',
         HAPPY_SERVER_URL: serverUrl, HAPPY_WEBAPP_URL: serverUrl, HAPPY_SLEEP_NATIVE_TRACE: nativeTrace,
         HAPPY_SLEEP_CODEX_BINARY: codexBinary, HAPPY_SLEEP_NODE: process.execPath,
         HAPPY_SLEEP_APP_SERVER: fileURLToPath(new URL('./fixtures/trace-codex-app-server.mjs', import.meta.url)),
+        ...(agent !== 'codex' && {
+            NODE_OPTIONS: `--require=${sandboxHome}`, HAPPY_SLEEP_NATIVE_BINARY: nativeBinary,
+            HAPPY_SLEEP_HANDOFF_GATE: handoffGate,
+            ...(agent === 'claude' && { FIXTURE_CLAUDE_BIN: nativeBinary }),
+            HAPPY_TASK_IDLE_SLEEP_MS: '4000',
+            CLAUDE_CONFIG_DIR: join(temporary, 'claude'), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+            ANTHROPIC_BASE_URL: modelUrl, ANTHROPIC_AUTH_TOKEN: 'fixture',
+            CODEBUDDY_CONFIG_DIR: join(temporary, '.codebuddy'), CODEBUDDY_BASE_URL: modelUrl,
+            CODEBUDDY_API_KEY: 'fixture', CODEBUDDY_MODEL: 'deepseek-v4-pro',
+        }),
     };
-    daemon = await start([cli, 'daemon', 'start-sync'], cliEnv, 'daemon', project);
-    await waitFor(async () => {
-        assert.equal(daemon.exitCode, null, 'Fixture daemon exited');
-        const state = await readJson(join(happyHome, 'daemon.state.json')).catch(error => {
-            if (error.code === 'ENOENT') return null;
-            throw error;
-        });
-        if (!state) return false;
-        assert.equal(state.pid, daemon.pid);
-        controlPort = state.httpPort;
-        const status = await control('/status');
-        assert.equal(status.machineId, machineId);
-        return status.connected;
-    }, 'ordinary daemon and machine socket');
+    const bootDaemon = async label => {
+        daemon = await start([cli, 'daemon', 'start-sync'], cliEnv, label, project);
+        await waitFor(async () => {
+            assert.equal(daemon.exitCode, null, 'Fixture daemon exited');
+            const state = await readJson(join(happyHome, 'daemon.state.json')).catch(error => {
+                if (error.code === 'ENOENT') return null;
+                throw error;
+            });
+            if (state?.pid !== daemon.pid) return false;
+            controlPort = state.httpPort;
+            const status = await control('/status');
+            assert.equal(status.machineId, machineId);
+            return status.connected;
+        }, 'ordinary daemon and machine socket');
+    };
+    await bootDaemon('daemon');
 
     // Create one ordinary background session through the real daemon's control
     // API. All three messages are sent from the existing chat in Chromium.
-    const spawned = await control('/spawn-session', { directory: project, agent: 'codex' });
+    const spawned = await control('/spawn-session', { directory: project, agent, permissionMode: 'default' });
     assert.equal(spawned.success, true);
     const sessionId = spawned.sessionId;
     const tracked = async () => (await control('/list')).children.find(child => child.happySessionId === sessionId);
@@ -243,8 +349,11 @@ exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
     const turnStatus = async () => (await history()).filter(item => item.role === 'session' && item.content.ev.t === 'turn-end')
         .map(item => item.content.ev.status);
 
-    browser = await chromium.launch({ headless: true, env: baseEnv });
-    const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1100, height: 900 }, serviceWorkers: 'block' });
+    browser = process.env.HAPPY_SLEEP_CDP
+        ? await chromium.connectOverCDP(process.env.HAPPY_SLEEP_CDP)
+        : await chromium.launch({ headless: true, env: baseEnv, executablePath: process.env.HAPPY_SLEEP_CHROME });
+    const context = await browser.newContext({ locale: 'en-US', viewport: agent === 'codex'
+        ? { width: 1100, height: 900 } : { width: 390, height: 844 }, serviceWorkers: 'block' });
     await context.addInitScript(({ token, secret }) => {
         localStorage.setItem('auth_credentials', JSON.stringify({ token, secret }));
         const prefix = 'mmkv.default' + String.fromCharCode(92, 92);
@@ -297,9 +406,104 @@ exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
     };
     const reply = text => page.getByText(`Fixture received ${text}`, { exact: true });
     const chatInDefaultList = page.getByTestId('sessions-list').getByText('New chat', { exact: true });
+    const publish = (localId, text) => {
+        const nonce = randomBytes(nacl.secretbox.nonceLength);
+        const msg = Buffer.from(JSON.stringify({ role: 'user', content: { type: 'text', text } }));
+        const content = b64(Buffer.concat([nonce, nacl.secretbox(msg, nonce, secret)]));
+        return request(messagesUrl, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify({ messages: [{ localId, content }] }) });
+    };
+    const checkOrdinary = async () => {
+        const nativeKey = agent === 'claude' ? 'claudeSessionId' : 'codebuddySessionId';
+        const readMetadata = async () => decrypt((await session()).metadata);
+        const metadata = await waitFor(async () => {
+            const data = await readMetadata();
+            return data[nativeKey] && data;
+        }, 'persistent native identity');
+        const oldMembers = await waitFor(async () => {
+            const members = await groupMembers(originalRunner.pid);
+            return members.length >= 2 && members;
+        }, 'old runner and native backend');
+        const archiveBefore = await archiveVersion();
+        if (baseline) {
+            await delay(10_000);
+            assert.equal((await tracked()).pid, originalRunner.pid);
+            assert.equal((await readMetadata()).lifecycleState, 'running');
+            assert.equal((await readMetadata()).sleep, undefined);
+            await writeFile(join(artifacts, 'ordinary.json'), JSON.stringify({ baseline, sessionId, oldMembers, archiveBefore }, null, 2));
+            console.log('PASS baseline has no automatic idle sleep for this ordinary session');
+            return;
+        }
+        assert.equal(metadata.sleep.applicable, true);
+        assert.equal(metadata.sleep.idleMs, 4000);
+        const asleep = await waitFor(async () => {
+            const data = await readMetadata();
+            return data.lifecycleState === 'sleeping' && data.sleep?.sleepingAt && data;
+        }, 'durable sleep and old generation exit evidence', 25_000);
+        assert.deepEqual(await groupMembers(originalRunner.pid), []);
+        assert.equal(await archiveVersion(), archiveBefore);
+        assert.ok(asleep.sleep.sleepingAt >= asleep.sleep.dueAt);
+        assert.ok(asleep.sleep.probedAt >= asleep.sleep.idleSince);
+        await page.goto(`${sessionUrl}/info`, { waitUntil: 'domcontentloaded' });
+        await page.getByText('Asleep', { exact: true }).waitFor();
+        await page.getByText('4 sec', { exact: true }).waitFor();
+        await page.screenshot({ path: join(artifacts, 'sleep-details-narrow.png') });
+        const oldDaemon = daemon.pid;
+        const exited = once(daemon, 'exit');
+        daemon.kill('SIGTERM');
+        await exited;
+        await bootDaemon('daemon-restarted');
+        assert.notEqual(daemon.pid, oldDaemon);
+        assert.equal(await tracked(), undefined);
+        await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
+        await page.getByText('This chat is asleep. Send a message to continue when its machine is online.', { exact: true }).waitFor();
+        await writeFile(handoffGate, '');
+        await send(resumed);
+        await waitFor(() => modelCalls.includes(resumed), 'the normal composer input after the daemon restart');
+        const newRunner = await waitFor(tracked, 'new runner');
+        runnerPids.add(newRunner.pid);
+        assert.notEqual(newRunner.pid, originalRunner.pid);
+        const newMembers = await groupMembers(newRunner.pid);
+        const awake = await readMetadata();
+        const heldPid = await waitFor(() => readFile(handoffGate + '.accepted', 'utf8').catch(() => null),
+            'second handoff recorded while the previous runner is paused', 30_000);
+        assert.equal(Number(heldPid), newRunner.pid);
+        assert.equal((await readMetadata()).sleep?.sleepingAt, undefined);
+        assert.ok(isAlive(newRunner.pid));
+        const localId = randomUUID();
+        await Promise.all([publish(localId, duringHandoff), publish(localId, duringHandoff), publish(randomUUID(), concurrent)]);
+        assert.deepEqual(modelCalls, [first, resumed]);
+        await rm(handoffGate);
+        const finalRunner = await waitFor(async () => {
+            const current = await tracked();
+            return current && current.pid !== newRunner.pid && current;
+        }, 'a single replacement for the second handoff');
+        runnerPids.add(finalRunner.pid);
+        await waitFor(() => modelCalls.includes(duringHandoff) && modelCalls.includes(concurrent), 'the concurrent durable inputs to execute');
+        assert.deepEqual(await groupMembers(newRunner.pid), []);
+        const finalMembers = await groupMembers(finalRunner.pid);
+        const final = await readMetadata();
+        assert.equal(awake[nativeKey], metadata[nativeKey]);
+        assert.equal(awake.path, metadata.path);
+        assert.equal(awake.dangerouslySkipPermissions, metadata.dangerouslySkipPermissions);
+        assert.ok(awake.sleep.wokeAt >= asleep.sleep.sleepingAt);
+        assert.equal(final[nativeKey], metadata[nativeKey]);
+        assert.ok(final.sleep.wokeAt >= final.sleep.sleepingAt);
+        assert.deepEqual(modelCalls.toSorted(), [first, resumed, duringHandoff, concurrent].toSorted());
+        assert.ok(nativeContext.slice(1).every(call => call.prior), 'Native requests contain the original context');
+        assert.equal((await history()).filter(item => item.role === 'user' && item.content.text === duringHandoff).length, 1);
+        assert.deepEqual((await sessions()).map(row => row.id), [sessionId]);
+        await writeFile(join(artifacts, 'ordinary.json'), JSON.stringify({ sessionId, nativeId: awake[nativeKey],
+            archiveBefore, oldDaemon, newDaemon: daemon.pid, oldMembers, newMembers, finalMembers,
+            asleep: asleep.sleep, awake: awake.sleep, final: final.sleep, nativeContext }, null, 2));
+        console.log(`PASS ${agent} ordinary session sleep, daemon restart, narrow detail and duplicate/concurrent continuation`);
+    };
     await send(first);
     await reply(first).waitFor();
     await waitFor(async () => (await turnStatus()).includes('completed'), 'the initial turn to commit');
+    if (agent !== 'codex') {
+        await checkOrdinary();
+    } else {
     const originalTrace = await trace();
     const nativeStart = originalTrace.find(item => item.method === 'thread/start-result');
     assert.ok(nativeStart, 'The first turn created a native thread');
@@ -428,12 +632,14 @@ exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
     assert.deepEqual(await trace(), calls, 'Archived chat did not spawn or dispatch');
     assert.deepEqual(modelCalls, [first, resumed]);
     console.log('PASS the Web archive removed the row, cancelled automatic wake and retained the late message');
+    }
 } catch (error) {
     console.error(error);
     process.exitCode = 1;
     if (page) await page.screenshot({ path: join(artifacts, 'failure.png') }).catch(() => {});
 } finally {
     const cleanupErrors = [];
+    await rm(handoffGate, { force: true });
     const verifiedConflicts = (await Promise.all(attentionConflicts)).filter(Boolean).length;
     if (verifiedConflicts !== attentionConflicts.length || conflictConsoleCount > verifiedConflicts) {
         browserErrors.push('Unexpected KV 409 response or browser console error');
@@ -451,7 +657,8 @@ exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
                 assert.ok((await control('/stop-session', { sessionId: child.happySessionId })).success);
             }
             const nativePids = (await trace()).filter(item => item.method === 'app-server').flatMap(item => [item.pid, item.wrapperPid]);
-            await waitFor(() => [...runnerPids, ...nativePids].every(pid => !isAlive(pid)), 'fixture session cleanup', 5000);
+            await waitFor(async () => [...runnerPids, ...nativePids].every(pid => !isAlive(pid))
+                && (await Promise.all([...runnerPids].map(groupMembers))).every(group => !group.length), 'fixture session cleanup', 15_000);
         } catch (error) { cleanupErrors.push(error.message); }
     }
     for (const child of children.reverse()) {
@@ -476,7 +683,7 @@ exec "$HAPPY_SLEEP_CODEX_BINARY" "$@"
         if (error.code !== 'ENOENT') cleanupErrors.push(error.message);
     });
     await writeFile(join(artifacts, 'browser-errors.json'), JSON.stringify({ browserErrors, verifiedConflicts }, null, 2) + '\n');
-    await rm(temporary, { recursive: true, force: true });
+    await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
     if (cleanupErrors.length) {
         console.error('Fixture cleanup:', cleanupErrors);
         process.exitCode = 1;

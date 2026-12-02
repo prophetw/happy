@@ -404,6 +404,7 @@ export type Metadata = {
   // Lifecycle state management
   lifecycleState?: 'running' | 'archiveRequested' | 'archived' | string,
   lifecycleStateSince?: number,
+  sleep?: import('@slopus/happy-wire').SessionSleep,
   archivedBy?: string,
   archiveReason?: string,
   flavor?: string

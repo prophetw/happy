@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto';
 import React from 'react';
 import { render, type Instance as InkInstance } from 'ink';
 import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
+import { sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
 import { taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { AgyBackend } from './AgyBackend';
 import { ApiClient } from '@/api/api';
@@ -164,6 +165,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
   const sleepWorkspace = taskIdleSleepWorkspace(opts.startedBy);
+  metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: !!sleepWorkspace, managed: !!sleepWorkspace });
   const wakeAfterSeq = taskWakeAfterSeq(sleepWorkspace, reconnectSessionId, initialConversationId);
   const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
   if (wakeAfterSeq !== undefined && !reconnecting) throw new Error('AGY task wake is missing the saved session key.');
@@ -296,11 +298,16 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   });
 
   const nativeBackend = backend instanceof AgyBackend ? backend : undefined;
+  if (!nativeBackend && sleepWorkspace) {
+    metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: false });
+    void session.updateMetadata(current => ({ ...current, sleep: metadata.sleep }));
+  }
   if (wakeAfterSeq !== undefined && !nativeBackend) {
     await session.close();
     throw new Error('AGY task wake requires the native stream-json engine.');
   }
-  const taskSleep = sleepWorkspace && response && nativeBackend ? createTaskIdleSleep(session, response, wakeAfterSeq) : undefined;
+  const taskSleep = sleepWorkspace && response && nativeBackend
+    ? createTaskIdleSleep(session, response, wakeAfterSeq, { policy: metadata.sleep!, ordinary: false }) : undefined;
   const pendingTools = new Set<string>();
 
   // Terminal UI (only with a real TTY; the daemon runs headless).

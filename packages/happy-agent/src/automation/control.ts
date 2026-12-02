@@ -3,6 +3,7 @@ import { ControlError, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
 import { obj, projectMessage, readLatestTurn, readTurnResult } from './sessionRead';
+import { projectSessionSleep } from '@slopus/happy-wire';
 
 export { projectMessage, redact, redactValue } from './sessionRead';
 
@@ -118,7 +119,10 @@ export class AutomationControl {
             { version: 1, operation: 'status', sessionID: session.id }) : undefined;
         if (process?.errorCode) throw new ControlError(String(process.errorCode));
         const status = process ? processState(process.process) : undefined;
-        return { process: status, waitingForPermission: Object.keys(obj(obj(session.agentState).requests)).length > 0,
+        const waitingForPermission = Object.keys(obj(obj(session.agentState).requests)).length > 0;
+        return { process: status, ...(withProcess && { sleep: projectSessionSleep(obj(session.metadata), {
+            active: session.active, waitingForPermission,
+        }) }), waitingForPermission,
             ...(status === 'running' && obj(session.metadata).flavor === 'codex' ? { pendingInputs: pendingCodexInputs(session.agentState) } : {}) };
     }
     private async rpc(entry: RecordEntry, operation: string) {
