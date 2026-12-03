@@ -104,7 +104,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [workFilter, setWorkFilter] = React.useState('');
     const [showDeliveries, setShowDeliveries] = React.useState(false);
     const [showTaskDetails, setShowTaskDetails] = React.useState(false);
-    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' | 'restore' };
+    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' | 'restore' | 'continue-archived' };
     const workActionLock = React.useRef<WorkAction | null>(null);
     const [workBusy, setWorkBusy] = React.useState<WorkAction | null>(null);
     const [workFeedback, setWorkFeedback] = React.useState<{ taskId: string; text: string; error?: true; pending?: true } | null>(null);
@@ -444,6 +444,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         if (!active || !own || !data.ready || workActionLock.current?.binding === memoryBinding) return;
         const sendRequestID = task.sendRequestID;
         if (operation === 'cancel' ? !sendRequestID || !task.canCancelQueued
+            : operation === 'continue-archived' ? !sendRequestID || !task.canContinueInNewSession || !!task.continuation
             : operation === 'dismiss' ? !task.canDismiss || task.dismissedAt : !task.canRestore || !task.dismissedAt) return;
         const attempt = { binding: memoryBinding, taskId: task.id, operation };
         workActionLock.current = attempt;
@@ -458,13 +459,14 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             setWorkFeedback(null);
             setWorkBusy(attempt);
             const binding = { dotId: metadata.dotId, dotSessionId: session.id, taskId: task.id };
-            const result = await data.actOnWork(operation === 'cancel'
+            const result = await data.actOnWork(operation === 'cancel' || operation === 'continue-archived'
                 ? { ...binding, operation, sendRequestID: sendRequestID! } : { ...binding, operation });
             if (!current()) return;
             if (!workView && result === 'dismissed') setShowHistory(true);
-            const text = { checked: '已核对原收尾回执。', dismissed: '已移出待办。可从历史恢复，后台观察继续。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
-                finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。' }[result];
-            setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' ? { pending: true } : {}) });
+            const text = operation === 'continue-archived' && result === 'pending' ? t('dots.continueArchivedAccepted')
+                : { checked: '已核对原收尾回执。', dismissed: '已移出待办。可从历史恢复，后台观察继续。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
+                    finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。' }[result];
+            setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' && operation !== 'continue-archived' ? { pending: true } : {}) });
         } catch (cause) {
             if (!current()) return;
             const error = cause instanceof Error ? cause.message : '';
@@ -475,7 +477,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 assistant_dots_invalid_command: '当前宿主尚未提供按单处置能力。',
             };
             setWorkFeedback({ taskId: task.id, error: true,
-                text: messages[error] ?? '暂未确认本次操作，请刷新并核对原任务状态。' });
+                text: operation === 'continue-archived' ? t('dots.continueArchivedUnknown')
+                    : messages[error] ?? '暂未确认本次操作，请刷新并核对原任务状态。' });
         } finally {
             if (current()) setWorkBusy(null);
             if (workActionLock.current === attempt) workActionLock.current = null;
@@ -485,17 +488,21 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const canCancelWork = (task: Work) => task.canCancelQueued && Boolean(task.sendRequestID) && !task.cancelPending && !cancelInFlight(task);
     const canDismissWork = (task: Work) => task.canDismiss && !task.dismissedAt;
     const canRestoreWork = (task: Work) => task.canRestore && !!task.dismissedAt;
+    const continueInFlight = (task: Work) => workBusy?.binding === memoryBinding && workBusy.taskId === task.id && workBusy.operation === 'continue-archived';
+    const canContinueWork = (task: Work) => task.canContinueInNewSession === true && Boolean(task.sendRequestID) && !task.continuation;
     const selectedWorkActions = selectedTask && <>
+        {own && canContinueWork(selectedTask) && action(t('dots.continueArchived'), () => void runWorkAction(selectedTask, 'continue-archived'), !data.ready || Boolean(workBusy))}
         {canCancelWork(selectedTask) && action('取消任务', () => void runWorkAction(selectedTask, 'cancel'), Boolean(workBusy))}
         {own && canDismissWork(selectedTask) && action('移出待办', () => void runWorkAction(selectedTask, 'dismiss'), !data.ready || Boolean(workBusy))}
         {own && canRestoreWork(selectedTask) && action('恢复到待办', () => void runWorkAction(selectedTask, 'restore'), !data.ready || Boolean(workBusy))}
     </>;
     const selectedWorkFeedback = selectedTask && <>
+        {continueInFlight(selectedTask) && <Text accessibilityLiveRegion="polite" style={muted}>{t('dots.continueArchivedPending')}</Text>}
         {(selectedTask.cancelPending || narrowIos && cancelInFlight(selectedTask)) && <Text accessibilityLiveRegion="polite" style={muted}>
             {selectedTask.cancelPending ? '已请求取消，正在核对原任务回执。' : '正在提交取消请求…'}
         </Text>}
         {narrowIos && !selectedTask.canDismiss && !selectedTask.dismissedAt && !selectedTask.cancelPending
-            && !cancelInFlight(selectedTask) && ['failed', 'blocked', 'observing'].includes(selectedTask.status)
+            && !cancelInFlight(selectedTask) && !canContinueWork(selectedTask) && !selectedTask.continuation && ['failed', 'blocked', 'observing'].includes(selectedTask.status)
             && <Text accessibilityLiveRegion="polite" style={muted}>当前记录未确认可移出待办。可在「工作」中刷新核对。</Text>}
         {workFeedback?.taskId === selectedTask.id && !selectedTask.dismissedAt
             && (!workFeedback.pending || !selectedTask.cancelPending && !selectedTask.cancelUnavailable && !finishedWork.has(selectedTask.status))
@@ -799,6 +806,17 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
             {selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
+            {selectedTask.continuation && <View style={{ gap: 8 }}>
+                <Text accessibilityRole="header" style={heading}>{t('dots.continuationTitle')}</Text>
+                <Text style={muted}>{t('dots.continuationStatus', { status: testloopWorkStatus({ ...selectedTask.continuation, needsReview: false }) })}</Text>
+                <Text selectable style={muted}>{t('dots.continuationCreateRequest')} · {selectedTask.continuation.createRequestID}</Text>
+                {selectedTask.continuation.sendRequestID && <Text selectable style={muted}>{t('dots.continuationSendRequest')} · {selectedTask.continuation.sendRequestID}</Text>}
+                {selectedTask.continuation.execution?.directory && <Text selectable style={muted}>{t('dots.continuationExecution', { directory: selectedTask.continuation.execution.directory })}</Text>}
+                {selectedTask.continuation.sessionId && <>
+                    <Text selectable style={muted}>{t('workspaces.session')} · {selectedTask.continuation.sessionId}</Text>
+                    {action(t('dots.openContinuation'), () => void openExecution(selectedTask.continuation!.sessionId!))}
+                </>}
+            </View>}
             {!narrowIos && selectedWorkActions}
             {selectedTask.cancelUnavailable && <Text style={muted}>当前执行端暂不支持按轮取消已派发的任务。</Text>}
             {!narrowIos && selectedWorkFeedback}

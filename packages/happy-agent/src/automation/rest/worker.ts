@@ -162,7 +162,7 @@ export class ScopedWorker {
         // The public status of an external launch may be unknown. Its local
         // daemon can still prove that the previous boot or process group ended.
         const stopped = observed === 'unknown' && archived && this.transport.localSessionStopped?.(session.id);
-        return { archived, process: stopped ? 'stopped' : observed };
+        return { archived, archiveConfirmed: lifecycle === 'archived', process: stopped ? 'stopped' : observed };
     }
     private schedulingProof(session: TransportSession, process: string) {
         // A resumed session retains its Relay turn binding while the local child gets a new PID.

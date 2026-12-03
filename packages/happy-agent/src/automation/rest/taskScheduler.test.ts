@@ -16,14 +16,15 @@ function fixture(resume?: QueueExecutor['resume']) {
     queue.enqueue({ requestID: 'send', grantID: 'grant', workerID: 'worker', sessionID: 'session', authorization: '', text: 'fixture', resources: [{ key: 'machine', mode: 'shared' }] });
     let observation: Observation = { process: 'running', cursor: 0, outcome: 'running' };
     let sends = 0, stops = 0;
-    const scheduler = new TaskScheduler(queue, {
+    const executor: QueueExecutor = {
         authorize: async () => {}, resume,
         observe: async () => observation,
         send: async () => { sends++; return { seq: 1, id: 'message' }; },
         stop: async () => { stops++; },
-    }, 'worker');
+    };
+    const scheduler = new TaskScheduler(queue, executor, 'worker');
     return {
-        queue, scheduler,
+        root, queue, scheduler, executor,
         observe: (value: Observation) => { observation = value; },
         counts: () => ({ sends, stops }),
     };
@@ -95,7 +96,55 @@ it('honors cancellation while the original process is reconnecting', async () =>
     expect(f.counts()).toEqual({ sends: 0, stops: 0 });
 });
 
-it('waits for archiving to finish before resuming, and for Relay to acknowledge the reconnect before sending', async () => {
+it.each(['stopping', 'stopped'])('finishes a confirmed archived %s session without resume, delivery, or another retry', async process => {
+    const resume = vi.fn(async () => { throw new ApiError('SESSION_ARCHIVED', 503); });
+    const f = fixture(resume);
+    f.observe({ process, archived: true, archiveConfirmed: true, cursor: 4 });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'failed', reason: 'session_archived', dispatched: false });
+    expect(resume).not.toHaveBeenCalled();
+    expect(f.counts().sends).toBe(0);
+    expect(f.queue.receipt(f.queue.tasks()[0]!)).toMatchObject({ state: 'failed', executionState: 'failed',
+        executionDispatched: false, queueReason: 'session_archived', recovery: '原会话已归档，本次未送达。' });
+    expect(f.queue.receipt(f.queue.tasks()[0]!).seq).toBeUndefined();
+    expect(f.scheduler.reconcile()).toHaveLength(0);
+    const finishedAt = f.queue.tasks()[0]!.finishedAt;
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'failed', reason: 'session_archived', finishedAt });
+    expect(resume).not.toHaveBeenCalled();
+    expect(f.counts().sends).toBe(0);
+});
+
+it.each([
+    ['execution_unavailable:SESSION_ARCHIVED', 'queued', 'stopped'],
+    ['session_archived', 'waiting-resource', 'stopping'],
+] as const)('settles persisted %s backlog on the first schedule after a Worker restart', async (reason, state, process) => {
+    const resume = vi.fn(async () => { throw new ApiError('SESSION_ARCHIVED', 503); });
+    const f = fixture(resume);
+    f.queue.update(f.queue.tasks()[0]!.id, task => { task.state = state; task.reason = reason; task.notBefore = Date.now() - 1; });
+    f.observe({ process, archived: true, archiveConfirmed: true, cursor: 4 });
+    const queue = new TaskQueue(f.root, {}, { machineID: 'machine' });
+    const restarted = new TaskScheduler(queue, f.executor, 'worker');
+    await restarted.tick();
+    expect(queue.tasks()[0]).toMatchObject({ state: 'failed', reason: 'session_archived', dispatched: false });
+    expect(resume).not.toHaveBeenCalled();
+    expect(f.counts().sends).toBe(0);
+    await restarted.tick();
+    expect(queue.tasks()[0]!.state).toBe('failed');
+});
+
+it('does not reclassify an already dispatched request when its session is later archived', async () => {
+    const f = fixture();
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'running', dispatched: true });
+    f.observe({ process: 'running', archived: true, archiveConfirmed: true, cursor: 2, outcome: 'completed', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'completed', dispatched: true });
+    expect(f.queue.tasks()[0]!.reason).not.toBe('session_archived');
+    expect(f.counts().sends).toBe(1);
+});
+
+it('keeps waiting for archive completion and Relay reconnect for a non-confirmed archive observation', async () => {
     const resume = vi.fn(async () => {
         f.observe({ process: 'running', archived: true, cursor: 4 });
         return 'session';

@@ -4,7 +4,7 @@ import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true,
-    modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn() }));
+    modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn(), sessions: {} as Record<string, unknown> }));
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     const Modal = (props: any) => {
@@ -31,7 +31,7 @@ vi.mock('@react-navigation/native', async () => {
 });
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
-vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: {} }) }, useRealtimeStatus: () => 'connected',
+vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : null }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
@@ -49,10 +49,12 @@ vi.mock('expo-crypto', async () => {
             return hash.buffer.slice(hash.byteOffset, hash.byteOffset + hash.byteLength) as ArrayBuffer;
         } };
 });
-vi.mock('@/text', () => ({ t: (key: string, params?: { key: string; revision: number }) => {
+vi.mock('@/text', () => ({ t: (key: string, params?: Record<string, unknown>) => {
     if (key === 'common.recreateMemoryTitle') return '重新添加同名记忆？';
-    if (key === 'common.recreateMemoryMessage') return `「${params!.key}」此前已忘记，当前墓碑为第 ${params!.revision} 版。确认重新添加为第 ${params!.revision + 1} 版吗？旧正文和历史版本不会恢复。`;
+    if (key === 'common.recreateMemoryMessage') return `「${params!.key}」此前已忘记，当前墓碑为第 ${params!.revision} 版。确认重新添加为第 ${Number(params!.revision) + 1} 版吗？旧正文和历史版本不会恢复。`;
     if (key === 'common.create') return '创建';
+    if (key === 'dots.continuationStatus') return `继续状态：${params!.status}`;
+    if (key === 'dots.continuationExecution') return `新执行位置：${params!.directory}`;
     return key;
 } }));
 vi.mock('./DotsConnectionsPanel', () => ({ DotsConnectionsPanel: () => null }));
@@ -81,6 +83,7 @@ beforeAll(() => {
 afterAll(() => vi.restoreAllMocks());
 beforeEach(() => {
     mocks.data = null;
+    mocks.sessions = {};
     mocks.platform = 'web';
     mocks.push.mockReset();
     mocks.modalMounts = 0; mocks.modalUnmounts = 0; mocks.selectWorkTask.mockReset();
@@ -695,6 +698,65 @@ it('shows queue/resource/location state and cancels by the original send without
     task.status='running';task.queueReason='';await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));await act(async()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityRole==='tab'&&node.findByType('Text').props.children==='工作').props.onPress());await act(async()=>open().props.onPress());expect(text()).toContain('执行中');
     task.status='canceled';task.canCancelQueued=false;await act(async()=>renderer.update(React.createElement(DotSessionContent,props)));expect(text()).toContain('已取消');expect(renderer.root.findAllByType('Pressable').some((node:any)=>node.props.accessibilityLabel==='取消任务')).toBe(false);
     await act(async()=>renderer.unmount());
+});
+
+it.each(['web', 'ios'])('continues a proven archived work item once and keeps its continuation in the same sheet on %s', async platform => {
+    mocks.platform = platform;
+    const dotId = '22222222-2222-4222-8222-222222222222', workspaceId = '11111111-1111-4111-8111-111111111111';
+    const task = { id: '66666666-6666-4666-8666-666666666666', title: '归档未送达样例', kind: 'delegate', status: 'failed', needsReview: false,
+        projectID: 'project', goalPhase: null, instruction: '保留原始要求', runId: null, reason: null, nextWakeAt: null, finishedAt: '2026-12-01T00:00:00Z',
+        executionSessionId: null, executionOutcome: null, businessVerification: 'unverified', steps: [], result: null, resultTruncated: false,
+        canContinueInNewSession: true, canDismiss: false, sendRequestID: 'original-send', recovery: '原会话已归档，本次未送达。',
+        continuation: undefined as undefined | { taskId: string; sessionId: string | null; createRequestID: string; sendRequestID?: string;
+            status: string; statusLabel?: string; queueReason: string | null; execution?: { mode: string; directory: string; projectID: string } } };
+    mocks.data = { projection: { snapshot: { dots: [{ id: dotId, sessionId: 'dot-session' }] },
+        details: { [dotId]: { data: { dotId, taskTotal: 1, tasks: [task], memory: null } } } } };
+    const props = { session: { id: 'dot-session', presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    if (platform === 'ios') await act(async () => renderer.root.findAllByType('View').find((node: any) => node.props.onLayout)
+        .props.onLayout({ nativeEvent: { layout: { width: 375 } } }));
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '展开历史工作');
+    await pressControl(renderer, '查看工作项：归档未送达样例');
+    const text = () => JSON.stringify(renderer.root.findAllByType('Text').map((node: any) => node.props.children));
+    expect(text()).toContain('原会话已归档，本次未送达。');
+    expect(mocks.modalMounts).toBe(1);
+
+    mocks.actOnWork.mockRejectedValueOnce(new Error('dots_command_transport_unconfirmed'));
+    await pressControl(renderer, 'dots.continueArchived');
+    expect(text()).toContain('dots.continueArchivedUnknown');
+    expect(task.continuation).toBeUndefined();
+
+    let settle!: (value: string) => void;
+    mocks.actOnWork.mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+    const control = panelControl(renderer, 'dots.continueArchived')!;
+    await act(async () => { control.props.onPress(); control.props.onPress(); });
+    expect(mocks.actOnWork).toHaveBeenCalledTimes(2);
+    expect(mocks.actOnWork).toHaveBeenLastCalledWith({ operation: 'continue-archived', dotId, dotSessionId: 'dot-session',
+        taskId: task.id, sendRequestID: 'original-send' });
+    expect(text()).toContain('dots.continueArchivedPending');
+    await act(async () => { settle('pending'); });
+    expect(text()).toContain('dots.continueArchivedAccepted');
+
+    task.canContinueInNewSession = false;
+    task.continuation = { taskId: '77777777-7777-4777-8777-777777777777', sessionId: 'session_b', createRequestID: 'create_b', sendRequestID: 'send_b',
+        status: 'running', statusLabel: '执行中', queueReason: null, execution: { mode: 'worktree', directory: '/fixture/new-session', projectID: 'project' } };
+    mocks.sessions = { session_b: { id: 'session_b' } };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(panelControl(renderer, 'dots.continueArchived')).toBeUndefined();
+    expect(text()).toContain('dots.continuationTitle');
+    expect(text()).toContain('create_b');
+    expect(text()).toContain('send_b');
+    expect(text()).toContain('/fixture/new-session');
+    expect(mocks.modalMounts).toBe(1);
+    expect(mocks.modalUnmounts).toBe(0);
+    await pressControl(renderer, 'dots.openContinuation');
+    expect(mocks.ready).toHaveBeenCalledWith('session_b');
+    expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('session_b');
+    expect(mocks.modalMounts).toBe(1);
+    await act(async () => renderer.unmount());
 });
 
 async function mountNarrowIosWork() {

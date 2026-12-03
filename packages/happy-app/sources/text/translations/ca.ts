@@ -1243,6 +1243,16 @@ export const ca: TranslationStructure = {
             scopeDot: 'Dot',
             scopeUser: 'Usuari',
         },
+        continueArchived: 'Continua en una nova sessió',
+        continueArchivedPending: 'S’està creant una nova sessió i verificant l’acus de rebut…',
+        continueArchivedAccepted: 'S’ha registrat la continuació en una nova sessió. S’està verificant l’acus de rebut del nou treball.',
+        continueArchivedUnknown: 'Encara no s’ha confirmat la continuació en una nova sessió. Recarrega i comprova el treball original; no el tornis a assignar.',
+        continuationTitle: 'Continua en una nova sessió',
+        continuationStatus: ({ status }: { status: string }) => `Estat de la continuació: ${status}`,
+        openContinuation: 'Mostra la nova sessió',
+        continuationCreateRequest: 'ID de l’acus de rebuda de la sol·licitud de creació',
+        continuationSendRequest: 'ID de l’acus de rebuda de la sol·licitud d’enviament',
+        continuationExecution: ({ directory }: { directory: string }) => `Nova ubicació d’execució: ${directory}`,
     },
 } as const;
 

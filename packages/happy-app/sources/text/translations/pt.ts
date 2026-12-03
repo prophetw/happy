@@ -1242,6 +1242,16 @@ export const pt: TranslationStructure = {
             scopeDot: 'Dot',
             scopeUser: 'Usuário',
         },
+        continueArchived: 'Continuar em uma nova sessão',
+        continueArchivedPending: 'Criando uma nova sessão e verificando a confirmação de recebimento…',
+        continueArchivedAccepted: 'Continuação em uma nova sessão registrada. Verificando a confirmação de recebimento do novo trabalho.',
+        continueArchivedUnknown: 'A continuação em uma nova sessão ainda não foi confirmada. Recarregue e verifique o trabalho original; não o atribua novamente.',
+        continuationTitle: 'Continuar em uma nova sessão',
+        continuationStatus: ({ status }: { status: string }) => `Status da continuação: ${status}`,
+        openContinuation: 'Ver a nova sessão',
+        continuationCreateRequest: 'ID do recibo da solicitação de criação',
+        continuationSendRequest: 'ID do recibo da solicitação de envio',
+        continuationExecution: ({ directory }: { directory: string }) => `Novo local de execução: ${directory}`,
     },
 } as const;
 

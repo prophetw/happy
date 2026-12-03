@@ -11,10 +11,11 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 } }));
 
 import { loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand,
-    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand } from './dotsWorkspaceCommand';
+    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, requestDotWorkAction } from './dotsWorkspaceCommand';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const requestId = '22222222-2222-4222-8222-222222222222';
+const otherRequest = '44444444-4444-4444-8444-444444444444';
 const dotId = '33333333-3333-4333-8333-333333333333';
 const command = { schemaVersion: 1 as const, requestId, action: 'create' as const, name: '助理', instruction: '整理通知' };
 const dot = { id: dotId, name: '助理', instruction: '整理通知', sessionId: 'dot-session', status: 'active' as const };
@@ -61,6 +62,28 @@ it('bounds a lost response as unknown so the original command remains recoverabl
     await vi.advanceTimersByTimeAsync(10000);
     await outcome;
 }, 500);
+
+it('validates archived continuation replies against the original send and new task binding', async () => {
+    const action = { operation: 'continue-archived' as const, dotId, dotSessionId: 'dot-session', taskId: requestId, sendRequestID: 'original-send' };
+    const reply = { schemaVersion: 1, action: 'work-action', workspaceId, ...action, status: 'pending',
+        continuationTaskId: otherRequest, continuationSessionId: 'session_b', continuationCreateRequestID: 'create_b',
+        continuationSendRequestID: 'send_b', continuationStatus: 'running' };
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: reply });
+    await expect(requestDotWorkAction('workspace-session', workspaceId, action)).resolves.toBe('pending');
+    expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith('workspace-session', 'testloop-dots-command', {
+        schemaVersion: 1, action: 'work-action', workspaceId, ...action,
+    });
+    for (const patch of [
+        { sendRequestID: 'other-send' }, { continuationCreateRequestID: undefined }, { continuationCreateRequestID: ' ' },
+        { continuationTaskId: requestId }, { continuationSendRequestID: 'original-send' },
+        { continuationSendRequestID: reply.continuationCreateRequestID }, { status: 'finished' },
+    ]) {
+        mocks.rpc.mockResolvedValueOnce({ ok: true, data: { ...reply, ...patch } });
+        await expect(requestDotWorkAction('workspace-session', workspaceId, action)).rejects.toThrow('dots_command_invalid_response');
+    }
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, action: 'work-action', workspaceId, ...action, status: 'finished' } });
+    await expect(requestDotWorkAction('workspace-session', workspaceId, action)).resolves.toBe('finished');
+});
 
 function scope(account = 'account-a', serverUrl = 'https://relay.example') {
     const key = Buffer.alloc(32, account === 'account-a' ? 7 : 8);

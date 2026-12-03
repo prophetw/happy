@@ -1386,6 +1386,16 @@ export const en: TranslationStructure = {
             scopeDot: 'Dot',
             scopeUser: 'User',
         },
+        continueArchived: 'Continue in a new session',
+        continueArchivedPending: 'Creating a new session and verifying the receipt…',
+        continueArchivedAccepted: 'Continuation in a new session has been registered. Verifying the receipt for the new work item.',
+        continueArchivedUnknown: 'Continuation in a new session has not been confirmed yet. Refresh and check the original work item; do not assign it again.',
+        continuationTitle: 'Continue in a New Session',
+        continuationStatus: ({ status }: { status: string }) => `Continuation status: ${status}`,
+        openContinuation: 'View new session',
+        continuationCreateRequest: 'Create request receipt ID',
+        continuationSendRequest: 'Send request receipt ID',
+        continuationExecution: ({ directory }: { directory: string }) => `New execution location: ${directory}`,
     },
 
 } as const;

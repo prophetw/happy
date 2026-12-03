@@ -169,6 +169,28 @@ describe('real Dots workbench reads', () => {
         expect(result.snapshot?.workbench?.dots[0].tasks[0].needsReview).toBe(true);
         expect(projectTestloopDotsMessages([agent(snapshot({ workbench: realWorkbench() }), { kind: 'user-text' })], workspaceId).details[dot.id]).toBeUndefined();
     });
+    it('accepts only bound archived continuation summaries and receipt identifiers', () => {
+        const original = { ...realDetail.tasks[0], status: 'failed', needsReview: false, canContinueInNewSession: true,
+            sendRequestID: 'original-send', recovery: '原会话已归档，本次未送达。' };
+        const continuation = { taskId: otherRequest, sessionId: 'session_b', createRequestID: 'create_b', sendRequestID: 'send_b',
+            status: 'running', statusLabel: '执行中', queueReason: null,
+            execution: { mode: 'worktree', directory: '/fixture/new-session', projectID: 'approved-project' } };
+        const linked = { ...original, canContinueInNewSession: false, continuation };
+        const workbench = { ...realWorkbench(), detail: { ...realDetail, tasks: [linked], selectedTask: linked } };
+        const projected = projectTestloopDotsMessages([agent(snapshot({ workbench }))], workspaceId);
+        expect(projected.details[dot.id].data.selectedTask).toMatchObject({ canContinueInNewSession: false, continuation });
+        expect(projected.details[dot.id].data.tasks[0]).toMatchObject({ recovery: original.recovery, continuation });
+        for (const invalid of [{ ...continuation, taskId: 'not-a-task' }, { ...continuation, taskId: requestId },
+            { ...continuation, sessionId: '../other' }, { ...continuation, createRequestID: 'https://unrelated/' },
+            { ...continuation, createRequestID: 'original-send' }, { ...continuation, createRequestID: 'send_b' },
+            { ...continuation, sendRequestID: 'original-send' }, { ...continuation, sendRequestID: 'https://unrelated/' }]) {
+            const detail = { ...realDetail, tasks: [{ ...linked, continuation: invalid }] };
+            expect(projectTestloopDotsMessages([agent(snapshot({ workbench: { ...realWorkbench(), detail } }))], workspaceId).snapshot).toBeNull();
+        }
+        const contradictory = { ...linked, canContinueInNewSession: true };
+        const detail = { ...realDetail, tasks: [contradictory] };
+        expect(projectTestloopDotsMessages([agent(snapshot({ workbench: { ...realWorkbench(), detail } }))], workspaceId).snapshot).toBeNull();
+    });
     it('uses host milestone labels for work cards and detail without changing the underlying status', () => {
         for (const [status, statusLabel] of [
             ['queued', '交办未发出'], ['observing', '派发交接待确认'], ['waiting-resource', '已入队，等待资源'],

@@ -3,7 +3,7 @@ import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
 export type Observation = { reportDigest?: string; resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
-    archived?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
+    archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
@@ -110,6 +110,7 @@ export class TaskScheduler {
         try {
             await this.executor.authorize(task);
             let before = await this.executor.observe(task);
+            if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
             if (before.process === 'stopped') {
                 if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
                 // The exited process owns all turns through this cursor. Keep that
@@ -124,6 +125,7 @@ export class TaskScheduler {
                 if (await this.executor.resume(task) !== task.sessionID) return this.failBeforeDispatch(task, 'session_resume_failed');
                 await this.executor.authorize(task);
                 before = await this.executor.observe(task);
+                if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
                 if (before.process !== 'running') return this.failBeforeDispatch(task, 'session_resume_unconfirmed');
             }
             if (before.archived || before.externalRunning || !(before.process === 'running' || before.process === 'unknown' && before.dispatchable === true)) {

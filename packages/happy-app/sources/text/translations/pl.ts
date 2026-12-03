@@ -1273,6 +1273,16 @@ export const pl: TranslationStructure = {
             scopeDot: 'Dot',
             scopeUser: 'Użytkownik',
         },
+        continueArchived: 'Kontynuuj w nowej sesji',
+        continueArchivedPending: 'Tworzenie nowej sesji i sprawdzanie potwierdzenia odbioru…',
+        continueArchivedAccepted: 'Kontynuacja w nowej sesji została zarejestrowana. Trwa sprawdzanie potwierdzenia odbioru nowego zadania.',
+        continueArchivedUnknown: 'Kontynuacja w nowej sesji nie została jeszcze potwierdzona. Odśwież i sprawdź pierwotne zadanie; nie przydzielaj go ponownie.',
+        continuationTitle: 'Kontynuacja w nowej sesji',
+        continuationStatus: ({ status }: { status: string }) => `Status kontynuacji: ${status}`,
+        openContinuation: 'Zobacz nową sesję',
+        continuationCreateRequest: 'ID potwierdzenia odbioru żądania utworzenia',
+        continuationSendRequest: 'ID potwierdzenia odbioru żądania wysłania',
+        continuationExecution: ({ directory }: { directory: string }) => `Nowa lokalizacja wykonania: ${directory}`,
     },
 
 } as const;

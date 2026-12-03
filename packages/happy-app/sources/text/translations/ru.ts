@@ -1274,6 +1274,16 @@ export const ru: TranslationStructure = {
             scopeDot: 'Dot',
             scopeUser: 'Пользователь',
         },
+        continueArchived: 'Продолжить в новой сессии',
+        continueArchivedPending: 'Создание новой сессии и проверка подтверждения получения…',
+        continueArchivedAccepted: 'Продолжение в новой сессии зарегистрировано. Идёт проверка подтверждения получения нового задания.',
+        continueArchivedUnknown: 'Продолжение в новой сессии пока не подтверждено. Обновите данные и проверьте исходное задание; не назначайте его повторно.',
+        continuationTitle: 'Продолжение в новой сессии',
+        continuationStatus: ({ status }: { status: string }) => `Статус продолжения: ${status}`,
+        openContinuation: 'Открыть новую сессию',
+        continuationCreateRequest: 'ID квитанции запроса на создание',
+        continuationSendRequest: 'ID квитанции запроса на отправку',
+        continuationExecution: ({ directory }: { directory: string }) => `Новое место выполнения: ${directory}`,
     },
 
 } as const;

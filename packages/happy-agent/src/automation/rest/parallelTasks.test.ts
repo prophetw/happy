@@ -257,7 +257,7 @@ it('recovers a genuinely killed dispatcher before its send boundary and fails st
     const session=f.sessions().find(s=>s.id===a.sessionID);process.kill(-session.metadata.hostPid,'SIGKILL');
     await until(async()=>{await f.tick();return f.state('one')==='failed';});expect(f.messages(a.sessionID).filter(m=>m.localId)).toHaveLength(1);
 });
-it.each(['archived', 'inactive'])('resumes an %s session before delivering only the new request, even with an interrupted historical turn', async kind => {
+it('resumes an inactive session before delivering only the new request, even with an interrupted historical turn', async () => {
     const f = setup(), { sessionID } = await f.create('original');
     await f.send(sessionID, 'old');
     await f.tick();
@@ -267,16 +267,13 @@ it.each(['archived', 'inactive'])('resumes an %s session before delivering only 
     await until(async () => { await f.tick(); return f.state('old') === 'failed'; });
     const history = f.messages(sessionID);
     const metadataFile = join(f.root, 'sessions', sessionID, 'metadata');
-    writeFileSync(metadataFile, JSON.stringify({ ...original, active: false, metadata: { ...original.metadata,
-        lifecycleState: kind === 'archived' ? 'archived' : undefined } }));
-    if (kind === 'inactive') {
-        // Before the owner reconnects, Relay knows the session is inactive but
-        // only the local daemon can attest that the previous process exited.
-        f.transport.localSessionStopped = id => id === sessionID && f.sessions()[0].metadata.hostPid === original.metadata.hostPid;
-        const rpc = f.transport.rpc;
-        f.transport.rpc = (machine, input, grant) => input.operation === 'status' && f.transport.localSessionStopped!(sessionID)
-            ? Promise.resolve({ version: 1, process: 'unknown' }) : rpc(machine, input, grant);
-    }
+    writeFileSync(metadataFile, JSON.stringify({ ...original, active: false, metadata: { ...original.metadata, lifecycleState: undefined } }));
+    // Before the owner reconnects, Relay knows the session is inactive but
+    // only the local daemon can attest that the previous process exited.
+    f.transport.localSessionStopped = id => id === sessionID && f.sessions()[0].metadata.hostPid === original.metadata.hostPid;
+    const rpc = f.transport.rpc;
+    f.transport.rpc = (machine, input, grant) => input.operation === 'status' && f.transport.localSessionStopped!(sessionID)
+        ? Promise.resolve({ version: 1, process: 'unknown' }) : rpc(machine, input, grant);
 
     expect((await f.send(sessionID, 'new')).executionState).toBe('queued');
     await f.worker.tick();
@@ -293,6 +290,38 @@ it.each(['archived', 'inactive'])('resumes an %s session before delivering only 
     expect(events.slice(0, history.length)).toEqual(history);
     expect(events.filter(e => e.localId).map(e => e.content.content.text.split('\n\n【共享目录协作规则】',1)[0])).toEqual(['old.txt', 'new.txt']);
     expect(f.state('old')).toBe('failed');
+});
+
+it.each(['before-submit', 'after-enqueue'])('finishes a confirmed archived session %s without resume or delivery', async timing => {
+    const f = setup(), { sessionID } = await f.create('original');
+    await f.send(sessionID, 'old');
+    await f.tick();
+    await until(() => f.messages(sessionID).length >= 2);
+    const original = f.sessions().find(s => s.id === sessionID);
+    process.kill(-original.metadata.hostPid, 'SIGKILL');
+    await until(async () => { await f.tick(); return f.state('old') === 'failed'; });
+    const history = f.messages(sessionID);
+    const metadataFile = join(f.root, 'sessions', sessionID, 'metadata');
+    const archive = () => writeFileSync(metadataFile, JSON.stringify({ ...original, active: false,
+        metadata: { ...original.metadata, lifecycleState: 'archived' } }));
+    if (timing === 'before-submit') archive();
+    const accepted = await f.send(sessionID, 'new');
+    expect(accepted.executionState).toBe('queued');
+    if (timing === 'after-enqueue') archive();
+    await f.worker.tick();
+    expect(f.state('new')).toBe('failed');
+    const task = f.worker.queue.tasks().find(task => task.requestID === accepted.requestID);
+    expect(task).toMatchObject({ state: 'failed', reason: 'session_archived', dispatched: false });
+    expect(f.worker.queue.receipt(task!)).toMatchObject({ executionDispatched: false, queueReason: 'session_archived',
+        recovery: '原会话已归档，本次未送达。' });
+    expect(f.sessions()).toHaveLength(1);
+    expect(f.sessions()[0].metadata.hostPid).toBe(original.metadata.hostPid);
+    expect(f.messages(sessionID)).toEqual(history);
+    await f.send(sessionID, 'new');
+    await f.worker.tick();
+    await f.worker.tick();
+    expect(f.messages(sessionID)).toEqual(history);
+    expect(f.state('new')).toBe('failed');
 });
 
 it('adopts old live turns atomically and reduces all pages instead of treating old running as current',async()=>{

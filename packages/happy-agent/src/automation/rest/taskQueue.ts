@@ -608,6 +608,7 @@ export class TaskQueue {
             addBlocker({ kind: 'same_session', resource: 'session', sessionID: t.sessionID });
             recovery = `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
         }
+        else if (t.reason === 'session_archived' && t.state === 'failed' && !t.dispatched) recovery = '原会话已归档，本次未送达。';
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';
         else if (t.reason?.startsWith('execution_unavailable:')) recovery = t.reason.endsWith(':UNSUPPORTED_VERSION')

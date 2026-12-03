@@ -6,7 +6,11 @@
 
 `happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程，项目写额度只计算活跃交办。支持原生恢复的运行器在任务完成后可进入休眠。
 
-新任务指向已归档的会话时，Worker 等待旧进程退出，用原 Happy 会话 ID、原生会话和工作目录执行 resume。原会话重新就绪并解除归档后，Worker 按原 requestID 发送新正文一次。恢复期间可查询到 `session_resuming`。目标无法恢复或进程未确认运行时，回执为 `session_resume_failed` 或 `session_resume_unconfirmed`，且 `executionDispatched=false`。既有失败任务保留原回执。
+新任务指向未确证归档的休眠或暂时 inactive 会话时，Worker 等待旧进程退出，用原 Happy 会话 ID、原生会话和工作目录执行 resume。原会话重新就绪后，Worker 按原 requestID 发送新正文一次。恢复期间可查询到 `session_resuming`。目标无法恢复或进程未确认运行时，回执为 `session_resume_failed` 或 `session_resume_unconfirmed`，且 `executionDispatched=false`。`archiveRequested`、暂时离线、同会话前轮占用和 inactive 非归档不按确证归档处理。
+
+显式 `lifecycleState=archived` 且尚未跨发送边界的交办不再自动 resume 或按 1/3 秒重试；Worker 在原 requestID 上以 `failed/session_archived` 收尾，保留 `executionDispatched=false`，回执明确“原会话已归档，本次未送达。”。提交前已归档、入队后派发前才归档以及升级前留下的 queued/waiting-resource 旧积压，都在新版下一轮调度按同一原 ID 终态归约，无需清库或重放。已跨发送边界或结果不确定的记录仍按原 requestID、seq/messageID/turnID 对账，不改称未送达。
+
+原 Dot 工作卡只有在原任务和原 send 回执共同证明归档未送达时才显示“新建会话继续”。用户主动点击后，宿主以稳定的 continuation create/send requestID 创建关联新任务，冻结原项目、机器、模型、权限、执行约束和正文；重复/并发点击、丢回包及宿主重启恢复同一关联任务，新会话只交办一次。原卡保留失败证据并展示新任务状态、回执编号、执行位置和会话入口。原请求已派发或证据不足时只返回/核对原状态，不创建替代交办。
 
 创建示例（保持用户原 permissionMode，不能因并行提高权限）：
 
@@ -191,7 +195,7 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 
 Linux Worker 派发的原目录（`legacy`）、集成（`integration`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。Codex 的 `inspect`、`text` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
 
-同一 grant 通过 `happy_send` 续办时，Worker 重新核对账号、项目、执行器、原启动选项和目录身份。调查任务还会核验首次封存的快照。Daemon 使用持久检查点恢复同一个 Happy 会话以及 Codex 线程、Claude JSONL 会话、AGY conversation 或 CodeBuddy ACP session。原生会话通过各 CLI 现有的本机认证上下文打开。恢复确认后，Worker 按原 requestID 发送。结果或交接回执不确定时，队列保留原记录，等待可验证的结果。历史、回执和结果查询沿用原授权，休眠期间不会占用项目写名额。
+同一 grant 通过 `happy_send` 续办时，Worker 重新核对账号、项目、执行器、原启动选项和目录身份。调查任务还会核验首次封存的快照。Daemon 使用持久检查点恢复同一个 Happy 会话以及 Codex 线程、Claude JSONL 会话、AGY conversation 或 CodeBuddy ACP session。原生会话通过各 CLI 现有的本机认证上下文打开。恢复确认后，Worker 按原 requestID 发送。结果或交接回执不确定时，队列保留原记录，等待可验证的结果。历史、回执和结果查询沿用原授权，休眠期间不会占用项目写名额。本节自动恢复只适用于未确证归档的休眠会话；显式归档按上述受理契约在原请求终态，并由用户从原工作卡显式新建继续。
 
 候选评审（`candidate`）和待验收交接（`handoff`）由各自现有的工作区流程处理；已进入休眠的专属 `worktree` 仍可由 Workspace Owner 正常回收或丢弃，且回收后继续返回 `WORKSPACE_RETIRED`。原目录被替换、快照失效或工作区已永久退休时拒绝续办。旧工作区缺少目录绑定凭据时保留原行为。AGY legacy 和 Python SDK 引擎沿用已有运行方式，自动休眠要求原生 CLI 能证明保存并恢复同一个 conversation。CodeBuddy 需要 ACP `loadSession` 能力和持久化会话文件。
 

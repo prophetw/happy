@@ -86,14 +86,27 @@ const executionLocation = z.object({ mode: z.string(),
     workspaceState: z.enum(['active','retiring','retired']).optional(), directory: z.string().max(4096), branch: z.string().max(200).optional(), baseCommit: z.string().optional(), resultCommit: z.string().optional(), dirty: z.boolean().optional(), projectID: z.string(), port: z.number().int().optional(),
     checkoutDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(), candidateCommit: gitObjectID.optional(),
     testResult: testResult.optional(), testCleanup: z.enum(['removed', 'retained']).optional() });
+const continuation = z.object({ taskId: uuid, sessionId: sessionId.nullable(),
+    createRequestID: dispatchTargetID, sendRequestID: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    status: z.string().max(80), statusLabel: z.string().min(1).max(80).optional(), queueReason: z.string().max(200).nullable(),
+    execution: executionLocation.optional() });
 const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
     requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+    canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
     dispatchOptions: dispatchOptions.optional(), nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
     executionOutcome: z.string().max(80).nullable(), businessVerification: z.string().max(80),
     steps: z.array(z.object({ id: z.string().max(100), title: z.string().max(500), status: z.string().max(80) })).max(10),
-    result: z.string().max(1200).nullable(), resultTruncated: z.boolean() });
+    result: z.string().max(1200).nullable(), resultTruncated: z.boolean() }).superRefine((task, context) => {
+    const linked = task.continuation;
+    if (!linked) return;
+    const originalRequests = new Set([task.createRequestID, task.sendRequestID].filter(Boolean));
+    if (linked.taskId === task.id || linked.createRequestID === linked.sendRequestID
+        || originalRequests.has(linked.createRequestID) || linked.sendRequestID && originalRequests.has(linked.sendRequestID)
+        || task.canContinueInNewSession === true)
+        context.addIssue({ code: 'custom', path: ['continuation'], message: 'continuation_binding_changed' });
+});
 const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegative(), tasks: z.array(workDetail).max(10),
     workView: z.object({
         currentTotal: z.number().int().nonnegative(), attentionTotal: z.number().int().nonnegative(), historyTotal: z.number().int().nonnegative(),
