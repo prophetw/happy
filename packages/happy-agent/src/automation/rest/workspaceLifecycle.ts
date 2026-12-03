@@ -1,4 +1,4 @@
-import { reconcileLocalMain, type LocalMainAccess } from './workspaceLocalMain';
+import { deliverFromLocalMain, reconcileLocalMain, type LocalDeliveryIntent, type LocalMainAccess } from './workspaceLocalMain';
 import { workspaceBinding } from './workspaceCloseout';
 import { closeSync, constants, rmSync, existsSync, fsyncSync, fstatSync, lstatSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -104,6 +104,7 @@ type Record = z.infer<typeof recordSchema>;
 const deliveryIntentSchema=z.object({
     scope:digest, policy:digest, ownerID:id, requestID:id, evidence:z.string().max(16000).optional(),
     receipt:workspaceDeliveryReceiptSchema, previousPushedHead:commit.optional(),
+    direct:z.strictObject({directory:absolute,identity:z.string().max(160),base:commit,commit}).optional(),
 }).strict();
 type DeliveryIntent=z.infer<typeof deliveryIntentSchema>;
 const planSchema = workspacePlanSchema;
@@ -127,7 +128,10 @@ export class WorkspaceLifecycle {
         private git = workspaceGit, private authorize: () => void | Promise<void> = () => {}, private authorizationCurrent: () => void = () => {},
         private archiveActivity?: ActivityProbe, private failedCreate?: (w:Workspace)=>string|undefined, private enrolledGrant = false, private verifyAdmission?: (workspace:Workspace)=>Promise<void>, private localMain:LocalMainAccess = {
             activity:directory=>scanWorkspaceProcesses(directory,{pids:[],groups:[],sessions:[]}),
-        }, private lifecycleOptions: { allProjectGrants?: boolean; ownerSelfServiceDiscard?: boolean } = {}) {
+        }, private lifecycleOptions: {
+            allProjectGrants?: boolean; ownerSelfServiceDiscard?: boolean;
+            deliveryPolicy?: WorkspacePolicy; legacyDeliveryReclaimPin?: string;
+        } = {}) {
         this.policy = workspacePolicySchema.parse(policy); this.policyHash = fingerprint(this.policy);
         this.activity=activity??((w,t)=>linuxWorkspaceActivity(w,t,queue.directory,this.policy.machineID));
         if (queue.access.machineID !== this.policy.machineID) error('WORKSPACE_MACHINE_MISMATCH');
@@ -487,12 +491,13 @@ export class WorkspaceLifecycle {
                 const head=entry?.head??[...item.tasks].reverse().find(task=>task.resultCommit)?.resultCommit;
                 const test=head?tests.get(canonicalBody([workspace.repository,head])):undefined;
                 const intent=this.storedDelivery(workspace);
-                const receipt=intent&&{...intent.receipt,...(intent.policy!==this.policyHash?{blocker:'WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED'}:{})};
+                const authorized=intent && this.deliveryPolicyMatches(workspace,intent);
+                const receipt=intent&&{...intent.receipt,...(!authorized?{blocker:'WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED'}:{})};
                 const delivery=await this.deliveryObservation(item,workspace.repository,entry,registry!==undefined,remote,
-                    test&&{commit:test.commit,status:test.status},intent?.policy===this.policyHash?receipt?.pullRequestMerge:undefined);
+                    test&&{commit:test.commit,status:test.status},authorized?receipt?.pullRequestMerge:undefined);
                 const reclaimGuidance = guidance ? await this.reclaimGuidance(workspace.id,delivery) : undefined;
                 return {...item,...(reclaim?this.requestedReclaimProjection(workspace):{}),reclaimGuidance,branch:entry?.branch??item.branch,delivery:{...delivery,receipt,
-                    canStart:!!(this.policy.delivery && workspace.managedBy && item.state!=='retired' && (!intent || this.canReplaceDelivery(intent,entry?.head)))}};
+                    canStart:!!(this.policy.delivery && workspace.managedBy && item.state!=='retired' && (!intent || this.canReplaceDelivery(workspace,intent,entry?.head)))}};
             }
             if(identity) {
                 const tasks=ledger.tasks.get(id)??[];
@@ -519,9 +524,21 @@ export class WorkspaceLifecycle {
         return record;
     }
 
-    private canReplaceDelivery(intent:DeliveryIntent, head:string|undefined) {
+    private configuredDeliveryPolicy() {
+        return this.lifecycleOptions.deliveryPolicy ?? this.policy;
+    }
+
+    private deliveryPolicyMatches(w:Workspace,intent:DeliveryIntent) {
+        const configured=this.configuredDeliveryPolicy();
+        // Recover original receipts written by the former grant-scoped or
+        // reclaim-pinned entry points with exactly the same project policy.
+        const pinned={...configured,reclaimRemoteURL:configured.reclaimRemoteURL ?? this.lifecycleOptions.legacyDeliveryReclaimPin};
+        return [configured,pinned].some(policy=>intent.policy===fingerprint(policy) || intent.policy===fingerprint({...policy,grantID:w.grantID}));
+    }
+
+    private canReplaceDelivery(w:Workspace,intent:DeliveryIntent, head:string|undefined) {
         const previous=intent.receipt;
-        return !!head&&head!==previous.head&&intent.policy===this.policyHash&&(
+        return !!head&&head!==previous.head&&this.deliveryPolicyMatches(w,intent)&&(
             ['authorized','testing','tested'].includes(previous.phase)
             || this.policy.delivery?.strategy==='direct'&&previous.phase==='pushed'&&previous.blocker==='WORKSPACE_DELIVERY_TARGET_ADVANCED');
     }
@@ -572,7 +589,7 @@ export class WorkspaceLifecycle {
             if(this.read(w).discard) error('WORKSPACE_DISCARD_OPERATION_IN_PROGRESS');
             let intent=this.storedDelivery(w);
             const previous=intent;
-            if (previous && (previous.ownerID!==ownerID||previous.policy!==this.policyHash)) error('WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED');
+            if (previous && (previous.ownerID!==ownerID||!this.deliveryPolicyMatches(w,previous))) error('WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED');
             if (request.action==='start-delivery') {
                 if (previous?.receipt.operationID===operationID &&
                     (previous.requestID!==request.requestID||previous.receipt.head!==request.head||previous.evidence!==request.evidence))
@@ -583,11 +600,11 @@ export class WorkspaceLifecycle {
                     const source=s.tasks.at(-1);
                     if(source?.state!=='completed'||!source.dispatched||source.requestID!==request.requestID||source.resultCommit!==request.head)
                         error('WORKSPACE_DELIVERY_CANDIDATE_CHANGED');
-                    if(previous&&!this.canReplaceDelivery(previous,request.head))error('WORKSPACE_OPERATION_CONFLICT');
+                    if(previous&&!this.canReplaceDelivery(w,previous,request.head))error('WORKSPACE_OPERATION_CONFLICT');
                     const store=this.deliveryStore(true)!;
                     if(store.get(`history:${w.id}:${operationID}`))error('WORKSPACE_OPERATION_CONFLICT');
                     const previousPushedHead=previous?.receipt.phase==='pushed'?previous.receipt.head:previous?.previousPushedHead;
-                    intent={scope:this.binding(w),policy:this.policyHash,ownerID,requestID:source.requestID,evidence:request.evidence,previousPushedHead,
+                    intent={scope:this.binding(w),policy:fingerprint(this.configuredDeliveryPolicy()),ownerID,requestID:source.requestID,evidence:request.evidence,previousPushedHead,
                         receipt:{operationID,head:request.head,phase:'authorized',updatedAt:this.now(),remote:this.policy.remote,
                             targetRef:this.policy.mainRef,branch:w.branch}};
                     if(previous)store.set(`history:${w.id}:${previous.receipt.operationID}`,previous);
@@ -597,7 +614,7 @@ export class WorkspaceLifecycle {
                 const older=this.deliveryStore()?.get(`history:${w.id}:${operationID}`);
                 if(older) {
                     const saved=deliveryIntentSchema.parse(older);
-                    if(saved.ownerID!==ownerID||saved.policy!==this.policyHash||saved.scope!==this.binding(w))
+                    if(saved.ownerID!==ownerID||!this.deliveryPolicyMatches(w,saved)||saved.scope!==this.binding(w))
                         error('WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED');
                     return {...saved,receipt:{...saved.receipt,blocker:'WORKSPACE_DELIVERY_SUPERSEDED'}};
                 }
@@ -612,7 +629,11 @@ export class WorkspaceLifecycle {
                 return current;
             };
             const { head }=current.receipt;
-            if (current.receipt.mergedTarget && (current.receipt.phase==='released' || w.admission?.choice==='deliver' && current.receipt.phase==='merged')) return current;
+            if (current.receipt.mergedTarget && current.receipt.phase==='released') return current;
+            if (current.receipt.mergedTarget && current.receipt.phase==='merged') {
+                if (w.admission?.choice==='deliver') return current;
+                if (this.policy.delivery?.strategy==='direct') return current.receipt.testExitCode===0 ? save({}) : current;
+            }
             if(w.retirement?.phase==='retired') return this.result(w.id,operationID).operation?.state==='removed'
                 ? save({phase:'released'}):save({blocker:'WORKSPACE_DELIVERY_RELEASE_UNCONFIRMED'});
             if(w.retirement?.phase==='retiring') return current;
@@ -637,6 +658,44 @@ export class WorkspaceLifecycle {
                     await ensureTargetCommit(w.root,policy.remote,targetRef,target,fd);
                     return {target,pushed:refs!.get('refs/heads/'+branch)};
                 };
+                await baseSnapshot();
+                if(policy.strategy==='direct') {
+                    const confirmed=await deliverFromLocalMain(this.queue,w,{...this.policy,remote:policy.remote,delivery:policy},
+                        current.receipt,this.localMain,current.direct,{
+                            validate:async()=>{
+                                await this.authorizeCloseout(w);
+                                await this.verifyDeliveryRemote();
+                                await baseSnapshot();
+                            },
+                            current:this.authorizationCurrent,
+                            test:async(base,alreadyIntegrated)=>{
+                                if (automatic && (!w.baseCommit || await integrationProof(w.root,w.baseCommit,base)!=='ancestor'
+                                    || await integrationProof(w.root,w.baseCommit,head)!=='ancestor'))
+                                    error('WORKSPACE_CREATION_BASE_UNCONFIRMED');
+                                if (automatic && await this.git(w.root,['rev-list','--max-count=1','--merges',head,'--not',base],fd))
+                                    error('WORKSPACE_FOREIGN_HISTORY_UNCONFIRMED');
+                                const prior=current.receipt;
+                                if (prior.testExitCode===0) {
+                                    if (alreadyIntegrated && (prior.testedOn===base || current.direct?.commit===base)) return base;
+                                    if (!alreadyIntegrated && prior.testedOn===base && prior.integrationCommit) return prior.integrationCommit;
+                                }
+                                save({phase:'testing',testedOn:base,testExitCode:undefined,integrationCommit:undefined});
+                                await this.authorizeCloseout(w);
+                                const tested=await testIntegratedCandidate(this.queue.directory,w.repository,base,alreadyIntegrated?base:head,fd,
+                                    cwd=>this.runDeliveryTest(cwd,policy.test,fd));
+                                save({phase:'tested',testExitCode:tested.exitCode,integrationCommit:tested.commit});
+                                if(tested.exitCode!==0)error('WORKSPACE_DELIVERY_TEST_FAILED');
+                                return tested.commit;
+                            },
+                            record:(attempt:LocalDeliveryIntent)=>{
+                                current.direct=attempt;
+                                save({phase:'merge-intent'});
+                            },
+                            observe:localMain=>save({localMain}),
+                        },this.git,this.now);
+                    return save({phase:'merged',mergedAt:this.now(),mergedTarget:confirmed,
+                        pushedAt:current.receipt.pushedAt ?? (current.direct && current.direct.base!==confirmed ? this.now() : undefined)});
+                }
                 let {target,pushed}=await observe();
                 if (automatic && (!w.baseCommit || await integrationProof(w.root,w.baseCommit,target)!=='ancestor'
                     || await integrationProof(w.root,w.baseCommit,head)!=='ancestor'))
@@ -645,8 +704,8 @@ export class WorkspaceLifecycle {
                     save({phase:'pushed',pushedAt:current.receipt.pushedAt??this.now()});
                 await baseSnapshot();
                 const provider=policy.github?githubDelivery(policy.github,branch,targetRef.slice('refs/heads/'.length),head):undefined;
-                if(policy.strategy==='pr'&&!provider)error('WORKSPACE_DELIVERY_PR_REQUIRED');
-                const priorPR=provider&&await provider.read();
+                if(!provider)error('WORKSPACE_DELIVERY_PR_REQUIRED');
+                const priorPR=await provider.read();
                 const testCandidate=async(base:string)=>{
                     save({phase:'testing',testedOn:base,testExitCode:undefined});
                     await this.authorizeCloseout(w);
@@ -661,20 +720,14 @@ export class WorkspaceLifecycle {
                 const verifyPRMerge=async(merge:string, expectedTarget:string)=>{
                     return await integrationProof(w.root,merge,expectedTarget)==='ancestor';
                 };
-                let proof=await integrationProof(w.root,head,target,w.baseCommit);
+                const proof=await integrationProof(w.root,head,target,w.baseCommit);
                 if(priorPR?.state==='MERGED'&&priorPR.mergeCommit&&await verifyPRMerge(priorPR.mergeCommit.oid,target)) {
                     if(current.receipt.testExitCode!==0)await testCandidate(target);
                     return save({phase:'merged',pullRequest:priorPR.number,pullRequestMerge:priorPR.mergeCommit.oid,
                         mergedAt:current.receipt.mergedAt??this.now(),mergedTarget:current.receipt.mergedTarget??target,
                         ...(current.receipt.testExitCode!==0?{blocker:'WORKSPACE_DELIVERY_TEST_REQUIRED'}:{})});
                 }
-                if(!provider && (proof==='ancestor'||proof==='exact-content')) {
-                    if(current.receipt.testExitCode!==0)await testCandidate(target);
-                    return save({phase:'merged',mergedAt:current.receipt.mergedAt??this.now(),mergedTarget:current.receipt.mergedTarget??target});
-                }
                 if (!proof||priorPR?.state==='MERGED') error('WORKSPACE_REMOTE_UNCONFIRMED');
-                // A direct delivery may advance the target only when the tested
-                // candidate already contains it. Preserve the branch on a race.
                 if (automatic && await this.git(w.root,['rev-list','--max-count=1','--merges',head,'--not',target],fd))
                     error('WORKSPACE_FOREIGN_HISTORY_UNCONFIRMED');
                 if(!automatic && await this.git(w.root,['merge-base',head,target],fd)!==target) error('WORKSPACE_DELIVERY_TARGET_ADVANCED');
@@ -690,64 +743,46 @@ export class WorkspaceLifecycle {
                     this.authorizationCurrent();
                     await this.git(w.root,['push','--porcelain','--',policy.remote,`${commit}:${ref}`],fd);
                 };
-                if(pushed!==head && (!automatic || provider)) {
+                if(pushed!==head) {
                     save({phase:'push-intent'});
                     await push('refs/heads/'+branch,head);
                     if((await observe()).pushed!==head) error('WORKSPACE_DELIVERY_PUSH_UNKNOWN');
                 }
-                if (!automatic || provider) save({phase:'pushed',pushedAt:current.receipt.pushedAt??this.now()});
-                if(provider) {
-                    let pr=await provider.read();
-                    if(!pr) {
-                        save({phase:'pr-intent'});
-                        await this.authorize();
-                        this.authorizationCurrent();
-                        await this.authorizeCloseout(w);
-                        await provider.create();
-                        pr=await provider.read();
-                    }
-                    if(!pr)error('WORKSPACE_DELIVERY_PR_UNAVAILABLE');
-                    if(pr.state!=='MERGED') {
-                        save({phase:'pr-open',pullRequest:pr.number});
-                        const blocker=await provider.blocker(pr);
-                        if(blocker)return save({blocker});
-                        await this.authorize();
-                        if((await observe()).target!==target)error('WORKSPACE_DELIVERY_TARGET_ADVANCED');
-                        await baseSnapshot();
-                        this.authorizationCurrent();
-                        save({phase:'merge-intent'});
-                        await this.authorizeCloseout(w);
-                        await provider.merge(pr);
-                        pr=await provider.read();
-                    }
-                    const {target:confirmed}=await observe();
-                    if(pr?.state!=='MERGED'||!pr.mergeCommit||!await verifyPRMerge(pr.mergeCommit.oid,confirmed))
-                        error('WORKSPACE_DELIVERY_MERGE_UNKNOWN');
-                    return save({phase:'merged',pullRequest:pr.number,pullRequestMerge:pr.mergeCommit.oid,mergedAt:this.now(),mergedTarget:confirmed});
+                save({phase:'pushed',pushedAt:current.receipt.pushedAt??this.now()});
+                let pr=await provider.read();
+                if(!pr) {
+                    save({phase:'pr-intent'});
+                    await this.authorize();
+                    this.authorizationCurrent();
+                    await this.authorizeCloseout(w);
+                    await provider.create();
+                    pr=await provider.read();
                 }
-                if((await observe()).target!==target) error('WORKSPACE_DELIVERY_TARGET_ADVANCED');
-                await baseSnapshot();
-                save({phase:'merge-intent'});
-                try { await push(targetRef,current.receipt.integrationCommit ?? head); }
-                catch(error) {
-                    if(!(error instanceof ApiError)||error.code!=='WORKTREE_PREPARATION_UNCONFIRMED')throw error;
-                    const after=await observe();
-                    const integrated=await integrationProof(w.root,head,after.target,w.baseCommit);
-                    if(integrated==='ancestor'||integrated==='exact-content')
-                        return save({phase:'merged',mergedAt:this.now(),mergedTarget:after.target});
-                    if(after.target!==target)throw new ApiError('WORKSPACE_DELIVERY_TARGET_ADVANCED',409);
-                    throw new ApiError('WORKSPACE_DELIVERY_PUSH_REJECTED',409);
+                if(!pr)error('WORKSPACE_DELIVERY_PR_UNAVAILABLE');
+                if(pr.state!=='MERGED') {
+                    save({phase:'pr-open',pullRequest:pr.number});
+                    const blocker=await provider.blocker(pr);
+                    if(blocker)return save({blocker});
+                    await this.authorize();
+                    if((await observe()).target!==target)error('WORKSPACE_DELIVERY_TARGET_ADVANCED');
+                    await baseSnapshot();
+                    this.authorizationCurrent();
+                    save({phase:'merge-intent'});
+                    await this.authorizeCloseout(w);
+                    await provider.merge(pr);
+                    pr=await provider.read();
                 }
-                const confirmed=await observe();
-                proof=await integrationProof(w.root,head,confirmed.target,w.baseCommit);
-                if(proof!=='ancestor'&&proof!=='exact-content') error('WORKSPACE_DELIVERY_MERGE_UNKNOWN');
-                return save({phase:'merged',mergedAt:this.now(),mergedTarget:confirmed.target,pushedAt:current.receipt.pushedAt??this.now()});
+                const {target:confirmed}=await observe();
+                if(pr?.state!=='MERGED'||!pr.mergeCommit||!await verifyPRMerge(pr.mergeCommit.oid,confirmed))
+                    error('WORKSPACE_DELIVERY_MERGE_UNKNOWN');
+                return save({phase:'merged',pullRequest:pr.number,pullRequestMerge:pr.mergeCommit.oid,mergedAt:this.now(),mergedTarget:confirmed});
             } catch(e) { return save({blocker:e instanceof ApiError?e.code:'WORKSPACE_DELIVERY_UNCONFIRMED'}); }
         });
         let receipt=progression.receipt;
         if(!['merged','released'].includes(receipt.phase)||receipt.blocker) return receipt;
         const check=this.snapshot(workspaceID).workspace;
-        if (receipt.mergedTarget && (!receipt.localMain || receipt.localMain.reasons.includes('fast_forward_in_progress'))) {
+        if (receipt.mergedTarget && this.policy.delivery?.strategy==='pr' &&
+            (!receipt.localMain || receipt.localMain.reasons.includes('fast_forward_in_progress'))) {
             receipt=await this.locked(workspaceID,async()=>{
                 const latest=this.storedDelivery(check)!;
                 if (latest.receipt.operationID!==operationID) error('WORKSPACE_OPERATION_CONFLICT');
@@ -756,7 +791,10 @@ export class WorkspaceLifecycle {
                 return latest.receipt;
             });
         }
-        if (receipt.phase==='released' || check.admission?.choice === 'deliver') return receipt;
+        if (receipt.phase==='released') return receipt;
+        if (this.policy.delivery?.strategy==='direct' && (!receipt.localMain || receipt.localMain.state==='pending'))
+            return {...receipt,blocker:'WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED'};
+        if (check.admission?.choice === 'deliver') return receipt;
         let blocker:string|undefined;
         try {
             if(!progression.evidence) error('WORKSPACE_BUSINESS_ACCEPTANCE_REQUIRED');
@@ -1044,7 +1082,8 @@ export class WorkspaceLifecycle {
                     if (reason) {
                         const record=reclaimRecord(directory,w);
                         if (record) saveReclaimStatus(directory,{...record,status:{state:'attention',reason},
-                            nextAt:reason==='WORKSPACE_DELIVERY_TARGET_ADVANCED' ? this.now()+1000 : Number.MAX_SAFE_INTEGER});
+                            nextAt:reason==='WORKSPACE_DELIVERY_TARGET_ADVANCED' && !this.storedDelivery(w)?.direct
+                                ? this.now()+1000 : Number.MAX_SAFE_INTEGER});
                         return;
                     }
                 }
@@ -1459,6 +1498,8 @@ export class WorkspaceLifecycle {
                 const receipt = this.storedDelivery(w)?.receipt;
                 if (receipt?.phase !== 'merged' || receipt.testExitCode !== 0 || receipt.head !== task.resultCommit
                     || !receipt.mergedTarget || receipt.blocker) error('WORKSPACE_DELIVERY_RELEASE_UNCONFIRMED');
+                if(this.policy.delivery?.strategy==='direct' && (!receipt.localMain || receipt.localMain.state==='pending'))
+                    error('WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED');
             }
         }
         if(!this.archiveActivity || !w.branch) error('WORKTREE_NOT_MANAGED');
@@ -1737,7 +1778,7 @@ export class WorkspaceLifecycle {
                 error('WORKSPACE_CREATION_EVIDENCE_REQUIRED');
             if (request.action==='sync-local-main') {
                 const delivery=this.storedDelivery(w);
-                if (!ownerID || !delivery || delivery.ownerID!==ownerID || delivery.policy!==this.policyHash
+                if (!ownerID || !delivery || delivery.ownerID!==ownerID || !this.deliveryPolicyMatches(w,delivery)
                     || delivery.requestID!==t.requestID || delivery.receipt.operationID!==request.operationID || delivery.receipt.head!==t.resultCommit)
                     error('WORKSPACE_DELIVERY_AUTHORIZATION_REQUIRED');
                 await this.authorizeCloseout(w);

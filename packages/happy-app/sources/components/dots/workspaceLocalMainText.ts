@@ -15,10 +15,12 @@ const reasons:Record<string,string>={
     remote_unconfirmed:'可信远端暂不可读，恢复连接后可重试。',remote_integration_unconfirmed:'本次远端读回未证实原成果，请核对目标历史。',
     fast_forward_unconfirmed:'Git 未确认快进，请核对本地文件和 HEAD 后重试。',fast_forward_in_progress:'等待按原编号回读快进结果。',
     shallow_history:'仓库历史不完整，请项目 Owner 核对完整历史后重试。',
+    local_integration_pending_push:'已保留本单在本地主干的合入结果，请按原交付编号核对远端。',
     index_visibility_unconfirmed:'索引标记隐藏部分文件，请原使用者核对。',local_state_unconfirmed:'请执行机 Owner 核对本地检出和占用探针。',
 };
 export function localMainStatus(value?:WorkspaceLocalMain) {
     if (!value) return '待核对';
+    if (value.reasons.includes('local_integration_pending_push')) return '本地已合入 · 远端推送待确认';
     if (value.state==='fast-forwarded') return '已快进并回读';
     if (value.state==='current') return '与远端一致';
     return '待同步 · '+({equal:'提交一致',behind:'只落后',ahead:'只领先',diverged:'已分叉',unknown:'关系待核实'}[value.relation]);

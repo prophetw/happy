@@ -1,11 +1,12 @@
-import { closeSync, lstatSync, realpathSync } from 'node:fs';
+import { closeSync, lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { WorkspaceDeliveryReceipt, WorkspaceLocalMain } from '@slopus/happy-wire';
 import { hash } from '../journal';
+import { privateDirectory } from './privateFs';
 import { ApiError } from './schema';
 import { holdsReviewCheckout, matchesCheckout, terminalTask, type TaskQueue, type Workspace } from './taskQueue';
 import { checkoutAccessID, workspaceGit as git, workspaceLock } from './taskWorkspaces';
-import { gitWorkspaces, integrationProof, remoteDeliveryRefs, type DeliveryTarget } from './workspaceDeliveryEvidence';
+import { ensureTargetCommit, gitWorkspaces, integrationProof, remoteDeliveryRefs, type DeliveryTarget } from './workspaceDeliveryEvidence';
 import { withTargetObjects } from './workspaceReclaimGit';
 import type { Activity } from './workspaceProcessScan';
 
@@ -62,6 +63,186 @@ async function remoteProof(graph:string,w:Workspace,receipt:WorkspaceDeliveryRec
 }
 
 const knownReasons = new Set(['checkout_identity_unconfirmed','main_not_checked_out','checkout_changed','remote_changed','fast_forward_unconfirmed']);
+
+export type LocalDeliveryIntent = { directory:string; identity:string; base:string; commit:string };
+
+/** Check the ref advertisement Git will actually use for this ordinary push.
+ * Git's remote ref transaction detects subsequent races with that advertisement. */
+async function pushLocalMain(queue:TaskQueue,policy:Target,directory:string,base:string,commit:string,fd:number,effect:typeof git) {
+    const parent=join(queue.directory,'integration-tests');
+    privateDirectory(parent,true);
+    const hooks=mkdtempSync(join(parent,'push-'));
+    try {
+        writeFileSync(join(hooks,'expected'),`${policy.mainRef} ${commit} ${base}\n${policy.delivery.remoteURL}\n`,{mode:0o600});
+        writeFileSync(join(hooks,'pre-push'),`#!/bin/sh
+set -eu
+{
+    read -r ref tip base
+    IFS= read -r url
+} < "\${0%/*}/expected"
+[ "$2" = "$url" ]
+read -r source new target old
+[ "$source" = "$ref" ] && [ "$new" = "$tip" ] && [ "$target" = "$ref" ] && [ "$old" = "$base" ] || exit 1
+if read -r extra; then exit 1; fi
+[ "$(git symbolic-ref HEAD)" = "$ref" ]
+[ "$(git rev-parse --verify HEAD)" = "$tip" ]
+[ -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)" ]
+`,{mode:0o700});
+        await effect(directory,['-c',`core.hooksPath=${hooks}`,'push','--porcelain','--no-follow-tags','--no-mirror','--recurse-submodules=no','--',
+            policy.remote,`${policy.mainRef}:${policy.mainRef}`],fd);
+    } finally { rmSync(hooks,{recursive:true,force:true}); }
+}
+
+/** Hold the same checkout lease used by ordinary launches across integration and
+ * publication. Only an exact commit recorded by this operation may be locally ahead. */
+export async function deliverFromLocalMain(queue:TaskQueue,w:Workspace,policy:Target,receipt:WorkspaceDeliveryReceipt,
+    access:LocalMainAccess,attempt:LocalDeliveryIntent|undefined, actions:{
+        validate:()=>Promise<void>;
+        current:()=>void;
+        test:(base:string,alreadyIntegrated:boolean)=>Promise<string>;
+        record:(intent:LocalDeliveryIntent)=>void;
+        observe:(value:WorkspaceLocalMain)=>void;
+    }, effect=git, now=Date.now):Promise<string> {
+    const value:WorkspaceLocalMain={state:'pending',relation:'unknown',reasons:[],observedAt:now()};
+    const stop=(reason:string,code='WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED'):never=>{
+        value.reasons.push(reason);
+        throw new ApiError(code,409);
+    };
+    const local=()=>git(w.root,['rev-parse','--verify',policy.mainRef+'^{commit}']);
+    const inspect=async(tip:string)=>inspectCheckout(policy,w,tip).catch((e:Error)=>
+        stop(knownReasons.has(e.message)?e.message:'checkout_identity_unconfirmed'));
+    const first=await local().then(inspect).catch(e=>{
+        if(!(e instanceof ApiError)||e.code!=='WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED')value.reasons.push('local_ref_unconfirmed');
+        actions.observe(value);
+        throw new ApiError('WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED',409);
+    });
+    const {directory,identity}=first;
+    value.directory=directory;
+    const authorized=()=>access.directory===directory && (!access.currentDirectory || access.currentDirectory()===directory);
+    let fd:number|undefined;
+    try {
+        if (!authorized()) stop('local_fast_forward_not_authorized');
+        fd=await workspaceLock(queue.directory,checkoutAccessID(directory));
+        const readRemote=async()=>{
+            // The main checkout may have per-worktree config. Bind its push URL
+            // as well as the project root's live read URL.
+            const urls=await Promise.all([
+                git(directory,['remote','get-url','--all',policy.remote],fd),
+                git(directory,['remote','get-url','--push','--all',policy.remote],fd),
+            ]);
+            if(urls.some(url=>url!==policy.delivery.remoteURL)) stop('remote_changed','WORKSPACE_DELIVERY_REMOTE_CHANGED');
+            const tip=(await remoteDeliveryRefs({...policy,root:directory},[]))?.get(policy.mainRef);
+            if(!tip) return stop('remote_unconfirmed','WORKSPACE_REMOTE_UNCONFIRMED');
+            await ensureTargetCommit(directory,policy.remote,policy.mainRef,tip,fd!);
+            return tip;
+        };
+        const sample=async(remote:string)=>{
+            const tip=await local();
+            const checked=await inspect(tip);
+            if(checked.directory!==directory||checked.identity!==identity) stop('checkout_changed');
+            Object.assign(value,await compareTips(directory,tip,remote),{
+                localCommit:tip,checkoutHead:checked.checkoutHead,remoteCommit:remote,reasons:checked.reasons,
+            });
+            return tip;
+        };
+        const writable=async()=>{
+            if (value.reasons.length) throw new ApiError('WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED',409);
+            if (occupied(queue,w,directory)) stop('checkout_task_in_use');
+            if ((await git(directory,['ls-files','-v','-z'],fd)).split('\0').some(row=>/^[a-zS] /.test(row)))
+                stop('index_visibility_unconfirmed');
+        };
+        const gate=async(expectedLocal:string,expectedRemote:string)=>{
+            await actions.validate();
+            const activity=await access.activity(directory,w).catch(()=>({confirmed:false,blockers:['activity_visibility_unconfirmed']}));
+            if (!activity.confirmed || activity.blockers.length) {
+                value.reasons=activity.blockers.slice(0,23);
+                if(!activity.confirmed)value.reasons.push('activity_unconfirmed');
+                throw new ApiError('WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED',409);
+            }
+            const remote=await readRemote();
+            const tip=await sample(remote);
+            if (remote!==expectedRemote) stop('remote_changed','WORKSPACE_DELIVERY_TARGET_ADVANCED');
+            if (tip!==expectedLocal) stop('checkout_changed');
+            await writable();
+            actions.current();
+            if (!authorized()) stop('local_fast_forward_not_authorized');
+        };
+        const fastForward=async(from:string,to:string,remote:string)=>{
+            await gate(from,remote);
+            try {
+                await effect(directory,['-c','merge.autostash=false','-c','submodule.recurse=false','merge','--ff-only','--no-autostash','--no-squash',
+                    '--no-overwrite-ignore','--no-edit','--no-stat','--',to],fd);
+            } catch { stop('fast_forward_unconfirmed'); }
+            if(await sample(remote)!==to) stop('checkout_changed');
+            await writable();
+        };
+        const remote=await readRemote();
+        let tip=await sample(remote);
+        if (await git(directory,['rev-parse','--is-shallow-repository'],fd)!=='false') stop('shallow_history');
+        await writable();
+        const proof=await remoteProof(directory,w,receipt,remote);
+        value.remoteProof=proof;
+        if (attempt && (attempt.directory!==directory || attempt.identity!==identity)) stop('checkout_changed');
+        const recovered=attempt?.commit===tip ? attempt : undefined;
+        if (value.localOnly && (!recovered || remote!==recovered.base)) {
+            if(recovered && proof==='unconfirmed') value.reasons.push('local_integration_pending_push');
+            stop(value.remoteOnly?'local_diverged':'local_ahead',recovered?'WORKSPACE_DELIVERY_TARGET_ADVANCED':undefined);
+        }
+        if (tip!==remote && !recovered) {
+            value.previousLocal=tip;
+            await fastForward(tip,remote,remote);
+            tip=remote;
+        }
+        if (recovered) value.previousLocal=recovered.base;
+        const alreadyIntegrated=proof!=='unconfirmed';
+        if (recovered && !alreadyIntegrated && (receipt.integrationCommit!==recovered.commit
+            || receipt.testedOn!==recovered.base || receipt.testExitCode!==0))
+            throw new ApiError('WORKSPACE_DELIVERY_TEST_REQUIRED',409);
+        const candidate = recovered && !alreadyIntegrated ? recovered.commit : await actions.test(remote,alreadyIntegrated);
+        if (await integrationProof(directory,remote,candidate)!=='ancestor'
+            || !alreadyIntegrated && await integrationProof(directory,receipt.head,candidate)!=='ancestor')
+            throw new ApiError('WORKSPACE_DELIVERY_CANDIDATE_CHANGED',409);
+        if (tip!==candidate) {
+            // Persist before changing the real checkout so a lost local or
+            // remote acknowledgement can resume with this exact commit.
+            attempt={directory,identity,base:remote,commit:candidate};
+            actions.record(attempt);
+            await fastForward(tip,candidate,remote);
+            value.previousLocal??=tip;
+        }
+        if (candidate!==remote) {
+            await gate(candidate,remote);
+            value.reasons=['local_integration_pending_push'];
+            actions.observe({...value,observedAt:now()});
+            try {
+                await pushLocalMain(queue,policy,directory,remote,candidate,fd,effect);
+            } catch (cause) {
+                if (!(cause instanceof ApiError) || cause.code!=='WORKTREE_PREPARATION_UNCONFIRMED') throw cause;
+                const observed=await readRemote();
+                if (observed!==candidate) {
+                    await sample(observed);
+                    stop('local_integration_pending_push',observed===remote?'WORKSPACE_DELIVERY_PUSH_REJECTED':'WORKSPACE_DELIVERY_TARGET_ADVANCED');
+                }
+            }
+        }
+        const confirmed=await readRemote();
+        const finalTip=await sample(confirmed);
+        if(confirmed!==candidate || finalTip!==confirmed)
+            stop(confirmed!==candidate?'remote_changed':'checkout_changed','WORKSPACE_DELIVERY_TARGET_ADVANCED');
+        await writable();
+        const confirmedProof=await remoteProof(directory,w,receipt,confirmed);
+        if(confirmedProof==='unconfirmed') stop('remote_integration_unconfirmed','WORKSPACE_DELIVERY_MERGE_UNKNOWN');
+        Object.assign(value,{state:value.previousLocal?'fast-forwarded':'current',remoteProof:confirmedProof});
+        return confirmed;
+    } finally {
+        if (fd!==undefined) closeSync(fd);
+        if (attempt && value.localCommit===attempt.commit && value.remoteCommit===attempt.base && attempt.commit!==attempt.base
+            && !value.reasons.includes('local_integration_pending_push'))
+            value.reasons.push('local_integration_pending_push');
+        value.observedAt=now();
+        actions.observe(value);
+    }
+}
 
 /** The original delivery is already proven. This path has no send, push, release or checkout command. */
 export async function reconcileLocalMain(queue:TaskQueue,w:Workspace,policy:Target,receipt:WorkspaceDeliveryReceipt,access:LocalMainAccess,

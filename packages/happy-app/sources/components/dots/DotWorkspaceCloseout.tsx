@@ -29,7 +29,8 @@ const reasons:Record<string,string>={
     WORKSPACE_TASK_DISCARD_BINDING:'原创建、会话和唯一发送回执未能匹配，请原执行机 Owner 核实。',
     WORKSPACE_MANAGER_UNAVAILABLE:'执行机上的 Workspace Owner 未响应。',
     WORKSPACE_MACHINE_UNAVAILABLE:'已配对的执行机离线，或未提供此入口。',
-    WORKSPACE_DELIVERY_TARGET_ADVANCED:'目标主干已前进，重试将读取最新主干并重新验收。',
+    WORKSPACE_DELIVERY_TARGET_ADVANCED:'远端主干在交付期间变化。请 Owner 核对两侧提交后继续原交付。',
+    WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED:'本地主检出未满足交付条件，请核对下方回执。',
     WORKSPACE_DELIVERY_PUSH_REJECTED:'远端拒绝更新。请项目 Owner 核实目标分支推送或 PR 规则。',
     WORKSPACE_DELIVERY_TEST_FAILED:'集成验收失败，候选和原报告已保留。',
     WORKSPACE_INTEGRATION_CONFLICT:'候选和目标分支冲突，需执行者在原任务分支解决。',
@@ -121,13 +122,13 @@ export function DotWorkspaceCloseout({task,account,current,retryCreate,refresh,o
     return <View testID="dot-workspace-closeout" style={{gap:4}}>
         <Text selectable style={label}>交付 · {confirmed ? '已合入 '+execution.deliveryRemote+' '+execution.deliveryTarget+' '+execution.mergedTarget
             : execution?.releaseKind==='branch-retained' ? `已提交到本地分支（未合入主干 · 物理检出已释放${execution.retainedBranch ? ` · ${execution.retainedBranch}` : ''}）`
-            : execution?.resultCommit && execution.baseCommit && execution.resultCommit !== execution.baseCommit && !execution.dirty ? '已提交到本地分支（未合入主干）'
             : choice==='deliver' || execution?.deliveryPhase ? message(execution?.deliveryBlocker ?? execution?.reclaimReason ?? '等待项目验收及远端合入回执')
+            : execution?.resultCommit && execution.baseCommit && execution.resultCommit !== execution.baseCommit && !execution.dirty ? '已提交到本地分支（未合入主干）'
             : choice==='reclaim' ? task.result ? '原执行报告可在本卡查看' : '等待原执行报告' : '未请求自动合入'}</Text>
-        {confirmed && <Text selectable style={label}>本地主干 · {localMainStatus(execution.localMain)}{localMainEvidence(execution.localMain,fullEvidence)}</Text>}
-        {confirmed && <View style={{flexDirection:'row',flexWrap:'wrap',columnGap:20}}>
-            {target && button('核对并同步本地主干',()=>card('sync-local-main'))}
-            {execution.localMain && <Pressable accessibilityRole="button" accessibilityState={{expanded:fullEvidence}} onPress={()=>setFullEvidence(v=>!v)}
+        {(confirmed || execution?.localMain) && <Text selectable style={label}>本地主干 · {localMainStatus(execution?.localMain)}{localMainEvidence(execution?.localMain,fullEvidence)}</Text>}
+        {(confirmed || execution?.localMain) && <View style={{flexDirection:'row',flexWrap:'wrap',columnGap:20}}>
+            {confirmed && target && (!execution?.localMain || execution.localMain.state==='pending') && button('核对并同步本地主干',()=>card('sync-local-main'))}
+            {execution?.localMain && <Pressable accessibilityRole="button" accessibilityState={{expanded:fullEvidence}} onPress={()=>setFullEvidence(v=>!v)}
                 style={{minHeight:44,justifyContent:'center'}}><Text style={{color:colors.textLink}}>{fullEvidence?'收起 Git 回执':'查看完整 Git 回执'}</Text></Pressable>}
         </View>}
         {uncreated && <Text style={label}>工作区 · 等待原创建回执{task.reason || task.queueReason ? ' · '+message(task.reason??task.queueReason!) : ''}</Text>}

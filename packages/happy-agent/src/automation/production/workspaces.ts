@@ -25,8 +25,10 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
     homeDirectory?: string; activity?: ActivityProbe; processProbeSocket?: string; localMainCheckout?:string; currentLocalCheckout?:()=>string|undefined; readOnly?: boolean; authorize?: () => void | Promise<void>;
     authorizationCurrent?: () => void; ownerDirectorySelection?: boolean; reclaimRemoteURL?:string; automaticReclaimGrant?:string; explicitAdmissionsOnly?:boolean; policy?: ReturnType<typeof workspacePolicySchema.parse>; verifyAdmission?: (workspace:Workspace)=>Promise<void>;
     allProjectGrants?: boolean; ownerSelfServiceDiscard?: boolean;
+    legacyDeliveryReclaimPin?: string;
 } = {}) {
     const policy = workspacePolicySchema.parse(options.policy ?? JSON.parse(privateRead(policyFile, 32768).toString('utf8')));
+    const deliveryPolicy = policy.delivery ? {...policy} : undefined;
     const enrolled = options.explicitAdmissionsOnly ?? false;
     if (options.automaticReclaimGrant) policy.grantID = options.automaticReclaimGrant;
     if (options.reclaimRemoteURL && !policy.reclaimRemoteURL) policy.reclaimRemoteURL=options.reclaimRemoteURL;
@@ -54,7 +56,8 @@ export function openWorkspaceLifecycle(workerConfig: string, policyFile: string,
             directory:options.localMainCheckout,currentDirectory:options.currentLocalCheckout,
             activity:(cwd,w)=>options.activity ? options.activity({...w,cwd},[]) : options.processProbeSocket
                 ? localCheckoutProbe(options.processProbeSocket,policy.projectID,cwd) : scanWorkspaceProcesses(cwd,{pids:[],groups:[],sessions:[]}),
-        }, { allProjectGrants: options.allProjectGrants, ownerSelfServiceDiscard: options.ownerSelfServiceDiscard }), registration };
+        }, { allProjectGrants: options.allProjectGrants, ownerSelfServiceDiscard: options.ownerSelfServiceDiscard,
+            deliveryPolicy,legacyDeliveryReclaimPin:options.legacyDeliveryReclaimPin ?? options.reclaimRemoteURL }), registration };
 }
 
 /** Local owner CLI only. No REST/MCP method, credential loading, worker startup or scanner. */

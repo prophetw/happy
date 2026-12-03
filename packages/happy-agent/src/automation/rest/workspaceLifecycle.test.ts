@@ -25,7 +25,7 @@ import { failedWorkspaceCreate } from '../production/workspaceFailedCreate';
 const roots:string[]=[];
 const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
 afterEach(()=>{for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true});});
-async function fixture(retireAfterIntegration = false, permanent = false) {
+async function fixture(retireAfterIntegration = false, permanent = false, localMain = false) {
     const root=mkdtempSync(join(tmpdir(),'happy-lifecycle-'));roots.push(root);
     const repo=join(root,'repo');mkdirSync(repo);git(repo,'init','-q','-b','main');git(repo,'config','user.name','fixture');git(repo,'config','user.email','fixture@invalid');
     writeFileSync(join(repo,'base.txt'),'base\n');writeFileSync(join(repo,'.gitignore'),'private-note\n');git(repo,'add','base.txt','.gitignore');git(repo,'commit','-qm','base');
@@ -39,7 +39,9 @@ async function fixture(retireAfterIntegration = false, permanent = false) {
     const task=queue.enqueue({requestID:'send',grantID:'grant',workerID:'worker',sessionID:'session',workspaceID:w.id,authorization:'',text:'fixture',resources:workspaceResources(w,'session')});
     let activity:Activity={confirmed:true,blockers:[],fingerprint:'clear'},clock=1000;
     const policy:WorkspacePolicy={version:1,id:'fixture-policy',machineID:'machine',grantID:'grant',projectID:'project',root:repo,mainRef:'refs/heads/main',allowApply:true};
-    const manager=(overrides:Partial<WorkspacePolicy>={},effect=workspaceGit,authorize:()=>void|Promise<void>=()=>{},current:()=>void=()=>{})=>new WorkspaceLifecycle(queue,{...policy,...overrides},async()=>activity,()=>clock,effect,authorize,current,async()=>activity);
+    const manager=(overrides:Partial<WorkspacePolicy>={},effect=workspaceGit,authorize:()=>void|Promise<void>=()=>{},current:()=>void=()=>{})=>new WorkspaceLifecycle(queue,{...policy,...overrides},async()=>activity,()=>clock,effect,authorize,current,async()=>activity,undefined,false,async()=>{},{
+        directory:localMain?repo:undefined,activity:async()=>activity,
+    });
     const scheduler=new TaskScheduler(queue,{authorize:async()=>{},send:async()=>({seq:1,id:'sent'}),stop:async()=>{},observe:async()=>({process:'running',cursor:1,seq:1,outcome:'completed',...workspaceResult(w)})});
     const complete=async()=>{await scheduler.tick();await scheduler.tick();expect(queue.tasks()[0].state).toBe('completed');};
     const save=()=>{writeFileSync(join(w.cwd,'feature.txt'),'feature\n');git(w.cwd,'add','feature.txt');git(w.cwd,'commit','-qm','feature');queue.update(task.id,t=>{t.resultCommit=git(w.cwd,'rev-parse','HEAD');t.worktreeDirty=false;});};
@@ -479,7 +481,7 @@ it('leaves pre-existing managed workspaces out of owner finalization',async()=>{
 });
 
 async function deliveryFixture(command=['/bin/sh','-c','test "$(cat feature.txt)" = feature']) {
-    const f=await fixture(true);
+    const f=await fixture(true,false,true);
     await f.complete();f.save();
     const remote=join(f.root,'remote.git'),archive=join(f.root,'archive');
     mkdirSync(archive,{mode:0o700});
@@ -493,6 +495,65 @@ async function deliveryFixture(command=['/bin/sh','-c','test "$(cat feature.txt)
     return {...f,archive,remote,overrides,head,begin,resume,
         remoteHead:()=>git(remote,'rev-parse','refs/heads/main')};
 }
+
+it('has the exact candidate in the original main ref and files before the first push',async()=>{
+    const f=await deliveryFixture();
+    const pushes: string[][]=[];
+    const effect:typeof workspaceGit=async(cwd,args,fd,timeout)=>{
+        if(args.includes('push')) pushes.push([cwd,git(f.repo,'rev-parse','HEAD'),git(f.repo,'rev-parse','refs/heads/main'),
+            existsSync(join(f.repo,'feature.txt')) ? readFileSync(join(f.repo,'feature.txt'),'utf8') : 'missing']);
+        return workspaceGit(cwd,args,fd,timeout);
+    };
+    const receipt=await f.manager(f.overrides,effect).deliver(f.begin,'owner');
+    expect(receipt).toMatchObject({phase:'released',mergedTarget:f.head,localMain:{checkoutHead:f.head,localCommit:f.head,remoteCommit:f.head}});
+    expect(pushes).toEqual([[f.repo,f.head,f.head,'feature\n']]);
+    expect(f.remoteHead()).toBe(f.head);
+});
+
+it.each(['dirty','git-operation','ahead','diverged','unchecked','occupied','ignored-collision'] as const)(
+    'preserves a %s main checkout with zero remote updates',async kind=>{
+        const f=await deliveryFixture();
+        if(kind==='dirty') {
+            writeFileSync(join(f.repo,'base.txt'),'staged\n');git(f.repo,'add','base.txt');
+            writeFileSync(join(f.repo,'base.txt'),'working\n');writeFileSync(join(f.repo,'feature.txt'),'private\n');
+        }
+        if(kind==='ignored-collision') {
+            writeFileSync(join(f.w.cwd,'private-note'),'candidate\n');git(f.w.cwd,'add','-f','private-note');git(f.w.cwd,'commit','-qm','candidate');
+            f.begin.head=git(f.w.cwd,'rev-parse','HEAD');f.queue.update(f.task.id,t=>{t.resultCommit=f.begin.head;});
+            writeFileSync(join(f.repo,'private-note'),'preserve me\n');
+        }
+        if(kind==='git-operation')writeFileSync(join(f.repo,'.git','index.lock'),'operation underway');
+        if(kind==='unchecked')git(f.repo,'switch','--detach');
+        if(kind==='diverged') {
+            git(f.repo,'update-ref','refs/heads/peer',f.head);
+            git(f.repo,'push','origin','peer:refs/heads/main');
+        }
+        if(kind==='ahead'||kind==='diverged')git(f.repo,'commit','--allow-empty','-qm','independent local');
+        const before=git(f.repo,'rev-parse','HEAD'),patch=git(f.repo,'diff','--binary'),index=git(f.repo,'diff','--cached','--binary');
+        const target=f.remoteHead();
+        const owner=f.manager(f.overrides,workspaceGit,()=>{
+            if(kind==='occupied')f.activity({confirmed:true,blockers:['open_file_reference'],fingerprint:'occupied'});
+        });
+        // Occupy just the primary checkout after the independent candidate scope check.
+        if(kind==='occupied') {
+            const manager=new WorkspaceLifecycle(f.queue,{...f.policy,...f.overrides},async()=>({confirmed:true,blockers:[],fingerprint:'clear'}),
+                Date.now,workspaceGit,undefined,undefined,undefined,undefined,false,undefined,{
+                    directory:f.repo,activity:async()=>({confirmed:true,blockers:['open_file_reference'],fingerprint:'occupied'}),
+                });
+            expect(await manager.deliver(f.begin,'owner')).toMatchObject({blocker:'WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED',
+                localMain:{reasons:['open_file_reference']}});
+        } else {
+            expect(await owner.deliver(f.begin,'owner')).toMatchObject({blocker:'WORKSPACE_DELIVERY_LOCAL_MAIN_BLOCKED'});
+        }
+        expect(f.remoteHead()).toBe(target);
+        expect(git(f.remote,'for-each-ref','--format=%(refname)')).toBe('refs/heads/main');
+        expect(git(f.repo,'rev-parse','HEAD')).toBe(before);
+        expect(git(f.repo,'diff','--binary')).toBe(patch);
+        expect(git(f.repo,'diff','--cached','--binary')).toBe(index);
+        if(kind==='dirty')expect(readFileSync(join(f.repo,'feature.txt'),'utf8')).toBe('private\n');
+        if(kind==='ignored-collision')expect(readFileSync(join(f.repo,'private-note'),'utf8')).toBe('preserve me\n');
+        expect(existsSync(f.w.cwd)).toBe(true);
+    });
 
 it('observes unchecked and ahead main, and fences an active same-directory task and a late user branch change',async()=>{
     const f=await deliveryFixture(),base=git(f.repo,'rev-parse','main');
@@ -963,25 +1024,25 @@ it('performs no merge and keeps the unmerged commit in a repo whose policy permi
     expect(git(remote,'rev-parse','refs/heads/main')).toBe(base);
     expect(git(f.repo,'rev-parse','refs/heads/'+f.w.branch)).toBe(sha);
 });
-it('reads back both remote pushes after lost replies and retires through the same archived Owner operation',async()=>{
+it('recovers a lost push reply under the original Owner operation without another Git write',async()=>{
     const f=await deliveryFixture();
     const calls:string[]=[];
     const interrupted:typeof workspaceGit=async(cwd,args,fd,timeout)=>{
         const result=await workspaceGit(cwd,args,fd,timeout);
-        if(args[0]==='push'){calls.push(args.at(-1)!);throw Error('reply lost after remote update');}
+        if(args.includes('merge'))calls.push('merge');
+        if(args.includes('push')){calls.push('push');throw Error('reply lost after remote update');}
         return result;
     };
-    const first=await f.manager(f.overrides,interrupted).deliver(f.begin,'owner');
-    expect(first).toMatchObject({phase:'push-intent',testExitCode:0,blocker:'WORKSPACE_DELIVERY_UNCONFIRMED'});
-    expect(f.remoteHead()).toBe(f.w.baseCommit);
-    expect(await f.manager(f.overrides,interrupted).deliver(f.resume,'owner')).toMatchObject({phase:'merge-intent',pushedAt:expect.any(Number)});
+    const owner=f.manager(f.overrides,interrupted);
+    expect(await owner.deliver(f.begin,'owner')).toMatchObject({phase:'merge-intent',testExitCode:0,blocker:'WORKSPACE_DELIVERY_UNCONFIRMED'});
     expect(f.remoteHead()).toBe(f.head);
+    expect(git(f.repo,'rev-parse','main')).toBe(f.head);
     expect(existsSync(f.w.cwd)).toBe(true);
-    await expect(f.manager(f.overrides).deliver(f.resume,'another-owner')).rejects.toThrow('WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED');
-    const owner=f.manager(f.overrides);
-    expect(await owner.deliver(f.resume,'owner')).toMatchObject({phase:'released',head:f.head,mergedTarget:f.head,testExitCode:0});
-    expect(calls).toEqual([`${f.head}:refs/heads/${f.w.branch}`,`${f.head}:refs/heads/main`]);
-    expect(git(f.repo,'rev-parse','main')).toBe(f.w.baseCommit);
+    await expect(owner.deliver(f.resume,'another-owner')).rejects.toThrow('WORKSPACE_DELIVERY_AUTHORIZATION_CHANGED');
+    const result=await Promise.all([owner.deliver(f.resume,'owner'),owner.deliver(f.resume,'owner')]);
+    expect(result.at(-1)).toMatchObject({phase:'released',head:f.head,mergedTarget:f.head,
+        localMain:{checkoutHead:f.head,localCommit:f.head,remoteCommit:f.head}});
+    expect(calls).toEqual(['merge','push']);
     expect(existsSync(f.w.cwd)).toBe(false);
     expect(await owner.deliver(f.resume,'owner')).toMatchObject({phase:'released'});
     const record=new MetadataStore(f.archive).get<{evidence:unknown}>(`finalize:${f.w.id}:delivery`);
@@ -1000,31 +1061,30 @@ it('keeps unsaved files and a failed exact candidate test from reaching the remo
     expect(()=>git(f.remote,'rev-parse','--verify',f.w.branch!)).toThrow();
 });
 
-it('keeps a pushed candidate and stops if the remote target advances concurrently',async()=>{
+it('retains local integration on an advertised remote race and stops the same operation on divergence',async()=>{
     const f=await deliveryFixture();
     const other=join(f.root,'other');
     git(f.root,'clone','--branch','main',f.remote,other);git(other,'config','user.name','other');git(other,'config','user.email','other@invalid');
     writeFileSync(join(other,'unrelated.txt'),'concurrent\n');git(other,'add','unrelated.txt');git(other,'commit','-qm','unrelated');
-    let advanced=false;
+    let pushes=0;
     const advance:typeof workspaceGit=async(cwd,args,fd,timeout)=>{
-        const result=await workspaceGit(cwd,args,fd,timeout);
-        if(!advanced&&args[0]==='push'){advanced=true;git(other,'push','origin','HEAD:refs/heads/main');}
-        return result;
+        if(args.includes('push')) {
+            expect(cwd).toBe(f.repo);
+            expect(git(f.repo,'rev-parse','HEAD')).toBe(f.head);
+            pushes++;
+            git(other,'push','origin','main');
+        }
+        return workspaceGit(cwd,args,fd,timeout);
     };
-    expect(await f.manager(f.overrides,advance).deliver(f.begin,'owner')).toMatchObject({phase:'pushed',head:f.head,blocker:'WORKSPACE_DELIVERY_TARGET_ADVANCED'});
+    const owner=f.manager(f.overrides,advance);
+    expect(await owner.deliver(f.begin,'owner')).toMatchObject({phase:'merge-intent',head:f.head,blocker:'WORKSPACE_DELIVERY_TARGET_ADVANCED',
+        localMain:{localCommit:f.head,checkoutHead:f.head,relation:'diverged',reasons:['local_integration_pending_push']}});
     expect(f.remoteHead()).toBe(git(other,'rev-parse','HEAD'));
-    expect(git(f.remote,'rev-parse',f.w.branch!)).toBe(f.head);
+    expect(git(f.remote,'for-each-ref','--format=%(refname)')).toBe('refs/heads/main');
     expect(existsSync(f.w.cwd)).toBe(true);
-    expect(await f.manager(f.overrides).deliver(f.resume,'owner')).toMatchObject({phase:'pushed',blocker:'WORKSPACE_DELIVERY_TARGET_ADVANCED'});
-    const target=f.remoteHead();
-    git(f.w.cwd,'merge','--no-edit',target);
-    const next=git(f.w.cwd,'rev-parse','HEAD');
-    f.queue.update(f.task.id,t=>{t.resultCommit=next;});
-    const owner=f.manager(f.overrides);
-    expect((await owner.deliveryInventory(5)).items[0].delivery?.canStart).toBe(true);
-    expect(await owner.deliver({...f.begin,operationID:'retargeted',head:next},'owner')).toMatchObject({phase:'released',head:next,testedOn:target});
-    expect(await owner.deliver(f.resume,'owner')).toMatchObject({head:f.head,blocker:'WORKSPACE_DELIVERY_SUPERSEDED'});
-    expect(f.remoteHead()).toBe(next);
+    expect(await owner.deliver(f.resume,'owner')).toMatchObject({phase:'merge-intent',blocker:'WORKSPACE_DELIVERY_TARGET_ADVANCED'});
+    expect(pushes).toBe(1);
+    expect(git(f.repo,'rev-parse','HEAD')).toBe(f.head);
 });
 
 it.each(['squash','cherry-pick'])('reports exact %s content in the configured remote and unknown during an outage',async method=>{

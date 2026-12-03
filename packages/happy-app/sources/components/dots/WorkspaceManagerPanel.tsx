@@ -285,7 +285,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
                     value.receipt.localMain.localCommit && 'ref '+value.receipt.localMain.localCommit,
                     value.receipt.localMain.checkoutHead && 'HEAD '+value.receipt.localMain.checkoutHead,
                     value.receipt.localMain.localOnly!==undefined && t('workspaces.localOnly')+' '+value.receipt.localMain.localOnly+' · '+t('workspaces.remoteOnly')+' '+value.receipt.localMain.remoteOnly,
-                    ...value.receipt.localMain.reasons,
+                    ...value.receipt.localMain.reasons.map(reason),
                 ].filter(Boolean).join('\n')}</Text>}
                 {value.receipt.testedOn&&<Text selectable style={muted}>{t('workspaces.testBase')} · {value.receipt.testedOn}</Text>}
                 {value.receipt.testExitCode!==undefined&&<Text selectable style={muted}>{t('workspaces.tested')} · {value.receipt.head} · {value.receipt.testExitCode}</Text>}

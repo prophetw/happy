@@ -60,7 +60,7 @@ if (f && guidanceTest) {
     f.blockers.set(f.workspaces.ready.id,['live_session_or_process']);
 }
 if (f&&restartTest&&!backgroundTest&&!oneClick) {
-    const remote=join(base,'remote.git'), old=join(f.repo,'older-worktree');
+    const remote=join(base,'remote.git'), old=join(base,'older-worktree');
     fixtureGit(f.repo,'init','--bare',remote);
     fixtureGit(f.repo,'remote','add','origin',remote);
     fixtureGit(f.repo,'push','origin','main');
@@ -81,6 +81,9 @@ if (f&&restartTest&&!backgroundTest&&!oneClick) {
     f.queue.transaction(state=>{state.workspaces=state.workspaces.filter(w=>w.id!==f.workspaces.live.id);});
     writeFileSync(f.policyFile,JSON.stringify({...f.policy,remote:'origin',
         delivery:{strategy:'direct',remoteURL:remote,test:['/bin/sh','-c','test "$(cat delivery.txt)" = delivery']}}));
+    const config=JSON.parse(readFileSync(f.configFile,'utf8'));
+    config.projects[0].localMainCheckout=f.repo;
+    writeFileSync(f.configFile,JSON.stringify(config));
     Object.assign(fixtureData,{remote,old});
     writeFileSync(manifest,JSON.stringify(fixtureData),{mode:0o600});
 }
