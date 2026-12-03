@@ -80,6 +80,11 @@ beforeEach(() => {
 const press = async (node: any) => act(async () => node.props.onPress());
 const button = (renderer: ReturnType<typeof create>, label: string) =>
     renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === label)!;
+const pick = async (renderer: ReturnType<typeof create>, title: string, key: string) => act(async () =>
+    renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === title)!.props.onSelect(key));
+const texts = (renderer: ReturnType<typeof create>) => renderer.root.findAllByType('Text')
+    .flatMap((node: any) => Array.isArray(node.props.children) ? node.props.children : [node.props.children])
+    .filter((value: unknown): value is string => typeof value === 'string');
 const management = (renderer: ReturnType<typeof create>) => renderer.root.findByType('Modal');
 
 it('opens the existing edit form only for a Dot in the authorized directory', async () => {
@@ -270,8 +275,21 @@ it('opens the native edit modal, loads settings, and saves effort through the wo
     await press(button(renderer, '管理 写作助理'));
     expect(management(renderer).props.visible).toBe(true);
     expect(renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')?.props.value).toBe(dot.instruction);
+    expect(texts(renderer)).toContain('GPT 6.1 Sol');
+    expect(texts(renderer)).toContain('xhigh');
+    expect(texts(renderer)).not.toContain('high');
+    expect(texts(renderer)).not.toContain('模型：');
+    expect(renderer.root.findAllByType('Pressable').some((node: any) =>
+        String(node.props.accessibilityLabel).startsWith('模型 ') || String(node.props.accessibilityLabel).startsWith('推理强度 '))).toBe(false);
+    const modelPicker = renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '对话模型')!;
+    const effortPicker = renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '对话推理强度')!;
+    expect(modelPicker.props.selectedKey).toBe('gpt-6.1-sol');
+    expect(modelPicker.props.sections[0].options).toEqual([{ key: 'gpt-6.1-sol', label: 'GPT 6.1 Sol' }]);
+    expect(effortPicker.props.selectedKey).toBe('xhigh');
+    expect(effortPicker.props.sections[0].options).toEqual([{ key: 'high', label: 'high' }, { key: 'xhigh', label: 'xhigh' }]);
     expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
-    await press(button(renderer, '推理强度 high'));
+    await pick(renderer, '对话推理强度', 'high');
+    expect(texts(renderer)).toContain('high');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
@@ -282,6 +300,54 @@ it('opens the native edit modal, loads settings, and saves effort through the wo
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
     expect(management(renderer).props.visible).toBe(false);
     expect(mocks.navigate).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
+it('shows collapsed chat pickers and follows the selected model effort rules', async () => {
+    const configuredDot = { ...dot, settings: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' } };
+    const models = [
+        { code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' },
+        { code: 'gpt-6.2-astra', value: 'GPT 6.2 Astra', thinkingLevels: ['low', 'max'], defaultThinkingLevel: 'max' },
+        { code: 'gpt-6.2-flat', value: 'GPT 6.2 Flat', thinkingLevels: [], defaultThinkingLevel: 'low' },
+    ];
+    const snapshot = { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true, dots: [configuredDot], modelOptions: models };
+    const projection = { snapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] };
+    mocks.data = { projection };
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '管理 写作助理'));
+    expect(texts(renderer)).toContain('GPT 6.1 Sol');
+    expect(texts(renderer)).toContain('xhigh');
+    expect(texts(renderer)).not.toContain('GPT 6.2 Astra');
+    expect(texts(renderer)).not.toContain('max');
+    await pick(renderer, '对话模型', 'gpt-6.2-astra');
+    expect(texts(renderer)).toContain('GPT 6.2 Astra');
+    expect(texts(renderer)).toContain('max');
+    expect(texts(renderer)).not.toContain('xhigh');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
+    await pick(renderer, '对话推理强度', 'low');
+    expect(texts(renderer)).toContain('low');
+    await pick(renderer, '对话模型', 'gpt-6.2-flat');
+    expect(texts(renderer)).toContain('GPT 6.2 Flat');
+    expect(texts(renderer)).toContain('low');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '对话推理强度')).toBe(false);
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    await pick(renderer, '对话模型', 'gpt-6.2-astra');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
+        action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction,
+        settings: { agent: 'codex', model: 'gpt-6.2-astra', effort: 'low' } });
+    mocks.data = { projection: { ...projection, receipts: { [deleteRequest.requestId]: { ok: true } } } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(management(renderer).props.visible).toBe(false);
+    const savedDot = { ...configuredDot, settings: { agent: 'codex', model: 'gpt-6.2-astra', effort: 'low' } };
+    mocks.data = { projection: { snapshot: { ...snapshot, revision: 2, dots: [savedDot] }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '管理 写作助理'));
+    expect(texts(renderer)).toContain('GPT 6.2 Astra');
+    expect(texts(renderer)).toContain('low');
     await act(async () => renderer.unmount());
 });
 
@@ -303,18 +369,16 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
         session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
     })); });
     await press(button(renderer, '管理 写作助理'));
-    const pick = async (title: string, key: string) => act(async () => renderer.root.findAllByType('NativeOptionsPicker')
-        .find((node: any) => node.props.title === title)!.props.onSelect(key));
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('dispatch-model');
-    await pick('派活推理强度', 'foreign');
+    await pick(renderer, '派活推理强度', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
-    await pick('派活执行器', 'claude');
+    await pick(renderer, '派活执行器', 'claude');
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('已失效 · dispatch-model');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
-    await pick('派活执行器', 'codex');
-    await pick('派活推理强度', 'max');
+    await pick(renderer, '派活执行器', 'codex');
+    await pick(renderer, '派活推理强度', 'max');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,

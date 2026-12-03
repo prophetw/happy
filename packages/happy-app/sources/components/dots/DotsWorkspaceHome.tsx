@@ -15,7 +15,7 @@ import { sync } from '@/sync/sync';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
-import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
@@ -179,6 +179,18 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
     const chatSettingsValid = (editing && !chatSettingsChanged) || snapshot?.modelOptions?.some(o => o.code === model && o.thinkingLevels.includes(effort));
+    const modelOptions = snapshot?.modelOptions ?? [];
+    const modelChoices = modelOptions.map(option => ({ key: option.code, label: option.value }));
+    const selectedModel = modelOptions.find(option => option.code === model);
+    const effortChoices = (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: level }));
+    const modelLabel = selectedModel?.value ?? model;
+    const effortLabel = effort || '无可选推理强度';
+    const selectModel = (code: string) => {
+        const option = modelOptions.find(candidate => candidate.code === code);
+        if (!option) return;
+        setModel(option.code);
+        if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
+    };
     const canSubmit = data.ready && !formPending && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
         : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
@@ -195,6 +207,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         muted: { color: theme.colors.textSecondary, fontSize: 13, lineHeight: 22 },
         button: { minHeight: 44, paddingHorizontal: 16, paddingVertical: 12, borderRadius: 10, backgroundColor: theme.colors.surfaceHigh, justifyContent: 'center', alignItems: 'center' },
         input: { borderWidth: 1, borderColor: theme.colors.divider, color: theme.colors.text, padding: 14, borderRadius: 10, fontSize: 15 },
+        choiceField: { borderWidth: 1, borderColor: theme.colors.divider, borderRadius: 10, paddingHorizontal: 12, minWidth: 0 },
         attention: { padding: 18, gap: 14, backgroundColor: theme.colors.surfaceHigh, borderRadius: 14 },
     }), [theme, compact, topInset]);
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, backgroundColor: theme.colors.surface }}>
@@ -255,13 +268,12 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         onChangeText={editing ? setEditName : setName} maxLength={80} editable={!formPending} style={s.input} />
                     {(!editing || editing.settings) && <>
                     <Text style={s.muted}>Dot 对话：codex · 当前轮次完成后应用</Text>
-                    <Text style={s.muted}>模型：{model} · 推理强度：{effort}</Text>
-                    {(snapshot?.modelOptions ?? []).map(option => <Pressable key={option.code} accessibilityRole="button" accessibilityLabel={`模型 ${option.code}`}
-                        disabled={Boolean(formPending)} onPress={() => { setModel(option.code); if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel); }} style={s.button}>
-                        <Text style={s.muted}>{model === option.code ? '● ' : ''}{option.value}</Text></Pressable>)}
-                    <View style={s.row}>{(snapshot?.modelOptions?.find(o => o.code === model)?.thinkingLevels ?? []).map(level => <Pressable key={level}
-                        accessibilityRole="button" accessibilityLabel={`推理强度 ${level}`} disabled={Boolean(formPending)} onPress={() => setEffort(level)} style={s.button}>
-                        <Text style={s.muted}>{effort === level ? '● ' : ''}{level}</Text></Pressable>)}</View>
+                    <Text style={s.muted}>模型</Text>
+                    <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}
+                        disabled={Boolean(formPending) || !modelChoices.length} onSelect={selectModel} /></View>
+                    <Text style={s.muted}>推理强度</Text>
+                    <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
+                        disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
                     {!snapshot?.modelOptions?.length && <Text style={s.muted}>宿主尚未提供模型目录，请等待宿主启动后刷新。不会静默回退模型或强度。</Text>}
                     </>}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}

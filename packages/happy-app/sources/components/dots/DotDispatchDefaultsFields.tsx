@@ -28,7 +28,7 @@ function ChoiceValue({ label, disabled = false, invalid = false }: { label: stri
     </View>;
 }
 
-function DispatchPicker({ title, value, label, choices, disabled, invalid, onSelect }: {
+export function DotChoicePicker({ title, value, label, choices, disabled, invalid, onSelect }: {
     title: string; value: string; label: string; choices: Choice[]; disabled: boolean; invalid?: boolean; onSelect: (value: string) => void;
 }) {
     const trigger = <ChoiceValue label={label} disabled={disabled} invalid={invalid} />;
@@ -71,7 +71,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
         <Text style={text}>按目标读取选项，默认值用于此 Dot 的新任务。交办消息首行可用 /dispatch 单次覆盖。</Text>
         <Text style={text}>目标连接与机器</Text>
         <View style={field}>
-            <DispatchPicker title="派活目标" value={connection?.connectionID ?? ''}
+            <DotChoicePicker title="派活目标" value={connection?.connectionID ?? ''}
                 label={connection ? `${connection.name} · ${connection.machineID}` : '选择授权目标'}
                 choices={targets?.map(item => ({ key: item.connectionID, label: `${item.name} · ${item.machineID}` })) ?? []}
                 disabled={disabled || !targets?.length} onSelect={selectTarget} />
@@ -88,7 +88,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
         <Text style={text}>派发专属工作区时，可在指令首行写 /dispatch workspace=keep 创建并保留，workspace=reclaim 在报告可读后安全回收，或 workspace=deliver 按项目策略交付后回收。</Text>
         <Text style={text}>执行器</Text>
         <View style={field}>
-            <DispatchPicker title="派活执行器" value={value?.agent ?? ''} {...agentState}
+            <DotChoicePicker title="派活执行器" value={value?.agent ?? ''} {...agentState}
                 choices={[{ key: '', label: systemDefault(catalog?.defaultAgent) }, ...agentChoices]}
                 disabled={disabled || !agentChoices.length} onSelect={chooseAgent} />
         </View>
@@ -110,7 +110,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
         </PickerSheet>}
         <Text style={text}>推理强度</Text>
         <View style={field}>
-            <DispatchPicker title="派活推理强度" value={value?.effort ?? ''} {...effortState}
+            <DotChoicePicker title="派活推理强度" value={value?.effort ?? ''} {...effortState}
                 choices={[{ key: '', label: effortDefault }, ...efforts]} onSelect={id => chooseEffort(id || undefined)}
                 disabled={disabled || !value || !agent || (!efforts.length && !value.effort)} />
         </View>
