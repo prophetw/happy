@@ -225,6 +225,7 @@ function normalizeRawFileChangeList(changes: unknown): LegacyPatchChanges | unde
 
 export class CodexAppServerClient {
     private process: ChildProcess | null = null;
+    private processClosed: Promise<void> | null = null;
     private readline: ReadlineInterface | null = null;
     private nextId = 1;
     private pending = new Map<number, PendingRequest>();
@@ -755,6 +756,7 @@ export class CodexAppServerClient {
             windowsHide: true,
         });
         this.process = proc;
+        this.processClosed = new Promise(resolve => proc.once('close', resolve));
 
         proc.on('error', (err) => {
             logger.debug('[CodexAppServer] Process error:', err);
@@ -853,7 +855,7 @@ export class CodexAppServerClient {
         logger.debug('[CodexAppServer] Connected and initialized');
     }
 
-    private async disconnectInternal(opts?: { preserveThreadState?: boolean }): Promise<void> {
+    private async disconnectInternal(opts?: { preserveThreadState?: boolean; waitForExit?: boolean }): Promise<void> {
         if (!this.connected && !this.process) return;
 
         const proc = this.process;
@@ -864,13 +866,15 @@ export class CodexAppServerClient {
         this.readline?.close();
         this.readline = null;
 
+        const drained = opts?.waitForExit ? this.processClosed : null;
         try {
             proc?.stdin?.end();
-            proc?.kill('SIGTERM');
+            if (opts?.waitForExit) proc?.stdout?.resume();
+            else proc?.kill('SIGTERM');
         } catch { /* ignore */ }
 
         // Force kill after 2s (unref so timer doesn't block process exit)
-        if (proc && pid) {
+        if (proc && pid && !opts?.waitForExit) {
             const killTimer = setTimeout(() => {
                 if (proc.exitCode !== null || proc.signalCode !== null) return;
                 try { proc.kill('SIGKILL'); } catch { /* already dead */ }
@@ -879,6 +883,7 @@ export class CodexAppServerClient {
         }
 
         this.process = null;
+        this.processClosed = null;
         this.connected = false;
         this.clearUserInputs();
         this._turnId = null;
@@ -905,11 +910,26 @@ export class CodexAppServerClient {
         }
         this.sandboxEnabled = false;
 
+        if (drained && proc) {
+            const waitForClose = async () => {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                    return await Promise.race([drained.then(() => true),
+                        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 2000); })]);
+                } finally { clearTimeout(timer); }
+            };
+            // Give stdio EOF a chance to drain the app-server's own MCP children first.
+            for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+                if (await waitForClose()) break;
+                if (proc.exitCode === null && proc.signalCode === null) proc.kill(signal);
+            }
+            if (!await waitForClose()) throw new Error('hosted_native_stop_unconfirmed');
+        }
         logger.debug('[CodexAppServer] Disconnected');
     }
 
-    async disconnect(): Promise<void> {
-        await this.disconnectInternal();
+    async disconnect(options?: { waitForExit?: boolean }): Promise<void> {
+        await this.disconnectInternal(options);
     }
 
     async listModels(params: { cursor?: string; limit?: number } = {}): Promise<unknown> {

@@ -505,8 +505,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         env.RUST_LOG = hostedRetryTraceFilter;
         for (const name of Object.keys(config.providerConfig)) if (!['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth'].some(field => name === `model_providers.${config.provider}.${field}`)) throw new Error('hosted_provider_setting_forbidden');
         const features = Object.fromEntries(disabledTaskFeatures.map(name => [name, false])); features.skip_host_skill_discovery = true;
-        client = new CodexAppServerClient(undefined, { executable: config.executable, args: config.args, notificationTransaction, excludeResumeTurns: true,
-            cwd: join(dir, 'workspace'), env, onExit: () => { transportLost = true; }, config: { ...config.providerConfig, model_provider: config.provider, features, web_search: 'disabled', mcp_servers: taskServers },
+        const nativeOptions: NonNullable<ConstructorParameters<typeof CodexAppServerClient>[1]> = {
+            executable: config.executable, args: config.args, notificationTransaction, excludeResumeTurns: true,
+            cwd: join(dir, 'workspace'), env,
             onStderrLine: line => {
                 try { observeModelRetry(line); } catch { eventError = true; stop = true; }
             },
@@ -551,9 +552,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     // Timing/unrelated notifications do not change the durable journal.
                     if (changed) persist();
                 } catch { eventError = true; state.status = 'blocked'; state.error = 'hosted_event_persistence_failed'; persist(); }
-            } });
-        client.setApprovalHandler(async () => 'denied');
-        client.setEventHandler(event => notificationTransaction(() => {
+            },
+        };
+        const onNativeEvent: Parameters<CodexAppServerClient['setEventHandler']>[0] = event => notificationTransaction(() => {
             // A terminal frame or delayed delta for a retired native turn
             // cannot affect the currently bound turn.
             if (typeof event.turn_id === 'string' && runningInput?.turnId && event.turn_id !== runningInput.turnId
@@ -584,7 +585,19 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 }
                 if (interrupted.length) persist();
             }
-        }));
+        });
+        const createNativeClient = (servers: Record<string, unknown>, onCandidateExit?: () => void) => {
+            const native = new CodexAppServerClient(undefined, { ...nativeOptions,
+                config: { ...config.providerConfig, model_provider: config.provider, features, web_search: 'disabled', mcp_servers: servers },
+                onExit: () => { if (client === native) transportLost = true; else onCandidateExit?.(); },
+                onNotification: (method, params) => { if (client === native) nativeOptions.onNotification?.(method, params); },
+                onStderrLine: line => { if (client === native) nativeOptions.onStderrLine?.(line); },
+            });
+            native.setApprovalHandler(async () => 'denied');
+            native.setEventHandler(event => { if (client === native) onNativeEvent(event); });
+            return native;
+        };
+        client = createNativeClient(taskServers);
         await client.connect();
         const modelsFile = join(dir, 'models.json');
         const readModels = async (connected: CodexAppServerClient) => {
@@ -671,6 +684,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (failure) throw failure;
         };
         let refreshRetryAt = 0;
+        let pendingThreadMetadata = false;
         let mirroredInstruction: string | undefined;
         const mirrorInstruction = async () => {
             const current = instructionSetting();
@@ -687,30 +701,60 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             });
             mirroredInstruction = written;
         };
-        const applyTaskServers = async (next: Record<string, unknown>) => {
-            if (threadHasDispatchedInput()) {
-                await client!.resumeThread({ threadId: state.threadId!, cwd: join(dir, 'workspace'), model: settings.model,
-                    approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next });
-            } else {
-                // Codex has no rollout for a thread that never dispatched input and rejects
-                // thread/resume for it. Recreate the empty thread with the new MCP set, the
-                // same rule cold start uses, instead of taking the Dot down.
-                if (state.creating) throw new Error('hosted_thread_creation_unconfirmed');
+        const replaceEmptyThread = async (next: Record<string, unknown>) => {
+            if (state.creating) throw new Error('hosted_thread_creation_unconfirmed');
+            const old = client!;
+            let replacementExited = false;
+            const replacement = createNativeClient(next, () => { replacementExited = true; });
+            let threadId: string;
+            try {
+                await replacement.connect();
                 state.creating = true; persist();
-                state.threadId = (await client!.startThread({ cwd: join(dir, 'workspace'), model: settings.model,
-                    approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next })).threadId;
-                state.creating = false; policyThreads.add(state.threadId!); persist();
-                await metadata();
+                ({ threadId } = await replacement.startThread({ cwd: join(dir, 'workspace'), model: settings.model,
+                    approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next }));
+                if (replacementExited) throw new Error('hosted_native_transport_lost');
+            } catch (error) {
+                // A failed start can have allocated a thread and its MCP processes before the reply.
+                try { await replacement.disconnect({ waitForExit: true }); }
+                catch (stopError) { stop = true; throw stopError; }
+                if (state.creating) { state.creating = false; persist(); }
+                throw error;
             }
-            taskServers = next; taskServersDigest = hash(next);
-            if (state.error === 'hosted_mcp_refresh_failed') { state.error = null; persist(); }
+            try { await old.disconnect({ waitForExit: true }); }
+            catch (error) {
+                stop = true;
+                await replacement.disconnect({ waitForExit: true });
+                throw error;
+            }
+            client = replacement;
+            transportLost = replacementExited;
+            if (state.threadId) policyThreads.delete(state.threadId);
+            state.threadId = threadId;
+            state.creating = false; policyThreads.add(threadId); persist();
+            pendingThreadMetadata = true;
+        };
+        const applyTaskServers = async (next: Record<string, unknown>) => {
+            const digest = hash(next);
+            if (digest !== taskServersDigest) {
+                if (threadHasDispatchedInput()) {
+                    await client!.resumeThread({ threadId: state.threadId!, cwd: join(dir, 'workspace'), model: settings.model,
+                        approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next });
+                } else {
+                    // An empty thread has no rollout to resume. Retire its transport, since
+                    // starting another thread on it retains the previous thread's MCP clients.
+                    await replaceEmptyThread(next);
+                }
+                taskServers = next; taskServersDigest = digest;
+            }
+            if (pendingThreadMetadata) { await metadata(); pendingThreadMetadata = false; }
             await ensureMemoryPolicy();
+            if (state.error === 'hosted_mcp_refresh_failed') { state.error = null; persist(); }
         };
         while (!stop && !signal?.aborted) {
             admission.permits(Boolean(active));
             if (!active && state.status !== 'blocked') {
                 const next = taskGateway();
-                if (hash(next) !== taskServersDigest && Date.now() >= refreshRetryAt) {
+                if ((hash(next) !== taskServersDigest || pendingThreadMetadata || state.error === 'hosted_mcp_refresh_failed') && Date.now() >= refreshRetryAt) {
                     try { await applyTaskServers(next); }
                     catch (error) {
                         // A binding refresh must not take down a working conversation; keep the
@@ -728,6 +772,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 queueTaskEvents();
             }
             if (eventError) throw new Error('hosted_event_persistence_failed');
+            if (stop) break;
             if (transportLost) {
                 if (active) await active;
                 transportLost = false;

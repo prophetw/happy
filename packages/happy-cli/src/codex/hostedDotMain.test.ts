@@ -8,13 +8,13 @@ import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdO
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
     attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
-    interrupt: vi.fn(), stateUpdates: [] as any[],
+    interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[],
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
 }));
 vi.mock('./codexAppServerClient', async importOriginal => ({ CodexRpcError: (await importOriginal<typeof import('./codexAppServerClient')>()).CodexRpcError, CodexAppServerClient: class {
-    constructor(_: unknown, options: any) { h.options = options; }
+    constructor(_: unknown, options: any) { h.options = options; h.clients.push(this); }
     listModels = h.listModels;
-    connect = async () => {}; disconnect = async () => {};
+    connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
     setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
     startThread = h.start; injectItems = h.inject;
     resumeThread = h.resume; readThread = async () => ({ thread: { id: 'native-thread', turns: h.history } });
@@ -31,7 +31,7 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
         this.timer = setInterval(() => { for (const row of h.rows.splice(0)) options.receive.onMessage(row); }, 10);
     }
     rpcHandlerManager = { registerHandler() {} };
-    waitForConnection = async () => {}; updateMetadata = async () => {};
+    waitForConnection = async () => {}; updateMetadata = h.metadata;
     updateAgentState = async (update: (prev: object) => object) => { h.stateUpdates.push(update({})); };
     sendSessionDeath() {} keepAlive() {} close = async () => { clearInterval(this.timer); };
     sendSessionProtocolMessageVerified = async (envelope: unknown, localId: string) => { await h.flush(); h.sent.push({ localId, envelope }); };
@@ -84,6 +84,8 @@ const emit = (method: string, params: any) => {
 };
 beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
 beforeEach(() => {
+    h.clients = [];
+    h.metadata.mockReset().mockResolvedValue(undefined);
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -698,8 +700,50 @@ it('recreates a never-used thread when the MCP set changes instead of resuming w
         await vi.waitFor(() => expect(f.state().threadId).toBe('recreated-thread'));
         expect(h.resume).not.toHaveBeenCalled();
         expect(h.start).toHaveBeenLastCalledWith(expect.objectContaining({ mcpServers: {} }));
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[0], { waitForExit: true });
         expect(f.state().status).toBe('ready'); expect(f.state().error).toBeNull();
     } finally { await f.stop(); }
+});
+
+it('retires the failed native candidate before retrying and keeps the previous thread until replacement', async () => {
+    const f = fixture(true);
+    const now = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + offset);
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.start.mockRejectedValueOnce(new Error('fixture lost the native start reply'));
+        f.policy({});
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
+        expect(f.state()).toMatchObject({ threadId: 'native-thread', creating: false, status: 'ready' });
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[1], { waitForExit: true });
+        h.start.mockResolvedValueOnce({ threadId: 'replacement', model: 'test' });
+        offset = 31_000;
+        await vi.waitFor(() => expect(f.state().threadId).toBe('replacement'));
+        expect(h.disconnect.mock.calls).toEqual([[h.clients[1], { waitForExit: true }], [h.clients[0], { waitForExit: true }]]);
+        expect(h.start).toHaveBeenCalledTimes(3);
+    } finally { clock.mockRestore(); await f.stop(); }
+});
+
+it('retries Relay metadata on the installed native binding without mounting another gateway', async () => {
+    const f = fixture(true);
+    const now = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + offset);
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.metadata.mockRejectedValueOnce(Error('metadata timeout')).mockRejectedValueOnce(Error('metadata still unavailable'));
+        h.start.mockResolvedValueOnce({ threadId: 'replacement', model: 'test' });
+        f.policy({});
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
+        expect(f.state().threadId).toBe('replacement');
+        offset = 31_000;
+        await vi.waitFor(() => expect(h.metadata).toHaveBeenCalledTimes(3));
+        offset = 62_000;
+        await vi.waitFor(() => expect(f.state().error).toBeNull());
+        expect(h.start).toHaveBeenCalledTimes(2);
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[0], { waitForExit: true });
+    } finally { clock.mockRestore(); await f.stop(); }
 });
 
 it('keeps a working conversation alive when a binding refresh fails', async () => {
@@ -714,6 +758,32 @@ it('keeps a working conversation alive when a binding refresh fails', async () =
         expect(f.state().status).toBe('ready'); expect(f.state().threadId).toBe('native-thread');
         h.rows.push(row(2, 'second')); await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
     } finally { await f.stop(); }
+});
+
+it('waits for an accepted turn to settle before applying a changed MCP binding', async () => {
+    let finish!: (value: { aborted: boolean }) => void;
+    h.send.mockImplementationOnce(() => {
+        emit('turn/started', { turn: { id: 'busy' } });
+        return new Promise(resolve => { finish = resolve; });
+    });
+    const f = fixture(true);
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(row(1, 'in flight'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('accepted'));
+        f.policy({});
+        await new Promise(resolve => setTimeout(resolve, 300));
+        expect(f.state().inputs[0]?.status).toBe('accepted');
+        expect(h.resume).not.toHaveBeenCalled();
+        expect(h.disconnect).not.toHaveBeenCalled();
+        emit('turn/completed', { turn: { id: 'busy', status: 'completed' } });
+        finish({ aborted: false });
+        await vi.waitFor(() => expect(h.resume).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', mcpServers: {} })));
+        expect(f.state().inputs[0]?.status).toBe('completed');
+        expect(h.start).toHaveBeenCalledTimes(1);
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.disconnect).not.toHaveBeenCalled();
+    } finally { finish?.({ aborted: false }); await f.stop(); }
 });
 
 it('refreshes memory policy as a trusted developer item after cold resume without inventing user input', async () => {
