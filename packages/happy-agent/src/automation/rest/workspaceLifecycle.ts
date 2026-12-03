@@ -647,7 +647,7 @@ export class WorkspaceLifecycle {
                 const baseSnapshot=async()=>{
                     const latest=this.snapshot(w.id), source=latest.tasks.at(-1);
                     if(source?.requestID!==current.requestID||source.resultCommit!==head||this.runtimeReasons(latest).length) error('WORKSPACE_DELIVERY_CANDIDATE_CHANGED');
-                    const state=await this.inspectGit(w,false,undefined,false,!!w.permanentReclaim);
+                    const state=await this.inspectGit(w,false,undefined,policy.strategy==='direct',!!w.permanentReclaim);
                     if(state.head!==head||state.branch!==branch) error('WORKSPACE_DELIVERY_CANDIDATE_CHANGED');
                     if(state.dirty||state.ignored&&!w.permanentReclaim) error('WORKSPACE_UNSAVED_ARTIFACTS');
                     return state;
@@ -658,8 +658,8 @@ export class WorkspaceLifecycle {
                     await ensureTargetCommit(w.root,policy.remote,targetRef,target,fd);
                     return {target,pushed:refs!.get('refs/heads/'+branch)};
                 };
-                await baseSnapshot();
                 if(policy.strategy==='direct') {
+                    await baseSnapshot();
                     const confirmed=await deliverFromLocalMain(this.queue,w,{...this.policy,remote:policy.remote,delivery:policy},
                         current.receipt,this.localMain,current.direct,{
                             validate:async()=>{

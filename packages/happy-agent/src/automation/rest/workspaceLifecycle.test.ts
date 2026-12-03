@@ -510,6 +510,24 @@ it('has the exact candidate in the original main ref and files before the first 
     expect(f.remoteHead()).toBe(f.head);
 });
 
+it('fetches a previously unknown remote tip before integrating on the checked-out main',async()=>{
+    const f=await deliveryFixture();
+    const peer=join(f.root,'publisher');
+    git(f.root,'clone','-qb','main',f.remote,peer);
+    writeFileSync(join(peer,'peer.txt'),'published independently\n');
+    git(peer,'add','peer.txt');
+    git(peer,'-c','user.name=Peer','-c','user.email=peer@invalid','commit','-qm','advance main');
+    const base=git(peer,'rev-parse','HEAD');
+    git(peer,'push','origin','main');
+    expect(()=>git(f.repo,'cat-file','-e',base)).toThrow();
+    const receipt=await f.manager(f.overrides).deliver(f.begin,'owner');
+    expect(receipt).toMatchObject({phase:'released',testedOn:base,localMain:{state:'fast-forwarded',previousLocal:f.w.baseCommit}});
+    expect(git(f.repo,'rev-parse','HEAD')).toBe(f.remoteHead());
+    expect(git(f.repo,'merge-base',f.head,f.remoteHead())).toBe(f.head);
+    expect(git(f.repo,'merge-base',base,f.remoteHead())).toBe(base);
+    expect(readFileSync(join(f.repo,'peer.txt'),'utf8')).toBe('published independently\n');
+});
+
 it.each(['dirty','git-operation','ahead','diverged','unchecked','occupied','ignored-collision'] as const)(
     'preserves a %s main checkout with zero remote updates',async kind=>{
         const f=await deliveryFixture();
