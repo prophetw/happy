@@ -80,7 +80,15 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let completionCheck: { row: HostedInput; at: number } | undefined;
     const terminalTurns = new Map<string, TerminalTurn>();
-    const onStop = () => { stop = true; };
+    let loopWake: (() => void) | undefined, wakeupRequested = false;
+    const wakeLoop = () => { wakeupRequested = true; const wake = loopWake; loopWake = undefined; wake?.(); };
+    const waitLoop = (ms: number) => new Promise<void>(resolve => {
+        if (stop || signal?.aborted || wakeupRequested) { wakeupRequested = false; resolve(); return; }
+        const done = () => { clearTimeout(timer); if (loopWake === done) loopWake = undefined; wakeupRequested = false; resolve(); };
+        const timer = setTimeout(done, ms);
+        loopWake = done;
+    });
+    const onStop = () => { stop = true; wakeLoop(); };
     process.on('SIGTERM', onStop); process.on('SIGINT', onStop); signal?.addEventListener('abort', onStop);
     const file = join(dir, 'state.json');
     let sqlite: boolean;
@@ -427,6 +435,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         }
         state.afterSeq = message.seq; persist();
         refreshInputStatus();
+        wakeLoop();
     };
     const reconcile = (turns: ThreadTurn[]) => {
         let confirmed = false;
@@ -877,6 +886,14 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
                         if (Date.now() >= refreshRetryAt && hash(taskGateway()) !== taskServersDigest) continue;
+                        if (existsSync(settingsFile)) {
+                            let changed = false;
+                            try {
+                                const latest = settingsSchema.parse(readPrivate(settingsFile));
+                                changed = latest.model !== settings.model || latest.effort !== settings.effort;
+                            } catch { changed = true; }
+                            if (changed) continue;
+                        }
                         const instruction = instructionSetting() ?? config.instruction;
                         if (state.error === 'hosted_global_instructions_unavailable') state.error = null;
                         terminalTurns.clear();
@@ -917,11 +934,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 persist();
                                 active = undefined;
                                 refreshInputStatus();
+                                wakeLoop();
                             });
                     }
                 }
                 session.keepAlive(Boolean(active), 'remote');
-                await delay(150);
+                if (!stop && !signal?.aborted) await waitLoop(state.inputs.some(r => r.status === 'queued') ? 0 : 150);
             } catch (error) {
                 if (state.error !== 'hosted_pending_delivery_queue_full') {
                     state.error = error instanceof Error && /^hosted_[a-z0-9_]+$/.test(error.message) ? error.message : 'hosted_relay_unavailable'; persist();

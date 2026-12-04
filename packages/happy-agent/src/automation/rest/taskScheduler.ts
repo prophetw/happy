@@ -31,8 +31,14 @@ export class TaskScheduler {
         this.work.set(task.id, work);
         return work;
     }
-    reconcile(tasks = this.queue.tasks()) {
-        if (this.workerID) this.queue.noteScheduler(this.workerID);
+    reconcile(tasks = this.queue.tasks(), schedulers?: Record<string, { lastSeen: number }>) {
+        if (this.workerID) {
+            const now = Date.now();
+            const previous = schedulers?.[this.workerID]?.lastSeen;
+            if (!schedulers || previous === undefined || now < previous || now - previous >= 5_000) {
+                this.queue.noteScheduler(this.workerID);
+            }
+        }
         const work: Promise<void>[] = [];
         for (const task of tasks) {
             if (!occupiesSlot(task) || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;

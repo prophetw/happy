@@ -1,11 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { chmodSync, linkSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, lstatSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { prepareHostedStorage } from './hostedDotStorage';
-import { statusHostedDot } from './hostedDotLifecycle';
-import { HOSTED_STATE_MAX_BYTES } from './hostedDotState';
+import { prepareHostedStorage, saveHostedStorage } from './hostedDotStorage';
+import { statusHostedDot, startHostedDot } from './hostedDotLifecycle';
+import { HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
     paths: new Map<number, string>(),
@@ -91,4 +91,28 @@ for (const invalid of ['mode', 'hardlink', 'symlink', 'size', 'json'] as const) 
         };
         expect(() => statusHostedDot(f.binding)).toThrow();
     } finally { hooks.onOpen = undefined; rmSync(f.directory, { recursive: true, force: true }); }
+});
+
+it('startHostedDot skips rewriting settings.json when unchanged and writes when modified', () => {
+    const f = fixture(), entry = join(f.directory, 'entry.mjs');
+    writeFileSync(entry, '', { mode: 0o600 });
+    const owner = hostedProducerIdentity();
+    writeFileSync(join(f.directory, 'owner.json'), JSON.stringify(owner), { mode: 0o600 });
+    saveHostedStorage(join(f.directory, 'state.json'), {
+        version: 1, binding: hash(f.config), epoch: 0, threadId: 't1', creating: false, afterSeq: 0,
+        authority: { version: 1, producer: owner, revision: 1 },
+        status: 'ready', error: null, inputs: [], outputs: [], outputReceipts: [], controls: [],
+    });
+    const settingsFile = join(f.directory, 'settings.json');
+    try {
+        startHostedDot({ config: f.config, entrypoint: entry, settings: { model: 'fixture', effort: 'xhigh' } });
+        const first = lstatSync(settingsFile, { bigint: true });
+        startHostedDot({ config: f.config, entrypoint: entry, settings: { model: 'fixture', effort: 'xhigh' } });
+        const second = lstatSync(settingsFile, { bigint: true });
+        expect(second.ino).toBe(first.ino);
+        expect(second.mtimeNs).toBe(first.mtimeNs);
+        startHostedDot({ config: f.config, entrypoint: entry, settings: { model: 'fixture', effort: 'low' } });
+        const third = lstatSync(settingsFile, { bigint: true });
+        expect(third.ino).not.toBe(first.ino);
+    } finally { rmSync(f.directory, { recursive: true, force: true }); }
 });

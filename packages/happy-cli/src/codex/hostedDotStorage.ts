@@ -439,6 +439,110 @@ export function saveHostedStorage(file: string, state: State) {
     return json(p.marker, 4096).pending ? activate(directory, state) : writeDatabase(directory, p.db, state);
 }
 
+/** Input rows may update status, turnId, error or beforeTurns across their lifetime.
+ * Track row and nested mutations synchronously so unchanged history rows never re-serialize or re-hash. */
+class InputEncoding {
+    readonly rows: any[];
+    private dirty = new Set<number>();
+    private digests: string[] = [];
+    private lengths: number[] = [];
+    private checkpoints: Hash[] = [createHash('sha256')];
+    private tree = digest('');
+    private bytes = 0;
+    private boxes = new WeakMap<object, { index: number }>();
+    private readonly stride = 256;
+
+    constructor(rows: any[]) {
+        const owned = rows.map((row, position) => this.own(row, position));
+        this.rows = new Proxy(owned, {
+            set: (target, key, value) => {
+                if (typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < 0xffffffff) {
+                    const position = Number(key); this.dirty.add(position); value = this.own(value, position);
+                } else if (key === 'length' && typeof value === 'number') {
+                    for (let n = value; n < target.length; n++) this.dirty.add(n);
+                }
+                return Reflect.set(target, key, value);
+            },
+            deleteProperty: (target, key) => {
+                if (typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key)) this.dirty.add(Number(key));
+                return Reflect.deleteProperty(target, key);
+            },
+        });
+    }
+    private wrapNested(value: any, onDirty: () => void, seen = new WeakSet<object>()): any {
+        if (!value || typeof value !== 'object') return value;
+        if (this.boxes.has(value) || seen.has(value)) return value;
+        seen.add(value);
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) value[i] = this.wrapNested(value[i], onDirty, seen);
+        } else {
+            for (const key of Object.keys(value)) value[key] = this.wrapNested(value[key], onDirty, seen);
+        }
+        return new Proxy(value, {
+            set: (target, key, next) => {
+                const res = Reflect.set(target, key, this.wrapNested(next, onDirty));
+                onDirty();
+                return res;
+            },
+            deleteProperty: (target, key) => {
+                const res = Reflect.deleteProperty(target, key);
+                onDirty();
+                return res;
+            },
+        });
+    }
+    private own(value: any, position: number) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('hosted_storage_records_invalid');
+        const existing = this.boxes.get(value);
+        if (existing) { existing.index = position; return value; }
+        const box = { index: position };
+        const onDirty = () => { if (box.index >= 0) this.dirty.add(box.index); };
+        const proxy = this.wrapNested(value, onDirty);
+        this.boxes.set(proxy, box);
+        return proxy;
+    }
+    stage() {
+        const count = this.rows.length;
+        if (count > maxRows('inputs')) throw Error('hosted_storage_records_invalid');
+        const positions = new Set(this.dirty);
+        for (let n = this.digests.length; n < count; n++) positions.add(n);
+        const updates = new Map<number, { position: number; value: string; digest: string; bytes: number }>();
+        let bytes = this.bytes, first = count < this.digests.length ? count : Infinity;
+        for (let n = count; n < this.lengths.length; n++) bytes -= this.lengths[n];
+        for (const position of positions) if (position >= 0 && position < count) {
+            const value = JSON.stringify(this.rows[position]);
+            if (value === undefined) throw Error('hosted_storage_records_invalid');
+            const size = Buffer.byteLength(value);
+            bytes += size - (this.lengths[position] ?? 0);
+            updates.set(position, { position, value, digest: digest(value), bytes: size });
+            first = Math.min(first, position);
+        }
+        let tree = this.tree;
+        const start = Number.isFinite(first) ? Math.floor(first / this.stride) * this.stride : undefined;
+        const checkpoints: Hash[] = [];
+        if (start !== undefined) {
+            const h = this.checkpoints[start / this.stride].copy();
+            for (let n = start; n < count; n++) {
+                if (n % this.stride === 0) checkpoints.push(h.copy());
+                const d = updates.get(n)?.digest ?? this.digests[n];
+                if (!d) throw Error('hosted_storage_records_invalid');
+                h.update(d);
+            }
+            if (count % this.stride === 0) checkpoints.push(h.copy());
+            tree = h.copy().digest('hex');
+        }
+        return {
+            rows: [...updates.values()], count, bytes, tree,
+            committed: () => {
+                for (const row of updates.values()) { this.digests[row.position] = row.digest; this.lengths[row.position] = row.bytes; }
+                this.digests.length = this.lengths.length = count;
+                if (start !== undefined) { this.checkpoints.length = start / this.stride; this.checkpoints.push(...checkpoints); }
+                this.bytes = bytes; this.tree = tree; this.dirty.clear();
+            },
+        };
+    }
+}
+
 type EncodedRow = { position: number; value: string; digest: string; bytes: number; pending: boolean };
 /** Output bodies/identities are immutable. Only delivery ACKs change after append.
  * Own the array and freeze bodies so every supported mutation invalidates its
@@ -560,13 +664,17 @@ export function createHostedStorageWriter(file: string, state: State) {
     if (basename(file) !== 'state.json') throw Error('hosted_storage_path_invalid');
     const directory = dirname(file), p = paths(directory);
     prepareHostedStorage(directory);
-    let outputs: OutputEncoding | undefined, generation: number | undefined;
+    let inputs: InputEncoding | undefined, outputs: OutputEncoding | undefined, generation: number | undefined;
     let receiptSource: string[] | undefined, receiptCache: ReceiptCache | undefined, receiptCandidate: ReceiptCache | undefined;
     let previousRows = new Map<string, string>();
     let identity: { dev: number; ino: number } | undefined;
     return (retired: readonly HostedArchivedInput[] = [], archivedEvents: readonly HostedArchivedEvent[] = []) => {
         if (Reflect.get(state, projection)) throw Error('hosted_storage_projection_read_only');
         if (hostedStorageBackend(directory) !== 'sqlite') throw Error('hosted_storage_backend_changed');
+        if (!inputs || inputs.rows !== state.inputs) {
+            if (!Array.isArray(state.inputs)) throw Error('hosted_storage_records_invalid');
+            inputs = new InputEncoding(state.inputs); state.inputs = inputs.rows;
+        }
         if (!outputs || outputs.rows !== state.outputs) {
             if (!Array.isArray(state.outputs)) throw Error('hosted_storage_records_invalid');
             outputs = new OutputEncoding(state.outputs); state.outputs = outputs.rows;
@@ -584,18 +692,19 @@ export function createHostedStorageWriter(file: string, state: State) {
         if (archivedEvents.length && !preparedHistory) throw Error('hosted_event_history_unavailable');
         const receiptsUnchanged = !spillRequested && Boolean(hasReceipts && receiptCache?.source === state.outputReceipts
             && receiptCache!.rows.length === state.outputReceipts.length);
-        const encodedState: State = { ...state, outputs: [] };
+        const encodedState: State = { ...state, inputs: [], outputs: [] };
         if (hasReceipts) encodedState.outputReceipts = receiptsUnchanged ? [] : state.outputReceipts;
-        const output = outputs.stage(), encoded = encode(encodedState);
+        const input = inputs.stage(), output = outputs.stage(), encoded = encode(encodedState);
         receiptCandidate = undefined;
         if (hasReceipts && !receiptsUnchanged) receiptCandidate = {
             source: state.outputReceipts, rows: encoded.receiptRows, ids: new Set(encoded.receiptRows.map(row => row.localId)),
             tree: JSON.parse(encoded.trees).outputReceipts,
         };
         assertReceiptsDisjoint(receiptsUnchanged ? receiptCache!.ids : encoded.receiptRows, state.outputs);
-        const counts = { ...JSON.parse(encoded.counts), outputs: output.count, pendingOutputs: output.pending }, trees = { ...JSON.parse(encoded.trees), outputs: output.tree };
+        const counts = { ...JSON.parse(encoded.counts), inputs: input.count, outputs: output.count, pendingOutputs: output.pending },
+            trees = { ...JSON.parse(encoded.trees), inputs: input.tree, outputs: output.tree };
         if (receiptsUnchanged) { counts.outputReceipts = receiptCache!.rows.length; trees.outputReceipts = receiptCache!.tree; }
-        const logicalBytes = encoded.logicalBytes + output.bytes + Math.max(0, output.count - 1);
+        const logicalBytes = encoded.logicalBytes + input.bytes + Math.max(0, input.count - 1) + output.bytes + Math.max(0, output.count - 1);
         if (logicalBytes > HOSTED_STORAGE_LIMIT) throw Error('hosted_authority_state_too_large');
         const split = spillRequested ? encoded.receiptRows.length - 2048 : 0;
         const spilled = encoded.receiptRows.slice(0, split);
@@ -605,7 +714,8 @@ export function createHostedStorageWriter(file: string, state: State) {
             trees.outputReceipts = digest(retained.map(row => row.digest).join(''));
         }
         const countsJSON = JSON.stringify(counts), treesJSON = JSON.stringify(trees);
-        const rows = [...encoded.rows.filter(row => previousRows.get(row.kind + ':' + row.position) !== row.digest),
+        const rows = [...encoded.rows.filter(row => row.kind !== 'inputs' && previousRows.get(row.kind + ':' + row.position) !== row.digest),
+            ...input.rows.map(row => ({ ...row, kind: 'inputs' as const })),
             ...output.rows.map(row => ({ ...row, kind: 'outputs' as const }))];
         let result;
         if (json(p.marker, 4096).pending) {
@@ -645,12 +755,12 @@ export function createHostedStorageWriter(file: string, state: State) {
             });
         }
         const stat = regular(p.db, 512 * 1024 * 1024);
-        output.committed(); generation = result.generation; identity = { dev: stat.dev, ino: stat.ino };
+        input.committed(); output.committed(); generation = result.generation; identity = { dev: stat.dev, ino: stat.ino };
         if (split) {
             state.outputReceipts = receiptSource = ownReceiptRows(retained.map(row => row.localId));
             receiptCache = undefined;
         } else if (receiptCandidate) receiptCache = receiptCandidate;
-        previousRows = new Map(encoded.rows.map(row => [row.kind + ':' + row.position, row.digest]));
+        previousRows = new Map(encoded.rows.filter(row => row.kind !== 'inputs').map(row => [row.kind + ':' + row.position, row.digest]));
         return result;
     };
 }

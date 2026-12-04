@@ -311,7 +311,7 @@ export class ScopedWorker {
     private checking = () => [...this.legacyChecks.values()];
 
     async tick(background?: { signal: AbortSignal; onError: (error: unknown) => void }) {
-        const { tasks, workspaces } = this.queue.transaction(s => ({ tasks: s.tasks, workspaces: s.workspaces }), true);
+        const { tasks, workspaces, schedulers } = this.queue.transaction(s => ({ tasks: s.tasks, workspaces: s.workspaces, schedulers: s.schedulers }), true);
         const byID = new Map(workspaces.map(w => [w.id, w])), refinements: Promise<void>[] = [];
         for (const task of tasks) {
             if (task.workerID !== this.registration.id || task.legacy || terminalTask(task)
@@ -325,8 +325,9 @@ export class ScopedWorker {
             }
             refinements.push(work);
         }
-        const observed = this.scheduler.reconcile(tasks);
-        const dispatch = () => this.scheduler.dispatch(this.checking);
+        const observed = this.scheduler.reconcile(tasks, schedulers);
+        const canDispatch = tasks.some(t => t.state === 'queued' || t.state === 'waiting-resource' || (occupiesSlot(t) && !t.dispatched && t.state !== 'canceling'));
+        const dispatch = () => canDispatch ? this.scheduler.dispatch(this.checking) : [];
         const waiting = background ? tasks.filter(t => t.state === 'queued' || t.state === 'waiting-resource') : [];
         let wake = false;
         const report = (work: Promise<void>[]) => { for (const flight of work) void flight.catch(background?.onError ?? (() => {})); };

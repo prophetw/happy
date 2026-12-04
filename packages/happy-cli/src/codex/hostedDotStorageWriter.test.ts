@@ -310,3 +310,71 @@ it('compacts a 50,000-row SQLite journal before append and preserves replay dedu
     expect(reloaded.outputs.filter((row: any) => row.localId.endsWith(':snapshot'))).toHaveLength(1);
     expect(reloaded.outputs[1].envelope.ev.text).toBe('x'.repeat(49996));
 }, 60000);
+
+it('incrementally tracks input mutations without re-serializing unchanged historical inputs and rolls back safely', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'happy-incremental-input-')); roots.push(directory);
+    const file = join(directory, 'state.json');
+    writeFileSync(join(directory, 'storage.json'), JSON.stringify({ version: 1, kind: 'happy-dot-state', directory, backend: 'sqlite', pending: true }), { mode: 0o600 });
+    writeFileSync(file, JSON.stringify({ version: 0, storage: 'sqlite', error: 'hosted_sqlite_reader_required' }), { mode: 0o600 });
+    let historicalInputEncodings = 0;
+    const state: any = {
+        version: 1, epoch: 0, status: 'ready', error: null,
+        inputs: Array.from({ length: 520 }, (_, n) => {
+            const beforeTurns = [`t-${n}`];
+            const row: any = { epoch: 0, seq: n + 1, id: `in-${n}`, text: `prompt ${n}`, status: 'completed', delivery: 'queue', turnId: `t-${n}`, beforeTurns };
+            Object.defineProperty(row, 'toJSON', {
+                enumerable: false,
+                value() {
+                    if (n < 515) historicalInputEncodings++;
+                    return { epoch: this.epoch, seq: this.seq, id: this.id, text: this.text, status: this.status, delivery: this.delivery,
+                        ...(this.turnId !== undefined ? { turnId: this.turnId } : {}),
+                        ...(this.beforeTurns !== undefined ? { beforeTurns: this.beforeTurns } : {}),
+                        ...(this.error !== undefined ? { error: this.error } : {}) };
+                },
+            });
+            return row;
+        }),
+        outputs: [], controls: [], outputReceipts: [],
+    };
+    saveHostedStorage(file, state);
+    const commit = createHostedStorageWriter(file, state); commit(); historicalInputEncodings = 0;
+
+    // Push + mutate nested field + delete property without re-encoding settled history rows
+    state.inputs.push({ epoch: 0, seq: 521, id: 'in-520', text: 'new prompt 🙂', status: 'queued', delivery: 'queue' });
+    let res = commit();
+    expect(historicalInputEncodings).toBe(0);
+    expect(res.changedRecords).toBe(1);
+
+    state.inputs[520].status = 'dispatching';
+    state.inputs[520].beforeTurns = ['t-519'];
+    res = commit();
+    expect(historicalInputEncodings).toBe(0);
+    expect(res.changedRecords).toBe(1);
+
+    state.inputs[520].beforeTurns.push('t-520');
+    delete state.inputs[520].error;
+    state.inputs[520].turnId = 't-521';
+    state.inputs[520].status = 'completed';
+    res = commit();
+    expect(historicalInputEncodings).toBe(0);
+
+    const recovered: any = readHostedStorage(file)!;
+    expect(res.logicalBytes).toBe(Buffer.byteLength(JSON.stringify(recovered)));
+    expect(recovered.inputs).toHaveLength(521);
+    expect(recovered.inputs[520]).toMatchObject({ id: 'in-520', status: 'completed', turnId: 't-521', beforeTurns: ['t-519', 't-520'] });
+
+    // Simulated rollback leaves dirty input tracked for retry
+    const db = new DatabaseSync(join(directory, 'state.sqlite'));
+    db.exec('CREATE TRIGGER reject_input_meta BEFORE INSERT ON metadata BEGIN SELECT RAISE(ABORT, \'synthetic meta failure\'); END');
+    state.inputs[519].status = 'interrupted';
+    expect(commit).toThrow('synthetic meta failure');
+    db.exec('DROP TRIGGER reject_input_meta'); db.close();
+    commit();
+    expect(readHostedStorage(file)!.inputs[519].status).toBe('interrupted');
+
+    // Array replacement (as performed by input checkpointing) rebinds cleanly
+    state.inputs = state.inputs.slice(500);
+    res = commit();
+    expect(res.deletedRecords).toBe(500);
+    expect(readHostedStorage(file)!.inputs).toHaveLength(21);
+});

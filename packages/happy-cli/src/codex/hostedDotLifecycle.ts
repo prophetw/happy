@@ -248,7 +248,11 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             const settings = HostedInstructionSettings.parse({ dotId: b.dotId, sessionId: b.sessionId, instruction: desired.instruction });
             if (!present(instructionFile) || hash(read(instructionFile, 16_000)) !== hash(settings)) write(instructionFile, settings);
         }
-        if (raw.settings) write(join(b.directory, 'settings.json'), settingsSchema.parse(raw.settings));
+        if (raw.settings) {
+            const settingsFile = join(b.directory, 'settings.json');
+            const nextSettings = settingsSchema.parse(raw.settings);
+            if (!present(settingsFile) || hash(read(settingsFile, 16_000)) !== hash(nextSettings)) write(settingsFile, nextSettings);
+        }
         if (status.running) {
             const recovery = join(b.directory, 'recovery.json');
             if (status.status !== 'blocked' && present(recovery)) rmSync(recovery);

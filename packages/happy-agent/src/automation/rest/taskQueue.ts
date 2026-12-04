@@ -146,6 +146,7 @@ function reviewBlockers(s: State, task: QueueTask) {
  */
 export class TaskQueue {
     private store: MetadataStore;
+    private verifiedCache?: { signature: string; state: State; canonicalJson: string };
     readonly policy: ConcurrencyPolicy;
     /** Compatibility for explicit old callers; absent machine limit has no artificial ceiling. */
     get maxConcurrency() { return this.policy.machineConcurrency ?? Infinity; }
@@ -178,47 +179,69 @@ export class TaskQueue {
             if (readOnly && !stored) throw new ApiError('QUEUE_NOT_INITIALIZED',503);
             if(!stored&&readdirSync(this.directory).some(name=>name!=='.queue-lock'))throw new ApiError('QUEUE_RECOVERY_REQUIRED',503);
             const key = payloadKey = this.payloadKey(!stored);
-            const saved = stored ? openQueuePayload(stored, key).value : null;
-            if (stored && (saved === null || typeof saved !== 'object')) throw new QueueLedgerError('schema');
+            const sealed = stored && typeof stored === 'object' && 'sealed' in stored && typeof (stored as { sealed?: unknown }).sealed === 'string'
+                ? (stored as { sealed: string }).sealed : undefined;
+            const signature = sealed ? hash(`${key.toString('hex')}\0${sealed}\0${canonicalBody(this.policy)}`) : undefined;
+            const hit = signature && this.verifiedCache?.signature === signature ? this.verifiedCache : undefined;
             let migrated = false;
+            let saved: unknown = null;
             let state: State;
-            if (saved && (saved as {version?:number}).version === 1) {
-                const old = legacyStateSchema.safeParse(saved);
-                if (!old.success) throw new QueueLedgerError('schema');
-                if (old.data.tasks.some(t => t.fingerprint !== taskFingerprint(t))) throw new QueueLedgerError('identity');
-                // Historical implicit 2 was not a machine limit. Explicit legacy registration
-                // maxConcurrency is translated to machineConcurrency by the Worker. Never widen
-                // a non-default persisted ceiling without an explicit matching machine policy.
-                if (old.data.maxConcurrency !== 2 && this.policy.machineConcurrency !== old.data.maxConcurrency)
-                    throw new ApiError('QUEUE_MIGRATION_REQUIRES_MACHINE_LIMIT',503);
-                const {version: _version,maxConcurrency: _max,...rest} = old.data;
-                state = {...rest,version:2,policy:this.policy};
-                // Already claimed/unknown operations retain every old global lock until exit.
-                for (const t of state.tasks.filter(t=>!occupiesSlot(t))) {
-                    if (state.workspaces.some(w=>w.id===t.workspaceID)) {
-                        t.resources=t.resources.map(r=>r.key==='machine'?{...r,mode:'shared'}:r);
-                        t.fingerprint=taskFingerprint(t);
+            let before = '';
+            if (hit) {
+                saved = true;
+                state = structuredClone(hit.state);
+                before = readOnly ? '' : hit.canonicalJson;
+            } else {
+                try {
+                    saved = stored ? openQueuePayload(stored, key).value : null;
+                    if (stored && (saved === null || typeof saved !== 'object')) throw new QueueLedgerError('schema');
+                    if (saved && (saved as {version?:number}).version === 1) {
+                        const old = legacyStateSchema.safeParse(saved);
+                        if (!old.success) throw new QueueLedgerError('schema');
+                        if (old.data.tasks.some(t => t.fingerprint !== taskFingerprint(t))) throw new QueueLedgerError('identity');
+                        // Historical implicit 2 was not a machine limit. Explicit legacy registration
+                        // maxConcurrency is translated to machineConcurrency by the Worker. Never widen
+                        // a non-default persisted ceiling without an explicit matching machine policy.
+                        if (old.data.maxConcurrency !== 2 && this.policy.machineConcurrency !== old.data.maxConcurrency)
+                            throw new ApiError('QUEUE_MIGRATION_REQUIRES_MACHINE_LIMIT',503);
+                        const {version: _version,maxConcurrency: _max,...rest} = old.data;
+                        state = {...rest,version:2,policy:this.policy};
+                        // Already claimed/unknown operations retain every old global lock until exit.
+                        for (const t of state.tasks.filter(t=>!occupiesSlot(t))) {
+                            if (state.workspaces.some(w=>w.id===t.workspaceID)) {
+                                t.resources=t.resources.map(r=>r.key==='machine'?{...r,mode:'shared'}:r);
+                                t.fingerprint=taskFingerprint(t);
+                            }
+                        }
+                        migrated=true;
+                    } else state = (saved ?? { version: 2, policy: this.policy, nextOrder: 0, schedulers: {}, cancellations: [], workspaces: [], tasks: [] }) as State;
+                    validateQueueState(state);
+                    if (canonicalBody(state.policy) !== canonicalBody(this.policy)) {
+                        // Only the previous implicit project default may change here. Do not
+                        // change a configured machine/override limit or release any live lease.
+                        if (readOnly || !this.access.upgradeImplicitProjectDefault
+                            || this.policy.projectConcurrency !== DEFAULT_PROJECT_WRITE_CONCURRENCY
+                            || canonicalBody(state.policy) !== canonicalBody({...this.policy,projectConcurrency:2}))
+                            throw new ApiError('QUEUE_CONFIGURATION_CHANGED',503);
+                        state.policy=this.policy;
+                        migrated=true;
                     }
+                    decodeCandidates(state);
+                    decodeDispatch(state);
+                    state.cancellations ??= [];
+                    const canonicalJson = !readOnly || (!migrated && signature) ? JSON.stringify(state) : '';
+                    before = readOnly ? '' : canonicalJson;
+                    if (!migrated && signature) {
+                        this.verifiedCache = { signature, state: structuredClone(state), canonicalJson };
+                    }
+                } catch (err) {
+                    this.verifiedCache = undefined;
+                    throw err;
                 }
-                migrated=true;
-            } else state = (saved ?? { version: 2, policy: this.policy, nextOrder: 0, schedulers: {}, cancellations: [], workspaces: [], tasks: [] }) as State;
-            validateQueueState(state);
-            if (canonicalBody(state.policy) !== canonicalBody(this.policy)) {
-                // Only the previous implicit project default may change here. Do not
-                // change a configured machine/override limit or release any live lease.
-                if (readOnly || !this.access.upgradeImplicitProjectDefault
-                    || this.policy.projectConcurrency !== DEFAULT_PROJECT_WRITE_CONCURRENCY
-                    || canonicalBody(state.policy) !== canonicalBody({...this.policy,projectConcurrency:2}))
-                    throw new ApiError('QUEUE_CONFIGURATION_CHANGED',503);
-                state.policy=this.policy;
-                migrated=true;
             }
-            decodeCandidates(state);
-            decodeDispatch(state);
-            const before = readOnly ? '' : JSON.stringify(state);
-            state.cancellations ??= [];
             const result = fn(state);
             if (!readOnly && (!saved || migrated || JSON.stringify(state) !== before)) {
+                this.verifiedCache = undefined;
                 // Migration and cancellation also write through this boundary. Never persist
                 // a ledger which the next process would reject, even when an enqueue is bypassed.
                 if (!stateSchema.safeParse(state).success) throw new ApiError('QUEUE_STATE_INVALID',503);
