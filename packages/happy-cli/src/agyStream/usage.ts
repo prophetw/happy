@@ -147,7 +147,8 @@ export async function fetchAgyUsage({ log }: { log?: (msg: string) => void } = {
     if (help.error?.code === 'ENOENT' || help.error?.killed) {
       return useLastKnownQuota(state, email, usageError(help.stderr, help.error));
     }
-    if (help.error || !/^Usage:\s+agy usage\b/m.test(help.stdout) || !/^\s+--json\b/m.test(help.stdout)) {
+    const helpText = `${help.stdout}\n${help.stderr}`;
+    if (help.error || !/^Usage:\s+agy usage\b/m.test(helpText) || !/^\s+--json\b/m.test(helpText)) {
       return useLastKnownQuota(state, email, '当前 AGY CLI 版本不支持 agy usage --json，无法主动刷新额度。');
     }
 

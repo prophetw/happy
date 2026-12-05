@@ -22,6 +22,7 @@ describe('manual AGY account quota', () => {
   type CompleteQuery = (error: Error | null, stdout: string, stderr: string) => void;
   const request = vi.fn<(complete: CompleteQuery) => void>();
   let supportsUsage: boolean;
+  let helpStream: 'stdout' | 'stderr';
   let home: string;
   let config: string;
   let clock: { mockReturnValue: (now: number) => unknown };
@@ -60,11 +61,12 @@ describe('manual AGY account quota', () => {
     clock = vi.spyOn(Date, 'now').mockReturnValue(time);
     request.mockReset();
     supportsUsage = true;
+    helpStream = 'stderr';
     cli.mockReset().mockImplementation((_bin, args, _options, done) => {
       const complete = done as CompleteQuery;
       if (args?.includes('--help')) {
         const help = supportsUsage ? 'Usage: agy usage [flags]\n  --json  Shorthand for --output-format json' : 'Usage: agy [prompt]';
-        complete(null, help, '');
+        complete(null, helpStream === 'stdout' ? help : '', helpStream === 'stderr' ? help : '');
       } else {
         request(complete);
       }
@@ -79,7 +81,8 @@ describe('manual AGY account quota', () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  it('reads both windows from AGY again for consecutive queries and after an account switch', async () => {
+  it.each(['stdout', 'stderr'] as const)('reads both windows again for consecutive queries and after an account switch (help on %s)', async (stream) => {
+    helpStream = stream;
     reply(successfulQuery(80));
     expect(await fetchAgyUsage()).toMatchObject({
       source: 'agy-cli', queriedAt: '2026-12-05T00:00:00.000Z',
