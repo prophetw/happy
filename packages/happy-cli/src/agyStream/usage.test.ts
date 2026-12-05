@@ -1,14 +1,178 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
-  formatCountdown,
-  getMinutesUntil,
-  parseLanguageServerUserStatus,
   formatAgyUsageMarkdown,
   formatAgyUsageTerminal,
   fetchAgyUsage,
   type AgyUsageStatus,
 } from './usage';
-import { AgyQuotaStore } from './statusLine';
+import { formatCountdown, getMinutesUntil } from './statusLine';
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:child_process')>(),
+  execFile: vi.fn(),
+}));
+
+describe('manual AGY account quota', () => {
+  const time = Date.parse('2026-12-05T00:00:00Z');
+  const cli = vi.mocked(execFile);
+  type CompleteQuery = (error: Error | null, stdout: string, stderr: string) => void;
+  const request = vi.fn<(complete: CompleteQuery) => void>();
+  let supportsUsage: boolean;
+  let home: string;
+  let config: string;
+  let clock: { mockReturnValue: (now: number) => unknown };
+
+  function selectAccount(email: string) {
+    fs.writeFileSync(path.join(config, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: email }));
+  }
+
+  function successfulQuery(percentage: number) {
+    return JSON.stringify({
+      status: 'SUCCESS',
+      num_turns: 0,
+      command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [
+        { id: 'gemini-5h', remaining_fraction: percentage / 100, reset_time: '2026-12-05T04:00:00Z' },
+        { id: 'gemini-weekly', remaining_fraction: 0.9 },
+      ] }] } },
+    });
+  }
+
+  function reply(stdout: string, stderr = '', error: Error | null = null) {
+    request.mockImplementationOnce((complete) => complete(error, stdout, stderr));
+  }
+
+  function holdQuery() {
+    let complete: CompleteQuery;
+    request.mockImplementationOnce((done) => { complete = done; });
+    return (percentage: number) => complete(null, successfulQuery(percentage), '');
+  }
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'happy-agy-usage-'));
+    config = path.join(home, '.gemini/antigravity-cli');
+    fs.mkdirSync(config, { recursive: true });
+    vi.spyOn(os, 'homedir').mockReturnValue(home);
+    vi.stubEnv('HAPPY_AGY_PATH', process.execPath);
+    clock = vi.spyOn(Date, 'now').mockReturnValue(time);
+    request.mockReset();
+    supportsUsage = true;
+    cli.mockReset().mockImplementation((_bin, args, _options, done) => {
+      const complete = done as CompleteQuery;
+      if (args?.includes('--help')) {
+        const help = supportsUsage ? 'Usage: agy usage [flags]\n  --json  Shorthand for --output-format json' : 'Usage: agy [prompt]';
+        complete(null, help, '');
+      } else {
+        request(complete);
+      }
+      return {} as ReturnType<typeof execFile>;
+    });
+    selectAccount('first@example.test');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('reads both windows from AGY again for consecutive queries and after an account switch', async () => {
+    reply(successfulQuery(80));
+    expect(await fetchAgyUsage()).toMatchObject({
+      source: 'agy-cli', queriedAt: '2026-12-05T00:00:00.000Z',
+      groups: { gemini: { fiveHour: { percentage: 80 }, weekly: { percentage: 90 } } },
+    });
+    clock.mockReturnValue(time + 1_000);
+    reply(successfulQuery(72));
+    const second = await fetchAgyUsage();
+    expect(second).toMatchObject({ queriedAt: '2026-12-05T00:00:01.000Z', groups: { gemini: { fiveHour: { percentage: 72 } } } });
+    expect(formatAgyUsageMarkdown(second)).toContain('2026-12-05T00:00:01.000Z');
+
+    selectAccount('second@example.test');
+    reply(successfulQuery(50));
+    expect(await fetchAgyUsage()).toMatchObject({ email: 'second@example.test', groups: { gemini: { fiveHour: { percentage: 50 } } } });
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(cli).toHaveBeenCalledWith(process.execPath, ['usage', '--json'], expect.any(Object), expect.any(Function));
+  });
+
+  it('shares only in-flight queries for the same account and discards replies across a switch', async () => {
+    const finishFirst = holdQuery();
+    const first = fetchAgyUsage();
+    const alsoFirst = fetchAgyUsage();
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    selectAccount('second@example.test');
+    reply(successfulQuery(70));
+    expect(await fetchAgyUsage()).toMatchObject({ source: 'agy-cli', email: 'second@example.test' });
+    finishFirst(80);
+    const previous = await first;
+    expect(previous).toMatchObject({ source: 'none' });
+    expect(previous.groups).toBeUndefined();
+    expect(await alsoFirst).toEqual(previous);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('displays the last successful query time on failure and keeps native diagnostics private', async () => {
+    reply(successfulQuery(80));
+    await fetchAgyUsage();
+    clock.mockReturnValue(time + 60_000);
+    reply('', 'private-diagnostic', new Error('private-command-error'));
+    const stale = await fetchAgyUsage();
+    expect(stale).toMatchObject({ queriedAt: '2026-12-05T00:00:00.000Z', error: expect.any(String),
+      groups: { gemini: { fiveHour: { percentage: 80 } } } });
+    for (const report of [formatAgyUsageMarkdown(stale), formatAgyUsageTerminal(stale), JSON.stringify(stale)]) {
+      expect(report).toContain('2026-12-05T00:00:00.000Z');
+      expect(report).not.toMatch(/private-|00:01:00/);
+    }
+    expect(formatAgyUsageMarkdown(stale)).toContain('上次成功查询');
+    expect(formatAgyUsageTerminal(stale)).toContain('上次成功查询');
+  });
+
+  it('honors the rate-limit retry time without retries or cross-account fallbacks', async () => {
+    reply(successfulQuery(80));
+    await fetchAgyUsage();
+    reply('', 'HTTP 429 Too Many Requests\nRetry-After: 90', new Error('query failed'));
+    expect(await fetchAgyUsage()).toMatchObject({ error: expect.stringContaining('限流'), queriedAt: '2026-12-05T00:00:00.000Z' });
+    clock.mockReturnValue(time + 89_000);
+    expect(await fetchAgyUsage()).toMatchObject({ error: expect.stringContaining('限流') });
+    expect(request).toHaveBeenCalledTimes(2);
+
+    selectAccount('second@example.test');
+    reply('', 'Error: Please sign in to view account usage.', new Error('query failed'));
+    const missing = await fetchAgyUsage();
+    expect(missing).toMatchObject({ source: 'none', error: expect.stringContaining('登录') });
+    expect(missing.queriedAt).toBeUndefined();
+
+    selectAccount('first@example.test');
+    expect(await fetchAgyUsage()).toMatchObject({ error: expect.stringContaining('限流'), queriedAt: '2026-12-05T00:00:00.000Z' });
+    expect(request).toHaveBeenCalledTimes(3);
+
+    clock.mockReturnValue(time + 90_000);
+    reply(successfulQuery(70));
+    expect(await fetchAgyUsage()).toMatchObject({ queriedAt: '2026-12-05T00:01:30.000Z' });
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it('labels an account-matched statusLine fallback when AGY has no usage command', async () => {
+    const snapshot = path.join(config, 'statusline-state.json');
+    fs.writeFileSync(snapshot, JSON.stringify({ email: 'first@example.test', quota: { 'gemini-5h': { remaining_fraction: 0.8 } } }));
+    fs.utimesSync(snapshot, (time - 60_000) / 1000, (time - 60_000) / 1000);
+    supportsUsage = false;
+    const stale = await fetchAgyUsage();
+    expect(stale).toMatchObject({ source: 'statusline-hook', statusLineAt: '2026-12-04T23:59:00.000Z',
+      error: expect.stringContaining('不支持') });
+    expect(stale.queriedAt).toBeUndefined();
+    expect(formatAgyUsageMarkdown(stale)).toContain('2026-12-04T23:59:00.000Z');
+
+    selectAccount('second@example.test');
+    expect(await fetchAgyUsage()).toMatchObject({ source: 'none' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
 
 describe('formatCountdown', () => {
   it('formats minutes into hours and minutes', () => {
@@ -39,66 +203,6 @@ describe('getMinutesUntil', () => {
   });
 });
 
-describe('parseLanguageServerUserStatus', () => {
-  it('parses userStatus and clientModelConfigs properly', () => {
-    const mockUserStatus = {
-      name: 'Developer',
-      email: 'dev@example.com',
-      planStatus: {
-        planInfo: {
-          planName: 'Pro',
-          teamsTier: 'TEAMS_TIER_PRO',
-        },
-        availablePromptCredits: 100,
-      },
-      userTier: {
-        name: 'Google AI Pro',
-        availableCredits: [
-          { creditType: 'GOOGLE_ONE_AI', minimumCreditAmountForUsage: '50' },
-        ],
-      },
-      cascadeModelConfigData: {
-        clientModelConfigs: [
-          {
-            label: 'Gemini 3.7 Flash (High)',
-            modelId: 'gemini-3.7-flash-high',
-            quotaInfo: {
-              remainingFraction: 0.85,
-              resetTime: '2026-08-24T20:00:00Z',
-            },
-            isRecommended: true,
-          },
-          {
-            label: 'Claude Sonnet 4.6 (Thinking)',
-            modelId: 'claude-sonnet-4-6',
-            quotaInfo: {
-              remainingFraction: 0.5,
-              resetTime: '2026-08-24T20:00:00Z',
-            },
-          },
-        ],
-      },
-    };
-
-    const status = parseLanguageServerUserStatus(mockUserStatus);
-
-    expect(status.accountName).toBe('Developer');
-    expect(status.email).toBe('dev@example.com');
-    expect(status.planName).toBe('Pro');
-    expect(status.userTierName).toBe('Google AI Pro');
-    expect(status.models).toHaveLength(2);
-
-    expect(status.models[0].label).toBe('Gemini 3.7 Flash (High)');
-    expect(status.models[0].remainingFraction).toBe(0.85);
-    expect(status.models[0].usedPercentage).toBe(15);
-    expect(status.models[0].isRecommended).toBe(true);
-
-    expect(status.models[1].label).toBe('Claude Sonnet 4.6 (Thinking)');
-    expect(status.models[1].remainingFraction).toBe(0.5);
-    expect(status.models[1].usedPercentage).toBe(50);
-  });
-});
-
 describe('formatAgyUsageMarkdown', () => {
   it('formats quota markdown table with details', () => {
     const status: AgyUsageStatus = {
@@ -106,7 +210,7 @@ describe('formatAgyUsageMarkdown', () => {
       email: 'test@example.com',
       planName: 'Google AI Pro',
       userTierName: 'Google AI Pro',
-      source: 'language-server',
+      source: 'statusline-hook',
       models: [
         {
           modelId: 'gemini-3.7-flash-high',
@@ -156,7 +260,7 @@ describe('formatAgyUsageTerminal', () => {
     const status: AgyUsageStatus = {
       email: 'test@example.com',
       planName: 'Pro',
-      source: 'language-server',
+      source: 'statusline-hook',
       models: [
         {
           modelId: 'gemini-3.7-flash-high',
@@ -172,111 +276,6 @@ describe('formatAgyUsageTerminal', () => {
     expect(term).toContain('test@example.com');
     expect(term).toContain('Gemini 3.7 Flash (High)');
     expect(term).toContain('90% remaining');
-  });
-});
-
-describe('fetchAgyUsage', () => {
-  beforeEach(() => {
-    AgyQuotaStore.resetInstance();
-  });
-
-  it('uses statusLine quota when live sources are unavailable', async () => {
-    const store = AgyQuotaStore.getInstance();
-    store.update({
-      quota: {
-        gemini: {
-          '5h': { percentage: 95, resets_in_minutes: 180 },
-          weekly: { percentage: 85 },
-        },
-        claude: {
-          '5h': { percentage: 50, resets_in_minutes: 30 },
-          weekly: { percentage: 65 },
-        },
-      },
-    });
-
-    const status = await fetchAgyUsage({
-      tokenPath: '/non-existent/path',
-      statusLineStatePath: false,
-      execSyncFn: () => { throw new Error('No LS'); },
-    });
-    expect(status.source).toBe('statusline-hook');
-    expect(status.groups?.gemini?.fiveHour?.percentage).toBe(95);
-    expect(status.groups?.claude?.fiveHour?.percentage).toBe(50);
-  });
-
-  it('falls back to error status if no language server or token', async () => {
-    const status = await fetchAgyUsage({
-      tokenPath: '/non-existent/path',
-      statusLineStatePath: false,
-      execSyncFn: () => {
-        throw new Error('No process');
-      },
-    });
-
-    expect(status.source).toBe('none');
-    expect(status.models).toEqual([]);
-  });
-
-  it('does not return cached quota older than 24 hours when offline', async () => {
-    AgyQuotaStore.getInstance().update({
-      quota: { gemini: { '5h': { percentage: 5 } } },
-    }, Date.now() - 25 * 60 * 60 * 1000);
-
-    const status = await fetchAgyUsage({
-      tokenPath: '/non-existent/path',
-      statusLineStatePath: false,
-      execSyncFn: () => { throw new Error('No LS'); },
-    });
-
-    expect(status.source).toBe('none');
-    expect(status.models).toEqual([]);
-  });
-
-  it('prefers CloudCode over fresh local quota and supplements weekly quota', async () => {
-    const store = AgyQuotaStore.getInstance();
-    store.update({
-      email: 'quota@example.com',
-      quota: {
-        gemini: {
-          '5h': { percentage: 5 },
-          weekly: { percentage: 85 },
-        },
-      },
-    });
-
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const os = await import('node:os');
-    const tmpTokenFile = path.join(os.tmpdir(), `test-token-${Date.now()}.json`);
-    fs.writeFileSync(tmpTokenFile, JSON.stringify({ token: { access_token: 'fake-access-token' } }), 'utf8');
-
-    try {
-      // 模拟 CloudCode API 返回实时的 75%
-      const mockExecFileSync = vi.fn().mockReturnValue(JSON.stringify({
-        models: {
-          'gemini-3.7-flash-high': {
-            quotaInfo: { remainingFraction: 0.75, resetTime: new Date(Date.now() + 3600000).toISOString() },
-          },
-        },
-      }));
-      const localProbe = vi.fn(() => { throw new Error('No LS'); });
-
-      const status = await fetchAgyUsage({
-        tokenPath: tmpTokenFile,
-        execFileSyncFn: mockExecFileSync as any,
-        execSyncFn: localProbe,
-        statusLineStatePath: false, // 依赖 store 内存中的状态
-      });
-
-      expect(status.source).toBe('cloudcode-api');
-      expect(status.groups?.gemini?.fiveHour?.percentage).toBe(75);
-      expect(status.groups?.gemini?.weekly?.percentage).toBe(85);
-      expect(status.email).toBe('quota@example.com');
-      expect(localProbe).not.toHaveBeenCalled();
-    } finally {
-      try { fs.unlinkSync(tmpTokenFile); } catch {}
-    }
   });
 });
 
@@ -301,7 +300,7 @@ describe('formatAgyUsageMarkdown with statusLine groups', () => {
 
     const md = formatAgyUsageMarkdown(status);
     expect(md).toContain('### 📊 Antigravity (`agy`) 额度与用量');
-    expect(md).toContain('`statusLine hook` (实时配额通道)');
+    expect(md).toContain('本地 statusLine 快照');
     expect(md).toContain('**Gemini**');
     expect(md).toContain('🟢 **95%**');
     expect(md).toContain('**Claude / GPT**');
@@ -326,7 +325,7 @@ describe('formatAgyUsageTerminal with statusLine groups', () => {
 
     const term = formatAgyUsageTerminal(status);
     expect(term).toContain('Antigravity (agy) Quota & Usage');
-    expect(term).toContain('Source: statusLine hook (live)');
+    expect(term).toContain('Source: statusLine snapshot');
     expect(term).toContain('Gemini');
     expect(term).toContain('95% remaining');
   });

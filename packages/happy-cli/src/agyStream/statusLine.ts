@@ -55,7 +55,9 @@ export interface AgyUsageStatus {
     resetsAt?: number;
     resetsInFormatted?: string;
   };
-  source: 'statusline-hook' | 'language-server' | 'cloudcode-api' | 'none';
+  source: 'statusline-hook' | 'agy-cli' | 'none';
+  queriedAt?: string;
+  statusLineAt?: string;
   error?: string;
 }
 
@@ -652,7 +654,7 @@ export class AgyQuotaStore {
   }
 
   /**
-   * Updates in-memory quota from an AgyUsageStatus (e.g. freshly fetched from CloudCode API or Language Server).
+   * Updates in-memory quota from an AgyUsageStatus.
    * Preserves existing weekly windows or context window info when absent in the incoming status.
    */
   updateFromUsageStatus(status: AgyUsageStatus, now = Date.now()): boolean {

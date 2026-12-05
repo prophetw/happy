@@ -99,6 +99,7 @@ import { PushNotificationClient } from '@/api/pushNotifications';
 import { runStreamJsonAgy } from './runStreamJsonAgy';
 import { AgyTurnCancelledError } from './types';
 import { AgyBackend, type SpawnFn } from './AgyBackend';
+import { fetchAgyUsage } from './usage';
 import * as conversationSummary from './conversationSummary';
 
 describe('AGY session push notifications', () => {
@@ -350,6 +351,23 @@ describe('AGY session push notifications', () => {
     }
     expect(mocks.backend.sendPrompt).not.toHaveBeenCalled();
     expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['cli', 'sdk'] as const)('handles both queued /usage requests without discarding user input in %s mode', async (engine) => {
+    vi.spyOn(mocks.quota, 'hasQuota').mockReturnValue(true);
+    holdPrompt();
+    await start(engine);
+    await send('In progress');
+    await vi.waitFor(() => expect(finishPrompt).toBeDefined());
+    await send('/usage');
+    await send('/review my changes');
+    await send('/usage');
+    finishPrompt!();
+
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed', 'completed', 'completed', 'completed']));
+    expect(fetchAgyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.backend.sendPrompt.mock.calls.map(([, prompt]) => prompt)).toEqual(['In progress', '/review my changes']);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
   });
 
   it('does not announce failed or provider-cancelled turns, and can notify a later successful turn', async () => {

@@ -2,160 +2,35 @@
 
 Feature document for `/usage` slash command and Antigravity (`agy`) quota & rate limit tracking across Happy CLI, daemon, and mobile/web clients.
 
-## 功能目标
+## 查询入口
 
-在 Happy 客户端（iOS / Web / Desktop / Terminal）中支持 `/usage` 特殊指令及 `happy usage` CLI 命令，实时查询并展示当前登录账户的 Antigravity (`agy`) 剩余额度，重点包括：
-1. **解耦双通道架构**：
-   - `stream-json` 通道承载 Agent 对话交互及 `token-count` 用量事件。
-   - `statusLine hook` 通道接收配额与上下文快照；`/usage` 优先查询 CloudCode API，并用本地快照补充每周额度。
-2. **5 小时滚动与每周额度 (5-Hour Rolling & Weekly Quotas)**：
-   - **Gemini 模型池**：5h 剩余百分比与 Weekly 剩余百分比，包含重置倒计时（Reset In）。
-   - **Claude / GPT 模型池**：5h 剩余百分比与 Weekly 剩余百分比，包含重置倒计时。
-3. **账户与套餐信息**：展示账户邮箱、会员等级（如 Google AI Pro / TEAMS_TIER_PRO）、可用额度与积分（Available Credits）。
-4. **零 Token 损耗**：在 Happy CLI 会话层拦截指令，不作为 LLM 提示词输入，不消耗任何模型 Token。
+Happy 在 AGY 的 stream-json 和 SDK 会话中处理 `/usage`，并把 Markdown 报表发回当前会话。两种模式都查询本机 AGY CLI 登录的账号。独立命令 `happy usage [--markdown | --json]` 使用同一采集入口。Legacy 模式沿用原有输入路径。
 
-## 核心入口
-
-| 组件 | 文件 | 角色 |
+| 组件 | 文件 | 用途 |
 |---|---|---|
-| 指令解析 | `packages/happy-cli/src/parsers/specialCommands.ts` | 解析 `/usage` 指令并标记为特殊系统命令类型 |
-| StatusLine 解析与配额存储 | `packages/happy-cli/src/agyStream/statusLine.ts` | 解析 `statusLine.quota` JSON（Gemini/Claude 5h & Weekly），维护实时 `AgyQuotaStore` |
-| 额度采集与格式化 | `packages/happy-cli/src/agyStream/usage.ts` | 按 CloudCode API → Language Server → 本地缓存的顺序查询并格式化输出 |
-| 用量协议桥接 | `packages/happy-cli/src/agyStream/usageBridge.ts` | 将 token / 上下文转换为会话用量信封，将配额转换为 `agentState.usageLimits` |
-| 运行时拦截与响应 | `packages/happy-cli/src/agyStream/runStreamJsonAgy.ts` | 在会话层拦截 `/usage` 指令，调用采集模块并直接向客户端下发模型输出与状态信封 |
-| CLI 独立命令 | `packages/happy-cli/src/index.ts` | 提供 `happy usage [--markdown | --json]` 终端直接查询能力 |
-| 客户端自动补全 | `packages/happy-app/sources/sync/suggestionCommands.ts` | 将 `usage` 纳入全端 Slash Command 补全与提示列表中 |
+| 指令解析 | `packages/happy-cli/src/parsers/specialCommands.ts` | 识别 `/usage` |
+| 会话运行 | `packages/happy-cli/src/agyStream/runStreamJsonAgy.ts` | 单独排队执行查询并回传结果 |
+| 额度采集 | `packages/happy-cli/src/agyStream/usage.ts` | 调用原生额度命令、隔离账号回退和整理报表 |
+| 快照与用量 | `packages/happy-cli/src/agyStream/statusLine.ts`、`usageBridge.ts` | 解析额度和上下文、同步会话状态 |
 
-## 架构关系与数据流
+## 查询与回退
 
-```
-Agy 常驻进程
-    │
-    ├── [1] stream-json (Stdout)
-    │     └── 正常 Agent 对话 (Init / Step Updates / Tool Calls / Thinking / Result)
-    │
-    └── [2] statusLine hook (Stdin/IPC)
-          │
-          └── quota JSON
-                ├── Gemini
-                │    ├── 5h % (Remaining & Reset In)
-                │    └── Weekly % (Remaining & Reset In)
-                │
-                └── Claude / GPT
-                     ├── 5h % (Remaining & Reset In)
-                     └── Weekly % (Remaining & Reset In)
-                          │
-                          ▼
-                  AgyQuotaStore (实时单例缓存)
-                          │
-Happy App / CLI ◄─────────┴── [3] /usage 指令拦截或 Happy usage
-```
+- 每次手动执行时核验 AGY 支持 JSON 额度命令，然后运行 `agy usage --json`。命令返回 Gemini 和 Claude/GPT 额度池的 5 小时与每周窗口。查询由 AGY 自身认证和执行，无需发起模型回合。
+- 同一 Happy 进程内，能识别账号时可以共享该账号正在进行的查询。切换账号时丢弃此前仍在途的结果。新的一次查询会重新调用 AGY。收到限流信号后按 AGY 提供的重试时间等待，缺少重试提示时等待 60 秒，由用户下次查询触发。
+- 查询成功后，`queriedAt` 记录 Happy 收到结果的 UTC 时间。AGY 1.5.25 的 `usage` 命令未提供上游快照采样时间或强制刷新选项。报表的查询时间表示读取时间，额度新鲜度由 AGY 和上游决定。
+- 查询失败或当前版本缺少命令时，报表显示原因和该账号的上次成功查询时间。回退可以使用同账号 24 小时内的成功结果，或文件中带有匹配账号的 statusLine 快照。`statusLineAt` 记录本地文件修改时间。缺少可确认的身份时，报表只使用此次 AGY 命令返回的数据。
 
-### 配额优先级解析链
+## 会话状态同步
 
-1. **P0 (Primary)**：Google Cloud Code API (`fetchAvailableModels`，`source: 'cloudcode-api'`)
-2. **P1 (Fallback 1)**：本地 Language Server RPC (`GetUserStatus`，`source: 'language-server'`)
-3. **P2 (Fallback 2)**：`AgyQuotaStore.toUsageStatus()`，使用不超过 24 小时的内存 / 磁盘快照（`source: 'statusline-hook'`）；更旧的数据返回不可用。
+`token-count` 事件仍由 `usageBridge.ts` 转成携带 `usage` 的空 service 信封。会话启动时订阅 `AgyQuotaStore`，每 2 秒检查启动时已存在的 statusLine 文件，并在回合结束后读取文件。常规读取接受 5 分钟内的快照，退出时取消订阅和文件监听。会话额度缺失时，既有的兜底查询使用相同 AGY 命令。
 
-API 或 Language Server 返回 5 小时额度后，会补充本地快照中的每周额度。快照解析优先使用绝对重置时间重新计算倒计时，避免沿用保存时的旧倒计时。
+上下文快照需携带与当前会话匹配的 `conversation_id` 或 `session_id`。`/clear` 重置会话后，旧会话 ID 失效。5 小时与每周额度经 `usageBridge.ts` 写入 `agentState.usageLimits`。
 
-### 会话中的用量与额度同步
+## 定向验证
 
-- `token-count` 事件经 `usageBridge.ts` 转换为携带 `usage` 的空 service 信封，不创建聊天气泡。
-- 会话启动时订阅 `AgyQuotaStore`，每 2 秒检查启动时已存在的 statusline 文件，并在回合结束后重新读取快照；退出时取消订阅和文件监听。常规文件读取只接受 5 分钟内的快照。
-- 上下文快照必须携带与当前会话匹配的 `conversation_id` 或 `session_id`；匿名快照及其他会话的快照不写入当前上下文用量。`/clear` 后不再使用恢复前的会话 ID。
-- 5 小时 / 每周额度写入 `agentState.usageLimits`。Gemini 使用 Gemini 额度池，Claude / GPT / OSS 使用 Claude/GPT 额度池。
-
-## 关键数据结构
-
-```typescript
-export interface AgyQuotaWindow {
-  percentage?: number;         // 0 ~ 100
-  remainingFraction?: number;  // 0.0 ~ 1.0
-  usedPercentage?: number;     // 0 ~ 100
-  resetTime?: string;          // ISO 时间戳
-  resetInSeconds?: number;
-  resetsInMinutes?: number;
-  resetsInFormatted?: string;  // 人类可读倒计时，如 "3h 45m"
-}
-
-export interface AgyQuotaGroup {
-  name: string;
-  fiveHour?: AgyQuotaWindow;
-  weekly?: AgyQuotaWindow;
-}
-
-export interface AgyStatusLineQuota {
-  gemini?: AgyQuotaGroup;
-  claude?: AgyQuotaGroup;
-  models?: ModelQuotaInfo[];
-  raw?: Record<string, unknown>;
-  updatedAt: number;
-}
-
-export interface AgyUsageStatus {
-  accountName?: string;
-  email?: string;
-  planName?: string;
-  teamsTier?: string;
-  userTierName?: string;
-  availableCredits?: Array<{ creditType: string; minimumCreditAmountForUsage?: string }>;
-  availablePromptCredits?: number;
-  availableFlowCredits?: number;
-  models: ModelQuotaInfo[];
-  groups?: Record<string, AgyQuotaGroup>;
-  statusLineQuota?: AgyStatusLineQuota;
-  fiveHourWindow?: {
-    usedPercentage?: number;
-    remainingPercentage?: number;
-    resetsAt?: number;
-    resetsInFormatted?: string;
-  };
-  sevenDayWindow?: {
-    usedPercentage?: number;
-    remainingPercentage?: number;
-    resetsAt?: number;
-    resetsInFormatted?: string;
-  };
-  source: 'statusline-hook' | 'language-server' | 'cloudcode-api' | 'none';
-  error?: string;
-}
-```
-
-## 外部依赖与 API
-
-- **Agy statusLine hook Payload**：
-  - 由 Agy 常驻进程在状态变更时下发，包含 `quota.gemini` 与 `quota.claude`（5h % 与 Weekly %）。
-- **本地 Language Server RPC (Fallback)**：
-  - URL: `http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus`
-  - Headers: `X-Codeium-Csrf-Token: <csrf_token>`, `Content-Type: application/json`
-  - Body: `{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}`
-- **Google Cloud Code API (Primary)**：
-  - URL: `https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
-  - Headers: `Authorization: Bearer <access_token>`, `Content-Type: application/json`
-
-## 异常路径
-
-1. **Agy 进程未就绪且无其它数据源**：
-   - `fetchAgyUsage` 返回 `source: 'none'`，格式化输出提示用户检查 Antigravity 登录状态，会话保持稳定不崩溃。
-2. **API 限流 (HTTP 429)**：
-   - 捕获错误并平滑降级，提示限流并显示已知重置建议。
-3. **指令在离线或本地模式执行**：
-   - TTY 终端模式下直接通过终端彩色视图呈现，同时向远端协议发送 Markdown 渲染块。
-
-## 测试验证方式
-
-1. **单元测试**：
-   - `packages/happy-cli/src/agyStream/statusLine.test.ts`：验证 `statusLine.quota` 解析、Gemini/Claude 分组与 `AgyQuotaStore` 状态机。
-   - `packages/happy-cli/src/agyStream/usage.test.ts`：验证 API 优先、每周额度补充、离线缓存过期，以及 Markdown 与 Terminal 输出。
-   - `packages/happy-cli/src/agyStream/usageBridge.test.ts`：验证用量信封、会话隔离及不同模型的额度池选择。
-   - `packages/happy-cli/src/parsers/specialCommands.test.ts`：验证 `/usage` 特殊指令精准解析。
-2. **全量回归测试**：
-   - `pnpm --filter happy test src/agy`
-3. **CLI 实时验证**：
-   - `happy usage`
-   - `happy usage --markdown`
-   - `happy usage --json`
+- `usage.test.ts` 用隔离账号、可控时间和命令计数验证连续查询、同账号并发、切换账号、失败回退、限流和旧版兼容。
+- `runStreamJsonAgy.test.ts` 验证会话的 `/usage` 路由及指令排队行为。
+- `statusLine.test.ts` 和 `usageBridge.test.ts` 验证快照解析和会话状态同步。
 
 ## 变更记录
 

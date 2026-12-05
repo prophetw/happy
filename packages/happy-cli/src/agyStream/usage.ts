@@ -1,484 +1,195 @@
-/**
- * Antigravity (agy) Usage and Quota Fetcher
- *
- * Queries quota and rate limits for Antigravity (agy):
- * 1. Primary: Google Cloud Code API (fetchAvailableModels)
- * 2. Fallback: Local Antigravity Language Server (GetUserStatus)
- * 3. Offline fallback: statusLine quota cached for at most 24 hours
- *
- * Surfaces 5-hour rolling window quota, weekly quota/tier, per-model remaining fractions,
- * and reset countdowns.
- */
-
-import { execSync, execFileSync } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import os from 'node:os';
+import path from 'node:path';
 import chalk from 'chalk';
-import {
-  AgyQuotaStore,
-  formatCountdown,
-  getMinutesUntil,
-  type AgyStatusLineQuota,
-  type AgyQuotaGroup,
-  type AgyQuotaWindow,
-  type ModelQuotaInfo,
-  type AgyUsageStatus,
-} from './statusLine';
+import { resolveAgyBin } from './constants';
+import { AgyQuotaStore, parseStatusLineQuota, type AgyQuotaWindow, type AgyUsageStatus, type ModelQuotaInfo } from './statusLine';
 
-export {
-  formatCountdown,
-  getMinutesUntil,
-  type ModelQuotaInfo,
-  type AgyUsageStatus,
-  type AgyQuotaGroup,
-  type AgyQuotaWindow,
-  type AgyStatusLineQuota,
-};
+export type { AgyUsageStatus } from './statusLine';
 
-export interface FetchAgyUsageOptions {
-  tokenPath?: string;
-  timeoutMs?: number;
-  log?: (msg: string) => void;
-  execSyncFn?: typeof execSync;
-  execFileSyncFn?: typeof execFileSync;
-  statusLineStatePath?: string | false;
+const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_RATE_LIMIT_DELAY_MS = 60_000;
+
+interface UsageQueries {
+  scope: string;
+  inFlight?: Promise<AgyUsageStatus>;
+  lastSuccess?: AgyUsageStatus;
+  retryAt?: number;
 }
 
-/**
- * Extract OAuth access token from local Antigravity credentials file.
- */
-export function getStoredAgyOAuthToken(customPath?: string): string | null {
-  const tokenPaths = customPath !== undefined
-    ? (customPath ? [customPath] : [])
-    : [
-        path.join(os.homedir(), '.gemini/antigravity-cli/antigravity-oauth-token'),
-        path.join(os.homedir(), '.config/gemini/antigravity-oauth-token'),
-      ];
+const queriesByScope = new Map<string, UsageQueries>();
+let activeQueries: UsageQueries | undefined;
 
-  for (const tokenPath of tokenPaths) {
-    if (fs.existsSync(tokenPath)) {
-      try {
-        const raw = fs.readFileSync(tokenPath, 'utf8').trim();
-        if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (typeof parsed === 'string') return parsed;
-        if (parsed.token?.access_token) return parsed.token.access_token;
-        if (parsed.access_token) return parsed.access_token;
-        if (parsed.token && typeof parsed.token === 'string') return parsed.token;
-      } catch {
-        // Ignore read/parse error
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Discover running Language Server processes, parse listening port & CSRF token,
- * and fetch GetUserStatus.
- */
-export function fetchFromLanguageServer(
-  opts: FetchAgyUsageOptions = {},
-): AgyUsageStatus | null {
-  const log = opts.log ?? (() => {});
-  const execSyncFn = opts.execSyncFn ?? execSync;
-  const execFileSyncFn = opts.execFileSyncFn ?? execFileSync;
-  const timeoutMs = opts.timeoutMs ?? 3000;
-
+function readAccountEmail(home: string): string | undefined {
   try {
-    let psOutput = '';
-    try {
-      psOutput = execSyncFn('ps aux', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch {
-      return null;
-    }
-
-    const lines = psOutput
-      .split('\n')
-      .filter((l) => l.includes('language_server') && l.includes('csrf_token'));
-
-    for (const line of lines) {
-      const pidMatch = line.trim().match(/^\S+\s+(\d+)/);
-      const csrfMatch = line.match(/--csrf_token\s+([^\s]+)/);
-      if (!pidMatch || !csrfMatch) continue;
-
-      const pid = pidMatch[1];
-      const csrfToken = csrfMatch[1];
-
-      // Find listening TCP ports for this PID
-      let portMatches: string[] = [];
-      try {
-        const lsofOutput = execSyncFn(`lsof -Pan -p ${pid} -i -sTCP:LISTEN`, {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-        portMatches = [...lsofOutput.matchAll(/:(\d+)\s+\(LISTEN\)/g)].map((m) => m[1]);
-      } catch {
-        // If lsof fails, try extracting --extension_server_port from command line
-        const extPortMatch = line.match(/--extension_server_port\s+(\d+)/);
-        if (extPortMatch) {
-          portMatches = [extPortMatch[1]];
-        }
-      }
-
-      for (const port of portMatches) {
-        try {
-          const res = execFileSyncFn(
-            'curl',
-            [
-              '-s',
-              '--max-time',
-              String(Math.max(1, Math.round(timeoutMs / 1000))),
-              '-X',
-              'POST',
-              `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetUserStatus`,
-              '-H',
-              'Content-Type: application/json',
-              '-H',
-              `X-Codeium-Csrf-Token: ${csrfToken}`,
-              '-d',
-              JSON.stringify({
-                metadata: {
-                  ideName: 'antigravity',
-                  extensionName: 'antigravity',
-                  locale: 'en',
-                },
-              }),
-            ],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-          );
-
-          if (!res || !res.trim().startsWith('{')) continue;
-          const json = JSON.parse(res);
-          if (json?.userStatus) {
-            log(`Successfully fetched user status from language server on port ${port}`);
-            return parseLanguageServerUserStatus(json.userStatus);
-          }
-        } catch {
-          // Continue trying next port
-        }
-      }
-    }
-  } catch (error) {
-    log(`Language server lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    // AGY handles authentication. The saved account label only binds local fallbacks
+    // and in-flight requests to the selected account.
+    const file = path.join(home, '.gemini/antigravity-cli/antigravity-oauth-token');
+    const { id_token_email: email } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return typeof email === 'string' ? email.trim().toLowerCase() || undefined : undefined;
+  } catch {
+    return undefined;
   }
-
-  return null;
 }
 
-/**
- * Parse GetUserStatus userStatus object into AgyUsageStatus.
- */
-export function parseLanguageServerUserStatus(userStatus: any): AgyUsageStatus {
-  const accountName = userStatus.name;
-  const email = userStatus.email;
-  const planName = userStatus.planStatus?.planInfo?.planName || userStatus.userTier?.name || 'Standard';
-  const teamsTier = userStatus.planStatus?.planInfo?.teamsTier;
-  const userTierName = userStatus.userTier?.name;
-  const availableCredits = userStatus.userTier?.availableCredits;
-  const availablePromptCredits = userStatus.planStatus?.availablePromptCredits;
-  const availableFlowCredits = userStatus.planStatus?.availableFlowCredits;
-
-  const rawConfigs =
-    userStatus.cascadeModelConfigData?.clientModelConfigs ||
-    userStatus.clientModelConfigs ||
-    [];
-
-  const models: ModelQuotaInfo[] = [];
-  const now = Date.now();
-
-  for (const m of rawConfigs) {
-    if (!m) continue;
-    const modelId = m.modelId || m.label;
-    const label = m.label || m.modelId || 'Unknown Model';
-    const remainingFraction = m.quotaInfo?.remainingFraction;
-    const resetTime = m.quotaInfo?.resetTime;
-    const minutes = getMinutesUntil(resetTime, now);
-
-    models.push({
-      modelId,
-      label,
-      remainingFraction,
-      usedPercentage:
-        typeof remainingFraction === 'number'
-          ? Math.max(0, Math.min(100, Math.round((1 - remainingFraction) * 100)))
-          : undefined,
-      resetTime,
-      resetsInMinutes: minutes,
-      resetsInFormatted: minutes !== undefined ? formatCountdown(minutes) : undefined,
-      isRecommended: m.isRecommended,
-    });
-  }
-
-  const groups: Record<string, AgyQuotaGroup> = {};
-
-  const mainGemini =
-    models.find((m) => m.label.toLowerCase().includes('gemini') && m.label.toLowerCase().includes('high')) ||
-    models.find((m) => m.label.toLowerCase().includes('gemini'));
-  if (mainGemini) {
-    groups.gemini = {
-      name: 'Gemini',
-      fiveHour: {
-        remainingFraction: mainGemini.remainingFraction,
-        percentage:
-          typeof mainGemini.remainingFraction === 'number'
-            ? Math.round(mainGemini.remainingFraction * 100)
-            : undefined,
-        usedPercentage: mainGemini.usedPercentage,
-        resetTime: mainGemini.resetTime,
-        resetsInMinutes: mainGemini.resetsInMinutes,
-        resetsInFormatted: mainGemini.resetsInFormatted,
-      },
-    };
-  }
-
-  const mainClaude = models.find(
-    (m) =>
-      m.label.toLowerCase().includes('claude') ||
-      m.label.toLowerCase().includes('sonnet') ||
-      m.label.toLowerCase().includes('opus') ||
-      m.label.toLowerCase().includes('gpt'),
-  );
-  if (mainClaude) {
-    groups.claude = {
-      name: 'Claude / GPT (3P)',
-      fiveHour: {
-        remainingFraction: mainClaude.remainingFraction,
-        percentage:
-          typeof mainClaude.remainingFraction === 'number'
-            ? Math.round(mainClaude.remainingFraction * 100)
-            : undefined,
-        usedPercentage: mainClaude.usedPercentage,
-        resetTime: mainClaude.resetTime,
-        resetsInMinutes: mainClaude.resetsInMinutes,
-        resetsInFormatted: mainClaude.resetsInFormatted,
-      },
-    };
-  }
-
-  return {
-    accountName,
-    email,
-    planName,
-    teamsTier,
-    userTierName,
-    availableCredits,
-    availablePromptCredits,
-    availableFlowCredits,
-    models,
-    groups: Object.keys(groups).length > 0 ? groups : undefined,
-    source: 'language-server',
+interface NativeUsage {
+  status?: unknown;
+  command?: {
+    name?: unknown;
+    data?: { groups?: { buckets?: { id: string; remaining_fraction: number; reset_time?: string }[] }[] };
   };
 }
 
-/**
- * Fetch available models & quota from cloudcode-pa.googleapis.com.
- */
-export function fetchFromCloudCodeApi(
-  accessToken: string,
-  opts: FetchAgyUsageOptions = {},
-): AgyUsageStatus | null {
-  const log = opts.log ?? (() => {});
-  const execFileSyncFn = opts.execFileSyncFn ?? execFileSync;
-  const timeoutMs = opts.timeoutMs ?? 5000;
+function getQuotaGroups(payload?: NativeUsage) {
+  if (payload?.status !== 'SUCCESS' || payload.command?.name !== 'usage') return undefined;
 
-  try {
-    const raw = execFileSyncFn(
-      'curl',
-      [
-        '-s',
-        '--max-time',
-        String(Math.max(1, Math.round(timeoutMs / 1000))),
-        '-X',
-        'POST',
-        'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
-        '-H',
-        `Authorization: Bearer ${accessToken}`,
-        '-H',
-        'Content-Type: application/json',
-        '-H',
-        'User-Agent: AntigravityCLI/1.0',
-        '-d',
-        '{}',
-      ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    );
-
-    if (!raw || !raw.trim().startsWith('{')) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed.error) {
-      log(`CloudCode API returned error: ${JSON.stringify(parsed.error)}`);
-      return null;
-    }
-
-    const models: ModelQuotaInfo[] = [];
-    const now = Date.now();
-
-    if (parsed.models && typeof parsed.models === 'object') {
-      for (const [modelId, details] of Object.entries(parsed.models as Record<string, any>)) {
-        const remainingFraction = details.quotaInfo?.remainingFraction;
-        const resetTime = details.quotaInfo?.resetTime;
-        const minutes = getMinutesUntil(resetTime, now);
-
-        models.push({
-          modelId,
-          label: modelId,
-          remainingFraction,
-          usedPercentage:
-            typeof remainingFraction === 'number'
-              ? Math.max(0, Math.min(100, Math.round((1 - remainingFraction) * 100)))
-              : undefined,
-          resetTime,
-          resetsInMinutes: minutes,
-          resetsInFormatted: minutes !== undefined ? formatCountdown(minutes) : undefined,
-          maxTokens: details.maxTokens,
-          isRecommended: details.recommended,
-        });
-      }
-    }
-
-    const groups: Record<string, AgyQuotaGroup> = {};
-
-    const mainGemini =
-      models.find((m) => m.label.toLowerCase().includes('gemini') && m.label.toLowerCase().includes('high')) ||
-      models.find((m) => m.label.toLowerCase().includes('gemini') && typeof m.remainingFraction === 'number') ||
-      models.find((m) => m.label.toLowerCase().includes('gemini'));
-
-    if (mainGemini) {
-      groups.gemini = {
-        name: 'Gemini',
-        fiveHour: {
-          remainingFraction: mainGemini.remainingFraction,
-          percentage:
-            typeof mainGemini.remainingFraction === 'number'
-              ? Math.round(mainGemini.remainingFraction * 100)
-              : undefined,
-          usedPercentage: mainGemini.usedPercentage,
-          resetTime: mainGemini.resetTime,
-          resetsInMinutes: mainGemini.resetsInMinutes,
-          resetsInFormatted: mainGemini.resetsInFormatted,
-        },
-      };
-    }
-
-    const mainClaude =
-      models.find(
-        (m) =>
-          (m.label.toLowerCase().includes('claude') ||
-            m.label.toLowerCase().includes('sonnet') ||
-            m.label.toLowerCase().includes('opus') ||
-            m.label.toLowerCase().includes('gpt')) &&
-          typeof m.remainingFraction === 'number',
-      ) ||
-      models.find(
-        (m) =>
-          m.label.toLowerCase().includes('claude') ||
-          m.label.toLowerCase().includes('sonnet') ||
-          m.label.toLowerCase().includes('opus') ||
-          m.label.toLowerCase().includes('gpt'),
-      );
-
-    if (mainClaude) {
-      groups.claude = {
-        name: 'Claude / GPT (3P)',
-        fiveHour: {
-          remainingFraction: mainClaude.remainingFraction,
-          percentage:
-            typeof mainClaude.remainingFraction === 'number'
-              ? Math.round(mainClaude.remainingFraction * 100)
-              : undefined,
-          usedPercentage: mainClaude.usedPercentage,
-          resetTime: mainClaude.resetTime,
-          resetsInMinutes: mainClaude.resetsInMinutes,
-          resetsInFormatted: mainClaude.resetsInFormatted,
-        },
-      };
-    }
-
-    return {
-      planName: 'Google AI Pro',
-      models,
-      groups: Object.keys(groups).length > 0 ? groups : undefined,
-      source: 'cloudcode-api',
-    };
-  } catch (error) {
-    log(`CloudCode API request failed: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
+  const raw = payload.command.data?.groups;
+  const buckets = Array.isArray(raw) ? raw.flatMap((group) => Array.isArray(group?.buckets) ? group.buckets : []) : [];
+  // The native command uses the same bucket IDs as the statusLine hook.
+  const windows = Object.fromEntries(buckets
+    .filter((bucket) => typeof bucket?.id === 'string' && Number.isFinite(bucket.remaining_fraction)
+      && bucket.remaining_fraction >= 0 && bucket.remaining_fraction <= 1)
+    .map((bucket) => [bucket.id, {
+      remaining_fraction: bucket.remaining_fraction,
+      reset_time: typeof bucket.reset_time === 'string' && Date.parse(bucket.reset_time) > 0 ? bucket.reset_time : undefined,
+    }]));
+  const quota = parseStatusLineQuota(windows);
+  return quota ? quotaGroups(quota) : undefined;
 }
 
-/**
- * Fetch Antigravity (agy) quota and usage status.
- *
- * Priorities:
- * 1. Primary (P0): Direct Google Cloud Code API (live remote truth on 5h rolling model quotas)
- * 2. Next (P1): Local Language Server RPC (GetUserStatus)
- * 3. Fallback (P2): Stored in-memory / on-disk statusLine quota store
- */
-export async function fetchAgyUsage(opts: FetchAgyUsageOptions = {}): Promise<AgyUsageStatus> {
-  const log = opts.log ?? (() => {});
-  const loadFromDisk = opts.statusLineStatePath !== false;
-
-  // 0. 读取本地 statusLine 状态（用于补充 Weekly 窗口与账户等字段）
-  if (typeof opts.statusLineStatePath === 'string') {
-    AgyQuotaStore.getInstance().loadFromFile(opts.statusLineStatePath, Date.now(), 24 * 3600 * 1000);
-  }
-  const statusLineData = AgyQuotaStore.getInstance().getQuota(loadFromDisk, 24 * 3600 * 1000);
-
-  // 1. 首选 (P0): 通过 stored token 直连 Google 官方 CloudCode API（秒级真实扣减与权威实时限流）
-  const token = getStoredAgyOAuthToken(opts.tokenPath);
-  if (token) {
-    const apiStatus = fetchFromCloudCodeApi(token, opts);
-    if (apiStatus && apiStatus.models.length > 0) {
-      log('Successfully fetched live quota from Google CloudCode API');
-      // 融合本地 statusLine 中的 Weekly 配额及账户信息
-      if (statusLineData) {
-        if (apiStatus.groups?.gemini && statusLineData.gemini?.weekly) {
-          apiStatus.groups.gemini.weekly = statusLineData.gemini.weekly;
-        }
-        if (apiStatus.groups?.claude && statusLineData.claude?.weekly) {
-          apiStatus.groups.claude.weekly = statusLineData.claude.weekly;
-        }
-        apiStatus.email = apiStatus.email || statusLineData.email;
-        apiStatus.planName = apiStatus.planName || statusLineData.planTier;
-        apiStatus.userTierName = apiStatus.userTierName || statusLineData.planTier;
-      }
-      return apiStatus;
-    }
-  }
-
-  // 2. 次选 (P1): 探测本地 Language Server
-  const lsStatus = fetchFromLanguageServer(opts);
-  if (lsStatus && lsStatus.models.length > 0) {
-    log('Successfully fetched live quota from Language Server');
-    if (statusLineData) {
-      if (lsStatus.groups?.gemini && statusLineData.gemini?.weekly) {
-        lsStatus.groups.gemini.weekly = statusLineData.gemini.weekly;
-      }
-      if (lsStatus.groups?.claude && statusLineData.claude?.weekly) {
-        lsStatus.groups.claude.weekly = statusLineData.claude.weekly;
-      }
-    }
-    return lsStatus;
-  }
-
-  // 3. 降级 (P2): 本地 statusLine 缓存（当离线或无 Token 时兜底）
-  const liveStatus = AgyQuotaStore.getInstance().toUsageStatus(loadFromDisk, 24 * 3600 * 1000);
-  if (
-    liveStatus &&
-    (liveStatus.models.length > 0 || (liveStatus.groups && Object.keys(liveStatus.groups).length > 0))
-  ) {
-    log('Retrieved agy usage from fallback statusLine store');
-    return liveStatus;
-  }
-
-  log('Could not retrieve agy usage from CloudCode API, language server, or statusLine');
+function quotaGroups(quota: NonNullable<ReturnType<typeof parseStatusLineQuota>>) {
   return {
-    source: 'none',
-    models: [],
-    error: 'Antigravity language server is not running and no active OAuth token or statusLine quota was found.',
+    ...(quota.gemini && { gemini: quota.gemini }),
+    ...(quota.claude && { claude: quota.claude }),
   };
+}
+
+function rateLimitDelay(diagnostic: string): number | undefined {
+  if (!/\b429\b|resource.exhausted|too many requests|rate.limit/i.test(diagnostic)) return undefined;
+
+  const retryAfter = diagnostic.match(/retry-after\s*:\s*([^\r\n]+)/i)?.[1].trim();
+  if (retryAfter && /^\d{1,12}$/.test(retryAfter)) return Number(retryAfter) * 1_000;
+  if (retryAfter && Number.isFinite(Date.parse(retryAfter))) return Math.max(0, Date.parse(retryAfter) - Date.now());
+  const retryDelay = diagnostic.match(/"retryDelay"\s*:\s*"(\d{1,12}(?:\.\d+)?)s"/)?.[1];
+  return retryDelay ? Number(retryDelay) * 1_000 : DEFAULT_RATE_LIMIT_DELAY_MS;
+}
+
+function usageError(diagnostic: string, error: ExecFileException | null): string {
+  if (/please sign in|not logged in|unauthenticated/i.test(diagnostic)) return 'AGY 需要登录后才能查询额度。';
+  if (error?.code === 'ENOENT') return '找不到 AGY CLI，无法查询额度。';
+  if (error?.killed) return 'AGY 额度查询超时。';
+  return error ? 'AGY 额度查询失败。' : 'AGY 返回的响应缺少可识别的额度数据。';
+}
+
+function useLastKnownQuota(state: UsageQueries, email: string | undefined, error: string): AgyUsageStatus {
+  const queriedAt = state.lastSuccess?.queriedAt;
+  if (state.lastSuccess && queriedAt && Date.now() - Date.parse(queriedAt) < MAX_SNAPSHOT_AGE_MS) {
+    return { ...state.lastSuccess, error };
+  }
+
+  if (email) {
+    // Read a single snapshot independently of the session's merged statusLine state.
+    const store = new AgyQuotaStore();
+    if (store.loadFromFile(undefined, Date.now(), MAX_SNAPSHOT_AGE_MS)) {
+      const quota = store.getQuota(false);
+      if (quota && typeof quota.email === 'string' && quota.email.trim().toLowerCase() === email) {
+        const groups = quotaGroups(quota);
+        if (Object.keys(groups).length || quota.models?.length) {
+          return {
+            source: 'statusline-hook', statusLineAt: new Date(quota.updatedAt).toISOString(),
+            email, userTierName: quota.planTier, groups, models: quota.models ?? [], queriedAt, error,
+          };
+        }
+      }
+    }
+  }
+
+  return { source: 'none', models: [], queriedAt, error };
+}
+
+function rateLimitMessage(retryAt: number): string {
+  return `AGY 额度查询受到限流，可于 ${new Date(retryAt).toISOString()} 后重试。`;
+}
+
+function runAgyUsageCommand(bin: string, flag: '--help' | '--json') {
+  return new Promise<{ error: ExecFileException | null; stdout: string; stderr: string }>((resolve) => {
+    execFile(bin, ['usage', flag], { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  });
+}
+
+export async function fetchAgyUsage({ log }: { log?: (msg: string) => void } = {}): Promise<AgyUsageStatus> {
+  const bin = resolveAgyBin();
+  const home = os.homedir();
+  const email = readAccountEmail(home);
+  const scope = JSON.stringify([bin, home, email]);
+  if (activeQueries?.scope !== scope) {
+    const previous = queriesByScope.get(scope);
+    // Keep the account's last completed query and retry window. Any in-flight
+    // query from an earlier account selection may have used a different login.
+    activeQueries = { scope, lastSuccess: previous?.lastSuccess, retryAt: previous?.retryAt };
+    queriesByScope.set(scope, activeQueries);
+  }
+  const state = activeQueries;
+
+  if (email && state.inFlight) return state.inFlight;
+  if (state.retryAt !== undefined && Date.now() < state.retryAt) {
+    return useLastKnownQuota(state, email, rateLimitMessage(state.retryAt));
+  }
+
+  const accountChanged = () => activeQueries !== state || readAccountEmail(home) !== email;
+  const switchedAccount: AgyUsageStatus = { source: 'none', models: [], error: '查询期间 AGY 账号发生变化，请重新查询。' };
+  const query = (async (): Promise<AgyUsageStatus> => {
+    // Older versions can treat a bare positional argument as a prompt.
+    const help = await runAgyUsageCommand(bin, '--help');
+    if (accountChanged()) return switchedAccount;
+    if (help.error?.code === 'ENOENT' || help.error?.killed) {
+      return useLastKnownQuota(state, email, usageError(help.stderr, help.error));
+    }
+    if (help.error || !/^Usage:\s+agy usage\b/m.test(help.stdout) || !/^\s+--json\b/m.test(help.stdout)) {
+      return useLastKnownQuota(state, email, '当前 AGY CLI 版本不支持 agy usage --json，无法主动刷新额度。');
+    }
+
+    const { error, stdout, stderr } = await runAgyUsageCommand(bin, '--json');
+    if (accountChanged()) return switchedAccount;
+
+    let payload: NativeUsage | undefined;
+    try { payload = JSON.parse(stdout); } catch { /* The CLI can report errors as plain text. */ }
+    const groups = !error ? getQuotaGroups(payload) : undefined;
+    const diagnostic = groups && Object.keys(groups).length ? stderr : `${stderr}\n${stdout}`;
+    const retryDelay = rateLimitDelay(diagnostic);
+    if (retryDelay !== undefined) {
+      state.retryAt = Date.now() + retryDelay;
+      return useLastKnownQuota(state, email, rateLimitMessage(state.retryAt));
+    }
+    if (!groups || Object.keys(groups).length === 0) {
+      const reason = usageError(diagnostic, error);
+      log?.(reason);
+      return useLastKnownQuota(state, email, reason);
+    }
+
+    const status: AgyUsageStatus = { source: 'agy-cli', models: [], groups, email, queriedAt: new Date(Date.now()).toISOString() };
+    if (email) state.lastSuccess = status;
+    return status;
+  })().finally(() => {
+    if (email) state.inFlight = undefined;
+  });
+  if (email) state.inFlight = query;
+  return query;
+}
+
+function queryDetails(status: AgyUsageStatus): string[] {
+  const details: string[] = [];
+  if (status.error) {
+    details.push(`刷新失败 · ${status.error}`);
+    details.push(`上次成功查询 · ${status.queriedAt ?? '无记录'}`);
+  } else if (status.queriedAt) {
+    details.push(`查询时间 · ${status.queriedAt}`);
+    details.push('AGY CLI 未提供上游快照时间或强制刷新选项。');
+  }
+  if (status.statusLineAt) details.push(`本地 statusLine 快照时间 · ${status.statusLineAt}`);
+  return details;
 }
 
 /**
@@ -489,7 +200,7 @@ export function formatAgyUsageMarkdown(status: AgyUsageStatus): string {
   const hasGroups = status.groups && Object.keys(status.groups).length > 0;
 
   if (status.source === 'none' || (!hasModels && !hasGroups)) {
-    return `### ⚠️ Antigravity (agy) Quota Unavailable\n\n${status.error || 'Unable to retrieve current usage quota. Ensure Antigravity CLI or IDE is logged in.'}`;
+    return ['### ⚠️ Antigravity (agy) Quota Unavailable', ...queryDetails(status)].join('\n\n');
   }
 
   const lines: string[] = [];
@@ -504,13 +215,12 @@ export function formatAgyUsageMarkdown(status: AgyUsageStatus): string {
   if (status.userTierName || status.planName) {
     details.push(`- **套餐**: **${status.userTierName || status.planName}**`);
   }
-  if (status.source === 'cloudcode-api') {
-    details.push(`- **数据源**: \`Google CloudCode API\` (实时远程直连)`);
+  if (status.source === 'agy-cli') {
+    details.push('- **数据源** · `agy usage --json`');
   } else if (status.source === 'statusline-hook') {
-    details.push(`- **数据源**: \`statusLine hook\` (实时配额通道)`);
-  } else if (status.source === 'language-server') {
-    details.push(`- **数据源**: \`Language Server\` (本地服务通道)`);
+    details.push('- **数据源** · 本地 statusLine 快照');
   }
+  details.push(...queryDetails(status).map((detail) => `- ${detail}`));
   if (status.availableCredits && status.availableCredits.length > 0) {
     const creditsStr = status.availableCredits.map((c) => c.creditType).join(', ');
     details.push(`- **可用额度/积分**: ${creditsStr}`);
@@ -625,9 +335,7 @@ export function formatAgyUsageMarkdown(status: AgyUsageStatus): string {
     }
   }
 
-  lines.push('> 💡 **提示**：Gemini 与 Claude/GPT 模型池各自拥有独立的 5 小时滚动与每周额度。优先查询 CloudCode API，并通过 `statusLine.quota` 补充每周额度。');
-
-  return lines.join('\n');
+  return lines.join('\n').trimEnd();
 }
 
 /**
@@ -638,17 +346,15 @@ export function formatAgyUsageTerminal(status: AgyUsageStatus): string {
   const hasGroups = status.groups && Object.keys(status.groups).length > 0;
 
   if (status.source === 'none' || (!hasModels && !hasGroups)) {
-    return chalk.yellow(`⚠️ Antigravity (agy) quota unavailable: ${status.error || 'Check login status'}`);
+    return chalk.yellow(['⚠️ Antigravity (agy) quota unavailable', ...queryDetails(status)].join('\n'));
   }
 
   const lines: string[] = [];
   lines.push(chalk.bold.cyan('📊 Antigravity (agy) Quota & Usage'));
-  if (status.email) {
-    lines.push(chalk.dim(`Account: ${status.email} | Plan: ${status.userTierName || status.planName || 'Standard'}`));
-  }
-  if (status.source === 'statusline-hook') {
-    lines.push(chalk.dim('Source: statusLine hook (live)'));
-  }
+  if (status.email) lines.push(chalk.dim(`Account: ${status.email}`));
+  if (status.userTierName || status.planName) lines.push(chalk.dim(`Plan: ${status.userTierName || status.planName}`));
+  const source = status.source === 'agy-cli' ? 'agy usage --json' : 'statusLine snapshot';
+  lines.push(chalk.dim(`Source: ${source}`), ...queryDetails(status));
   lines.push('');
 
   if (hasGroups) {

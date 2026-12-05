@@ -418,22 +418,20 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   quotaStore.loadFromFile();
   syncUsageState();
 
-  const seedUsageFromApi = async () => {
+  const hasValidQuota = () => quotaStore.hasQuota(false);
+  const seedUsage = async () => {
     try {
       const usageStatus = await fetchAgyUsage({ log });
-      if (usageStatus && (usageStatus.models.length > 0 || usageStatus.groups)) {
+      if (usageStatus.source === 'agy-cli' && !usageStatus.error && !hasValidQuota()) {
         quotaStore.updateFromUsageStatus(usageStatus);
-        syncUsageState();
       }
     } catch {
       // ignore seed errors
     }
   };
 
-  const hasValidQuota = () => (typeof quotaStore.hasQuota === 'function' ? quotaStore.hasQuota(false) : Boolean(quotaStore.getQuota()));
-
   if (!hasValidQuota()) {
-    void seedUsageFromApi();
+    void seedUsage();
   }
 
   const unsubscribeQuota = quotaStore.subscribe((quota) => {
@@ -525,7 +523,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
       if (specialCommand.type === 'usage') {
         log('Detected /usage command');
-        messageQueue.pushIsolateAndClear(promptText, mode, attachmentsForThisMessage);
+        messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage);
         return;
       }
       if (specialCommand.type === 'skills') {
@@ -817,7 +815,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
       quotaStore.loadFromFile();
       if (!hasValidQuota()) {
-        void seedUsageFromApi();
+        void seedUsage();
       } else {
         syncUsageState();
       }

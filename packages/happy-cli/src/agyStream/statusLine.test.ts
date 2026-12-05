@@ -392,7 +392,7 @@ describe('AgyQuotaStore', () => {
           },
         },
       },
-      source: 'cloudcode-api',
+      source: 'agy-cli',
     });
 
     const quota = store.getQuota();
