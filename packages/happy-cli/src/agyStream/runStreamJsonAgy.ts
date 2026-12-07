@@ -418,25 +418,30 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   quotaStore.loadFromFile();
   syncUsageState();
 
-  const hasValidQuota = () => quotaStore.hasQuota(false);
-  const seedUsage = async () => {
+  // The statusLine file is only agy's cached snapshot: agy can keep the same
+  // quota values for hours while the file mtime keeps refreshing, and it is
+  // shared by every agy session on the machine. Ask the native command for
+  // the account's live quota at startup and after every turn; the statusLine
+  // channel still supplies context and acts as the fallback when the command
+  // is unavailable or rate-limited. AgyQuotaStore keeps native windows from
+  // being overwritten by a stale file until the account changes.
+  const refreshUsage = async () => {
     try {
       const usageStatus = await fetchAgyUsage({ log });
-      if (usageStatus.source === 'agy-cli' && !usageStatus.error && !hasValidQuota()) {
+      if (usageStatus.source === 'agy-cli' && !usageStatus.error) {
         quotaStore.updateFromUsageStatus(usageStatus);
       }
     } catch {
-      // ignore seed errors
+      // ignore refresh errors; keep the last known or statusLine quota
     }
   };
-
-  if (!hasValidQuota()) {
-    void seedUsage();
-  }
 
   const unsubscribeQuota = quotaStore.subscribe((quota) => {
     syncUsageState(quota);
   });
+  // Subscribe before the first native refresh so its result always reaches
+  // agentState even if the command answers unusually quickly.
+  void refreshUsage();
 
   const watchedPaths: string[] = [];
   const candidateStatusFiles = [
@@ -652,6 +657,12 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         session.keepAlive(true, 'remote');
         try {
           const usageStatus = await fetchAgyUsage({ log });
+          // Keep the composer's quota in step with the report the user is
+          // reading; otherwise /usage would show live values while the chip
+          // and its popup kept a stale statusLine snapshot.
+          if (usageStatus.source === 'agy-cli' && !usageStatus.error) {
+            quotaStore.updateFromUsageStatus(usageStatus);
+          }
           const markdownReport = formatAgyUsageMarkdown(usageStatus);
 
           if (hasTTY) {
@@ -814,11 +825,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         }
       }
       quotaStore.loadFromFile();
-      if (!hasValidQuota()) {
-        void seedUsage();
-      } else {
-        syncUsageState();
-      }
+      syncUsageState();
+      void refreshUsage();
       thinking = false;
       session.keepAlive(false, 'remote');
       session.sendSessionEvent({ type: 'ready' });

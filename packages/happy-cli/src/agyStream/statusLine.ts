@@ -565,6 +565,8 @@ export function parseStatusLinePayload(
 export class AgyQuotaStore {
   private static instance: AgyQuotaStore | null = null;
   private currentQuota: AgyStatusLineQuota | null = null;
+  /** Where the quota windows currently on display came from. */
+  private quotaSource: 'statusline' | 'agy-cli' | null = null;
   private readonly listeners = new Set<(quota: AgyStatusLineQuota) => void>();
 
   static getInstance(): AgyQuotaStore {
@@ -622,27 +624,59 @@ export class AgyQuotaStore {
 
   clear(): void {
     this.currentQuota = null;
+    this.quotaSource = null;
     this.listeners.clear();
+  }
+
+  /**
+   * Adopts a statusLine quota unless `agy usage --json` already supplied the
+   * windows this process displays.
+   *
+   * The statusLine file is a cache: agy can leave its quota values untouched
+   * for hours while rewriting the file (so the mtime keeps passing the
+   * freshness check). Native usage windows therefore win until the account
+   * changes or the store is cleared; the file still contributes context,
+   * account and per-model data.
+   */
+  private adoptStatusLineQuota(next: AgyStatusLineQuota): AgyStatusLineQuota {
+    const current = this.currentQuota;
+    if (this.quotaSource === 'agy-cli' && current && this.isSameAccount(current, next)) {
+      return {
+        ...next,
+        gemini: current.gemini ?? next.gemini,
+        claude: current.claude ?? next.claude,
+        models: next.models && next.models.length > 0 ? next.models : current.models,
+        // The windows are still the ones fetched natively; the file's mtime
+        // only reflects when the file was rewritten, not when quota changed.
+        updatedAt: current.updatedAt,
+      };
+    }
+    this.quotaSource = 'statusline';
+    return {
+      ...next,
+      gemini: next.gemini ?? current?.gemini,
+      claude: next.claude ?? current?.claude,
+      models: next.models && next.models.length > 0 ? next.models : current?.models,
+    };
+  }
+
+  private isSameAccount(current: AgyStatusLineQuota, next: AgyStatusLineQuota): boolean {
+    if (!current.email || !next.email) {
+      return true;
+    }
+    return current.email.trim().toLowerCase() === next.email.trim().toLowerCase();
   }
 
   update(payloadOrRaw: string | Record<string, unknown>, now = Date.now()): boolean {
     const parsed = parseStatusLinePayload(payloadOrRaw, now);
     if (parsed?.quota) {
-      if (!parsed.quota.gemini && this.currentQuota?.gemini) {
-        parsed.quota.gemini = this.currentQuota.gemini;
-      }
-      if (!parsed.quota.claude && this.currentQuota?.claude) {
-        parsed.quota.claude = this.currentQuota.claude;
-      }
-      if ((!parsed.quota.models || parsed.quota.models.length === 0) && this.currentQuota?.models) {
-        parsed.quota.models = this.currentQuota.models;
-      }
-      const isChanged = JSON.stringify(this.currentQuota) !== JSON.stringify(parsed.quota);
-      this.currentQuota = parsed.quota;
+      const quota = this.adoptStatusLineQuota(parsed.quota);
+      const isChanged = JSON.stringify(this.currentQuota) !== JSON.stringify(quota);
+      this.currentQuota = quota;
       if (isChanged) {
         for (const listener of this.listeners) {
           try {
-            listener(parsed.quota);
+            listener(quota);
           } catch {
             // ignore listener errors
           }
@@ -688,6 +722,7 @@ export class AgyQuotaStore {
 
     const isChanged = JSON.stringify(this.currentQuota) !== JSON.stringify(newQuota);
     this.currentQuota = newQuota;
+    this.quotaSource = 'agy-cli';
     if (isChanged) {
       for (const listener of this.listeners) {
         try {
@@ -724,21 +759,13 @@ export class AgyQuotaStore {
               const parsed = parseStatusLinePayload(raw, now);
               if (parsed?.quota) {
                 parsed.quota.updatedAt = stats.mtimeMs;
-                if (!parsed.quota.gemini && this.currentQuota?.gemini) {
-                  parsed.quota.gemini = this.currentQuota.gemini;
-                }
-                if (!parsed.quota.claude && this.currentQuota?.claude) {
-                  parsed.quota.claude = this.currentQuota.claude;
-                }
-                if ((!parsed.quota.models || parsed.quota.models.length === 0) && this.currentQuota?.models) {
-                  parsed.quota.models = this.currentQuota.models;
-                }
-                const isChanged = JSON.stringify(this.currentQuota) !== JSON.stringify(parsed.quota);
-                this.currentQuota = parsed.quota;
+                const quota = this.adoptStatusLineQuota(parsed.quota);
+                const isChanged = JSON.stringify(this.currentQuota) !== JSON.stringify(quota);
+                this.currentQuota = quota;
                 if (isChanged) {
                   for (const listener of this.listeners) {
                     try {
-                      listener(parsed.quota);
+                      listener(quota);
                     } catch {
                       // ignore listener errors
                     }

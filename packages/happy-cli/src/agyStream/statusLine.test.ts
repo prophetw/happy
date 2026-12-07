@@ -400,4 +400,78 @@ describe('AgyQuotaStore', () => {
     // Preserves existing weekly window!
     expect(quota?.gemini?.weekly?.percentage).toBe(40);
   });
+
+  it('keeps native usage windows when a stale statusLine file refreshes its mtime', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'happy-agy-quota-'));
+    const file = join(directory, 'quota.json');
+    const now = Date.now();
+    writeFileSync(file, JSON.stringify({
+      email: 'testuser@example.com',
+      quota: {
+        'gemini-5h': { remaining_fraction: 1, reset_time: '2026-12-07T04:30:02Z' },
+        'gemini-weekly': { remaining_fraction: 1, reset_time: '2026-12-13T23:30:02Z' },
+        '3p-5h': { remaining_fraction: 1 },
+      },
+      context_window: { total_input_tokens: 1200, context_window_size: 1048576 },
+    }));
+
+    try {
+      const store = AgyQuotaStore.getInstance();
+      store.updateFromUsageStatus({
+        models: [],
+        groups: {
+          gemini: {
+            name: 'Gemini',
+            fiveHour: { remainingFraction: 0.44, percentage: 44, usedPercentage: 56 },
+            weekly: { remainingFraction: 0.85, percentage: 85, usedPercentage: 15 },
+          },
+        },
+        source: 'agy-cli',
+        email: 'testuser@example.com',
+      });
+
+      expect(store.loadFromFile(file, now)).toBe(true);
+
+      const quota = store.getQuota(false);
+      // The file still claims 100% remaining; the native query wins.
+      expect(quota?.gemini?.fiveHour?.percentage).toBe(44);
+      expect(quota?.gemini?.weekly?.percentage).toBe(85);
+      // Context data still follows the file.
+      expect(quota?.contextWindow?.totalInputTokens).toBe(1200);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts the statusLine snapshot once its account differs from the native query', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'happy-agy-quota-'));
+    const file = join(directory, 'quota.json');
+    const now = Date.now();
+    writeFileSync(file, JSON.stringify({
+      email: 'other@example.com',
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.2, reset_time: '2026-12-07T04:30:02Z' },
+      },
+    }));
+
+    try {
+      const store = AgyQuotaStore.getInstance();
+      store.updateFromUsageStatus({
+        models: [],
+        groups: {
+          gemini: {
+            name: 'Gemini',
+            fiveHour: { remainingFraction: 0.44, percentage: 44 },
+          },
+        },
+        source: 'agy-cli',
+        email: 'testuser@example.com',
+      });
+
+      expect(store.loadFromFile(file, now)).toBe(true);
+      expect(store.getQuota(false)?.gemini?.fiveHour?.percentage).toBe(20);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

@@ -6,10 +6,10 @@ Feature document for Antigravity (`agy`) StatusLine Hook integration and real-ti
 
 将 Happy Agy Adapter 升级为**解耦双通道架构**：
 1. **`stream-json` 对话通道**：处理 Agent 对话生命周期，并将原生 `token-count` 事件转换为标准会话用量信封。
-2. **`statusLine hook` 配额通道**：接收 Agy 进程下发的 `statusLine.quota` JSON 数据，支持：
-   - **Gemini 模型池**：5 小时滚动额度 (5h %) 与每周额度 (Weekly %)，包含精确重置倒计时。
-   - **Claude / GPT 模型池**：5 小时滚动额度 (5h %) 与每周额度 (Weekly %)，包含精确重置倒计时。
-3. `AgyQuotaStore` 在收到 statusLine 快照后更新会话额度。手动 [`/usage`](agy-usage.md) 通过 AGY CLI 查询，失败时可显示同账号的已知额度和时间。
+2. **`statusLine hook` 快照通道**：接收 Agy 进程下发的 `statusLine` JSON 数据，提供：
+   - 上下文窗口与当前会话身份（`conversation_id` / `session_id`）。
+   - 作为回退的 **Gemini / Claude / GPT** 5 小时与每周额度快照。该 `quota` 是 agy 的缓存，可能长时间不更新，即使文件 mtime 刷新也不代表数值新鲜。
+3. 会话额度以原生 `agy usage --json` 为准：会话启动、回合结束和手动 [`/usage`](agy-usage.md) 成功时都会刷新账号级额度并写入 `agentState.usageLimits`。`AgyQuotaStore` 在原生数据可用时保留其额度窗口，仅让 statusLine 文件继续更新 context 和回退数据；手动查询失败时可显示同账号的已知额度和时间。
 
 ## 核心入口
 
@@ -35,7 +35,7 @@ Agy 常驻进程
     │
     └── [Channel 2] statusLine hook (Stdin/IPC Payload)
           │
-          └── quota JSON
+          └── context_window + quota JSON（quota 仅作回退）
                 ├── Gemini
                 │    ├── 5h % (Remaining & Reset In)
                 │    └── Weekly % (Remaining & Reset In)
@@ -45,7 +45,7 @@ Agy 常驻进程
                      └── Weekly % (Remaining & Reset In)
                           │
                           ▼
-                  AgyQuotaStore
+                  AgyQuotaStore ◀── agy usage --json（启动 / 回合结束 / `/usage`）
                           │
                           ▼
             usageBridge
@@ -53,7 +53,7 @@ Agy 常驻进程
                   Happy App & Terminal UI
 ```
 
-手动查询失败时，`/usage` 只使用可以和当前账号匹配的本地快照，并显示文件时间。
+手动查询失败时，`/usage` 只使用可以和当前账号匹配的本地快照，并显示文件时间。原生额度查询成功后，`AgyQuotaStore` 保留原生窗口；statusLine 文件的 quota 只有在没有原生数据或账号变化时才会接管显示，避免过期快照覆盖实时值。
 
 上下文快照仅在 `conversation_id` / `session_id` 与当前会话匹配时上报。常规文件读取限制为 5 分钟内，`/usage` 离线回退最多接受 24 小时；倒计时根据绝对重置时间重新计算。
 

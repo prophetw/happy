@@ -15,14 +15,16 @@ Happy 在 AGY 的 stream-json 和 SDK 会话中处理 `/usage`，并把 Markdown
 
 ## 查询与回退
 
-- 每次手动执行时核验 AGY 支持 JSON 额度命令，然后运行 `agy usage --json`。命令返回 Gemini 和 Claude/GPT 额度池的 5 小时与每周窗口。查询由 AGY 自身认证和执行，无需发起模型回合。
+- 每次手动执行时核验 AGY 支持 JSON 额度命令，然后运行 `agy usage --json`。命令返回 Gemini 和 Claude/GPT 额度池的 5 小时与每周窗口。查询由 AGY 自身认证和执行，无需发起模型回合。成功结果同时写回 `AgyQuotaStore`，输入框下方的额度与报表保持一致。
 - 同一 Happy 进程内，能识别账号时可以共享该账号正在进行的查询。切换账号时丢弃此前仍在途的结果。新的一次查询会重新调用 AGY。收到限流信号后按 AGY 提供的重试时间等待，缺少重试提示时等待 60 秒，由用户下次查询触发。
 - 查询成功后，`queriedAt` 记录 Happy 收到结果的 UTC 时间。AGY 1.5.25 的 `usage` 命令未提供上游快照采样时间或强制刷新选项。报表的查询时间表示读取时间，额度新鲜度由 AGY 和上游决定。
 - 查询失败或当前版本缺少命令时，报表显示原因和该账号的上次成功查询时间。回退可以使用同账号 24 小时内的成功结果，或文件中带有匹配账号的 statusLine 快照。`statusLineAt` 记录本地文件修改时间。缺少可确认的身份时，报表只使用此次 AGY 命令返回的数据。
 
 ## 会话状态同步
 
-`token-count` 事件仍由 `usageBridge.ts` 转成携带 `usage` 的空 service 信封。会话启动时订阅 `AgyQuotaStore`，每 2 秒检查启动时已存在的 statusLine 文件，并在回合结束后读取文件。常规读取接受 5 分钟内的快照，退出时取消订阅和文件监听。会话额度缺失时，既有的兜底查询使用相同 AGY 命令。
+`token-count` 事件仍由 `usageBridge.ts` 转成携带 `usage` 的空 service 信封。会话启动、每次回合结束以及 `/usage` 查询成功时，Happy 都调用 `agy usage --json` 刷新账号级额度，并写入 `agentState.usageLimits`；`/usage` 报表与输入框下方的额度使用同一份结果。
+
+statusLine 文件继续实时提供上下文窗口，并作为原生命令不可用、失败或限流时的额度回退。该文件中的 `quota` 是 agy 的缓存快照：agy 可能长时间不更新数值，但会重写文件使 mtime 变化，因此 5 分钟新鲜度检查不能代表 quota 仍然准确。原生查询成功后，`AgyQuotaStore` 保留原生额度窗口，直到账号变化或 store 被清空，避免文件轮询用旧值覆盖；文件仍继续更新 context、账号和 per-model 数据。会话退出时取消订阅和文件监听。
 
 上下文快照需携带与当前会话匹配的 `conversation_id` 或 `session_id`。`/clear` 重置会话后，旧会话 ID 失效。5 小时与每周额度经 `usageBridge.ts` 写入 `agentState.usageLimits`。
 

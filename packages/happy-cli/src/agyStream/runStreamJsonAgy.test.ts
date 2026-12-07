@@ -365,9 +365,36 @@ describe('AGY session push notifications', () => {
     finishPrompt!();
 
     await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed', 'completed', 'completed', 'completed']));
-    expect(fetchAgyUsage).toHaveBeenCalledTimes(2);
+    // Startup, one after each of the two model turns, and one per /usage.
+    expect(fetchAgyUsage).toHaveBeenCalledTimes(5);
     expect(mocks.backend.sendPrompt.mock.calls.map(([, prompt]) => prompt)).toEqual(['In progress', '/review my changes']);
     expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('publishes the native /usage result to the quota store', async () => {
+    await start();
+    // Startup already asked the native command once; the /usage query below
+    // must not be mistaken for it.
+    await vi.waitFor(() => expect(fetchAgyUsage).toHaveBeenCalledTimes(1));
+    mocks.quota.updateFromUsageStatus.mockClear();
+
+    const status = {
+      source: 'agy-cli' as const,
+      models: [],
+      groups: {
+        gemini: {
+          name: 'Gemini',
+          fiveHour: { remainingFraction: 0.44, percentage: 44 },
+          weekly: { remainingFraction: 0.85, percentage: 85 },
+        },
+      },
+      email: 'testuser@example.com',
+      queriedAt: '2026-12-07T00:59:12.782Z',
+    };
+    vi.mocked(fetchAgyUsage).mockResolvedValueOnce(status);
+
+    await send('/usage');
+    await vi.waitFor(() => expect(mocks.quota.updateFromUsageStatus).toHaveBeenCalledWith(status));
   });
 
   it('does not announce failed or provider-cancelled turns, and can notify a later successful turn', async () => {
