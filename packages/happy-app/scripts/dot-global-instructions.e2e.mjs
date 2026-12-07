@@ -115,7 +115,8 @@ try {
             const path = new URL(response.url()).pathname;
             const keys = response.status() === 409 && path === '/v1/kv'
                 ? response.request().postDataJSON()?.mutations?.map(item => item.key) : undefined;
-            if (response.status() === 404 && path.toLowerCase() === kvPath.toLowerCase()
+            if (response.status() === 404 && (path.toLowerCase() === kvPath.toLowerCase()
+                || path.toLowerCase() === '/v1/kv/dots%3aworker-instructions')
                 || keys?.length && keys.every(key => key === 'dots:global-instructions' || key.startsWith('session-attention-v1:'))) {
                 report.expectedHttp.push({ path, status: response.status(), keys });
             } else if (response.status() >= 400) report.errors.push({ path, status: response.status() });

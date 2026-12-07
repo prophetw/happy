@@ -59,14 +59,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const navigate = useNavigateToSession();
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [creating, setCreating] = React.useState(false);
-    const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState('');
+    const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
     const [dispatch, setDispatch] = React.useState<NonNullable<TestloopDot['dispatchDefaults']> | null>(null);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
     const dispatchOptions = useDotDispatchOptions(active ? editing?.id : undefined, data.loadDispatchOptions);
     const editingRef = React.useRef<TestloopDot | null>(null);
     editingRef.current = editing;
-    const [editName, setEditName] = React.useState(''), [editInstruction, setEditInstruction] = React.useState('');
+    const [editName, setEditName] = React.useState(''), [editInstruction, setEditInstruction] = React.useState(''), [editWorkerInstruction, setEditWorkerInstruction] = React.useState('');
     const [opening, setOpening] = React.useState<string | null>(null), [openError, setOpenError] = React.useState<string | null>(null);
     const [deleteConfirming, setDeleteConfirming] = React.useState(false);
     const formSubmitting = React.useRef(new Set<string | undefined>());
@@ -79,7 +79,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     }, [navigation, session.id, workspaceId, active]));
     React.useEffect(() => {
         if (createId.current && data.projection?.receipts[createId.current]?.ok) {
-            createId.current = null; setName(''); setInstruction(''); setCreating(false);
+            createId.current = null; setName(''); setInstruction(''); setWorkerInstruction(''); setCreating(false);
         }
     }, [data.projection]);
     React.useEffect(() => {
@@ -88,7 +88,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             if (!receipt) continue;
             updateIds.current.delete(dotId);
             if (receipt.ok && editingRef.current?.id === dotId) {
-                setEditing(null); setEditName(''); setEditInstruction('');
+                setEditing(null); setEditName(''); setEditInstruction(''); setEditWorkerInstruction('');
             }
         }
     }, [data.projection]);
@@ -116,7 +116,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const openEdit = React.useCallback((dot: TestloopDot) => {
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
         setDispatch(dot.dispatchDefaults ?? null);
-        setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction);
+        setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction); setEditWorkerInstruction(dot.workerInstruction ?? '');
     }, []);
     const managementRequest = typeof manageDot === 'string' ? manageDot : undefined;
     const openedManagement = React.useRef<string | null>(null);
@@ -138,7 +138,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         && (dispatch.model === undefined || selectedAgent.models.includes(dispatch.model))
         && (dispatch.effort === undefined || selectedAgent.efforts.includes(dispatch.effort)));
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
-    const closeEdit = () => { setEditing(null); setEditName(''); setEditInstruction(''); };
+    const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
+    const savedWorkerInstruction = editing?.workerInstruction ?? '';
+    const normalizedEditWorkerInstruction = editWorkerInstruction.trim() ? editWorkerInstruction : '';
+    const workerInstructionChanged = supportsWorkerInstruction && !!editing && normalizedEditWorkerInstruction !== savedWorkerInstruction;
+    const workerInstructionInput = editing ? editWorkerInstruction : workerInstruction;
+    const workerInstructionTooLong = supportsWorkerInstruction && workerInstructionInput.length > 2000;
+    const closeEdit = () => { setEditing(null); setEditName(''); setEditInstruction(''); setEditWorkerInstruction(''); };
     const saveForm = async () => {
         const target = editing?.id;
         if (!canSubmit || !currentData.current.ready || formSubmitting.current.has(target) || currentData.current.pendingFor(target)) return;
@@ -148,11 +154,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             if (editing) {
                 updateIds.current.set(editing.id, requestId);
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: editing.id,
-                    name: editName.trim(), instruction: editInstruction.trim(), ...(chatSettingsChanged ? { settings: { agent: 'codex' as const, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
+                    name: editName.trim(), instruction: editInstruction.trim(),
+                    ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
+                    ...(chatSettingsChanged ? { settings: { agent: 'codex' as const, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(launchChanged ? { dispatchDefaults: dispatch, ...(dispatch ? { dispatchTarget: dispatchOptions.target } : {}) } : {}) });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
+                    ...(supportsWorkerInstruction && workerInstruction.trim() ? { workerInstruction } : {}),
                     settings: { agent: 'codex', model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } });
             }
         } finally { formSubmitting.current.delete(target); }
@@ -175,7 +184,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             setDeleteConfirming(false);
         }
     };
-    const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged;
+    const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
     const chatSettingsValid = (editing && !chatSettingsChanged) || snapshot?.modelOptions?.some(o => o.code === model && o.thinkingLevels.includes(effort));
@@ -191,7 +200,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         setModel(option.code);
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
-    const canSubmit = data.ready && !formPending && (editing
+    const canSubmit = data.ready && !formPending && !workerInstructionTooLong && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
         : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
     const attention = snapshot?.workbench?.dots.flatMap(dot => dot.tasks
@@ -214,7 +223,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
             <View style={[s.row, { justifyContent: 'space-between' }]}><View style={{ gap: 7, flex: 1, minWidth: 160 }}>
                 <Text accessibilityRole="header" style={s.title}>Dots</Text><Text style={s.muted}>你的长期助理与正在推进的工作。</Text>
-            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready} onPress={() => { setModel('gpt-6.1-sol'); setEffort('xhigh'); setCreating(true); }}
+            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready} onPress={() => { setModel('gpt-6.1-sol'); setEffort('xhigh'); setWorkerInstruction(''); setCreating(true); }}
                 style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>
@@ -278,9 +287,18 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     </>}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
-                     <Text style={s.muted}>长期职责</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
+                     <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
                         style={[s.input, { minHeight: 110, textAlignVertical: 'top' }]} />
+                    {supportsWorkerInstruction && <>
+                        <Text style={s.muted}>本 Dot 接单补充（可选 · 仅发给接单 Agent，留空即不附）</Text>
+                        <TextInput testID="dots-form-worker-instruction" accessibilityLabel="本 Dot 接单补充"
+                            value={workerInstructionInput}
+                            onChangeText={editing ? setEditWorkerInstruction : setWorkerInstruction}
+                            maxLength={2000} multiline editable={!formPending}
+                            style={[s.input, { minHeight: 96, textAlignVertical: 'top' }]} />
+                        <Text style={s.muted}>仅作执行指导在首次派发时附入接单正文；不改变原生配置、权限、项目或机器边界。编辑已有 Dot 时留空保存可清空补充。</Text>
+                    </>}
                     <Text style={s.muted}>{editing
                         ? '保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。'
                         : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。'}</Text>

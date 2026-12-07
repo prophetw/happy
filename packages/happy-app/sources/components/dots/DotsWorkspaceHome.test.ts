@@ -391,3 +391,52 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchDefaults: null });
     await act(async () => renderer.unmount());
 });
+
+it('separates Dot duty from workerInstruction on create/edit/clear when host advertises capability and hides on legacy hosts', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    // 1. Legacy host without workerInstructionEditor hides the field cleanly
+    mocks.data = { projection: { snapshot: { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true,
+        dots: [dot] }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '新建 Dot'));
+    expect(renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')).toBeUndefined();
+    await press(button(renderer, '关闭创建表单'));
+
+    // 2. Host with workerInstructionEditor shows separate fields on create & edit and clears with null
+    const snapshot = { schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list', ok: true,
+        workerInstructionEditor: true,
+        dots: [{ ...dot, workerInstruction: '原管理补充', workerInstructionVersion: 1 }],
+        modelOptions: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }] };
+    mocks.data = { projection: { snapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+
+    await press(button(renderer, '新建 Dot'));
+    expect(texts(renderer)).toContain('长期职责（仅给本 Dot，不自动传给接单 Agent）');
+    expect(texts(renderer)).toContain('本 Dot 接单补充（可选 · 仅发给接单 Agent，留空即不附）');
+    await act(async () => {
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新助理');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('仅Dot职责');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')!.props.onChangeText('仅接单补充');
+    });
+    await press(button(renderer, '创建 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'create',
+        name: '新助理', instruction: '仅Dot职责', workerInstruction: '仅接单补充',
+        settings: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' },
+    });
+    await press(button(renderer, '关闭创建表单'));
+
+    await press(button(renderer, '管理 写作助理'));
+    const editBox = () => renderer.root.findAllByType('TextInput').find((n: any) => n.props.testID === 'dots-form-worker-instruction')!.props;
+    expect(editBox().value).toBe('原管理补充');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    await act(async () => { editBox().onChangeText('   '); });
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
+        dotId: dot.id, name: dot.name, instruction: dot.instruction, workerInstruction: null,
+    });
+    await act(async () => renderer.unmount());
+});

@@ -258,3 +258,60 @@ it('accepts dispatch settings on an update and in the directory, but not permiss
     expect(projectTestloopDotsMessages([agent(snapshot({ dots: [{ ...dot, dispatchDefaults: defaults }] }))] as any, workspaceId)
         .snapshot?.dots[0]?.dispatchDefaults).toEqual(defaults);
 });
+
+it('validates workerInstruction commands and projects snapshot capability and work card workerInstructions', () => {
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'create', name: dot.name, instruction: dot.instruction,
+        workerInstruction: '  只读验证优先  ',
+    }).success).toBe(true);
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction,
+        workerInstruction: null,
+    }).success).toBe(true);
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'update', dotId: dot.id, dotSessionId: 'dot-session',
+        expectedWorkerInstruction: '', workerInstruction: '补充内容',
+    }).success).toBe(true);
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'update', dotId: dot.id, dotSessionId: 'dot-session',
+        expectedWorkerInstruction: '旧内容', workerInstruction: '',
+    }).success).toBe(true);
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'update', dotId: dot.id, dotSessionId: 'dot-session',
+        expectedWorkerInstruction: '', workerInstruction: null,
+    }).success).toBe(false);
+    expect(TestloopDotsRequestSchema.safeParse({
+        schemaVersion: 1, requestId, action: 'update', dotId: dot.id, dotSessionId: 'dot-session',
+        expectedWorkerInstruction: '', workerInstruction: 'x'.repeat(2001),
+    }).success).toBe(false);
+
+    const workerInstructions = {
+        schemaVersion: 1 as const,
+        account: { text: '账号接单规范', version: 0 },
+        dot: { text: 'Dot接单补充', version: 2 },
+        inputDigest: 'sha256:' + 'a'.repeat(64),
+    };
+    const dotWithWorker = { ...dot, workerInstruction: 'Dot接单补充', workerInstructionVersion: 2 };
+    const taskWithWorker = { ...realDetail.tasks[0], workerInstructions };
+    const workbench = {
+        ...realWorkbench(),
+        detail: { ...realDetail, tasks: [realDetail.tasks[0]], selectedTask: taskWithWorker },
+    };
+    const projected = projectTestloopDotsMessages([agent(snapshot({
+        workerInstructionEditor: true,
+        dots: [dotWithWorker],
+        workbench,
+    }))], workspaceId);
+    expect(projected.snapshot?.workerInstructionEditor).toBe(true);
+    expect(projected.snapshot?.dots[0]).toMatchObject({ workerInstruction: 'Dot接单补充', workerInstructionVersion: 2 });
+    expect(projected.details[dot.id].data.selectedTask?.workerInstructions).toEqual(workerInstructions);
+
+    // Rejects malformed empty workerInstructions object on workDetail
+    const malformedDetail = {
+        ...realDetail,
+        tasks: [{ ...realDetail.tasks[0], workerInstructions: { schemaVersion: 1, inputDigest: 'sha256:' + 'b'.repeat(64) } }],
+    };
+    expect(projectTestloopDotsMessages([agent(snapshot({
+        workbench: { ...realWorkbench(), detail: malformedDetail },
+    }))], workspaceId).snapshot).toBeNull();
+});

@@ -4,6 +4,7 @@ import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true,
+    workerInstructions: { text: '账号接单默认\n  保留接单缩进', version: 2 } as { text: string; version: number } | null | undefined,
     modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn(), sessions: {} as Record<string, unknown> }));
 vi.mock('react-native', async () => {
     const module = await import('react'), host = (name: string) => (props: any) => module.createElement(name, props, props.children);
@@ -37,9 +38,14 @@ vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCred
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server }));
-vi.mock('@/sync/dotGlobalInstructions', () => ({ useDotGlobalInstructions: () => ({
-    value: { text: '账号默认\n  保留缩进', version: 1 }, reload: vi.fn(),
-}) }));
+vi.mock('@/sync/dotGlobalInstructions', () => ({
+    useDotGlobalInstructions: () => ({
+        value: { text: '账号默认\n  保留缩进', version: 1 }, reload: vi.fn(),
+    }),
+    useDotWorkerInstructions: () => ({
+        value: mocks.workerInstructions, reload: vi.fn(),
+    }),
+}));
 vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('expo-crypto', async () => {
     const { createHash } = await import('node:crypto');
@@ -87,6 +93,7 @@ beforeEach(() => {
     mocks.platform = 'web';
     mocks.push.mockReset();
     mocks.modalMounts = 0; mocks.modalUnmounts = 0; mocks.selectWorkTask.mockReset();
+    mocks.workerInstructions = { text: '账号接单默认\n  保留接单缩进', version: 2 };
     mocks.credentials = { token: 'account', secret: 'secret' }; mocks.server = 'https://relay.example'; mocks.authenticated = true;
     mocks.ready.mockReset(); mocks.ready.mockResolvedValue(undefined);
     mocks.rpc.mockReset(); mocks.rpc.mockImplementation(async (_session, _method, request) => {
@@ -1014,5 +1021,124 @@ it('puts actionable and ongoing work first and preserves history and the origina
         details: { [nextDot]: { data: { dotId: nextDot, tasks: [], taskTotal: 0, memory: null } } } } };
     await act(async () => renderer.update(React.createElement(DotSessionContent, next)));
     expect(JSON.stringify(renderer.toJSON())).toContain('当前没有待处理或进行中的工作');
+    await act(async () => renderer.unmount());
+});
+
+it('separates Dot instructions from receiving-agent instructions in DotAboutPanel and edits/clears inline supplement', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111', dotId = '22222222-2222-4222-8222-222222222222';
+    const first = { id: dotId, sessionId: 'dot-session', name: '交付助理', instruction: '仅给本 Dot 的长期职责',
+        workerInstruction: '原接单补充\n  保留空格', workerInstructionVersion: 1 };
+    const props = { session: { id: first.sessionId, presence: 'online' } as const, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId },
+        children: () => null };
+    const baseSnapshot = { ok: true, workspaceId, instructionEditor: true, workerInstructionEditor: true, dots: [first] };
+    mocks.data = { projection: { snapshot: baseSnapshot, details: {} } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '本 Dot');
+    const byId = (testID: string) => renderer.root.findAll((node: any) => node.props?.testID === testID)[0];
+    const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
+
+    expect(allTexts()).toContain('给本 Dot 自己');
+    expect(allTexts()).toContain('接单指令（发给接单 Agent）');
+    expect(byId('dot-about-instruction').props.children).toBe('仅给本 Dot 的长期职责');
+    expect(byId('dot-about-global-instructions').props.children).toBe('账号默认\n  保留缩进');
+    expect(byId('dot-about-account-worker-instructions').props.children).toBe('账号接单默认\n  保留接单缩进');
+    expect(byId('dot-about-dot-worker-instructions').props.children).toBe('原接单补充\n  保留空格');
+
+    await pressControl(renderer, '编辑账号级接单指令');
+    expect(mocks.push).toHaveBeenCalledWith('/settings/worker-instructions');
+
+    // Edit & submit inline supplement update, verify conflict draft preservation on rejection
+    await pressControl(renderer, '编辑接单补充');
+    const workerBox = () => renderer.root.findAllByType('TextInput').find((node: any) => node.props.testID === 'dot-about-worker-instruction-editor')!.props;
+    expect(workerBox().value).toBe('原接单补充\n  保留空格');
+    await act(async () => { workerBox().onChangeText('更新后接单补充'); });
+    mocks.submit.mockResolvedValueOnce(true);
+    await pressControl(renderer, '保存接单补充');
+    const submittedReqId = mocks.submit.mock.calls[0][0].requestId;
+    expect(mocks.submit.mock.calls[0][0]).toEqual({
+        schemaVersion: 1, requestId: submittedReqId, action: 'update', dotId, dotSessionId: first.sessionId,
+        expectedWorkerInstruction: '原接单补充\n  保留空格', workerInstruction: '更新后接单补充',
+    });
+
+    // Intervening conflict keeps draft and shows alert message
+    mocks.data = {
+        projection: { snapshot: baseSnapshot, details: {} },
+        resultFor: (id: string) => id === submittedReqId ? { status: 'rejected', error: 'dot_worker_instruction_intervening_edit' } : undefined,
+    };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(allTexts()).toContain('接单补充已在其他位置更新。草稿已保留，请核对当前正文。');
+    expect(workerBox().value).toBe('更新后接单补充');
+
+    // Clear supplement via empty text (normalizes to '')
+    await act(async () => { workerBox().onChangeText('   '); });
+    mocks.submit.mockResolvedValueOnce(true);
+    await pressControl(renderer, '保存接单补充');
+    expect(mocks.submit.mock.calls[1][0]).toEqual({
+        schemaVersion: 1, requestId: expect.any(String), action: 'update', dotId, dotSessionId: first.sessionId,
+        expectedWorkerInstruction: '原接单补充\n  保留空格', workerInstruction: '',
+    });
+
+    // Older host without workerInstructionEditor capability hides inline edit button while preserving read-only display
+    mocks.data = { projection: { snapshot: { ok: true, workspaceId, instructionEditor: true, dots: [{ ...first, workerInstruction: undefined }] }, details: {} } };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(panelControl(renderer, '编辑接单补充')).toBeUndefined();
+    await act(async () => renderer.unmount());
+});
+
+it('displays frozen workerInstructions versions and texts on the original work card and omits them for legacy tasks', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const otherDotId = '44444444-4444-4444-8444-444444444444';
+    const taskWithWorker = {
+        id: 'task-with-wi', title: '带接单指令任务', kind: 'delegate', status: 'completed', needsReview: false,
+        instruction: '原任务用户需求', steps: [], businessVerification: 'unverified', result: null, resultTruncated: false,
+        workerInstructions: {
+            schemaVersion: 1,
+            account: { text: '历史账号接单规则', version: 0 },
+            dot: { text: '历史Dot补充规则', version: 1 },
+            inputDigest: 'sha256:' + 'c'.repeat(64),
+        },
+    };
+    const legacyTask = {
+        id: 'task-legacy', title: '旧历史任务', kind: 'delegate', status: 'completed', needsReview: false,
+        instruction: '旧需求无接单指令', steps: [], businessVerification: 'unverified', result: null, resultTruncated: false,
+    };
+    const props = { session: { id: 'dot-session', presence: 'online' } as any, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    mocks.data = { projection: {
+        snapshot: { ok: true, dots: [{ id: dotId, sessionId: 'dot-session', instruction: 'Dot职责' }] },
+        details: { [dotId]: { data: { dotId, tasks: [taskWithWorker, legacyTask], taskTotal: 2, memory: null } } },
+    } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '展开历史工作');
+
+    // Open task with frozen workerInstructions
+    await pressControl(renderer, '查看工作项：带接单指令任务');
+    const modalText = () => renderer.root.findByType('Modal').findAllByType('Text').map((n: any) => Array.isArray(n.props.children) ? n.props.children.join('') : String(n.props.children ?? '')).join('\n');
+    expect(modalText()).toContain('本单传递的接单指令');
+    expect(modalText()).toContain('账号级接单指令 · v0');
+    expect(modalText()).toContain('历史账号接单规则');
+    expect(modalText()).toContain('本 Dot 接单补充 · v1');
+    expect(modalText()).toContain('历史Dot补充规则');
+    expect(renderer.root.findByType('Modal').findAll((n: any) => typeof n.type === 'string' && n.props?.testID === 'dot-work-worker-instructions')).toHaveLength(1);
+    await pressControl(renderer, '关闭');
+
+    // Open legacy task without workerInstructions
+    await pressControl(renderer, '查看工作项：旧历史任务');
+    expect(renderer.root.findByType('Modal').findAll((n: any) => typeof n.type === 'string' && n.props?.testID === 'dot-work-worker-instructions')).toHaveLength(0);
+    expect(modalText()).not.toContain('历史账号接单规则');
+    await pressControl(renderer, '关闭');
+
+    // Switching to another Dot must NOT leak Dot A's work card or workerInstructions
+    await act(async () => renderer.update(React.createElement(DotSessionContent, {
+        ...props, session: { id: 'other-session', presence: 'online' } as any,
+        metadata: { ...props.metadata, dotId: otherDotId },
+    })));
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('历史账号接单规则');
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('历史Dot补充规则');
     await act(async () => renderer.unmount());
 });

@@ -34,17 +34,35 @@ export const dotDispatchCatalog = z.object({
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const modelSettings = z.object({ agent: z.literal('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
+export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('list') }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('create'),
-        name: z.string().trim().min(1).max(80), instruction: dotWorkspaceInstruction, settings: modelSettings.optional() }).strict(),
+        name: z.string().trim().min(1).max(80), instruction: dotWorkspaceInstruction,
+        workerInstruction: dotWorkspaceWorkerInstruction.optional(), settings: modelSettings.optional() }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid,
-        name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction, settings: modelSettings.optional(),
+        name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction.optional(),
+        workerInstruction: dotWorkspaceWorkerInstruction.nullable().optional(), settings: modelSettings.optional(),
         dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
+        expectedWorkerInstruction: z.string().max(2000).optional(),
         dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional() }).strict()
-        .refine(value => value.name !== undefined ? value.dotSessionId === undefined && value.expectedInstruction === undefined
-            : !!value.dotSessionId && value.expectedInstruction !== undefined && !value.settings
-                && value.dispatchDefaults === undefined && value.dispatchTarget === undefined),
+        .refine(value => {
+            if (value.name !== undefined) {
+                return value.instruction !== undefined && value.dotSessionId === undefined
+                    && value.expectedInstruction === undefined && value.expectedWorkerInstruction === undefined;
+            }
+            if (value.expectedInstruction !== undefined) {
+                return !!value.dotSessionId && value.instruction !== undefined
+                    && value.expectedWorkerInstruction === undefined && value.workerInstruction === undefined
+                    && !value.settings && value.dispatchDefaults === undefined && value.dispatchTarget === undefined;
+            }
+            if (value.expectedWorkerInstruction !== undefined) {
+                return !!value.dotSessionId && typeof value.workerInstruction === 'string'
+                    && value.instruction === undefined && !value.settings
+                    && value.dispatchDefaults === undefined && value.dispatchTarget === undefined;
+            }
+            return false;
+        }),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('clear'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('delete'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('inspect'), dotId: uuid }).strict(),
@@ -90,8 +108,15 @@ const continuation = z.object({ taskId: uuid, sessionId: sessionId.nullable(),
     createRequestID: dispatchTargetID, sendRequestID: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
     status: z.string().max(80), statusLabel: z.string().min(1).max(80).optional(), queueReason: z.string().max(200).nullable(),
     execution: executionLocation.optional() });
+const hostedWorkerInstructionLayer = z.object({ text: z.string().min(1).max(2000), version: z.number().int().min(0) });
+const hostedWorkerInstructions = z.object({
+    schemaVersion: z.literal(1),
+    account: hostedWorkerInstructionLayer.optional(),
+    dot: hostedWorkerInstructionLayer.optional(),
+    inputDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+}).refine(value => Boolean(value.account || value.dot), 'hosted_worker_instructions_empty');
 const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
-    requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+    requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
@@ -135,7 +160,9 @@ const workbench = z.object({ schemaVersion: z.literal(1), revision: z.number().i
 export const TestloopDotsSnapshotSchema = z.object({
     schemaVersion: z.literal(1), workspaceId: uuid, revision: z.number().int().nonnegative(), requestId: uuid,
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
+    workerInstructionEditor: z.literal(true).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
+        workerInstruction: z.string().max(2000).optional(), workerInstructionVersion: z.number().int().positive().optional(),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),
     deletedDot: z.object({ id: uuid, sessionId }).strict().optional(),
     deletedDots: z.array(z.object({ requestId: uuid, revision: z.number().int().nonnegative(), id: uuid, sessionId }).strict()).max(50).optional(),

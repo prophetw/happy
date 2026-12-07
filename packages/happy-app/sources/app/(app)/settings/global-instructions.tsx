@@ -48,7 +48,7 @@ function Editor({ server, token }: { server: string; token: string }) {
     return <ItemList>
         <View style={{ padding: 18, gap: 12 }}>
             <Text style={{ color: colors.textSecondary, fontSize: 15, lineHeight: 23 }}>
-                作用于当前 Happy 账号的所有 Dot。各 Dot 在开始新一轮对话时读取最新版本。留空后保存即可清空。
+                作用于当前 Happy 账号的所有 Dot（仅给 Dot 自身对话与派单判断，不会自动传给接单 Agent）。各 Dot 在开始新一轮对话时读取最新版本。留空后保存即可清空。
             </Text>
             {base ? <>
                 <TextInput accessibilityLabel="全局指令原文" value={text} multiline

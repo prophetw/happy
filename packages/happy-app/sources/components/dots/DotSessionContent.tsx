@@ -411,11 +411,15 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     </>;
     const workSelected = panelTab === 'work';
     const aboutSelected = panelTab === 'about';
+    const canEditDotInAbout = active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor
+        && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
             global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
                 openEditor: () => router.push('/settings/global-instructions' as Href) } : undefined}
-            editor={active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot.id) ? {
+            workerGlobal={isAuthenticated && credentials?.token ? { server, token: credentials.token,
+                openEditor: () => router.push('/settings/worker-instructions' as Href) } : undefined}
+            editor={canEditDotInAbout ? {
                 scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
                 save: (requestId, expectedInstruction, instruction) => {
                     const current = currentDots.current, directory = current.projection?.snapshot;
@@ -423,6 +427,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                         return Promise.resolve(false);
                     return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
                         dotSessionId: session.id, expectedInstruction, instruction });
+                },
+            } : undefined}
+            workerEditor={canEditDotInAbout && snapshot?.workerInstructionEditor ? {
+                scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
+                save: (requestId, expectedWorkerInstruction, workerInstruction) => {
+                    const current = currentDots.current, directory = current.projection?.snapshot;
+                    if (!memoryIsCurrent() || !directory?.ok || directory.workspaceId !== metadata.workspaceId || current.pendingFor(profileDot.id))
+                        return Promise.resolve(false);
+                    return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
+                        dotSessionId: session.id, expectedWorkerInstruction, workerInstruction });
                 },
             } : undefined} />
         : <Text accessibilityLiveRegion="polite" style={{ ...muted, padding: 8 }}>
@@ -802,6 +816,18 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             <Text style={body}>{selectedTask.instruction}</Text>
+            {selectedTask.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
+                <Text accessibilityRole="header" style={heading}>本单传递的接单指令</Text>
+                <Text style={muted}>系统在首次派发时冻结并附入接单正文；仅为执行指导，不改变原生配置、权限、项目或机器边界。</Text>
+                {selectedTask.workerInstructions.account && <View style={{ gap: 4 }}>
+                    <Text style={muted}>账号级接单指令 · v{selectedTask.workerInstructions.account.version}</Text>
+                    <Text testID="dot-work-worker-instructions-account" selectable style={body}>{selectedTask.workerInstructions.account.text}</Text>
+                </View>}
+                {selectedTask.workerInstructions.dot && <View style={{ gap: 4 }}>
+                    <Text style={muted}>本 Dot 接单补充 · v{selectedTask.workerInstructions.dot.version}</Text>
+                    <Text testID="dot-work-worker-instructions-dot" selectable style={body}>{selectedTask.workerInstructions.dot.text}</Text>
+                </View>}
+            </View>}
             {selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
             {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
