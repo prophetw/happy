@@ -102,6 +102,10 @@ export class StreamJsonParser {
 
   constructor(private readonly options: StreamJsonParserOptions = {}) {}
 
+  get hasPendingTools(): boolean {
+    return this.activeToolCalls.size > 0;
+  }
+
   feed(chunk: string): void {
     this.buffer += chunk;
     const lines = this.buffer.split('\n');

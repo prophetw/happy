@@ -1,3 +1,4 @@
+import { UserMessageSchema } from '@slopus/happy-wire';
 import { ControlError, type MessagePage } from './relay';
 
 export const obj = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
@@ -55,6 +56,42 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
     return { ...position(row), kind: 'turn' as const, turnID, time, state };
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
+
+/** Prove a client input and its completed turn at the durable end of the session. */
+export async function readManualCompletedTurn(afterSeq: number, read: (cursor: number, limit: number) => Promise<MessagePage>) {
+    let cursor = afterSeq - 1;
+    let turnID: string | undefined;
+    let completed = false;
+    const precedingTurns = new Set<string>();
+    for (let n = 0; n < 5; n++) {
+        const page = await read(cursor, 500);
+        for (const row of page.messages) {
+            if (row.seq !== ++cursor) return;
+            if (row.seq === afterSeq) {
+                if (!row.localId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.localId)) return;
+                const input = UserMessageSchema.safeParse(row.content);
+                if (!input.success || input.data.meta?.sentFrom === 'happy-automation') return;
+                continue;
+            }
+            const record = obj(row.content);
+            if (record.role !== 'agent' && record.role !== 'session') return;
+            if (obj(obj(obj(record.content).data).ev).t === 'file') return;
+            const entry = sessionEvent(record);
+            const turn = entry && turnMessage(row, entry);
+            if (!turn) continue;
+            if (!turn.turnID || completed) return;
+            // A new input can be durable before the previous turn's outbox
+            // commits its end. Only a new turn-start can bind this input.
+            if (!turnID && turn.state !== 'running') precedingTurns.add(turn.turnID);
+            else if (turn.state === 'running' && !turnID && !precedingTurns.has(turn.turnID)) turnID = turn.turnID;
+            else if (turn.state === 'completed' && turnID === turn.turnID) completed = true;
+            else return;
+        }
+        if (!page.hasMore) return completed ? cursor : undefined;
+        if (!page.messages.length) return;
+    }
+    return undefined;
+}
 
 const serviceError = (event: Record<string, unknown>, includeServiceErrors: boolean) =>
     includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');

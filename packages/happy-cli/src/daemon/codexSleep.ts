@@ -77,7 +77,7 @@ export function readOrdinarySleepProcess(pid: number, cwd: string, generation: s
 }
 
 export function sessionSleepOwner(metadata: Metadata | undefined, machineId: string, pid: number, workspaceID?: string): metadata is Metadata {
-  return !!metadata && (['codex', 'claude', 'codebuddy'].includes(metadata.flavor ?? '') || !!workspaceID && metadata.flavor === 'agy')
+  return !!metadata && PREVIOUS_TASK_SLEEP_FLAVORS.has(metadata.flavor ?? '')
     && metadata.hostPid === pid && metadata.machineId === machineId
     && metadata.startedBy === 'daemon' && metadata.startedFromDaemon === true
     && typeof metadata.path === 'string' && isAbsolute(metadata.path)

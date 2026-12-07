@@ -50,6 +50,47 @@ describe('isRetryableAgyError', () => {
 });
 
 describe('AgyBackend persistent single-process', () => {
+  it('tracks background tools across turns and retires only the exited child generation', async () => {
+    const old = makeFakeChild(), replacement = makeFakeChild();
+    const spawnFn = vi.fn().mockReturnValueOnce(old.child).mockReturnValueOnce(replacement.child) as unknown as SpawnFn;
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'default', spawnFn });
+    const frame = (child: typeof old, event: object) => child.stdout.emit('data', JSON.stringify(event) + '\n');
+    const init = { event: 'init', conversation_id: 'same-conversation' };
+    const completed = { event: 'result', result: { status: 'SUCCESS', conversation_id: init.conversation_id } };
+    const tool = (state: string) => ({ event: 'step_update', step_update: { step_type: 'tool', step_index: 1, state } });
+    const start = backend.startSession();
+    frame(old, init);
+    await start;
+
+    const first = backend.sendPrompt('/work', 'first');
+    await vi.waitFor(() => expect(old.stdin.write).toHaveBeenCalledTimes(1));
+    frame(old, tool('ACTIVE'));
+    frame(old, completed);
+    await first;
+    expect(backend.hasPendingTools()).toBe(true);
+    frame(old, tool('DONE'));
+    expect(backend.hasPendingTools()).toBe(false);
+
+    frame(old, tool('ACTIVE'));
+    backend.setModel('other-model');
+    expect(old.child.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(backend.hasPendingTools()).toBe(true);
+    const next = backend.sendPrompt('/work', 'continue the same conversation');
+    await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledTimes(2));
+    frame(replacement, init);
+    await vi.waitFor(() => expect(replacement.stdin.write).toHaveBeenCalled());
+    frame(replacement, tool('ACTIVE'));
+    frame(old, tool('DONE'));
+    old.child.emit('exit', null, 'SIGTERM');
+    old.child.emit('close', null, 'SIGTERM');
+    expect(backend.hasPendingTools()).toBe(true);
+    frame(replacement, completed);
+    await next;
+    frame(replacement, tool('DONE'));
+    expect(backend.hasPendingTools()).toBe(false);
+    await backend.dispose();
+  });
+
   it('requires a matching native conversation before sending a wake prompt', async () => {
     const { child, stdin, stdout } = makeFakeChild();
     const spawnFn = vi.fn(() => child) as unknown as SpawnFn;

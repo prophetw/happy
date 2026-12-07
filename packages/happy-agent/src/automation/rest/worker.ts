@@ -1,5 +1,5 @@
 import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
-import { readTurnResult } from '../sessionRead';
+import { obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
 import { workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
@@ -23,7 +23,7 @@ import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
-import { SessionProcessProofs, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { SessionProcessProofs, readLinuxProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
@@ -400,8 +400,7 @@ export class ScopedWorker {
         }
         return live;
     }
-    /** The runner proves native idleness and Relay persistence. The worker owns
-     * the durable turn receipt and the right to start another turn. */
+    /** Check the bound workspace and grant before accepting a sleep checkpoint. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
         const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, workspaceID)
             || reclaimRequestFenced(this.queue.directory, workspaceID);
@@ -413,7 +412,10 @@ export class ScopedWorker {
             const completed = tasks.find(t => t.seq === afterSeq && t.processID === pid && t.state === 'completed' && t.dispatched
                 && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
                 && t.turnID && t.messageID && t.endedAt && t.finishedAt);
-            return completed ? { workspace, completed } : undefined;
+            if (completed) return { workspace, completed };
+            if (obj(workspace.resolvedOptions).agent === 'agy' && !tasks.some(t => t.seq === afterSeq
+                || !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return { workspace, completed: undefined };
+            return undefined;
         }, true);
         if (reclaimFenced()) return false;
         const before = evidence();
@@ -422,20 +424,51 @@ export class ScopedWorker {
         // Read the proof written while the old daemon still owned this runner.
         // A current PID and a completed receipt alone cannot establish its birth.
         // For inspect/text the proof records the runner's scratch directory.
+        const savedOwner = () => retirementProcessProof(this.processProofs.directory, this.registration.machineID,
+            sessionID, { cwd: workspace.cwd, repository: canonicalRepository(workspace.cwd) });
         const samePreviousOwner = () => !previousOwner || (previousOwner.pid === pid && previousOwner.processGroup === pid
-            && isDeepStrictEqual(previousOwner, retirementProcessProof(this.processProofs.directory, this.registration.machineID,
-                sessionID, { cwd: workspace.cwd, repository: canonicalRepository(workspace.cwd) })));
+            && isDeepStrictEqual(previousOwner, savedOwner()));
         if (!samePreviousOwner()) throw new ApiError('TASK_SLEEP_PREVIOUS_RUNNER_PROOF', 409);
-        const live = await this.currentGrant(completed);
-        if (!live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
+        const live = completed ? await this.currentGrant(completed) : await this.authorizeGrant?.(workspace.grantID);
+        if (!live || live.id !== workspace.grantID || live.state !== 'approved'
+            || live.userID !== this.registration.userID || live.workerFingerprint !== hash(this.registration.publicKey)
+            || !live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
         if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
             || (restrictedExecution(workspace.execution.mode) && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
+        let manualThrough: number | undefined;
+        let manualOwner: LinuxProcessIdentity | undefined;
+        if (!completed) {
+            const session = await this.localSession(sessionID);
+            const metadata = obj(session.metadata);
+            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd || metadata.hostPid !== pid
+                || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== 'agy'
+                || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction || obj(metadata.happyTask).taskId !== workspaceID
+                || Object.keys(obj(obj(session.agentState).requests)).length) return false;
+            if (!previousOwner && !this.processProofs.verify(session)) {
+                const machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
+                if (!machine) return false;
+                const status = await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID });
+                if (!this.processProofs.recordRunning(session, status.process)) return false;
+            }
+            manualOwner = savedOwner() ?? undefined;
+            if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readLinuxProcess(pid))) return false;
+            manualThrough = await readManualCompletedTurn(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit));
+            if (manualThrough === undefined || manualThrough < session.seq) return false;
+            // Recheck authorization after the Relay read, without creating a
+            // queue task or changing any prior request's delivery evidence.
+            if (!isDeepStrictEqual(live, await this.authorizeGrant?.(workspace.grantID)) || live.expiresAt <= this.now()) return false;
+        }
         if (reclaimFenced()) return false;
-        return { grantID: workspace.grantID, stillIdle: () => evidence()?.completed.id === completed.id && !reclaimFenced() && samePreviousOwner() };
+        return { grantID: workspace.grantID, manualThrough, stillIdle: () => {
+            const current = evidence();
+            return !!current && isDeepStrictEqual(current.workspace, workspace) && current.completed?.id === completed?.id
+                && !reclaimFenced() && samePreviousOwner()
+                && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readLinuxProcess(pid)));
+        } };
     }
     /** A paired account can retain one original, still-uncreated checkout while its Owner service is offline. */
     async keepPendingCreate(raw:unknown) {
@@ -563,8 +596,12 @@ export class ScopedWorker {
         const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
         const queuedInput = lastInput > Math.max(lastStart, after);
         const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
+        const laterTurnCompleted = turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput;
         const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
-            laterTurnCompleted: turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput,
+            laterTurnCompleted,
+            agyContinuedAfterCancel: !!workspace && obj(workspace.resolvedOptions).agent === 'agy' && outcome === 'cancelled'
+                && laterTurnCompleted && !awaitingInput && !!messageID && sentSeq !== undefined && boundStart > sentSeq
+                && !!endedAt && !!processID && t.processID === processID,
             idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
             externalRunning: latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID),
             ...this.schedulingProof(local, state.process) };

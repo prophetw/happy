@@ -74,7 +74,10 @@ vi.mock('@/utils/serverConnectionErrors', () => ({ connectionState: { setBackend
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn() } }));
 vi.mock('ink', () => ({ render: vi.fn() }));
 vi.mock('@/ui/ink/AgyDisplay', () => ({ AgyDisplay: vi.fn() }));
-vi.mock('./createAgyBackend', () => ({ createAgyBackend: mocks.createBackend }));
+vi.mock('./createAgyBackend', () => ({
+  createAgyBackend: mocks.createBackend,
+  shouldUseSdkEngine: (options: { forceEngine?: string }) => options.forceEngine === 'sdk',
+}));
 vi.mock('./discoverModels', async importOriginal => ({
   ...await importOriginal<typeof import('./discoverModels')>(),
   discoverAgyModels: vi.fn(async () => []),
@@ -100,6 +103,7 @@ import { runStreamJsonAgy } from './runStreamJsonAgy';
 import { AgyTurnCancelledError } from './types';
 import { AgyBackend, type SpawnFn } from './AgyBackend';
 import { fetchAgyUsage } from './usage';
+import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
 import * as conversationSummary from './conversationSummary';
 
 describe('AGY session push notifications', () => {
@@ -164,6 +168,15 @@ describe('AGY session push notifications', () => {
     running = runStreamJsonAgy({ credentials: {} as any, forceEngine });
     await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
   }
+
+  it('starts with a live native catalog model when the old default is unavailable', async () => {
+    vi.mocked(discoverAgyModels).mockResolvedValueOnce([
+      { code: 'Native model', value: 'Native model', slug: 'native-model', description: null },
+    ]);
+    vi.mocked(resolveAgyModelSelection).mockReturnValueOnce(undefined);
+    await start('cli');
+    expect(mocks.createBackend).toHaveBeenCalledWith(expect.objectContaining({ model: 'Native model', forceEngine: 'cli' }));
+  });
 
   it('clears the old archive state when the original AGY conversation reconnects', async () => {
     vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'session-1');
@@ -321,7 +334,7 @@ describe('AGY session push notifications', () => {
   it.each([undefined, 'cli', 'sdk'] as const)('sends one server-routed push per successful turn (engine %s)', async (engine) => {
     await start(engine);
     expect(mocks.post).not.toHaveBeenCalled();
-    expect(mocks.createBackend).toHaveBeenCalledWith(expect.objectContaining({ forceEngine: engine }));
+    expect(mocks.createBackend).toHaveBeenCalledWith(expect.objectContaining({ forceEngine: engine ?? 'cli' }));
 
     await send('First task');
     await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));

@@ -5,6 +5,7 @@ import type { TestEvidence } from './execution';
 export type Observation = { reportDigest?: string; resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
+    agyContinuedAfterCancel?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
@@ -78,7 +79,8 @@ export class TaskScheduler {
                         && other.sessionID === current.sessionID && other.order > current.order && !other.dispatched
                         && (other.state === 'queued' || other.state === 'waiting-resource'));
                     const recoveredFailure = observation.outcome === 'failed' && sessionCanContinue && (observation.laterTurnCompleted || queuedContinuation);
-                    if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
+                    const continuedAfterCancel = observation.outcome === 'cancelled' && sessionCanContinue && observation.agyContinuedAfterCancel;
+                    if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure && !continuedAfterCancel) {
                         current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed';
                     } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;

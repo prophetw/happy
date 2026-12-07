@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
   controlServer: undefined as { port: number; stop: () => Promise<void> } | undefined,
   useRealControl: false,
   createTimeout: undefined as number | undefined,
-  happyHomeDir: '/test-only',
+  happyHomeDir: '',
   tmuxAvailable: false,
   tmuxSpawn: vi.fn(),
   persisted: {} as Record<string, any>,
@@ -111,6 +111,7 @@ vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
     setRPCHandlers: (handlers: any) => { mocks.handlers = handlers; },
     connect: mocks.connect,
     updateDaemonState: async () => {},
+    updateSessionMetadata: async () => true,
     shutdown: () => {},
   }),
 }) } }));
@@ -131,7 +132,10 @@ async function boot(options?: Parameters<typeof startDaemon>[0]) {
 }
 
 describe('daemon resume fallback', () => {
+  let testHome: string;
   beforeEach(() => {
+    testHome = mkdtempSync(join(tmpdir(), 'happy-daemon-resume-'));
+    mocks.happyHomeDir = testHome;
     vi.clearAllMocks();
     mocks.persisted = {};
     mocks.children = null;
@@ -187,6 +191,7 @@ describe('daemon resume fallback', () => {
     mocks.controlServer = undefined;
     vi.restoreAllMocks();
     vi.useRealTimers();
+    rmSync(testHome, { recursive: true, force: true });
   });
 
   it('attests a stopped automation session after daemon restart without taking ownership of a saved PID', async () => {
@@ -214,7 +219,7 @@ describe('daemon resume fallback', () => {
       expect(await mocks.handlers.automationControl(request)).toMatchObject(proof);
       expect(mocks.spawn).not.toHaveBeenCalled();
     } finally {
-      mocks.happyHomeDir = '/test-only';
+      mocks.happyHomeDir = testHome;
       rmSync(home, { recursive: true, force: true });
     }
   });
@@ -384,7 +389,7 @@ describe('daemon resume fallback', () => {
       }
       expect(mocks.spawn).toHaveBeenCalledTimes(cases.length);
     } finally {
-      mocks.happyHomeDir = '/test-only';
+      mocks.happyHomeDir = testHome;
       rmSync(home, { recursive: true, force: true });
     }
   });
@@ -462,7 +467,7 @@ describe('daemon resume fallback', () => {
           await closed;
         }));
         await rig.close();
-        mocks.happyHomeDir = '/test-only';
+        mocks.happyHomeDir = testHome;
       }
     }, 10_000);
 
@@ -672,7 +677,8 @@ describe('daemon resume fallback', () => {
     const owner = { ...codexOwner, flavor, codexThreadId: undefined, claudeSessionId: undefined, ...native };
     mocks.previousTaskProcess.mockReturnValue({ workspaceID: task.workspaceID, identity });
     mocks.persisted = { 'old-session': { ...fallback, savedAt: Date.now(), metadata: { ...owner, lifecycleState: 'running' } } };
-    const confirmTaskIdle = vi.fn(async () => ({ grantID: task.grantID, stillIdle: (): boolean => true }));
+    const confirmTaskIdle = vi.fn(async (): Promise<{ grantID: string; manualThrough?: number; stillIdle: () => boolean }> =>
+      ({ grantID: task.grantID, stillIdle: () => true }));
     const restart = () => {
       mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle });
       return boot({ automation: {
@@ -732,6 +738,19 @@ describe('daemon resume fallback', () => {
       expect(mocks.children()).toEqual([]);
     },
   );
+
+  it.skipIf(process.platform !== 'linux')('requires the Relay tail to match the proved manual AGY turn before persisting handoff', async () => {
+    const { task, confirmTaskIdle, sleeping } = await bootWithPreviousTaskOwner('agy', { agyConversationId: 'thread-old' });
+    const verified = { grantID: task.grantID, manualThrough: 15, stillIdle: () => true };
+    confirmTaskIdle.mockResolvedValue(verified);
+    const page = ownerPage(sleeping, [completedUserLine]);
+    mocks.get.mockResolvedValueOnce({ ...page, data: { ...page.data, sleepState: { ...page.data.sleepState, seq: 16 } } });
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toMatchObject({ status: 'rejected' });
+    expect(mocks.persistCodexSleepSession).not.toHaveBeenCalled();
+    mocks.get.mockResolvedValueOnce(page);
+    expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
+    expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ afterSeq: 12, task, phase: 'sleeping' });
+  });
 
   it.each([undefined, 'idle'] as const)('waits for a detached owner and wakes the same session/thread for trigger %s', async (trigger) => {
     await boot();

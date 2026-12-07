@@ -36,10 +36,11 @@ export type AnyAgyBackend = AgentBackend & {
  * Determine whether the Python SDK engine should be preferred.
  */
 export function shouldUseSdkEngine(opts: CreateAgyBackendOptions): boolean {
-  if (opts.forceEngine === 'sdk' || process.env.HAPPY_AGY_ENGINE === 'sdk') {
+  if (opts.forceEngine) return opts.forceEngine === 'sdk';
+  if (process.env.HAPPY_AGY_ENGINE === 'sdk') {
     return true;
   }
-  if (opts.forceEngine === 'cli' || process.env.HAPPY_AGY_ENGINE === 'cli') {
+  if (process.env.HAPPY_AGY_ENGINE === 'cli') {
     return false;
   }
   const hasApiKey = Boolean(opts.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);

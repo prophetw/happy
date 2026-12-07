@@ -31,7 +31,7 @@ import type {
 } from '@/agent/core/AgentBackend';
 import { resolveAgyBin, AGY_PRINT_TIMEOUT } from './constants';
 import { resolveAgyModelName, type DiscoveredModel } from './discoverModels';
-import { StreamJsonParser, type AgyResult, type AgyStepUpdate } from './streamJson';
+import { StreamJsonParser, type AgyResult, type AgyStepUpdate, type StreamJsonParserOptions } from './streamJson';
 import { AgyTurnCancelledError } from './types';
 import type { AgyPermissionHandler } from './permissionHandler';
 
@@ -98,7 +98,8 @@ export class AgyBackend implements AgentBackend {
   private conversationId: string | null = null;
 
   private child: ChildProcess | null = null;
-  private currentTurnParser: StreamJsonParser | null = null;
+  private readonly liveParsers = new Map<ChildProcess, StreamJsonParser>();
+  private currentTurn: StreamJsonParserOptions | null = null;
   private activeTurnResolve: (() => void) | null = null;
   private activeTurnReject: ((err: Error) => void) | null = null;
   private activeTurnStderr = '';
@@ -248,7 +249,7 @@ export class AgyBackend implements AgentBackend {
         this.activeTurnReject = reject;
       });
 
-      this.currentTurnParser = new StreamJsonParser({
+      this.currentTurn = {
         onStepUpdate: event => this.onStepUpdate?.(event.step_update),
         onInit: (event) => {
           if (event.conversation_id) {
@@ -296,8 +297,7 @@ export class AgyBackend implements AgentBackend {
           }
           this.emit(msg);
         },
-        log: this.log,
-      });
+      };
 
       // Send prompt via stream-json user event
       const payload = {
@@ -333,7 +333,7 @@ export class AgyBackend implements AgentBackend {
       this.isTurnRunning = false;
       this.activeTurnResolve = null;
       this.activeTurnReject = null;
-      this.currentTurnParser = null;
+      this.currentTurn = null;
       this.activeTurnStderr = '';
       if (this.pendingModelRestart) {
         this.pendingModelRestart = false;
@@ -421,18 +421,33 @@ export class AgyBackend implements AgentBackend {
       });
 
       this.child = child;
+      // A tool can finish between prompts. Keep its state with the child that
+      // reported it, including while a cancelled or replaced child is exiting.
+      const parser = new StreamJsonParser({
+        onInit: event => this.currentTurn?.onInit?.(event),
+        onResult: event => this.currentTurn?.onResult?.(event),
+        onStepUpdate: event => this.currentTurn?.onStepUpdate?.(event),
+        onMessage: message => {
+          if (this.currentTurn) this.currentTurn.onMessage?.(message);
+          else if (message.type === 'tool-result') this.emit(message);
+        },
+        log: this.log,
+      });
+      this.liveParsers.set(child, parser);
+      child.once('exit', () => this.liveParsers.delete(child));
       let initialized = false;
       let startupBuffer = '';
       const originalId = this.requireOriginalConversation ? this.conversationId : undefined;
 
       child.stdout?.setEncoding('utf8');
       child.stdout?.on('data', (chunk: string) => {
+        if (this.child !== child) return;
         if (!initialized) {
           // Check for initial init or result event
           startupBuffer += chunk;
           const lines = startupBuffer.split('\n');
           startupBuffer = lines.pop()!;
-          for (const line of lines) {
+          for (const [index, line] of lines.entries()) {
             const trimmed = line.trim();
             if (!trimmed) continue;
             try {
@@ -449,6 +464,9 @@ export class AgyBackend implements AgentBackend {
                   this.log(`Persistent agy initialized with conversation ID: ${data.conversation_id}`);
                 }
                 resolve();
+                const remainder = [...lines.slice(index + 1), startupBuffer].join('\n');
+                if (remainder) parser.feed(remainder);
+                startupBuffer = '';
                 return;
               } else if (data.event === 'result' && data.result?.status === 'ERROR') {
                 initialized = true;
@@ -459,11 +477,9 @@ export class AgyBackend implements AgentBackend {
               // Ignore non-JSON line during startup handshake
             }
           }
+          return;
         }
-
-        if (this.currentTurnParser && this.child === child) {
-          this.currentTurnParser.feed(chunk);
-        }
+        parser.feed(chunk);
       });
 
       child.stderr?.setEncoding('utf8');
@@ -488,6 +504,7 @@ export class AgyBackend implements AgentBackend {
       });
 
       child.on('close', (code: number | null) => {
+        this.liveParsers.delete(child);
         this.log(`Persistent agy process exited with code ${code ?? 'null'}`);
         // The close of a killed process arrives asynchronously, possibly after a
         // replacement was already spawned (model-change restart). Only clear the
@@ -533,6 +550,10 @@ export class AgyBackend implements AgentBackend {
   idleProcessPID(): number | undefined {
     if (!this.isStartingChild && !this.isTurnRunning && !this.pendingModelRestart && !this.child?.killed) return this.child?.pid;
     return undefined;
+  }
+
+  hasPendingTools(): boolean {
+    return Array.from(this.liveParsers.values()).some(parser => parser.hasPendingTools);
   }
 
   async hasSavedConversation(id: string): Promise<boolean> {

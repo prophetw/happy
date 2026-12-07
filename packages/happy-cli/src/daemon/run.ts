@@ -786,7 +786,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         catch { logger.warn(`[DAEMON RUN] Could not persist automation create evidence: ${code}`); }
       };
       const sleepGeneration = process.platform === 'linux' && !automationCreate && !env.HAPPY_TASK_ID
-        && !env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH && ['claude', 'codex', 'codebuddy'].includes(args[0])
+        && !env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH && ['claude', 'codex', 'codebuddy', 'agy'].includes(args[0])
         ? codexWake?.session.codexSleep.dispatchGeneration ?? randomBytes(16).toString('hex') : undefined;
       const happyProcess = spawnHappyCLI(args, {
         cwd,
@@ -1005,6 +1005,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (generation && since && since >= bootTimeMs) {
         if (!await taskBackendExited(pid ? [pid] : [], { generation, ownerStartTicks: sleep.ownerStartTicks })) return;
       } else if (!recordedOwnerStopped(session, dispatching)) return;
+      if (sleep.task && sleep.ownerStartTicks !== undefined && sleep.ownerSavedAt >= bootTimeMs
+          && !await taskBackendExited(pid ? [sleep.ownerPid, pid] : sleep.ownerPid, {
+            workspaceID: sleep.task.workspaceID, ownerStartTicks: sleep.ownerStartTicks,
+          })) return;
       if (sleepingSessions.get(id) !== session || shutdownRequested) return;
       const metadata = session.metadata.sleep && !session.metadata.sleep.sleepingAt
         ? { ...session.metadata, sleep: { ...session.metadata.sleep, sleepingAt: Date.now() } } : session.metadata;
@@ -1107,7 +1111,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           directoryIdentity = `${directory.dev}:${directory.ino}`;
         }
         if (workspaceID) {
-          if (tracked && local.flavor === 'codex') {
+          if (tracked && (local.flavor === 'codex' || local.flavor === 'agy')) {
             if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
             ownerStartTicks = await taskRunnerStartTicks(pid);
             if (ownerStartTicks === undefined) return rejected;
@@ -1141,6 +1145,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // instead names the ordinary input whose native turn it finished.
         || !(trigger === 'idle' ? page.hasUserInput : trigger === undefined && page.sleepCommand)
         || page.sleepState.seq < afterSeq || page.sleepState.archiveVersion >= afterSeq
+        || (idleTask?.manualThrough !== undefined && page.sleepState.seq !== idleTask.manualThrough)
         || !matchesSleepOwner(page.metadata, local, machineId, pid, threadId, workspaceID)
         || page.metadata.lifecycleState !== 'sleeping') return previous ? declinePrevious('previous-runner-relay-checkpoint') : rejected;
       const current = readPersistedSession(sessionId);
@@ -1329,6 +1334,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           { id: happySessionId, active: true, metadata },
           { startedBy: 'daemon', claudeStartingMode: 'remote' },
         );
+        if (sleeping && flavor === 'agy') launch.args.push('--engine', 'stream-json');
 
         if (task) {
           if (metadata.machineId !== machineId || launch.cwd !== task.directory || !launch.args.includes('--resume')

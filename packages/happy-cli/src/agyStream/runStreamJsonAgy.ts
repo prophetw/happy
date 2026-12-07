@@ -19,8 +19,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import React from 'react';
 import { render, type Instance as InkInstance } from 'ink';
-import { createTaskIdleSleep, taskIdleSleepWorkspace, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
-import { sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
+import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
 import { taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { AgyBackend } from './AgyBackend';
 import { ApiClient } from '@/api/api';
@@ -43,7 +42,7 @@ import type { AgentMessage } from '@/agent/core';
 import type { Session as ApiSession, PermissionMode } from '@/api/types';
 import type { SessionNotificationKind } from '@/api/pushNotifications';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
-import { createAgyBackend } from './createAgyBackend';
+import { createAgyBackend, shouldUseSdkEngine } from './createAgyBackend';
 import { DEFAULT_AGY_MODEL } from './constants';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
 import { extractSessionTitle } from './title';
@@ -110,15 +109,18 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     metadata: initialMachineMetadata,
   });
 
-  const discoveredModels = await discoverAgyModels({ log });
-
-  const initialModel = resolveAgyModelSelection(opts.model, undefined, discoveredModels) ?? DEFAULT_AGY_MODEL;
   const isSkipPermissions =
     opts.dangerouslySkipPermissions === true ||
     opts.permissionMode === 'bypassPermissions' ||
     opts.permissionMode === 'yolo';
   const initialPermissionMode: PermissionMode =
     opts.permissionMode ?? (isSkipPermissions ? 'bypassPermissions' : 'default');
+  const native = !shouldUseSdkEngine({ cwd: process.cwd(), permissionMode: initialPermissionMode, forceEngine: opts.forceEngine });
+  const discoveredModels = await discoverAgyModels({ log });
+  const catalogDefault = native && !discoveredModels.some(model => model.code === DEFAULT_AGY_MODEL)
+    ? discoveredModels[0]?.code
+    : DEFAULT_AGY_MODEL;
+  const initialModel = resolveAgyModelSelection(opts.model, undefined, discoveredModels) ?? catalogDefault ?? DEFAULT_AGY_MODEL;
 
   const initialConversationId = opts.resumeConversationId;
 
@@ -164,9 +166,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
   const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
-  const sleepWorkspace = taskIdleSleepWorkspace(opts.startedBy);
-  metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: !!sleepWorkspace, managed: !!sleepWorkspace });
-  const wakeAfterSeq = taskWakeAfterSeq(sleepWorkspace, reconnectSessionId, initialConversationId);
+  const { policy: sleepPolicy, scope: sleepScope } = backendIdleSleep(metadata, !settings.sandboxConfig?.enabled, native);
+  metadata.sleep = sleepPolicy;
+  const wakeAfterSeq = taskWakeAfterSeq(sleepScope, reconnectSessionId, initialConversationId);
   const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
   if (wakeAfterSeq !== undefined && !reconnecting) throw new Error('AGY task wake is missing the saved session key.');
   let response: ApiSession | null;
@@ -197,7 +199,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     metadata,
     state,
     response: reconnecting && response && wakeAfterSeq === undefined ? { ...response, metadataVersion: -1 } : response,
-    ...(sleepWorkspace ? { sessionOptions: { requireOutboxReceipts: true,
+    ...(sleepScope ? { sessionOptions: { requireOutboxReceipts: true,
       ...(wakeAfterSeq !== undefined ? { initialReceivedSeq: wakeAfterSeq, deferMessageReception: true } : {}),
     } } : {}),
     onSessionSwap: (newSession) => {
@@ -257,6 +259,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const tokenSpeed = new AgyTokenSpeedTracker();
 
   let displayedModel = initialModel;
+  let permissionMode = initialPermissionMode;
   // Last model/effort selection received from the app (message meta). Unlike the
   // per-message mode below, these persist across turns so an effort-only update
   // re-combines with the current model, mirroring the legacy engine's contract.
@@ -269,8 +272,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     model: initialModel,
     models: discoveredModels,
     conversationId: initialConversationId,
-    requireOriginalConversation: !!sleepWorkspace,
-    forceEngine: opts.forceEngine,
+    requireOriginalConversation: !!sleepScope,
+    forceEngine: native ? 'cli' : 'sdk',
     onStepUpdate: step => tokenSpeed.observeStep(step),
     log,
     onConversationId: (cid) => {
@@ -298,17 +301,16 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   });
 
   const nativeBackend = backend instanceof AgyBackend ? backend : undefined;
-  if (!nativeBackend && sleepWorkspace) {
-    metadata.sleep = sessionSleepPolicy(metadata, { nativeSupported: false });
-    void session.updateMetadata(current => ({ ...current, sleep: metadata.sleep }));
-  }
   if (wakeAfterSeq !== undefined && !nativeBackend) {
     await session.close();
     throw new Error('AGY task wake requires the native stream-json engine.');
   }
-  const taskSleep = sleepWorkspace && response && nativeBackend
-    ? createTaskIdleSleep(session, response, wakeAfterSeq, { policy: metadata.sleep!, ordinary: false }) : undefined;
-  const pendingTools = new Set<string>();
+  const taskSleep = sleepScope && response && nativeBackend
+    ? createTaskIdleSleep(session, response, wakeAfterSeq, {
+      policy: sleepPolicy,
+      ordinary: typeof sleepScope !== 'string',
+      resume: () => ({ permissionMode, model: displayedModel }),
+    }) : undefined;
 
   // Terminal UI (only with a real TTY; the daemon runs headless).
   const messageBuffer = new MessageBuffer();
@@ -344,10 +346,6 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   };
 
   const onBackendMessage = (msg: AgentMessage) => {
-    if (taskSleep) {
-      if (msg.type === 'tool-call') pendingTools.add(msg.callId);
-      if (msg.type === 'tool-result') pendingTools.delete(msg.callId);
-    }
     if (verbose) {
       log(`Backend message: ${JSON.stringify(msg).slice(0, 200)}`);
     }
@@ -523,17 +521,17 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       const specialCommand = parseSpecialCommand(promptText);
       if (specialCommand.type === 'clear') {
         log('Detected /clear command');
-        messageQueue.pushIsolateAndClear(promptText, mode, attachmentsForThisMessage);
+        messageQueue.pushIsolateAndClear(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
       }
       if (specialCommand.type === 'usage') {
         log('Detected /usage command');
-        messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage);
+        messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
       }
       if (specialCommand.type === 'skills') {
         log('Detected /skills command');
-        messageQueue.pushIsolateAndClear(promptText, mode, attachmentsForThisMessage);
+        messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
       }
 
@@ -587,15 +585,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
     while (!shouldExit) {
       const signal = abortController.signal;
-      if (taskSleep && sleepWorkspace && nativeBackend && await taskSleep.trySleep(
-        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !pendingTools.size,
+      if (taskSleep && sleepScope && nativeBackend && await taskSleep.trySleep(
+        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !nativeBackend.hasPendingTools(),
         async id => {
           const pid = nativeBackend.idleProcessPID();
           if (!pid || !await nativeBackend.hasSavedConversation(id)) return false;
-          const processes = await taskBackendIdle(sleepWorkspace, pid);
+          const processes = await taskBackendIdle(sleepScope, pid);
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-            return processes.reason === 'process-read' ? 'retry' : false;
+            return processes.reason === 'process-read' ? 'retry' : 'native-work';
           }
           return true;
         },
@@ -610,8 +608,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       const abortCountAtTurnStart = abortCount;
 
       if (batch.mode.permissionMode) {
-        backend.setPermissionMode(batch.mode.permissionMode);
-        permissionHandler.setPermissionMode(batch.mode.permissionMode);
+        permissionMode = batch.mode.permissionMode;
+        backend.setPermissionMode(permissionMode);
+        permissionHandler.setPermissionMode(permissionMode);
       }
       if (batch.mode.model && batch.mode.model !== displayedModel) {
         displayedModel = batch.mode.model;
@@ -627,6 +626,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
 
       const specialCommand = parseSpecialCommand(batch.message);
+      if (taskSleep && (specialCommand.type === 'clear' || specialCommand.type === 'usage' || specialCommand.type === 'skills')) {
+        session.markUserMessageDelivered(batch.seq);
+      }
       if (specialCommand.type === 'clear') {
         log('Handling /clear command - resetting agy session');
         cancelActiveTitleSync?.();
@@ -678,6 +680,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('completed'));
+          if (abortCountAtTurnStart === abortCount) taskSleep?.completed(batch.seq, backend.getConversationId());
         } catch (error) {
           const errText = `⚠️ Failed to fetch usage: ${error instanceof Error ? error.message : String(error)}`;
           log(errText);
@@ -735,6 +738,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('completed'));
+          if (abortCountAtTurnStart === abortCount) taskSleep?.completed(batch.seq, backend.getConversationId());
         } catch (error) {
           const errText = `⚠️ Failed to fetch skills: ${error instanceof Error ? error.message : String(error)}`;
           log(errText);

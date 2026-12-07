@@ -8,6 +8,7 @@ import { Journal } from './journal';
 import { serveJsonLines } from './main';
 import type { MessagePage, Transport } from './relay';
 import type { DecryptedMachine, DecryptedSession } from '../api';
+import { readManualCompletedTurn } from './sessionRead';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach(p => rmSync(p, { recursive: true, force: true })));
@@ -33,6 +34,23 @@ const req = (method: string, fields: Record<string, unknown> = {}) => ({ version
 const create = req('tasks.create', { requestID: 'r1', machineID: 'm1', directory: '/fixture' });
 const send = req('sessions.send', { requestID: 'send1', sessionID: 's1', text: 'do fixture work' });
 const call = async (s: ReturnType<typeof setup>, input: unknown) => await s.control.handle(input) as any;
+
+it('proves a manual completion from contiguous Relay rows without accepting an automation receipt', async () => {
+    const input = { id: 'manual', seq: 10, localId: 'ac783c70-0d64-4719-b83c-804686226228',
+        content: { role: 'user', content: { type: 'text', text: 'continue' } } };
+    const start = agentRow(11, { t: 'turn-start' });
+    const complete = agentRow(12, { t: 'turn-end', status: 'completed' });
+    const prove = (rows: MessagePage['messages']) => readManualCompletedTurn(10, async cursor => ({
+        messages: rows.filter(row => row.seq > cursor).slice(0, 2), hasMore: rows.some(row => row.seq > cursor + 2),
+    }));
+    await expect(prove([input, start, complete])).resolves.toBe(12);
+    await expect(prove([input, agentRow(11, { t: 'turn-end', status: 'cancelled' }, undefined, 'interrupted'),
+        { ...start, seq: 12 }, { ...complete, seq: 13 }])).resolves.toBe(13);
+    await expect(prove([{ ...input, localId: 'automation:old-request' }, start, complete])).resolves.toBeUndefined();
+    await expect(prove([input, complete])).resolves.toBeUndefined();
+    await expect(prove([input, start, agentRow(12, { t: 'turn-end', status: 'completed' }, undefined, 'other-turn')])).resolves.toBeUndefined();
+    await expect(prove([input, start, complete, { ...input, seq: 13 }])).resolves.toBeUndefined();
+});
 
 function agentRow(seq: number, ev: Record<string, unknown>, item?: string, turn = 't1'): MessagePage['messages'][number] {
     return { id: `message_${seq}`, seq, localId: null,
