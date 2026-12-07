@@ -98,6 +98,10 @@ export function buildAutomationCatalog(metadata: MachineMetadata | null | undefi
     return agents.filter(entry => metadata?.cliAvailability?.[entry.agent] !== false);
 }
 
+export function automationDefaultAgent(catalog: AutomationAgentCatalog[]): AutomationAgentCatalog['agent'] {
+    return (catalog.find(c => c.agent === AUTOMATION_DEFAULT_AGENT) ?? catalog[0])?.agent ?? AUTOMATION_DEFAULT_AGENT;
+}
+
 export function automationDefaults(catalog: AutomationAgentCatalog[], agent: string) {
     const entry = catalog.find(c => c.agent === agent) ?? catalog[0];
     return { agent: entry.agent, model: entry.defaultModel, permissionMode: entry.defaultPermissionMode, effort: entry.defaultEffort };

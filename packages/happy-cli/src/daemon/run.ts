@@ -44,7 +44,7 @@ import {
 } from './sessionEnvironment';
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
-import { AUTOMATION_DEFAULT_AGENT, buildAutomationCatalog } from './automationOptions';
+import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
@@ -1704,13 +1704,14 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
         options: () => {
-            const catalog = buildAutomationCatalog(apiMachine.machineMetadata).map(entry => ({
+            const entries = buildAutomationCatalog(apiMachine.machineMetadata);
+            const catalog = entries.map(entry => ({
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
                 efforts: entry.efforts, defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode,
                 defaultEffort: entry.defaultEffort,
                 ...(entry.codebuddy ? { codebuddy: entry.codebuddy } : {}),
             }));
-            return { defaultAgent: AUTOMATION_DEFAULT_AGENT, catalog, policy: options.automation?.registration.launchOptions };
+            return { defaultAgent: automationDefaultAgent(entries), catalog, policy: options.automation?.registration.launchOptions };
         },
         stop: stopSession,
         observe: observeAutomationSession,

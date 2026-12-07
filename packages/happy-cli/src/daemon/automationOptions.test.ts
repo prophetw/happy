@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AcpSessionConfigSnapshot } from '@/agent/acp/sessionConfigMetadata';
 import { MachineMetadataSchema } from '@/api/types';
 import { codeBuddyOptionsFromSnapshot } from '@/codebuddy/runCodeBuddy';
-import { buildAutomationCatalog } from './automationOptions';
+import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
 
 describe('automation catalog parity with published Happy machine models', () => {
     const metadata = {
@@ -23,6 +23,16 @@ describe('automation catalog parity with published Happy machine models', () => 
             .some(a => a.agent === 'agy')).toBe(false);
         expect(buildAutomationCatalog({ ...metadata, agyModels: undefined }).find(a => a.agent === 'agy')?.models ?? [])
             .not.toContainEqual(expect.objectContaining({ key: 'Gemini 3.8 Flash (High)' }));
+    });
+
+    it('falls back to an installed default agent without changing the Codex preference', () => {
+        expect(automationDefaultAgent(buildAutomationCatalog(metadata))).toBe('codex');
+        expect(automationDefaultAgent(buildAutomationCatalog({ ...metadata,
+            cliAvailability: { ...metadata.cliAvailability, codex: false },
+        }))).toBe('claude');
+        expect(automationDefaultAgent(buildAutomationCatalog({ ...metadata,
+            cliAvailability: { claude: false, codex: false, agy: false },
+        }))).toBe('codex');
     });
 
     it('shares CodeBuddy discovery with automation without changing its defaults', () => {
