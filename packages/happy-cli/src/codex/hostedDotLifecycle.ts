@@ -431,7 +431,7 @@ export function clearHostedDot(raw: ClearRequest) {
             if (floor(c.directory) > c.epoch) throw Error('hosted_lifecycle_epoch_changed');
             write(join(c.directory, 'reset-epoch.json'), { epoch: c.epoch });
             removeHostedStorage(c.directory);
-            for (const name of ['config.json', HOSTED_INSTRUCTION_FILE, 'control.json', 'task-gateway.json', 'events', 'recovery.json', 'bootstrap.json', 'owner.json', 'admission-intent.json', 'admission-status.json']) {
+            for (const name of ['config.json', HOSTED_INSTRUCTION_FILE, 'control.json', 'task-gateway.json', 'events', 'attachments', 'recovery.json', 'bootstrap.json', 'owner.json', 'admission-intent.json', 'admission-status.json']) {
                 const path = join(c.directory, name); safePath(path); rmSync(path, { recursive: true, force: true });
             }
             for (const name of ['sessions', 'archived_sessions']) { const path = join(c.codexHome, name); safePath(path); rmSync(path, { recursive: true, force: true }); }

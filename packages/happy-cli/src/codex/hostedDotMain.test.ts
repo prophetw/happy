@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
@@ -8,6 +8,7 @@ import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdO
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
     attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
+    downloadAttachment: vi.fn(),
     interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[],
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
 }));
@@ -33,6 +34,7 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
     rpcHandlerManager = { registerHandler() {} };
     waitForConnection = async () => {}; updateMetadata = h.metadata;
     updateAgentState = async (update: (prev: object) => object) => { h.stateUpdates.push(update({})); };
+    downloadAndDecryptAttachment = (ref: string) => h.downloadAttachment(ref);
     sendSessionDeath() {} keepAlive() {} close = async () => { clearInterval(this.timer); };
     sendSessionProtocolMessageVerified = async (envelope: unknown, localId: string) => { await h.flush(); h.sent.push({ localId, envelope }); };
     sendSessionProtocolMessagesVerified = async (rows: any[]) => { await h.flush(); h.sent.push(...rows); return rows.map(row => row.localId); };
@@ -75,6 +77,29 @@ function fixture(gateway = false, imported = false, seed?: (state: any) => void,
 
 }
 const row = (seq: number, text: string, deliveryMode = 'queue') => ({ id: String(seq), seq, body: { role: 'user', content: { type: 'text', text }, meta: { deliveryMode } } });
+const fileRow = (seq: number, ref: string, name = 'image.png', mimeType?: string) => ({
+    id: `file-${seq}`,
+    seq,
+    body: {
+        role: 'session',
+        content: {
+            type: 'session',
+            data: {
+                id: `ev-${seq}`,
+                time: 1000 + seq,
+                role: 'user',
+                ev: {
+                    t: 'file',
+                    ref,
+                    name,
+                    size: 16,
+                    ...(mimeType ? { mimeType } : {}),
+                },
+            },
+        },
+    },
+});
+const pngBytes = () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
 const emit = (method: string, params: any) => {
     h.options.notificationTransaction(() => {
     h.options.onNotification(method, { threadId: 'native-thread', ...params });
@@ -82,7 +107,7 @@ const emit = (method: string, params: any) => {
     if (method === 'turn/completed') h.event({ type: 'task_complete', thread_id: 'native-thread', turn_id: params.turn.id, status: params.turn.status });
     });
 };
-beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
+beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.downloadAttachment.mockReset().mockResolvedValue(null); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
 beforeEach(() => {
     h.clients = [];
     h.metadata.mockReset().mockResolvedValue(undefined);
@@ -1179,5 +1204,213 @@ it('keeps a mixed completed and still-running original history blocked without r
         await vi.waitFor(() => expect(f.state().inputs[0].status).toBe('completed'));
         expect(f.state()).toMatchObject({ status: 'blocked', error: 'hosted_input_unconfirmed', inputs: [{ status: 'completed' }, { status: 'unknown' }] });
         expect(h.send).not.toHaveBeenCalled();
+    } finally { await f.stop(); }
+});
+
+it('downloads, caches privately, and forwards image attachments for image+text and image-only turns', async () => {
+    h.downloadAttachment.mockResolvedValue(pngBytes());
+    h.send.mockImplementation(async (_text: string, opts: any) => {
+        const turnId = `turn-${h.send.mock.calls.length}`;
+        emit('turn/started', { turn: { id: turnId } });
+        emit('turn/completed', { turn: { id: turnId, status: 'completed' } });
+        expect(opts.extraInputItems).toHaveLength(1);
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(fileRow(1, 'sessions/session/attachments/a.enc', 'shot.png', 'image/png'), row(2, '看这张图'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+        const cachedPath1 = join(f.config.directory, 'attachments', 'e0-s1-0.png');
+        expect(existsSync(cachedPath1)).toBe(true);
+        expect(lstatSync(cachedPath1).mode & 0o777).toBe(0o600);
+        expect(h.send.mock.calls[0][0]).toBe('看这张图');
+        expect(h.send.mock.calls[0][1].extraInputItems).toEqual([{ type: 'localImage', path: cachedPath1 }]);
+        expect(f.state().inputs[0].attachments?.[0]?.localPath).toBe(cachedPath1);
+
+        // Image-only message (empty text) must be accepted without hosted_invalid_input_text.
+        h.rows.push(fileRow(3, 'sessions/session/attachments/b.enc', 'only.png'), row(4, ''));
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        const cachedPath2 = join(f.config.directory, 'attachments', 'e0-s3-0.png');
+        expect(h.send.mock.calls[1][0]).toBe('');
+        expect(h.send.mock.calls[1][1].extraInputItems).toEqual([{ type: 'localImage', path: cachedPath2 }]);
+        expect(f.state().pendingAttachments).toBeUndefined();
+    } finally { await f.stop(); }
+});
+
+it('persists pendingAttachments across producer restart and delivers multi-image turns in order', async () => {
+    h.downloadAttachment.mockResolvedValue(pngBytes());
+    h.send.mockImplementation(async () => {
+        emit('turn/started', { turn: { id: 'multi-turn' } });
+        emit('turn/completed', { turn: { id: 'multi-turn', status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(fileRow(1, 'sessions/session/attachments/one.enc', 'one.png'));
+        await vi.waitFor(() => expect(f.state().afterSeq).toBe(1));
+        expect(f.state().pendingAttachments).toHaveLength(1);
+
+        await f.restart();
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(fileRow(2, 'sessions/session/attachments/two.enc', 'two.png'), row(3, '两张图'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.send.mock.calls[0][1].extraInputItems).toEqual([
+            { type: 'localImage', path: join(f.config.directory, 'attachments', 'e0-s1-0.png') },
+            { type: 'localImage', path: join(f.config.directory, 'attachments', 'e0-s2-1.png') },
+        ]);
+        expect(f.state().pendingAttachments).toBeUndefined();
+    } finally { await f.stop(); }
+});
+
+it('forwards attachments on steer and reuses cached localPath if steer falls back to normal dispatch', async () => {
+    h.downloadAttachment.mockResolvedValue(pngBytes());
+    let finishFirst!: () => void;
+    const firstDone = new Promise<void>(resolve => { finishFirst = resolve; });
+    h.send.mockImplementation(async (text: string) => {
+        const turnId = text === 'first' ? 'turn-1' : 'turn-2';
+        emit('turn/started', { turn: { id: turnId } });
+        if (text === 'first') await firstDone;
+        else emit('turn/completed', { turn: { id: turnId, status: 'completed' } });
+    });
+    h.steer.mockResolvedValue(true);
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(row(1, 'first'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('accepted'));
+
+        h.rows.push(fileRow(2, 'sessions/session/attachments/steer.enc', 'steer.png'), row(3, '追问图', 'steer'));
+        await vi.waitFor(() => expect(h.steer).toHaveBeenCalledTimes(1));
+        const steerPath = join(f.config.directory, 'attachments', 'e0-s2-0.png');
+        expect(h.steer).toHaveBeenCalledWith('追问图', [{ type: 'localImage', path: steerPath }], { reportRejection: true });
+        emit('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
+        finishFirst();
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+
+        // Now test fallback: active turn completes while attachment download is still in flight.
+        let finishThird!: () => void;
+        const thirdDone = new Promise<void>(resolve => { finishThird = resolve; });
+        h.send.mockImplementationOnce(async () => {
+            emit('turn/started', { turn: { id: 'turn-3' } });
+            await thirdDone;
+        });
+        h.rows.push(row(4, 'third'));
+        await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('accepted'));
+
+        let releaseDownload!: (data: Uint8Array) => void;
+        h.downloadAttachment.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { releaseDownload = resolve; }));
+        h.rows.push(fileRow(5, 'sessions/session/attachments/fallback.enc', 'fb.png'), row(6, 'fallback steer', 'steer'));
+        await vi.waitFor(() => expect(releaseDownload).toBeTypeOf('function'));
+
+        emit('turn/completed', { turn: { id: 'turn-3', status: 'completed' } });
+        finishThird();
+        await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('completed'));
+        releaseDownload(pngBytes());
+
+        await vi.waitFor(() => expect(f.state().inputs[3]?.status).toBe('completed'));
+        const fbPath = join(f.config.directory, 'attachments', 'e0-s5-0.png');
+        expect(h.steer).toHaveBeenCalledTimes(1);
+        expect(h.send.mock.calls.at(-1)?.[0]).toBe('fallback steer');
+        expect(h.send.mock.calls.at(-1)?.[1]?.extraInputItems).toEqual([{ type: 'localImage', path: fbPath }]);
+        // Cached localPath was reused instead of re-downloading on fallback dispatch.
+        expect(h.downloadAttachment).toHaveBeenCalledTimes(2);
+    } finally { finishFirst?.(); await f.stop(); }
+});
+
+it('reconciles an unbound pure-image turn without replaying it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hosted-img-reconcile-'));
+    try {
+        const expectedPath = join(dir, 'attachments', 'e0-s1-0.png');
+        h.history = [{
+            id: 'image-only-turn',
+            status: 'completed',
+            items: [
+                { type: 'userMessage', content: [{ type: 'localImage', path: expectedPath }] },
+                { type: 'agentMessage', id: 'agent-1', text: 'saw image' },
+            ],
+        }];
+        const f = fixture(false, false, state => {
+            state.threadId = 'native-thread';
+            state.status = 'blocked';
+            state.error = 'hosted_input_unconfirmed';
+            state.inputs = [{
+                epoch: 0,
+                delivery: 'queue',
+                seq: 2,
+                id: 'img-only',
+                text: '',
+                attachments: [{ seq: 1, id: 'file-1', ref: 'sessions/session/attachments/a.enc', name: 'a.png', size: 12, localPath: expectedPath }],
+                status: 'unknown',
+                beforeTurns: [],
+            }];
+        });
+        try {
+            await vi.waitFor(() => expect(f.state()).toMatchObject({
+                status: 'ready',
+                error: null,
+                inputs: [{ id: 'img-only', status: 'completed', turnId: 'image-only-turn' }],
+            }));
+            expect(h.send).not.toHaveBeenCalled();
+            expect(h.resume).toHaveBeenCalledTimes(1);
+        } finally { await f.stop(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('handles permanent attachment errors explicitly and rejects unsafe refs without downloading', async () => {
+    h.send.mockImplementation(async () => {
+        emit('turn/started', { turn: { id: 'partial-turn' } });
+        emit('turn/completed', { turn: { id: 'partial-turn', status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+
+        // 1. Pure-image with unsupported bytes -> rejected with hosted_attachment_unreadable
+        h.downloadAttachment.mockResolvedValueOnce(new TextEncoder().encode('not-an-image'));
+        h.rows.push(fileRow(1, 'sessions/session/attachments/bad.enc', 'bad.heic'), row(2, ''));
+        await vi.waitFor(() => expect(f.state().inputs[0]).toMatchObject({ status: 'rejected', error: 'hosted_attachment_unreadable' }));
+        expect(h.send).not.toHaveBeenCalled();
+        expect(f.state().outputs).toContainEqual(expect.objectContaining({ localId: 'hosted:0:input-rejected:2' }));
+
+        // 2. Cross-session / traversal ref -> rejected without calling downloadAndDecryptAttachment
+        h.rows.push(fileRow(3, 'sessions/other/attachments/evil.enc', 'evil.png'), row(4, ''));
+        await vi.waitFor(() => expect(f.state().inputs[1]).toMatchObject({ status: 'rejected', error: 'hosted_attachment_unreadable' }));
+        expect(h.downloadAttachment).toHaveBeenCalledTimes(1);
+
+        // 3. Image+text with 1 permanent 404 + 1 valid PNG -> emits attachment-skipped notice and sends text + valid PNG
+        const err404 = Object.assign(new Error('not found'), { response: { status: 404 } });
+        h.downloadAttachment.mockRejectedValueOnce(err404).mockResolvedValueOnce(pngBytes());
+        h.rows.push(
+            fileRow(5, 'sessions/session/attachments/missing.enc', 'missing.png'),
+            fileRow(6, 'sessions/session/attachments/good.enc', 'good.png'),
+            row(7, '保留这句'),
+        );
+        await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('completed'));
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.send.mock.calls[0][0]).toBe('保留这句');
+        expect(h.send.mock.calls[0][1].extraInputItems).toEqual([
+            { type: 'localImage', path: join(f.config.directory, 'attachments', 'e0-s6-1.png') },
+        ]);
+        expect(f.state().outputs).toContainEqual(expect.objectContaining({ localId: 'hosted:0:attachment-skipped:7' }));
+    } finally { await f.stop(); }
+});
+
+it('retries transient attachment download failures without dropping the queued message', async () => {
+    const netErr = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+    h.downloadAttachment.mockRejectedValueOnce(netErr).mockResolvedValueOnce(pngBytes());
+    h.send.mockImplementation(async () => {
+        emit('turn/started', { turn: { id: 'retry-img-turn' } });
+        emit('turn/completed', { turn: { id: 'retry-img-turn', status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push(fileRow(1, 'sessions/session/attachments/retry.enc', 'retry.png'), row(2, '重试看图'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 4000 });
+        expect(f.state().error).toBeNull();
+        expect(h.downloadAttachment).toHaveBeenCalledTimes(2);
+        expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
 });

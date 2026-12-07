@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { chmodSync, linkSync, lstatSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { statusHostedDot, startHostedDot } from './hostedDotLifecycle';
+import { statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot } from './hostedDotLifecycle';
 import { HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -114,5 +114,26 @@ it('startHostedDot skips rewriting settings.json when unchanged and writes when 
         startHostedDot({ config: f.config, entrypoint: entry, settings: { model: 'fixture', effort: 'low' } });
         const third = lstatSync(settingsFile, { bigint: true });
         expect(third.ino).not.toBe(first.ino);
+    } finally { rmSync(f.directory, { recursive: true, force: true }); }
+});
+
+it('clearHostedDot removes cached attachments directory along with runtime state', async () => {
+    const f = fixture();
+    const attachmentsDir = join(f.directory, 'attachments');
+    try {
+        mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(attachmentsDir, 'e0-s1-0.png'), 'png', { mode: 0o600 });
+        mkdirSync(f.config.codexHome, { recursive: true, mode: 0o700 });
+        const request = {
+            directory: f.directory,
+            dotId: f.config.dotId,
+            sessionId: f.config.sessionId,
+            requestId: randomUUID(),
+            epoch: 1,
+            codexHome: f.config.codexHome,
+        };
+        await prepareHostedDotClear(request);
+        clearHostedDot(request);
+        expect(existsSync(attachmentsDir)).toBe(false);
     } finally { rmSync(f.directory, { recursive: true, force: true }); }
 });

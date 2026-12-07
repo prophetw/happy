@@ -18,7 +18,20 @@ export const HostedInstructionSettings = z.strictObject({
     instruction: z.string().trim().min(1).max(2000),
 });
 export const HOSTED_INSTRUCTION_FILE = 'instruction.json';
+export const HOSTED_MAX_ATTACHMENTS_PER_MESSAGE = 20;
+export const HostedAttachmentRef = z.object({
+    seq: z.number().int().positive(),
+    id: z.string().min(1).max(256),
+    ref: z.string().max(1024),
+    name: z.string().max(512),
+    size: z.number().int().nonnegative(),
+    mimeType: z.string().max(128).optional(),
+    localPath: z.string().startsWith('/').optional(),
+});
+export type HostedAttachmentRef = z.infer<typeof HostedAttachmentRef>;
 const Input = z.object({ epoch: z.number().int().nonnegative().default(0), delivery: z.enum(['queue', 'steer']).default('queue'), origin: z.enum(['user','task-result']).optional(), seq: z.number().int().positive().optional(), id: z.string(), text: z.string(), permissionMode: z.string().optional(),
+    attachments: z.array(HostedAttachmentRef).max(HOSTED_MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+    droppedAttachments: z.number().int().positive().optional(),
     status: z.enum(['queued', 'dispatching', 'accepted', 'completed', 'interrupted', 'failed', 'unknown', 'rejected']),
     turnId: z.string().optional(), acceptedAt: z.number().int().positive().optional(), beforeTurns: z.array(z.string()).optional(), error: z.string().optional() }).refine(row => row.origin === 'task-result' || row.seq !== undefined, 'hosted_user_receipt_required');
 export const HostedAuthorityMetadata = z.strictObject({ version: z.literal(1),
@@ -44,6 +57,8 @@ export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.op
     status: z.enum(['starting', 'ready', 'running', 'blocked', 'stopped']), error: z.string().nullable(),
     bootstrap: z.object({ stage: z.enum(['injecting', 'applied']), threadId: z.string() }).optional(),
     inputs: z.array(Input).max(HOSTED_INPUT_MAX_ROWS), outputs: z.array(z.object({ localId: z.string(), envelope: z.unknown(), sent: z.boolean() })).max(HOSTED_OUTPUT_MAX_ROWS),
+    pendingAttachments: z.array(HostedAttachmentRef).max(HOSTED_MAX_ATTACHMENTS_PER_MESSAGE).optional(),
+    droppedPendingAttachments: z.number().int().positive().optional(),
     outputReceipts: z.array(z.string()).default([]),
     controls: z.array(z.string()).default([]) });
 export type HostedState = z.infer<typeof HostedDotJournal>;

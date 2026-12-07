@@ -17,10 +17,11 @@ import { readCodexModelCatalog } from './discoverModels';
 import { CodexAppServerClient, CodexRpcError } from './codexAppServerClient';
 import { ApiClient } from '../api/api';
 import { ApiSessionClient, type ReceivedSessionMessage } from '../api/apiSession';
-import { UserMessageSchema } from '../api/types';
+import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
-import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, HostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, type HostedState } from './hostedDotState';
+import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, HostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, type HostedAttachmentRef, type HostedState } from './hostedDotState';
+import { hostedPromptText, prepareHostedRowAttachments, turnMatchesHostedInput } from './hostedDotAttachments';
 import { hostedStorageBackend, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS, HOSTED_STORAGE_LIMIT, HOSTED_RECEIPT_CHECKPOINT, HOSTED_RETENTION_PAUSED } from './hostedDotStorage';
 import type { AgentState, Metadata } from '../api/types';
 import type { ThreadTurn } from './codexAppServerTypes';
@@ -58,6 +59,14 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
     }
     if (data.codexErrorInfo === 'usageLimitExceeded') {
         return { code: 'hosted_model_usage_limit', reason: '模型的使用额度已用完。请在额度恢复后重新发送。' };
+    }
+    const detailMessage = error instanceof CodexRpcError
+        ? error.rpcMessage
+        : typeof data.message === 'string'
+            ? data.message
+            : '';
+    if (/image.*not supported|does not support image|multimodal|vision/i.test(detailMessage)) {
+        return { code: 'hosted_model_image_unsupported', reason: '当前模型不支持图片输入。请切换到支持图片的模型后重试。' };
     }
     // Provider messages may quote input or expose configuration. Only send known,
     // bounded reasons to the transcript and keep a stable code in the journal.
@@ -386,18 +395,55 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (state.inputs.some(row => row.seq === message.seq)) {
             state.afterSeq = message.seq; persist(); return;
         }
+        const fileParsed = FileEventMessageSchema.safeParse(message.body);
+        if (fileParsed.success) {
+            if (!state.pendingAttachments?.some(att => att.seq === message.seq)) {
+                const ev = fileParsed.data.content.data.ev;
+                if ((state.pendingAttachments?.length ?? 0) >= HOSTED_MAX_ATTACHMENTS_PER_MESSAGE) {
+                    state.droppedPendingAttachments = (state.droppedPendingAttachments ?? 0) + 1;
+                } else {
+                    const att: HostedAttachmentRef = {
+                        seq: message.seq,
+                        id: (message.id || String(message.seq)).slice(0, 256),
+                        ref: ev.ref.slice(0, 1024),
+                        name: ev.name.slice(0, 512),
+                        size: Math.max(0, Math.trunc(ev.size)),
+                        ...(ev.mimeType ? { mimeType: ev.mimeType.slice(0, 128) } : {}),
+                    };
+                    const pendingBytes = state.pendingAttachments ? Buffer.byteLength(JSON.stringify(state.pendingAttachments)) : 0;
+                    if (logicalBytes + pendingBytes + Buffer.byteLength(JSON.stringify(att)) + 1 < OUTPUT_QUEUE_HIGH_BYTES) {
+                        state.pendingAttachments = [...(state.pendingAttachments ?? []), att];
+                    } else {
+                        state.droppedPendingAttachments = (state.droppedPendingAttachments ?? 0) + 1;
+                    }
+                }
+            }
+            state.afterSeq = message.seq; persist(); return;
+        }
         const parsed = UserMessageSchema.safeParse(message.body);
         let failure: InputFailure | undefined;
         let deliveryMode: HostedInput['delivery'] = 'queue';
         if (parsed.success) {
             const body = parsed.data;
+            const pendingAttachments = state.pendingAttachments?.length
+                ? state.pendingAttachments.map(att => ({ ...att }))
+                : undefined;
+            const droppedAttachments = state.droppedPendingAttachments;
+            delete state.pendingAttachments;
+            delete state.droppedPendingAttachments;
             deliveryMode = body.meta?.deliveryMode === 'steer' ? 'steer' : 'queue';
             const input: HostedInput = {
                 epoch: state.epoch, seq: message.seq, id: message.id, text: body.content.text,
                 ...(body.meta?.permissionMode === undefined ? {} : { permissionMode: body.meta.permissionMode }),
+                ...(pendingAttachments ? { attachments: pendingAttachments } : {}),
+                ...(droppedAttachments ? { droppedAttachments } : {}),
                 delivery: deliveryMode, status: 'queued',
             };
-            if (!input.text.trim() || /[\uD800-\uDFFF]/u.test(input.text)) {
+            const hasText = input.text.trim().length > 0;
+            const hasAttachments = (input.attachments?.length ?? 0) > 0;
+            if (droppedAttachments && !hasText && !hasAttachments) {
+                failure = { code: 'hosted_input_journal_full', reason: 'Dot 的会话存储空间不足。请等排队的消息处理完再重试，或在新的对话中发送。' };
+            } else if ((!hasText && !hasAttachments) || /[\uD800-\uDFFF]/u.test(input.text)) {
                 failure = { code: 'hosted_invalid_input_text', reason: 'Dot 无法发送空白或含无效 Unicode 的文本。请检查正文后重新发送。' };
             } else if (state.inputs.length >= HOSTED_INPUT_MAX_ROWS
                 || logicalBytes + Buffer.byteLength(JSON.stringify(input)) + 1 >= OUTPUT_QUEUE_HIGH_BYTES) {
@@ -409,6 +455,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 traceRetry(input, 'inbound');
             }
         } else if (plainUserInput.safeParse(message.body).success) {
+            delete state.pendingAttachments;
+            delete state.droppedPendingAttachments;
             failure = { code: 'hosted_invalid_input_format', reason: 'Dot 无法读取这条消息的格式。请更新客户端，或复制正文后重新发送。' };
         }
         if (failure) {
@@ -441,7 +489,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         let confirmed = false;
         for (const row of state.inputs.filter(r => ['dispatching', 'accepted', 'unknown'].includes(r.status))) {
             const unboundCandidates = row.turnId ? [] : hostedUnboundRecoveryTurns(turns, row.beforeTurns, state.retiredUserSeq !== undefined);
-            const matching = row.turnId ? turns.filter(t => t.id === row.turnId && (row.status === 'accepted' || t.items?.some((i: any) => i.type === 'userMessage' && i.content?.some((p: any) => p.type === 'text' && p.text === row.text)))) : unboundCandidates.filter(t => t.items?.some((i: any) => i.type === 'userMessage' && i.content?.some((p: any) => p.type === 'text' && p.text === row.text)));
+            const matching = row.turnId
+                ? turns.filter(t => t.id === row.turnId && (row.status === 'accepted' || turnMatchesHostedInput(t, row)))
+                : unboundCandidates.filter(t => turnMatchesHostedInput(t, row));
             if (matching.length !== 1) { markUnconfirmed(row, 'hosted_input_unconfirmed'); continue; }
             const turn = matching[0]; row.turnId = turn.id;
             if (typeof turn.status !== 'string' || !['completed', 'failed', 'interrupted'].includes(turn.status)) {
@@ -466,6 +516,43 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))) {
             reconcile((await client!.readThread({ threadId: state.threadId! })).thread.turns ?? []);
         }
+    };
+    const prepareInputForCodex = async (row: HostedInput) => {
+        const prepared = await prepareHostedRowAttachments({
+            dir,
+            sessionId: config.sessionId,
+            row,
+            downloadAndDecrypt: ref => session!.downloadAndDecryptAttachment(ref),
+        });
+        if (state.error === 'hosted_attachment_download_unavailable') state.error = null;
+        if ((row.droppedAttachments ?? 0) > 0) {
+            addOutput(state, failureNotice(
+                `attachment-limit:${row.seq ?? row.id}`,
+                `单条消息最多支持 ${HOSTED_MAX_ATTACHMENTS_PER_MESSAGE} 张图片，超出的 ${row.droppedAttachments} 张未读入。`,
+                row.seq === undefined ? undefined : row.id,
+            ));
+        }
+        const hasText = row.text.trim().length > 0;
+        if (!hasText && prepared.inputItems.length === 0 && (row.attachments?.length ?? 0) > 0) {
+            rejectInput(row, {
+                code: 'hosted_attachment_unreadable',
+                reason: 'Dot 无法读取这张图片（格式不支持、已失效或解密失败）。请重新上传 PNG/JPEG/GIF/WebP 图片。',
+            });
+            persist();
+            refreshInputStatus();
+            return null;
+        }
+        if (prepared.failedCount > 0) {
+            addOutput(state, failureNotice(
+                `attachment-skipped:${row.seq ?? row.id}`,
+                `Dot 有 ${prepared.failedCount} 张图片未能读取（格式不支持或下载失败），本轮仅基于可用内容回复。`,
+                row.seq === undefined ? undefined : row.id,
+            ));
+        }
+        return {
+            promptText: hostedPromptText(row.text, prepared.inputItems.length > 0),
+            inputItems: prepared.inputItems,
+        };
     };
     try {
         // Reopen the existing receipts before admitting unconsumed v1 files.
@@ -842,9 +929,20 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     const row = state.inputs.find(r => r.status === 'queued' && r.delivery === 'steer');
                     const running = state.inputs.find(r => r.status === 'accepted');
                     if (row && running?.turnId) {
-                        row.turnId = running.turnId; row.status = 'dispatching'; persist();
+                        const prepared = await prepareInputForCodex(row);
+                        if (!prepared) continue;
+                        if (stop || signal?.aborted || transportLost || !active || (state.status as HostedState['status']) === 'blocked' || !admission.permits(true)) {
+                            persist();
+                            continue;
+                        }
+                        const currentRunning = state.inputs.find(r => r.status === 'accepted');
+                        if (!currentRunning?.turnId || row.status !== 'queued') {
+                            persist();
+                            continue;
+                        }
+                        row.turnId = currentRunning.turnId; row.status = 'dispatching'; persist();
                         try {
-                            if (await client.steerTurn(row.text, [], { reportRejection: true })) {
+                            if (await client.steerTurn(prepared.promptText, prepared.inputItems, { reportRejection: true })) {
                                 const terminal = terminalTurns.get(row.turnId!);
                                 if (terminal) finishInput(row, terminal);
                                 else if (row.status === 'dispatching') row.status = 'accepted';
@@ -896,13 +994,32 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         }
                         const instruction = instructionSetting() ?? config.instruction;
                         if (state.error === 'hosted_global_instructions_unavailable') state.error = null;
+                        const prepared = await prepareInputForCodex(row);
+                        if (!prepared) continue;
+                        if (stop || signal?.aborted || transportLost || !admission.permits(false)
+                            || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) {
+                            persist();
+                            continue;
+                        }
+                        if (existsSync(settingsFile)) {
+                            let changed = false;
+                            try {
+                                const latest = settingsSchema.parse(readPrivate(settingsFile));
+                                changed = latest.model !== settings.model || latest.effort !== settings.effort;
+                            } catch { changed = true; }
+                            if (changed) {
+                                persist();
+                                continue;
+                            }
+                        }
                         terminalTurns.clear();
                         row.beforeTurns = state.inputs.filter(r => r.epoch === state.epoch).flatMap(r => r.turnId ? [r.turnId] : []);
                         row.status = 'dispatching'; state.status = 'running'; persist();
                         runningInput = row; modelStatus = 0;
                         refreshInputStatus();
-                        active = client.sendTurnAndWait(row.text, { model: settings.model, effort: settings.effort, sandbox: 'read-only', approvalPolicy: 'never',
+                        active = client.sendTurnAndWait(prepared.promptText, { model: settings.model, effort: settings.effort, sandbox: 'read-only', approvalPolicy: 'never',
                             developerInstructions: turnInstructions(instruction, global),
+                            ...(prepared.inputItems.length ? { extraInputItems: prepared.inputItems } : {}),
                             onAcceptedTurnId: turnId => {
                                 if (row.status !== 'dispatching') return;
                                 row.turnId = turnId;
