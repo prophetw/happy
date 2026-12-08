@@ -43,6 +43,40 @@ export async function automationWorkerMain(argv: string[]) {
     });
 }
 
+/** Single-host setup invokes this only after the local Relay account owner opts in. */
+export async function registerSingleHostWorker(input: {
+    relayURL: string; happyHomeDirectory: string; token: string; secret: Uint8Array;
+    machineId: string; machineKey: Uint8Array;
+}) {
+    const { requireAutomationRelayUrl } = await import('../api/automationIdentity');
+    const relayURL = requireAutomationRelayUrl(input.relayURL);
+    if (input.secret.length !== 32 || input.machineKey.length !== 32) throw new Error('SINGLE_HOST_WORKER_KEY_INVALID');
+    process.env.HAPPY_HOME_DIR = input.happyHomeDirectory;
+    process.env.HAPPY_SERVER_URL = relayURL;
+    const { configuration } = await import('../configuration');
+    if (configuration.happyHomeDir !== input.happyHomeDirectory) throw new Error('AUTOMATION_HAPPY_HOME_MISMATCH');
+    const { deriveKey } = await import('../utils/deriveKey');
+    const { libsodiumPublicKeyFromSecretKey } = await import('../api/encryption');
+    const { readCredentials, updateSettings, writeCredentialsDataKey } = await import('../persistence');
+    const { ApiClient } = await import('../api/api');
+    const { initialMachineMetadata } = await import('./run');
+    const publicKey = libsodiumPublicKeyFromSecretKey(await deriveKey(input.secret, 'Happy EnCoder', ['content']));
+    const current = await readCredentials();
+    if (current && (current.token !== input.token || current.encryption.type !== 'dataKey'
+        || !Buffer.from(current.encryption.machineKey).equals(input.machineKey))) throw new Error('SINGLE_HOST_WORKER_ACCOUNT_CHANGED');
+    if (!current) await writeCredentialsDataKey({ token: input.token, publicKey, machineKey: input.machineKey });
+    await updateSettings(async settings => {
+        if (settings.machineId && settings.machineId !== input.machineId) throw new Error('SINGLE_HOST_WORKER_MACHINE_CHANGED');
+        return { ...settings, machineId: input.machineId };
+    });
+    const api = await ApiClient.create({ token: input.token, encryption: { type: 'dataKey', publicKey, machineKey: input.machineKey } }, { serverUrl: relayURL });
+    try { await api.getExistingAutomationMachine(input.machineId); }
+    catch {
+        await api.getOrCreateMachine({ machineId: input.machineId, metadata: initialMachineMetadata });
+        await api.getExistingAutomationMachine(input.machineId);
+    }
+}
+
 // Use the same execution endpoint as the managed daemon in isolated release acceptance.
 export { createAutomationControl } from './automationControl';
 export { acquireAutomationDaemonLock } from './automationBootstrap';
