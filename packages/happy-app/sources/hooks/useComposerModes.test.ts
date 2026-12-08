@@ -78,21 +78,36 @@ describe('useComposerModes', () => {
     });
 
     it('shows the Agy model the session is actually running, not the account default', () => {
-        const modes = useComposerModes(agySession());
+        const modes = useComposerModes(agySession(), { established: true });
 
         expect(modes.modelMode?.key).toBe('Gemini 4 Neon (XHigh)');
         expect(modes.modelMode?.name).toBe('Gemini 4 Neon (XHigh)');
     });
 
     it('keeps an explicit session pick ahead of the running model', () => {
-        const modes = useComposerModes(agySession({ modelMode: 'Gemini 4 Hydrogen (XHigh)' }));
+        const modes = useComposerModes(agySession({ modelMode: 'Gemini 4 Hydrogen (XHigh)' }), { established: true });
 
         expect(modes.modelMode?.key).toBe('Gemini 4 Hydrogen (XHigh)');
     });
 
-    it('falls back to the account default until the session reports a model', () => {
+    it('shows an unknown model as unknown instead of claiming the account default', () => {
+        const modes = useComposerModes(agySession({ metadata: { ...BASE_METADATA } }), { established: true });
+
+        expect(modes.modelMode).toBeNull();
+    });
+
+    it('falls back to the account default for a chat that has not started yet', () => {
         const modes = useComposerModes(agySession({ metadata: { ...BASE_METADATA } }));
 
         expect(modes.modelMode?.key).toBe('Gemini 4 Hydrogen (XHigh)');
+    });
+
+    it('keeps a running model the current machine catalog no longer lists', () => {
+        const modes = useComposerModes(agySession({
+            metadata: { ...BASE_METADATA, currentModelCode: 'Orchestrator (Neon)' },
+        }), { established: true });
+
+        expect(modes.modelMode?.key).toBe('Orchestrator (Neon)');
+        expect(modes.availableModels.some(model => model.key === 'Orchestrator (Neon)')).toBe(true);
     });
 });

@@ -70,6 +70,13 @@ Consequence: the model reported in session metadata and the model actually in
 use can briefly diverge while a turn is in flight; they converge once the turn
 completes and the next prompt respawns the process.
 
+Read-only local commands (`/clear`, `/usage`, `/skills`) never start a model
+turn. The session loop parses the command before applying a message's mode
+envelope, so a model or permission attached to one of these messages is ignored:
+it must not restart the persistent process or re-model a session that was
+launched with another model (an older client used to attach the account default
+to `/usage`). The next real turn carries the user's current selection.
+
 `AgySdkBackend` does **not** need this: it passes `model` inside every `chat`
 bridge request, so changes apply on the next turn with no restart.
 

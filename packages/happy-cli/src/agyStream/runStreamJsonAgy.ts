@@ -529,12 +529,22 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     const hasAttachments = Boolean(attachmentsForThisMessage && attachmentsForThisMessage.length > 0);
     if (!hasText && !hasAttachments) return;
 
-    if (message.meta?.model) {
-      selectedModel = message.meta.model;
-    }
-    if (message.meta && 'effort' in message.meta) {
-      // null means reset: normalizeAgyEffort falls back to the default effort.
-      selectedEffort = message.meta.effort;
+    const promptText = message.content.text ?? '';
+    const specialCommand = hasText ? parseSpecialCommand(promptText) : null;
+    // Read-only commands never start a model turn. Their message meta is not a
+    // model or permission choice for this session: a client that still attaches
+    // the account default to /usage would otherwise re-model — and restart — a
+    // session that was launched with another model.
+    const readOnlyCommand = specialCommand?.type === 'clear'
+      || specialCommand?.type === 'usage' || specialCommand?.type === 'skills';
+    if (!readOnlyCommand) {
+      if (message.meta?.model) {
+        selectedModel = message.meta.model;
+      }
+      if (message.meta && 'effort' in message.meta) {
+        // null means reset: normalizeAgyEffort falls back to the default effort.
+        selectedEffort = message.meta.effort;
+      }
     }
 
     const mode: AgyTurnMode = {
@@ -544,20 +554,18 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         : undefined,
     };
 
-    const promptText = message.content.text ?? '';
     if (hasText) {
-      const specialCommand = parseSpecialCommand(promptText);
-      if (specialCommand.type === 'clear') {
+      if (specialCommand?.type === 'clear') {
         log('Detected /clear command');
         messageQueue.pushIsolateAndClear(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
       }
-      if (specialCommand.type === 'usage') {
+      if (specialCommand?.type === 'usage') {
         log('Detected /usage command');
         messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
       }
-      if (specialCommand.type === 'skills') {
+      if (specialCommand?.type === 'skills') {
         log('Detected /skills command');
         messageQueue.pushIsolated(promptText, mode, attachmentsForThisMessage, message.seq);
         return;
@@ -651,25 +659,32 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
       const abortCountAtTurnStart = abortCount;
 
-      if (batch.mode.permissionMode) {
-        permissionMode = batch.mode.permissionMode;
-        backend.setPermissionMode(permissionMode);
-        permissionHandler.setPermissionMode(permissionMode);
-      }
-      if (batch.mode.model && batch.mode.model !== displayedModel) {
-        displayedModel = batch.mode.model;
-        backend.setModel(displayedModel);
-        session.updateMetadata((currentMetadata) => ({
-          ...currentMetadata,
-          currentModelCode: displayedModel,
-        }));
-        syncUsageState();
-        if (hasTTY) {
-          messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
+      const specialCommand = parseSpecialCommand(batch.message);
+      // A local read-only command answers without the backend. Applying a mode
+      // from its envelope would restart the persistent agy process for a turn
+      // that never runs, so only real turns may change the running selection.
+      const readOnlyCommand = specialCommand.type === 'clear'
+        || specialCommand.type === 'usage' || specialCommand.type === 'skills';
+      if (!readOnlyCommand) {
+        if (batch.mode.permissionMode) {
+          permissionMode = batch.mode.permissionMode;
+          backend.setPermissionMode(permissionMode);
+          permissionHandler.setPermissionMode(permissionMode);
+        }
+        if (batch.mode.model && batch.mode.model !== displayedModel) {
+          displayedModel = batch.mode.model;
+          backend.setModel(displayedModel);
+          session.updateMetadata((currentMetadata) => ({
+            ...currentMetadata,
+            currentModelCode: displayedModel,
+          }));
+          syncUsageState();
+          if (hasTTY) {
+            messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
+          }
         }
       }
 
-      const specialCommand = parseSpecialCommand(batch.message);
       if (taskSleep && (specialCommand.type === 'clear' || specialCommand.type === 'usage' || specialCommand.type === 'skills')) {
         session.markUserMessageDelivered(batch.seq);
       }

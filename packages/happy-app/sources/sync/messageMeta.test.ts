@@ -86,18 +86,64 @@ describe('resolveMessageModeMeta', () => {
         expect(meta).toEqual({ permissionMode: 'auto', ...expected });
     });
 
-    it('always sends the displayed Agy model and effort pair', () => {
+    it('keeps the model an existing Agy session reports, not the account default', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: { flavor: 'agy', currentModelCode: 'Orchestrator (Neon)' },
+        } as any, {
+            agentDefaultOverrides: { agy: { modelMode: 'Gemini 4 Hydrogen (XHigh)', effortLevel: 'medium' } },
+        } as any);
+
+        expect(meta).toEqual({
+            permissionMode: 'default',
+            model: 'Orchestrator (Neon)',
+        });
+    });
+
+    it('omits the model for an existing Agy session that has not reported one', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,
             modelMode: null,
             effortLevel: null,
             metadata: { flavor: 'agy' },
+        } as any, {
+            agentDefaultOverrides: { agy: { modelMode: 'Gemini 4 Hydrogen (XHigh)', effortLevel: 'medium' } },
+        } as any);
+
+        expect(meta).toEqual({ permissionMode: 'default' });
+    });
+
+    it('seeds a new Agy session from the account defaults', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: { flavor: 'agy' },
+        } as any, {
+            agentDefaultOverrides: { agy: { modelMode: 'Gemini 4 Hydrogen (XHigh)', effortLevel: 'medium' } },
+        } as any, { isNewSession: true });
+
+        expect(meta).toEqual({
+            permissionMode: 'default',
+            model: 'Gemini 4 Hydrogen (XHigh)',
+            effort: 'medium',
+        });
+    });
+
+    it('sends an explicit Agy pick ahead of the running model', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: 'Gemini 4 Hydrogen (XHigh)',
+            effortLevel: 'high',
+            metadata: { flavor: 'agy', currentModelCode: 'Orchestrator (Neon)' },
         } as any);
 
         expect(meta).toEqual({
             permissionMode: 'default',
-            model: 'Gemini 3.8 Flash',
-            effort: 'medium',
+            model: 'Gemini 4 Hydrogen (XHigh)',
+            effort: 'high',
         });
     });
 

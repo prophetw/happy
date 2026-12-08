@@ -446,6 +446,30 @@ describe('AGY session push notifications', () => {
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
+  it('does not re-model or change permissions from a read-only command envelope', async () => {
+    vi.mocked(resolveAgyModelSelection).mockImplementation((model?: string) => model);
+    await start();
+    const onMessage = session.onUserMessage.mock.calls[0][0];
+    await onMessage({ content: { text: 'Real turn' }, meta: { model: 'Orchestrator (Neon)' } });
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed']));
+    expect(mocks.backend.setModel).toHaveBeenCalledWith('Orchestrator (Neon)');
+    expect((session.getMetadata() as { currentModelCode?: string }).currentModelCode).toBe('Orchestrator (Neon)');
+    const usageCalls = vi.mocked(fetchAgyUsage).mock.calls.length;
+
+    // Older app builds attached the account default to /usage and /skills.
+    // Those commands answer without a model turn and must not switch the
+    // session that is actually running.
+    await onMessage({
+      content: { text: '/usage' },
+      meta: { model: 'Gemini 4 Hydrogen (XHigh)', permissionMode: 'bypassPermissions' },
+    });
+    await vi.waitFor(() => expect(fetchAgyUsage).toHaveBeenCalledTimes(usageCalls + 1));
+
+    expect(mocks.backend.setModel).toHaveBeenCalledTimes(1);
+    expect(mocks.backend.setPermissionMode).not.toHaveBeenCalled();
+    expect((session.getMetadata() as { currentModelCode?: string }).currentModelCode).toBe('Orchestrator (Neon)');
+  });
+
   it.each(['cli', 'sdk'] as const)('handles both queued /usage requests without discarding user input in %s mode', async (engine) => {
     vi.spyOn(mocks.quota, 'hasQuota').mockReturnValue(true);
     holdPrompt();

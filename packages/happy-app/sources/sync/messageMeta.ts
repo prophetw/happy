@@ -130,9 +130,35 @@ export function resolveMessageModeMeta(
         const defaults = resolveAgentDefaultConfig(settings?.agentDefaultOverrides, flavor, cliVersion);
         meta.permissionMode = supported(retirePermissionMode(session.permissionMode ?? defaults.permissionMode));
 
+        if (flavor === 'agy') {
+            // An Agy session can be launched by the daemon, the terminal or an
+            // automation worker with a model that differs from the account
+            // default, and the runner reports the model it is actually running
+            // in `metadata.currentModelCode`. Re-sending the account default on
+            // an ordinary message would silently re-model (and restart) that
+            // session, so an existing session keeps its running model: send an
+            // explicit pick if there is one, otherwise the reported model, and
+            // nothing at all when neither is known. Only a new session's first
+            // message is seeded from the account defaults.
+            const isNewSession = options?.isNewSession === true;
+            const runningModel = isNewSession ? undefined : session.metadata?.currentModelCode;
+            const modelMode = session.modelMode ?? runningModel
+                ?? (isNewSession ? defaults.modelMode : undefined);
+            if (modelMode !== undefined) {
+                meta.model = modelMode === 'default' ? null : modelMode;
+            }
+            // A default effort must not be combined with an unknown running
+            // model: only an explicit pick or a new session carries one.
+            const effort = session.effortLevel ?? (isNewSession ? defaults.effortLevel : undefined);
+            if (effort !== undefined) {
+                meta.effort = effort;
+            }
+            return meta;
+        }
+
         // Older Codex sessions may be running with launch choices unknown to
         // the app. A missing pick leaves that field in the CLI's control.
-        const useDefaults = flavor === 'agy' || options?.isNewSession === true;
+        const useDefaults = options?.isNewSession === true;
         const modelMode = session.modelMode ?? (useDefaults ? defaults.modelMode : undefined);
         if (modelMode !== undefined) {
             meta.model = modelMode === 'default' ? null : modelMode;

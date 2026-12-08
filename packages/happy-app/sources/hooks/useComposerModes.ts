@@ -34,9 +34,14 @@ export interface ComposerModes {
  * chat and the chat that has not started yet cannot drift apart.
  *
  * A null session is one that does not exist yet: every option falls back to the
- * defaults, which is exactly what a new chat starts with.
+ * defaults, which is exactly what a new chat starts with. `established` marks a
+ * chat that already exists, whose running configuration has to be reported as
+ * it is rather than replaced by those defaults.
  */
-export function useComposerModes(session: Session | null | undefined): ComposerModes {
+export function useComposerModes(
+    session: Session | null | undefined,
+    options?: { established?: boolean },
+): ComposerModes {
     const metadata = session?.metadata;
     const machine = useMachine(metadata?.machineId ?? '');
     const flavor = metadata?.flavor;
@@ -52,15 +57,21 @@ export function useComposerModes(session: Session | null | undefined): ComposerM
     // row that runs the same model. The key itself is left alone, so the
     // session keeps sending exactly what it was started with.
     const sessionModelMode = isRig ? session?.modelMode : retireModelMode(flavor, session?.modelMode);
+    // The model an existing Agy session is actually running. The daemon, the
+    // terminal and automation workers all launch Agy with their own `--model`,
+    // and the runner reports it here; it is evidence, not a default.
+    const establishedAgyModel = flavor === 'agy' && options?.established === true
+        ? metadata?.currentModelCode
+        : undefined;
     const availableModels = React.useMemo(() => (
         getAvailableModels(
             flavor,
             metadata,
             t,
-            sessionModelMode ?? (isRig ? null : effectiveAgentDefaults.modelMode),
+            sessionModelMode ?? (isRig ? null : establishedAgyModel) ?? (isRig ? null : effectiveAgentDefaults.modelMode),
             machine?.metadata,
         )
-    ), [flavor, metadata, sessionModelMode, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
+    ), [flavor, metadata, sessionModelMode, establishedAgyModel, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
     const availableModes = React.useMemo(() => (
         getAvailablePermissionModes(flavor, metadata, t, session?.permissionMode)
     ), [flavor, metadata, session?.permissionMode]);
@@ -83,17 +94,23 @@ export function useComposerModes(session: Session | null | undefined): ComposerM
     // they are actually running in `metadata.currentModelCode`. An Agy session
     // started by the daemon / automation carries its own `--model`, so the
     // account default must not mask that running model in the composer — it
-    // only stands in while the session has not reported one.
+    // only stands in while the session has not reported one. An established
+    // session that never reported a model has an unknown model, not the account
+    // default: show no model rather than claiming the default as fact.
     const showsRunningModel = isClaude || flavor === 'agy';
-    const modelMode = React.useMemo<ModelMode | null>(() => (
-        resolveCurrentOption(availableModels, [
+    const modelMode = React.useMemo<ModelMode | null>(() => {
+        if (flavor === 'agy' && options?.established === true
+            && !sessionModelMode && !metadata?.currentModelCode) {
+            return null;
+        }
+        return resolveCurrentOption(availableModels, [
             sessionModelMode,
             isRig ? getRigCurrentModelOptionKey(metadata)
                 : showsRunningModel ? metadata?.currentModelCode : effectiveAgentDefaults.modelMode,
             isRig ? undefined
                 : showsRunningModel ? effectiveAgentDefaults.modelMode : metadata?.currentModelCode,
-        ])
-    ), [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel]);
+        ]);
+    }, [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel, flavor, options?.established]);
 
     const modelKey = modelMode?.key ?? 'default';
     const availableEffortLevels = React.useMemo<EffortLevel[]>(() => (

@@ -919,7 +919,7 @@ export function SessionViewLoaded({
         modelMode,
         availableEffortLevels,
         effortLevel,
-    } = useComposerModes(composerSession);
+    } = useComposerModes(composerSession, { established: session !== null });
 
     const sessionStatus = useSessionStatus(sessionOrMissing);
     const sessionUsage = useSessionUsage(sessionId ?? '');
