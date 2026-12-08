@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomBytes } from 'node:crypto';
 
 import { ApiClient } from '@/api/api';
+import { requireAutomationRelayUrl, verifyAutomationWorkerOwner } from '@/api/automationIdentity';
 import type { ApiMachineClient } from '@/api/apiMachine';
 import { TrackedSession, SessionEncryptionData, type CodexSessionSleepRequest, type CodexSessionSleepDecision } from './types';
 import { MachineMetadata, DaemonState, Metadata } from '@/api/types';
@@ -22,7 +23,7 @@ import { startCaffeinate, stopCaffeinate } from '@/utils/caffeinate';
 import packageJson from '../../package.json';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI';
-import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readPersistedSessions, readPersistedSession, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentials, readSettings, persistSession, markSessionStopped, persistCodexSleepSession } from '@/persistence';
+import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readPersistedSessions, readPersistedSession, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentialsWithRelay, readSettings, persistSession, markSessionStopped, persistCodexSleepSession } from '@/persistence';
 import type { PersistedCodexSleep, PersistedSession } from '@/persistence';
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
@@ -78,10 +79,6 @@ export const initialMachineMetadata: MachineMetadata = {
 };
 
 export async function startDaemon(options: { automation?: DaemonAutomationOptions; existingOnly?: boolean; closeAutomationCredentials?: () => Promise<void> } = {}): Promise<void> {
-  // The daemon may have been launched from a session process. Keep its normal
-  // environment, but never let session lineage or reconnect state reach a
-  // later, unrelated child session.
-  const ambientEnvironment = sanitizeSessionEnvironment(process.env);
   let managedReplacementExitCode = 0;
 
   // We don't have cleanup function at the time of server construction
@@ -196,11 +193,19 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     }
 
     // Ensure auth and machine registration BEFORE anything else
+    const stored = options.existingOnly ? await readCredentialsWithRelay() : null;
     const { credentials, machineId } = options.existingOnly
-      ? await existingAutomationAuth(options.automation?.registration.machineID, { credentials: readCredentials, settings: readSettings })
+      ? await existingAutomationAuth(options.automation?.registration.machineID, { credentials: async () => stored?.credentials ?? null, settings: readSettings })
       : await authAndSetupMachineIfNeeded();
+    if (stored) {
+      const bound = stored.serverUrl !== undefined;
+      const relayUrl = requireAutomationRelayUrl(bound ? stored.serverUrl : process.env.HAPPY_SERVER_URL ?? configuration.serverUrl);
+      configuration.setRelayServerUrl(relayUrl, bound);
+    }
     logger.debug('[DAEMON RUN] Auth and machine setup complete');
 
+    // Never pass session lineage or reconnect state from the daemon's parent to a new child.
+    const ambientEnvironment = sanitizeSessionEnvironment(process.env);
     // Setup state - key by PID
     const pidToTrackedSession = new Map<number, TrackedSession>();
     const bootTimeMs = machineBootTimeMs(os.uptime(), Date.now());
@@ -264,25 +269,27 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       logger.debug(`[DAEMON RUN] Loaded ${Object.keys(persisted).length} persisted sessions from disk`);
     }
 
+    const api = await ApiClient.create(credentials);
     // Reconcile before accepting local webhooks or remote resumes: a new owner
     // must not race an old owner's deactivation. Keep metadata and keys intact
     // so the inactive session can still be resumed.
-    const api = await ApiClient.create(credentials);
-    const stoppedSessionIds = Object.entries(persisted)
-      .filter(([, session]) => !session.codexSleep && session.metadata?.machineId === machineId && isPersistedSessionStopped(session, bootTimeMs))
-      .map(([id]) => id);
-    for (let offset = 0; offset < stoppedSessionIds.length; offset += 5) {
-      const results = await Promise.all(stoppedSessionIds.slice(offset, offset + 5).map(async (id) => {
-        const deactivated = await api.deactivateSession(id);
-        if (!deactivated) {
-          logger.warn(`[DAEMON RUN] Could not deactivate stopped session ${id}; falling back to server heartbeat timeout`);
-        }
-        return deactivated;
-      }));
-      // Bound offline startup to one batch of HTTP timeouts, even with a long
-      // session history. The existing server timeout handles anything left.
-      if (results.some(result => !result)) break;
-    }
+    const reconcileStoppedSessions = async () => {
+      const stoppedSessionIds = Object.entries(persisted)
+        .filter(([, session]) => !session.codexSleep && session.metadata?.machineId === machineId && isPersistedSessionStopped(session, bootTimeMs))
+        .map(([id]) => id);
+      for (let offset = 0; offset < stoppedSessionIds.length; offset += 5) {
+        const results = await Promise.all(stoppedSessionIds.slice(offset, offset + 5).map(async (id) => {
+          const deactivated = await api.deactivateSession(id);
+          if (!deactivated) {
+            logger.warn(`[DAEMON RUN] Could not deactivate stopped session ${id}; falling back to server heartbeat timeout`);
+          }
+          return deactivated;
+        }));
+        // Bound offline startup to one batch of HTTP timeouts. Relay handles remaining sessions.
+        if (results.some(result => !result)) break;
+      }
+    };
+    if (!options.automation) await reconcileStoppedSessions();
 
     // Session spawning awaiter system
     const pidToAwaiter = new Map<number, (session: TrackedSession) => void>();
@@ -1695,7 +1702,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
 
     // Create realtime machine session
-    const apiMachine = api.machineSyncClient(machine);
+    const apiMachine = api.machineSyncClient(machine, automationUserID ? ({ serverUrl, token }) =>
+      verifyAutomationWorkerOwner(serverUrl, token, automationUserID) : undefined);
     updateSleepMetadata = apiMachine.updateSessionMetadata.bind(apiMachine);
     connectionReady = () => apiMachine.isReady();
 
@@ -1751,7 +1759,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     const automation = options.automation;
     const automationWorker = automation ? await beforeRelayConnect(() => startDaemonAutomation(automation, {
-      machine, token: credentials.token, serverUrl: configuration.serverUrl, happyHomeDir: configuration.happyHomeDir,
+      machine, happyHomeDir: configuration.happyHomeDir,
+      get serverUrl() { return configuration.serverUrl; },
+      get token() { return credentials.token; },
       sessions: () => {
         const current = getCurrentChildren();
         const trackedIDs = new Set(current.map(session => session.happySessionId));
@@ -1773,6 +1783,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return observeSavedProcessExit(readPersistedSession(sessionID), machineId, bootTimeMs) === 'stopped';
       },
       control: localAutomationControl,
+      reconcileStoppedSessions,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;
     confirmTaskIdle = automationWorker?.confirmTaskIdle;

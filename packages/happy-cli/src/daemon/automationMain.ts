@@ -32,11 +32,11 @@ export async function automationWorkerMain(argv: string[]) {
     if (config.role !== 'worker') throw new Error('WORKER_CONFIG_REQUIRED');
     const provider = new EncryptedCredentialProvider(config.secrets.keys, config.secrets.credentialsDirectory);
     await launchAutomationWorker(config, provider, async identity => {
-        // Set explicit non-secret paths before loading the normal daemon. No login/new machine registration.
+        // The configured Relay is the fallback for profiles created before live switching.
         process.env.HAPPY_HOME_DIR = config.happyHomeDirectory;
         process.env.HAPPY_SERVER_URL = config.relayURL;
         const { configuration } = await import('../configuration');
-        if (configuration.serverUrl !== config.relayURL.replace(/\/$/, '') || configuration.happyHomeDir !== config.happyHomeDirectory) throw new Error('AUTOMATION_RELAY_BINDING_MISMATCH');
+        if (configuration.happyHomeDir !== config.happyHomeDirectory) throw new Error('AUTOMATION_HAPPY_HOME_MISMATCH');
         const { startDaemon } = await import('./run');
         await startDaemon({ existingOnly: true, closeAutomationCredentials: () => provider.close(), automation: { endpoint: config.endpoint, identity, registration: config.registration,
             report: event => { process.stdout.write(JSON.stringify({ event: 'automation-worker', ...event }) + '\n'); } } });

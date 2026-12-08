@@ -202,7 +202,8 @@ export class ApiMachineClient {
     constructor(
         private token: string,
         private machine: Machine,
-        relayCredential?: Credentials
+        relayCredential?: Credentials,
+        private readonly verifyRelayTarget?: (target: RelayTarget) => Promise<void>,
     ) {
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -712,6 +713,7 @@ export class ApiMachineClient {
     }
 
     private async prepareRelaySwitch(target: RelayTarget, credential: Credentials) {
+        await this.verifyRelayTarget?.(target);
         const persistence = prepareRelayPersistence(credential, target);
         const old = { socket: this.socket, token: this.token, serverUrl: this.serverUrl, machine: { ...this.machine } };
         const register = () => relayRequest<{ machine: { id: string; metadataVersion: number; daemonStateVersion: number } }>(

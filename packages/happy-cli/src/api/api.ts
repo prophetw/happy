@@ -11,6 +11,7 @@ import chalk from 'chalk';
 import { Credentials } from '@/persistence';
 import { connectionState, isNetworkError } from '@/utils/serverConnectionErrors';
 import { markRelaySessionRequest } from '@/daemon/automationCreate';
+import type { RelayTarget } from '@/relay/relaySwitch';
 
 export class ApiClient {
 
@@ -335,8 +336,8 @@ export class ApiClient {
     return new ApiSessionClient(this.credential.token, session, this.credential, options);
   }
 
-  machineSyncClient(machine: Machine): ApiMachineClient {
-    return new ApiMachineClient(this.credential.token, machine, this.credential);
+  machineSyncClient(machine: Machine, verifyRelayTarget?: (target: RelayTarget) => Promise<void>): ApiMachineClient {
+    return new ApiMachineClient(this.credential.token, machine, this.credential, verifyRelayTarget);
   }
 
   push(): PushNotificationClient {

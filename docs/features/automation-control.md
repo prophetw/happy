@@ -343,7 +343,9 @@ node packages/happy-agent/bin/happy-control.mjs --config /etc/happy-control/host
 node packages/happy-cli/bin/happy-control-worker.mjs --config /etc/happy-control/worker.json
 ```
 
-只有 host 监听，schema 强制 127.0.0.1；worker 只向固定 HTTPS `/happy-control/v1` 出站。worker 入口先验证 provider/pin/项目 realpath，再显式加载指定 HAPPY_HOME_DIR 与 relayURL；持久 relay override 与配置不一致时拒绝。该入口只读已有 dataKey 认证和 machineID，通过 GET `/v1/machines` 验证服务器上的既有机器，不新建账号/机器、不走登录、不以离线最小对象继续。已有 daemon 状态（包括损坏内容）、未知锁均拒绝，不抢占；原 UI/普通 daemon 默认路径不变。必须安排更新窗口把现有 daemon 换成显式受管入口，不能旁边起第二个同机器 daemon。
+Control host 的监听地址为 127.0.0.1。Worker 使用 `worker.json.endpoint` 向固定 HTTPS Control 入口发起签名请求。Worker 入口验证 provider、公钥和项目 realpath 后，使用指定 Happy home。连接 Relay 时从同一份 `access.key` 读取令牌和已选择的 `serverUrl`。旧凭据缺少 `serverUrl` 时才使用 `worker.json.relayURL`。启动要求已有 dataKey 凭据、登记的账号和 `machineID`，并在所选 HTTPS Relay 核验账号与既有机器。已有 daemon 状态（包括损坏内容）或未知锁会阻止接管。
+
+App 在线切换到能验证同一登记账号的 HTTPS Relay 后，Worker 在原进程内使用新的地址和令牌发送及读取会话消息。后续重启从 Happy home 恢复已保存的选择。Control host 的 `relayURL` 用于其 owner 接口鉴权，继续由服务端配置管理。
 
 `/livez` 表示进程可响应；`/readyz` 检查本地 state/proofs 可读及审计健康，不要求 grant 已批准，避免 bootstrap 死锁。secret provider 在 listen 之前加载并校验 pin，失败不开 listener；运行期签名失败拒绝请求。readiness 不证明手机、反代、AS 或 worker 在线，真实依赖分别验收。`GET /happy-control/v1/compatibility` 是无秘密版本协商；`/capabilities` 仍需已批准 grant 并实际探测 worker/core。
 

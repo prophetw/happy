@@ -6,6 +6,7 @@
 
 - App：进入“设置”，点击页面上方的“服务器配置”，填写完整 HTTP/HTTPS URL，点击保存即可切换，无需二次确认。独立设置页和 Web 设置标签页均显示此入口。保存前检查新服务器和账号访问权限；检查通过后保留账户密钥、设备配对、草稿和本地偏好，App 重载并连接新服务器。在线 CLI / daemon 和运行中会话在后台分别迁移，暂时失联的参与者不阻塞 App，无需手动结束旧会话。
 - CLI / daemon：首次连接可设置 `HAPPY_SERVER_URL`，或使用 `settings.json` 的 `serverUrl`。设备完成后台迁移后，CLI 将目标 URL 和新令牌原子写入 `access.key`，保留原有加密密钥与机器 ID。后续进程优先使用此明确选定的地址，再回退到环境变量 → settings → 默认值，避免旧环境变量搭配新令牌。只有手工修改环境变量而没有通过 App 切换时，已有进程仍需重启。
+- 受管 Worker：App 切换成功后，会话请求与后续重启都跟随 Happy home 保存的 Relay。目标需为同一登记账号可用的 HTTPS 地址。`worker.json.relayURL` 为无地址绑定的旧凭据提供启动默认值，Worker 连接和重启无需同步该字段或 systemd 环境。签名请求使用固定的 `worker.json.endpoint`。
 - happy-agent：设置 `HAPPY_SERVER_URL`；未设置时使用原默认地址。
 
 例如，在自己的运行环境中：

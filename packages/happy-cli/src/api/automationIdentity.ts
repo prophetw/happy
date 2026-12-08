@@ -1,7 +1,16 @@
 import axios from 'axios';
 import { setTimeout as delay } from 'node:timers/promises';
+import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { logger } from '@/ui/logger';
 import { isNetworkError } from '@/utils/serverConnectionErrors';
+
+export function requireAutomationRelayUrl(value: unknown): string {
+  if (typeof value === 'string') {
+    const url = normalizeServerUrl(value);
+    if (url.startsWith('https://')) return url;
+  }
+  throw new Error('AUTOMATION_RELAY_HTTPS_REQUIRED');
+}
 
 export async function readAutomationIdentity(serverUrl: string, token: string, path: '/v1/machines' | '/v1/account/profile', signal?: AbortSignal) {
   let waiting = false;
@@ -26,8 +35,9 @@ export async function readAutomationIdentity(serverUrl: string, token: string, p
 }
 
 export async function verifyAutomationWorkerOwner(serverUrl: string, token: string, userID: string, signal?: AbortSignal) {
+  const relayUrl = requireAutomationRelayUrl(serverUrl);
   try {
-    const profile = await readAutomationIdentity(serverUrl, token, '/v1/account/profile', signal);
+    const profile = await readAutomationIdentity(relayUrl, token, '/v1/account/profile', signal);
     if (!userID || profile?.id !== userID) throw new Error();
   } catch { throw new Error('AUTOMATION_WORKER_OWNER_UNVERIFIED'); }
 }

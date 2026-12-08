@@ -18,13 +18,20 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     sessions: () => TrackedSession[]; control: DaemonTransportBindings['control'];
     resumeSession?: DaemonTransportBindings['resumeSession'];
     localSessionStopped?: (sessionID: string) => boolean;
+    reconcileStoppedSessions?: () => Promise<void>;
     startupSignal?: AbortSignal;
 }) {
     if (options.registration.id !== options.identity.id || options.registration.machineID !== bindings.machine.id
         || bindings.machine.encryptionVariant !== 'dataKey') throw new Error('AUTOMATION_WORKER_IDENTITY_MISMATCH');
     await verifyAutomationWorkerOwner(bindings.serverUrl, bindings.token, options.registration.userID, bindings.startupSignal);
+    await bindings.reconcileStoppedSessions?.();
     const machine = bindings.machine;
-    const transport = createDaemonTransport({ ...bindings,
+    const transport = createDaemonTransport({
+        get serverUrl() { return bindings.serverUrl; },
+        get token() { return bindings.token; },
+        control: bindings.control,
+        resumeSession: bindings.resumeSession,
+        localSessionStopped: bindings.localSessionStopped,
         machine: () => ({ ...machine, seq: 0, createdAt: 0, updatedAt: 0, active: true, activeAt: Date.now(), daemonState: null, dataEncryptionKey: null,
             encryption: { key: machine.encryptionKey, variant: machine.encryptionVariant } }),
         sessions: () => bindings.sessions().flatMap(s => s.happySessionId && s.encryption?.encryptionVariant === 'dataKey' ? [{

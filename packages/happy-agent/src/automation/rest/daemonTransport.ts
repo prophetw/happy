@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { type AxiosInstance } from 'axios';
 import { decryptField, type RawSession } from '../../api';
 import type { DecryptedMachine, DecryptedSession } from '../../api';
 import { ControlError, recordMessageTransport, type Transport } from '../relay';
@@ -25,17 +25,26 @@ function sessionProcessID(localMetadata: unknown, relayMetadata: unknown, machin
 }
 /** Adapter seam for run.ts's machine, tracked/persisted session records and existing control callback. */
 export function createDaemonTransport(bindings: DaemonTransportBindings): Transport {
-    const records = recordMessageTransport(bindings.serverUrl, bindings.token);
-    const http = axios.create({ baseURL: bindings.serverUrl, timeout: 15000, maxRedirects: 0, headers: { Authorization: `Bearer ${bindings.token}` } });
+    let relay: { serverUrl: string; token: string; http: AxiosInstance; records: ReturnType<typeof recordMessageTransport> } | undefined;
+    const currentRelay = () => {
+        const { serverUrl, token } = bindings;
+        if (!relay || relay.serverUrl !== serverUrl || relay.token !== token) {
+            const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: { Authorization: `Bearer ${token}` } });
+            relay = { serverUrl, token, http, records: recordMessageTransport(serverUrl, token) };
+        }
+        return relay;
+    };
     return {
-        ...records,
+        messages: (...args) => currentRelay().records.messages(...args),
+        messagesBefore: (...args) => currentRelay().records.messagesBefore(...args),
+        send: (...args) => currentRelay().records.send(...args),
         machines: async () => [bindings.machine()],
         localSessions: () => bindings.sessions().filter(s => s.encryption.variant === 'dataKey'),
         localSessionStopped: bindings.localSessionStopped,
         resumeSession: bindings.resumeSession,
         sessions: async (cursor, limit = 100) => {
             if (cursor !== undefined && !/^cursor_v1_[A-Za-z0-9_-]+$/.test(cursor)) throw new ControlError('INVALID_CURSOR');
-            const { data } = await http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit } });
+            const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit } });
             const known = new Map(bindings.sessions().map(s => [s.id, s]));
             const machineID = bindings.machine().id;
             return { nextCursor: data.nextCursor, sessions: data.sessions.flatMap(raw => {

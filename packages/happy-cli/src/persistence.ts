@@ -218,6 +218,7 @@ export async function updateSettings(
 
 const credentialsSchema = z.object({
   token: z.string(),
+  serverUrl: z.unknown().optional(),
   secret: z.string().base64().nullish(), // Legacy
   encryption: z.object({
     publicKey: z.string().base64(),
@@ -234,35 +235,39 @@ export type Credentials = {
   }
 }
 
-export async function readCredentials(): Promise<Credentials | null> {
+/** Read the Relay binding and token from the same access.key snapshot. */
+export async function readCredentialsWithRelay(): Promise<{ credentials: Credentials; serverUrl: unknown } | null> {
   if (!existsSync(configuration.privateKeyFile)) {
     return null
   }
   try {
-    const keyBase64 = (await readFile(configuration.privateKeyFile, 'utf8'));
-    const credentials = credentialsSchema.parse(JSON.parse(keyBase64));
-    if (credentials.secret) {
+    const { token, serverUrl, secret, encryption } = credentialsSchema.parse(JSON.parse(await readFile(configuration.privateKeyFile, 'utf8')));
+    if (secret) {
       return {
-        token: credentials.token,
-        encryption: {
-          type: 'legacy',
-          secret: new Uint8Array(Buffer.from(credentials.secret, 'base64'))
-        }
+        serverUrl,
+        credentials: { token, encryption: { type: 'legacy', secret: new Uint8Array(Buffer.from(secret, 'base64')) } },
       };
-    } else if (credentials.encryption) {
+    } else if (encryption) {
       return {
-        token: credentials.token,
-        encryption: {
-          type: 'dataKey',
-          publicKey: new Uint8Array(Buffer.from(credentials.encryption.publicKey, 'base64')),
-          machineKey: new Uint8Array(Buffer.from(credentials.encryption.machineKey, 'base64'))
-        }
+        serverUrl,
+        credentials: {
+          token,
+          encryption: {
+            type: 'dataKey',
+            publicKey: new Uint8Array(Buffer.from(encryption.publicKey, 'base64')),
+            machineKey: new Uint8Array(Buffer.from(encryption.machineKey, 'base64')),
+          },
+        },
       }
     }
   } catch {
     return null
   }
   return null
+}
+
+export async function readCredentials(): Promise<Credentials | null> {
+  return (await readCredentialsWithRelay())?.credentials ?? null;
 }
 
 export async function writeCredentialsLegacy(credentials: { secret: Uint8Array, token: string }): Promise<void> {

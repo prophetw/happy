@@ -28,10 +28,13 @@ describe('explicit daemon worker bootstrap (no credentials/files/network)', () =
         expect(mocks.get).not.toHaveBeenCalled(); expect(mocks.run).not.toHaveBeenCalled();
     });
     it('checks actual owner identity and sanitizes profile failures without leaking bearer', async () => {
-        const { options, bindings } = setup(); mocks.get.mockResolvedValueOnce({ data: { id: 'wrong-user' } });
+        const { options, bindings: fixture } = setup();
+        const bindings = { ...fixture, reconcileStoppedSessions: vi.fn() };
+        mocks.get.mockResolvedValueOnce({ data: { id: 'wrong-user' } });
         await expect(startDaemonAutomation(options, bindings)).rejects.toThrow('AUTOMATION_WORKER_OWNER_UNVERIFIED');
         mocks.get.mockRejectedValueOnce(new Error('Bearer fixture-private-bearer'));
         await expect(startDaemonAutomation(options, bindings)).rejects.toThrow('AUTOMATION_WORKER_OWNER_UNVERIFIED');
+        expect(bindings.reconcileStoppedSessions).not.toHaveBeenCalled();
         expect(mocks.run).not.toHaveBeenCalled();
     });
     it('starts only the outbound runner and aborts it on stop; exposes no credential in the handle', async () => {
@@ -42,5 +45,20 @@ describe('explicit daemon worker bootstrap (no credentials/files/network)', () =
         await handle.keepPendingCreate({createRequestID:'original'});
         expect(mocks.keep).toHaveBeenCalledWith({createRequestID:'original'});
         await handle.stop();
+    });
+    it('keeps reading the live daemon credentials while the signed runner stays connected to Control', async () => {
+        const { options, bindings } = setup();
+        const worker = await startDaemonAutomation(options, bindings);
+        try {
+            bindings.serverUrl = 'https://new-relay.invalid/home-relay';
+            bindings.token = 'new-token';
+            expect(mocks.transport.mock.calls[0][0]).toMatchObject({
+                serverUrl: bindings.serverUrl, token: bindings.token,
+            });
+            expect(mocks.proof).toHaveBeenCalledExactlyOnceWith(options.endpoint, options.identity, 'worker', expect.any(Object));
+            expect(mocks.run).toHaveBeenCalledOnce();
+        } finally {
+            await worker.stop();
+        }
     });
 });

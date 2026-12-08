@@ -15,7 +15,7 @@ import type { DecryptedSession, DecryptedMachine } from '../../api';
 import type { ControlClient, ProofClient } from './client';
 import { ServiceTokenClient } from './client';
 
-const http = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const http = vi.hoisted(() => ({ create: vi.fn(), get: vi.fn(), post: vi.fn() }));
 const skillResultSchema = z.object({
     uri: z.string(),
     frontmatter: z.object({ name: z.string(), description: z.string() }).passthrough(),
@@ -23,8 +23,8 @@ const skillResultSchema = z.object({
 }).passthrough();
 const listSkillsResultSchema = z.object({ skills: z.array(skillResultSchema) }).passthrough();
 const getSkillResultSchema = z.object({ skill: skillResultSchema }).passthrough();
-vi.mock('axios', () => ({ default: { create: () => http } }));
-beforeEach(() => { vi.resetAllMocks(); });
+vi.mock('axios', () => ({ default: { create: http.create } }));
+beforeEach(() => { vi.resetAllMocks(); http.create.mockReturnValue(http); });
 describe('daemon, SDK and contract adapters', () => {
     it('uses only known record keys and fresh encrypted state, rejects unknown keys and arbitrary RPC', async () => {
         const key = new Uint8Array(32).fill(19), encryption = { key, variant: 'dataKey' as const };
@@ -67,6 +67,40 @@ describe('daemon, SDK and contract adapters', () => {
         const page = await adapter.sessions();
         expect(page.sessions.map(s => s.metadata)).toEqual(locals.map(() => remote));
         expect(page.sessions.map(s => s.daemonProcessID)).toEqual([22, undefined, undefined, undefined, undefined, undefined]);
+    });
+    it('uses the current Relay URL and token together for reads and sends, including after rollback', async () => {
+        const session = { id: 'known', encryption: { key: new Uint8Array(32), variant: 'dataKey' } } as DecryptedSession;
+        const original = { serverUrl: 'https://relay.invalid/old', token: 'old-token' };
+        const target = { serverUrl: 'https://relay.invalid/new', token: 'new-token' };
+        const bindings = { ...original, machine: () => ({ id: 'machine' } as DecryptedMachine), sessions: () => [session], control: vi.fn() };
+        const requests: [string, string, string][] = [];
+        http.create.mockImplementation(({ baseURL, headers }) => ({
+            async get(path: string) {
+                requests.push([baseURL, headers.Authorization, path]);
+                return { data: { sessions: [], nextCursor: null, messages: [], hasMore: false } };
+            },
+            async post(path: string) {
+                requests.push([baseURL, headers.Authorization, path]);
+                return { data: { messages: [{ localId: 'automation:one', seq: 1, id: 'message' }] } };
+            },
+        }));
+        const adapter = createDaemonTransport(bindings);
+        await adapter.sessions();
+        Object.assign(bindings, target);
+        await adapter.sessions();
+        await adapter.messages(session, 0, 10);
+        await adapter.messagesBefore?.(session, 10, 10);
+        await adapter.send(session, 'one', 'fixture');
+        Object.assign(bindings, original);
+        await adapter.sessions();
+        expect(requests).toEqual([
+            [original.serverUrl, 'Bearer old-token', '/v2/sessions'],
+            [target.serverUrl, 'Bearer new-token', '/v2/sessions'],
+            [target.serverUrl, 'Bearer new-token', '/v3/sessions/known/messages'],
+            [target.serverUrl, 'Bearer new-token', '/v3/sessions/known/messages'],
+            [target.serverUrl, 'Bearer new-token', '/v3/sessions/known/messages'],
+            [original.serverUrl, 'Bearer old-token', '/v2/sessions'],
+        ]);
     });
     it('uses real MCP SDK discovery/calls with fixed REST mappings', async () => {
         const request = vi.fn<ControlClient['request']>(async () => ({ version: 1, ok: true, data: { machines: [] } }));

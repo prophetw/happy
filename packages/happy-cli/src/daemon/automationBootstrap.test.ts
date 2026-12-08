@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +25,43 @@ describe('production worker boot without auth material access',()=>{
         await expect(launchAutomationWorker(f.config,f.provider,boot)).rejects.toThrow('SECRET_PROVIDER_UNAVAILABLE');expect(boot).not.toHaveBeenCalled();expect(f.provider.close).toHaveBeenCalledOnce();
         const alias=join(f.dir,'alias');symlinkSync(f.config.registration.projects[0].directory,alias);f.config.registration.projects[0].directory=alias;
         await expect(launchAutomationWorker(f.config,f.provider,boot)).rejects.toThrow('AUTOMATION_PROJECT_REALPATH_REQUIRED');expect(boot).not.toHaveBeenCalled();
+    });
+    it('loads the Relay saved by the App even if the managed configuration and environment point to older URLs', async () => {
+        const { config, dir } = fixture();
+        const pair = generateKeyPairSync('ed25519');
+        const publicKey = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+        const encryptedPKCS8 = join(dir, 'worker.pem');
+        writeFileSync(encryptedPKCS8, pair.privateKey.export({
+            type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'fixture-password',
+        }), { mode: 0o600 });
+        writeFileSync(join(dir, 'passphrase'), 'fixture-password', { mode: 0o600 });
+        config.registration.publicKey = publicKey;
+        config.secrets.credentialsDirectory = dir;
+        config.secrets.keys[config.identityRef] = { encryptedPKCS8, passphraseCredential: 'passphrase' };
+        const configFile = join(dir, 'worker.json');
+        writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+        mkdirSync(config.happyHomeDirectory, { mode: 0o700 });
+        const selectedRelay = 'https://selected.invalid/team/home-relay';
+        writeFileSync(join(config.happyHomeDirectory, 'access.key'), JSON.stringify({ serverUrl: selectedRelay + '/' }), { mode: 0o600 });
+
+        const startDaemon = vi.fn(async () => {
+            const { configuration } = await import('../configuration');
+            expect(configuration.happyHomeDir).toBe(config.happyHomeDirectory);
+            expect(configuration.serverUrl).toBe(selectedRelay);
+        });
+        vi.stubEnv('HAPPY_HOME_DIR', join(dir, 'other-home'));
+        vi.stubEnv('HAPPY_SERVER_URL', 'https://stale-env.invalid');
+        vi.resetModules();
+        vi.doMock('./run', () => ({ startDaemon }));
+        try {
+            const { automationWorkerMain } = await import('./automationMain');
+            await automationWorkerMain(['--config', configFile]);
+            expect(startDaemon).toHaveBeenCalledOnce();
+        } finally {
+            vi.doUnmock('./run');
+            vi.unstubAllEnvs();
+            vi.resetModules();
+        }
     });
 });
 
