@@ -91,6 +91,8 @@ async function prepareIdentity() {
 }
 
 async function startWorker(account, projectPath) {
+    process.env.HAPPY_HOME_DIR = happyHomeDirectory;
+    process.env.HAPPY_SERVER_URL = relayURL;
     const { automationWorkerMain, registerSingleHostWorker } = await import('../packages/happy-cli/dist/daemon/automationMain.mjs');
     const identity = await prepareIdentity();
     const codexHome = join(worker, 'codex');
@@ -199,7 +201,8 @@ try {
     else await startControl(account, projectPath);
 } catch (error) {
     const safe = ['INVALID_SETUP_ORIGIN', 'INVALID_SETUP_ACCOUNT', 'INVALID_SETUP_PROJECT', 'UNSAFE_SETUP_FILE', 'WORKER_SETUP_BINDING_CHANGED', 'RUNTIME_ROLE_REQUIRED',
-        'CONTROL_STARTUP_REJECTED', 'CONTROL_LISTEN_FAILED', 'SINGLE_HOST_WORKER_ACCOUNT_CHANGED', 'SINGLE_HOST_WORKER_MACHINE_CHANGED'];
+        'CONTROL_STARTUP_REJECTED', 'CONTROL_LISTEN_FAILED', 'AUTOMATION_HAPPY_HOME_MISMATCH', 'AUTOMATION_EXISTING_MACHINE_UNVERIFIED',
+        'SINGLE_HOST_WORKER_ACCOUNT_CHANGED', 'SINGLE_HOST_WORKER_MACHINE_CHANGED'];
     report(safe.includes(error?.message) ? error.message : (mode === 'worker' ? 'WORKER_START_FAILED' : 'CONTROL_START_FAILED'));
     process.exitCode = 1;
 }
