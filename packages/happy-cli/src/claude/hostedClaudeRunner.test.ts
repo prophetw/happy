@@ -363,6 +363,16 @@ describe('Hosted Claude Code Dot Runner', () => {
         expect(models.some(m => m.code === 'sonnet')).toBe(true);
         expect(models.find(m => m.code === 'sonnet')?.thinkingLevels).toContain('high');
 
+        const customModels = await probeClaudeModelCatalog({
+            runner: 'claude',
+            model: 'ccs-claude-kimi--k3.1-pro[1M]',
+            providerConfig: {},
+            claudeHome,
+            environment: [],
+        });
+        expect(customModels[0]?.code).toBe('ccs-claude-kimi--k3.1-pro[1M]');
+        expect(customModels[0]?.thinkingLevels).toContain('high');
+
         const authSrc = join(dir, 'auth-src.json');
         writeFileSync(authSrc, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-oauth' } }), { mode: 0o600 });
         const runtimeDir = join(dir, 'runtime');
@@ -525,10 +535,13 @@ describe('Hosted Claude Code Dot Runner', () => {
                 const toolText = lastUserMsg.content.find((c: any) => c.type === 'tool_result')?.content?.[0]?.text ?? '';
                 writeSse(res, [
                     { event: 'message_start', data: { type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 7, output_tokens: 1 } } } },
-                    { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
-                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'tool=' } } },
-                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: String(toolText) } } },
+                    { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'reasoning...' } } },
                     { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                    { event: 'content_block_start', data: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'tool=' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: String(toolText) } } },
+                    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 1 } },
                     { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 6 } } },
                     { event: 'message_stop', data: { type: 'message_stop' } },
                 ]);
@@ -600,6 +613,7 @@ describe('Hosted Claude Code Dot Runner', () => {
                 await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'tool-call-start' && row.envelope.ev.name === 'mcp__happy_a__ping')).toBe(true), { timeout: 5000 });
                 await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'tool-call-end' && row.envelope.ev.result?.includes('alpha:ok'))).toBe(true), { timeout: 5000 });
                 await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'text' && row.envelope.ev.textSnapshot === true && row.envelope.ev.text === 'tool=alpha:ok')).toBe(true), { timeout: 5000 });
+                expect(h.sent.filter(row => row.envelope?.ev?.t === 'text' && !row.envelope.ev.thinking && row.envelope.ev.textSnapshot === true && row.envelope.ev.text === 'tool=alpha:ok')).toHaveLength(1);
 
                 // Turn 2: Dynamic instruction + dynamic MCP reload via setMcpServers without losing threadId
                 f.setInstruction('duty-v2');

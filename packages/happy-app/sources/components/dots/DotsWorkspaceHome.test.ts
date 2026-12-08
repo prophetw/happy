@@ -499,6 +499,23 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     });
     await press(button(renderer, '关闭编辑表单'));
 
+    // Selecting claude prefers an explicit custom gateway model over generic sonnet when present.
+    mocks.data = { projection: { snapshot: {
+        ...snapshot,
+        agentModelOptions: {
+            codex: snapshot.agentModelOptions.codex,
+            claude: [
+                { code: 'ccs-claude-kimi--k3.1-pro[1M]', value: 'ccs-claude-kimi--k3.1-pro[1M]', thinkingLevels: ['low', 'medium', 'high', 'max'], defaultThinkingLevel: 'high' },
+                ...snapshot.agentModelOptions.claude,
+            ],
+        },
+    }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '新建 Dot'));
+    await pick(renderer, '对话后端', 'claude');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')?.props.selectedKey).toBe('ccs-claude-kimi--k3.1-pro[1M]');
+    await press(button(renderer, '关闭创建表单'));
+
     // Legacy snapshot without agentModelOptions.claude hides the executor selector on create.
     mocks.data = { projection: { snapshot: {
         schemaVersion: 1, workspaceId: 'workspace-id', revision: 3, requestId: 'legacy-list', ok: true,

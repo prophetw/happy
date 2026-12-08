@@ -98,6 +98,7 @@ const ProbeConfigSchema = z.object({
     runner: z.literal('claude'),
     executable: z.string().min(1).optional(),
     args: z.array(z.string()).default([]),
+    model: z.string().min(1).optional(),
     provider: z.string().optional(),
     providerConfig: hostedDotProviderConfigSchema,
     claudeHome: z.string().startsWith('/'),
@@ -162,6 +163,7 @@ export function buildClaudeChildEnv(
 function mapModelInfosToOptions(
     infos: Awaited<ReturnType<Query['supportedModels']>>,
     env: Record<string, string>,
+    configuredModel?: string,
 ): HostedModelOption[] {
     const nonDefault = infos.filter(m => m.value !== 'default');
     const source = nonDefault.length > 0 ? nonDefault : infos;
@@ -175,16 +177,25 @@ function mapModelInfosToOptions(
         const defaultThinkingLevel = thinkingLevels.includes('high') ? 'high' : thinkingLevels[0];
         options.push({ code, value, description, thinkingLevels, defaultThinkingLevel });
     };
+    const addSdkInfo = (item: Awaited<ReturnType<Query['supportedModels']>>[number]) => {
+        const rawLevels = item.supportsEffort === false
+            ? ['none']
+            : (item.supportedEffortLevels?.length ? item.supportedEffortLevels : [...SAFE_EFFORT_FALLBACK]);
+        addOption(item.value, item.displayName || item.value, item.description || '', rawLevels);
+    };
 
     const configuredCatalog = claudeModelsFromSettings({ env }, env);
     for (const row of configuredCatalog.options) {
         addOption(row.code, row.value, row.description ?? `Configured Claude model (${row.code})`);
     }
+    const preferredCode = configuredModel?.trim();
+    if (preferredCode) {
+        const matched = source.find(item => item.value === preferredCode);
+        if (matched) addSdkInfo(matched);
+        else addOption(preferredCode, preferredCode, `Configured Claude model (${preferredCode})`);
+    }
     for (const item of source) {
-        const rawLevels = item.supportsEffort === false
-            ? ['none']
-            : (item.supportedEffortLevels?.length ? item.supportedEffortLevels : [...SAFE_EFFORT_FALLBACK]);
-        addOption(item.value, item.displayName || item.value, item.description || '', rawLevels);
+        addSdkInfo(item);
     }
     return options;
 }
@@ -219,7 +230,7 @@ export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<Hosted
     });
     try {
         const infos = await probe.supportedModels();
-        const options = mapModelInfosToOptions(infos, env);
+        const options = mapModelInfosToOptions(infos, env, runtime.model);
         if (options.length === 0) throw new Error('Claude returned an empty model catalog');
         return options;
     } finally {
@@ -379,7 +390,7 @@ function classifyClaudeFailure(
     };
 }
 
-type OpenTextBlock = { itemId: string; rawText: string; finalized: boolean };
+type OpenTextBlock = { apiMsgKey: string; itemId: string; rawText: string; finalized: boolean };
 type OpenThinkingBlock = { itemId: string; rawText: string; offset: number; finalized: boolean };
 type ActiveTurnState = {
     turnId: string;
@@ -389,6 +400,7 @@ type ActiveTurnState = {
     apiMsgKey: string;
     openTextBlocks: Map<number, OpenTextBlock>;
     openThinkingBlocks: Map<number, OpenThinkingBlock>;
+    streamedTextsByMsgId: Map<string, string[]>;
     streamedAnyText: boolean;
     emittedToolCalls: Set<string>;
     emittedToolResults: Set<string>;
@@ -448,18 +460,27 @@ class ClaudeHostedBackend implements HostedDotBackend {
         }));
     }
 
+    private finalizeTextBlock(turn: ActiveTurnState, threadId: string, block: OpenTextBlock): void {
+        if (block.finalized) return;
+        block.finalized = true;
+        if (block.rawText.trim()) {
+            const list = turn.streamedTextsByMsgId.get(block.apiMsgKey) ?? [];
+            list.push(block.rawText);
+            turn.streamedTextsByMsgId.set(block.apiMsgKey, list);
+        }
+        this.publishCodexMapped({
+            type: 'agent_message',
+            thread_id: threadId,
+            turn_id: turn.turnId,
+            item_id: block.itemId,
+            message: block.rawText,
+        });
+    }
+
     private flushOpenStreamBlocks(turn: ActiveTurnState): void {
         const threadId = this.host.state.threadId ?? this.config.dotId;
         for (const block of turn.openTextBlocks.values()) {
-            if (block.finalized) continue;
-            block.finalized = true;
-            this.publishCodexMapped({
-                type: 'agent_message',
-                thread_id: threadId,
-                turn_id: turn.turnId,
-                item_id: block.itemId,
-                message: block.rawText,
-            });
+            this.finalizeTextBlock(turn, threadId, block);
         }
         for (const block of turn.openThinkingBlocks.values()) {
             if (block.finalized) continue;
@@ -676,7 +697,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 if (ev.content_block.type === 'text') {
                     const itemId = `${turn.apiMsgKey}:b${ev.index}`;
                     const initialText = typeof ev.content_block.text === 'string' ? ev.content_block.text : '';
-                    turn.openTextBlocks.set(ev.index, { itemId, rawText: initialText, finalized: false });
+                    turn.openTextBlocks.set(ev.index, { apiMsgKey: turn.apiMsgKey, itemId, rawText: initialText, finalized: false });
                     if (initialText) {
                         turn.streamedAnyText = true;
                         this.publishCodexMapped({
@@ -713,6 +734,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 this.host.clearRetryWait(turn.row);
                 if (ev.delta.type === 'text_delta' && ev.delta.text) {
                     const block = turn.openTextBlocks.get(ev.index) ?? {
+                        apiMsgKey: turn.apiMsgKey,
                         itemId: `${turn.apiMsgKey}:b${ev.index}`,
                         rawText: '',
                         finalized: false,
@@ -750,15 +772,8 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 }
             } else if (ev.type === 'content_block_stop') {
                 const textBlock = turn.openTextBlocks.get(ev.index);
-                if (textBlock && !textBlock.finalized) {
-                    textBlock.finalized = true;
-                    this.publishCodexMapped({
-                        type: 'agent_message',
-                        thread_id: threadId,
-                        turn_id: turn.turnId,
-                        item_id: textBlock.itemId,
-                        message: textBlock.rawText,
-                    });
+                if (textBlock) {
+                    this.finalizeTextBlock(turn, threadId, textBlock);
                 }
                 const thinkingBlock = turn.openThinkingBlocks.get(ev.index);
                 if (thinkingBlock && !thinkingBlock.finalized) {
@@ -797,7 +812,15 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 for (let index = 0; index < msg.message.content.length; index++) {
                     const block = msg.message.content[index];
                     if (block.type === 'text' && typeof block.text === 'string') {
-                        if (!turn.openTextBlocks.has(index)) {
+                        const streamedList = turn.streamedTextsByMsgId.get(apiKey);
+                        const matchedStreamedIdx = streamedList ? streamedList.indexOf(block.text) : -1;
+                        if (matchedStreamedIdx >= 0) {
+                            streamedList!.splice(matchedStreamedIdx, 1);
+                            continue;
+                        }
+                        const matchesOpenBlock = turn.openTextBlocks.has(index)
+                            || [...turn.openTextBlocks.values()].some(b => b.apiMsgKey === apiKey && b.rawText === block.text);
+                        if (!matchesOpenBlock) {
                             if (block.text.trim()) {
                                 turn.streamedAnyText = true;
                                 this.publishCodexMapped({
@@ -914,7 +937,8 @@ class ClaudeHostedBackend implements HostedDotBackend {
     async readModels(): Promise<HostedModelOption[]> {
         if (!this.currentQuery) throw new Error('hosted_claude_not_connected');
         const infos = await this.currentQuery.supportedModels();
-        const options = mapModelInfosToOptions(infos, this.cachedEnv);
+        const configuredModel = this.host.getSettings().model || this.config.model;
+        const options = mapModelInfosToOptions(infos, this.cachedEnv, configuredModel);
         if (options.length === 0) throw new Error('Claude returned an empty model catalog');
         this.host.saveModelsCatalog(options);
         return options;
@@ -1337,6 +1361,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 apiMsgKey: `${turnUuid}:m0`,
                 openTextBlocks: new Map(),
                 openThinkingBlocks: new Map(),
+                streamedTextsByMsgId: new Map(),
                 streamedAnyText: false,
                 emittedToolCalls: new Set(),
                 emittedToolResults: new Set(),
