@@ -836,6 +836,14 @@ export async function runAcp(opts: {
         ...legacyModels,
         currentModelId: resolvedLegacyModel,
       };
+      if (isCodeBuddy) {
+        session.updateMetadata((currentMetadata) => ({
+          ...currentMetadata,
+          currentModelCode: resolvedLegacyModel,
+          // This legacy RPC does not return the new model's reasoning configuration.
+          currentThoughtLevelCode: undefined,
+        }));
+      }
     }
     return switched;
   };

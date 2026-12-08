@@ -1,5 +1,5 @@
 import { trimIdent } from '@/utils/trimIdent';
-import type { ApprovalPolicy, SandboxMode } from './codexAppServerTypes';
+import type { ApprovalPolicy, ReasoningEffort, SandboxMode } from './codexAppServerTypes';
 
 type ResumeThreadClient = {
     resumeThread: (opts: {
@@ -9,7 +9,7 @@ type ResumeThreadClient = {
         approvalPolicy?: ApprovalPolicy;
         sandbox?: SandboxMode;
         model?: string;
-    }) => Promise<{ threadId: string; model: string }>;
+    }) => Promise<{ threadId: string; model: string; effort?: ReasoningEffort }>;
 };
 
 type ResumeThreadSession = {
@@ -37,7 +37,7 @@ export async function resumeExistingThread(opts: {
     publishMetadata?: boolean;
     restricted?: boolean;
     launchPolicy?: { approvalPolicy: ApprovalPolicy; sandbox: SandboxMode; model?: string };
-}): Promise<{ threadId: string; model: string }> {
+}): Promise<{ threadId: string; model: string; effort?: ReasoningEffort }> {
     try {
         const resumedThread = await opts.client.resumeThread({
             threadId: opts.threadId,

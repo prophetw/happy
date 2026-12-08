@@ -181,6 +181,14 @@ describe('AGY session push notifications', () => {
     expect(mocks.createBackend).toHaveBeenCalledWith(expect.objectContaining({ model: 'Native model', forceEngine: 'cli' }));
   });
 
+  it('passes launch effort to the native model selector before constructing the backend', async () => {
+    vi.mocked(resolveAgyModelSelection).mockReturnValueOnce('Gemini 3.8 Flash (Low)');
+    running = runStreamJsonAgy({ credentials: {} as any, forceEngine: 'cli', model: 'Gemini 3.8 Flash', effort: 'low' });
+    await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
+    expect(resolveAgyModelSelection).toHaveBeenCalledWith('Gemini 3.8 Flash', 'low', expect.any(Array));
+    expect(mocks.createBackend).toHaveBeenCalledWith(expect.objectContaining({ model: 'Gemini 3.8 Flash (Low)' }));
+  });
+
   it('clears the old archive state when the original AGY conversation reconnects', async () => {
     vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'session-1');
     vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));

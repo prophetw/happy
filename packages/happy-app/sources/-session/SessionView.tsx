@@ -90,7 +90,7 @@ import { isSleepingSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
 import { HostedRetryBanner } from '@/components/HostedRetryBanner';
 
-export const SessionView = React.memo((props: { id: string }) => {
+export const SessionView = React.memo((props: { id: string; dotExecution?: boolean }) => {
     const routeId = props.id;
     const router = useRouter();
     const isFocused = useIsFocused();
@@ -534,6 +534,7 @@ export const SessionView = React.memo((props: { id: string }) => {
                             sessionId={sessionId}
                             session={session}
                             pending={pendingChat}
+                            dotExecution={props.dotExecution}
                             active={isFocused}
                             headerAccessoryHeight={tabStripHeight}
                             onHeaderBackdropVisibilityChange={contentRunsUnderHeader
@@ -795,6 +796,7 @@ export function SessionViewLoaded({
     sessionId,
     session,
     pending = null,
+    dotExecution,
     active = true,
     embedded = false,
     parentHandlesInsets = false,
@@ -811,6 +813,7 @@ export function SessionViewLoaded({
      * is usually what asks.
      */
     pending?: PendingChat | null;
+    dotExecution?: boolean;
     active?: boolean;
     embedded?: boolean;
     /** The Dots shell supplies top spacing without changing chat capabilities. */
@@ -919,13 +922,14 @@ export function SessionViewLoaded({
         modelMode,
         availableEffortLevels,
         effortLevel,
-    } = useComposerModes(composerSession, { established: session !== null });
+        running,
+    } = useComposerModes(composerSession, { established: session !== null, dotExecution });
 
     const sessionStatus = useSessionStatus(sessionOrMissing);
     const sessionUsage = useSessionUsage(sessionId ?? '');
     const alwaysShowContextSize = useSetting('alwaysShowContextSize');
     const experiments = useSetting('experiments');
-    const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing);
+    const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing, { dotExecution });
     const isDisconnected = !sessionStatus.isConnected;
     // A quota popup may ask an AGY session to re-read its account quota. Never
     // wake or wait on a chat that is offline or asleep; the popup says so and
@@ -1063,6 +1067,7 @@ export function SessionViewLoaded({
                     const accepted = await sync.sendMessage(sessionId, liveMessage, {
                         deliveryMode,
                         source: 'chat',
+                        dotExecution,
                         attachments,
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
@@ -1093,7 +1098,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution]);
 
     const handleAbort = React.useCallback(() => {
         // Stop cancels only the active turn. Permission, model, and effort are
@@ -1273,6 +1278,7 @@ export function SessionViewLoaded({
                 onModelModeChange={session && !session.metadata?.hostedDotSettings && isRigModelSelectionEnabled(session.metadata) ? updateModelMode : undefined}
                 effortLevel={session?.metadata?.hostedDotSettings ? { key: session.metadata.hostedDotSettings.effort, name: session.metadata.hostedDotSettings.effort } : effortLevel}
                 availableEffortLevels={availableEffortLevels}
+                executionConfiguration={running}
                 onEffortLevelChange={session && !session.metadata?.hostedDotSettings && isRigReasoningSelectionEnabled(session.metadata) ? updateEffortLevel : undefined}
                 metadata={composerSession?.metadata ?? null}
                 connectionStatus={session ? connectionStatus : undefined}

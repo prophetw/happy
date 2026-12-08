@@ -582,6 +582,11 @@ export const storage = create<StorageState>()((set, get) => {
 
             // Update sessions with calculated presence using centralized resolver
             sessions.forEach(session => {
+                const existing = state.sessions[session.id];
+                // List hydration and encrypted socket updates can finish out of order.
+                if (existing && existing.metadataVersion > session.metadataVersion) {
+                    session = { ...session, metadata: existing.metadata, metadataVersion: existing.metadataVersion };
+                }
                 // Use centralized resolver for consistent state management
                 const presence = resolveSessionOnlineState(session);
 
@@ -612,10 +617,6 @@ export const storage = create<StorageState>()((set, get) => {
                     // Happy Agent syncs the whole composer through metadata.
                     // A later metadata version settles equal-stamped edits too.
                     // Only a strictly newer local draft stays ahead of the server.
-                    const existing = state.sessions[session.id];
-                    if (existing && existing.metadataVersion > session.metadataVersion) {
-                        session = { ...session, metadata: existing.metadata, metadataVersion: existing.metadataVersion };
-                    }
                     // Disk is only the source when this session is not already in memory;
                     // an in-memory stamp must win over a stale MMKV snapshot.
                     const saved = existing ? undefined : loadRigComposerDraft(session.id);

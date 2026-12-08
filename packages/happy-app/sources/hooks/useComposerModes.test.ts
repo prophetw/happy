@@ -110,4 +110,45 @@ describe('useComposerModes', () => {
         expect(modes.modelMode?.key).toBe('Orchestrator (Neon)');
         expect(modes.availableModels.some(model => model.key === 'Orchestrator (Neon)')).toBe(true);
     });
+
+    it('keeps the CodeBuddy task runtime separate from saved defaults and next-turn choices', () => {
+        mocks.agentDefaultOverrides = { codebuddy: { modelMode: 'deepseek-v4.1-flash', effortLevel: 'max' } };
+        const metadata = {
+            ...BASE_METADATA,
+            flavor: 'codebuddy',
+            currentModelCode: 'minimax-m4',
+            models: [
+                { code: 'minimax-m4', value: 'MiniMax M4' },
+                { code: 'deepseek-v4.1-flash', value: 'DeepSeek V4.1 Flash' },
+            ],
+            thoughtLevels: [{ code: 'max', value: 'Max' }],
+        };
+        const modes = useComposerModes(agySession({ metadata }), { established: true });
+        expect(modes.modelMode?.key).toBe('minimax-m4');
+        expect(modes.effortLevel).toBeNull();
+        expect(modes.running).toEqual({ model: 'MiniMax M4', effort: null });
+
+        const edited = useComposerModes(agySession({ metadata, modelMode: 'deepseek-v4.1-flash', effortLevel: 'max' }), { established: true });
+        expect(edited.modelMode?.key).toBe('deepseek-v4.1-flash');
+        expect(edited.effortLevel?.key).toBe('max');
+        expect(edited.running).toEqual(modes.running);
+    });
+
+    it.each(['claude', 'agy', 'codex'])('uses worker configuration for %s even when a different model is staged', flavor => {
+        mocks.agentDefaultOverrides = { [flavor]: { modelMode: 'saved-model', effortLevel: 'max' } };
+        const metadata = { ...BASE_METADATA, flavor, automationTask: true as const,
+            currentModelCode: 'worker-model', currentThoughtLevelCode: 'high' };
+        const session = agySession({ metadata, modelMode: 'next-model', effortLevel: 'low' });
+        const modes = useComposerModes(session, { established: true });
+        expect(modes.running).toEqual({ model: 'worker-model', effort: 'High' });
+        expect(modes.modelMode?.key).toBe('next-model');
+        expect(modes.effortLevel?.key).toBe('low');
+    });
+
+    it('leaves the execution configuration unknown for a legacy task with only composer picks', () => {
+        const session = agySession({ modelMode: 'stored-model', effortLevel: 'max', metadata: { ...BASE_METADATA, flavor: 'codex' } });
+        const modes = useComposerModes(session, { established: true, dotExecution: true });
+        expect(modes.running).toEqual({ model: null, effort: null });
+        expect(modes.modelMode?.key).toBe('stored-model');
+    });
 });

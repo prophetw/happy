@@ -421,6 +421,9 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                             mcpServers: metadata.mcpServers,
                             skills: metadata.skills,
                             currentModelCode: metadata.currentModelCode,
+                            ...((currentMetadata.automationTask || currentMetadata.happyTask) && {
+                                currentThoughtLevelCode: metadata.currentThoughtLevelCode,
+                            }),
                         }));
                     },
                     onUsageLimits: (patch) => {

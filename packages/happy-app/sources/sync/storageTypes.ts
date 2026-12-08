@@ -157,6 +157,7 @@ export const MetadataSchema = z.object({
         updatedAt: z.number()
     }).optional(),
     /** Happy Control task display metadata; the actual execution path stays in `path`. */
+    automationTask: z.literal(true).optional().catch(undefined),
     happyTask: z.object({
         schemaVersion: z.literal(1),
         taskId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),

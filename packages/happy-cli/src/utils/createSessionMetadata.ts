@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 
 import type { AgentState, Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
+import { readAutomationCreateBinding } from '@/daemon/automationCreate';
 import { projectPath } from '@/projectPath';
 import type { SandboxConfig } from '@/persistence';
 import packageJson from '../../package.json';
@@ -63,6 +64,10 @@ export function happyTaskMetadataFromEnvironment(env: NodeJS.ProcessEnv = proces
     return { schemaVersion: 1, taskId, origin: { path: originPath }, displayTitle };
 }
 
+export function isAutomationExecution(): boolean {
+    return !!(readAutomationCreateBinding() || process.env.HAPPY_TASK_ID || process.env.HAPPY_AUTOMATION_EXECUTION === '1');
+}
+
 function getGitBranch(cwd: string): string | undefined {
     try {
         const branch = execSync('git rev-parse --abbrev-ref HEAD', {
@@ -106,6 +111,7 @@ export function createSessionMetadata(opts: CreateSessionMetadataOptions): Sessi
     const happyTask = opts.startedBy === 'daemon' || process.env.HAPPY_RECONNECT_SESSION_ID ? happyTaskMetadataFromEnvironment() : undefined;
 
     const metadata: Metadata = {
+        ...(isAutomationExecution() && { automationTask: true }),
         path: cwd,
         host: os.hostname(),
         version: packageJson.version,

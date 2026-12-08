@@ -47,7 +47,7 @@ import { getProjectPath } from './utils/path';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RawJSONLinesSchema, type RawJSONLines } from './types';
-import { happyTaskMetadataFromEnvironment } from '@/utils/createSessionMetadata';
+import { happyTaskMetadataFromEnvironment, isAutomationExecution } from '@/utils/createSessionMetadata';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from './sessionDeliveryCursor';
 
 /** JavaScript runtime to use for spawning Claude Code */
@@ -169,6 +169,11 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         sandbox: sandboxConfig?.enabled ? sandboxConfig : null,
         dangerouslySkipPermissions,
         ...(happyTask ? { happyTask } : {}),
+        ...(isAutomationExecution() && {
+            automationTask: true,
+            currentModelCode: options.model,
+            currentThoughtLevelCode: options.effort ?? DEFAULT_CLAUDE_EFFORT,
+        }),
         ...(forkedFromSessionId ? { parentSessionId: forkedFromSessionId } : {}),
         ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
         ...(isSideChat ? { isSideChat: true } : {}),

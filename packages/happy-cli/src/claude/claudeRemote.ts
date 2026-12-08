@@ -50,7 +50,7 @@ export async function claudeRemote(opts: {
     onTokenSpeedBoundary?: QueryOptions['onTokenSpeedBoundary'],
     onCompletionEvent?: (message: string) => void,
     onSessionReset?: () => void,
-    onSDKMetadata?: (metadata: { tools?: string[]; slashCommands?: string[]; mcpServers?: { name: string; status: string }[]; skills?: string[]; currentModelCode?: string }) => void,
+    onSDKMetadata?: (metadata: { tools?: string[]; slashCommands?: string[]; mcpServers?: { name: string; status: string }[]; skills?: string[]; currentModelCode?: string; currentThoughtLevelCode?: string }) => void,
     /** Per-turn plan rate-limit delta; the launcher merges it into agent state. */
     onUsageLimits?: (patch: UsageLimitsPatch) => void
 }) {
@@ -352,6 +352,7 @@ export async function claudeRemote(opts: {
                     opts.onSDKMetadata({
                         tools: systemInit.tools,
                         currentModelCode: systemInit.model,
+                        currentThoughtLevelCode: sdkOptions.effort,
                         slashCommands: systemInit.slash_commands,
                         mcpServers: systemInit.mcp_servers?.map(s => ({ name: s.name, status: s.status })),
                         skills: systemInit.skills,

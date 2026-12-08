@@ -31,6 +31,7 @@ export interface SessionActionItem {
 }
 
 interface UseSessionQuickActionsOptions {
+    dotExecution?: boolean;
     /**
      * Called on the press, before anything is asked of the machine.
      *
@@ -233,7 +234,8 @@ export function useSessionQuickActions(
         const result = await machineResumeSession({
             machineId,
             sessionId: session.id,
-            model: modeMeta.model ?? undefined,
+            model: options?.dotExecution || session.metadata?.automationTask || session.metadata?.happyTask || session.metadata?.happyTaskRestriction
+                ? undefined : modeMeta.model ?? undefined,
             permissionMode: modeMeta.permissionMode,
         });
 

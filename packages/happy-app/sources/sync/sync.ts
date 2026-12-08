@@ -126,6 +126,7 @@ type SendMessageOptions = {
     deliveryMode?: 'queue' | 'steer';
     displayText?: string;
     source?: MessageSentSource;
+    dotExecution?: boolean;
     /** Optional image attachments to send before the text message. */
     attachments?: AttachmentPreview[];
     /** Wait until the outbox reaches the server before resolving. */
@@ -922,6 +923,7 @@ class Sync {
         try {
             modeMeta = resolveMessageModeMeta(session, storage.getState().settings, {
                 isNewSession: options?.source === 'new_session',
+                dotExecution: options?.dotExecution,
             });
         } catch (error) {
             if (error instanceof UnsupportedPermissionModeError) {

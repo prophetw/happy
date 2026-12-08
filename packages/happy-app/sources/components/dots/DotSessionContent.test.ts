@@ -761,7 +761,7 @@ it.each(['web', 'ios'])('continues a proven archived work item once and keeps it
     expect(mocks.modalUnmounts).toBe(0);
     await pressControl(renderer, 'dots.openContinuation');
     expect(mocks.ready).toHaveBeenCalledWith('session_b');
-    expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('session_b');
+    expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('session_b', { dotExecution: true });
     expect(mocks.modalMounts).toBe(1);
     await act(async () => renderer.unmount());
 });

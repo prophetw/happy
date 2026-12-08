@@ -37,8 +37,9 @@ export function prefetchSession(router: Router, sessionId: string) {
     }
 }
 
-export function navigateToSession(router: Router, sessionId: string) {
+export function navigateToSession(router: Router, sessionId: string, options?: { dotExecution?: boolean }) {
     perfMark(`session-open:${sessionId}`);
+    const href = options?.dotExecution ? `${sessionHref(sessionId)}?dotExecution=1` as const : sessionHref(sessionId);
     const session = storage.getState().sessions[sessionId];
     if (session) {
         trackSessionSwitched(session);
@@ -50,10 +51,10 @@ export function navigateToSession(router: Router, sessionId: string) {
         // so each opened session would keep its ChatList, store subscriptions
         // and document listeners alive for the life of the tab. Keep one
         // session route in the web stack; Back then returns to the list.
-        router.push(sessionHref(sessionId), { dangerouslySingular: singularSessionRoute });
+        router.push(href, { dangerouslySingular: singularSessionRoute });
         return;
     }
-    router.push(sessionHref(sessionId));
+    router.push(href);
 }
 
 /**
@@ -72,8 +73,8 @@ export function replaceToSession(router: Router, sessionId: string) {
 
 export function useNavigateToSession() {
     const router = useRouter();
-    return useCallback((sessionId: string) => {
-        navigateToSession(router, sessionId);
+    return useCallback((sessionId: string, options?: { dotExecution?: boolean }) => {
+        navigateToSession(router, sessionId, options);
     }, [router]);
 }
 

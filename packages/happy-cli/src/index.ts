@@ -452,6 +452,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       let startedBy: 'daemon' | 'terminal' | undefined = undefined;
       let verbose = false;
       let model: string | undefined = undefined;
+      let effort: string | undefined;
       let permissionMode: any = undefined;
       let dangerouslySkipPermissions = false;
       let resumeConversationId: string | undefined = undefined;
@@ -463,6 +464,8 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           verbose = true;
         } else if (args[i] === '--model') {
           model = args[++i];
+        } else if (args[i] === '--effort') {
+          effort = args[++i];
         } else if (args[i] === '--permission-mode') {
           permissionMode = args[++i];
         } else if (args[i] === '--resume') {
@@ -483,6 +486,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         startedBy,
         verbose,
         model,
+        effort,
         permissionMode,
         dangerouslySkipPermissions,
         resumeConversationId,

@@ -263,8 +263,13 @@ export async function runCodex(opts: {
             agentStateVersion: parseInt(reconnectAgentStateVersion || '0', 10),
         };
     } else {
-        metadata.modelMode = launchMode.model;
-        metadata.effortLevel = launchMode.effort;
+        if (metadata.automationTask) {
+            metadata.currentModelCode = launchMode.model;
+            metadata.currentThoughtLevelCode = launchMode.effort;
+        } else {
+            metadata.modelMode = launchMode.model;
+            metadata.effortLevel = launchMode.effort;
+        }
         response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
     }
 
@@ -1287,6 +1292,13 @@ export async function runCodex(opts: {
     let first = true;
     let appendSystemPromptInjected = false;
     let resumeReady = false;
+    let threadMode: { model: string; effort?: string } | undefined;
+    const publishExecution = (model?: string, effort?: string) => {
+        const current = session.getMetadata();
+        if (!(metadata.automationTask || current?.automationTask || current?.happyTask)
+            || current?.currentModelCode === model && current?.currentThoughtLevelCode === effort) return;
+        session.updateMetadata(meta => ({ ...meta, automationTask: true, currentModelCode: model, currentThoughtLevelCode: effort }));
+    };
 
     try {
         logger.debug('[codex]: client.connect begin');
@@ -1320,6 +1332,8 @@ export async function runCodex(opts: {
                     launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled), model: launchMode.model },
                 } : {}),
             });
+            threadMode = resumed;
+            publishExecution(resumed.model, resumed.effort);
             if (wakeAfterSeq !== undefined) {
                 await session.updateMetadata(current => {
                     if (!current || isArchived(current)) throw new Error('Codex session was archived while waking');
@@ -1479,6 +1493,7 @@ export async function runCodex(opts: {
                 communicationHandler?.cancelAll();
                 logger.debug('[Codex] Handling /clear command - resetting Codex thread state');
                 client.clearThreadState();
+                threadMode = undefined;
                 completedThreadId = null;
                 completedInputs = undefined;
                 idleSleepInputUnconfirmed = false;
@@ -1541,6 +1556,7 @@ export async function runCodex(opts: {
                         mcpServers,
                     });
                     activeThreadId = startedThread.threadId;
+                    threadMode = startedThread;
                     session.updateMetadata((currentMetadata) => ({
                         ...currentMetadata,
                         codexThreadId: startedThread.threadId,
@@ -1592,6 +1608,7 @@ export async function runCodex(opts: {
                     sandbox: executionPolicy.sandbox,
                     effort: message.mode.effort,
                     extraInputItems: imageInputs.inputItems,
+                    onAcceptedTurnId: () => publishExecution(message.mode.model ?? threadMode?.model, message.mode.effort ?? threadMode?.effort),
                 });
                 const nativeOutcome = turnOutcome as CodexTurnOutcome | null;
                 if (nativeOutcome || input.started) {

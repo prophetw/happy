@@ -1,4 +1,6 @@
 export const workspacesEn = {
+    executionConfiguration: 'Execution', nextTurnModel: 'Next turn model', nextTurnEffort: 'Next turn effort',
+    workerModelUnreported: 'Worker model unreported', workerEffortUnreported: 'Worker effort unreported',
     discard:'Delete workspace', discardTitle:'Permanently delete this workspace', confirmDiscard:'Permanently delete',
     discardEffects:'Delete this local checkout, staged and uncommitted changes, temporary files and the local task branch shown above. Task reports and receipts remain available.',
     discardDirtyWarning:'Contains uncommitted or untracked changes. Confirming will abandon them.',
@@ -192,6 +194,8 @@ export const workspacesEn = {
     },
 };
 export const workspacesZh = {
+    executionConfiguration: '执行配置', nextTurnModel: '下一轮模型', nextTurnEffort: '下一轮强度',
+    workerModelUnreported: 'Worker 模型待确认', workerEffortUnreported: 'Worker 强度待确认',
     discard:'删除工作区', discardTitle:'永久删除这个工作区', confirmDiscard:'确认永久删除',
     discardEffects:'将删除此本地检出、暂存和未提交的文件、验证临时文件，以及上方列出的本地任务分支。任务回报和操作回执仍可查看。',
     discardDirtyWarning:'包含未提交或未跟踪改动，确认后将放弃这些本地修改。',

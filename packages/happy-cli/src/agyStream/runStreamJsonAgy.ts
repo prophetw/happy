@@ -79,6 +79,7 @@ export interface RunStreamJsonAgyOptions {
   startedBy?: 'daemon' | 'terminal';
   verbose?: boolean;
   model?: string;
+  effort?: string;
   permissionMode?: PermissionMode;
   dangerouslySkipPermissions?: boolean;
   resumeConversationId?: string;
@@ -122,7 +123,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const catalogDefault = native && !discoveredModels.some(model => model.code === DEFAULT_AGY_MODEL)
     ? discoveredModels[0]?.code
     : DEFAULT_AGY_MODEL;
-  const initialModel = resolveAgyModelSelection(opts.model, undefined, discoveredModels) ?? catalogDefault ?? DEFAULT_AGY_MODEL;
+  const initialModel = resolveAgyModelSelection(opts.model, opts.effort, discoveredModels) ?? catalogDefault ?? DEFAULT_AGY_MODEL;
 
   const initialConversationId = opts.resumeConversationId;
 
@@ -138,6 +139,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     description: m.description ?? null,
   }));
   metadata.currentModelCode = initialModel;
+  const reportedEffort = (model: string) => /\((low|medium|high|xhigh|max)\)$/i.exec(model)?.[1].toLowerCase();
+  if (metadata.automationTask) metadata.currentThoughtLevelCode = reportedEffort(initialModel);
 
   const initialSkills = await discoverAgySkillsFilesystem({ cwd: process.cwd() });
   const initialSkillCommands = getAgySkillCommandNames(initialSkills);
@@ -216,6 +219,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   if (reconnecting && wakeAfterSeq === undefined) {
     session.updateMetadata(current => ({
       ...current, hostPid: metadata.hostPid, lifecycleState: 'running', lifecycleStateSince: Date.now(), archivedBy: undefined,
+      ...(metadata.automationTask && { automationTask: true, currentModelCode: initialModel, currentThoughtLevelCode: reportedEffort(initialModel) }),
     }));
   }
 
@@ -261,12 +265,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const tokenSpeed = new AgyTokenSpeedTracker();
 
   let displayedModel = initialModel;
+  let reportedModel = initialModel;
   let permissionMode = initialPermissionMode;
   // Last model/effort selection received from the app (message meta). Unlike the
   // per-message mode below, these persist across turns so an effort-only update
   // re-combines with the current model, mirroring the legacy engine's contract.
   let selectedModel = opts.model;
-  let selectedEffort: string | null | undefined;
+  let selectedEffort: string | null | undefined = opts.effort;
 
   const backend = createAgyBackend({
     cwd: process.cwd(),
@@ -631,7 +636,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
   try {
     await backend.startSession();
-    if (taskSleep && wakeAfterSeq !== undefined) await taskSleep.wake(initialConversationId!);
+    if (taskSleep && wakeAfterSeq !== undefined) {
+      await session.updateMetadata(current => ({
+        ...current, automationTask: true, currentModelCode: initialModel,
+        currentThoughtLevelCode: reportedEffort(initialModel),
+      }));
+      await taskSleep.wake(initialConversationId!);
+    }
     log('Backend ready');
     session.sendSessionEvent({ type: 'ready' });
 
@@ -674,10 +685,6 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         if (batch.mode.model && batch.mode.model !== displayedModel) {
           displayedModel = batch.mode.model;
           backend.setModel(displayedModel);
-          session.updateMetadata((currentMetadata) => ({
-            ...currentMetadata,
-            currentModelCode: displayedModel,
-          }));
           syncUsageState();
           if (hasTTY) {
             messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
@@ -850,6 +857,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       sendEnvelopes(sessionManager.startTurn());
       tokenSpeed.startTurn();
       try {
+        if (displayedModel !== reportedModel) {
+          await backend.startSession();
+          reportedModel = displayedModel;
+          session.updateMetadata(current => ({
+            ...current,
+            currentModelCode: reportedModel,
+            ...(metadata.automationTask && { currentThoughtLevelCode: reportedEffort(reportedModel) }),
+          }));
+        }
         if (taskSleep) session.markUserMessageDelivered(batch.seq);
         await backend.sendPrompt(process.cwd(), promptToSend);
         if (abortCountAtTurnStart === abortCount) {

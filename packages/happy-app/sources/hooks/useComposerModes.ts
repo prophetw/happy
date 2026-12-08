@@ -22,6 +22,7 @@ export interface ComposerModes {
     modelMode: ModelMode | null;
     availableEffortLevels: EffortLevel[];
     effortLevel: EffortLevel | null;
+    running: { model: string | null; effort: string | null } | null;
 }
 
 /**
@@ -40,7 +41,7 @@ export interface ComposerModes {
  */
 export function useComposerModes(
     session: Session | null | undefined,
-    options?: { established?: boolean },
+    options?: { established?: boolean; dotExecution?: boolean },
 ): ComposerModes {
     const metadata = session?.metadata;
     const machine = useMachine(metadata?.machineId ?? '');
@@ -48,6 +49,11 @@ export function useComposerModes(
     const cliVersion = metadata?.version;
     const isRig = isRigMetadata(metadata);
     const isClaude = !flavor || flavor === 'claude';
+    const showExecution = options?.established === true && !isRig && !!metadata && (
+        options.dotExecution || metadata.automationTask === true || !!metadata.happyTask || !!metadata.happyTaskRestriction || flavor === 'codebuddy'
+    );
+    const reportedModel = showExecution && metadata?.currentModelCode !== 'default' ? metadata?.currentModelCode : undefined;
+    const reportedEffort = showExecution && metadata?.currentThoughtLevelCode !== 'default' ? metadata?.currentThoughtLevelCode : undefined;
     const agentDefaultOverrides = useSetting('agentDefaultOverrides');
     const effectiveAgentDefaults = React.useMemo(() => (
         resolveAgentDefaultConfig(agentDefaultOverrides, flavor, cliVersion)
@@ -68,10 +74,10 @@ export function useComposerModes(
             flavor,
             metadata,
             t,
-            sessionModelMode ?? (isRig ? null : establishedAgyModel) ?? (isRig ? null : effectiveAgentDefaults.modelMode),
+            sessionModelMode ?? (showExecution ? reportedModel : establishedAgyModel ?? (isRig ? null : effectiveAgentDefaults.modelMode)),
             machine?.metadata,
         )
-    ), [flavor, metadata, sessionModelMode, establishedAgyModel, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
+    ), [flavor, metadata, sessionModelMode, reportedModel, showExecution, establishedAgyModel, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
     const availableModes = React.useMemo(() => (
         getAvailablePermissionModes(flavor, metadata, t, session?.permissionMode)
     ), [flavor, metadata, session?.permissionMode]);
@@ -98,7 +104,14 @@ export function useComposerModes(
     // session that never reported a model has an unknown model, not the account
     // default: show no model rather than claiming the default as fact.
     const showsRunningModel = isClaude || flavor === 'agy';
+    const runningModelLabel = reportedModel
+        ? availableModels.find(model => model.key === reportedModel)?.name ?? reportedModel
+        : null;
     const modelMode = React.useMemo<ModelMode | null>(() => {
+        if (showExecution) {
+            const key = sessionModelMode ?? reportedModel;
+            return key ? resolveCurrentOption(availableModels, [key]) ?? { key, name: key } : null;
+        }
         if (flavor === 'agy' && options?.established === true
             && !sessionModelMode && !metadata?.currentModelCode) {
             return null;
@@ -110,7 +123,7 @@ export function useComposerModes(
             isRig ? undefined
                 : showsRunningModel ? effectiveAgentDefaults.modelMode : metadata?.currentModelCode,
         ]);
-    }, [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel, flavor, options?.established]);
+    }, [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel, flavor, options?.established, showExecution, reportedModel]);
 
     const modelKey = modelMode?.key ?? 'default';
     const availableEffortLevels = React.useMemo<EffortLevel[]>(() => (
@@ -118,6 +131,10 @@ export function useComposerModes(
     ), [flavor, modelKey, metadata, machine?.metadata]);
     const savedEffort = session?.effortLevel;
     const effortLevel = React.useMemo<EffortLevel | null>(() => {
+        if (showExecution) {
+            const key = savedEffort ?? (modelKey === reportedModel ? reportedEffort : undefined);
+            return key ? resolveCurrentOption(availableEffortLevels, [key]) ?? { key, name: effortDisplayName(key) } : null;
+        }
         // Codex publishes its catalog after registering the session. Keep the
         // saved choice visible while the supported options are loading.
         if (!isRig && flavor === 'codex' && savedEffort && !availableEffortLevels.some(level => level.key === savedEffort)) {
@@ -128,7 +145,7 @@ export function useComposerModes(
             isRig ? getRigReasoningSelection(metadata, modelKey)
                 : flavor === 'codebuddy' ? metadata?.currentThoughtLevelCode : effectiveAgentDefaults.effortLevel,
         ]);
-    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, flavor]);
+    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, flavor, showExecution, reportedModel, reportedEffort]);
 
     return {
         availableModes,
@@ -137,5 +154,10 @@ export function useComposerModes(
         modelMode,
         availableEffortLevels,
         effortLevel,
+        running: showExecution ? {
+            model: runningModelLabel,
+            effort: reportedEffort ? metadata?.thoughtLevels?.find(option => option.code === reportedEffort)?.value
+                ?? effortDisplayName(reportedEffort) : null,
+        } : null,
     };
 }

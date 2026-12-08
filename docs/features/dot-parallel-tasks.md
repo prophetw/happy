@@ -22,6 +22,8 @@
 
 create 的可选 `title` 是去空白后1–200字的初始展示标题，不代替 send 正文，也不改变权限、worktree/branch ID 或执行资源；它属于该 create 的幂等负载。Worker 只从已授权项目派生 origin root，在创建调用内将标题、root 和任务 ID 传给 CLI，写入加密会话的 `happyTask` 元数据，不改变 Worker 队列持久结构。App/Web 据此把外部 worktree 归到原项目下，以实际执行 path 区分工作区；现有 summary/change_title 重命名优先于初始标题。真实 `metadata.path` 始终是执行 cwd，resume/reconnect 保留该扩展。缺少此元数据的旧会话仍按原路径显示，不猜测或迁移其归属。该展示能力不改变下述保留和清理策略。
 
+从 Dot 打开执行会话后，输入区的「执行配置」读取运行器通过 Relay 上报的模型与强度。缺少确认值时标记 Worker 待确认。模型与强度菜单控制下一轮，运行器接受新选择后才更新执行配置。创建回执中的空值表示由 Worker 或原生 CLI 决定，回执中的账户偏好可供后续选择。
+
 执行阶段为 queued、waiting-resource、preparing、running、canceling、completed、failed、cancelled；blocked 表示执行/回执证据不足，不是可自动重试的失败。宿主还保留 created、awaiting_user 和历史 canceled 拼写。业务验收独立于 Agent turn 完成。
 
 ## 远端分支证据

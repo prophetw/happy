@@ -73,7 +73,7 @@ export class UnsupportedPermissionModeError extends Error {
 export function resolveMessageModeMeta(
     session: Pick<Session, 'permissionMode' | 'modelMode' | 'metadata' | 'effortLevel' | 'serviceTier'>,
     settings?: Pick<Settings, 'agentDefaultOverrides'>,
-    options?: { isNewSession?: boolean },
+    options?: { isNewSession?: boolean; dotExecution?: boolean },
 ): MessageModeMeta {
     if (isRigMetadataV1(session.metadata)) {
         // The local mirror is the composer (draft, then lastMode); the
@@ -111,6 +111,7 @@ export function resolveMessageModeMeta(
     }
 
     const flavor = session.metadata?.flavor;
+    const execution = options?.dotExecution || session.metadata?.automationTask || session.metadata?.happyTask || session.metadata?.happyTaskRestriction || flavor === 'codebuddy';
     const agentOverrides = getAgentDefaultOverride(settings?.agentDefaultOverrides, flavor);
     const meta: MessageModeMeta = {};
     // The happy-cli version running this session. A mode key saved before the
@@ -141,7 +142,7 @@ export function resolveMessageModeMeta(
             // nothing at all when neither is known. Only a new session's first
             // message is seeded from the account defaults.
             const isNewSession = options?.isNewSession === true;
-            const runningModel = isNewSession ? undefined : session.metadata?.currentModelCode;
+            const runningModel = isNewSession || execution ? undefined : session.metadata?.currentModelCode;
             const modelMode = session.modelMode ?? runningModel
                 ?? (isNewSession ? defaults.modelMode : undefined);
             if (modelMode !== undefined) {
@@ -185,7 +186,7 @@ export function resolveMessageModeMeta(
         meta.model = modelMode === 'default' ? null : modelMode;
     }
 
-    const effort = session.effortLevel ?? agentOverrides.effortLevel;
+    const effort = session.effortLevel ?? (!execution || options?.isNewSession ? agentOverrides.effortLevel : undefined);
     if (effort !== undefined) {
         meta.effort = effort;
     }

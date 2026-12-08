@@ -378,6 +378,7 @@ export type Metadata = {
   },
   /** Trusted Happy Control task display and origin metadata. */
   happyTaskRestriction?: 'text' | 'inspect',
+  automationTask?: true,
   happyTask?: {
     schemaVersion: 1,
     taskId: string,

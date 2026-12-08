@@ -411,6 +411,18 @@ describe('resolveMessageModeMeta', () => {
         expect(meta).toEqual({ model: null });
     });
 
+    it.each(['codebuddy', 'claude', 'agy', 'codex'])('sends only a session pick for established %s execution', flavor => {
+        const settings = { agentDefaultOverrides: { [flavor]: { modelMode: 'saved-model', effortLevel: 'max' } } };
+        const session = { permissionMode: null, modelMode: null, effortLevel: null, metadata: {
+            flavor, automationTask: true, currentModelCode: 'running-model', currentThoughtLevelCode: 'high',
+        } } as any;
+        const ordinary = resolveMessageModeMeta(session, settings);
+        expect(ordinary).not.toHaveProperty('model');
+        expect(ordinary).not.toHaveProperty('effort');
+        expect(resolveMessageModeMeta({ ...session, modelMode: 'next-model', effortLevel: 'low' }, settings))
+            .toMatchObject({ model: 'next-model', effort: 'low' });
+    });
+
     it('never sends the claude code-default model to a session with no pick', () => {
         // The code default seeds new sessions only. Sending it here would move
         // every running session onto whatever model the default names next.

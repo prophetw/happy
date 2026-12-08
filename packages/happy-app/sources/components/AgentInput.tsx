@@ -83,6 +83,7 @@ interface AgentInputProps {
     availableModels?: ModelMode[];
     onModelModeChange?: (mode: ModelMode) => void;
     effortLevel?: EffortLevel | null;
+    executionConfiguration?: { model: string | null; effort: string | null } | null;
     availableEffortLevels?: EffortLevel[];
     onEffortLevelChange?: (level: EffortLevel) => void;
     metadata?: Metadata | null;
@@ -743,6 +744,7 @@ type UsageRowProps = {
     /** The live model and effort pick, named the way the pickers name them. */
     modelLabel?: string | null;
     effortLabel?: string | null;
+    executionLabel?: string | null;
 };
 
 // Sits under the composer card, right-aligned with the effort label: week
@@ -752,9 +754,9 @@ type UsageRowProps = {
 const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowProps) {
     const { theme } = useUnistyles();
     const [showPreciseContext, setShowPreciseContext] = React.useState(false);
-    const modelEffortText = Platform.OS === 'web'
+    const modelEffortText = p.executionLabel ?? (Platform.OS === 'web'
         ? [p.modelLabel, p.effortLabel].filter(Boolean).join(' · ')
-        : '';
+        : '');
     if (!p.contextStatus && p.weekPercent == null && !modelEffortText) {
         return null;
     }
@@ -975,7 +977,10 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         [availableModels],
     );
     const availableEffortLevels = props.availableEffortLevels ?? [];
-    const modelName = (props.modelMode?.name ?? t('agentInput.model.title')).trim();
+    const execution = props.executionConfiguration;
+    const modelTitle = execution ? t('workspaces.nextTurnModel') : t('agentInput.model.title');
+    const effortTitle = execution ? t('workspaces.nextTurnEffort') : t('agentInput.effort.title');
+    const modelName = (props.modelMode?.name ?? modelTitle).trim();
     // The iOS menu draws its own trigger from a fixed string, so it is cut
     // ahead of time. The React Native chip elsewhere gets the whole name and
     // ellipsises only when the row really runs out of width.
@@ -1508,8 +1513,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         if (availableModels.length > 0 && props.onModelModeChange) {
             groups.push(...groupModelModesByProvider(availableModels).map((providerGroup) => ({
                 key: `model:${providerGroup.key}`,
-                label: props.modelMode?.name ?? t('agentInput.model.title'),
-                title: providerGroup.title ?? t('agentInput.model.title'),
+                label: props.modelMode?.name ?? modelTitle,
+                title: providerGroup.title ?? modelTitle,
                 systemImage: 'cube',
                 options: providerGroup.models.map((model) => ({ key: model.key, label: model.name, disabled: model.disabled })),
                 selectedKey: props.modelMode?.key,
@@ -1524,8 +1529,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         if (availableEffortLevels.length > 0 && props.onEffortLevelChange) {
             groups.push({
                 key: 'effort',
-                label: props.effortLevel?.name ?? t('agentInput.effort.title'),
-                title: t('agentInput.effort.title'),
+                label: props.effortLevel?.name ?? effortTitle,
+                title: effortTitle,
                 systemImage: 'bolt',
                 options: availableEffortLevels.map((level) => ({ key: level.key, label: level.name, disabled: level.disabled })),
                 selectedKey: props.effortLevel?.key,
@@ -1538,7 +1543,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
             });
         }
         return groups;
-    }, [availableEffortLevels, availableModels, props.effortLevel?.key, props.modelMode?.key, props.onEffortLevelChange, props.onModelModeChange]);
+    }, [availableEffortLevels, availableModels, effortTitle, modelTitle, props.effortLevel?.key, props.modelMode?.key, props.onEffortLevelChange, props.onModelModeChange]);
 
     const modelProviderSettingsGroups = modelSettingsGroups.filter((group) => group.key.startsWith('model:'));
     const effortSettingsGroup = modelSettingsGroups.find((group) => group.key === 'effort');
@@ -1551,7 +1556,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
 
     const renderEffortValue = () => (
         <Text style={styles.mobileModeText} numberOfLines={1}>
-            {effortLabel ?? t('agentInput.effort.title')}
+            {effortLabel ?? effortTitle}
         </Text>
     );
 
@@ -1654,6 +1659,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             ) : (
                                 <Pressable
                                     onPress={handleSettingsPress}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={t('settings.title')}
                                     hitSlop={{ top: 5, bottom: 10, left: 0, right: 0 }}
                                     style={(p) => ({
                                         flexDirection: 'row',
@@ -1916,7 +1923,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 paddingBottom: 4,
                                 ...Typography.default('semiBold'),
                             }}>
-                                {t('agentInput.model.title')}
+                                {modelTitle}
                             </Text>
                             {availableModels.length > 0 ? availableModels.map((model) => renderDesktopPickerOption(
                                 model.key,
@@ -1954,7 +1961,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                         paddingBottom: 4,
                                         ...Typography.default('semiBold'),
                                     }}>
-                                        {t('agentInput.effort.title')}
+                                        {effortTitle}
                                     </Text>
                                     {availableEffortLevels.map((level) => renderDesktopPickerOption(
                                         level.key,
@@ -2219,7 +2226,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 <View style={{ flex: 1 }} />
                                 {useNativeSettingsMenus && modelProviderSettingsGroups.length > 0 ? (
                                     <NativeSettingsMenu
-                                        accessibilityLabel={t('agentInput.model.title')}
+                                        accessibilityLabel={modelTitle}
                                         groups={modelProviderSettingsGroups}
                                         triggerLabel={modelLabel}
                                         triggerAlignment="trailing"
@@ -2239,7 +2246,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                             { opacity: p.pressed && canOpenModelPicker ? 0.7 : canOpenModelPicker ? 1 : 0.58 },
                                         ]}
                                         accessibilityRole="button"
-                                        accessibilityLabel={t('agentInput.model.title')}
+                                        accessibilityLabel={modelTitle}
                                     >
                                         {renderModelValue()}
                                     </BubblePressable>
@@ -2255,10 +2262,10 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 {effortSettingsGroup && (
                                     useNativeSettingsMenus ? (
                                         <NativeSettingsMenu
-                                            accessibilityLabel={t('agentInput.effort.title')}
+                                            accessibilityLabel={effortTitle}
                                             groups={[effortSettingsGroup]}
                                             flat
-                                            triggerLabel={effortLabel ?? t('agentInput.effort.title')}
+                                            triggerLabel={effortLabel ?? effortTitle}
                                             triggerAlignment="leading"
                                             style={styles.mobileEffortMenuFrame}
                                         >
@@ -2276,7 +2283,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                                 { opacity: p.pressed && canOpenEffortPicker ? 0.7 : canOpenEffortPicker ? 1 : 0.58 },
                                             ]}
                                             accessibilityRole="button"
-                                            accessibilityLabel={t('agentInput.effort.title')}
+                                            accessibilityLabel={effortTitle}
                                         >
                                             {renderEffortValue()}
                                         </BubblePressable>
@@ -2401,6 +2408,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         onMenuOpen={onUsageMenuOpen}
                         modelLabel={props.zenMode ? null : props.modelMode?.name}
                         effortLabel={props.zenMode ? null : props.effortLevel?.name}
+                        executionLabel={execution && !props.zenMode ? [t('workspaces.executionConfiguration'),
+                            execution.model ?? t('workspaces.workerModelUnreported'),
+                            execution.effort ?? t('workspaces.workerEffortUnreported')].join(' · ') : undefined}
                     />
                 </AnimatedFade>
             </View>

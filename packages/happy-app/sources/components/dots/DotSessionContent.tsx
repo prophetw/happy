@@ -356,7 +356,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         try { await operation.afterReady(() => sync.ensureSessionReady(sessionId), () => {
             if (!storage.getState().sessions[sessionId]) throw new Error('execution_session_unavailable');
             closeWorkTask();
-            navigate(sessionId);
+            navigate(sessionId, { dotExecution: true });
         }); } catch { if (operation.isCurrent()) setError('当前账号或服务器无法打开这条执行会话，请在 Dot 对话中核对执行端。'); }
     };
     const sheet = (title: string, onClose: () => void, content: React.ReactNode, taskModal?: {

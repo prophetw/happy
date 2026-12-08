@@ -1262,6 +1262,16 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (!metadata) {
           return { type: 'error', errorMessage: `Session ${happySessionId} has no metadata. Cannot resume.` };
         }
+        const isTaskExecution = (meta?: Metadata) => !!(meta?.automationTask || meta?.happyTask || meta?.happyTaskRestriction);
+        if (!task && !sleeping && fallback && isTaskExecution(fallback.metadata as Metadata)
+          && fallback.metadataVersion > encryption.metadataVersion
+          && fallback.metadata.machineId === metadata.machineId && fallback.metadata.path === metadata.path
+          && fallback.metadata.flavor === metadata.flavor) {
+          const latest = await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
+          if (latest?.machineId === metadata.machineId && latest?.path === metadata.path && latest?.flavor === metadata.flavor) {
+            metadata = latest;
+          }
+        }
         if (!sleeping && (metadata.lifecycleState === 'sleeping' || fallback?.metadata.lifecycleState === 'sleeping')) {
           return { type: 'error', errorMessage: 'The sleep checkpoint is unavailable on this daemon. New messages are still saved on Relay.' };
         }
@@ -1350,7 +1360,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             launch.args.push('--permission-mode', 'default');
           }
         } else {
-          if (options?.model) launch.args.push('--model', options.model);
+          if (options?.model) {
+            launch.args.push('--model', options.model);
+          } else if (isTaskExecution(metadata)) {
+            appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: metadata.currentModelCode,
+              effortLevel: metadata.currentThoughtLevelCode }, launch.args[0]);
+          }
           if (shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
             launch.args.push('--permission-mode', options.permissionMode);
           }
@@ -1430,6 +1445,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               ...((parkedTask || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
                 && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
               ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
+              ...((task || isTaskExecution(metadata)) && { HAPPY_AUTOMATION_EXECUTION: '1' }),
               ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
                 HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id, workspace.temporaryDirectory) }),
               ...(taskID && { HAPPY_TASK_ID: taskID }),
