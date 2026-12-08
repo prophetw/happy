@@ -100,7 +100,7 @@ async function startWorker(account, projectPath) {
     process.env.CODEX_HOME = codexHome;
     process.env.OPENAI_API_KEY = account.apiKey;
     if (process.env.DOT_MODEL_API_BASE) process.env.OPENAI_BASE_URL = process.env.DOT_MODEL_API_BASE;
-    await writeJSON(join(codexHome, 'auth.json'), { OPENAI_API_KEY: account.apiKey });
+    await writeJSON(join(codexHome, 'auth.json'), { auth_mode: 'apikey', OPENAI_API_KEY: account.apiKey });
     await writePrivate(join(codexHome, 'config.toml'), `model = ${JSON.stringify(model)}\n`);
     await registerSingleHostWorker({ relayURL, happyHomeDirectory, token: account.token, secret: Buffer.from(account.secret, 'base64'),
         machineId: identity.machineID, machineKey: Buffer.from(identity.machineKey, 'base64') });
@@ -112,7 +112,7 @@ async function startWorker(account, projectPath) {
         identityRef: 'worker', registration, secrets: identity.secrets });
     await writeJSON(join(setup, 'worker.json'), registration);
     report('WORKER_REGISTERED');
-    await automationWorkerMain(['--config', config]);
+    await automationWorkerMain(['--config', config], model);
 }
 
 async function controlRequest(route, authorization, method = 'GET', body) {

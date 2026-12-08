@@ -48,13 +48,15 @@ const CLAUDE_PERMISSION_MODES: AutomationOption[] = [
 const CODEX_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh', CODEX_AUTOMATION_DEFAULTS.effort];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-export function buildAutomationCatalog(metadata: MachineMetadata | null | undefined): AutomationAgentCatalog[] {
+export function buildAutomationCatalog(metadata: MachineMetadata | null | undefined, codexDefaultModel?: string): AutomationAgentCatalog[] {
     const codexModels: AutomationOption[] = (metadata?.codexModels?.options ?? [])
         .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
     // Keep the current and previous automation defaults available during catalog refresh.
     if (!codexModels.some(m => m.key === 'gpt-6.1-sol')) codexModels.unshift({ key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' });
     if (!codexModels.some(m => m.key === CODEX_AUTOMATION_DEFAULTS.model))
         codexModels.unshift({ key: CODEX_AUTOMATION_DEFAULTS.model, name: 'GPT-6.2 Sol' });
+    if (codexDefaultModel && !codexModels.some(m => m.key === codexDefaultModel))
+        codexModels.unshift({ key: codexDefaultModel, name: codexDefaultModel });
     const codexEfforts = new Set<string>(CODEX_EFFORTS_FALLBACK);
     for (const m of metadata?.codexModels?.options ?? []) for (const level of m.thinkingLevels) codexEfforts.add(level);
     const claudeModels: AutomationOption[] = [
@@ -64,8 +66,8 @@ export function buildAutomationCatalog(metadata: MachineMetadata | null | undefi
     ];
     const agents: AutomationAgentCatalog[] = [
         { agent: 'codex', models: codexModels, permissionModes: CODEX_PERMISSION_MODES, efforts: [...codexEfforts],
-            defaultModel: CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
-            defaultEffort: CODEX_AUTOMATION_DEFAULTS.effort },
+            defaultModel: codexDefaultModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
+            defaultEffort: codexDefaultModel ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
             defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' },
     ];

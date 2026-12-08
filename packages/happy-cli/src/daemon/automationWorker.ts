@@ -10,6 +10,7 @@ import { readRemoteRefPins } from 'happy-agent/automation/production';
 
 export type DaemonAutomationOptions = {
     endpoint: string; identity: ProofIdentity; registration: WorkerRegistration;
+    codexDefaultModel?: string;
     report: (event: WorkerPresenceEvent) => void;
 };
 /** Explicit opt-in only: no key-file discovery, login, public listener, or automatic grant. */

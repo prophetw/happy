@@ -1734,7 +1734,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
         options: () => {
-            const entries = buildAutomationCatalog(apiMachine.machineMetadata);
+            const entries = buildAutomationCatalog(apiMachine.machineMetadata, options.automation?.codexDefaultModel);
             const catalog = entries.map(entry => ({
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
                 efforts: entry.efforts, defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode,

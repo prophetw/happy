@@ -26,7 +26,7 @@ export async function launchAutomationWorker(config: WorkerConfig, provider: Sec
         await boot(identity);
     } finally { await provider.close(); }
 }
-export async function automationWorkerMain(argv: string[]) {
+export async function automationWorkerMain(argv: string[], codexDefaultModel?: string) {
     if (argv.length !== 2 || argv[0] !== '--config') throw new Error('CONFIG_ARGUMENT_REQUIRED');
     const config = readProductionConfig(argv[1]);
     if (config.role !== 'worker') throw new Error('WORKER_CONFIG_REQUIRED');
@@ -38,7 +38,7 @@ export async function automationWorkerMain(argv: string[]) {
         const { configuration } = await import('../configuration');
         if (configuration.happyHomeDir !== config.happyHomeDirectory) throw new Error('AUTOMATION_HAPPY_HOME_MISMATCH');
         const { startDaemon } = await import('./run');
-        await startDaemon({ existingOnly: true, closeAutomationCredentials: () => provider.close(), automation: { endpoint: config.endpoint, identity, registration: config.registration,
+        await startDaemon({ existingOnly: true, closeAutomationCredentials: () => provider.close(), automation: { endpoint: config.endpoint, identity, registration: config.registration, codexDefaultModel,
             report: event => { process.stdout.write(JSON.stringify({ event: 'automation-worker', ...event }) + '\n'); } } });
     });
 }

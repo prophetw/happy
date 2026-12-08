@@ -35,6 +35,14 @@ describe('automation catalog parity with published Happy machine models', () => 
         }))).toBe('codex');
     });
 
+    it('uses a single-host configured model and the model provider’s default effort', () => {
+        const codex = buildAutomationCatalog(undefined, 'authorized-model').find(a => a.agent === 'codex');
+        expect(codex).toMatchObject({ defaultModel: 'authorized-model', defaultEffort: '' });
+        expect(codex?.models).toContainEqual({ key: 'authorized-model', name: 'authorized-model' });
+        expect(buildAutomationCatalog(undefined).find(a => a.agent === 'codex'))
+            .toMatchObject({ defaultModel: 'gpt-6.2-sol', defaultEffort: 'max' });
+    });
+
     it('shares CodeBuddy discovery with automation without changing its defaults', () => {
         const codebuddy = buildAutomationCatalog({ ...metadata,
             cliAvailability: { ...metadata.cliAvailability, codebuddy: true },
