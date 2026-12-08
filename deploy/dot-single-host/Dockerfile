@@ -19,7 +19,11 @@ USER node
 
 FROM node-runtime AS relay
 COPY relay/ /app/
-RUN install -d -o node -g node -m 700 /data
+RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o node -g node -m 700 /data
 ENV DATA_DIR=/data DB_PROVIDER=pglite PGLITE_DIR=/data/pglite PORT=3005 HOST=0.0.0.0 METRICS_ENABLED=false
 WORKDIR /app/packages/happy-server
 USER node
