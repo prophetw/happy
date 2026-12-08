@@ -3,10 +3,12 @@ import {
     chmodSync,
     closeSync,
     constants,
+    fstatSync,
     fsyncSync,
     lstatSync,
     mkdirSync,
     openSync,
+    readSync,
     renameSync,
     unlinkSync,
     writeFileSync,
@@ -184,4 +186,38 @@ export async function prepareHostedRowAttachments(params: {
     }
 
     return { inputItems, failedCount };
+}
+
+export type PreparedHostedImage = {
+    mediaType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+    data: string;
+};
+
+/** Read validated cached attachment bytes without exposing file paths to a toolless model. */
+export function readPreparedHostedImages(inputItems: ReadonlyArray<InputItem>): PreparedHostedImage[] {
+    const images: PreparedHostedImage[] = [];
+    for (const item of inputItems) {
+        if (item.type !== 'localImage') continue;
+        const fd = openSync(item.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+            const stat = fstatSync(fd);
+            if (!stat.isFile() || stat.size <= 0 || stat.size > 32 * 1024 * 1024) {
+                throw new Error('hosted_attachment_cache_invalid');
+            }
+            const bytes = Buffer.alloc(stat.size);
+            let offset = 0;
+            while (offset < bytes.length) {
+                const read = readSync(fd, bytes, offset, bytes.length - offset, null);
+                if (read <= 0) break;
+                offset += read;
+            }
+            if (offset !== bytes.length) throw new Error('hosted_attachment_cache_invalid');
+            const detected = detectSupportedImageType(bytes);
+            if (!detected) throw new Error('hosted_attachment_cache_invalid');
+            images.push({ mediaType: detected.mimeType, data: bytes.toString('base64') });
+        } finally {
+            closeSync(fd);
+        }
+    }
+    return images;
 }

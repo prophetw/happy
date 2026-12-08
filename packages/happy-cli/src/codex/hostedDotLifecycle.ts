@@ -3,7 +3,7 @@ import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSyn
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { z } from 'zod';
-import { HostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState } from './hostedDotState';
+import { HostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
 import { withLockedHostedAdmission } from './hostedDotAdmission';
 import { hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
@@ -15,9 +15,14 @@ export type HostedDotBinding = z.infer<typeof Binding>;
 const Identity = HostedAuthorityMetadata.shape.producer;
 const HeldRecovery = z.strictObject({ binding: Binding, owner: Identity, epoch: integer, revision: integer.positive(),
     operationId: z.string().min(1).max(160), journalSHA256: z.string().regex(/^[0-9a-f]{64}$/) });
-const Clear = Binding.extend({ requestId: z.string().min(1).max(200), epoch: integer.positive(), codexHome: z.string().startsWith('/') });
+const Clear = Binding.extend({
+    requestId: z.string().min(1).max(200),
+    epoch: integer.positive(),
+    codexHome: z.string().startsWith('/').optional(),
+    claudeHome: z.string().startsWith('/').optional(),
+}).refine(value => Boolean(value.codexHome) !== Boolean(value.claudeHome), 'hosted_lifecycle_clear_home_invalid');
 type ClearRequest = z.infer<typeof Clear>;
-const settingsSchema = HostedDotConfig.pick({ model: true, effort: true });
+const settingsSchema = hostedDotSettingsSchema;
 const recoverable = new Set(['hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed']);
 const uncertain = new Set(['dispatching', 'accepted', 'unknown']);
 const settledInputs = new Set(['completed', 'interrupted', 'rejected', 'failed']);
@@ -270,8 +275,12 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
                 state.status = 'stopped';
                 saveHostedStorage(join(b.directory, 'state.json'), state);
             }
-            safePath(config.codexHome); mkdirSync(config.codexHome, { recursive: true, mode: 0o700 });
-            if (raw.authFile && !present(join(config.codexHome, 'auth.json'))) write(join(config.codexHome, 'auth.json'), read(raw.authFile, 1024 * 1024));
+            const runtimeHome = hostedDotRuntimeHome(config);
+            safePath(runtimeHome); mkdirSync(runtimeHome, { recursive: true, mode: 0o700 });
+            if (raw.authFile) {
+                const authTarget = hostedDotRunner(config) === 'claude' ? join(runtimeHome, '.credentials.json') : join(runtimeHome, 'auth.json');
+                if (!present(authTarget)) write(authTarget, read(raw.authFile, 1024 * 1024));
+            }
             write(join(b.directory, 'settings.json'), settingsSchema.parse(raw.settings ?? { model: config.model, effort: config.effort }));
             prepareHostedStorage(b.directory);
             write(join(b.directory, 'config.json'), config);
@@ -394,7 +403,15 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
         }
     } finally { release(); }
 }
-function clearRequest(raw: ClearRequest) { const c = Clear.parse(raw); binding({ directory: c.directory, dotId: c.dotId, sessionId: c.sessionId }); safePath(c.codexHome); return c; }
+function clearTargetHome(c: ClearRequest) { return c.claudeHome ?? c.codexHome!; }
+function clearRequest(raw: ClearRequest) { const c = Clear.parse(raw); binding({ directory: c.directory, dotId: c.dotId, sessionId: c.sessionId }); safePath(clearTargetHome(c)); return c; }
+function assertMatchingClearHome(config: HostedDotConfig | null, c: ClearRequest) {
+    if (!config) return;
+    const expectedRunner = hostedDotRunner(config);
+    if ((expectedRunner === 'claude') !== Boolean(c.claudeHome) || hostedDotRuntimeHome(config) !== clearTargetHome(c)) {
+        throw Error('hosted_lifecycle_home_changed');
+    }
+}
 function matching(file: string, c: ClearRequest) { if (hash(Clear.parse(read(file))) !== hash(c)) throw Error('hosted_lifecycle_request_conflict'); }
 export async function prepareHostedDotClear(raw: ClearRequest) {
     const c = clearRequest(raw), b = { directory: c.directory, dotId: c.dotId, sessionId: c.sessionId };
@@ -406,7 +423,7 @@ export async function prepareHostedDotClear(raw: ClearRequest) {
         if (present(file)) matching(file, c);
         else {
             const config = configFor(b), status = statusHostedDot(b);
-            if (config && config.codexHome !== c.codexHome) throw Error('hosted_lifecycle_home_changed');
+            assertMatchingClearHome(config, c);
             if (c.epoch !== status.epoch + 1) throw Error('hosted_lifecycle_epoch_changed');
             write(file, c);
         }
@@ -423,7 +440,7 @@ export function clearHostedDot(raw: ClearRequest) {
         if (present(receipt) && read(receipt).requestId === c.requestId) { matching(receipt, c); if (present(intent)) { matching(intent, c); rmSync(intent); } return; }
         if (!present(intent)) throw Error('hosted_lifecycle_clear_not_prepared'); matching(intent, c);
         const b = { directory: c.directory, dotId: c.dotId, sessionId: c.sessionId }, config = configFor(b);
-        if (config && config.codexHome !== c.codexHome) throw Error('hosted_lifecycle_home_changed');
+        assertMatchingClearHome(config, c);
         const ownerFile = join(c.directory, 'owner.json');
         if (present(ownerFile) && alive(Identity.parse(read(ownerFile)))) throw Error('hosted_lifecycle_stop_unconfirmed');
         const releaseRuntime = lock(join(c.directory, 'runtime.lock'), 0);
@@ -434,8 +451,12 @@ export function clearHostedDot(raw: ClearRequest) {
             for (const name of ['config.json', HOSTED_INSTRUCTION_FILE, 'control.json', 'task-gateway.json', 'events', 'attachments', 'recovery.json', 'bootstrap.json', 'owner.json', 'admission-intent.json', 'admission-status.json']) {
                 const path = join(c.directory, name); safePath(path); rmSync(path, { recursive: true, force: true });
             }
-            for (const name of ['sessions', 'archived_sessions']) { const path = join(c.codexHome, name); safePath(path); rmSync(path, { recursive: true, force: true }); }
-            if (present(c.codexHome)) syncDirectory(c.codexHome);
+            const home = clearTargetHome(c);
+            const cleanNames = c.claudeHome
+                ? ['projects', 'sessions', 'session-env', 'file-history', 'tasks', 'plans', 'shell-snapshots', 'todos', 'debug']
+                : ['sessions', 'archived_sessions'];
+            for (const name of cleanNames) { const path = join(home, name); safePath(path); rmSync(path, { recursive: true, force: true }); }
+            if (present(home)) syncDirectory(home);
             write(receipt, c); rmSync(intent); syncDirectory(c.directory);
         } finally { releaseRuntime(); }
     } finally { release(); }

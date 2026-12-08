@@ -185,6 +185,7 @@ export const MetadataSchema = z.object({
     machineId: z.string().optional(),
     claudeSessionId: z.string().optional(), // Claude Code session ID
     codexThreadId: z.string().optional(), // Codex app-server thread ID
+    hostedDotThreadId: z.string().optional(), // Hosted Dot native thread/session ID
     agyConversationId: z.string().optional(), // Antigravity CLI conversation ID
     codebuddySessionId: z.string().optional(),
     tools: z.array(z.string()).optional(),
@@ -248,7 +249,7 @@ export const MetadataSchema = z.object({
      * means "never picked".
      */
     permissionMode: z.string().nullish(),
-    hostedDotSettings: z.object({ model: z.string(), effort: z.string() }).optional(),
+    hostedDotSettings: z.object({ agent: z.enum(['codex', 'claude']).optional(), model: z.string(), effort: z.string() }).optional(),
     modelMode: z.string().nullish(),
     effortLevel: z.string().nullish(),
     // Passthrough so read-modify-write metadata updates from this app never

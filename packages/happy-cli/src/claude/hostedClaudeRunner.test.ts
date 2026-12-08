@@ -1,0 +1,753 @@
+import { DOT_GLOBAL_INSTRUCTIONS_KEY, createEnvelope } from '@slopus/happy-wire';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+    ClaudeHostedDotConfig,
+    HostedDotConfig,
+    hash,
+    hostedDotRunner,
+    hostedDotRuntimeHome,
+    loadHostedState,
+    savePrivate,
+} from '../codex/hostedDotState';
+import {
+    clearHostedDot,
+    prepareHostedDotClear,
+    startHostedDot,
+} from '../codex/hostedDotLifecycle';
+import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from '../codex/hostedDotStorage';
+
+const h = vi.hoisted(() => ({
+    dotId: undefined as string | undefined,
+    metadata: [] as any[],
+    stateUpdates: [] as any[],
+    sent: [] as any[],
+    rows: [] as any[],
+    onMessage: undefined as undefined | ((message: any) => void),
+    downloadAttachment: vi.fn(async (_ref: string): Promise<Uint8Array | null> => null),
+    rpcHandlers: new Map<string, (...args: any[]) => Promise<any>>(),
+}));
+
+vi.mock('../api/api', () => ({
+    ApiClient: {
+        create: async () => ({
+            attachSession: async ({ validateMetadata, tag }: any) => {
+                validateMetadata?.({ testloopDots: { dotId: h.dotId, workspaceId: 'ws-1' } });
+                tag?.({ testloopDots: { dotId: h.dotId, workspaceId: 'ws-1' } });
+                return { seq: Math.max(h.rows.length, 2), metadata: {} };
+            },
+        }),
+    },
+}));
+
+vi.mock('../api/apiSession', () => ({
+    ApiSessionClient: class {
+        rpcHandlerManager = {
+            registerHandler: (name: string, fn: (...args: any[]) => Promise<any>) => {
+                h.rpcHandlers.set(name, fn);
+            },
+        };
+        private delivered = 0;
+        private timer: ReturnType<typeof setInterval>;
+        constructor(_token: string, _session: any, _encryption: any, opts: any) {
+            h.onMessage = opts.receive?.onMessage;
+            this.delivered = opts.receive?.afterSeq ?? 0;
+            this.timer = setInterval(() => {
+                while (this.delivered < h.rows.length) {
+                    const row = h.rows[this.delivered++];
+                    opts.receive?.onMessage?.(row);
+                }
+            }, 15);
+        }
+        waitForConnection = async () => {};
+        updateMetadata = async (update: (prev: any) => any) => {
+            const next = update({ testloopDots: { schemaVersion: 1, kind: 'dot', dotId: h.dotId, workspaceId: 'ws-1', workspaceSessionId: 'ws-session' } });
+            h.metadata.push(next);
+        };
+        updateAgentState = async (update: (prev: any) => any) => {
+            h.stateUpdates.push(update({}));
+        };
+        downloadAndDecryptAttachment = (ref: string) => h.downloadAttachment(ref);
+        sendSessionDeath() {}
+        keepAlive() {}
+        close = async () => { clearInterval(this.timer); };
+        sendSessionProtocolMessagesVerified = async (rows: any[]) => {
+            h.sent.push(...rows);
+            return rows.map(row => row.localId);
+        };
+    },
+}));
+
+import { main as hostedDotCliMain, runHostedDot } from '../codex/hostedDotMain';
+import { buildClaudeChildEnv, CLAUDE_BUILTIN_DISALLOWED_TOOLS, probeClaudeModelCatalog } from './hostedClaudeRunner';
+
+type RecordedRequest = {
+    url: string;
+    body: any;
+};
+
+async function startAnthropicPeer(
+    handler: (req: RecordedRequest, res: ServerResponse, rawReq: IncomingMessage) => Promise<void> | void,
+) {
+    const requests: RecordedRequest[] = [];
+    const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', chunk => chunks.push(chunk));
+        req.on('end', async () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            let body: any;
+            try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
+            const entry = { url: req.url ?? '', body };
+            requests.push(entry);
+            await handler(entry, res, req);
+        });
+    });
+    await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject).listen(0, '127.0.0.1'));
+    const port = (server.address() as { port: number }).port;
+    return {
+        baseUrl: `http://127.0.0.1:${port}`,
+        requests,
+        close: () => new Promise<void>(resolve => server.close(() => resolve())),
+    };
+}
+
+function writeSse(res: ServerResponse, events: Array<{ event: string; data: unknown }>) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const item of events) {
+        res.write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+    }
+    res.end();
+}
+
+function writeMcpEchoServer(filePath: string, toolName: string, replyText: string) {
+    writeFileSync(filePath, `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'fixture', version: '1.0.0' },
+    } }) + '\\n');
+  } else if (msg.method === 'notifications/initialized') {
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
+      tools: [{
+        name: ${JSON.stringify(toolName)},
+        description: 'Fixture Happy tool',
+        inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+      }],
+    } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
+      content: [{ type: 'text', text: ${JSON.stringify(replyText)} + ':' + String(msg.params?.arguments?.value ?? '') }],
+    } }) + '\\n');
+  }
+});
+`, { mode: 0o600 });
+}
+
+function textRow(seq: number, text: string, deliveryMode: 'queue' | 'steer' = 'queue') {
+    return { id: `msg-${seq}`, seq, body: { role: 'user', content: { type: 'text', text }, meta: { deliveryMode } } };
+}
+
+function fileRow(seq: number, ref: string, name = 'image.png', mimeType = 'image/png') {
+    return {
+        id: `file-${seq}`,
+        seq,
+        body: {
+            role: 'session',
+            content: {
+                type: 'session',
+                data: {
+                    id: `ev-${seq}`,
+                    time: 1000 + seq,
+                    role: 'user',
+                    ev: { t: 'file', ref, name, size: 16, mimeType },
+                },
+            },
+        },
+    };
+}
+
+const pngBytes = () => new Uint8Array(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+));
+
+const createdDirs: string[] = [];
+const prevClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+const prevAnthropicApiKey = process.env.ANTHROPIC_API_KEY;
+
+function createBaseFixture(options?: {
+    withApiKey?: boolean;
+    baseUrl?: string;
+    instruction?: string;
+    gatewayServers?: Record<string, any>;
+    seed?: (state: any, config: ClaudeHostedDotConfig, dir: string) => void;
+    bootstrap?: { file: string; digest: string; afterSeq: number };
+}) {
+    const dir = mkdtempSync(join(tmpdir(), 'hosted-claude-'));
+    createdDirs.push(dir);
+    const happyHome = join(dir, 'happy');
+    const data = join(dir, 'runtime');
+    const claudeHome = join(dir, 'claude-home');
+    mkdirSync(happyHome, { mode: 0o700 });
+    mkdirSync(data, { mode: 0o700 });
+    mkdirSync(claudeHome, { mode: 0o700 });
+    writeFileSync(join(happyHome, 'access.key'), JSON.stringify({ token: 'fixture-token', serverUrl: 'http://127.0.0.1:1234' }), { mode: 0o600 });
+    writeFileSync(join(happyHome, 'sessions.json'), JSON.stringify({ sessions: { 'claude-session': { encryptionVariant: 'dataKey', encryptionKey: Buffer.alloc(32).toString('base64') } } }), { mode: 0o600 });
+
+    const dotId = randomUUID();
+    h.dotId = dotId;
+    if (options?.withApiKey) {
+        process.env.ANTHROPIC_API_KEY = 'sk-ant-fixture-isolated';
+    } else {
+        delete process.env.ANTHROPIC_API_KEY;
+    }
+
+    const config = ClaudeHostedDotConfig.parse({
+        version: 1,
+        runner: 'claude',
+        dotId,
+        sessionId: 'claude-session',
+        happyHome,
+        serverUrl: 'http://127.0.0.1:1234',
+        directory: data,
+        args: [],
+        model: 'sonnet',
+        effort: 'high',
+        provider: 'anthropic',
+        providerConfig: options?.baseUrl ? { base_url: options.baseUrl } : {},
+        instruction: options?.instruction ?? 'initial claude dot duty',
+        ...(options?.bootstrap ? { bootstrap: options.bootstrap } : {}),
+        claudeHome,
+        environment: options?.withApiKey ? ['ANTHROPIC_API_KEY'] : [],
+    });
+
+    prepareHostedStorage(data);
+    writeFileSync(join(data, 'config.json'), JSON.stringify(config), { mode: 0o600 });
+    if (options?.gatewayServers) {
+        writeFileSync(join(data, 'task-gateway.json'), JSON.stringify({
+            version: 1,
+            dotId,
+            sessionId: 'claude-session',
+            servers: options.gatewayServers,
+        }), { mode: 0o600 });
+    }
+    if (options?.seed) {
+        const state = loadHostedState(join(data, 'state.json'), config);
+        options.seed(state, config, data);
+        saveHostedStorage(join(data, 'state.json'), state);
+    }
+
+    let controller = new AbortController();
+    let running: Promise<void> | undefined;
+    const start = () => {
+        controller = new AbortController();
+        running = runHostedDot(config, controller.signal);
+        return running;
+    };
+    const state = () => readHostedStorage(join(data, 'state.json'))!;
+    const setGateway = (servers: Record<string, any>) => {
+        writeFileSync(join(data, 'task-gateway.json'), JSON.stringify({
+            version: 1,
+            dotId,
+            sessionId: 'claude-session',
+            servers,
+        }), { mode: 0o600 });
+    };
+    const setInstruction = (instruction: string) => {
+        savePrivate(join(data, 'instruction.json'), { dotId, sessionId: 'claude-session', instruction });
+    };
+    const stop = async () => {
+        controller.abort();
+        if (running) await running;
+    };
+    return { dir, happyHome, data, claudeHome, config, start, stop, state, setGateway, setInstruction };
+}
+
+beforeEach(() => {
+    h.metadata.length = 0;
+    h.stateUpdates.length = 0;
+    h.sent.length = 0;
+    h.rows.length = 0;
+    h.rpcHandlers.clear();
+    h.downloadAttachment.mockReset().mockResolvedValue(null);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+    if (prevClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
+    if (prevAnthropicApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicApiKey;
+    for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('Hosted Claude Code Dot Runner', () => {
+    it('preserves Codex HostedDotConfig schema hash and isolates Claude home/env rules', () => {
+        const legacyCodex = {
+            version: 1 as const,
+            dotId: randomUUID(),
+            sessionId: 's1',
+            happyHome: '/tmp/h',
+            serverUrl: 'https://relay.invalid',
+            directory: '/tmp/d',
+            executable: 'codex',
+            args: [],
+            model: 'gpt-6.1-sol',
+            effort: 'xhigh' as const,
+            provider: 'openai',
+            providerConfig: {},
+            instruction: 'codex duty',
+            codexHome: '/tmp/c',
+            environment: [],
+        };
+        const parsedCodex = HostedDotConfig.parse(legacyCodex);
+        expect(hostedDotRunner(parsedCodex)).toBe('codex');
+        expect(hostedDotRuntimeHome(parsedCodex)).toBe('/tmp/c');
+        expect(hash(parsedCodex)).toBe(hash(legacyCodex));
+        expect('runner' in parsedCodex).toBe(false);
+
+        expect(() => buildClaudeChildEnv({
+            claudeHome: '/tmp/claude-home',
+            providerConfig: { bad_setting: '1' },
+            environment: [],
+        })).toThrow('hosted_provider_setting_forbidden');
+        expect(() => buildClaudeChildEnv({
+            claudeHome: '/tmp/claude-home',
+            providerConfig: { base_url: 'http://example.com' },
+            environment: [],
+        })).toThrow('hosted_provider_origin_invalid');
+        expect(() => buildClaudeChildEnv({
+            claudeHome: '/tmp/claude-home',
+            providerConfig: {},
+            environment: ['CLAUDE_CONFIG_DIR'],
+        })).toThrow('reserved_environment');
+
+        process.env.ANTHROPIC_SECRET_TEST = 'should-not-leak';
+        const isolatedEnv = buildClaudeChildEnv({
+            claudeHome: '/tmp/claude-home',
+            providerConfig: { base_url: 'http://127.0.0.1:9999' },
+            environment: [],
+        });
+        delete process.env.ANTHROPIC_SECRET_TEST;
+        expect(isolatedEnv.CLAUDE_CONFIG_DIR).toBe('/tmp/claude-home');
+        expect(isolatedEnv.HOME).toBe('/tmp/claude-home');
+        expect(isolatedEnv.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:9999');
+        expect(isolatedEnv.ANTHROPIC_SECRET_TEST).toBeUndefined();
+    });
+
+    it('probes Claude model catalog offline via SDK and supports lifecycle start + clear', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'claude-models-lifecycle-'));
+        createdDirs.push(dir);
+        const claudeHome = join(dir, 'claude');
+        mkdirSync(claudeHome, { mode: 0o700 });
+
+        const models = await probeClaudeModelCatalog({
+            runner: 'claude',
+            providerConfig: {},
+            claudeHome,
+            environment: [],
+        });
+        expect(models.length).toBeGreaterThan(0);
+        expect(models.some(m => m.code === 'sonnet')).toBe(true);
+        expect(models.find(m => m.code === 'sonnet')?.thinkingLevels).toContain('high');
+
+        const authSrc = join(dir, 'auth-src.json');
+        writeFileSync(authSrc, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-oauth' } }), { mode: 0o600 });
+        const runtimeDir = join(dir, 'runtime');
+        const entry = join(dir, 'entry.mjs');
+        writeFileSync(entry, 'setTimeout(() => {}, 10000);', { mode: 0o600 });
+        const dotConfig = {
+            version: 1 as const,
+            runner: 'claude' as const,
+            dotId: randomUUID(),
+            sessionId: 'sess-lc',
+            happyHome: join(dir, 'happy'),
+            serverUrl: 'https://relay.invalid',
+            directory: runtimeDir,
+            args: [],
+            model: 'sonnet',
+            effort: 'high' as const,
+            provider: 'anthropic',
+            providerConfig: {},
+            instruction: 'lifecycle duty',
+            claudeHome,
+            environment: [],
+        };
+        const status = startHostedDot({ config: dotConfig, entrypoint: entry, authFile: authSrc });
+        expect(status.running).toBe(true);
+        if (status.owner?.pid) {
+            try { process.kill(status.owner.pid, 'SIGTERM'); } catch {}
+        }
+        writeFileSync(join(runtimeDir, 'owner.json'), JSON.stringify({ pid: 999999999, start: '1', boot: randomUUID() }), { mode: 0o600 });
+        expect(existsSync(join(claudeHome, '.credentials.json'))).toBe(true);
+        expect(lstatSync(join(claudeHome, '.credentials.json')).mode & 0o777).toBe(0o600);
+
+        mkdirSync(join(claudeHome, 'projects', 'ws'), { recursive: true });
+        writeFileSync(join(claudeHome, 'projects', 'ws', 'trace.jsonl'), '{}', { mode: 0o600 });
+        await expect(prepareHostedDotClear({
+            directory: runtimeDir,
+            dotId: dotConfig.dotId,
+            sessionId: 'sess-lc',
+            requestId: randomUUID(),
+            epoch: 1,
+            codexHome: claudeHome,
+        })).rejects.toThrow('hosted_lifecycle_home_changed');
+
+        const reqId = randomUUID();
+        await prepareHostedDotClear({
+            directory: runtimeDir,
+            dotId: dotConfig.dotId,
+            sessionId: 'sess-lc',
+            requestId: reqId,
+            epoch: 1,
+            claudeHome,
+        });
+        clearHostedDot({
+            directory: runtimeDir,
+            dotId: dotConfig.dotId,
+            sessionId: 'sess-lc',
+            requestId: reqId,
+            epoch: 1,
+            claudeHome,
+        });
+        expect(existsSync(join(claudeHome, 'projects'))).toBe(false);
+        expect(existsSync(join(claudeHome, '.credentials.json'))).toBe(true);
+    }, 30000);
+
+    it('rejects host ~/.claude usage and bootstrap config honestly', async () => {
+        const f = createBaseFixture({ withApiKey: false });
+        const bootFile = join(f.dir, 'bootstrap.json');
+        const bootBody = JSON.stringify({ version: 1, dotId: f.config.dotId, sessionId: f.config.sessionId, afterSeq: 0, items: [] });
+        writeFileSync(bootFile, bootBody, { mode: 0o600 });
+        const bootConfig = { ...f.config, bootstrap: { file: bootFile, digest: createHash('sha256').update(bootBody).digest('hex'), afterSeq: 0 } };
+        await expect(runHostedDot(bootConfig, new AbortController().signal)).rejects.toThrow('hosted_bootstrap_unsupported');
+        expect(() => buildClaudeChildEnv({
+            claudeHome: join(homedir(), '.claude'),
+            providerConfig: {},
+            environment: [],
+        })).not.toThrow();
+        const emptyHome = createBaseFixture({ withApiKey: false });
+        await expect(runHostedDot({ ...emptyHome.config, claudeHome: join(homedir(), '.claude') }, new AbortController().signal))
+            .rejects.toThrow('hosted_requires_isolated_claude_home');
+    });
+
+    it('fails closed on missing auth inside isolated CLAUDE_CONFIG_DIR even when host ~/.claude is logged in', async () => {
+        const f = createBaseFixture({ withApiKey: false });
+        f.start();
+        try {
+            await vi.waitFor(() => expect(f.state().status).toBe('ready'), { timeout: 15000 });
+
+            expect(h.metadata.at(-1)).toMatchObject({
+                flavor: 'claude',
+                hostedDotSettings: { agent: 'claude', model: 'sonnet', effort: 'high' },
+                claudeCapabilities: { steering: false },
+                claudeSessionId: f.state().threadId,
+                hostedDotThreadId: f.state().threadId,
+            });
+
+            h.rows.push(textRow(1, 'hello without credentials'));
+            await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('failed'), { timeout: 15000 });
+            expect(f.state().inputs[0]?.error).toBe('hosted_claude_auth_failed');
+            await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'service' && row.envelope?.ev?.kind === 'input-error')).toBe(true), { timeout: 5000 });
+        } finally {
+            await f.stop();
+        }
+    }, 30000);
+
+    it('enforces strict MCP-only tool lockdown, Happy MCP execution, streaming compaction, dynamic MCP/instructions, images, abort, and restart resume', async () => {
+        const scriptDir = mkdtempSync(join(tmpdir(), 'claude-mcp-scripts-'));
+        createdDirs.push(scriptDir);
+        const mcpScriptA = join(scriptDir, 'mcp-a.mjs');
+        const mcpScriptB = join(scriptDir, 'mcp-b.mjs');
+        writeMcpEchoServer(mcpScriptA, 'ping', 'alpha');
+        writeMcpEchoServer(mcpScriptB, 'pong', 'beta');
+
+        let turnIndex = 0;
+        const peer = await startAnthropicPeer(async ({ url, body }, res) => {
+            if (!url.includes('/v1/messages')) {
+                res.writeHead(404).end();
+                return;
+            }
+            if (!body?.stream) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    id: 'msg_probe',
+                    type: 'message',
+                    role: 'assistant',
+                    model: body.model,
+                    content: [{ type: 'text', text: 'ok' }],
+                    stop_reason: 'end_turn',
+                    usage: { input_tokens: 1, output_tokens: 1 },
+                }));
+                return;
+            }
+            const lastUserMsg = [...(body?.messages ?? [])].reverse().find((m: any) => m?.role === 'user');
+            const hasToolResult = Array.isArray(lastUserMsg?.content) && lastUserMsg.content.some((c: any) => c.type === 'tool_result');
+            const userText = Array.isArray(lastUserMsg?.content)
+                ? lastUserMsg.content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join(' ')
+                : String(lastUserMsg?.content ?? '');
+
+            if (userText.includes('Write the title in the predominant language')) {
+                writeSse(res, [
+                    { event: 'message_start', data: { type: 'message_start', message: { id: 'm-title', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } } },
+                    { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Test Dot Session' } } },
+                    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                    { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } } },
+                    { event: 'message_stop', data: { type: 'message_stop' } },
+                ]);
+                return;
+            }
+            if (!hasToolResult && userText.includes('run happy tool')) {
+                writeSse(res, [
+                    { event: 'message_start', data: { type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 1 } } } },
+                    { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tool_1', name: 'mcp__happy_a__ping', input: {} } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ value: 'ok' }) } } },
+                    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                    { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 5 } } },
+                    { event: 'message_stop', data: { type: 'message_stop' } },
+                ]);
+                return;
+            }
+            if (hasToolResult) {
+                const toolText = lastUserMsg.content.find((c: any) => c.type === 'tool_result')?.content?.[0]?.text ?? '';
+                writeSse(res, [
+                    { event: 'message_start', data: { type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 7, output_tokens: 1 } } } },
+                    { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'tool=' } } },
+                    { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: String(toolText) } } },
+                    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                    { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 6 } } },
+                    { event: 'message_stop', data: { type: 'message_stop' } },
+                ]);
+                return;
+            }
+            if (userText.includes('slow-abort')) {
+                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'm-slow', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 2, output_tokens: 1 } } })}\n\n`);
+                res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+                res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial...' } })}\n\n`);
+                await new Promise<void>(resolve => {
+                    res.on('close', resolve);
+                    setTimeout(resolve, 10_000);
+                });
+                res.end();
+                return;
+            }
+            turnIndex++;
+            writeSse(res, [
+                { event: 'message_start', data: { type: 'message_start', message: { id: `m-${turnIndex}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 1 } } } },
+                { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `reply:${turnIndex}` } } },
+                { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } } },
+                { event: 'message_stop', data: { type: 'message_stop' } },
+            ]);
+        });
+
+        try {
+            const f = createBaseFixture({
+                withApiKey: true,
+                baseUrl: peer.baseUrl,
+                instruction: 'duty-v1',
+                gatewayServers: {
+                    happy_a: { command: process.execPath, args: [mcpScriptA], startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' },
+                },
+            });
+            vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+                key: DOT_GLOBAL_INSTRUCTIONS_KEY,
+                version: 2,
+                value: Buffer.from(JSON.stringify('global-v2'), 'utf8').toString('base64'),
+            }, { status: 200 })));
+            f.start();
+            try {
+                await vi.waitFor(() => expect(f.state().status).toBe('ready'), { timeout: 20000 });
+                const initialThreadId = f.state().threadId!;
+                expect(initialThreadId).toBeTruthy();
+
+                // Turn 1: Happy MCP tool invocation + streaming compaction + lockdown check
+                h.rows.push(textRow(1, 'run happy tool'));
+                await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 20000 });
+
+                const mainReqs = peer.requests.filter(r => {
+                    if (!r.url.includes('/v1/messages') || r.body?.stream === false) return false;
+                    const u = [...(r.body?.messages ?? [])].reverse().find((m: any) => m?.role === 'user');
+                    const t = Array.isArray(u?.content) ? u.content.map((c: any) => c.text ?? '').join(' ') : String(u?.content ?? '');
+                    return !t.includes('Write the title in the predominant language');
+                });
+                const firstReq = mainReqs[0]!;
+                const toolNames = (firstReq.body.tools ?? []).map((t: any) => t.name);
+                expect(toolNames).toEqual(['mcp__happy_a__ping']);
+                for (const banned of CLAUDE_BUILTIN_DISALLOWED_TOOLS) expect(toolNames).not.toContain(banned);
+                const systemText = Array.isArray(firstReq.body.system)
+                    ? firstReq.body.system.map((s: any) => s.text).join('\n')
+                    : String(firstReq.body.system ?? '');
+                expect(systemText).toContain('duty-v1');
+                expect(systemText).toContain('global-v2');
+
+                await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'tool-call-start' && row.envelope.ev.name === 'mcp__happy_a__ping')).toBe(true), { timeout: 5000 });
+                await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'tool-call-end' && row.envelope.ev.result?.includes('alpha:ok'))).toBe(true), { timeout: 5000 });
+                await vi.waitFor(() => expect(h.sent.some(row => row.envelope?.ev?.t === 'text' && row.envelope.ev.textSnapshot === true && row.envelope.ev.text === 'tool=alpha:ok')).toBe(true), { timeout: 5000 });
+
+                // Turn 2: Dynamic instruction + dynamic MCP reload via setMcpServers without losing threadId
+                f.setInstruction('duty-v2');
+                f.setGateway({
+                    happy_a: { command: process.execPath, args: [mcpScriptA], startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' },
+                    happy_b: { command: process.execPath, args: [mcpScriptB], startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' },
+                });
+                h.rows.push(textRow(2, 'check updated policy and mcp'));
+                await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 20000 });
+                expect(f.state().threadId).toBe(initialThreadId);
+                const turn2Req = peer.requests.filter(r => r.url.includes('/v1/messages') && r.body?.stream !== false).find(r => {
+                    const sys = JSON.stringify(r.body?.system ?? '');
+                    return sys.includes('duty-v2');
+                })!;
+                const turn2System = Array.isArray(turn2Req.body.system)
+                    ? turn2Req.body.system.map((s: any) => s.text).join('\n')
+                    : String(turn2Req.body.system ?? '');
+                expect(turn2System).toContain('duty-v2');
+                const turn2Tools = (turn2Req.body.tools ?? []).map((t: any) => t.name);
+                expect(turn2Tools).toContain('mcp__happy_a__ping');
+                expect(turn2Tools).toContain('mcp__happy_b__pong');
+
+                // Turn 3: Base64 image attachment without file tools
+                h.downloadAttachment.mockResolvedValueOnce(pngBytes());
+                h.rows.push(fileRow(3, 'sessions/claude-session/attachments/img.png'));
+                h.rows.push(textRow(4, '   '));
+                await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('completed'), { timeout: 20000 });
+                const imageReq = peer.requests.filter(r => r.url.includes('/v1/messages') && r.body?.stream !== false).find(r =>
+                    Array.isArray(r.body?.messages) && r.body.messages.some((m: any) =>
+                        m?.role === 'user' && Array.isArray(m.content) && m.content.some((b: any) => b.type === 'image'),
+                    ),
+                );
+                if (!imageReq) {
+                    throw new Error(`NO IMAGE REQUEST: ${JSON.stringify(peer.requests.map(r => r.body?.messages?.slice(-3)))}`);
+                }
+                const lastUserBlocks = imageReq.body.messages.findLast((m: any) =>
+                    m?.role === 'user' && Array.isArray(m.content) && m.content.some((b: any) => b.type === 'image'),
+                )?.content;
+                expect(Array.isArray(lastUserBlocks)).toBe(true);
+                expect(lastUserBlocks.some((b: any) => b.type === 'image' && b.source?.type === 'base64' && b.source?.media_type === 'image/png')).toBe(true);
+                expect(lastUserBlocks.some((b: any) => b.type === 'text' && b.text === '')).toBe(false);
+
+                // Turn 4: Interrupt mid-turn + steer rejected honestly
+                h.rows.push(textRow(5, 'slow-abort'));
+                await vi.waitFor(() => expect(f.state().inputs[3]?.status).toBe('accepted'), { timeout: 15000 });
+                h.rows.push(textRow(6, 'mid-turn steer', 'steer'));
+                await vi.waitFor(() => expect(f.state().inputs[4]?.status).toBe('rejected'), { timeout: 15000 });
+                expect(f.state().inputs[4]?.error).toBe('hosted_steer_unsupported');
+                await h.rpcHandlers.get('abort')!();
+                await vi.waitFor(() => expect(f.state().inputs[3]?.status).toBe('interrupted'), { timeout: 15000 });
+
+                // Restart process -> verify session resumes cleanly + task event wakeup processed
+                await f.stop();
+                mkdirSync(join(f.data, 'events'), { recursive: true });
+                const eventId = `task-${'a'.repeat(64)}`;
+                writeFileSync(join(f.data, 'events', `${eventId}.json`), JSON.stringify({
+                    version: 1,
+                    id: eventId,
+                    dotId: f.config.dotId,
+                    sessionId: f.config.sessionId,
+                    epoch: 0,
+                    createdAt: new Date().toISOString(),
+                    text: 'task finished result',
+                }), { mode: 0o600 });
+                f.start();
+                await vi.waitFor(() => expect(f.state().inputs.find((r: any) => r.origin === 'task-result')?.status).toBe('completed'), { timeout: 20000 });
+                expect(f.state().threadId).toBe(initialThreadId);
+            } finally {
+                await f.stop();
+            }
+        } finally {
+            await peer.close();
+        }
+    }, 60000);
+
+    it('reconciles completed crash turn via getSessionMessages and fails closed on unresolved crash turn', async () => {
+        const f = createBaseFixture({
+            withApiKey: true,
+            seed: (state, config, dataDir) => {
+                const wsDir = join(dataDir, 'workspace');
+                mkdirSync(wsDir, { recursive: true });
+                const sanitized = wsDir.replace(/[^a-zA-Z0-9]/g, '-');
+                const projectDir = join(config.claudeHome, 'projects', sanitized);
+                mkdirSync(projectDir, { recursive: true });
+                const threadId = randomUUID();
+                const settledTurnId = randomUUID();
+                const missingTurnId = randomUUID();
+                state.threadId = threadId;
+                state.afterSeq = 2;
+                state.inputs = [
+                    { epoch: 0, seq: 1, id: 'in-1', text: 'first', status: 'accepted', delivery: 'queue', turnId: settledTurnId, beforeTurns: [] },
+                    { epoch: 0, seq: 2, id: 'in-2', text: 'second', status: 'dispatching', delivery: 'queue', turnId: missingTurnId, beforeTurns: [settledTurnId] },
+                ];
+                const jsonl = [
+                    JSON.stringify({ parentUuid: null, isSidechain: false, type: 'user', uuid: settledTurnId, sessionId: threadId, message: { role: 'user', content: 'first' }, timestamp: new Date().toISOString() }),
+                    JSON.stringify({
+                        parentUuid: settledTurnId,
+                        isSidechain: false,
+                        type: 'assistant',
+                        uuid: randomUUID(),
+                        sessionId: threadId,
+                        message: { id: 'msg-reconciled', type: 'message', role: 'assistant', model: 'sonnet', content: [{ type: 'text', text: 'recovered answer' }], stop_reason: 'end_turn' },
+                        timestamp: new Date().toISOString(),
+                    }),
+                ].join('\n') + '\n';
+                writeFileSync(join(projectDir, `${threadId}.jsonl`), jsonl, { mode: 0o600 });
+            },
+        });
+        f.start();
+        try {
+            await vi.waitFor(() => expect(f.state().status).toBe('blocked'), { timeout: 15000 });
+            expect(f.state().inputs[0].status).toBe('completed');
+            expect(f.state().inputs[1].status).toBe('unknown');
+            expect(f.state().inputs[1].error).toBe('hosted_input_unconfirmed');
+            expect(f.state().outputs.some((o: any) => o.envelope?.ev?.t === 'text' && o.envelope?.ev?.text === 'recovered answer')).toBe(true);
+        } finally {
+            await f.stop();
+        }
+    }, 30000);
+
+    it('supports --models CLI entrypoint for Claude probe', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'claude-cli-models-'));
+        createdDirs.push(dir);
+        const claudeHome = join(dir, 'claude-home');
+        mkdirSync(claudeHome, { mode: 0o700 });
+        const probeFile = join(dir, 'probe.json');
+        writeFileSync(probeFile, JSON.stringify({
+            runner: 'claude',
+            providerConfig: {},
+            claudeHome,
+            environment: [],
+        }), { mode: 0o600 });
+
+        const oldArgv = process.argv;
+        const chunks: string[] = [];
+        const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+            chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+            return true;
+        }) as any);
+        process.argv = ['node', 'hostedDotMain', '--models', probeFile];
+        try {
+            await hostedDotCliMain();
+        } finally {
+            spy.mockRestore();
+            process.argv = oldArgv;
+        }
+        const parsed = JSON.parse(chunks.join(''));
+        expect(Array.isArray(parsed)).toBe(true);
+        expect(parsed.some((m: any) => m.code === 'sonnet')).toBe(true);
+    }, 30000);
+});

@@ -16,7 +16,7 @@ vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: {
     workspace: { metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId: '11111111-1111-4111-8111-111111111111' } } },
-    dotSession: { metadata: { testloopDots: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111',
+    dotSession: { metadata: { hostedDotThreadId: 'hosted-claude-thread-1', testloopDots: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111',
         workspaceSessionId: 'workspace', dotId: '22222222-2222-4222-8222-222222222222' } } },
 } }) } }));
 vi.mock('@react-navigation/native', async () => {
@@ -542,4 +542,9 @@ it('keeps non-effective entry inspection read-only when there is no journal, inc
     ready = true; await f.click('核对未完成移动');
     expect(f.text()).toContain('本次仅核对，未发起移动'); expect(mocks.pending.size).toBe(0);
     expect(mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dot-memory-move').map(call => call[2].action)).toEqual(['prepare', 'prepare']);
+});
+
+it('recognizes hostedDotThreadId in basis mode for non-Codex hosted Dots', async () => {
+    const f = await render('basis');
+    expect(f.text()).toContain('原生会话的历史由执行端保存；这里只记录经宿主处理的轮次。');
 });

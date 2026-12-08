@@ -34,6 +34,7 @@ vi.mock('@/sync/storage', () => ({
     useSession: () => ({ presence: 'online', thinking: false }),
 }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: vi.fn() } }));
+vi.mock('@/sync/serverConfig', () => ({ isDotSetupWeb: () => false }));
 vi.mock('@/sync/testloopDotsNavigation', () => ({ createTestloopDotsNavigationGuard: () => ({
     update: vi.fn(), invalidate: vi.fn(), begin: vi.fn(),
 }) }));
@@ -438,5 +439,73 @@ it('separates Dot duty from workerInstruction on create/edit/clear when host adv
         schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
         dotId: dot.id, name: dot.name, instruction: dot.instruction, workerInstruction: null,
     });
+    await act(async () => renderer.unmount());
+});
+
+it('selects claude on new Dot creation when agentModelOptions.claude is available and locks agent on edit', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    const claudeDot = {
+        ...dot,
+        id: '77777777-7777-4777-8777-777777777777',
+        name: 'Claude 助理',
+        settings: { agent: 'claude' as const, model: 'sonnet', effort: 'high' as const },
+    };
+    const snapshot = {
+        schemaVersion: 1, workspaceId: 'workspace-id', revision: 2, requestId: 'list-claude', ok: true,
+        dots: [dot, claudeDot],
+        modelOptions: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
+        agentModelOptions: {
+            codex: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
+            claude: [
+                { code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' },
+                { code: 'opus', value: 'Claude Opus', thinkingLevels: ['high', 'max'], defaultThinkingLevel: 'high' },
+            ],
+        },
+    };
+    mocks.data = { projection: { snapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    expect(texts(renderer)).toContain(' · claude / sonnet / high');
+
+    // Selecting claude updates models, efforts, and submits agent: 'claude'.
+    await press(button(renderer, '新建 Dot'));
+    expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(true);
+    await pick(renderer, '对话后端', 'claude');
+    await pick(renderer, '对话模型', 'opus');
+    await pick(renderer, '对话推理强度', 'max');
+    await act(async () => {
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新 Claude');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('claude duty');
+    });
+    await press(button(renderer, '创建 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'create',
+        name: '新 Claude', instruction: 'claude duty',
+        settings: { agent: 'claude', model: 'opus', effort: 'max' },
+    });
+    await press(button(renderer, '关闭创建表单'));
+
+    await press(button(renderer, '管理 Claude 助理'));
+    expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(false);
+    const joinedTexts = renderer.root.findAllByType('Text')
+        .map((n: any) => Array.isArray(n.props.children) ? n.props.children.join('') : n.props.children);
+    expect(joinedTexts).toContain('Dot 对话：claude · 当前轮次完成后应用');
+    await pick(renderer, '对话模型', 'opus');
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
+        dotId: claudeDot.id, name: claudeDot.name, instruction: claudeDot.instruction,
+        settings: { agent: 'claude', model: 'opus', effort: 'high' },
+    });
+    await press(button(renderer, '关闭编辑表单'));
+
+    // Legacy snapshot without agentModelOptions.claude hides the executor selector on create.
+    mocks.data = { projection: { snapshot: {
+        schemaVersion: 1, workspaceId: 'workspace-id', revision: 3, requestId: 'legacy-list', ok: true,
+        dots: [dot], modelOptions: snapshot.modelOptions,
+    }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '新建 Dot'));
+    expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(false);
     await act(async () => renderer.unmount());
 });

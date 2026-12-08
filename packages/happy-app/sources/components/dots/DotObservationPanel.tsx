@@ -218,7 +218,8 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             {button(`检查第 ${item.seq} 轮`, () => turn(item.id))}
         </View>
     </View>);
-    const nativeThreadId = storage.getState().sessions[dotSessionId]?.metadata?.codexThreadId;
+    const dotSessionMeta = storage.getState().sessions[dotSessionId]?.metadata;
+    const nativeThreadId = dotSessionMeta?.hostedDotThreadId ?? dotSessionMeta?.codexThreadId ?? dotSessionMeta?.claudeSessionId;
     const action = (currentFailure?.query ?? shown?.query)?.action;
     const detail = action === 'turn' || action === 'memory' || action === 'work';
     const compactList = compactMemory && mode === 'memory';

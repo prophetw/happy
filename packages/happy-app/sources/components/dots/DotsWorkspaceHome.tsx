@@ -35,7 +35,7 @@ function DotRow({ dot, onOpen, onEdit, disabled }: {
             <DotAvatar name={dot.name} />
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
-                <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · codex / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
+                <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel={`管理 ${dot.name}`} disabled={disabled} onPress={onEdit}
@@ -61,6 +61,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [creating, setCreating] = React.useState(false);
     const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
+    const [agent, setAgent] = React.useState<'codex' | 'claude'>('codex');
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
     const [dispatch, setDispatch] = React.useState<NonNullable<TestloopDot['dispatchDefaults']> | null>(null);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
@@ -115,6 +116,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         finally { if (operation.isCurrent()) setOpening(null); }
     };
     const openEdit = React.useCallback((dot: TestloopDot) => {
+        setAgent(dot.settings?.agent ?? 'codex');
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
         setDispatch(dot.dispatchDefaults ?? null);
         setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction); setEditWorkerInstruction(dot.workerInstruction ?? '');
@@ -153,17 +155,18 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         try {
             const requestId = randomUUID();
             if (editing) {
+                const lockedAgent = editing.settings?.agent ?? 'codex';
                 updateIds.current.set(editing.id, requestId);
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: editing.id,
                     name: editName.trim(), instruction: editInstruction.trim(),
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
-                    ...(chatSettingsChanged ? { settings: { agent: 'codex' as const, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
+                    ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(launchChanged ? { dispatchDefaults: dispatch, ...(dispatch ? { dispatchTarget: dispatchOptions.target } : {}) } : {}) });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
                     ...(supportsWorkerInstruction && workerInstruction.trim() ? { workerInstruction } : {}),
-                    settings: { agent: 'codex', model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } });
+                    settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } });
             }
         } finally { formSubmitting.current.delete(target); }
     };
@@ -188,8 +191,19 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
-    const chatSettingsValid = (editing && !chatSettingsChanged) || snapshot?.modelOptions?.some(o => o.code === model && o.thinkingLevels.includes(effort));
-    const modelOptions = snapshot?.modelOptions ?? [];
+    const agentOptionsFor = (targetAgent: 'codex' | 'claude') => (
+        snapshot?.agentModelOptions?.[targetAgent]
+        ?? (targetAgent === 'codex' ? (snapshot?.modelOptions ?? []) : [])
+    );
+    const activeAgent = editing ? (editing.settings?.agent ?? 'codex') : agent;
+    const claudeAvailable = Boolean(snapshot?.agentModelOptions?.claude?.length);
+    const agentChoices = [
+        { key: 'codex', label: 'Codex' },
+        ...(claudeAvailable ? [{ key: 'claude', label: 'Claude Code' }] : []),
+    ];
+    const agentLabel = activeAgent === 'claude' ? 'Claude Code' : 'Codex';
+    const modelOptions = agentOptionsFor(activeAgent);
+    const chatSettingsValid = (editing && !chatSettingsChanged) || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
     const modelChoices = modelOptions.map(option => ({ key: option.code, label: option.value }));
     const selectedModel = modelOptions.find(option => option.code === model);
     const effortChoices = (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: level }));
@@ -198,6 +212,16 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const createNotice = isDotSetupWeb()
         ? '新 Dot 会自动使用首次配置时授权的项目。'
         : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。';
+    const selectAgent = (nextAgent: 'codex' | 'claude') => {
+        setAgent(nextAgent);
+        const options = agentOptionsFor(nextAgent);
+        const preferred = options.find(option => option.code === (nextAgent === 'codex' ? 'gpt-6.1-sol' : 'sonnet'));
+        const option = preferred ?? options[0];
+        setModel(option?.code ?? '');
+        setEffort(nextAgent === 'codex' && preferred?.thinkingLevels.includes('xhigh')
+            ? 'xhigh'
+            : (option?.defaultThinkingLevel ?? option?.thinkingLevels[0] ?? ''));
+    };
     const selectModel = (code: string) => {
         const option = modelOptions.find(candidate => candidate.code === code);
         if (!option) return;
@@ -205,8 +229,10 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
     const openCreate = () => {
-        const preferred = modelOptions.find(option => option.code === 'gpt-6.1-sol');
-        const option = preferred ?? modelOptions[0];
+        setAgent('codex');
+        const codexOptions = agentOptionsFor('codex');
+        const preferred = codexOptions.find(option => option.code === 'gpt-6.1-sol');
+        const option = preferred ?? codexOptions[0];
         setModel(option?.code ?? '');
         setEffort(preferred?.thinkingLevels.includes('xhigh') ? 'xhigh' : option?.defaultThinkingLevel ?? '');
         setWorkerInstruction('');
@@ -288,14 +314,19 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text style={s.muted}>名称</Text><TextInput accessibilityLabel="Dot 名称" value={editing ? editName : name}
                         onChangeText={editing ? setEditName : setName} maxLength={80} editable={!formPending} style={s.input} />
                     {(!editing || editing.settings) && <>
-                    <Text style={s.muted}>Dot 对话：codex · 当前轮次完成后应用</Text>
+                    {!editing && claudeAvailable && <>
+                        <Text style={s.muted}>对话后端</Text>
+                        <View style={s.choiceField}><DotChoicePicker title="对话后端" value={agent} label={agentLabel} choices={agentChoices}
+                            disabled={Boolean(formPending)} onSelect={value => selectAgent(value as 'codex' | 'claude')} /></View>
+                    </>}
+                    <Text style={s.muted}>Dot 对话：{activeAgent} · 当前轮次完成后应用</Text>
                     <Text style={s.muted}>模型</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}
                         disabled={Boolean(formPending) || !modelChoices.length} onSelect={selectModel} /></View>
                     <Text style={s.muted}>推理强度</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
-                    {!snapshot?.modelOptions?.length && <Text style={s.muted}>宿主尚未提供模型目录，请等待宿主启动后刷新。不会静默回退模型或强度。</Text>}
+                    {!modelOptions.length && <Text style={s.muted}>宿主尚未提供模型目录，请等待宿主启动后刷新。不会静默回退模型或强度。</Text>}
                     </>}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}

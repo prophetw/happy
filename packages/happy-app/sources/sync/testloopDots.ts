@@ -32,7 +32,9 @@ export const dotDispatchCatalog = z.object({
     })).max(8),
 });
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
-const modelSettings = z.object({ agent: z.literal('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
+const dotAgentSchema = z.enum(['codex', 'claude']);
+const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
+const modelOptionSchema = z.object({ code: z.string(), value: z.string(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
@@ -166,7 +168,11 @@ export const TestloopDotsSnapshotSchema = z.object({
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),
     deletedDot: z.object({ id: uuid, sessionId }).strict().optional(),
     deletedDots: z.array(z.object({ requestId: uuid, revision: z.number().int().nonnegative(), id: uuid, sessionId }).strict()).max(50).optional(),
-    modelOptions: z.array(z.object({ code: z.string(), value: z.string(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string() })).optional(),
+    modelOptions: z.array(modelOptionSchema).optional(),
+    agentModelOptions: z.object({
+        codex: z.array(modelOptionSchema).optional(),
+        claude: z.array(modelOptionSchema).optional(),
+    }).optional(),
     limits: z.unknown().optional(),
     workbench: workbench.optional(),
 }).passthrough().refine(value => new Set(value.dots.map(dot => dot.id)).size === value.dots.length

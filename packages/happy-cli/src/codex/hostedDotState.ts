@@ -6,15 +6,65 @@ import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, ass
 
 export const HOSTED_STATE_MAX_BYTES = 128 * 1024 * 1024;
 
-export const HostedDotConfig = z.strictObject({ version: z.literal(1), dotId: z.string().uuid(), sessionId: z.string().min(1),
-    happyHome: z.string().startsWith('/'), serverUrl: z.string().url(), directory: z.string().startsWith('/'),
-    executable: z.string().min(1), args: z.array(z.string()), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).default('xhigh'), provider: z.string().regex(/^[A-Za-z0-9_-]+$/),
-    providerConfig: z.record(z.string(), z.union([z.string(), z.boolean()])).default({}), instruction: z.string().min(1),
+export const hostedDotIdSchema = z.string().uuid();
+export const hostedSessionIdSchema = z.string().min(1);
+export const hostedDotEffortSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+export const hostedDotProviderConfigSchema = z.record(z.string(), z.union([z.string(), z.boolean()])).default({});
+export const hostedDotSettingsSchema = z.object({ model: z.string().min(1), effort: hostedDotEffortSchema });
+
+const codexEnvSchema = z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(s => !['CODEX_HOME', 'HOME', 'HAPPY_HOME_DIR', 'NODE_OPTIONS'].includes(s), 'reserved_environment')).default([]);
+const claudeEnvSchema = z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(s => !['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_ENTRYPOINT', 'HOME', 'HAPPY_HOME_DIR', 'NODE_OPTIONS'].includes(s), 'reserved_environment')).default([]);
+
+export const CodexHostedDotConfig = z.strictObject({
+    version: z.literal(1),
+    dotId: hostedDotIdSchema,
+    sessionId: hostedSessionIdSchema,
+    happyHome: z.string().startsWith('/'),
+    serverUrl: z.string().url(),
+    directory: z.string().startsWith('/'),
+    executable: z.string().min(1),
+    args: z.array(z.string()),
+    model: z.string().min(1),
+    effort: hostedDotEffortSchema.default('xhigh'),
+    provider: z.string().regex(/^[A-Za-z0-9_-]+$/),
+    providerConfig: hostedDotProviderConfigSchema,
+    instruction: z.string().min(1),
     bootstrap: z.strictObject({ file: z.string().startsWith('/'), digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
-    codexHome: z.string().startsWith('/'), environment: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(s => !['CODEX_HOME', 'HOME', 'HAPPY_HOME_DIR', 'NODE_OPTIONS'].includes(s), 'reserved_environment')).default([]) });
+    codexHome: z.string().startsWith('/'),
+    environment: codexEnvSchema,
+});
+export const ClaudeHostedDotConfig = z.strictObject({
+    version: z.literal(1),
+    runner: z.literal('claude'),
+    dotId: hostedDotIdSchema,
+    sessionId: hostedSessionIdSchema,
+    happyHome: z.string().startsWith('/'),
+    serverUrl: z.string().url(),
+    directory: z.string().startsWith('/'),
+    executable: z.string().min(1).optional(),
+    args: z.array(z.string()).default([]),
+    model: z.string().min(1),
+    effort: hostedDotEffortSchema.default('high'),
+    provider: z.string().regex(/^[A-Za-z0-9_-]+$/).default('anthropic'),
+    providerConfig: hostedDotProviderConfigSchema,
+    instruction: z.string().min(1),
+    bootstrap: z.strictObject({ file: z.string().startsWith('/'), digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
+    claudeHome: z.string().startsWith('/'),
+    environment: claudeEnvSchema,
+});
+export const HostedDotConfig = z.union([CodexHostedDotConfig, ClaudeHostedDotConfig]);
+export type CodexHostedDotConfig = z.infer<typeof CodexHostedDotConfig>;
+export type ClaudeHostedDotConfig = z.infer<typeof ClaudeHostedDotConfig>;
 export type HostedDotConfig = z.infer<typeof HostedDotConfig>;
+export type HostedDotRunnerKind = 'codex' | 'claude';
+export function hostedDotRunner(config: HostedDotConfig): HostedDotRunnerKind {
+    return 'runner' in config && config.runner === 'claude' ? 'claude' : 'codex';
+}
+export function hostedDotRuntimeHome(config: HostedDotConfig): string {
+    return 'claudeHome' in config ? config.claudeHome : config.codexHome;
+}
 export const HostedInstructionSettings = z.strictObject({
-    dotId: HostedDotConfig.shape.dotId, sessionId: HostedDotConfig.shape.sessionId,
+    dotId: hostedDotIdSchema, sessionId: hostedSessionIdSchema,
     instruction: z.string().trim().min(1).max(2000),
 });
 export const HOSTED_INSTRUCTION_FILE = 'instruction.json';

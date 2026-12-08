@@ -315,3 +315,24 @@ it('validates workerInstruction commands and projects snapshot capability and wo
         workbench: { ...realWorkbench(), detail: malformedDetail },
     }))], workspaceId).snapshot).toBeNull();
 });
+
+it('supports selectable claude chat agent and agentModelOptions while keeping codex default for legacy payloads', () => {
+    expect(TestloopDotsRequestSchema.safeParse({
+        ...request,
+        settings: { agent: 'claude', model: 'sonnet', effort: 'high' },
+    }).success).toBe(true);
+    const legacySnapshot = projectTestloopDotsMessages([agent(snapshot({
+        dots: [{ ...dot, settings: { model: 'gpt-6.1-sol', effort: 'xhigh' } }],
+    }))], workspaceId);
+    expect(legacySnapshot.snapshot?.dots[0]?.settings?.agent).toBe('codex');
+
+    const dualSnapshot = projectTestloopDotsMessages([agent(snapshot({
+        dots: [{ ...dot, settings: { agent: 'claude', model: 'sonnet', effort: 'high' } }],
+        agentModelOptions: {
+            codex: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
+            claude: [{ code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
+        },
+    }))], workspaceId);
+    expect(dualSnapshot.snapshot?.dots[0]?.settings?.agent).toBe('claude');
+    expect(dualSnapshot.snapshot?.agentModelOptions?.claude?.[0]?.code).toBe('sonnet');
+});
