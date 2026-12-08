@@ -12,6 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { storage, useSession } from '@/sync/storage';
 import { sync } from '@/sync/sync';
+import { isDotSetupWeb } from '@/sync/serverConfig';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
@@ -194,6 +195,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const effortChoices = (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: level }));
     const modelLabel = selectedModel?.value ?? model;
     const effortLabel = effort || '无可选推理强度';
+    const createNotice = isDotSetupWeb()
+        ? '新 Dot 会自动使用首次配置时授权的项目。'
+        : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。';
     const selectModel = (code: string) => {
         const option = modelOptions.find(candidate => candidate.code === code);
         if (!option) return;
@@ -309,7 +313,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     </>}
                     <Text style={s.muted}>{editing
                         ? '保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。'
-                        : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。'}</Text>
+                        : createNotice}</Text>
                     {editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
                         disabled={!data.ready || Boolean(formPending) || deleteConfirming} />}
                     {editing && <View style={{ gap: 10, paddingTop: 16, borderTopWidth: 1, borderTopColor: theme.colors.divider }}>
