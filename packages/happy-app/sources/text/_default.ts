@@ -657,7 +657,18 @@ export const en = {
         usagePopup: {
             session: 'Session',
             week: 'Week',
+            fiveHour: '5 hours',
             resets: ({ time }: { time: string }) => `Resets ${time}`,
+            checking: 'Checking…',
+            checkedAt: ({ time }: { time: string }) => `Checked ${time}`,
+            updatedAt: ({ time }: { time: string }) => `Updated ${time}`,
+            lastChecked: ({ time }: { time: string }) => `last checked ${time}`,
+            neverChecked: 'no query yet',
+            refreshFailed: 'Refresh failed',
+            refreshLimited: ({ retry }: { retry: string }) => `Rate limited · retry ${retry}`,
+            refreshUnsupported: 'Runner cannot refresh',
+            refreshSkipped: ({ reason }: { reason: string }) => `Not checked (${reason})`,
+            asleep: 'asleep',
         },
         suggestion: {
             fileLabel: 'FILE',

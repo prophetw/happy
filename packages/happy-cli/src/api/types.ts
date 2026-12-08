@@ -434,9 +434,25 @@ export type UsageLimitWindow = {
   resetsAt?: number | null,
 }
 
+export type UsageLimitsRefresh = {
+  /** Outcome of the most recent on-demand query. */
+  state: 'ok' | 'failed' | 'rate_limited' | 'unsupported',
+  /** Epoch milliseconds of the most recent successful native query. */
+  lastSuccessAt?: number | null,
+  /** Epoch milliseconds when the most recent attempt started. */
+  attemptedAt?: number | null,
+  /** Epoch milliseconds when a rate-limited query may be retried. */
+  retryAt?: number | null,
+}
+
 export type UsageLimits = {
   capturedAt: number,
   windows: UsageLimitWindow[],
+  /**
+   * Optional provenance for quota that can be queried on demand. Agents that
+   * only report limits passively leave this unset.
+   */
+  refresh?: UsageLimitsRefresh,
 }
 
 export type AgentGoalStatus = {

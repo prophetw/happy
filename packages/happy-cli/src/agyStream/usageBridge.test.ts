@@ -4,6 +4,7 @@ import {
   buildAgyUsageEnvelope,
   buildUsageEnvelopeFromContextWindow,
   buildAgyUsageLimits,
+  buildAgyUsageLimitsRefresh,
 } from './usageBridge';
 import type { AgyStatusLineQuota } from './statusLine';
 
@@ -241,5 +242,41 @@ describe('buildAgyUsageLimits', () => {
     const limits = buildAgyUsageLimits(mockQuota, 'GPT-OSS 120B (Medium)');
     expect(limits?.windows.find((w) => w.id === 'five_hour')?.utilization).toBe(20);
     expect(limits?.windows.find((w) => w.id === 'seven_day')?.utilization).toBe(70);
+  });
+
+  it('carries refresh provenance beside otherwise unchanged windows', () => {
+    const refresh = buildAgyUsageLimitsRefresh({
+      source: 'agy-cli',
+      models: [],
+      state: 'rate_limited',
+      queriedAt: '2026-10-01T11:00:00Z',
+      retryAt: '2026-10-01T11:01:00Z',
+    }, 1700000000000);
+
+    expect(refresh).toEqual({
+      state: 'rate_limited',
+      lastSuccessAt: Date.parse('2026-10-01T11:00:00Z'),
+      attemptedAt: 1700000000000,
+      retryAt: Date.parse('2026-10-01T11:01:00Z'),
+    });
+
+    const limits = buildAgyUsageLimits(mockQuota, 'Gemini 3.8 Flash (High)', 1700000000000, refresh);
+    expect(limits?.refresh).toEqual(refresh);
+    expect(limits?.capturedAt).toBe(mockQuota.updatedAt);
+    expect(limits?.windows).toHaveLength(2);
+  });
+
+  it('does not turn the epoch reset sentinel into a 1970 reset time', () => {
+    const limits = buildAgyUsageLimits({
+      updatedAt: 1700000000000,
+      gemini: {
+        name: 'Gemini',
+        fiveHour: { percentage: 100, resetTime: '1970-01-01T00:00:00Z' },
+        weekly: { percentage: 89, resetTime: '2026-12-14T09:33:52Z' },
+      },
+    }, 'Gemini 3.8 Flash (High)', 1700000000000);
+    expect(limits?.windows.find((w) => w.id === 'five_hour')?.resetsAt).toBeNull();
+    expect(limits?.windows.find((w) => w.id === 'seven_day')?.resetsAt)
+      .toBe(Date.parse('2026-12-14T09:33:52Z'));
   });
 });

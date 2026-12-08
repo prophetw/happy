@@ -625,7 +625,18 @@ export const zhHans: TranslationStructure = {
         usagePopup: {
             session: '会话',
             week: '周',
+            fiveHour: '5 小时',
             resets: ({ time }: { time: string }) => `重置于 ${time}`,
+            checking: '正在查询…',
+            checkedAt: ({ time }: { time: string }) => `查询于 ${time}`,
+            updatedAt: ({ time }: { time: string }) => `更新于 ${time}`,
+            lastChecked: ({ time }: { time: string }) => `上次查询 ${time}`,
+            neverChecked: '暂无查询记录',
+            refreshFailed: '刷新失败',
+            refreshLimited: ({ retry }: { retry: string }) => `查询受限 · ${retry} 后可重试`,
+            refreshUnsupported: '当前 Runner 不支持刷新',
+            refreshSkipped: ({ reason }: { reason: string }) => `未查询（${reason}）`,
+            asleep: '休眠',
         },
         suggestion: {
             fileLabel: '文件',

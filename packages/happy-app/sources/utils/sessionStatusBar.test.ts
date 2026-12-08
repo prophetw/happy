@@ -6,10 +6,13 @@ import {
     getContextUsagePercentage,
     getUsageLimitChips,
     getUsageLimitDisplayPercentage,
+    getUsageLimitRefreshDisplay,
     getUsageLimitRows,
     getUsageLimitStatus,
     resolveStatusBarGitBranch,
 } from './sessionStatusBar';
+
+import type { UsageLimitRefreshLike } from './sessionStatusBar';
 
 describe('session status bar helpers', () => {
     it('clamps context values to the valid range', () => {
@@ -124,5 +127,80 @@ describe('usage limit helpers', () => {
         expect(formatUsageLimitAge(0, 3 * 60_000)).toBe('3m');
         expect(formatUsageLimitAge(0, 2 * 3600_000)).toBe('2h');
         expect(formatUsageLimitAge(0, 3 * 86400_000)).toBe('3d');
+    });
+});
+
+describe('usage limit refresh display', () => {
+    const capturedAt = 1_700_000_000_000;
+    const lastSuccessAt = capturedAt - 60_000;
+    const limits = (refresh?: UsageLimitRefreshLike) => ({
+        capturedAt,
+        windows: [{ id: 'five_hour', utilization: 30 }],
+        refresh,
+    });
+
+    it('labels a value with no query provenance as an update, never a query', () => {
+        expect(getUsageLimitRefreshDisplay(limits(), null)).toEqual({ kind: 'updated', at: capturedAt });
+        expect(getUsageLimitRefreshDisplay(undefined, null)).toBeNull();
+    });
+
+    it('shows the real query time from the latest successful native query', () => {
+        expect(getUsageLimitRefreshDisplay(limits({
+            state: 'ok', lastSuccessAt, attemptedAt: lastSuccessAt,
+        }), null)).toEqual({ kind: 'queried', at: lastSuccessAt });
+    });
+
+    it('keeps old values visibly stale while checking and after failures', () => {
+        expect(getUsageLimitRefreshDisplay(limits({ state: 'ok', lastSuccessAt }), {
+            phase: 'checking', startedAt: capturedAt,
+        })).toEqual({ kind: 'checking', lastSuccessAt, capturedAt });
+
+        expect(getUsageLimitRefreshDisplay(limits({
+            state: 'failed', lastSuccessAt, attemptedAt: capturedAt,
+        }), null)).toEqual({ kind: 'failed', lastSuccessAt, capturedAt });
+
+        expect(getUsageLimitRefreshDisplay(limits({
+            state: 'rate_limited', lastSuccessAt, attemptedAt: capturedAt, retryAt: capturedAt + 60_000,
+        }), null)).toEqual({
+            kind: 'rate_limited',
+            retryAt: capturedAt + 60_000,
+            lastSuccessAt,
+            capturedAt,
+        });
+
+        expect(getUsageLimitRefreshDisplay(limits({ state: 'unsupported' }), null)).toEqual({
+            kind: 'unsupported',
+            lastSuccessAt: null,
+            capturedAt,
+        });
+    });
+
+    it('prefers a newer local result and lets a newer CLI state supersede it', () => {
+        const oldLocal = {
+            phase: 'result' as const,
+            state: 'ok',
+            queriedAt: capturedAt - 10_000,
+            attemptedAt: capturedAt - 10_000,
+            retryAt: null,
+        };
+        expect(getUsageLimitRefreshDisplay(limits({
+            state: 'rate_limited', lastSuccessAt, attemptedAt: capturedAt - 20_000, retryAt: capturedAt,
+        }), oldLocal)).toEqual({ kind: 'queried', at: capturedAt - 10_000 });
+
+        const newerLive = limits({
+            state: 'rate_limited', lastSuccessAt, attemptedAt: capturedAt, retryAt: capturedAt + 30_000,
+        });
+        expect(getUsageLimitRefreshDisplay(newerLive, oldLocal)).toMatchObject({
+            kind: 'rate_limited', retryAt: capturedAt + 30_000,
+        });
+    });
+
+    it('marks an offline or sleeping chat as not checked', () => {
+        expect(getUsageLimitRefreshDisplay(limits({ state: 'ok', lastSuccessAt }), {
+            phase: 'skipped', reason: 'sleeping', startedAt: capturedAt,
+        })).toEqual({ kind: 'skipped', reason: 'sleeping', lastSuccessAt, capturedAt });
+        expect(getUsageLimitRefreshDisplay(limits({ state: 'ok', lastSuccessAt }), {
+            phase: 'result', state: 'offline', queriedAt: null, attemptedAt: capturedAt, retryAt: null,
+        })).toEqual({ kind: 'skipped', reason: 'offline', lastSuccessAt, capturedAt });
     });
 });

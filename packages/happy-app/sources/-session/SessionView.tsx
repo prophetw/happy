@@ -927,6 +927,15 @@ export function SessionViewLoaded({
     const experiments = useSetting('experiments');
     const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing);
     const isDisconnected = !sessionStatus.isConnected;
+    // A quota popup may ask an AGY session to re-read its account quota. Never
+    // wake or wait on a chat that is offline or asleep; the popup says so and
+    // keeps showing the last known values.
+    const usageRefreshUnavailable: 'offline' | 'sleeping' | null =
+        flavor === 'agy' || flavor === 'antigravity'
+            ? session && isSleepingSession(session.metadata)
+                ? 'sleeping'
+                : isDisconnected ? 'offline' : null
+            : null;
     const resumeCommandBlock = session ? getResumeCommandBlock(session) : null;
 
     // Attachment availability is capability-driven by the active session. There
@@ -1297,6 +1306,7 @@ export function SessionViewLoaded({
                 zenMode={zenMode}
                 showStatusDetails={showBottomDockDetails}
                 sessionStatusUsageLimits={session?.agentState?.usageLimits ?? null}
+                usageRefreshUnavailable={usageRefreshUnavailable}
                 onActionAreaOffsetChange={usesFloatingMobileDock ? handleComposerCardOffsetChange : undefined}
             />
         </View>

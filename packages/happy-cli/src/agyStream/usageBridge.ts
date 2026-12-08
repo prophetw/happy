@@ -11,8 +11,8 @@
  */
 
 import { createEnvelope, type SessionEnvelope, type SessionUsage } from '@slopus/happy-wire';
-import type { UsageLimits, UsageLimitWindow, UsageLimitWindowStatus } from '@/api/types';
-import type { AgyStatusLineQuota, AgyContextWindowInfo } from './statusLine';
+import type { UsageLimits, UsageLimitsRefresh, UsageLimitWindow, UsageLimitWindowStatus } from '@/api/types';
+import type { AgyStatusLineQuota, AgyContextWindowInfo, AgyUsageStatus } from './statusLine';
 
 /**
  * Returns the estimated or standard context window size for a given agy model.
@@ -191,6 +191,30 @@ function synthesizeWindowStatus(utilization: number | null | undefined): UsageLi
   return 'allowed';
 }
 
+/** agy reports the Unix epoch for windows without a scheduled reset. */
+function usableResetMs(value: string | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed >= Date.UTC(2000, 0, 1) ? parsed : null;
+}
+
+/**
+ * Converts the outcome of one native quota query into the metadata the app
+ * shows beside the cached windows. `queriedAt` is the last successful query,
+ * so a failure keeps pointing at the old value instead of implying freshness.
+ */
+export function buildAgyUsageLimitsRefresh(
+  status: AgyUsageStatus,
+  attemptedAt = Date.now(),
+): UsageLimitsRefresh {
+  return {
+    state: status.state ?? (status.error ? 'failed' : 'ok'),
+    lastSuccessAt: status.queriedAt ? Date.parse(status.queriedAt) : null,
+    attemptedAt,
+    retryAt: status.retryAt ? Date.parse(status.retryAt) : null,
+  };
+}
+
 /**
  * Translates AgyStatusLineQuota into the Happy AgentState.usageLimits format
  * for mobile rate-limit display.
@@ -199,6 +223,7 @@ export function buildAgyUsageLimits(
   quota: AgyStatusLineQuota | null,
   currentModel?: string,
   now = Date.now(),
+  refresh?: UsageLimitsRefresh,
 ): UsageLimits | null {
   if (!quota) return null;
 
@@ -223,11 +248,12 @@ export function buildAgyUsageLimits(
 
     let resetsAt: number | null = null;
     if (fiveHour.resetTime) {
-      const parsed = Date.parse(fiveHour.resetTime);
-      if (Number.isFinite(parsed)) resetsAt = parsed;
-    } else if (typeof fiveHour.resetsInMinutes === 'number') {
+      const parsed = usableResetMs(fiveHour.resetTime);
+      if (parsed !== null) resetsAt = parsed;
+    }
+    if (resetsAt === null && typeof fiveHour.resetsInMinutes === 'number') {
       resetsAt = now + fiveHour.resetsInMinutes * 60_000;
-    } else if (typeof fiveHour.resetInSeconds === 'number') {
+    } else if (resetsAt === null && typeof fiveHour.resetInSeconds === 'number') {
       resetsAt = now + fiveHour.resetInSeconds * 1_000;
     }
 
@@ -249,11 +275,12 @@ export function buildAgyUsageLimits(
 
     let resetsAt: number | null = null;
     if (weekly.resetTime) {
-      const parsed = Date.parse(weekly.resetTime);
-      if (Number.isFinite(parsed)) resetsAt = parsed;
-    } else if (typeof weekly.resetsInMinutes === 'number') {
+      const parsed = usableResetMs(weekly.resetTime);
+      if (parsed !== null) resetsAt = parsed;
+    }
+    if (resetsAt === null && typeof weekly.resetsInMinutes === 'number') {
       resetsAt = now + weekly.resetsInMinutes * 60_000;
-    } else if (typeof weekly.resetInSeconds === 'number') {
+    } else if (resetsAt === null && typeof weekly.resetInSeconds === 'number') {
       resetsAt = now + weekly.resetInSeconds * 1_000;
     }
 
@@ -273,5 +300,6 @@ export function buildAgyUsageLimits(
   return {
     capturedAt: quota.updatedAt || now,
     windows,
+    ...(refresh ? { refresh } : {}),
   };
 }

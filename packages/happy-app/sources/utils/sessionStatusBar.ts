@@ -50,10 +50,40 @@ export type UsageLimitWindowLike = {
     resetsAt?: number | null;
 };
 
+export type UsageLimitRefreshLike = {
+    /** Open string: a newer CLI may report a state this build does not know. */
+    state?: string;
+    lastSuccessAt?: number | null;
+    attemptedAt?: number | null;
+    retryAt?: number | null;
+};
+
 export type UsageLimitsLike = {
     capturedAt: number;
     windows: UsageLimitWindowLike[];
+    refresh?: UsageLimitRefreshLike | null;
 } | null | undefined;
+
+/** Local outcome of the popup-triggered refresh, not yet in agent state. */
+export type UsageLimitRefreshLocal =
+    | { phase: 'checking'; startedAt: number }
+    | {
+        phase: 'result';
+        state: string;
+        queriedAt: number | null;
+        attemptedAt: number;
+        retryAt: number | null;
+    }
+    | { phase: 'skipped'; reason: 'offline' | 'sleeping'; startedAt: number };
+
+export type UsageLimitRefreshDisplay =
+    | { kind: 'checking'; lastSuccessAt: number | null; capturedAt: number }
+    | { kind: 'queried'; at: number }
+    | { kind: 'updated'; at: number }
+    | { kind: 'failed'; lastSuccessAt: number | null; capturedAt: number }
+    | { kind: 'rate_limited'; retryAt: number | null; lastSuccessAt: number | null; capturedAt: number }
+    | { kind: 'unsupported'; lastSuccessAt: number | null; capturedAt: number }
+    | { kind: 'skipped'; reason: 'offline' | 'sleeping'; lastSuccessAt: number | null; capturedAt: number };
 
 export type UsageLimitStatus = 'allowed' | 'allowed_warning' | 'rejected';
 
@@ -190,4 +220,122 @@ export function formatUsageLimitAge(capturedAt: number, now: number): string {
     const hours = Math.round(deltaMin / 60);
     if (hours < 48) return `${hours}h`;
     return `${Math.round(hours / 24)}d`;
+}
+
+function displayFromRefreshLike(
+    refresh: UsageLimitRefreshLike,
+    capturedAt: number,
+): UsageLimitRefreshDisplay | null {
+    switch (refresh.state) {
+        case 'ok': {
+            const at = typeof refresh.lastSuccessAt === 'number' && Number.isFinite(refresh.lastSuccessAt)
+                ? refresh.lastSuccessAt
+                : refresh.attemptedAt;
+            return typeof at === 'number' && Number.isFinite(at)
+                ? { kind: 'queried', at }
+                : { kind: 'updated', at: capturedAt };
+        }
+        case 'failed':
+            return { kind: 'failed', lastSuccessAt: numberOrNull(refresh.lastSuccessAt), capturedAt };
+        case 'rate_limited':
+            return {
+                kind: 'rate_limited',
+                retryAt: numberOrNull(refresh.retryAt),
+                lastSuccessAt: numberOrNull(refresh.lastSuccessAt),
+                capturedAt,
+            };
+        case 'unsupported':
+            return { kind: 'unsupported', lastSuccessAt: numberOrNull(refresh.lastSuccessAt), capturedAt };
+        default:
+            return null;
+    }
+}
+
+function numberOrNull(value: number | null | undefined): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Picks which quota provenance the popup should print.
+ *
+ * A refresh that completed after the last agent-state snapshot wins; otherwise
+ * the state refreshed by the CLI wins, so a superseded local result never
+ * replaces newer data. Without any query provenance the value keeps its own
+ * capture time and is labelled "updated", never "queried".
+ */
+export function getUsageLimitRefreshDisplay(
+    limits: UsageLimitsLike,
+    local: UsageLimitRefreshLocal | null | undefined,
+): UsageLimitRefreshDisplay | null {
+    if (!limits) {
+        return null;
+    }
+    const capturedAt = limits.capturedAt;
+    if (local?.phase === 'checking') {
+        return {
+            kind: 'checking',
+            lastSuccessAt: numberOrNull(limits.refresh?.lastSuccessAt),
+            capturedAt,
+        };
+    }
+
+    const live = limits.refresh;
+    const liveAttemptedAt = typeof live?.attemptedAt === 'number' && Number.isFinite(live.attemptedAt)
+        ? live.attemptedAt
+        : -1;
+    const localAttemptedAt = local?.phase === 'result'
+        ? local.attemptedAt
+        : local?.phase === 'skipped' ? local.startedAt : -1;
+    const localWins = localAttemptedAt >= liveAttemptedAt;
+
+    if (local?.phase === 'skipped' && localWins) {
+        return {
+            kind: 'skipped',
+            reason: local.reason,
+            lastSuccessAt: numberOrNull(live?.lastSuccessAt),
+            capturedAt,
+        };
+    }
+
+    if (local?.phase === 'result' && localWins) {
+        switch (local.state) {
+            case 'ok':
+                return { kind: 'queried', at: local.queriedAt ?? local.attemptedAt };
+            case 'offline':
+                return {
+                    kind: 'skipped',
+                    reason: 'offline',
+                    lastSuccessAt: numberOrNull(live?.lastSuccessAt),
+                    capturedAt,
+                };
+            case 'rate_limited':
+                return {
+                    kind: 'rate_limited',
+                    retryAt: local.retryAt,
+                    lastSuccessAt: numberOrNull(live?.lastSuccessAt),
+                    capturedAt,
+                };
+            case 'unsupported':
+                return {
+                    kind: 'unsupported',
+                    lastSuccessAt: numberOrNull(live?.lastSuccessAt),
+                    capturedAt,
+                };
+            default:
+                return {
+                    kind: 'failed',
+                    lastSuccessAt: numberOrNull(live?.lastSuccessAt),
+                    capturedAt,
+                };
+        }
+    }
+
+    if (live) {
+        const liveDisplay = displayFromRefreshLike(live, capturedAt);
+        if (liveDisplay) {
+            return liveDisplay;
+        }
+    }
+
+    return { kind: 'updated', at: capturedAt };
 }

@@ -59,6 +59,10 @@ export interface AgyUsageStatus {
   queriedAt?: string;
   statusLineAt?: string;
   error?: string;
+  /** Outcome of the most recent native quota query. */
+  state?: 'ok' | 'failed' | 'rate_limited' | 'unsupported';
+  /** ISO time when a rate-limited query may be retried. */
+  retryAt?: string;
 }
 
 /**
@@ -154,6 +158,20 @@ export interface AgyStatusLinePayload {
 }
 
 /**
+ * Dates before this are sentinels rather than real quota resets. agy uses the
+ * Unix epoch for a window that has no scheduled reset.
+ */
+const MIN_USABLE_RESET_MS = Date.UTC(2000, 0, 1);
+
+function isUsableResetMs(ms: number): boolean {
+  return Number.isFinite(ms) && ms >= MIN_USABLE_RESET_MS;
+}
+
+function isUsableResetTime(value: string): boolean {
+  return isUsableResetMs(Date.parse(value));
+}
+
+/**
  * Parses a quota window object (e.g. five_hour, weekly, gemini-5h, 3p-5h).
  */
 export function parseQuotaWindow(rawWindow: any, now = Date.now()): AgyQuotaWindow | undefined {
@@ -211,11 +229,18 @@ export function parseQuotaWindow(rawWindow: any, now = Date.now()): AgyQuotaWind
     rawWindow.reset_time ||
     rawWindow.resetTime;
 
+  // agy reports `1970-01-01T00:00:00Z` for a window that is not counting
+  // down (for example a 5-hour bucket at 100% remaining). That sentinel is
+  // not a real reset moment, and rendering it would show a bogus clock time.
+  if (typeof resetTime !== 'string' || !isUsableResetTime(resetTime)) {
+    resetTime = undefined;
+  }
+
   // Handle resets_at unix timestamp (seconds or ms)
   const resetsAtRaw = rawWindow.resets_at || rawWindow.resetsAt;
   if (typeof resetsAtRaw === 'number' && resetsAtRaw > 0) {
     const epochMs = resetsAtRaw < 1e11 ? resetsAtRaw * 1000 : resetsAtRaw;
-    if (!resetTime) {
+    if (!resetTime && isUsableResetMs(epochMs)) {
       try {
         resetTime = new Date(epochMs).toISOString();
       } catch {

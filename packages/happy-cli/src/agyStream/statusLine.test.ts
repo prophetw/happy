@@ -78,6 +78,20 @@ describe('parseQuotaWindow', () => {
     expect(window?.resetsInMinutes).toBe(0);
     expect(window?.resetsInFormatted).toBe('Now');
   });
+
+  it('treats the Unix epoch reset sentinel as no scheduled reset', () => {
+    // agy reports 1970-01-01 for a bucket that is full and not counting down
+    // (for example the 3p 5-hour window at 100% remaining). Rendering that as
+    // a reset time would show a bogus clock.
+    const window = parseQuotaWindow({
+      remaining_fraction: 1,
+      reset_time: '1970-01-01T00:00:00Z',
+    }, new Date('2026-12-08T08:00:00Z').getTime());
+    expect(window?.percentage).toBe(100);
+    expect(window?.resetTime).toBeUndefined();
+    expect(window?.resetsInMinutes).toBeUndefined();
+    expect(window?.resetsInFormatted).toBeUndefined();
+  });
 });
 
 describe('parseQuotaGroup', () => {

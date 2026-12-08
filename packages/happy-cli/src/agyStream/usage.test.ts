@@ -160,6 +160,66 @@ describe('manual AGY account quota', () => {
     expect(request).toHaveBeenCalledTimes(4);
   });
 
+  it('maps both native quota pools and drops a full window without a reset', async () => {
+    // Shape captured from `agy usage --json` on AGY 1.5.25: the 3p 5-hour
+    // bucket is full and reports the Unix epoch instead of a reset time.
+    reply(JSON.stringify({
+      status: 'SUCCESS',
+      num_turns: 0,
+      command: { name: 'usage', data: { groups: [
+        { name: 'Gemini Models', buckets: [
+          { id: 'gemini-weekly', remaining_fraction: 0.89, reset_time: '2026-12-14T09:33:52Z' },
+          { id: 'gemini-5h', remaining_fraction: 0.63, reset_time: '2026-12-08T05:11:40Z' },
+        ] },
+        { name: 'Claude and GPT models', buckets: [
+          { id: '3p-weekly', remaining_fraction: 0.5, reset_time: '2026-12-09T01:23:45Z' },
+          { id: '3p-5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+        ] },
+      ] } },
+    }));
+    const status = await fetchAgyUsage();
+    expect(status.groups?.gemini?.fiveHour).toMatchObject({
+      percentage: 63,
+      resetTime: '2026-12-08T05:11:40Z',
+    });
+    expect(status.groups?.gemini?.weekly).toMatchObject({ percentage: 89 });
+    expect(status.groups?.claude?.fiveHour).toMatchObject({ percentage: 100 });
+    expect(status.groups?.claude?.fiveHour?.resetTime).toBeUndefined();
+    expect(status.groups?.claude?.weekly).toMatchObject({
+      percentage: 50,
+      resetTime: '2026-12-09T01:23:45Z',
+    });
+  });
+
+  it('reports the outcome of each popup-triggered query without faking freshness', async () => {
+    reply(successfulQuery(80));
+    const ok = await fetchAgyUsage();
+    expect(ok).toMatchObject({ state: 'ok', queriedAt: '2026-12-05T00:00:00.000Z' });
+    expect(ok.retryAt).toBeUndefined();
+
+    clock.mockReturnValue(time + 1_000);
+    reply('', 'HTTP 429 Too Many Requests\nRetry-After: 90', new Error('query failed'));
+    const limited = await fetchAgyUsage();
+    expect(limited).toMatchObject({
+      state: 'rate_limited',
+      queriedAt: '2026-12-05T00:00:00.000Z',
+      retryAt: '2026-12-05T00:01:31.000Z',
+    });
+
+    supportsUsage = false;
+    selectAccount('second@example.test');
+    const unsupported = await fetchAgyUsage();
+    expect(unsupported).toMatchObject({ source: 'none', state: 'unsupported' });
+    expect(unsupported.queriedAt).toBeUndefined();
+    expect(unsupported.retryAt).toBeUndefined();
+
+    // Back on the first account the still-open retry window is reported
+    // without running the command again.
+    selectAccount('first@example.test');
+    expect(await fetchAgyUsage()).toMatchObject({ state: 'rate_limited' });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it('labels an account-matched statusLine fallback when AGY has no usage command', async () => {
     const snapshot = path.join(config, 'statusline-state.json');
     fs.writeFileSync(snapshot, JSON.stringify({ email: 'first@example.test', quota: { 'gemini-5h': { remaining_fraction: 0.8 } } }));

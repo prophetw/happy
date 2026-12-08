@@ -70,7 +70,9 @@ import {
   buildAgyUsageEnvelope,
   buildUsageEnvelopeFromContextWindow,
   buildAgyUsageLimits,
+  buildAgyUsageLimitsRefresh,
 } from './usageBridge';
+import type { UsageLimitsRefresh } from '@/api/types';
 
 export interface RunStreamJsonAgyOptions {
   credentials: Credentials;
@@ -389,7 +391,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
   backend.onMessage(onBackendMessage);
 
-  const syncUsageState = (quota?: AgyStatusLineQuota | null) => {
+  // The most recent on-demand/native quota query outcome. Cached windows keep
+  // their own capture time; this only describes how fresh the query is, so a
+  // failed refresh never makes old values look newly queried.
+  let lastUsageRefresh: UsageLimitsRefresh | undefined;
+  // Lets the popup RPC await the state write it would otherwise duplicate.
+  let pendingUsageStateSync: Promise<void> | undefined;
+  let pendingUsageStateRefresh: UsageLimitsRefresh | undefined;
+
+  const syncUsageState = (quota?: AgyStatusLineQuota | null): Promise<void> | undefined => {
     const store = AgyQuotaStore.getInstance();
     const effectiveQuota = quota ?? store.getQuota();
     if (effectiveQuota?.contextWindow) {
@@ -403,13 +413,16 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       // speed measured for this conversation.
       sendUsageEnvelope(usageEnv);
     }
-    const limits = buildAgyUsageLimits(effectiveQuota, displayedModel);
+    const limits = buildAgyUsageLimits(effectiveQuota, displayedModel, Date.now(), lastUsageRefresh);
     if (limits && limits.windows.length > 0) {
-      session.updateAgentState((current) => ({
+      pendingUsageStateSync = session.updateAgentState((current) => ({
         ...current,
         usageLimits: limits,
       }));
+      pendingUsageStateRefresh = lastUsageRefresh;
+      return pendingUsageStateSync;
     }
+    return undefined;
   };
 
   const quotaStore = AgyQuotaStore.getInstance();
@@ -423,15 +436,30 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   // channel still supplies context and acts as the fallback when the command
   // is unavailable or rate-limited. AgyQuotaStore keeps native windows from
   // being overwritten by a stale file until the account changes.
-  const refreshUsage = async () => {
+  const refreshUsage = async (): Promise<UsageLimitsRefresh> => {
+    const attemptedAt = Date.now();
+    let usageStatus: Awaited<ReturnType<typeof fetchAgyUsage>>;
     try {
-      const usageStatus = await fetchAgyUsage({ log });
-      if (usageStatus.source === 'agy-cli' && !usageStatus.error) {
-        quotaStore.updateFromUsageStatus(usageStatus);
-      }
+      usageStatus = await fetchAgyUsage({ log });
     } catch {
-      // ignore refresh errors; keep the last known or statusLine quota
+      lastUsageRefresh = {
+        state: 'failed',
+        lastSuccessAt: lastUsageRefresh?.lastSuccessAt ?? null,
+        attemptedAt,
+        retryAt: null,
+      };
+      void syncUsageState();
+      return lastUsageRefresh;
     }
+    lastUsageRefresh = buildAgyUsageLimitsRefresh(usageStatus, attemptedAt);
+    if (usageStatus.source === 'agy-cli' && !usageStatus.error) {
+      quotaStore.updateFromUsageStatus(usageStatus);
+    } else {
+      // A failed refresh keeps the cached windows but still publishes why the
+      // displayed values were not refreshed.
+      void syncUsageState();
+    }
+    return lastUsageRefresh;
   };
 
   const unsubscribeQuota = quotaStore.subscribe((quota) => {
@@ -569,6 +597,22 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   }
 
   session.rpcHandlerManager.registerHandler('abort', handleAbort);
+  // The app asks for this when the quota popup opens. It reuses the same
+  // supported read-only `agy usage --json` query as /usage: no model turn, no
+  // chat message, and same-account in-flight queries and rate limits are
+  // merged inside fetchAgyUsage. Publish the finished state before replying so
+  // the client never labels the old windows as fresh.
+  session.rpcHandlerManager.registerHandler('agy-usage-refresh', async () => {
+    const refresh = await refreshUsage();
+    // The successful path already published through the quota-store listener;
+    // await that exact write instead of issuing a second, identical one.
+    if (pendingUsageStateSync && pendingUsageStateRefresh === refresh) {
+      await pendingUsageStateSync;
+    } else {
+      await syncUsageState();
+    }
+    return refresh;
+  });
   registerKillSessionHandler(session.rpcHandlerManager, async () => {
     shouldExit = true;
     messageQueue.close();

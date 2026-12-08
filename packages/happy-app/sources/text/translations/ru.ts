@@ -612,7 +612,18 @@ export const ru: TranslationStructure = {
         usagePopup: {
             session: 'Сессия',
             week: 'Неделя',
+            fiveHour: '5 часов',
             resets: ({ time }: { time: string }) => `Сброс ${time}`,
+            checking: 'Проверка…',
+            checkedAt: ({ time }: { time: string }) => `Проверено ${time}`,
+            updatedAt: ({ time }: { time: string }) => `Обновлено ${time}`,
+            lastChecked: ({ time }: { time: string }) => `последняя проверка ${time}`,
+            neverChecked: 'проверок ещё не было',
+            refreshFailed: 'Не удалось обновить',
+            refreshLimited: ({ retry }: { retry: string }) => `Ограничение запросов · повтор через ${retry}`,
+            refreshUnsupported: 'Runner не поддерживает обновление',
+            refreshSkipped: ({ reason }: { reason: string }) => `Не проверено (${reason})`,
+            asleep: 'спит',
         },
         suggestion: {
             fileLabel: 'ФАЙЛ',

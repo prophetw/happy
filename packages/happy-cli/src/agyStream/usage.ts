@@ -82,10 +82,16 @@ function usageError(diagnostic: string, error: ExecFileException | null): string
   return error ? 'AGY 额度查询失败。' : 'AGY 返回的响应缺少可识别的额度数据。';
 }
 
-function useLastKnownQuota(state: UsageQueries, email: string | undefined, error: string): AgyUsageStatus {
+function useLastKnownQuota(
+  state: UsageQueries,
+  email: string | undefined,
+  error: string,
+  queryState: NonNullable<AgyUsageStatus['state']>,
+  retryAt?: string,
+): AgyUsageStatus {
   const queriedAt = state.lastSuccess?.queriedAt;
   if (state.lastSuccess && queriedAt && Date.now() - Date.parse(queriedAt) < MAX_SNAPSHOT_AGE_MS) {
-    return { ...state.lastSuccess, error };
+    return { ...state.lastSuccess, error, state: queryState, retryAt };
   }
 
   if (email) {
@@ -99,13 +105,14 @@ function useLastKnownQuota(state: UsageQueries, email: string | undefined, error
           return {
             source: 'statusline-hook', statusLineAt: new Date(quota.updatedAt).toISOString(),
             email, userTierName: quota.planTier, groups, models: quota.models ?? [], queriedAt, error,
+            state: queryState, retryAt,
           };
         }
       }
     }
   }
 
-  return { source: 'none', models: [], queriedAt, error };
+  return { source: 'none', models: [], queriedAt, error, state: queryState, retryAt };
 }
 
 function rateLimitMessage(retryAt: number): string {
@@ -135,21 +142,28 @@ export async function fetchAgyUsage({ log }: { log?: (msg: string) => void } = {
 
   if (email && state.inFlight) return state.inFlight;
   if (state.retryAt !== undefined && Date.now() < state.retryAt) {
-    return useLastKnownQuota(state, email, rateLimitMessage(state.retryAt));
+    return useLastKnownQuota(
+      state, email, rateLimitMessage(state.retryAt), 'rate_limited', new Date(state.retryAt).toISOString(),
+    );
   }
 
   const accountChanged = () => activeQueries !== state || readAccountEmail(home) !== email;
-  const switchedAccount: AgyUsageStatus = { source: 'none', models: [], error: '查询期间 AGY 账号发生变化，请重新查询。' };
+  const switchedAccount: AgyUsageStatus = {
+    source: 'none', models: [], state: 'failed',
+    error: '查询期间 AGY 账号发生变化，请重新查询。',
+  };
   const query = (async (): Promise<AgyUsageStatus> => {
     // Older versions can treat a bare positional argument as a prompt.
     const help = await runAgyUsageCommand(bin, '--help');
     if (accountChanged()) return switchedAccount;
     if (help.error?.code === 'ENOENT' || help.error?.killed) {
-      return useLastKnownQuota(state, email, usageError(help.stderr, help.error));
+      return useLastKnownQuota(state, email, usageError(help.stderr, help.error), 'failed');
     }
     const helpText = `${help.stdout}\n${help.stderr}`;
     if (help.error || !/^Usage:\s+agy usage\b/m.test(helpText) || !/^\s+--json\b/m.test(helpText)) {
-      return useLastKnownQuota(state, email, '当前 AGY CLI 版本不支持 agy usage --json，无法主动刷新额度。');
+      return useLastKnownQuota(
+        state, email, '当前 AGY CLI 版本不支持 agy usage --json，无法主动刷新额度。', 'unsupported',
+      );
     }
 
     const { error, stdout, stderr } = await runAgyUsageCommand(bin, '--json');
@@ -162,15 +176,20 @@ export async function fetchAgyUsage({ log }: { log?: (msg: string) => void } = {
     const retryDelay = rateLimitDelay(diagnostic);
     if (retryDelay !== undefined) {
       state.retryAt = Date.now() + retryDelay;
-      return useLastKnownQuota(state, email, rateLimitMessage(state.retryAt));
+      return useLastKnownQuota(
+        state, email, rateLimitMessage(state.retryAt), 'rate_limited', new Date(state.retryAt).toISOString(),
+      );
     }
     if (!groups || Object.keys(groups).length === 0) {
       const reason = usageError(diagnostic, error);
       log?.(reason);
-      return useLastKnownQuota(state, email, reason);
+      return useLastKnownQuota(state, email, reason, 'failed');
     }
 
-    const status: AgyUsageStatus = { source: 'agy-cli', models: [], groups, email, queriedAt: new Date(Date.now()).toISOString() };
+    const status: AgyUsageStatus = {
+      source: 'agy-cli', models: [], groups, email,
+      queriedAt: new Date(Date.now()).toISOString(), state: 'ok',
+    };
     if (email) state.lastSuccess = status;
     return status;
   })().finally(() => {

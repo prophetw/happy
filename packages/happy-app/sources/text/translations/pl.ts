@@ -612,7 +612,18 @@ export const pl: TranslationStructure = {
         usagePopup: {
             session: 'Sesja',
             week: 'Tydzień',
+            fiveHour: '5 godzin',
             resets: ({ time }: { time: string }) => `Reset ${time}`,
+            checking: 'Sprawdzanie…',
+            checkedAt: ({ time }: { time: string }) => `Sprawdzono ${time}`,
+            updatedAt: ({ time }: { time: string }) => `Zaktualizowano ${time}`,
+            lastChecked: ({ time }: { time: string }) => `ostatnio sprawdzono ${time}`,
+            neverChecked: 'brak sprawdzeń',
+            refreshFailed: 'Odświeżenie nie powiodło się',
+            refreshLimited: ({ retry }: { retry: string }) => `Limit zapytań · ponów ${retry}`,
+            refreshUnsupported: 'Runner nie obsługuje odświeżania',
+            refreshSkipped: ({ reason }: { reason: string }) => `Nie sprawdzono (${reason})`,
+            asleep: 'uśpiona',
         },
         suggestion: {
             fileLabel: 'PLIK',

@@ -302,6 +302,14 @@ export const AgentGoalStatusSchema = z.discriminatedUnion('status', [
 
 export type AgentGoalStatus = z.infer<typeof AgentGoalStatusSchema>;
 
+const UsageLimitsRefreshSchema = z.object({
+    // Open string: a newer CLI may report a state this build does not know.
+    state: z.string().optional(),
+    lastSuccessAt: z.number().nullish(),
+    attemptedAt: z.number().nullish(),
+    retryAt: z.number().nullish(),
+}).passthrough();
+
 const UsageLimitsSchema = z.object({
     capturedAt: z.number(),
     windows: z.array(z.object({
@@ -312,6 +320,9 @@ const UsageLimitsSchema = z.object({
         utilization: z.number().nullish(),
         resetsAt: z.number().nullish(),
     }).passthrough()),
+    // Present for agents whose quota can be queried on demand (currently agy).
+    // Malformed provenance must not invalidate the windows themselves.
+    refresh: UsageLimitsRefreshSchema.nullish().catch(undefined),
 }).passthrough().optional().catch(undefined);
 
 /**

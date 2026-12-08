@@ -28,14 +28,32 @@ statusLine 文件继续实时提供上下文窗口，并作为原生命令不可
 
 上下文快照需携带与当前会话匹配的 `conversation_id` 或 `session_id`。`/clear` 重置会话后，旧会话 ID 失效。5 小时与每周额度经 `usageBridge.ts` 写入 `agentState.usageLimits`。
 
+## 输入区额度弹窗按需刷新
+
+输入区右下角的额度弹窗直接读取 `agentState.usageLimits`。AGY 会话打开弹窗时会发送 `agy-usage-refresh` RPC，由当前 runner 复用同一个受支持的只读 `agy usage --json` 查询：
+
+- 不调用模型、不发送对话消息，也不排入忙碌轮次的队列；RPC 与回合循环并行执行。
+- 同一进程内同一账号的在途查询由 `fetchAgyUsage` 合并；限流后的重试窗口沿用同一状态，不重复执行命令。
+- App 侧同一会话的并发打开只保留一个 RPC；切换会话时丢弃旧状态。
+- 会话离线或休眠时不发 RPC，弹窗显示未刷新原因，避免唤醒会话。旧版 runner 没有该 RPC 时显示“当前 Runner 不支持刷新”。
+
+`UsageLimits.refresh` 记录最近一次尝试的结果：`state`（`ok` / `failed` / `rate_limited` / `unsupported`）、`lastSuccessAt`（最近一次成功查询时间）、`attemptedAt`、`retryAt`。弹窗在数值下方显示查询中、实际查询时间、失败或限流状态，以及上次成功查询时间；没有查询记录时显示快照的更新时间，不把旧值标成新值。只有 AGY 会话显示这些行，其他 Agent 的额度显示保持原样。
+
+AGY 的 `five_hour` 窗口在界面上标为“5 小时”，而不是其他套餐使用的“会话”。agy 对没有计划重置的窗口会返回 `1970-01-01T00:00:00Z`（例如 5 小时额度为 100% 时），解析时会丢弃该哨兵值，避免显示错误的 1970 重置时间；额度池按当前模型选择 Gemini 或 Claude/GPT。
+
 ## 定向验证
 
-- `usage.test.ts` 用隔离账号、可控时间和命令计数验证连续查询、同账号并发、切换账号、失败回退、限流和旧版兼容。
-- `runStreamJsonAgy.test.ts` 验证会话的 `/usage` 路由及指令排队行为。
-- `statusLine.test.ts` 和 `usageBridge.test.ts` 验证快照解析和会话状态同步。
+- `usage.test.ts` 用隔离账号、可控时间和命令计数验证连续查询、同账号并发、切换账号、失败回退、限流、查询状态和旧版兼容。
+- `runStreamJsonAgy.test.ts` 验证会话的 `/usage` 路由、指令排队行为，以及 `agy-usage-refresh` 不启动回合、成功和失败时都会发布刷新状态。
+- `statusLine.test.ts` 和 `usageBridge.test.ts` 验证快照解析、1970 重置哨兵、额度池映射和会话状态同步。
+- App 侧 `agyUsageRefresh.test.ts` 验证同会话并发的 RPC 合并、旧 runner 识别与失败分类；`sessionStatusBar.test.ts` 验证查询中、失败、限流、离线和快照更新的显示选择。
 
 ## 变更记录
 
+- `2026-12-08`:
+  - 输入区额度弹窗在打开时通过 `agy-usage-refresh` 按需查询额度，并在 `UsageLimits.refresh` 中发布查询状态和真实查询时间。
+  - AGY `five_hour` 窗口显示为“5 小时”，忽略 agy 的 1970 重置哨兵。
+  - 离线、休眠、限流和旧版 runner 不再把缓存值显示为新值。
 - `2026-08-25`:
   - 架构重构：引入双通道解耦设计（`stream-json` 负责对话流，`statusLine hook` 负责配额 JSON）。
   - 新增 `packages/happy-cli/src/agyStream/statusLine.ts` 实现 `parseStatusLinePayload` 与实时 `AgyQuotaStore`。

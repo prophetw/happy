@@ -317,9 +317,28 @@ describe('AgentGoalStatusSchema', () => {
             usageLimits: {
                 capturedAt: 1710000000000,
                 windows: [{ id: 'five_hour', status: 'allowed', utilization: 42, resetsAt: null }],
+                refresh: {
+                    state: 'rate_limited',
+                    lastSuccessAt: 1709999900000,
+                    attemptedAt: 1710000000000,
+                    retryAt: 1710000060000,
+                },
             },
         });
         expect(state.usageLimits?.windows[0].id).toBe('five_hour');
+        expect(state.usageLimits?.refresh).toMatchObject({ state: 'rate_limited' });
+
+        // A malformed refresh must not discard the windows themselves.
+        const badRefresh = AgentStateSchema.parse({
+            controlledByUser: true,
+            usageLimits: {
+                capturedAt: 1710000000000,
+                windows: [{ id: 'seven_day', utilization: 10 }],
+                refresh: { state: 42 },
+            },
+        });
+        expect(badRefresh.usageLimits?.windows[0].id).toBe('seven_day');
+        expect(badRefresh.usageLimits?.refresh).toBeUndefined();
 
         const malformed = AgentStateSchema.parse({
             controlledByUser: true,

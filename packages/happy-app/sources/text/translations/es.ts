@@ -596,7 +596,18 @@ export const es: TranslationStructure = {
         usagePopup: {
             session: 'Sesión',
             week: 'Semana',
+            fiveHour: '5 horas',
             resets: ({ time }: { time: string }) => `Se restablece ${time}`,
+            checking: 'Comprobando…',
+            checkedAt: ({ time }: { time: string }) => `Comprobado ${time}`,
+            updatedAt: ({ time }: { time: string }) => `Actualizado ${time}`,
+            lastChecked: ({ time }: { time: string }) => `última comprobación ${time}`,
+            neverChecked: 'sin comprobaciones',
+            refreshFailed: 'Error al actualizar',
+            refreshLimited: ({ retry }: { retry: string }) => `Límite de solicitudes · reintentar ${retry}`,
+            refreshUnsupported: 'El Runner no puede actualizar',
+            refreshSkipped: ({ reason }: { reason: string }) => `Sin comprobar (${reason})`,
+            asleep: 'dormida',
         },
         suggestion: {
             fileLabel: 'ARCHIVO',

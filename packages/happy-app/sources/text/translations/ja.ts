@@ -597,7 +597,18 @@ export const ja: TranslationStructure = {
         usagePopup: {
             session: 'セッション',
             week: '週',
+            fiveHour: '5 時間',
             resets: ({ time }: { time: string }) => `リセット ${time}`,
+            checking: '確認中…',
+            checkedAt: ({ time }: { time: string }) => `確認日時 ${time}`,
+            updatedAt: ({ time }: { time: string }) => `更新 ${time}`,
+            lastChecked: ({ time }: { time: string }) => `前回の確認 ${time}`,
+            neverChecked: '確認履歴なし',
+            refreshFailed: '更新に失敗',
+            refreshLimited: ({ retry }: { retry: string }) => `レート制限 · ${retry} 後に再試行`,
+            refreshUnsupported: 'この Runner は更新できません',
+            refreshSkipped: ({ reason }: { reason: string }) => `未確認（${reason}）`,
+            asleep: 'スリープ中',
         },
         suggestion: {
             fileLabel: 'ファイル',

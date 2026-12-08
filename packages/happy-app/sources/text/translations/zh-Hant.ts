@@ -613,7 +613,18 @@ export const zhHant: TranslationStructure = {
         usagePopup: {
             session: '會話',
             week: '週',
+            fiveHour: '5 小時',
             resets: ({ time }: { time: string }) => `重置於 ${time}`,
+            checking: '正在查詢…',
+            checkedAt: ({ time }: { time: string }) => `查詢於 ${time}`,
+            updatedAt: ({ time }: { time: string }) => `更新於 ${time}`,
+            lastChecked: ({ time }: { time: string }) => `上次查詢 ${time}`,
+            neverChecked: '暫無查詢記錄',
+            refreshFailed: '重新整理失敗',
+            refreshLimited: ({ retry }: { retry: string }) => `查詢受限 · ${retry} 後可重試`,
+            refreshUnsupported: '目前 Runner 不支援重新整理',
+            refreshSkipped: ({ reason }: { reason: string }) => `未查詢（${reason}）`,
+            asleep: '休眠',
         },
         suggestion: {
             fileLabel: '檔案',

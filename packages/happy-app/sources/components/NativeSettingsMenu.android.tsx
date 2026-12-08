@@ -3,9 +3,18 @@ import { DropdownMenu, DropdownMenuItem, Text as ComposeText } from '@expo/ui/je
 import { View } from 'react-native';
 import type { NativeSettingsMenuProps } from './NativeSettingsMenu';
 
-export function NativeSettingsMenu({ groups, children, style, flat = false }: NativeSettingsMenuProps) {
+export function NativeSettingsMenu({ groups, children, style, flat = false, onMenuOpen }: NativeSettingsMenuProps) {
     return (
-        <View style={style}>
+        // Best-effort open signal: Compose owns the actual trigger, but a
+        // capture-phase responder on the host still sees the touch before the
+        // menu presents. Layout is untouched when the callback is absent.
+        <View
+            style={style}
+            onStartShouldSetResponderCapture={() => {
+                onMenuOpen?.();
+                return false;
+            }}
+        >
             <DropdownMenu>
                 <DropdownMenu.Items>
                     {groups.flatMap((group) => group.options.map((option) => (

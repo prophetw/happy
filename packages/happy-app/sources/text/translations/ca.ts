@@ -596,7 +596,18 @@ export const ca: TranslationStructure = {
         usagePopup: {
             session: 'Sessió',
             week: 'Setmana',
+            fiveHour: '5 hores',
             resets: ({ time }: { time: string }) => `Es restableix ${time}`,
+            checking: 'Comprovant…',
+            checkedAt: ({ time }: { time: string }) => `Comprovat ${time}`,
+            updatedAt: ({ time }: { time: string }) => `Actualitzat ${time}`,
+            lastChecked: ({ time }: { time: string }) => `darrera comprovació ${time}`,
+            neverChecked: 'cap comprovació',
+            refreshFailed: 'Error en actualitzar',
+            refreshLimited: ({ retry }: { retry: string }) => `Límit de sol·licituds · reintenta ${retry}`,
+            refreshUnsupported: 'El Runner no pot actualitzar',
+            refreshSkipped: ({ reason }: { reason: string }) => `Sense comprovar (${reason})`,
+            asleep: 'adormida',
         },
         suggestion: {
             fileLabel: 'FITXER',

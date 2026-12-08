@@ -150,6 +150,9 @@ describe('AGY session push notifications', () => {
       emit({ type: 'status', status: 'idle' });
     });
     mocks.backend.cancel.mockReset().mockImplementation(async () => { finishPrompt?.(); });
+    mocks.quota.getQuota.mockReturnValue(null);
+    mocks.quota.updateFromUsageStatus.mockReset();
+    vi.mocked(fetchAgyUsage).mockResolvedValue({} as any);
   });
 
   afterEach(async () => {
@@ -188,6 +191,83 @@ describe('AGY session push notifications', () => {
       expect(session.getMetadata()).toMatchObject({ lifecycleState: 'running' });
       expect(mocks.reconnect.mock.calls[0][0].response).toMatchObject({ id: 'session-1', metadataVersion: -1 });
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('refreshes quota for the popup without starting a turn or sending a message', async () => {
+    const gemini = {
+      name: 'Gemini',
+      fiveHour: { percentage: 63, resetTime: '2026-12-08T05:11:40Z' },
+      weekly: { percentage: 89, resetTime: '2026-12-14T09:33:52Z' },
+    };
+    mocks.quota.getQuota.mockReturnValue({ updatedAt: 1_700_000_000_000, gemini });
+    vi.mocked(fetchAgyUsage).mockResolvedValue({
+      source: 'agy-cli', models: [], email: 'first@example.test', state: 'ok',
+      queriedAt: '2026-12-08T04:20:00.000Z',
+      groups: { gemini },
+    } as any);
+
+    await start();
+    const fetchCallsAtStartup = vi.mocked(fetchAgyUsage).mock.calls.length;
+    session.updateAgentState.mockClear();
+
+    const refresh = mocks.rpcHandlers.get('agy-usage-refresh');
+    expect(refresh).toBeDefined();
+    const result = await refresh!();
+
+    expect(result).toMatchObject({
+      state: 'ok',
+      lastSuccessAt: Date.parse('2026-12-08T04:20:00.000Z'),
+      retryAt: null,
+    });
+    expect(vi.mocked(fetchAgyUsage).mock.calls.length).toBe(fetchCallsAtStartup + 1);
+    // A quota read is not a chat turn.
+    expect(mocks.backend.sendPrompt).not.toHaveBeenCalled();
+    expect(session.sendAgentMessage).not.toHaveBeenCalled();
+
+    const update = session.updateAgentState.mock.calls.at(-1)?.[0];
+    const state = update?.({ requests: {}, completedRequests: {} });
+    expect(state?.usageLimits).toMatchObject({
+      capturedAt: 1_700_000_000_000,
+      refresh: { state: 'ok', lastSuccessAt: Date.parse('2026-12-08T04:20:00.000Z') },
+    });
+    expect(state?.usageLimits?.windows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'five_hour', resetsAt: Date.parse('2026-12-08T05:11:40Z') }),
+      expect.objectContaining({ id: 'seven_day', resetsAt: Date.parse('2026-12-14T09:33:52Z') }),
+    ]));
+  });
+
+  it('publishes a failed popup refresh without replacing the cached windows', async () => {
+    const gemini = {
+      name: 'Gemini',
+      fiveHour: { percentage: 63, resetTime: '2026-12-08T05:11:40Z' },
+      weekly: { percentage: 89, resetTime: '2026-12-14T09:33:52Z' },
+    };
+    mocks.quota.getQuota.mockReturnValue({ updatedAt: 1_700_000_000_000, gemini });
+    vi.mocked(fetchAgyUsage).mockResolvedValue({
+      source: 'none', models: [], state: 'rate_limited',
+      queriedAt: '2026-12-08T04:20:00.000Z',
+      retryAt: '2026-12-08T04:21:00.000Z',
+      error: 'limited',
+    } as any);
+
+    await start();
+    session.updateAgentState.mockClear();
+    const result = await mocks.rpcHandlers.get('agy-usage-refresh')!();
+
+    expect(result).toMatchObject({
+      state: 'rate_limited',
+      retryAt: Date.parse('2026-12-08T04:21:00.000Z'),
+    });
+    const state = session.updateAgentState.mock.calls.at(-1)?.[0]?.({ requests: {}, completedRequests: {} });
+    expect(state?.usageLimits).toMatchObject({
+      capturedAt: 1_700_000_000_000,
+      refresh: {
+        state: 'rate_limited',
+        lastSuccessAt: Date.parse('2026-12-08T04:20:00.000Z'),
+        retryAt: Date.parse('2026-12-08T04:21:00.000Z'),
+      },
+    });
+    expect(state?.usageLimits?.windows).toHaveLength(2);
   });
 
   async function send(text: string) {

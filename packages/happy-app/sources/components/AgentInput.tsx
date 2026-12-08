@@ -25,7 +25,8 @@ import { useLayoutDimensions } from '@/utils/responsive';
 import { useSetting } from '@/sync/storage';
 import { hackMode, hackModes } from '@/sync/modeHacks';
 import { getPermissionModeMenuLabel, getPermissionModeShortLabel } from '@/utils/permissionModeLabels';
-import { getUsageLimitDisplayPercentage, getUsageLimitRows, formatUsageLimitResetTime, type UsageLimitsLike } from '@/utils/sessionStatusBar';
+import { getUsageLimitDisplayPercentage, getUsageLimitRows, formatUsageLimitResetTime, getUsageLimitRefreshDisplay, type UsageLimitsLike, type UsageLimitRefreshDisplay } from '@/utils/sessionStatusBar';
+import { useAgyUsageRefresh } from '@/hooks/useAgyUsageRefresh';
 import { Theme } from '@/theme';
 import { t } from '@/text';
 import { Metadata } from '@/sync/storageTypes';
@@ -119,6 +120,11 @@ interface AgentInputProps {
     onActionAreaOffsetChange?: (offset: number) => void;
     /** Plan quota windows from agent state, for the week stat and its popup. */
     sessionStatusUsageLimits?: UsageLimitsLike | null;
+    /**
+     * AGY only: why opening the quota popup must not ask the session to
+     * refresh. Offline and sleeping chats are never woken for a quota read.
+     */
+    usageRefreshUnavailable?: 'offline' | 'sleeping' | null;
     onFileViewerPress?: () => void;
     agentType?: 'claude' | 'codex' | 'gemini' | 'openclaw' | 'agy' | 'dsh';
     onAgentClick?: () => void;
@@ -684,12 +690,56 @@ function ContextGaugeIcon(props: { percent: number }) {
     );
 }
 
+// Second line of an AGY quota row: when the displayed percentages were last
+// queried, or why they could not be refreshed. Cached values keep their own
+// wording so a failed refresh never reads as a fresh reading.
+function formatUsageRefreshDisplay(display: UsageLimitRefreshDisplay): string {
+    const time = (ms: number) => formatUsageLimitResetTime(ms);
+    // The last successful native query is the only real "checked" time. When
+    // the runner never published one, fall back to when the shown values were
+    // captured, and say "updated" rather than claiming they were queried.
+    const lastState = (lastSuccessAt: number | null, capturedAt: number) => {
+        if (lastSuccessAt != null) {
+            return t('agentInput.usagePopup.lastChecked', { time: time(lastSuccessAt) });
+        }
+        return Number.isFinite(capturedAt)
+            ? t('agentInput.usagePopup.updatedAt', { time: time(capturedAt) })
+            : t('agentInput.usagePopup.neverChecked');
+    };
+    switch (display.kind) {
+        case 'checking':
+            return `${t('agentInput.usagePopup.checking')} · ${lastState(display.lastSuccessAt, display.capturedAt)}`;
+        case 'queried':
+            return t('agentInput.usagePopup.checkedAt', { time: time(display.at) });
+        case 'updated':
+            return t('agentInput.usagePopup.updatedAt', { time: time(display.at) });
+        case 'failed':
+            return `${t('agentInput.usagePopup.refreshFailed')} · ${lastState(display.lastSuccessAt, display.capturedAt)}`;
+        case 'rate_limited':
+            return display.retryAt != null
+                ? `${t('agentInput.usagePopup.refreshLimited', { retry: time(display.retryAt) })} · ${lastState(display.lastSuccessAt, display.capturedAt)}`
+                : `${t('agentInput.usagePopup.refreshFailed')} · ${lastState(display.lastSuccessAt, display.capturedAt)}`;
+        case 'unsupported':
+            return `${t('agentInput.usagePopup.refreshUnsupported')} · ${lastState(display.lastSuccessAt, display.capturedAt)}`;
+        case 'skipped':
+            return `${t('agentInput.usagePopup.refreshSkipped', {
+                reason: display.reason === 'offline'
+                    ? t('status.offline')
+                    : t('agentInput.usagePopup.asleep'),
+            })} · ${lastState(display.lastSuccessAt, display.capturedAt)}`;
+    }
+}
+
 type UsageRowProps = {
     contextStatus: { percent: number; detailText: string; color: string } | null;
     weekPercent: number | null;
     isSessionOnly?: boolean;
+    /** "Session" for most agents; AGY calls its rolling window "5 hours". */
+    sessionLabel: string;
     /** Prebuilt "Session — 32% · resets 6 PM" rows for the week popup. */
     usageMenuOptions: NativeSettingsMenuOption[];
+    /** AGY: ask the session to refresh quota as the popup opens. */
+    onMenuOpen?: () => void;
     /** The live model and effort pick, named the way the pickers name them. */
     modelLabel?: string | null;
     effortLabel?: string | null;
@@ -711,7 +761,7 @@ const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowPro
     const weekText = p.weekPercent != null ? (
         <Text style={{ fontSize: 11, color: theme.colors.textSecondary, ...Typography.default() }}>
             {p.isSessionOnly
-                ? `${t('agentInput.usagePopup.session')} ${Math.round(p.weekPercent)}%`
+                ? `${p.sessionLabel} ${Math.round(p.weekPercent)}%`
                 : t('agentInput.context.percentWeek', { percent: Math.round(p.weekPercent) })}
         </Text>
     ) : null;
@@ -748,6 +798,7 @@ const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowPro
                 p.usageMenuOptions.length > 0 ? (
                     <NativeSettingsMenu
                         anchor="bottom"
+                        onMenuOpen={p.onMenuOpen}
                         groups={[{
                             key: 'usage',
                             label: '',
@@ -898,6 +949,16 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     const isCodex = !isRig && (props.metadata?.flavor === 'codex' || props.agentType === 'codex');
     const isGemini = props.metadata?.flavor === 'gemini' || props.agentType === 'gemini';
     const isOpenClaw = props.metadata?.flavor === 'openclaw' || props.agentType === 'openclaw';
+    // AGY reports the same rolling windows as other plans, but its first one
+    // is a 5-hour window rather than a chat/session window.
+    const isAgySession = props.metadata?.flavor === 'agy'
+        || props.metadata?.flavor === 'antigravity'
+        || props.agentType === 'agy';
+    const { refreshState: usageRefreshState, onUsageMenuOpen } = useAgyUsageRefresh({
+        sessionId: props.sessionId,
+        enabled: isAgySession,
+        unavailableReason: props.usageRefreshUnavailable ?? null,
+    });
     const displayPermissionMode = React.useMemo(() => (
         props.permissionMode ? hackMode(props.permissionMode) : null
     ), [props.permissionMode]);
@@ -964,21 +1025,39 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     const weekPercent = activeQuotaRow?.utilization != null && (props.alwaysShowContextSize || contextStatus != null)
         ? getUsageLimitDisplayPercentage(activeQuotaRow.utilization, usageLimitShowRemaining)
         : null;
+    const usageSessionLabel = isAgySession
+        ? t('agentInput.usagePopup.fiveHour')
+        : t('agentInput.usagePopup.session');
+    // AGY refreshes quota when the popup opens, so its rows say when the
+    // percentages were actually read and whether that read succeeded.
+    const usageRefreshLine = React.useMemo(() => {
+        if (!isAgySession) return null;
+        const display = getUsageLimitRefreshDisplay(
+            props.sessionStatusUsageLimits ?? null,
+            usageRefreshState,
+        );
+        return display ? formatUsageRefreshDisplay(display) : null;
+    }, [isAgySession, props.sessionStatusUsageLimits, usageRefreshState]);
     const usageMenuOptions = React.useMemo<NativeSettingsMenuOption[]>(() => {
         const options: NativeSettingsMenuOption[] = [];
         const push = (key: string, label: string, row: { utilization: number | null; resetsAt: number | null } | null) => {
             if (!row || row.utilization == null) return;
             const percent = getUsageLimitDisplayPercentage(row.utilization, usageLimitShowRemaining);
+            const details: string[] = [];
+            if (row.resetsAt != null) {
+                details.push(t('agentInput.usagePopup.resets', { time: formatUsageLimitResetTime(row.resetsAt) }));
+            }
+            if (usageRefreshLine) {
+                details.push(usageRefreshLine);
+            }
             // The newline renders as a second line inside the native menu row.
-            const reset = row.resetsAt != null
-                ? `\n${t('agentInput.usagePopup.resets', { time: formatUsageLimitResetTime(row.resetsAt) })}`
-                : '';
-            options.push({ key, label: `${label} · ${Math.round(percent)}%${reset}` });
+            const detail = details.length > 0 ? `\n${details.join(' · ')}` : '';
+            options.push({ key, label: `${label} · ${Math.round(percent)}%${detail}` });
         };
-        push('session', t('agentInput.usagePopup.session'), usageRows.session);
+        push('session', usageSessionLabel, usageRows.session);
         push('week', t('agentInput.usagePopup.week'), usageRows.week);
         return options;
-    }, [usageRows, usageLimitShowRemaining]);
+    }, [usageRows, usageLimitShowRemaining, usageSessionLabel, usageRefreshLine]);
 
     const agentInputEnterToSend = useSetting('agentInputEnterToSend');
 
@@ -2317,7 +2396,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         contextStatus={contextStatus}
                         weekPercent={weekPercent}
                         isSessionOnly={isSessionOnly}
+                        sessionLabel={usageSessionLabel}
                         usageMenuOptions={usageMenuOptions}
+                        onMenuOpen={onUsageMenuOpen}
                         modelLabel={props.zenMode ? null : props.modelMode?.name}
                         effortLabel={props.zenMode ? null : props.effortLevel?.name}
                     />
