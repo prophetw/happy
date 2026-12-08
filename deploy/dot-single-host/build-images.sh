@@ -43,7 +43,7 @@ if [[ $target == all || $target == runtime ]]; then
     pnpm --filter happy build
     mkdir -p "$stage/runtime/dot-single-host" "$stage/runtime/codex" "$stage/codex-download"
     node "$deploy_dir/stage-dependencies.mjs" "$stage/deps" "$stage/runtime" happy-cli happy-agent happy-wire
-    cp "$deploy_dir/runtime.mjs" "$stage/runtime/dot-single-host/"
+    cp "$deploy_dir/runtime.mjs" "$deploy_dir/model-catalog.mjs" "$stage/runtime/dot-single-host/"
     cp -a packages/happy-agent/{dist,bin,skills} "$stage/runtime/packages/happy-agent/"
     cp -a packages/happy-wire/dist "$stage/runtime/packages/happy-wire/"
     cp -a packages/happy-cli/{dist,bin,scripts} "$stage/runtime/packages/happy-cli/"

@@ -3,6 +3,7 @@ import { mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { standardResponsesCatalog } from './model-catalog.mjs';
 
 const setup = '/state/setup';
 const worker = '/state/worker';
@@ -100,7 +101,9 @@ async function startWorker(account, projectPath) {
     process.env.CODEX_HOME = codexHome;
     process.env.OPENAI_API_KEY = account.apiKey;
     await writeJSON(join(codexHome, 'auth.json'), { auth_mode: 'apikey', OPENAI_API_KEY: account.apiKey });
-    const modelConfig = [`model = ${JSON.stringify(model)}`];
+    const modelCatalogFile = join(codexHome, 'models.json');
+    await writeJSON(modelCatalogFile, standardResponsesCatalog(model));
+    const modelConfig = [`model = ${JSON.stringify(model)}`, `model_catalog_json = ${JSON.stringify(modelCatalogFile)}`];
     if (process.env.DOT_MODEL_API_BASE) {
         const baseURL = new URL(process.env.DOT_MODEL_API_BASE);
         if (!['http:', 'https:'].includes(baseURL.protocol) || baseURL.username || baseURL.password || baseURL.search || baseURL.hash)
