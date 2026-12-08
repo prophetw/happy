@@ -18,8 +18,8 @@ const clientID = 'single-host-dot';
 const workerID = 'single-host-worker';
 const projectID = 'single-host-project';
 const methods = ['machines.list', 'sessions.list', 'options.list', 'tasks.create', 'requests.get', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'sessions.cancel'];
-const model = process.env.DOT_MODEL_ID || 'gpt-5.3-codex';
-const launchOptions = { version: 1, agents: [{ agent: 'codex', models: [model], permissionModes: ['read-only', 'auto', 'safe-yolo'] }] };
+const model = process.env.DOT_MODEL_ID || 'gpt-6.1-sol';
+const launchOptions = { version: 1, agents: [{ agent: 'codex', models: [model], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] }] };
 const grantDuration = 30 * 24 * 60 * 60 * 1000;
 const renewBefore = 7 * 24 * 60 * 60 * 1000;
 

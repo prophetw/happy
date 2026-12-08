@@ -56,6 +56,7 @@ if [[ $target == all || $target == runtime ]]; then
     [[ $codex_integrity == '1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg==' ]]
     tar -xzf "$codex_archive" -C "$stage/runtime/codex" --strip-components=3 package/vendor/x86_64-unknown-linux-musl
     rm -rf "$stage/codex-download"
+    chmod -R a+rX "$stage/runtime"
     build runtime
 fi
 
@@ -74,6 +75,7 @@ if [[ $target == all || $target == relay ]]; then
     pnpm exec esbuild packages/happy-server/sources/standalone.ts --bundle --platform=node --target=node22 --packages=external \
         --format=esm --banner:js="import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" \
         --outfile="$stage/relay/packages/happy-server/standalone.mjs"
+    chmod -R a+rX "$stage/relay"
     build relay
 fi
 

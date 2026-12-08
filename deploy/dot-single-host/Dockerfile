@@ -5,9 +5,9 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 FROM node-runtime AS runtime
-RUN sed -i 's|http://deb.debian.org|https://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends git procps \
+    && apt-get install -y --no-install-recommends ca-certificates git procps \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o node -g node -m 700 /state/setup /state/control /state/worker \
     && install -d -o node -g node -m 755 /projects/default
