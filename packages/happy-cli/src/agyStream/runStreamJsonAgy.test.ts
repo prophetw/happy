@@ -283,6 +283,62 @@ describe('AGY session push notifications', () => {
     await onMessage({ content: { text }, meta: {} });
   }
 
+  it('returns the actual result beyond the former one-hour limit and still honors abort', async () => {
+    const formerLimitMs = 60 * 60_000;
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
+    const result = (response: string) => frame({ event: 'result', result: { status: 'SUCCESS', response } });
+    const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
+      stdin: { write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
+    child.kill.mockImplementation((signal: string) => {
+      child.killed = true;
+      queueMicrotask(() => child.emit('close', null, signal));
+      return true;
+    });
+    mocks.createBackend.mockImplementationOnce(options => new AgyBackend({ ...options,
+      spawnFn: ((_bin: string, args: readonly string[]) => {
+        // The installed CLI can return partial output as a successful result at its print deadline.
+        if (args[args.indexOf('--print-timeout') + 1] === '60m') {
+          child.stdin.write.mockImplementationOnce(() => setTimeout(() => result('Partial output'), formerLimitMs));
+        }
+        queueMicrotask(() => frame({ event: 'init', conversation_id: 'native-long-turn' }));
+        return child;
+      }) as unknown as SpawnFn,
+    }));
+    await start('cli');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await send('Wait for background work');
+      await vi.waitFor(() => expect(child.stdin.write).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(formerLimitMs + 1000);
+      expect(turnStatuses()).toEqual([]);
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(mocks.post).not.toHaveBeenCalled();
+
+      const finalText = 'Background work finished';
+      frame({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response',
+        state: 'DONE', text_delta: finalText } });
+      result(finalText);
+      await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed']));
+      const sent = session.sendSessionProtocolMessage.mock.calls.map(([envelope]) => envelope);
+      const completed = sent.find(({ ev }) => ev.t === 'turn-end');
+      expect(sent).toContainEqual(expect.objectContaining({ turn: completed.turn, ev: { t: 'text', text: finalText } }));
+      expect(mocks.post).toHaveBeenCalledTimes(1);
+
+      await send('Wait for a user abort');
+      await vi.waitFor(() => expect(child.stdin.write).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(formerLimitMs + 1000);
+      expect(turnStatuses()).toEqual(['completed']);
+      await mocks.rpcHandlers.get('abort')!();
+      await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed', 'cancelled']));
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+      expect(mocks.post).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('carries native stdout through the real backend and runner into generation/wait usage envelopes', async () => {
     let now = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => now);

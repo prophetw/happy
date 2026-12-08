@@ -83,13 +83,18 @@ bridge request, so changes apply on the next turn with no restart.
 ## Key Data Structures
 
 - `AgyBackendOptions` — `cwd`, `permissionMode`, `model`, `models`
-  (discovered list for slug resolution), `conversationId`, `printTimeout` (defaults to `AGY_PRINT_TIMEOUT` = 60m), `spawnFn`
+  (discovered list for slug resolution), `conversationId`, `printTimeout`, `spawnFn`
   (injectable for tests), `maxRetries`.
 - Stream-json events (see `streamJson.ts`): `init`, `step_update`
   (text/thinking/tool deltas), `result` (`SUCCESS` | `ERROR`).
 - `DiscoveredModel { code, value, slug?, description? }` — `code`/`value` are
   display names accepted by `agy --model`; `resolveAgyModelName()` maps slugs
   (e.g. `gemini-3.8-flash-high`) to display names.
+
+The stream-json backend passes `--print-timeout 0s` by default so a turn can
+finish its background work regardless of elapsed time. Callers can pass an
+explicit `printTimeout` when they need a deadline. Users can still cancel an
+active turn through Happy.
 
 ## External Dependencies
 

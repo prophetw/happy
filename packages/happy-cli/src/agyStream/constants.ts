@@ -124,8 +124,8 @@ export function normalizeAgyEffort(effort: string | null | undefined): AgyEffort
     : DEFAULT_AGY_EFFORT;
 }
 
-/** Timeout passed to `agy --print-timeout` for a single turn (default 60 minutes). */
-export const AGY_PRINT_TIMEOUT = '60m';
+/** Agy's `--print-timeout` value for waiting until the turn completes. */
+export const AGY_PRINT_TIMEOUT = '0s';
 
 /**
  * Path to agy's per-workspace conversation cache. agy records the most recent

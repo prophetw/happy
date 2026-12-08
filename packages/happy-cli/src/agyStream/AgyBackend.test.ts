@@ -861,7 +861,7 @@ describe('AgyBackend model switching', () => {
     await expect(turn).resolves.toBeUndefined();
   });
 
-  it('passes the default printTimeout (60m) to agy process', async () => {
+  it('disables the native print deadline by default', async () => {
     const { child, stdout } = makeFakeChild();
     const spawnFn = vi.fn(() => child) as unknown as SpawnFn;
 
@@ -882,7 +882,7 @@ describe('AgyBackend model switching', () => {
     const spawnArgs = vi.mocked(spawnFn).mock.calls[0][1] as string[];
     const timeoutIdx = spawnArgs.indexOf('--print-timeout');
     expect(timeoutIdx).toBeGreaterThanOrEqual(0);
-    expect(spawnArgs[timeoutIdx + 1]).toBe('60m');
+    expect(spawnArgs[timeoutIdx + 1]).toBe('0s');
   });
 
   it('passes custom printTimeout when configured', async () => {
