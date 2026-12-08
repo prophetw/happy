@@ -9,8 +9,8 @@ import chalk from 'chalk'
 import { appendFileSync } from 'fs'
 import { inspect } from 'node:util'
 import { configuration } from '@/configuration'
-import { existsSync, readdirSync, statSync } from 'node:fs'
-import { join, basename } from 'node:path'
+import { existsSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { join, basename, dirname } from 'node:path'
 // Note: readDaemonState is imported lazily inside listDaemonLogFiles() to avoid
 // circular dependency: logger.ts ↔ persistence.ts
 
@@ -46,12 +46,97 @@ function getSessionLogPath(): string {
   return join(configuration.logsDir, filename)
 }
 
+export const DEFAULT_MAX_LOG_FILE_BYTES = 50 * 1024 * 1024
+export const DEFAULT_MAX_LOGS_TOTAL_BYTES = 512 * 1024 * 1024
+export const DEFAULT_MAX_LOG_FILES = 500
+
+export type LoggerOptions = {
+  maxFileBytes?: number
+  maxTotalBytes?: number
+  maxFiles?: number
+  autoPrune?: boolean
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== 'ESRCH'
+  }
+}
+
+/**
+ * Keep the closed log directory bounded without deleting active live-PID logs.
+ */
+export function pruneLogDirectory(
+  logsDir: string,
+  activeLogPath: string,
+  maxTotalBytes: number = DEFAULT_MAX_LOGS_TOTAL_BYTES,
+  maxFiles: number = DEFAULT_MAX_LOG_FILES,
+): number {
+  try {
+    if (!existsSync(logsDir)) return 0
+    const activeFiles = new Set([activeLogPath, `${activeLogPath}.1`])
+    const entries: { path: string; size: number; mtimeMs: number; alive: boolean }[] = []
+    let totalBytes = 0
+    let fileCount = 0
+    for (const name of readdirSync(logsDir)) {
+      if (!name.endsWith('.log') && !name.endsWith('.log.1')) continue
+      const fullPath = join(logsDir, name)
+      let stats
+      try {
+        stats = statSync(fullPath)
+      } catch {
+        continue
+      }
+      if (!stats.isFile()) continue
+      totalBytes += stats.size
+      fileCount += 1
+      if (activeFiles.has(fullPath)) continue
+      const pidMatch = /-pid-(\d+)(?:-daemon)?\.log(?:\.1)?$/.exec(name)
+      const alive = !name.endsWith('.log.1') && pidMatch ? isPidAlive(Number(pidMatch[1])) : false
+      entries.push({ path: fullPath, size: stats.size, mtimeMs: stats.mtimeMs, alive })
+    }
+    if (totalBytes <= maxTotalBytes && fileCount <= maxFiles) return 0
+    entries.sort((a, b) => Number(a.alive) - Number(b.alive) || a.mtimeMs - b.mtimeMs)
+    let removed = 0
+    for (const entry of entries) {
+      if (totalBytes <= maxTotalBytes && fileCount <= maxFiles) break
+      if (entry.alive) continue
+      try {
+        unlinkSync(entry.path)
+        totalBytes = Math.max(0, totalBytes - entry.size)
+        fileCount = Math.max(0, fileCount - 1)
+        removed += 1
+      } catch {
+        // Ignore concurrent removals by sibling processes.
+      }
+    }
+    return removed
+  } catch {
+    return 0
+  }
+}
+
 class Logger {
   private dangerouslyUnencryptedServerLoggingUrl: string | undefined
+  private currentFileBytes: number | undefined
+  private prunedOnStart = false
+  private readonly maxFileBytes: number
+  private readonly maxTotalBytes: number
+  private readonly maxFiles: number
+  private readonly autoPrune: boolean
 
   constructor(
-    public readonly logFilePath = getSessionLogPath()
+    public readonly logFilePath = getSessionLogPath(),
+    options: LoggerOptions = {},
   ) {
+    this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_LOG_FILE_BYTES
+    this.maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_LOGS_TOTAL_BYTES
+    this.maxFiles = options.maxFiles ?? DEFAULT_MAX_LOG_FILES
+    this.autoPrune = options.autoPrune ?? true
     // Remote logging enabled only when explicitly set with server URL
     if (process.env.DANGEROUSLY_LOG_TO_SERVER_FOR_AI_AUTO_DEBUGGING 
       && process.env.HAPPY_SERVER_URL) {
@@ -223,9 +308,13 @@ class Logger {
       })
     }
     
+    const lineBytes = Buffer.byteLength(logLine, 'utf8')
+    this.prepareLogFileForAppend(lineBytes)
+
     // Handle async file path
     try {
       appendFileSync(this.logFilePath, logLine)
+      this.currentFileBytes = (this.currentFileBytes ?? 0) + lineBytes
     } catch (appendError) {
       if (process.env.DEBUG) {
         console.error('[DEV MODE ONLY THROWING] Failed to append to log file:', appendError)
@@ -234,7 +323,36 @@ class Logger {
       // In production, fail silently to avoid disturbing Claude session
     }
   }
+
+  private prepareLogFileForAppend(incomingBytes: number): void {
+    try {
+      if (!this.prunedOnStart && this.autoPrune) {
+        this.prunedOnStart = true
+        pruneLogDirectory(dirname(this.logFilePath), this.logFilePath, this.maxTotalBytes, this.maxFiles)
+      }
+      if (this.currentFileBytes === undefined) {
+        this.currentFileBytes = existsSync(this.logFilePath) ? statSync(this.logFilePath).size : 0
+      }
+      if (this.currentFileBytes > 0 && this.currentFileBytes + incomingBytes > this.maxFileBytes) {
+        const actualSize = existsSync(this.logFilePath) ? statSync(this.logFilePath).size : 0
+        this.currentFileBytes = actualSize
+        if (actualSize > 0 && actualSize + incomingBytes > this.maxFileBytes) {
+          const backupPath = `${this.logFilePath}.1`
+          rmSync(backupPath, { force: true })
+          renameSync(this.logFilePath, backupPath)
+          this.currentFileBytes = 0
+          if (this.autoPrune) {
+            pruneLogDirectory(dirname(this.logFilePath), this.logFilePath, this.maxTotalBytes, this.maxFiles)
+          }
+        }
+      }
+    } catch {
+      // Never interrupt session output on log housekeeping errors.
+    }
+  }
 }
+
+export { Logger }
 
 // Will be initialized immideately on startup
 export let logger = new Logger()

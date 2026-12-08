@@ -21,6 +21,15 @@ import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, HostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, type HostedAttachmentRef, type HostedState } from './hostedDotState';
+import {
+    HOSTED_THREAD_PROBE_TIMEOUT_MS,
+    HOSTED_THREAD_READ_TIMEOUT_MS,
+    buildThreadContinuationItems,
+    isThreadReadTimeoutError,
+    measureCodexRolloutBytes,
+    pruneRetiredCodexRolloutFiles,
+    threadRotateThresholds,
+} from './hostedThreadMaintenance';
 import { hostedPromptText, prepareHostedRowAttachments, turnMatchesHostedInput } from './hostedDotAttachments';
 import { hostedStorageBackend, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS, HOSTED_STORAGE_LIMIT, HOSTED_RECEIPT_CHECKPOINT, HOSTED_RETENTION_PAUSED } from './hostedDotStorage';
 import type { AgentState, Metadata } from '../api/types';
@@ -366,11 +375,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         addOutput(state, inputRejection(row, failure.reason));
     };
     const finishInput = (row: HostedInput, terminal: TerminalTurn) => {
+        const wasNonTerminal = ['queued', 'dispatching', 'accepted', 'unknown'].includes(row.status);
         row.status = terminal.status;
         if (terminal.failure) {
             row.error = terminal.failure.code;
             addOutput(state, inputRejection(row, terminal.failure.reason));
         } else delete row.error;
+        if (wasNonTerminal) state.threadTurns = (state.threadTurns ?? 0) + 1;
         if (row === runningInput) {
             traceRetry(row, 'terminal', { status: terminal.status, reason: terminal.failure?.code });
             modelStatus = 0;
@@ -510,11 +521,24 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         else if (confirmed && ['hosted_input_unconfirmed', 'hosted_steer_unconfirmed'].includes(state.error ?? '')) { state.status = 'ready'; state.error = null; }
         persist();
     };
-    const reconcileNativeThread = async () => {
+    const reconcileNativeThread = async (allowTimeoutBlock = false) => {
         // The native thread has every turn, including large inputs. Only
         // request its history when unresolved input needs recovery evidence.
-        if (state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))) {
-            reconcile((await client!.readThread({ threadId: state.threadId! })).thread.turns ?? []);
+        if (!state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))) return;
+        try {
+            reconcile((await client!.readThread({
+                threadId: state.threadId!,
+                timeoutMs: HOSTED_THREAD_READ_TIMEOUT_MS,
+            })).thread.turns ?? []);
+        } catch (error) {
+            if (!allowTimeoutBlock || !isThreadReadTimeoutError(error)) throw error;
+            const probe = await client!.readThread({
+                threadId: state.threadId!,
+                includeTurns: false,
+                timeoutMs: HOSTED_THREAD_PROBE_TIMEOUT_MS,
+            });
+            if (probe.thread?.id !== state.threadId) throw error;
+            reconcile([]);
         }
     };
     const prepareInputForCodex = async (row: HostedInput) => {
@@ -715,7 +739,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const recoverNativeThread = async () => {
             if (state.threadId && threadHasDispatchedInput()) {
                 await client!.resumeThread({ threadId: state.threadId, cwd: join(dir, 'workspace'), model: settings.model, approvalPolicy: 'never', sandbox: 'read-only', mcpServers: taskServers });
-                await reconcileNativeThread();
+                await reconcileNativeThread(true);
                 await ensureMemoryPolicy();
             } else {
                 if (state.creating) throw new Error('hosted_thread_creation_unconfirmed');
@@ -780,6 +804,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (failure) throw failure;
         };
         let refreshRetryAt = 0;
+        let nextThreadRotateAttemptAt = 0;
         let pendingThreadMetadata = false;
         let mirroredInstruction: string | undefined;
         const mirrorInstruction = async () => {
@@ -846,6 +871,75 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             await ensureMemoryPolicy();
             if (state.error === 'hosted_mcp_refresh_failed') { state.error = null; persist(); }
         };
+        const rotateNativeThreadIfNeeded = async () => {
+            if (active || stop || signal?.aborted || transportLost || state.status !== 'ready'
+                || state.creating || state.bootstrap?.stage === 'injecting'
+                || !state.threadId || !threadHasDispatchedInput()
+                || Date.now() < nextThreadRotateAttemptAt
+                || state.inputs.some(r => ['queued', 'dispatching', 'accepted', 'unknown'].includes(r.status))) {
+                return;
+            }
+            const { maxBytes, maxTurns } = threadRotateThresholds();
+            const oldThreadId = state.threadId;
+            const rolloutBytes = measureCodexRolloutBytes(config.codexHome, oldThreadId);
+            const turnsOnThread = state.threadTurns ?? 0;
+            if (rolloutBytes < maxBytes && turnsOnThread < maxTurns) return;
+
+            let turns: ThreadTurn[] | undefined;
+            try {
+                turns = (await client!.readThread({
+                    threadId: oldThreadId,
+                    timeoutMs: HOSTED_THREAD_READ_TIMEOUT_MS,
+                })).thread.turns;
+            } catch (error) {
+                if (!isThreadReadTimeoutError(error)) {
+                    nextThreadRotateAttemptAt = Date.now() + 5 * 60_000;
+                    console.warn('[HostedDot] Failed to read thread before rotation:', error);
+                    return;
+                }
+            }
+            if (stop || signal?.aborted || transportLost || active || state.status !== 'ready'
+                || state.threadId !== oldThreadId
+                || state.inputs.some(r => ['queued', 'dispatching', 'accepted', 'unknown'].includes(r.status))) {
+                return;
+            }
+            const continuationItems = buildThreadContinuationItems(turns, state);
+            let newThreadId: string | undefined;
+            try {
+                const started = await client!.startThread({
+                    cwd: join(dir, 'workspace'),
+                    model: settings.model,
+                    approvalPolicy: 'never',
+                    sandbox: 'read-only',
+                    mcpServers: taskServers,
+                });
+                newThreadId = started.threadId;
+                await client!.injectItems({ threadId: newThreadId, items: continuationItems });
+                policyThreads.delete(oldThreadId);
+                state.threadId = newThreadId;
+                state.threadTurns = 0;
+                state.bootstrap = { stage: 'applied', threadId: newThreadId };
+                persist();
+                await ensureMemoryPolicy();
+                await metadata();
+                pruneRetiredCodexRolloutFiles(config.codexHome, oldThreadId, state.threadId);
+            } catch (error) {
+                nextThreadRotateAttemptAt = Date.now() + 5 * 60_000;
+                if (newThreadId && state.threadId === oldThreadId) {
+                    try {
+                        await client!.resumeThread({
+                            threadId: oldThreadId,
+                            cwd: join(dir, 'workspace'),
+                            model: settings.model,
+                            approvalPolicy: 'never',
+                            sandbox: 'read-only',
+                            mcpServers: taskServers,
+                        });
+                    } catch { /* next transport recovery resumes oldThreadId */ }
+                }
+                console.warn('[HostedDot] Thread rotation deferred; keeping current thread:', error);
+            }
+        };
         while (!stop && !signal?.aborted) {
             admission.permits(Boolean(active));
             if (!active && state.status !== 'blocked') {
@@ -864,6 +958,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     nextHistoryMaintenance = Date.now() + 60_000;
                     if (sqlite && (process.env.HAPPY_HOSTED_INPUT_CHECKPOINT !== '0' && hostedInputCheckpointDue(state.inputs.length, logicalBytes)
                         || process.env.HAPPY_HOSTED_COLD_HISTORY !== '0' && state.outputReceipts.length >= HOSTED_RECEIPT_CHECKPOINT)) persist();
+                    await rotateNativeThreadIfNeeded();
+                } else if (!retentionPaused() && (state.threadTurns ?? 0) >= threadRotateThresholds().maxTurns) {
+                    await rotateNativeThreadIfNeeded();
                 }
                 queueTaskEvents();
             }
@@ -875,7 +972,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 policyThreads.delete(state.threadId!);
                 if (!await client.reconnectAndResumeThread()) throw new Error('hosted_native_recovery_failed');
                 if (state.error !== 'hosted_input_journal_full') { state.status = 'ready'; state.error = null; }
-                await reconcileNativeThread();
+                await reconcileNativeThread(true);
                 await ensureMemoryPolicy();
             }
             const controlFile = join(dir, 'control.json');

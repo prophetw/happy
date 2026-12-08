@@ -1079,12 +1079,13 @@ export class CodexAppServerClient {
     async readThread(opts: {
         threadId: string;
         includeTurns?: boolean;
+        timeoutMs?: number;
     }): Promise<ReadConversationResponse> {
         const params: ReadConversationParams = {
             threadId: opts.threadId,
             includeTurns: opts.includeTurns ?? true,
         };
-        return await this.request('thread/read', params) as ReadConversationResponse;
+        return await this.request('thread/read', params, opts.timeoutMs) as ReadConversationResponse;
     }
 
     async readSleepReadyThread(threadId: string, checkProcesses?: () => Promise<ProcessProbe>): Promise<Thread | null> {

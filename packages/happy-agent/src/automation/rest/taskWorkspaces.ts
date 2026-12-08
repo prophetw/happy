@@ -248,8 +248,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                 baseCommit = candidate.commit;
             } else if (execution.mode === 'worktree' || execution.source === 'baseline') baseCommit = await gitAsync(input.root,['rev-parse','--verify','HEAD^{commit}']);
         }
-        workspace = queue.transaction(s=>{
-            if (s.tasks.some(t=>t.id===id)||s.cancellations.some(c=>c.grantID===input.grantID&&c.requestID===input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT',409);
+        workspace = queue.transaction((s, cold)=>{
+            if (s.tasks.some(t=>t.id===id)||cold?.task(id)||s.cancellations.some(c=>c.grantID===input.grantID&&c.requestID===input.requestID)
+                ||cold?.cancellation(input.grantID,input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT',409);
             const prior=s.workspaces.find(w=>w.id===id);
             if(prior){if(prior.fingerprint!==fingerprint)throw new ApiError('REQUEST_ID_CONFLICT',409);return prior;}
             const port=20000+s.workspaces.length;if(port>60000)throw new ApiError('TASK_PORT_RANGE_EXHAUSTED');
@@ -258,7 +259,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             if (execution.mode === 'worktree' || candidate?.kind === 'test') cwd = join(queue.directory, 'worktrees', id);
             if (candidate?.kind === 'commit' || restrictedExecution(execution.mode)) cwd = temporaryDirectory;
             if (candidate?.kind === 'checkout') {
-                const source = s.tasks.find(t => t.grantID === input.grantID && t.requestID === candidate.requestID && t.state === 'completed');
+                const candidateTask = s.tasks.find(t => t.grantID === input.grantID && t.requestID === candidate.requestID && t.state === 'completed')
+                    ?? cold?.taskByRequest(input.grantID, candidate.requestID);
+                const source = candidateTask?.state === 'completed' ? candidateTask : undefined;
                 const w = s.workspaces.find(w => w.id === source?.workspaceID);
                 if (!w || w.projectID !== input.projectID || w.root !== input.root || w.repository !== repository || w.retirement || w.execution.mode === 'read-only')
                     throw new ApiError('CANDIDATE_UNAVAILABLE', 409);

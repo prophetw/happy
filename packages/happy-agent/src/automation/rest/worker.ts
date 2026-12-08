@@ -695,7 +695,7 @@ export class ScopedWorker {
         if (!internal && job.command.version === 1 && job.command.method === 'requests.get'
             && typeof job.command.requestID === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(job.command.requestID)
             && Object.keys(job.command).every(key => ['version', 'method', 'requestID'].includes(key))) {
-            const task = this.queue.tasks().find(t => t.grantID === live.id && t.requestID === job.command.requestID);
+            const task = this.queue.taskByRequest(live.id, job.command.requestID);
             if (task) {
                 if (task.state==='completed' && !task.reportDigest && task.turnID && task.seq && live.methods.includes('sessions.result')) {
                     const w=this.queue.workspaces(live.id).find(w=>w.id===task.workspaceID);
@@ -987,7 +987,7 @@ export class ScopedWorker {
                 return reply({requestID:command.requestID,taskID:command.requestID,state:'pending',
                     queueReason:preparing.preparationError ?? (interrupted?'preparation_interrupted':'preparing_worktree'),safeToRetrySameRequestID:false});
             }
-            const task = this.queue.tasks().find(t => t.grantID === live.id && t.requestID === command.requestID);
+            const task = this.queue.taskByRequest(live.id, String(command.requestID));
             if (task) { await check(true); return reply(this.queue.receipt(task, this.checking())); }
             const cancellation = this.queue.cancellation(live.id, String(command.requestID));
             if (cancellation) { await check(true); if (!cancellation.targeted && journal.get(String(command.requestID))) return readCore(command); const { targeted: _targeted, ...data } = cancellation; return reply(data); }
@@ -1002,13 +1002,13 @@ export class ScopedWorker {
             if (!allowed.ok) return allowed;
             await check(true);
             const previous = journal.get(command.requestID);
-            if (previous && !this.queue.tasks().some(t => t.grantID === live.id && t.requestID === command.requestID)) {
+            const accepted = this.queue.taskByRequest(live.id, command.requestID);
+            if (previous && !accepted) {
                 const fingerprint = hash(JSON.stringify({ method: 'sessions.send', sessionID: command.sessionID, text: command.text }));
                 if (previous.method !== 'sessions.send' || previous.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
                 return readCore({ version: 1, method: 'requests.get', requestID: command.requestID });
             }
             const w = workspaces.find(w => w.sessionID === command.sessionID);
-            const accepted = this.queue.tasks().find(t=>t.grantID===live.id && t.requestID===command.requestID);
             // A new turn on an authorized pre-queue session is ordinary project work.
             // Importing its already-live old turn still retains global exclusion in tick().
             const session = !w && !accepted ? await this.localSession(String(command.sessionID)) : undefined;

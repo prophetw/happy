@@ -1,9 +1,10 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { fsyncSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { fsyncSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { hash } from '../journal';
+import { MetadataStore } from './store';
 import { TaskQueue } from './taskQueue';
 import { TaskScheduler } from './taskScheduler';
 
@@ -157,4 +158,22 @@ it('refreshes scheduler presence without rewriting the ledger on every tick', ()
     now -= 30_000;
     peer.noteScheduler('worker');
     expect(f.queue.transaction(state => state.schedulers.worker.lastSeen, true)).toBe(now);
+});
+
+it('cleans orphaned queue .tmp files on exclusive open and prunes stale MetadataStore .tmp files', () => {
+    const f = fixture();
+    const orphanQueueTmp = `${f.file}.11111111-1111-4111-8111-111111111111.tmp`;
+    const otherTmp = join(f.directory, `${hash('other')}.json.22222222-2222-4222-8222-222222222222.tmp`);
+    writeFileSync(orphanQueueTmp, '{"aborted":true}');
+    writeFileSync(otherTmp, '{"stale":true}');
+    utimesSync(otherTmp, 1, 1);
+
+    const reopened = new TaskQueue(f.directory);
+    expect(reopened.tasks()).toEqual([]);
+    expect(readdirSync(f.directory).filter(name => name.endsWith('.tmp'))).toEqual([
+        `${hash('other')}.json.22222222-2222-4222-8222-222222222222.tmp`,
+    ]);
+
+    new MetadataStore(f.directory).pruneExpired(Date.now());
+    expect(readdirSync(f.directory).filter(name => name.endsWith('.tmp'))).toEqual([]);
 });

@@ -517,7 +517,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         let extraEnv: Record<string, string> = {
           ...authEnv,
           ...sanitizeSessionEnvironment(taskEnvironment),
-          ...managedWorkspaceCacheEnvironment(directory,taskEnvironment.HAPPY_TASK_ID),
+          ...managedWorkspaceCacheEnvironment(directory, taskEnvironment.HAPPY_TASK_ID, taskEnvironment.TMPDIR),
           ...(taskEnvironment.HAPPY_TASK_RESTRICTION ? { HAPPY_TASK_RESTRICTION: taskEnvironment.HAPPY_TASK_RESTRICTION } : {}),
           ...(automationCreate && !options.token && taskEnvironment.HAPPY_CODEX_TASK_SLEEP === '1'
             ? agent === 'codex' ? { HAPPY_CODEX_TASK_SLEEP: '1' } : { HAPPY_TASK_IDLE_SLEEP: '1' } : {}),
@@ -1431,7 +1431,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
               ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
               ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
-                HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id) }),
+                HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id, workspace.temporaryDirectory) }),
               ...(taskID && { HAPPY_TASK_ID: taskID }),
               ...(restriction && { HAPPY_TASK_RESTRICTION: restriction }),
               ...(metadata.happyTask && {

@@ -78,9 +78,12 @@ export function dueReclaimProjects(directory: string, now: number) {
 
 /** Don't generate known rebuildable Node/tsx caches in the task artifact
  * directory. The directory may also contain user files and is never purged. */
-export function managedWorkspaceCacheEnvironment(cwd: string, workspaceID: string | undefined): Record<string,string> {
-    if (!workspaceID || !digest.safeParse(workspaceID).success
-        || cwd !== join(dirname(dirname(cwd)),'worktrees',workspaceID)) return {};
+export function managedWorkspaceCacheEnvironment(cwd: string, workspaceID: string | undefined, temporaryDirectory?: string): Record<string,string> {
+    if (!workspaceID || !digest.safeParse(workspaceID).success) return {};
+    if (temporaryDirectory && temporaryDirectory === join(dirname(dirname(temporaryDirectory)), 'temporary', workspaceID)) {
+        return { NODE_DISABLE_COMPILE_CACHE: '1', TSX_DISABLE_CACHE: '1' };
+    }
+    if (cwd !== join(dirname(dirname(cwd)),'worktrees',workspaceID)) return {};
     const saved = record.safeParse(reclaimRecords(dirname(dirname(cwd)))?.get(workspaceID));
     return saved.success && saved.data.workspaceID === workspaceID
         ? {NODE_DISABLE_COMPILE_CACHE:'1',TSX_DISABLE_CACHE:'1'} : {};

@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { signedHeaders, canonicalBody } from './auth';
@@ -665,4 +665,57 @@ it.each(['revoked', 'changed-content', 'missing-proof', 'wrong-remote-id', 'wron
         await Promise.all([create(r,grant),create(r,grant),create(r,grant)]);
     }
     expect(r.spawnCount).toBe(scenario === 'concurrent' ? 1 : 0);
+});
+
+it('shards intent:* records out of root state dir, migrates legacy files, and caches created session targets', async () => {
+    const r = await setup(), grant = await r.connect();
+    await r.startWorker();
+
+    const created = await create(r, grant, 'shard-create-1');
+    expect(created).toMatchObject({ ok: true, data: { state: 'confirmed' } });
+    const sessionID = created.data.sessionID;
+
+    const stateDir = join(r.dir, 'gateway', 'state');
+    const intentsDir = join(r.dir, 'gateway', 'intents');
+    const intentFileName = `${hash(`intent:${grant}:shard-create-1`)}.json`;
+    expect(existsSync(join(intentsDir, intentFileName))).toBe(true);
+    expect(existsSync(join(stateDir, intentFileName))).toBe(false);
+
+    // Verify store.list('connection:') and /readyz work even if intentsDir holds corrupt JSON,
+    // proving connection scans never read intents/.
+    const corruptIntent = join(intentsDir, `${'0'.repeat(64)}.json`);
+    writeFileSync(corruptIntent, '{broken-json', { mode: 0o600 });
+    expect((await r.gateway.app.inject({ method: 'GET', url: '/readyz' })).statusCode).toBe(200);
+    expect(r.gateway.store.list('connection:').length).toBeGreaterThanOrEqual(1);
+
+    // Clean up corrupt fixture file and verify repeated target() lookups use createdSessions cache.
+    const { unlinkSync } = await import('node:fs');
+    unlinkSync(corruptIntent);
+    const listSpy = vi.spyOn(r.gateway.store, 'list');
+    expect((await r.client.request('GET', `/sessions/${sessionID}/status`, undefined, grant)).ok).toBe(true);
+    expect((await r.client.request('GET', `/sessions/${sessionID}/status`, undefined, grant)).ok).toBe(true);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Simulate a legacy pre-upgrade intent file stored directly in stateDir and verify restart migrates it cleanly.
+    const legacyKey = `intent:${grant}:legacy-create`;
+    const legacyFileName = `${hash(legacyKey)}.json`;
+    const legacySession = `sess-legacy-migrated`;
+    writeFileSync(join(stateDir, legacyFileName), JSON.stringify({
+        key: legacyKey,
+        value: {
+            requestID: 'legacy-create',
+            method: 'tasks.create',
+            grantID: grant,
+            fingerprint: 'claim-v1:' + 'a'.repeat(64),
+            projectID: 'projectA',
+            sessionID: legacySession,
+            state: 'confirmed',
+            claimID: 'legacy-claim',
+        },
+    }), { mode: 0o600 });
+
+    await r.restartGateway();
+    expect(existsSync(join(stateDir, legacyFileName))).toBe(false);
+    expect(existsSync(join(intentsDir, legacyFileName))).toBe(true);
+    expect(r.gateway.store.get(legacyKey)).toMatchObject({ sessionID: legacySession });
 });

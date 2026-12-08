@@ -65,8 +65,24 @@ const cancellationSchema = z.object({ requestID: identifier, grantID: identifier
 const legacyStateSchema = z.object({ version: z.literal(1), maxConcurrency: z.number().int().min(1).max(4), nextOrder: z.number().int().nonnegative(),
     schedulers: z.record(z.string(),z.object({lastSeen:z.number().nonnegative()}).strict()), workspaces: z.array(workspaceSchema).max(40001), tasks: z.array(taskSchema).max(1000), cancellations: z.array(cancellationSchema).max(5000) }).strict();
 const activeTaskLimit = 1000;
+const defaultHotTerminalLimit = 128;
+const defaultHotCancellationLimit = 128;
+const defaultHotPayloadTargetBytes = 2 * 1024 * 1024;
 const schedulerRefreshMs = 5_000;
 const schedulerPresenceMs = 10_000;
+const coldTaskShardCount = 64;
+const coldCancelShardCount = 16;
+const coldTaskShardKey = (id: string) => `task-shard:${Number.parseInt(id.slice(0, 2), 16) & (coldTaskShardCount - 1)}`;
+const coldCancelShardKey = (keyID: string) => `cancel-shard:${Number.parseInt(keyID.slice(0, 2), 16) & (coldCancelShardCount - 1)}`;
+const coldTaskShardSchema = z.array(taskSchema);
+const coldCancelShardSchema = z.array(cancellationSchema);
+export type ColdQueueLookup = {
+    task: (id: string) => QueueTask | null;
+    taskByRequest: (grantID: string, requestID: string) => QueueTask | null;
+    cancellation: (grantID: string, requestID: string) => Cancellation | null;
+    listTasks: () => QueueTask[];
+    saveTask: (task: QueueTask) => void;
+};
 const stateSchema = legacyStateSchema.omit({version:true,maxConcurrency:true}).extend({
     version: z.literal(2), policy: concurrencyPolicySchema, tasks: z.array(taskSchema),
 }).strict();
@@ -92,6 +108,12 @@ function openQueuePayload(stored: unknown, key: Buffer) {
     finally { clear.fill(0); }
     try { return { json, value: JSON.parse(json) as unknown }; }
     catch { throw new QueueLedgerError('json'); }
+}
+
+function sealQueuePayload(json: string, key: Buffer) {
+    const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
+    const payload = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
+    return { sealed: Buffer.concat([iv, cipher.getAuthTag(), payload]).toString('base64') };
 }
 
 function validateQueueState(state: unknown): asserts state is State {
@@ -147,16 +169,200 @@ function reviewBlockers(s: State, task: QueueTask) {
 export class TaskQueue {
     private store: MetadataStore;
     private verifiedCache?: { signature: string; state: State; canonicalJson: string };
+    private cleanedOrphanTmp = false;
     readonly policy: ConcurrencyPolicy;
     /** Compatibility for explicit old callers; absent machine limit has no artificial ceiling. */
     get maxConcurrency() { return this.policy.machineConcurrency ?? Infinity; }
     constructor(readonly directory: string, policy: Partial<ConcurrencyPolicy> | number = {},
-        readonly access: { machineID?: string; readOnly?: boolean; upgradeImplicitProjectDefault?: boolean } = {}) {
+        readonly access: { machineID?: string; readOnly?: boolean; upgradeImplicitProjectDefault?: boolean;
+            hotTerminalLimit?: number; hotCancellationLimit?: number; hotPayloadTargetBytes?: number } = {}) {
         this.policy = normalizeConcurrency(policy);
         this.store = new MetadataStore(directory, 64 * 1024 * 1024, !access.readOnly);
         if (!access.readOnly) this.transaction(() => undefined);
     }
-    transaction<T>(fn: (s: State) => T, readOnly = false): T {
+    private archiveStore(create = false) {
+        const archiveDirectory = join(this.directory, 'queue-archive');
+        if (!create && !lstatSync(archiveDirectory, { throwIfNoEntry: false })) return null;
+        return new MetadataStore(archiveDirectory, 64 * 1024 * 1024, create);
+    }
+    private readColdTask(id: string, key: Buffer): QueueTask | null {
+        const archive = this.archiveStore(false);
+        if (!archive) return null;
+        const shardKey = coldTaskShardKey(id);
+        const shard = this.readColdTaskShard(archive.get(shardKey), shardKey, key).find(t => t.id === id);
+        if (shard) return shard;
+        const stored = archive.get(`task:${id}`);
+        return stored ? this.decodeColdTask(stored, key, id) : null;
+    }
+    private validateColdTask(t: QueueTask, expectedId?: string, expectedShardKey?: string): QueueTask {
+        if (expectedId !== undefined && t.id !== expectedId
+            || expectedShardKey !== undefined && coldTaskShardKey(t.id) !== expectedShardKey
+            || t.id !== hash(`${t.grantID}\n${t.requestID}`)
+            || t.fingerprint !== taskFingerprint(t))
+            throw new QueueLedgerError('identity');
+        return t;
+    }
+    private decodeColdTask(stored: unknown, key: Buffer, expectedId?: string): QueueTask {
+        const { value } = openQueuePayload(stored, key);
+        const parsed = taskSchema.safeParse(value);
+        if (!parsed.success) throw new QueueLedgerError('schema');
+        return this.validateColdTask(parsed.data, expectedId);
+    }
+    private readColdTaskShard(stored: unknown, shardKey: string, key: Buffer): QueueTask[] {
+        if (!stored) return [];
+        const { value } = openQueuePayload(stored, key);
+        const parsed = coldTaskShardSchema.safeParse(value);
+        if (!parsed.success) throw new QueueLedgerError('schema');
+        return parsed.data.map(t => this.validateColdTask(t, undefined, shardKey));
+    }
+    private readColdCancelShard(stored: unknown, shardKey: string, key: Buffer): Cancellation[] {
+        if (!stored) return [];
+        const { value } = openQueuePayload(stored, key);
+        const parsed = coldCancelShardSchema.safeParse(value);
+        if (!parsed.success) throw new QueueLedgerError('schema');
+        for (const c of parsed.data) {
+            if (coldCancelShardKey(hash(`${c.grantID}\n${c.requestID}`)) !== shardKey)
+                throw new QueueLedgerError('identity');
+        }
+        return parsed.data;
+    }
+    private readColdCancellation(grantID: string, requestID: string, key: Buffer): Cancellation | null {
+        const archive = this.archiveStore(false);
+        if (!archive) return null;
+        const keyID = hash(`${grantID}\n${requestID}`);
+        const shardKey = coldCancelShardKey(keyID);
+        const inShard = this.readColdCancelShard(archive.get(shardKey), shardKey, key)
+            .find(c => c.grantID === grantID && c.requestID === requestID);
+        if (inShard) return inShard;
+        const stored = archive.get(`cancel:${keyID}`);
+        if (!stored) return null;
+        const { value } = openQueuePayload(stored, key);
+        const parsed = cancellationSchema.safeParse(value);
+        if (!parsed.success) throw new QueueLedgerError('schema');
+        const cancellation = parsed.data;
+        if (cancellation.grantID !== grantID || cancellation.requestID !== requestID)
+            throw new QueueLedgerError('identity');
+        return cancellation;
+    }
+    private listColdTasks(key: Buffer): QueueTask[] {
+        const archive = this.archiveStore(false);
+        if (!archive) return [];
+        const out = new Map<string, QueueTask>();
+        for (const stored of archive.list<unknown>('task:')) {
+            const task = this.decodeColdTask(stored, key);
+            out.set(task.id, task);
+        }
+        for (let i = 0; i < coldTaskShardCount; i++) {
+            const shardKey = `task-shard:${i}`;
+            const stored = archive.get(shardKey);
+            if (!stored) continue;
+            for (const task of this.readColdTaskShard(stored, shardKey, key)) {
+                out.set(task.id, task);
+            }
+        }
+        return [...out.values()];
+    }
+    private saveColdTasks(tasksToSave: readonly QueueTask[], key: Buffer) {
+        if (!tasksToSave.length) return;
+        const archive = this.archiveStore(true)!;
+        const grouped = new Map<string, QueueTask[]>();
+        for (const t of tasksToSave) {
+            const shardKey = coldTaskShardKey(t.id);
+            let list = grouped.get(shardKey);
+            if (!list) { list = []; grouped.set(shardKey, list); }
+            list.push(taskSchema.parse(this.validateColdTask(t, undefined, shardKey)));
+        }
+        for (const [shardKey, additions] of grouped) {
+            const existing = this.readColdTaskShard(archive.get(shardKey), shardKey, key);
+            const merged = new Map<string, QueueTask>();
+            for (const item of existing) merged.set(item.id, item);
+            for (const item of additions) merged.set(item.id, item);
+            const payload = coldTaskShardSchema.parse([...merged.values()]);
+            const expectedJSON = JSON.stringify(payload);
+            archive.set(shardKey, sealQueuePayload(expectedJSON, key), staged => {
+                const { json } = openQueuePayload(staged, key);
+                if (json !== expectedJSON) throw new QueueLedgerError('content');
+            });
+        }
+    }
+    private saveColdCancellations(cancelsToSave: readonly Cancellation[], key: Buffer) {
+        if (!cancelsToSave.length) return;
+        const archive = this.archiveStore(true)!;
+        const grouped = new Map<string, Cancellation[]>();
+        for (const c of cancelsToSave) {
+            const keyID = hash(`${c.grantID}\n${c.requestID}`);
+            const shardKey = coldCancelShardKey(keyID);
+            let list = grouped.get(shardKey);
+            if (!list) { list = []; grouped.set(shardKey, list); }
+            list.push(cancellationSchema.parse(c));
+        }
+        for (const [shardKey, additions] of grouped) {
+            const existing = this.readColdCancelShard(archive.get(shardKey), shardKey, key);
+            const merged = new Map<string, Cancellation>();
+            for (const item of existing) merged.set(`${item.grantID}\0${item.requestID}`, item);
+            for (const item of additions) merged.set(`${item.grantID}\0${item.requestID}`, item);
+            const payload = coldCancelShardSchema.parse([...merged.values()]);
+            const expectedJSON = JSON.stringify(payload);
+            archive.set(shardKey, sealQueuePayload(expectedJSON, key), staged => {
+                const { json } = openQueuePayload(staged, key);
+                if (json !== expectedJSON) throw new QueueLedgerError('content');
+            });
+        }
+    }
+    private saveColdTask(t: QueueTask, key: Buffer) {
+        this.saveColdTasks([t], key);
+    }
+    private offloadSettled(state: State, key: Buffer, byteOverflow: boolean) {
+        const hotTaskCap = this.access.hotTerminalLimit ?? defaultHotTerminalLimit;
+        const hotCancelCap = this.access.hotCancellationLimit ?? defaultHotCancellationLimit;
+        const keepTasks = byteOverflow ? Math.min(16, hotTaskCap) : hotTaskCap;
+        const keepCancels = byteOverflow ? Math.min(16, hotCancelCap) : hotCancelCap;
+
+        const workspacesById = new Map(state.workspaces.map(w => [w.id, w]));
+        const nonTerminalIds = new Set(state.tasks.filter(t => !terminalTask(t)).map(t => t.id));
+        const activeCancelTaskIds = new Set<string>();
+        for (const c of state.cancellations) {
+            if (c.taskIDs.some(id => nonTerminalIds.has(id))) {
+                for (const id of c.taskIDs) activeCancelTaskIds.add(id);
+            }
+        }
+        // Keep the latest terminal task on each active session so sleep idle checks never hit a miss.
+        const latestActiveSessionTask = new Map<string, { order: number; id: string }>();
+        for (const t of state.tasks) {
+            if (!terminalTask(t)) continue;
+            const w = t.workspaceID ? workspacesById.get(t.workspaceID) : undefined;
+            if (!w || w.retirement) continue;
+            const prev = latestActiveSessionTask.get(t.sessionID);
+            if (!prev || t.order > prev.order) latestActiveSessionTask.set(t.sessionID, { order: t.order, id: t.id });
+        }
+        const pinnedSessionTaskIds = new Set([...latestActiveSessionTask.values()].map(v => v.id));
+
+        const eligibleTasks = state.tasks.filter(t => {
+            if (!terminalTask(t) || holdsReviewCheckout(t) || activeCancelTaskIds.has(t.id) || pinnedSessionTaskIds.has(t.id)) return false;
+            const w = t.workspaceID ? workspacesById.get(t.workspaceID) : undefined;
+            if (w?.execution.mode === 'worktree' && w.retirement?.phase !== 'retired') return false;
+            if (w?.execution.candidate?.kind === 'test') return false;
+            return true;
+        }).sort((a, b) => a.order - b.order);
+        const offloadTasks = eligibleTasks.slice(0, Math.max(0, eligibleTasks.length - keepTasks));
+
+        const eligibleCancels = state.cancellations.filter(c => {
+            if (c.taskIDs.some(id => nonTerminalIds.has(id) || activeCancelTaskIds.has(id))) return false;
+            if (!c.sendRequestID && state.workspaces.some(w => w.grantID === c.grantID && w.sessionID === c.sessionID && !w.retirement)) return false;
+            return true;
+        });
+        const offloadCancels = eligibleCancels.slice(0, Math.max(0, eligibleCancels.length - keepCancels));
+        if (!offloadTasks.length && !offloadCancels.length) return false;
+
+        this.saveColdTasks(offloadTasks, key);
+        this.saveColdCancellations(offloadCancels, key);
+        const offloadedTaskIds = new Set(offloadTasks.map(t => t.id));
+        const offloadedCancelKeys = new Set(offloadCancels.map(c => `${c.grantID}\0${c.requestID}`));
+        state.tasks = state.tasks.filter(t => !offloadedTaskIds.has(t.id));
+        state.cancellations = state.cancellations.filter(c => !offloadedCancelKeys.has(`${c.grantID}\0${c.requestID}`));
+        return true;
+    }
+    transaction<T>(fn: (s: State, cold?: ColdQueueLookup) => T, readOnly = false): T {
         if(this.access.readOnly&&!readOnly)throw new ApiError('QUEUE_READ_ONLY',503);
         readOnly ||= Boolean(this.access.readOnly);
         privateDirectory(this.directory);
@@ -239,21 +445,50 @@ export class TaskQueue {
                     throw err;
                 }
             }
-            const result = fn(state);
+            if (!readOnly && stored && !this.cleanedOrphanTmp) {
+                // Holding the exclusive kernel flock guarantees no concurrent writer owns a staged queue temp file.
+                this.store.pruneStaleTmp(Date.now(), 0, 'queue');
+                this.cleanedOrphanTmp = true;
+            }
+            const coldTasks = new Map<string, QueueTask | null>();
+            const coldCancels = new Map<string, Cancellation | null>();
+            const cold: ColdQueueLookup = {
+                task: id => {
+                    if (!coldTasks.has(id)) coldTasks.set(id, this.readColdTask(id, key));
+                    return coldTasks.get(id)!;
+                },
+                taskByRequest: (grantID, requestID) => cold.task(hash(`${grantID}\n${requestID}`)),
+                cancellation: (grantID, requestID) => {
+                    const cacheKey = `${grantID}\0${requestID}`;
+                    if (!coldCancels.has(cacheKey)) coldCancels.set(cacheKey, this.readColdCancellation(grantID, requestID, key));
+                    return coldCancels.get(cacheKey)!;
+                },
+                listTasks: () => this.listColdTasks(key),
+                saveTask: t => this.saveColdTask(t, key),
+            };
+            const result = fn(state, cold);
             if (!readOnly && (!saved || migrated || JSON.stringify(state) !== before)) {
                 this.verifiedCache = undefined;
                 // Migration and cancellation also write through this boundary. Never persist
                 // a ledger which the next process would reject, even when an enqueue is bypassed.
                 if (!stateSchema.safeParse(state).success) throw new ApiError('QUEUE_STATE_INVALID',503);
-                const persisted = encodeCandidates(encodeDispatch(state));
+                let persisted = encodeCandidates(encodeDispatch(state));
+                let payloadJSON = JSON.stringify(persisted);
+                const hotTerminalLimit = this.access.hotTerminalLimit ?? defaultHotTerminalLimit;
+                const hotCancellationLimit = this.access.hotCancellationLimit ?? defaultHotCancellationLimit;
+                const hotPayloadTargetBytes = this.access.hotPayloadTargetBytes ?? defaultHotPayloadTargetBytes;
+                const byteOverflow = Buffer.byteLength(payloadJSON) > hotPayloadTargetBytes;
+                if (state.tasks.filter(terminalTask).length > hotTerminalLimit || state.cancellations.length > hotCancellationLimit || byteOverflow) {
+                    if (this.offloadSettled(state, key, byteOverflow)) {
+                        persisted = encodeCandidates(encodeDispatch(state));
+                        payloadJSON = JSON.stringify(persisted);
+                    }
+                }
                 if (persisted.tasks.filter(t => !terminalTask(t)).length > activeTaskLimit || state.workspaces.length > 40001 || state.cancellations.length > 5000) throw new ApiError('QUEUE_CAPACITY_EXCEEDED',503);
-                const payloadJSON = JSON.stringify(persisted);
                 if (Buffer.byteLength(payloadJSON) > 40 * 1024 * 1024) throw new ApiError('QUEUE_CAPACITY_EXCEEDED',503);
-                const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
-                const payload = Buffer.concat([cipher.update(payloadJSON,'utf8'),cipher.final()]);
-                const sealed = Buffer.concat([iv, cipher.getAuthTag(), payload]).toString('base64');
+                const sealed = sealQueuePayload(payloadJSON, key);
                 try {
-                    this.store.set('queue', { sealed }, staged => {
+                    this.store.set('queue', sealed, staged => {
                         const { json, value } = openQueuePayload(staged, key);
                         validateQueueState(value);
                         decodeCandidates(value);
@@ -308,15 +543,37 @@ export class TaskQueue {
                 s.schedulers[workerID] = { lastSeen: now };
         });
     }
-    tasks() { return this.transaction(s => s.tasks,true); }
+    hotTasks() { return this.transaction(s => s.tasks, true); }
+    tasks() {
+        return this.transaction((s, cold) => {
+            const coldTasks = cold!.listTasks();
+            if (!coldTasks.length) return s.tasks;
+            const byId = new Map<string, QueueTask>();
+            for (const t of coldTasks) byId.set(t.id, t);
+            for (const t of s.tasks) byId.set(t.id, t);
+            return [...byId.values()].sort((a, b) => a.order - b.order);
+        }, true);
+    }
+    taskById(id: string) { return this.transaction((s, cold) => s.tasks.find(t => t.id === id) ?? cold!.task(id), true); }
+    taskByRequest(grantID: string, requestID: string) { return this.taskById(hash(`${grantID}\n${requestID}`)); }
     workspaces(grantID: string) { return this.transaction(s => s.workspaces.filter(w => w.grantID === grantID),true); }
     releaseCandidate(workspace: Workspace) {
         this.transaction(s => { const source = reviewSource(s, workspace); if (source) source.reviewReleased = true; });
     }
     update(id: string, fn: (t: QueueTask, tasks: readonly QueueTask[]) => void) {
         const wake = new Set<string>();
-        const updated = this.transaction(s => {
-            const t = s.tasks.find(t => t.id === id); if (!t) throw new ApiError('NOT_FOUND', 404);
+        const updated = this.transaction((s, cold) => {
+            const hot = s.tasks.find(t => t.id === id);
+            if (!hot) {
+                const archived = cold!.task(id);
+                if (!archived) throw new ApiError('NOT_FOUND', 404);
+                fn(archived, s.tasks);
+                if (archived.id !== id || archived.fingerprint !== taskFingerprint(archived))
+                    throw new QueueLedgerError('identity');
+                cold!.saveTask(archived);
+                return archived;
+            }
+            const t = hot;
             const wasTerminal = terminalTask(t);
             fn(t, s.tasks);
             if (!wasTerminal && terminalTask(t)) {
@@ -337,9 +594,10 @@ export class TaskQueue {
     }
     enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
-        return this.transaction(s => {
-            if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
-            const previous = s.tasks.find(t => t.id === id);
+        return this.transaction((s, cold) => {
+            if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)
+                || cold!.cancellation(input.grantID, input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            const previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
             if (previous) { if (previous.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409); return previous; }
             if (s.workspaces.find(w => w.id === input.workspaceID)?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
             if (input.workspaceID && reclaimRequestFenced(this.directory,input.workspaceID)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);
@@ -351,8 +609,8 @@ export class TaskQueue {
         });
     }
     adoptLegacy(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
-        return this.transaction(s => {
-            const id = hash(`${input.grantID}\n${input.requestID}`), previous = s.tasks.find(t => t.id === id);
+        return this.transaction((s, cold) => {
+            const id = hash(`${input.grantID}\n${input.requestID}`), previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
             if (previous) return previous;
             const task: QueueTask = { ...input, id, fingerprint: taskFingerprint(input), order: s.nextOrder++, state: 'running', dispatched: true, cursor: 0, createdAt: Date.now(), legacy: true };
             // legacy is part of the immutable identity.
@@ -405,21 +663,30 @@ export class TaskQueue {
         });
     }
     cancellation(grantID: string, requestID: string) {
-        return this.transaction(s => {
-            const c = s.cancellations.find(c => c.grantID === grantID && c.requestID === requestID);
+        return this.transaction((s, cold) => {
+            const c = s.cancellations.find(c => c.grantID === grantID && c.requestID === requestID) ?? cold!.cancellation(grantID, requestID);
             if (!c) return null;
             const active = s.tasks.filter(t => c.taskIDs.includes(t.id) && !terminalTask(t));
             return { requestID, sessionID: c.sessionID, targeted: !!c.sendRequestID, state: active.length || !c.sendRequestID ? 'cancel_requested' : 'cancelled', executionState: active.length || !c.sendRequestID ? 'canceling' : 'cancelled' };
-        });
+        }, true);
     }
     cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
         const wake = new Set<string>();
-        const cancelled = this.transaction(s => {
+        const cancelled = this.transaction((s, cold) => {
             if (queuedOnly && !requestID) throw new ApiError('INVALID_REQUEST', 400);
             const fingerprint = hash(canonicalBody({ sessionID, requestID, ...(queuedOnly ? { queuedOnly } : {}) }));
-            const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID);
-            if (prior && prior.fingerprint !== fingerprint || s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID) || s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) throw new ApiError('REQUEST_ID_CONFLICT', 409);
-            const tasks = prior ? s.tasks.filter(t => prior.taskIDs.includes(t.id)) : s.tasks.filter(t => t.grantID === grantID && t.sessionID === sessionID && (requestID ? t.requestID === requestID : !terminalTask(t)));
+            const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID) ?? cold!.cancellation(grantID, mutationID);
+            if (prior && prior.fingerprint !== fingerprint || s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID)
+                || cold!.task(hash(`${grantID}\n${mutationID}`)) || s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            const tasks = prior
+                ? prior.taskIDs.flatMap(id => { const found = s.tasks.find(t => t.id === id) ?? cold!.task(id); return found ? [found] : []; })
+                : requestID
+                    ? (() => {
+                        const found = s.tasks.find(t => t.grantID === grantID && t.sessionID === sessionID && t.requestID === requestID)
+                            ?? cold!.taskByRequest(grantID, requestID);
+                        return found && found.grantID === grantID && found.sessionID === sessionID && found.requestID === requestID ? [found] : [];
+                    })()
+                    : s.tasks.filter(t => t.grantID === grantID && t.sessionID === sessionID && !terminalTask(t));
             if (!tasks.length && (prior || requestID || !s.tasks.some(t => t.grantID === grantID && t.sessionID === sessionID))) return [];
             if (queuedOnly && prior) return tasks;
             // Check inside the dispatch ledger lock. A stale UI receipt cannot turn
@@ -449,12 +716,13 @@ export class TaskQueue {
     /** Record a session-level cancel for a workspace that has no queued/dispatched tasks yet (e.g. canceled before first send) and wake closeout. */
     markWorkspaceSessionCancelled(grantID: string, sessionID: string, mutationID: string) {
         const wake = new Set<string>();
-        this.transaction(s => {
+        this.transaction((s, cold) => {
             const matching = s.workspaces.filter(w => w.grantID === grantID && w.sessionID === sessionID && !w.retirement && w.execution.mode === 'worktree');
             if (!matching.length) return;
             const fingerprint = hash(canonicalBody({ sessionID }));
-            const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID);
-            if (!prior && !s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID) && !s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) {
+            const prior = s.cancellations.find(c => c.grantID === grantID && c.requestID === mutationID) ?? cold!.cancellation(grantID, mutationID);
+            if (!prior && !s.tasks.some(t => t.grantID === grantID && t.requestID === mutationID)
+                && !cold!.task(hash(`${grantID}\n${mutationID}`)) && !s.workspaces.some(w => w.id === hash(`${grantID}\n${mutationID}`))) {
                 s.cancellations.push({ requestID: mutationID, grantID, sessionID, fingerprint, taskIDs: [] });
             }
             for (const w of matching) wake.add(w.id);
@@ -530,8 +798,8 @@ export class TaskQueue {
         });
     }
     receipt(t: QueueTask, checking: readonly LegacyCheck[] = []) {
-        return this.transaction(s => {
-        t = s.tasks.find(current => current.id === t.id) ?? t;
+        return this.transaction((s, cold) => {
+        t = s.tasks.find(current => current.id === t.id) ?? cold!.task(t.id) ?? t;
         const workspace = s.workspaces.find(w => w.id === t.workspaceID);
         let reclaim;
         let releaseKind: 'merged'|'branch-retained'|'no-change'|'discarded'|'absent'|undefined;

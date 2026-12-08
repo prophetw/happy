@@ -61,11 +61,11 @@ export function createGateway(options: GatewayOptions) {
     const clientIDs = [...options.clients, ...(serviceConfig?.clients ?? [])].map(c => c.id);
     if (new Set(clientIDs).size !== clientIDs.length || new Set(options.workers.map(w => w.id)).size !== options.workers.length) throw new ApiError('DUPLICATE_REGISTRATION');
     const now = options.now ?? Date.now, offerRetryMs = Math.max(0, options.offerRetryMs ?? 2000), offerRecoveryMs = 120000;
-    const store = new MetadataStore(`${options.directory}/state`), proofs = new MetadataStore(`${options.directory}/proofs`);
+    const store = new MetadataStore(`${options.directory}/state`, undefined, true, { 'intent:': `${options.directory}/intents` }), proofs = new MetadataStore(`${options.directory}/proofs`);
     const unlock = lockGateway(options.directory);
     const grants = new Grants(store, options.workers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
     const serviceTokens = serviceConfig ? new ServiceTokens(store, grants, serviceConfig.clients, now) : undefined;
-    try { serviceTokens?.validateStore(); grants.reconcileRegistrations(); } catch (error) { unlock(); throw error; }
+    try { store.migrateKeyDirectories(); serviceTokens?.validateStore(); grants.reconcileRegistrations(); } catch (error) { unlock(); throw error; }
     const app = Fastify({ logger: false, bodyLimit: 256 * 1024, requestTimeout: 10000 });
     const jobs = new Map<string, PendingJob>(), lastSeen = new Map<string, number>(), projectScopeWorkers = new Set<string>(), directoryScopeWorkers = new Set<string>();
     function workerOnline(id: string) {
@@ -151,9 +151,27 @@ export function createGateway(options: GatewayOptions) {
         const c = activeConnection(req);
         grants.checkMethod(c, method); return c;
     }
+    const createdSessions = new Map<string, Set<string>>();
+    const rememberCreatedSession = (grantID: string, sessionID: string) => {
+        let known = createdSessions.get(grantID);
+        if (!known) {
+            known = new Set<string>();
+            createdSessions.set(grantID, known);
+        }
+        known.add(sessionID);
+    };
     const intentKey = (c: Connection, requestID: string) => `intent:${c.id}:${requestID}`;
     function target(c: Connection, sessionID: string) {
-        if (!c.sessionIDs.includes(sessionID) && !store.list<Intent>(`intent:${c.id}:`).some(i => i.method === 'tasks.create' && i.sessionID === sessionID)) throw new ApiError('SCOPE_DENIED', 403);
+        if (c.sessionIDs.includes(sessionID)) return;
+        let known = createdSessions.get(c.id);
+        if (!known) {
+            known = new Set<string>();
+            for (const item of store.list<Intent>(`intent:${c.id}:`)) {
+                if (item.method === 'tasks.create' && item.sessionID) known.add(item.sessionID);
+            }
+            createdSessions.set(c.id, known);
+        }
+        if (!known.has(sessionID)) throw new ApiError('SCOPE_DENIED', 403);
     }
     const pendingReceipt = (intent: Intent) => ({ requestID: intent.requestID, sessionID: intent.sessionID,
         state: 'pending', safeToRetrySameRequestID: true,
@@ -272,7 +290,10 @@ export function createGateway(options: GatewayOptions) {
                 return ok(pendingReceipt(record));
             }
             if (record && intent && record.claimID === intent.claimID) {
-                if (typeof result.data.sessionID === 'string') record.sessionID = identifier.parse(result.data.sessionID);
+                if (typeof result.data.sessionID === 'string') {
+                    record.sessionID = identifier.parse(result.data.sessionID);
+                    if (record.method === 'tasks.create') rememberCreatedSession(c.id, record.sessionID);
+                }
                 record.state = typeof result.data.state === 'string' ? result.data.state : 'unknown';
                 store.set(intentKey(c, record.requestID), record);
             }
@@ -578,6 +599,6 @@ export function createGateway(options: GatewayOptions) {
         }
         clearTimeout(job.timer); jobs.delete(job.id); job.resolve(result); return ok({ accepted: true });
     });
-    app.addHook('onClose', async () => { for (const job of jobs.values()) { clearTimeout(job.timer); job.resolve(failure('UNAVAILABLE_OR_UNKNOWN')); } jobs.clear(); directories.close(); directoryScopeWorkers.clear(); lastSeen.clear(); projectScopeWorkers.clear(); unlock(); });
+    app.addHook('onClose', async () => { for (const job of jobs.values()) { clearTimeout(job.timer); job.resolve(failure('UNAVAILABLE_OR_UNKNOWN')); } jobs.clear(); createdSessions.clear(); directories.close(); directoryScopeWorkers.clear(); lastSeen.clear(); projectScopeWorkers.clear(); unlock(); });
     return { app, grants, store, authenticateService };
 }

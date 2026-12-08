@@ -32,7 +32,7 @@ export class TaskScheduler {
         this.work.set(task.id, work);
         return work;
     }
-    reconcile(tasks = this.queue.tasks(), schedulers?: Record<string, { lastSeen: number }>) {
+    reconcile(tasks = this.queue.hotTasks(), schedulers?: Record<string, { lastSeen: number }>) {
         if (this.workerID) {
             const now = Date.now();
             const previous = schedulers?.[this.workerID]?.lastSeen;

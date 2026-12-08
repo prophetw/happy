@@ -7,7 +7,7 @@ import { readPrivate, loadHostedState, HostedDotConfig, type HostedState } from 
 import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdOutputCount } from './hostedDotStorage';
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
-    attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
+    attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), readThread: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
     downloadAttachment: vi.fn(),
     interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[],
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
@@ -18,7 +18,7 @@ vi.mock('./codexAppServerClient', async importOriginal => ({ CodexRpcError: (awa
     connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
     setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
     startThread = h.start; injectItems = h.inject;
-    resumeThread = h.resume; readThread = async () => ({ thread: { id: 'native-thread', turns: h.history } });
+    resumeThread = h.resume; readThread = h.readThread;
     reconnectAndResumeThread = h.reconnect;
     sendTurnAndWait = h.send; steerTurn = h.steer;
     interruptTurn = h.interrupt;
@@ -107,7 +107,7 @@ const emit = (method: string, params: any) => {
     if (method === 'turn/completed') h.event({ type: 'task_complete', thread_id: 'native-thread', turn_id: params.turn.id, status: params.turn.status });
     });
 };
-beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.downloadAttachment.mockReset().mockResolvedValue(null); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
+beforeEach(() => { vi.clearAllMocks(); h.rows = []; h.history = []; h.sent = []; h.flush.mockReset().mockResolvedValue(undefined); h.downloadAttachment.mockReset().mockResolvedValue(null); h.start.mockResolvedValue({ threadId: 'native-thread', model: 'test' }); h.resume.mockResolvedValue({ threadId: 'native-thread' }); h.readThread.mockReset().mockImplementation(async () => ({ thread: { id: 'native-thread', turns: h.history } })); h.reconnect.mockResolvedValue(true); h.inject.mockReset().mockResolvedValue({}); });
 beforeEach(() => {
     h.clients = [];
     h.metadata.mockReset().mockResolvedValue(undefined);
@@ -1413,4 +1413,94 @@ it('retries transient attachment download failures without dropping the queued m
         expect(h.downloadAttachment).toHaveBeenCalledTimes(2);
         expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
+});
+
+it('handles includeTurns thread/read timeout during startup recovery by probing liveness instead of crash-looping', async () => {
+    h.readThread.mockImplementation(async (opts?: { includeTurns?: boolean; timeoutMs?: number }) => {
+        if (opts?.includeTurns === false) {
+            return { thread: { id: 'native-thread', status: { type: 'idle' } } };
+        }
+        throw new Error(`thread/read timed out after ${opts?.timeoutMs ?? 30000}ms (id=1)`);
+    });
+    const f = fixture(false, false, state => {
+        state.threadId = 'native-thread';
+        state.inputs = [{ epoch: 0, seq: 1, id: 'in-1', text: 'long-rollout-msg', delivery: 'queue', status: 'accepted', turnId: 'turn-1', beforeTurns: [] }];
+    });
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('blocked'));
+        expect(f.state().error).toBe('hosted_input_unconfirmed');
+        expect(f.state().inputs[0]?.status).toBe('unknown');
+        expect(h.readThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', timeoutMs: 120_000 }));
+        expect(h.readThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', includeTurns: false, timeoutMs: 15_000 }));
+        expect(h.metadata).toHaveBeenCalled();
+    } finally { await f.stop(); }
+});
+
+it('rotates bloated native thread seamlessly while preserving Relay session, memory policy, and cleaning retired rollout', async () => {
+    const prevBytes = process.env.HAPPY_HOSTED_THREAD_ROTATE_BYTES;
+    const prevTurns = process.env.HAPPY_HOSTED_THREAD_ROTATE_TURNS;
+    process.env.HAPPY_HOSTED_THREAD_ROTATE_BYTES = '1024';
+    process.env.HAPPY_HOSTED_THREAD_ROTATE_TURNS = '100';
+    try {
+        let currentThreadId = 'old-bloated-thread';
+        h.start.mockImplementation(async () => {
+            currentThreadId = 'rotated-thread-2';
+            return { threadId: currentThreadId, model: 'test' };
+        });
+        h.readThread.mockImplementation(async () => ({
+            thread: {
+                id: 'old-bloated-thread',
+                turns: [
+                    {
+                        id: 'turn-c',
+                        status: 'completed',
+                        items: [{ type: 'contextCompaction', id: 'cmp-1', summary: 'Compacted summary: PR #42 ready.' }],
+                    },
+                    {
+                        id: 'turn-1',
+                        status: 'completed',
+                        items: [
+                            { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: '继续查看构建日志' }] },
+                            { type: 'agentMessage', id: 'a1', text: '构建日志已通过。' },
+                        ],
+                    },
+                ],
+            },
+        }));
+
+        const f = fixture(false, false, state => {
+            state.threadId = 'old-bloated-thread';
+            state.inputs = [{ epoch: 0, seq: 1, id: 'in-1', text: 'hi', delivery: 'queue', status: 'completed', turnId: 'turn-1', beforeTurns: [] }];
+        });
+        try {
+            const oldRolloutDir = join(f.config.codexHome, 'sessions', '2026', '12', '08');
+            mkdirSync(oldRolloutDir, { recursive: true });
+            const oldRollout = join(oldRolloutDir, 'rollout-2026-12-08-old-bloated-thread.jsonl');
+            writeFileSync(oldRollout, 'x'.repeat(2048));
+
+            await vi.waitFor(() => expect(f.state().threadId).toBe('rotated-thread-2'), { timeout: 4000 });
+            expect(existsSync(oldRollout)).toBe(false);
+            expect(f.state().bootstrap).toEqual({ stage: 'applied', threadId: 'rotated-thread-2' });
+            expect(f.state().threadTurns).toBe(0);
+            expect(h.inject).toHaveBeenCalledWith(expect.objectContaining({
+                threadId: 'rotated-thread-2',
+                items: expect.arrayContaining([
+                    expect.objectContaining({ role: 'user', content: [{ type: 'input_text', text: '继续查看构建日志' }] }),
+                    expect.objectContaining({ role: 'assistant', content: [{ type: 'output_text', text: '构建日志已通过。' }] }),
+                    expect.objectContaining({ role: 'developer', content: [{ type: 'input_text', text: expect.stringContaining('Compacted summary: PR #42 ready.') }] }),
+                ]),
+            }));
+            expect(h.metadata).toHaveBeenCalled();
+
+            // Restart resumes the rotated thread cleanly instead of starting a blank thread.
+            h.resume.mockResolvedValue({ threadId: 'rotated-thread-2' });
+            await f.restart();
+            await vi.waitFor(() => expect(h.resume).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'rotated-thread-2' })));
+        } finally { await f.stop(); }
+    } finally {
+        if (prevBytes === undefined) delete process.env.HAPPY_HOSTED_THREAD_ROTATE_BYTES;
+        else process.env.HAPPY_HOSTED_THREAD_ROTATE_BYTES = prevBytes;
+        if (prevTurns === undefined) delete process.env.HAPPY_HOSTED_THREAD_ROTATE_TURNS;
+        else process.env.HAPPY_HOSTED_THREAD_ROTATE_TURNS = prevTurns;
+    }
 });

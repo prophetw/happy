@@ -50,7 +50,7 @@ export function hostedProducerIdentity(): z.infer<typeof HostedAuthorityMetadata
 export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.optional(), instructionSettings: z.literal(true).optional(),
     idleRestart: z.literal(true).optional(),
     version: z.literal(1), binding: z.string(), epoch: z.number().int().nonnegative(),
-    threadId: z.string().nullable(), creating: z.boolean(), afterSeq: z.number().int().nonnegative(),
+    threadId: z.string().nullable(), threadTurns: z.number().int().nonnegative().optional(), creating: z.boolean(), afterSeq: z.number().int().nonnegative(),
     modelRetryNotBefore: z.number().int().nonnegative().optional(),
     retiredUserSeq: z.number().int().positive().optional(),
     historyVersion: z.literal(1).optional(),
