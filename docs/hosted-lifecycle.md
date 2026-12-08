@@ -47,7 +47,7 @@ Happy 的「设置 → 全局指令」保存当前认证账号的一份原文，
 
 producer 在开始每个原生轮次前使用会话绑定的 Relay 凭据读取该键。Relay 暂不可读时保留原输入排队。运行中的轮次继续使用它开始时的快照，后续编辑从下一轮生效。工作偏好依次采用本轮明确要求、本 Dot 职责、账号全局默认。工具和交办沿用现有授权。
 
-Codex 长线程的历史可能同时含有早期快照。原生轮次的最新快照明确替代旧版，清空也会发出替代快照。历史对话和先前交办保留原始内容。
+宿主在原生线程启动时绑定当前职责和全局指令，设置不变时复用线程。修改职责、修改全局指令或清空全局指令后，下一轮在同一 Happy 会话中续接新的原生线程。宿主保留历史对话、原线程记录和先前交办，向新线程带入对话连续性所需的历史资料，当前指令由新线程的快照提供。
 
 在 TestLoop 原目录完成构建，在 Happy 构建 CLI 和带 `/happy` 前缀的静态 Web 后，可用以下命令运行隔离验收。它通过浏览器操作真实账号 API 和 Dot 对话，并核对原生 Codex 发送给 Responses 测试端点的输入。
 
@@ -55,7 +55,7 @@ Codex 长线程的历史可能同时含有早期快照。原生轮次的最新�
 TESTLOOP_E2E_WEB_EXPORT=/absolute/happy-web-export node packages/happy-app/scripts/dot-global-instructions.e2e.mjs
 ```
 
-验证指定的 TestLoop 构建时，可用 `TESTLOOP_E2E_DIST` 指向它的 `dist`。用例仍创建隔离 Relay、账号和宿主数据目录。
+验证指定的 TestLoop 构建时，可用 `TESTLOOP_E2E_DIST` 指向它的 `dist`。设置 `HAPPY_E2E_BROWSER_CDP` 可在现有 Chrome 中使用独立浏览器上下文。用例始终创建隔离 Relay、账号和宿主数据目录。
 
 
 ## 2026-11-12：停止回执与终态派发快照修复

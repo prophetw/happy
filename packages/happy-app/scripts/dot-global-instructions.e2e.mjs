@@ -36,6 +36,7 @@ const api = (token, path = kvPath, options = {}) => fetch(fixture.relayUrl + pat
     ...options, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...options.headers },
 });
 let fixture, root, model, browser, desktop, releaseTurn;
+const contexts = [];
 
 try {
     fixture = await startHappyTaskFixture(artifacts, { standardEncryptionProfile: true, skipMachineCatalogDiscovery: true });
@@ -47,11 +48,12 @@ try {
         const developer = input.filter(item => item.role === 'developer')
             .flatMap(item => item.content.map(part => part.text ?? '')).join('\n');
         const snapshots = [...developer.matchAll(/<happy_dot_global_instructions version="(-?\d+)">\n([\s\S]*?)\n<\/happy_dot_global_instructions>/g)];
-        assert.equal(Number(snapshots.at(-1)?.[1]), version, 'native input uses the latest version');
-        assert.equal(snapshots.at(-1)?.[2], global || '（空，当前没有全局默认）', 'native input keeps exact text');
+        assert.equal(snapshots.length, 1, 'native input contains only the current developer snapshot');
+        assert.equal(Number(snapshots[0][1]), version, 'native input uses the latest version');
+        assert.equal(snapshots[0][2], global || '（空，当前没有全局默认）', 'native input keeps exact text');
         assert.ok(developer.includes(duty), 'native input includes the current Dot duty');
         assert.ok(duties.filter(other => other !== duty).every(other => !developer.includes(other)), 'other Dot duties are absent');
-        assert.match(developer, /仅采用最新快照.*忽略旧快照/);
+        assert.match(developer, /仅采用当前职责和快照/);
         assert.match(developer, /本轮真实用户明确要求、本 Dot 的具体职责、账号全局默认/);
         assert.match(developer, /不能授权工具、推定用户要求派活或发起交办/);
         report.modelInput.push({ text, duty, version, global, historyVersions: snapshots.map(item => Number(item[1])) });
@@ -95,10 +97,14 @@ try {
     }, 'ready ' + dot.name);
     const [beforeA, beforeB] = await Promise.all([ready(a), ready(b)]);
 
-    browser = await fixture.chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-gpu'],
-        ...(process.env.HAPPY_E2E_BROWSER ? { executablePath: process.env.HAPPY_E2E_BROWSER } : {}) });
+    const cdp = process.env.HAPPY_E2E_BROWSER_CDP;
+    browser = cdp ? await fixture.chromium.connectOverCDP(cdp) : await fixture.chromium.launch({
+        headless: true, args: ['--no-sandbox', '--disable-gpu'],
+        ...(process.env.HAPPY_E2E_BROWSER ? { executablePath: process.env.HAPPY_E2E_BROWSER } : {}),
+    });
     const pageFor = async (account, viewport) => {
         const context = await browser.newContext({ viewport, locale: 'zh-CN' });
+        contexts.push(context);
         await context.addInitScript(({ relayUrl, token, secret }) => {
             const config = { serverUrl: relayUrl, disableAnalytics: true };
             Object.defineProperty(window, '__HAPPY_CONFIG__', { get: () => config, set: () => {} });
@@ -202,7 +208,7 @@ try {
     await board.getByRole('button', { name: '管理 ' + a.name, exact: true }).waitFor();
     await click(board, '新建 Dot');
     await board.getByRole('textbox', { name: 'Dot 名称', exact: true }).fill('隔离丙');
-    await click(board, '模型 ' + model.model);
+    await board.getByLabel('对话模型', { exact: true }).selectOption(model.model);
     await board.getByRole('textbox', { name: 'Dot 长期职责', exact: true }).fill(duties[2]);
     await click(board, '创建 Dot');
     const c = await until(() => state().dots.items.find(dot => dot.name === '隔离丙'), 'created from the real board');
@@ -211,7 +217,9 @@ try {
     await enter(desktop, c, '丙首次读取版本一', 0, versionOne);
     check('同账号两个已有 Dot 和页面新建 Dot 都把原文和各自职责发送给模型');
 
+    const [versionOneA, versionOneB] = await Promise.all([ready(a), ready(b)]);
     await enter(desktop, a, '甲在途版本一', 0, versionOne, true);
+    assert.equal(runtime(a).threadId, versionOneA.threadId);
     await saveText(mobile, versionTwo);
     await go(mobile, '/session/' + b.sessionId);
     await click(mobile, '本 Dot', 'tab');
@@ -221,9 +229,12 @@ try {
     await desktop.getByText('核对完成 甲在途版本一', { exact: true }).first().waitFor();
     await enter(desktop, a, '甲下一轮读版本二', 1, versionTwo);
     await enter(desktop, b, '乙读取版本二', 1, versionTwo);
-    assert.equal(runtime(a).threadId, beforeA.threadId);
-    assert.equal(runtime(b).threadId, beforeB.threadId);
-    check('运行中编辑后在途请求仍是版本一，同一原生线程的下一轮使用版本二');
+    const [versionTwoA, versionTwoB] = await Promise.all([ready(a), ready(b)]);
+    assert.notEqual(versionTwoA.threadId, versionOneA.threadId);
+    assert.notEqual(versionTwoB.threadId, versionOneB.threadId);
+    assert.equal(versionTwoA.owner.pid, beforeA.owner.pid);
+    assert.equal(versionTwoB.owner.pid, beforeB.owner.pid);
+    check('运行中编辑后在途请求仍是版本一，原会话续接的新原生线程使用版本二');
 
     const secret = randomBytes(32), challenge = randomBytes(32), pair = nacl.sign.keyPair.fromSeed(secret);
     const auth = await api('', '/v1/auth', { method: 'POST', body: JSON.stringify({ publicKey: Buffer.from(pair.publicKey).toString('base64'),
@@ -251,7 +262,7 @@ try {
     await stopAssistantDaemon(root);
     await stopHostedDots(root);
     await startAssistantDaemon(root, 0.3);
-    assert.equal((await ready(a)).threadId, beforeA.threadId);
+    assert.equal((await ready(a)).threadId, versionTwoA.threadId);
     await enter(desktop, a, '甲重启读版本二', 1, versionTwo);
     await go(mobile, '/settings/global-instructions');
     await saveText(mobile, '');
@@ -272,7 +283,8 @@ try {
     await desktop?.screenshot({ path: join(artifacts, 'failure.png') }).catch(() => {});
 } finally {
     releaseTurn?.();
-    for (const cleanup of [() => browser?.close(), () => root && stopAssistantDaemon(root), () => root && stopHostedDots(root),
+    for (const cleanup of [...contexts.map(context => () => context.close()), () => browser?.close(),
+        () => root && stopAssistantDaemon(root), () => root && stopHostedDots(root),
         () => model?.close(), () => fixture?.close()]) {
         try { await cleanup(); } catch (error) { report.errors.push({ cleanup: error.message }); }
     }
