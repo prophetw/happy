@@ -10,6 +10,7 @@ const hooks = vi.hoisted(() => ({
     paths: new Map<number, string>(),
     onOpen: undefined as undefined | ((file: string) => void),
     onRead: undefined as undefined | ((file: string) => void),
+    onRename: undefined as undefined | ((file: string) => void),
 }));
 vi.mock('node:fs', async importOriginal => {
     const fs = await importOriginal<typeof import('node:fs')>();
@@ -25,9 +26,10 @@ vi.mock('node:fs', async importOriginal => {
         readSync: (fd: number, bytes: Buffer, offset: number, length: number, position: number | null) => {
             const size = fs.readSync(fd, bytes, offset, length, position); hooks.onRead?.(hooks.paths.get(fd) ?? ''); return size;
         },
+        renameSync: (...args: Parameters<typeof fs.renameSync>) => { hooks.onRename?.(String(args[1])); return fs.renameSync(...args); },
     };
 });
-afterEach(() => { hooks.onOpen = hooks.onRead = undefined; hooks.paths.clear(); });
+afterEach(() => { hooks.onOpen = hooks.onRead = hooks.onRename = undefined; hooks.paths.clear(); });
 
 function fixture() {
     const directory = mkdtempSync(join(tmpdir(), 'admission-'));
@@ -80,6 +82,50 @@ it('reserves a recovery receipt when maintenance history reaches its limit', () 
         expect(() => requestHostedAdmission({ ...f.b, operation: { id: 'extra-pause', action: 'pause', leaseUntil: Date.now() + 10000, expectedRevision: 63 } })).toThrow('history_full');
         requestHostedAdmission({ ...f.b, operation: { id: 'last-resume', action: 'resume', leaseUntil: 0, expectedRevision: 63 } });
         expect(m.permits(false)).toBe(true);
+    } finally { f.close(); }
+});
+it('archives a full v1 history durably and keeps replay valid across drains and renewed holds', () => {
+    const f = fixture();
+    try {
+        const file = join(f.b.directory, 'admission-intent.json');
+        const history = Array.from({ length: 64 }, (_, i) => ({ id: 'legacy-' + i, expectedRevision: i,
+            action: i % 2 ? 'resume' as const : 'pause' as const, leaseUntil: i % 2 ? 0 : 1 }));
+        const legacy = { version: 1, binding: f.b, revision: 64, operation: history[63], history };
+        writeFileSync(file, JSON.stringify(legacy), { mode: 0o600 });
+        const owner = hostedProducerIdentity();
+        const m = createHostedAdmission(f.b, owner); m.permits(true);
+        const request = (operation: Parameters<typeof requestHostedAdmission>[0]['operation']) =>
+            requestHostedAdmission({ ...f.b, operation });
+        const hold = { id: 'first-hold', action: 'pause' as const, expectedRevision: 64, leaseUntil: Date.now() + 60000 };
+        hooks.onRename = path => { if (path === file) throw Error('interrupted_intent_publish'); };
+        expect(() => request(hold)).toThrow('interrupted_intent_publish');
+        hooks.onRename = undefined;
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(legacy);
+        const held = request(hold);
+        expect(held.acknowledged).toBe(false);
+        expect(held.desired?.history).toEqual([...history.slice(-32), hold]);
+        expect(m.permits(true)).toBe(false);
+        expect(readHostedAdmission(f.b).status?.phase).toBe('draining');
+        expect(request(history[0]!).desired?.operation).toEqual(hold);
+        expect(() => request({ ...history[0]!, expectedRevision: 65 })).toThrow('operation_conflict');
+        expect(() => request({ ...hold, id: 'stale' })).toThrow('revision_conflict');
+        expect(m.permits(false)).toBe(false);
+        m.stopped();
+        const restarted = createHostedAdmission(f.b, owner);
+        expect(restarted.permits(false)).toBe(false);
+        expect(readHostedAdmission(f.b).status?.phase).toBe('paused');
+        const resume = { id: 'first-open', action: 'resume' as const, expectedRevision: 65, leaseUntil: 0 };
+        request(resume); restarted.permits(false);
+        for (let revision = 66; revision < 142; revision++) {
+            const action = revision % 2 ? 'resume' : 'pause';
+            request({ id: 'next-' + revision, action, expectedRevision: revision,
+                leaseUntil: action === 'pause' ? Date.now() + 60000 : 0 });
+            restarted.permits(false);
+        }
+        const after = readHostedAdmission(f.b);
+        expect(after.desired?.revision).toBe(142);
+        expect(after.desired?.history.length).toBeLessThan(64);
+        expect(request(resume).desired).toEqual(after.desired);
     } finally { f.close(); }
 });
 it('a dangling intent never reopens producer admission or becomes a missing command', () => {

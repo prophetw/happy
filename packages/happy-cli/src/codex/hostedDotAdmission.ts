@@ -2,10 +2,10 @@
  * Pause drains native turns; it never discards inputs, aborts tools or stops business agents.
  * Expired leases stay closed until an explicit CAS resume. Legacy producers never ACK.
  */
-import { closeSync, constants, fsyncSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, parse } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 export const HOSTED_DOT_ADMISSION_VERSION = 1;
@@ -14,6 +14,8 @@ const Identity = z.strictObject({ pid: integer.positive(), start: z.string().reg
 const Binding = z.strictObject({ directory: z.string().startsWith('/'), dotId: z.string().uuid(), sessionId: z.string().min(1), epoch: integer });
 export type AdmissionBinding = z.infer<typeof Binding>;
 const Operation = z.strictObject({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/), action: z.enum(['pause', 'resume']), leaseUntil: integer, expectedRevision: integer });
+type AdmissionOperation = z.infer<typeof Operation>;
+const Receipt = z.strictObject({ binding: Binding, operation: Operation });
 const Intent = z.strictObject({ version: z.literal(1), binding: Binding, revision: integer.positive(), operation: Operation, history: z.array(Operation).max(64) });
 const Status = z.strictObject({ version: z.literal(1), binding: Binding, owner: Identity, revision: integer, operationId: z.string().nullable(),
     phase: z.enum(['open', 'draining', 'paused', 'stopped']), expired: z.boolean(), at: integer });
@@ -68,14 +70,21 @@ function write(file: string, value: unknown) {
     const tmp = file + '.' + randomUUID() + '.tmp', fd = openSync(tmp, 'wx', 0o600);
     try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, file);
-    const parent = openSync(resolve(file, '..'), constants.O_RDONLY | constants.O_DIRECTORY);
+    syncDirectory(resolve(file, '..'));
+}
+function syncDirectory(directory: string) {
+    const parent = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(parent); } finally { closeSync(parent); }
 }
 function same(a: unknown, b: unknown) { return JSON.stringify(a) === JSON.stringify(b); }
-function check(raw: AdmissionBinding) {
-    const b = Binding.parse(raw); pathCheck(b.directory);
-    const dir = lstatSync(b.directory);
+function privateDirectory(directory: string) {
+    pathCheck(directory);
+    const dir = lstatSync(directory);
     if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) throw Error('hosted_admission_directory_invalid');
+}
+function check(raw: AdmissionBinding) {
+    const b = Binding.parse(raw);
+    privateDirectory(b.directory);
     const config = read(join(b.directory, 'config.json'));
     if (config.directory !== b.directory || config.dotId !== b.dotId || config.sessionId !== b.sessionId) throw Error('hosted_admission_binding_changed');
     return b;
@@ -86,6 +95,36 @@ function intent(b: AdmissionBinding): IntentValue | null {
     const value = Intent.parse(read(file));
     if (!same(value.binding, b)) throw Error('hosted_admission_binding_changed');
     return value;
+}
+const receiptsDirectory = (b: AdmissionBinding) => join(b.directory, 'admission-receipts');
+function receiptFile(b: AdmissionBinding, id: string) {
+    const key = createHash('sha256').update(JSON.stringify([b.dotId, b.sessionId, b.epoch, id])).digest('hex');
+    return join(receiptsDirectory(b), key + '.json');
+}
+function archivedOperation(b: AdmissionBinding, id: string) {
+    const directory = receiptsDirectory(b);
+    if (!present(directory)) return;
+    privateDirectory(directory);
+    const file = receiptFile(b, id);
+    if (!present(file)) return;
+    const receipt = Receipt.parse(read(file));
+    if (!same(receipt.binding, b) || receipt.operation.id !== id) throw Error('hosted_admission_receipt_binding_changed');
+    return receipt.operation;
+}
+/** Caller holds admission.lock. Park completed receipts before publishing the v1 intent. */
+function archiveHistory(b: AdmissionBinding, history: AdmissionOperation[]) {
+    const directory = receiptsDirectory(b);
+    pathCheck(directory);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    privateDirectory(directory);
+    for (const operation of history.slice(0, -32)) {
+        const stored = archivedOperation(b, operation.id);
+        if (!stored) write(receiptFile(b, operation.id), { binding: b, operation });
+        else if (!same(stored, operation)) throw Error('hosted_admission_receipt_conflict');
+    }
+    syncDirectory(directory);
+    syncDirectory(b.directory);
+    return history.slice(-32);
 }
 function alive(owner: z.infer<typeof Identity>) {
     try {
@@ -116,22 +155,27 @@ export function withLockedHostedAdmission<T>(raw: AdmissionBinding, action: (adm
     try { return action(readHostedAdmission(b)); } finally { release(); }
 }
 /** CAS command. A stopped runtime can be boot-held explicitly; a legacy live runtime is refused. */
-export function requestHostedAdmission(raw: AdmissionBinding & { operation: z.infer<typeof Operation>; bootstrapStopped?: boolean }) {
+export function requestHostedAdmission(raw: AdmissionBinding & { operation: AdmissionOperation; bootstrapStopped?: boolean }) {
     const b = check({ directory: raw.directory, dotId: raw.dotId, sessionId: raw.sessionId, epoch: raw.epoch }), op = Operation.parse(raw.operation), release = lock(b.directory, 'admission.lock');
     let releaseRuntime: (() => void) | undefined;
     try {
         const current = intent(b);
-        const replay = current?.history.find(x => x.id === op.id);
+        const replay = current?.history.find(x => x.id === op.id) ?? archivedOperation(b, op.id);
         if (replay) { if (!same(replay, op)) throw Error('hosted_admission_operation_conflict'); return readHostedAdmission(b); }
         if ((current?.revision ?? 0) !== op.expectedRevision) throw Error('hosted_admission_revision_conflict');
-        // Reserve the last receipt for an explicit resume; expiry never reopens admission.
-        if ((current?.history.length ?? 0) >= (op.action === 'pause' ? 63 : 64)) throw Error('hosted_admission_history_full');
+        const state = raw.bootstrapStopped ? undefined : readHostedAdmission(b);
+        const history = current?.history ?? [];
+        // Leave room for a hold/open pair in each direction. Protect an unconfirmed or active intent.
+        const compact = op.action === 'pause' && history.length >= 61 && current?.operation.action === 'resume'
+            && state?.acknowledged && state.status?.phase === 'open' && state.status.operationId === current.operation.id;
+        if (!compact && history.length >= (op.action === 'pause' ? 63 : 64)) throw Error('hosted_admission_history_full');
         if (op.action === 'pause' && (op.leaseUntil <= Date.now() || op.leaseUntil > Date.now() + 3600000)) throw Error('hosted_admission_lease_invalid');
         if (raw.bootstrapStopped) {
             if (op.action !== 'pause') throw Error('hosted_admission_bootstrap_invalid');
             releaseRuntime = lock(b.directory, 'runtime.lock');
-        } else if (!readHostedAdmission(b).supported) throw Error('hosted_admission_legacy_or_offline');
-        write(join(b.directory, 'admission-intent.json'), { version: 1, binding: b, revision: op.expectedRevision + 1, operation: op, history: [...(current?.history ?? []), op] });
+        } else if (!state?.supported) throw Error('hosted_admission_legacy_or_offline');
+        const retained = compact ? archiveHistory(b, history) : history;
+        write(join(b.directory, 'admission-intent.json'), { version: 1, binding: b, revision: op.expectedRevision + 1, operation: op, history: [...retained, op] });
         return readHostedAdmission(b);
     } finally { releaseRuntime?.(); release(); }
 }
