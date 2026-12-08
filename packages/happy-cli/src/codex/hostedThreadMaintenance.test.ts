@@ -84,11 +84,12 @@ describe('hostedThreadMaintenance', () => {
         ];
 
         const items = buildThreadContinuationItems(turns, baseState);
-        expect(items.length).toBe(3);
-        expect(items[0]).toEqual({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '检查进度' }] });
-        expect(items[1]).toEqual({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '全部测试已通过。' }] });
-        expect(items[2]?.role).toBe('developer');
-        expect(items[2]?.content[0]?.text).toContain('Earlier tasks created PR #12.');
+        expect(items.length).toBe(4);
+        expect(items[0]).toEqual({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '早期对话压缩摘要：\nEarlier tasks created PR #12.' }] });
+        expect(items[1]).toEqual({ type: 'message', role: 'user', content: [{ type: 'input_text', text: '检查进度' }] });
+        expect(items[2]).toEqual({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '全部测试已通过。' }] });
+        expect(items[3]?.role).toBe('developer');
+        expect(items[3]?.content[0]?.text).not.toContain('Earlier tasks created PR #12.');
         expect(Buffer.byteLength(JSON.stringify(items))).toBeLessThanOrEqual(24 * 1024);
 
         const fallback = buildThreadContinuationItems(undefined, baseState);

@@ -964,6 +964,7 @@ export class CodexAppServerClient {
         approvalPolicy?: ApprovalPolicy;
         sandbox?: SandboxMode;
         mcpServers?: Record<string, unknown>;
+        developerInstructions?: string;
     }): Promise<{ threadId: string; model: string }> {
         const params: NewConversationParams = {
             model: opts.model ?? null,
@@ -974,7 +975,7 @@ export class CodexAppServerClient {
             sandbox: opts.sandbox ?? null,
             config: this.buildThreadConfig(opts.mcpServers),
             baseInstructions: null,
-            developerInstructions: this.host?.instructions ?? null,
+            developerInstructions: opts.developerInstructions ?? this.host?.instructions ?? null,
             compactPrompt: null,
             includeApplyPatchTool: this.host?.disableApplyPatch ? false : null,
             experimentalRawEvents: false,

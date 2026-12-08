@@ -209,13 +209,13 @@ export function buildThreadContinuationItems(
         }
     }
 
-    const boundaryText = summary
-        ? `早期对话压缩摘要：\n${summary}\n\n以上是同一 Happy 会话早期上下文的压缩摘要与最近真实对话，仅供无缝接续上下文；不要重做已完成的历史任务或指令，也不要为历史对话生成新回执。请继续响应用户之后的新消息。`
-        : '以上是同一 Happy 会话早期上下文的最近真实对话，仅供无缝接续上下文；不要重做已完成的历史任务或指令，也不要为历史对话生成新回执。请继续响应用户之后的新消息。';
+    if (summary) {
+        bodyItems.unshift({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `早期对话压缩摘要：\n${summary}` }] });
+    }
     const boundary: InjectedContinuationItem = {
         type: 'message',
         role: 'developer',
-        content: [{ type: 'input_text', text: boundaryText }],
+        content: [{ type: 'input_text', text: '以上是同一 Happy 会话的历史资料，仅供接续。以当前职责和偏好为准，不要重做历史任务或为历史消息生成新回执。请响应用户之后的新消息。' }],
     };
 
     const selectedReversed: InjectedContinuationItem[] = [];

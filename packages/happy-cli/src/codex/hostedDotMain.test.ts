@@ -3,27 +3,36 @@ import { existsSync, lstatSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, s
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
+import { WebSocketServer } from 'ws';
 import { readPrivate, loadHostedState, HostedDotConfig, type HostedState } from './hostedDotState';
 import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdOutputCount } from './hostedDotStorage';
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
     attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), readThread: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
     downloadAttachment: vi.fn(),
-    interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[],
+    interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[], native: false,
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
 }));
-vi.mock('./codexAppServerClient', async importOriginal => ({ CodexRpcError: (await importOriginal<typeof import('./codexAppServerClient')>()).CodexRpcError, CodexAppServerClient: class {
-    constructor(_: unknown, options: any) { h.options = options; h.clients.push(this); }
-    listModels = h.listModels;
-    connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
-    setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
-    startThread = h.start; injectItems = h.inject;
-    resumeThread = h.resume; readThread = h.readThread;
-    reconnectAndResumeThread = h.reconnect;
-    sendTurnAndWait = h.send; steerTurn = h.steer;
-    interruptTurn = h.interrupt;
-    abortTurnWithFallback = async () => { h.event({ type: 'turn_aborted' }); return { forcedRestart: true, resumedThread: true }; };
-} }));
+vi.mock('./codexAppServerClient', async importOriginal => {
+    const actual = await importOriginal<typeof import('./codexAppServerClient')>();
+    class FakeClient {
+        constructor(_: unknown, options: any) { h.options = options; h.clients.push(this); }
+        listModels = h.listModels;
+        connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
+        setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
+        startThread = h.start; injectItems = h.inject;
+        resumeThread = h.resume; readThread = h.readThread;
+        reconnectAndResumeThread = h.reconnect;
+        sendTurnAndWait = h.send; steerTurn = h.steer;
+        interruptTurn = h.interrupt;
+        abortTurnWithFallback = async () => { h.event({ type: 'turn_aborted' }); return { forcedRestart: true, resumedThread: true }; };
+    }
+    return { ...actual, CodexAppServerClient: new Proxy(FakeClient, {
+        construct(fake, args) {
+            return Reflect.construct(h.native ? actual.CodexAppServerClient : fake, args);
+        },
+    }) };
+});
 vi.mock('../api/api', () => ({ ApiClient: { create: async () => ({ attachSession: async (options: unknown) => h.attach(options) ?? {} }) } }));
 vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
     timer: ReturnType<typeof setInterval>;
@@ -42,14 +51,18 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
 import { runHostedDot } from './hostedDotMain';
 import { CodexRpcError } from './codexAppServerClient';
 import { readHostedAdmission, requestHostedAdmission } from './hostedDotAdmission';
-function fixture(gateway = false, imported = false, seed?: (state: any) => void, _sqlite = false) {
+function fixture(gateway = false, imported = false, seed?: (state: any) => void, _sqlite = false, options?: {
+    token: string;
+    config: Partial<ReturnType<typeof HostedDotConfig.parse>>;
+}) {
     const dir = mkdtempSync(join(tmpdir(), 'hosted-loop-')), home = join(dir, 'happy'), data = join(dir, 'runtime');
     mkdirSync(home); mkdirSync(data, { mode: 0o700 });
-    writeFileSync(join(home, 'credential-target.key'), JSON.stringify({ token: 'fixture-token', serverUrl: 'http://127.0.0.1:1234' }));
+    writeFileSync(join(home, 'credential-target.key'), JSON.stringify({ token: options?.token ?? 'fixture-token', serverUrl: 'http://127.0.0.1:1234' }));
     symlinkSync(join(home, 'credential-target.key'), join(home, 'access.key'));
     writeFileSync(join(home, 'sessions.json'), JSON.stringify({ sessions: { session: { encryptionVariant: 'dataKey', encryptionKey: Buffer.alloc(32).toString('base64') } } }));
     const config = { version: 1, dotId: randomUUID(), sessionId: 'session', happyHome: home, serverUrl: 'http://127.0.0.1:1234', directory: data,
-        executable: 'codex', args: [], model: 'test', provider: 'openai', providerConfig: {}, instruction: 'chat only', codexHome: join(dir, 'codex'), environment: [] };
+        executable: 'codex', args: [], model: 'test', provider: 'openai', providerConfig: {}, instruction: 'chat only', codexHome: join(dir, 'codex'), environment: [],
+        ...options?.config };
     prepareHostedStorage(data);
     if (imported) {
         const file = join(data, 'bootstrap.json'), body = JSON.stringify({ version: 1, dotId: config.dotId, sessionId: config.sessionId, afterSeq: 5,
@@ -114,6 +127,134 @@ beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
 });
 afterEach(() => vi.unstubAllGlobals());
+
+const nativeExecutable = process.env.HAPPY_TEST_CODEX_APP_SERVER;
+it.skipIf(!nativeExecutable)('samples the current hosted instructions over native Responses WebSockets across resume, update and clear', async () => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing test listener');
+    type Item = { role?: string; content?: Array<{ text?: string }> };
+    const samples: Array<{ developer: string; user: string[]; inherited: boolean }> = [];
+    const responses = new Map<string, Item[]>();
+    server.on('connection', ws => {
+        ws.on('message', data => {
+            const request = JSON.parse(data.toString());
+            const id = randomUUID();
+            const prior = responses.get(request.previous_response_id);
+            const items: Item[] = [...prior ?? [], ...(request.input ?? [])];
+            const instructions = request.instructions ? [{ role: 'developer', content: [{ text: request.instructions }] }] : [];
+            const texts = (role: string) => items.filter(item => item.role === role).flatMap(item => item.content?.map(part => part.text ?? '') ?? []);
+            if (request.generate !== false) {
+                samples.push({ developer: [...texts('developer'), ...instructions.map(item => item.content[0].text)].join('\n'),
+                    user: texts('user'), inherited: Boolean(prior) });
+            }
+            responses.set(id, items);
+            const message = { type: 'message', role: 'assistant', id: randomUUID(), status: 'completed',
+                content: [{ type: 'output_text', text: 'fixture reply', annotations: [] }] };
+            const response = { id, status: 'completed', output: request.generate === false ? [] : [message],
+                usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
+            const send = (type: string, fields: object) => ws.send(JSON.stringify({ type, ...fields }));
+            if (request.generate !== false) {
+                send('response.created', { response: { ...response, status: 'in_progress', output: [] } });
+                send('response.output_item.added', { output_index: 0, item: { ...message, content: [] } });
+                send('response.content_part.added', { output_index: 0, item_id: message.id, content_index: 0, part: { ...message.content[0], text: '' } });
+                send('response.output_text.delta', { output_index: 0, item_id: message.id, content_index: 0, delta: message.content[0].text });
+                send('response.output_item.done', { output_index: 0, item: message });
+            }
+            send('response.completed', { response });
+        });
+    });
+    h.native = true;
+    const activeFixtures: ReturnType<typeof fixture>[] = [];
+    const policies = new Map([
+        ['Bearer account-a', { version: 3, text: 'ACCOUNT_A_V3' }],
+        ['Bearer account-b', { version: 3, text: 'ACCOUNT_B_V3' }],
+    ]);
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+        const policy = policies.get(new Headers(init?.headers).get('authorization') ?? '');
+        if (!policy) return Response.json({ error: 'unknown test identity' }, { status: 403 });
+        return Response.json({ key: 'dots:global-instructions', version: policy.version,
+            value: Buffer.from(JSON.stringify(policy.text)).toString('base64') });
+    });
+    const openDot = (token: string, instruction: string) => {
+        const providerConfig = {
+            'model_providers.fixture.name': 'Fixture',
+            'model_providers.fixture.base_url': `http://127.0.0.1:${address.port}/v1`,
+            'model_providers.fixture.wire_api': 'responses',
+            'model_providers.fixture.requires_openai_auth': false,
+        };
+        const nativeConfig = { ...providerConfig, 'model_providers.fixture.supports_websockets': true };
+        const dot = fixture(false, false, undefined, true, {
+            token, config: { executable: nativeExecutable, model: 'gpt-6.2-sol', effort: 'medium', provider: 'fixture', instruction,
+                args: Object.entries(nativeConfig).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
+                providerConfig },
+        });
+        void dot.running.catch(() => {});
+        activeFixtures.push(dot);
+        return dot;
+    };
+    const ready = (dot: ReturnType<typeof fixture>) => Promise.race([
+        vi.waitFor(() => expect(dot.state().status).toBe('ready')),
+        dot.running.then(() => { throw new Error('test producer stopped before ready'); }),
+    ]);
+    const ask = async (dot: ReturnType<typeof fixture>, seq: number, text: string) => {
+        h.rows.push(row(seq, text));
+        await vi.waitFor(() => expect(dot.state().inputs.find((input: HostedState['inputs'][number]) => input.seq === seq)?.status).toBe('completed'), { timeout: 10_000 });
+        return samples.at(-1)!;
+    };
+    try {
+        const a = openDot('account-a', 'DUTY_A');
+        await ready(a);
+        const first = await ask(a, 1, 'SYNTHETIC_HISTORY_A ' + ' context'.repeat(4000));
+        expect(first.developer).toContain('DUTY_A');
+        expect(first.developer).toContain('ACCOUNT_A_V3');
+        const aThread = a.state().threadId;
+        const reuse = await ask(a, 2, 'repeat A');
+        expect(reuse).toMatchObject({ inherited: true });
+        expect(reuse.developer).toContain('ACCOUNT_A_V3');
+        expect(a.state().threadId).toBe(aThread);
+        await a.restart();
+        await vi.waitFor(() => expect(a.state().status).toBe('ready'));
+        const resumed = await ask(a, 3, 'cold resume A');
+        expect(resumed.developer).toContain('ACCOUNT_A_V3');
+        expect(resumed.user.filter(text => text.includes('SYNTHETIC_HISTORY_A'))).toHaveLength(1);
+        expect(a.state().threadId).toBe(aThread);
+
+        policies.set('Bearer account-a', { version: 4, text: 'ACCOUNT_A_V4' });
+        writeFileSync(join(a.config.directory, 'instruction.json'),
+            JSON.stringify({ dotId: a.config.dotId, sessionId: a.config.sessionId, instruction: 'DUTY_A_CHANGED' }), { mode: 0o600 });
+        const updated = await ask(a, 4, 'update A');
+        expect(updated.developer).toContain('ACCOUNT_A_V4');
+        expect(updated.developer).not.toContain('ACCOUNT_A_V3');
+        expect(updated.developer).toContain('DUTY_A_CHANGED');
+        expect(updated.developer.split('\n')).not.toContain('DUTY_A');
+        expect(updated.user.filter(text => text === 'cold resume A')).toHaveLength(1);
+        expect(a.state().threadId).not.toBe(aThread);
+
+        policies.set('Bearer account-a', { version: 5, text: '' });
+        const cleared = await ask(a, 5, 'clear A');
+        expect(cleared.developer).toContain('version="5"');
+        expect(cleared.developer).not.toMatch(/ACCOUNT_A_V[34]/);
+        expect(a.state().inputs.map((input: HostedState['inputs'][number]) => input.seq)).toEqual([1, 2, 3, 4, 5]);
+        await a.stop();
+        activeFixtures.pop();
+
+        const b = openDot('account-b', 'DUTY_B');
+        await ready(b);
+        const other = await ask(b, 1, 'first B');
+        expect(other.developer).toContain('DUTY_B');
+        expect(other.developer).toContain('ACCOUNT_B_V3');
+        expect(other.developer).not.toMatch(/DUTY_A|ACCOUNT_A/);
+        expect(other.user.join('\n')).not.toContain('SYNTHETIC_HISTORY_A');
+    } finally {
+        h.native = false;
+        await Promise.allSettled(activeFixtures.map(dot => dot.stop()));
+        for (const client of server.clients) client.terminate();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+}, 60_000);
+
 it('keeps the original input queued during an account instruction read outage', async () => {
     const unavailable = vi.mocked(fetch).mockResolvedValue(Response.json({ error: 'temporary' }, { status: 503 }));
     h.send.mockImplementation(async (text: string) => {
@@ -133,9 +274,10 @@ it('keeps the original input queued during an account instruction read outage', 
         await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 3000 });
         expect(f.state().error).toBeNull();
         expect(h.send).toHaveBeenCalledTimes(1);
-        expect(h.send.mock.calls[0]).toEqual(['original', expect.objectContaining({
+        expect(h.start.mock.calls.at(-1)?.[0]).toMatchObject({
             developerInstructions: expect.stringContaining(`version="4">\n${text}\n`),
-        })]);
+        });
+        expect(h.send.mock.calls[0][1]).not.toHaveProperty('developerInstructions');
         expect(unavailable).toHaveBeenCalledWith('http://127.0.0.1:1234/v1/kv/dots%3Aglobal-instructions', expect.objectContaining({
             headers: expect.objectContaining({ Authorization: 'Bearer fixture-token' }),
         }));
@@ -356,8 +498,17 @@ it('reclaims 49,783 confirmed rows at a 50,000-row SQLite restart and resends on
 }, 60000);
 it('checkpoints settled input history on restart and accepts the 10,001st input on the same thread', async () => {
     vi.stubEnv('HAPPY_HOSTED_INPUT_CHECKPOINT', '1');
+    const prior = fixture();
+    let digest: string | undefined;
+    try {
+        await vi.waitFor(() => expect(prior.state().status).toBe('ready'));
+        digest = prior.state().threadInstructionsDigest;
+        expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    } finally { await prior.stop(); }
+    h.start.mockClear();
     const f = fixture(false, false, state => {
         state.status = 'stopped'; state.threadId = 'native-thread'; state.afterSeq = 10000;
+        state.threadInstructionsDigest = digest;
         state.authority = { version: 1, producer: { pid: 1, start: '1', boot: randomUUID() }, revision: 1 };
         state.inputs = Array.from({ length: 10000 }, (_, n) => ({
             id: String(n + 1), seq: n + 1, epoch: 0, delivery: 'queue', text: 'same prompt', status: 'completed',
@@ -706,13 +857,14 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         f.policy({ ...f.servers, dot_memory: f.servers.happy_fixture });
         await vi.waitFor(() => expect(h.resume).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', mcpServers: expect.objectContaining({ dot_memory: f.servers.happy_fixture }) })));
         expect(f.state().threadId).toBe('native-thread'); expect(h.start).toHaveBeenCalledTimes(1);
-        expect(h.options.instructions).toContain('dot_memory_');
-        expect(h.options.instructions).toContain('只有用户级(user)和当前Dot级(dot)两层');
-        expect(h.options.instructions).toContain('缺省保守使用dot');
-        expect(h.options.instructions).toContain('无scope旧调用包括recall都默认dot');
-        expect(h.options.instructions).toContain('显式recall scope=all');
-        expect(h.options.instructions).toContain('用户级身份仅由宿主已认证账号绑定');
-        expect(h.options.instructions).toContain('当前明确用户指令始终优先于记忆');
+        const instructions = h.start.mock.calls[0]?.[0].developerInstructions;
+        expect(instructions).toContain('dot_memory_');
+        expect(instructions).toContain('只有用户级(user)和当前Dot级(dot)两层');
+        expect(instructions).toContain('缺省保守使用dot');
+        expect(instructions).toContain('无scope旧调用包括recall都默认dot');
+        expect(instructions).toContain('显式recall scope=all');
+        expect(instructions).toContain('用户级身份仅由宿主已认证账号绑定');
+        expect(instructions).toContain('当前明确用户指令始终优先于记忆');
     } finally { await f.stop(); }
 });
 
@@ -1487,7 +1639,7 @@ it('rotates bloated native thread seamlessly while preserving Relay session, mem
                 items: expect.arrayContaining([
                     expect.objectContaining({ role: 'user', content: [{ type: 'input_text', text: '继续查看构建日志' }] }),
                     expect.objectContaining({ role: 'assistant', content: [{ type: 'output_text', text: '构建日志已通过。' }] }),
-                    expect.objectContaining({ role: 'developer', content: [{ type: 'input_text', text: expect.stringContaining('Compacted summary: PR #42 ready.') }] }),
+                    expect.objectContaining({ role: 'assistant', content: [{ type: 'output_text', text: expect.stringContaining('Compacted summary: PR #42 ready.') }] }),
                 ]),
             }));
             expect(h.metadata).toHaveBeenCalled();
