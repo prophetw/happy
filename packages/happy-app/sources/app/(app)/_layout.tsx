@@ -66,6 +66,10 @@ export default function RootLayout() {
                 }}
             />
             <Stack.Screen
+                name="dot-setup"
+                options={{ headerShown: false }}
+            />
+            <Stack.Screen
                 name="inbox/index"
                 options={{
                     headerShown: false,

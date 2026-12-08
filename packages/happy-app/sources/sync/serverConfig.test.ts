@@ -8,11 +8,12 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
     delete(key: string) { values.delete(key); }
 } }));
 
-import { getServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
+import { getDefaultServerUrl, getServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
 
 beforeEach(() => {
     values.clear();
     vi.stubEnv('EXPO_PUBLIC_HAPPY_SERVER_URL', '');
+    vi.stubEnv('EXPO_PUBLIC_DOT_SETUP', '');
     vi.stubGlobal('__HAPPY_CONFIG__', undefined);
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
@@ -34,6 +35,14 @@ describe('custom server configuration', () => {
         expect(getServerUrl()).toBe('https://injected.example/relay');
         setServerUrl('https://saved.example/team/relay/');
         expect(getServerUrl()).toBe('https://saved.example/team/relay');
+    });
+
+    it('locks the setup build to its own Relay regardless of saved server settings', () => {
+        vi.stubEnv('EXPO_PUBLIC_DOT_SETUP', '1');
+        vi.stubGlobal('window', { location: { origin: 'http://127.0.0.1:18189' } });
+        setServerUrl('https://saved.example/relay');
+        expect(getDefaultServerUrl()).toBe('http://127.0.0.1:18189/home-relay');
+        expect(getServerUrl()).toBe(getDefaultServerUrl());
     });
 
     it('accepts a prefix but rejects URL components that cannot be API base URLs', () => {

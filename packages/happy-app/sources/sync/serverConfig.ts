@@ -9,7 +9,12 @@ const LOG_SERVER_KEY = 'log-server-url';
 const USE_CUSTOM_SERVER_FOR_VOICE_KEY = 'use-custom-server-for-voice';
 const DEFAULT_SERVER_URL = 'https://api.cluster-fluster.com';
 
+export function isDotSetupWeb(): boolean {
+    return process.env.EXPO_PUBLIC_DOT_SETUP === '1' && typeof window !== 'undefined';
+}
+
 export function getDefaultServerUrl(): string {
+    if (isDotSetupWeb()) return `${window.location.origin}/home-relay`;
     return normalizeServerUrl((globalThis as any).__HAPPY_CONFIG__?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL || DEFAULT_SERVER_URL);
 }
 
@@ -26,10 +31,8 @@ export function getServerUrl(): string {
         }
         return parsed.origin;
     }
-    return normalizeServerUrl(serverConfigStorage.getString(SERVER_KEY) ||
-           (globalThis as any).__HAPPY_CONFIG__?.serverUrl ||
-           process.env.EXPO_PUBLIC_HAPPY_SERVER_URL ||
-           DEFAULT_SERVER_URL);
+    if (isDotSetupWeb()) return getDefaultServerUrl();
+    return normalizeServerUrl(serverConfigStorage.getString(SERVER_KEY) || getDefaultServerUrl());
 }
 
 export function rewriteLoopbackHost(url: string): string {

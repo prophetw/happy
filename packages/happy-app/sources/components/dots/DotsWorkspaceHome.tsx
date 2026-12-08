@@ -200,6 +200,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         setModel(option.code);
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
+    const openCreate = () => {
+        const preferred = modelOptions.find(option => option.code === 'gpt-6.1-sol');
+        const option = preferred ?? modelOptions[0];
+        setModel(option?.code ?? '');
+        setEffort(preferred?.thinkingLevels.includes('xhigh') ? 'xhigh' : option?.defaultThinkingLevel ?? '');
+        setWorkerInstruction('');
+        setCreating(true);
+    };
     const canSubmit = data.ready && !formPending && !workerInstructionTooLong && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
         : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
@@ -223,7 +231,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
             <View style={[s.row, { justifyContent: 'space-between' }]}><View style={{ gap: 7, flex: 1, minWidth: 160 }}>
                 <Text accessibilityRole="header" style={s.title}>Dots</Text><Text style={s.muted}>你的长期助理与正在推进的工作。</Text>
-            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready} onPress={() => { setModel('gpt-6.1-sol'); setEffort('xhigh'); setWorkerInstruction(''); setCreating(true); }}
+            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready} onPress={openCreate}
                 style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>

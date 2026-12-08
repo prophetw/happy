@@ -18,6 +18,7 @@ import { canRouteForward, canUseRouteBack, getNavigatorCanGoBack } from '@/navig
 import { useBrowserNavigationStore } from '@/navigation/browserNavigationStore';
 import { isRunningOnMac } from '@/utils/platform';
 import { shouldShowFirstRunInstall, shouldSuppressTabletShell } from './onboarding/firstRunOnboarding';
+import { isDotSetupWeb } from '@/sync/serverConfig';
 
 const TAURI_HEADER_CONTROL_LEFT = Math.ceil(92 / DEFAULT_APP_ZOOM);
 
@@ -48,7 +49,8 @@ export const SidebarNavigator = React.memo(() => {
         isWeb,
         isRunningOnMac: runningOnMac,
     });
-    const isDesktopLayout = auth.isAuthenticated && isTablet && !suppressTabletShell;
+    const isSetupRoute = isWeb && isDotSetupWeb() && pathname === '/dot-setup';
+    const isDesktopLayout = auth.isAuthenticated && isTablet && !suppressTabletShell && !isSetupRoute;
     const showSidebar = isDesktopLayout && !zenMode;
     const { width: windowWidth } = useLayoutDimensions();
 

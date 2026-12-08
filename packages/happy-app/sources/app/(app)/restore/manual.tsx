@@ -10,6 +10,7 @@ import { decodeBase64 } from '@/encryption/base64';
 import { layout } from '@/components/layout';
 import { Modal } from '@/modal';
 import { t } from '@/text';
+import { isDotSetupWeb } from '@/sync/serverConfig';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
 const stylesheet = StyleSheet.create((theme) => ({
@@ -85,9 +86,8 @@ export default function Restore() {
             // Login with new credentials
             await auth.login(token, normalizedKey);
 
-            // Straight home. A plain back() landed on the QR restore screen
-            // underneath, which then restarted its own pairing.
-            router.dismissTo('/');
+            // Skip the QR restore screen underneath so it cannot restart pairing.
+            router.dismissTo(isDotSetupWeb() ? '../dot-setup' : '/');
 
         } catch (error) {
             console.error('Restore error:', error);
