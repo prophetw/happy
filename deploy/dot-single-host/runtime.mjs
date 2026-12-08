@@ -99,9 +99,17 @@ async function startWorker(account, projectPath) {
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
     process.env.CODEX_HOME = codexHome;
     process.env.OPENAI_API_KEY = account.apiKey;
-    if (process.env.DOT_MODEL_API_BASE) process.env.OPENAI_BASE_URL = process.env.DOT_MODEL_API_BASE;
     await writeJSON(join(codexHome, 'auth.json'), { auth_mode: 'apikey', OPENAI_API_KEY: account.apiKey });
-    await writePrivate(join(codexHome, 'config.toml'), `model = ${JSON.stringify(model)}\n`);
+    const modelConfig = [`model = ${JSON.stringify(model)}`];
+    if (process.env.DOT_MODEL_API_BASE) {
+        const baseURL = new URL(process.env.DOT_MODEL_API_BASE);
+        if (!['http:', 'https:'].includes(baseURL.protocol) || baseURL.username || baseURL.password || baseURL.search || baseURL.hash)
+            throw Error('INVALID_MODEL_ENDPOINT');
+        modelConfig.push('model_provider = "dot_acceptance"', '', '[model_providers.dot_acceptance]',
+            'name = "Dot acceptance"', `base_url = ${JSON.stringify(baseURL.href)}`,
+            'wire_api = "responses"', 'env_key = "OPENAI_API_KEY"');
+    }
+    await writePrivate(join(codexHome, 'config.toml'), modelConfig.join('\n') + '\n');
     await registerSingleHostWorker({ relayURL, happyHomeDirectory, token: account.token, secret: Buffer.from(account.secret, 'base64'),
         machineId: identity.machineID, machineKey: Buffer.from(identity.machineKey, 'base64') });
     const registration = { id: workerID, userID: account.userID, name: '本机 Codex', publicKey: identity.publicKey,
@@ -200,7 +208,7 @@ try {
     if (mode === 'worker') await startWorker(account, projectPath);
     else await startControl(account, projectPath);
 } catch (error) {
-    const safe = ['INVALID_SETUP_ORIGIN', 'INVALID_SETUP_ACCOUNT', 'INVALID_SETUP_PROJECT', 'UNSAFE_SETUP_FILE', 'WORKER_SETUP_BINDING_CHANGED', 'RUNTIME_ROLE_REQUIRED',
+    const safe = ['INVALID_SETUP_ORIGIN', 'INVALID_SETUP_ACCOUNT', 'INVALID_SETUP_PROJECT', 'INVALID_MODEL_ENDPOINT', 'UNSAFE_SETUP_FILE', 'WORKER_SETUP_BINDING_CHANGED', 'RUNTIME_ROLE_REQUIRED',
         'CONTROL_STARTUP_REJECTED', 'CONTROL_LISTEN_FAILED', 'AUTOMATION_HAPPY_HOME_MISMATCH', 'AUTOMATION_EXISTING_MACHINE_UNVERIFIED',
         'SINGLE_HOST_WORKER_ACCOUNT_CHANGED', 'SINGLE_HOST_WORKER_MACHINE_CHANGED'];
     report(safe.includes(error?.message) ? error.message : (mode === 'worker' ? 'WORKER_START_FAILED' : 'CONTROL_START_FAILED'));
