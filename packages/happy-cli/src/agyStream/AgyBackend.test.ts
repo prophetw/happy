@@ -6,11 +6,7 @@ import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { AgyTokenSpeedTracker } from './tokenSpeed';
 
 function makeFakeChild() {
-  const stdin = {
-    writable: true,
-    write: vi.fn(),
-    end: vi.fn(),
-  };
+  const stdin = Object.assign(new EventEmitter(), { writable: true, write: vi.fn(), end: vi.fn() });
   const stdout = new EventEmitter() as EventEmitter & { setEncoding: (e: string) => void };
   const stderr = new EventEmitter() as EventEmitter & { setEncoding: (e: string) => void };
   stdout.setEncoding = () => {};
@@ -527,6 +523,12 @@ describe('AgyBackend persistent single-process', () => {
     // Turn 1: tool error + model response
     const turn1 = backend.sendPrompt('/work', 'prompt 1');
     await new Promise((r) => setTimeout(r, 10));
+    stdout.emit('data', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 0, step_type: 'tool', state: 'ERROR',
+        tool_info: { error: { message: "invalid arguments:\n- missing property 'Pattern'" } } },
+    }) + '\n');
+
 
     stdout.emit(
       'data',

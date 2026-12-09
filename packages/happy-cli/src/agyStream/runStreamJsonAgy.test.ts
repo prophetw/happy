@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => {
       sessionId,
       getMetadata: vi.fn(() => currentMetadata),
       suppressNextArchiveSignal: vi.fn(),
+      skipExistingMessages: vi.fn(),
       getAgentState: () => agentState,
       updateMetadata: vi.fn((update: any) => { currentMetadata = update(currentMetadata); }),
       updateAgentState: vi.fn((update: any) => { agentState = update(agentState); }),
@@ -50,6 +51,7 @@ const mocks = vi.hoisted(() => {
     apiCreate: vi.fn<(...args: any[]) => Promise<any>>(),
     push: vi.fn<(...args: any[]) => any>(), post: vi.fn<(...args: any[]) => Promise<any>>(),
     reconnect: vi.fn<(...args: any[]) => any>(),
+    readDeliveryCursor: vi.fn<() => number | null>(() => null),
     registerKill: vi.fn((_rpc: unknown, _handler: () => Promise<void>) => {}),
     createBackend: vi.fn<(...args: any[]) => any>(),
     prepareImages: vi.fn<(...args: any[]) => Promise<any>>(),
@@ -64,6 +66,7 @@ const mocks = vi.hoisted(() => {
 vi.mock('axios', () => ({ default: { post: mocks.post } }));
 vi.mock('@/api/api', () => ({ ApiClient: { create: mocks.apiCreate } }));
 vi.mock('@/persistence', () => ({ readSettings: vi.fn(async () => ({ machineId: 'machine-1' })) }));
+vi.mock('@/claude/sessionDeliveryCursor', () => ({ ensureSessionDeliveryCursor: () => 0, readSessionDeliveryCursor: mocks.readDeliveryCursor }));
 vi.mock('@/daemon/run', () => ({ initialMachineMetadata: {} }));
 vi.mock('@/daemon/controlClient', () => ({ notifyDaemonSessionStarted: vi.fn(async () => ({})) }));
 vi.mock('@/utils/createSessionMetadata', () => ({
@@ -127,6 +130,7 @@ describe('AGY session push notifications', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);
+    mocks.readDeliveryCursor.mockReset().mockReturnValue(null);
     mocks.listeners.clear();
     mocks.rpcHandlers.clear();
     session = mocks.makeSession('session-1');
@@ -279,6 +283,21 @@ describe('AGY session push notifications', () => {
     expect(state?.usageLimits?.windows).toHaveLength(2);
   });
 
+  it.each([17, null])('uses the AGY delivery receipt or legacy history policy when reconnecting (%s)', async cursor => {
+    vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'session-1');
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32).toString('base64'));
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'dataKey');
+    mocks.readDeliveryCursor.mockReturnValue(cursor);
+    try {
+      await start('cli');
+      const { sessionOptions } = mocks.reconnect.mock.calls[0][0];
+      expect(sessionOptions.initialReceivedSeq).toBe(cursor ?? undefined);
+      expect(session.skipExistingMessages).toHaveBeenCalledTimes(cursor === null ? 1 : 0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function send(text: string) {
     const onMessage = session.onUserMessage.mock.calls[0][0];
     await onMessage({ content: { text }, meta: {} });
@@ -291,7 +310,7 @@ describe('AGY session push notifications', () => {
     const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
     const result = (response: string) => frame({ event: 'result', result: { status: 'SUCCESS', response } });
     const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
-      stdin: { writable: true, write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
+      stdin: Object.assign(new EventEmitter(), { writable: true, write: vi.fn(), end: vi.fn() }), kill: vi.fn() });
     child.kill.mockImplementation((signal: string) => {
       child.killed = true;
       queueMicrotask(() => child.emit('close', null, signal));
@@ -346,7 +365,7 @@ describe('AGY session push notifications', () => {
     const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
     const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
     const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
-      stdin: { writable: true, write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
+      stdin: Object.assign(new EventEmitter(), { writable: true, write: vi.fn(), end: vi.fn() }), kill: vi.fn() });
     child.kill.mockImplementation(() => { child.killed = true; queueMicrotask(() => child.emit('close', 0)); return true; });
     child.stdin.write.mockImplementation(() => {
       queueMicrotask(() => {

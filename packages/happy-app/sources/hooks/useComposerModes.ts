@@ -95,11 +95,14 @@ export function useComposerModes(
                 metadata?.permissionMode,
                 metadata?.session?.permissionMode,
             ] : [
+                flavor === 'agy' && options?.established === true && metadata?.dangerouslySkipPermissions
+                    ? 'bypassPermissions' : undefined,
                 effectiveAgentDefaults.permissionMode,
                 metadata?.currentOperatingModeCode,
             ]),
         ])
-    ), [availableModes, session?.permissionMode, effectiveAgentDefaults.permissionMode, metadata?.currentOperatingModeCode, metadata?.permissionMode, metadata?.session?.permissionMode, isRig]);
+    ), [availableModes, session?.permissionMode, effectiveAgentDefaults.permissionMode, metadata?.currentOperatingModeCode, metadata?.permissionMode, metadata?.session?.permissionMode,
+        metadata?.dangerouslySkipPermissions, flavor, options?.established, isRig]);
 
     // Agents whose sessions can be launched outside this app report the model
     // they are actually running in `metadata.currentModelCode`. An Agy session

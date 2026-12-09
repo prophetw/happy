@@ -97,6 +97,7 @@ export class AgyBackend implements AgentBackend {
   private models?: DiscoveredModel[];
   private conversationId: string | null = null;
   private cancelledChild?: ChildProcess;
+  private readonly recentToolErrors = new Set<string>();
 
   private child: ChildProcess | null = null;
   private readonly liveParsers = new Map<ChildProcess, StreamJsonParser>();
@@ -183,6 +184,7 @@ export class AgyBackend implements AgentBackend {
   setConversationId(id: string | null): void {
     if (id && id !== this.conversationId) {
       this.conversationId = id;
+      this.recentToolErrors.clear();
       for (const listener of this.conversationIdListeners) {
         try {
           listener(id);
@@ -247,6 +249,7 @@ export class AgyBackend implements AgentBackend {
       if (!stdin?.writable) throw new Error('AGY exited before receiving the input.');
 
       let response = '';
+      let hasAnswer = false;
       let responseStep: number | undefined;
       let responseComplete = false;
       const turnPromise = new Promise<void>((resolve, reject) => {
@@ -262,9 +265,19 @@ export class AgyBackend implements AgentBackend {
             if (responseStep !== step.step_index) response = '';
             responseStep = step.step_index;
             response += step.text_delta ?? '';
+            hasAnswer ||= Boolean(step.text_delta?.trim());
             responseComplete = step.state === 'DONE';
           } else if (step.step_type === 'tool' || step.step_type === 'reasoning' || step.step_type === 'process') {
             responseComplete = false;
+            const toolError = step.tool_info?.error;
+            if (step.step_type === 'tool' && step.state === 'ERROR' && toolError
+              && typeof toolError === 'object' && 'message' in toolError && typeof toolError.message === 'string') {
+              this.recentToolErrors.add(toolError.message);
+              if (this.recentToolErrors.size > 16) {
+                const oldest = this.recentToolErrors.values().next().value;
+                if (oldest !== undefined) this.recentToolErrors.delete(oldest);
+              }
+            }
           }
         },
         onInit: (event) => {
@@ -285,10 +298,9 @@ export class AgyBackend implements AgentBackend {
             this.activeTurnResolve?.();
           } else if (result.status === 'ERROR') {
             // Some versions repeat historical tool errors in result.status.
-            // Require a completed response step from this prompt that matches
-            // result.response before treating that legacy result as successful.
-            const hasAnswer = Boolean(response.trim());
-            if (responseComplete && hasAnswer && result.response?.trim() === response.trim()) {
+            // Match both the original tool failure and today's completed output.
+            if (result.error && this.recentToolErrors.has(result.error)
+              && responseComplete && response.trim() && result.response?.trim() === response.trim()) {
               this.activeTurnResolve?.();
             } else {
               this.activeTurnReject?.(new AgyTurnError(result.error || 'AGY reported a failed turn.',
@@ -512,6 +524,9 @@ export class AgyBackend implements AgentBackend {
         }
       });
 
+      child.stdin?.on('error', error => {
+        if (this.child === child) this.activeTurnReject?.(error);
+      });
       child.on('error', (err: Error) => {
         if (!initialized) {
           initialized = true;

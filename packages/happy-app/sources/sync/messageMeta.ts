@@ -129,7 +129,13 @@ export function resolveMessageModeMeta(
 
     if (flavor === 'codex' || flavor === 'agy') {
         const defaults = resolveAgentDefaultConfig(settings?.agentDefaultOverrides, flavor, cliVersion);
-        meta.permissionMode = supported(retirePermissionMode(session.permissionMode ?? defaults.permissionMode));
+        const nativeAgySession = flavor === 'agy' && options?.isNewSession !== true
+            && (session.metadata?.agyEngine === 'acp' || session.metadata?.agyEngine === 'stream-json'
+                || session.metadata?.agyAcpSessionId || session.metadata?.agyConversationId);
+        // An established AGY process owns its launch permissions. Sending the
+        // account default here could restart ACP or make stream-json reject the input.
+        const mode = session.permissionMode ?? (nativeAgySession ? undefined : defaults.permissionMode);
+        if (mode !== undefined) meta.permissionMode = supported(retirePermissionMode(mode));
 
         if (flavor === 'agy') {
             // An Agy session can be launched by the daemon, the terminal or an

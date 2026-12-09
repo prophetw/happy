@@ -123,6 +123,13 @@ it('uses the original AGY protocol and refuses an ACP session without its native
         .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp', '--permission-mode', 'plan']);
     expect(buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, currentOperatingModeCode: 'default',
         agyAcpPermissionMode: 'bypassPermissions' } }).args).toContain('bypassPermissions');
+    expect(buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, agyAcpPermissionMode: 'default',
+        currentModelCode: 'gemini-4-hydrogen', currentThoughtLevelCode: 'high' } }).args)
+        .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp', '--permission-mode', 'default',
+            '--effort', 'high', '--model', 'gemini-4-hydrogen']);
+    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyConversationId: 'old-native',
+        currentModelCode: 'Gemini 4 Hydrogen (High)', dangerouslySkipPermissions: true } }).args)
+        .toEqual(['agy', '--resume', 'old-native', '--permission-mode', 'bypassPermissions', '--model', 'Gemini 4 Hydrogen (High)']);
     expect(() => buildResumeLaunch(acp)).toThrow('no confirmed AGY ACP permission mode');
     expect(() => buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, agyAcpPermissionMode: 'read-only',
         currentOperatingModeCode: 'default' } })).toThrow('no confirmed AGY ACP permission mode');

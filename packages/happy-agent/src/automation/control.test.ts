@@ -180,6 +180,26 @@ describe('scoped JSONL automation contract', () => {
         expect(redactValue({ 'access-token': 'raw-token', 'client-secret': 'raw-secret', 'x-api-key': 'raw-key', nested: { safe: 'visible' } }))
             .toEqual({ 'access-token': '[REDACTED]', 'client-secret': '[REDACTED]', 'x-api-key': '[REDACTED]', nested: { safe: 'visible' } });
     });
+    it('returns a redacted AGY native failure with its bound turn outcome', async () => {
+        const s = setup();
+        s.transport.sessions.mockResolvedValueOnce({
+            sessions: [{ ...session, metadata: { ...session.metadata!, flavor: 'agy' } }],
+            nextCursor: null,
+        });
+        const row = (seq: number, ev: Record<string, unknown>) => ({
+            id: `msg${seq}`, seq, localId: null, content: { role: 'session', content: { role: 'agent', turn: 't1', ev } },
+        });
+        s.transport.messagesBefore.mockResolvedValueOnce({ messages: [
+            row(13, { t: 'turn-end', status: 'failed', errorCode: 'agyNativeNotFound' }),
+            row(12, { t: 'service', text: 'Error: NOT_FOUND (code 404); token=fixtureSecret' }),
+            row(11, { t: 'turn-start' }),
+        ], hasMore: false });
+        expect(await call(s, req('sessions.result', { sessionID: 's1', turnID: 't1', view: 'compact' }))).toMatchObject({
+            data: { ready: true, outcome: 'failed', messages: expect.arrayContaining([
+                expect.objectContaining({ kind: 'text', turnID: 't1', text: 'Error: NOT_FOUND (code 404); token=[REDACTED]' }),
+            ]) },
+        });
+    });
     it('paginates sessions beyond v1 150 limit and filters unauthorized records', async () => {
         const s = setup();
         s.transport.sessions.mockResolvedValueOnce({ sessions: [], nextCursor: 'cursor_v1_next' });

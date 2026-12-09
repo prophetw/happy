@@ -1,7 +1,11 @@
 const readline = require('node:readline');
 const { appendFileSync } = require('node:fs');
 
-const sessionId = '12345678-1234-1234-1234-123456789abc';
+const args = process.argv.slice(2);
+const streamJson = args.includes('--input-format');
+const acpId = '12345678-1234-1234-1234-123456789abc';
+const streamId = '87654321-4321-4321-4321-fedcba987654';
+const sessionId = streamJson ? streamId : acpId;
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const update = update => send({ method: 'session/update', params: { sessionId, update } });
 const reply = (id, result) => send({ id, result });
@@ -9,7 +13,7 @@ let active;
 const choices = { model: 'gemini-4-neon', thought_level: 'high', mode: 'default' };
 const config = () => ({
   configOptions: [
-    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
+    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'], ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
     ['thought_level', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']]],
     ['mode', [['default', 'Default'], ['plan', 'Plan']]],
   ].filter(([id]) => id !== 'thought_level' || choices.model !== 'gemini-pro-orchestrator-neon').map(([id, options]) => ({
@@ -24,16 +28,51 @@ if (process.argv[2] === 'acp' && process.argv[3] === '--help') {
   if (!process.env.AGY_TEST_NO_BYPASS_FLAG) console.log('  --dangerously-skip-permissions    Auto-approve all tool permission requests');
   process.exit(0);
 }
-if (process.argv[2] === 'conversations') {
-  console.log(sessionId + ' fixture');
+if (args[0] === 'conversations') {
+  console.log(acpId + ' fixture');
+  console.log(streamId + ' fixture');
+  process.exit(0);
+}
+if (args[0] === '--version') {
+  console.log('1.5.27');
+  process.exit(0);
+}
+if (args[0] === 'models') {
+  console.log('orchestrator-neon\tOrchestrator (Neon)');
+  console.log('hydrogen-high\tGemini 4 Hydrogen (High)');
   process.exit(0);
 }
 
 const warning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
-const args = process.argv.slice(2);
+const frames = readline.createInterface({ input: process.stdin });
+if (streamJson) {
+  const model = args[args.indexOf('--model') + 1];
+  const frame = object => process.stdout.write(JSON.stringify(object) + '\n');
+  const step = (step_type, state, data) => frame({
+    event: 'step_update', step_update: { step_index: step_type === 'tool' ? 1 : 2, step_type, state, ...data },
+  });
+  record({ method: 'stream/start', model, previous: args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null });
+  frame({ event: 'init', conversation_id: sessionId, init: { model } });
+  frames.on('line', line => {
+    const text = JSON.parse(line).message.content;
+    record({ method: 'stream/prompt', text });
+    if (text === 'warning then disconnect') process.exit(0);
+    const failure = text === 'native warning' || text === 'partial then warning';
+    const response = text === 'partial then warning' ? 'Partial answer' : text === 'describe 404' ? 'The request returned HTTP 404.' : 'first last';
+    step('tool', 'ACTIVE', { tool_name: 'probe' });
+    step('tool', 'DONE', { tool_name: 'probe', tool_info: { output: 'Observed HTTP 404 in fixture output' } });
+    if (!failure || text === 'partial then warning') {
+      step('agent_response', failure ? 'ACTIVE' : 'DONE', { text_delta: response, usage: { input_tokens: 123, output_tokens: 2 } });
+    }
+    if (text === 'warning then cancel') return;
+    frame({ event: 'result', result: { conversation_id: sessionId, status: failure ? 'ERROR' : 'SUCCESS',
+      ...(failure ? { error: warning.trim() } : { response }), usage: { input_tokens: 123, output_tokens: 2 } } });
+  });
+  return;
+}
 const bypass = args.includes('--dangerously-skip-permissions');
 
-readline.createInterface({ input: process.stdin }).on('line', line => {
+frames.on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   switch (method) {
     case 'initialize':
@@ -70,6 +109,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       }
       if (['native warning', 'partial then warning', 'describe 404', 'warning then recovery', 'warning then cancel', 'warning then disconnect'].includes(status)) {
         update({ sessionUpdate: 'usage_update', used: 123, size: 1048576 });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'probe', title: 'Fixture probe', kind: 'other', status: 'in_progress' });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'probe', status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Observed HTTP 404 in fixture output' } }] });
         if (status === 'partial then warning') chunk('Partial answer');
         chunk(status === 'describe 404' ? 'The request returned HTTP 404.' : warning);
         if (status === 'warning then cancel') break;

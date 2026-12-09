@@ -106,6 +106,14 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
             const mode = savedAgyAcpPermissionMode(metadata);
             if (!mode) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
             args.push('--permission-mode', mode);
+            if (metadata.currentThoughtLevelCode && metadata.thoughtLevels?.length !== 0) {
+                args.push('--effort', metadata.currentThoughtLevelCode);
+            }
+        } else if (engine === 'stream-json' && metadata.dangerouslySkipPermissions) {
+            args.push('--permission-mode', 'bypassPermissions');
+        }
+        if (metadata.currentModelCode && metadata.currentModelCode !== 'default') {
+            args.push('--model', metadata.currentModelCode);
         }
         return {
             cwd: metadata.path,

@@ -1,4 +1,5 @@
 import { redact } from 'happy-agent/automation';
+import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
 /**
  * Agy Session Runner
  *
@@ -202,6 +203,11 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     log(`Happy Session ID: ${response.id}`);
   }
 
+  const deliveredSeq = native && response
+    ? reconnecting ? readSessionDeliveryCursor(response.id) : ensureSessionDeliveryCursor(response.id)
+    : null;
+  const receiveAfter = wakeAfterSeq === undefined ? deliveredSeq : Math.max(wakeAfterSeq, deliveredSeq ?? 0);
+
   let session: ApiSessionClient;
   let permissionHandler: AgyPermissionHandler;
   const { session: initialSession, reconnectionHandle } = setupOfflineReconnection({
@@ -210,9 +216,11 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     metadata,
     state,
     response: reconnecting && response && wakeAfterSeq === undefined ? { ...response, metadataVersion: -1 } : response,
-    ...(sleepScope ? { sessionOptions: { requireOutboxReceipts: true,
-      ...(wakeAfterSeq !== undefined ? { initialReceivedSeq: wakeAfterSeq, deferMessageReception: true } : {}),
-    } } : {}),
+    sessionOptions: {
+      ...(sleepScope && { requireOutboxReceipts: true }),
+      ...(receiveAfter !== null && { initialReceivedSeq: receiveAfter }),
+      ...(wakeAfterSeq !== undefined && { deferMessageReception: true }),
+    },
     onSessionSwap: (newSession) => {
       session = newSession;
       if (permissionHandler) {
@@ -221,7 +229,12 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     },
   });
   session = initialSession;
-  if (reconnecting) session.suppressNextArchiveSignal();
+  if (reconnecting) {
+    session.suppressNextArchiveSignal();
+    // Legacy sessions have no delivery receipt. Reuse the established legacy
+    // policy, which honors a queued resume's explicit pre-launch cursor.
+    if (native && deliveredSeq === null && wakeAfterSeq === undefined) session.skipExistingMessages();
+  }
   if (reconnecting && wakeAfterSeq === undefined) {
     session.updateMetadata(current => ({
       ...current, hostPid: metadata.hostPid, lifecycleState: 'running', lifecycleStateSince: Date.now(), archivedBy: undefined,
@@ -769,7 +782,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         }
       }
 
-      if ((taskSleep || acpBackend) && readOnlyCommand) {
+      if (nativeBackend && readOnlyCommand) {
         session.markUserMessageDelivered(batch.seq);
       }
       if (specialCommand.type === 'clear') {
@@ -957,10 +970,14 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           }));
         }
         if (abortCountAtTurnStart === abortCount) {
+          const deliverInput = () => {
+            if (abortCountAtTurnStart !== abortCount) throw new AgyTurnCancelledError();
+            session.markUserMessageDelivered(batch.seq);
+          };
           if (acpBackend) {
-            await acpBackend.sendTurn(promptToSend, batch.attachments ?? [], () => session.markUserMessageDelivered(batch.seq));
+            await acpBackend.sendTurn(promptToSend, batch.attachments ?? [], deliverInput);
           } else if (backend instanceof AgyBackend) {
-            await backend.sendPrompt(process.cwd(), promptToSend, () => session.markUserMessageDelivered(batch.seq));
+            await backend.sendPrompt(process.cwd(), promptToSend, deliverInput);
           } else if ('sendPrompt' in backend) {
             await backend.sendPrompt(process.cwd(), promptToSend);
           }

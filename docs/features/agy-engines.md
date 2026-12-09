@@ -4,6 +4,7 @@ Happy selects an Antigravity engine when starting a session. All engines use the
 
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | verified fresh launches | ACP stdio with native config, permissions and prompt results |
 | `stream-json` | `packages/happy-cli/src/agyStream/` | Compatibility path | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
 | `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh ordinary launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
@@ -93,6 +94,37 @@ App-side resume of a historical stream-json session also passes the saved
 `agyConversationId` through to the same stream-json engine. The daemon also re-fetches agy
 session records that predate `agyConversationId` bookkeeping. Legacy sessions
 keep using the `AGY_CONVERSATIONS_CACHE` heuristic.
+
+## Native ACP and stream-json sessions
+
+A fresh session can use native ACP on a verified AGY version. Explicit
+`--engine acp` and `--engine stream-json` pin the protocol. Resume uses the
+saved engine and its native ID. A bare legacy `--resume` uses stream-json.
+Happy records the input cursor immediately before native handoff so a
+disconnect or subsequent resume can skip already handed-off inputs. Existing
+native sessions keep their launch permissions on ordinary composer sends.
+
+The machine's `agy models` catalog lists launch options. After ACP starts,
+the composer uses the native config snapshot for the running model's label
+and available thought levels. An empty `thoughtLevels` list means the live
+model has no effort selector. An absent list means no capability was
+reported. Stream-json applies the model as a process argument and checks
+`init.model` on versions that supply it. Its fixed model variants carry
+their effort in the model name.
+
+Happy uses the ACP prompt response or the stream-json result to close a turn.
+An ACP JSON-RPC error response confirms failure. For AGY 1.5.27, the exact
+standalone `⚠ NOT_FOUND (code 404): Requested entity was not found.` frame
+followed by `end_turn` is handled as a terminal warning. Prior visible output
+is retained with a partial outcome. A later text or tool update disqualifies
+the warning as terminal. Cancelled prompts keep their cancellation outcome.
+A lost response reports a confirmation failure. The underlying provider
+resource cannot be identified from this warning alone.
+
+ACP `usage_update` supplies the current context count and window size.
+Prompt usage is accounted separately and cannot overwrite those confirmed
+context values. Stream-json uses its step counts and the existing same-session
+statusline fallback.
 
 ## Operations
 

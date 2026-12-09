@@ -172,7 +172,7 @@ export class AutomationControl {
     ) {
         const session = await this.session(sessionID);
         const metadata = obj(session.metadata);
-        const includeServiceErrors = metadata.flavor === 'codebuddy';
+        const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy';
         const schedulingCodexThread = metadata.flavor === 'codex' && typeof metadata.codexThreadId === 'string'
             ? metadata.codexThreadId : undefined;
         let cursor = selectCursor(session);
@@ -256,7 +256,7 @@ export class AutomationControl {
             const cursor = integer(req.cursor, 0, Number.MAX_SAFE_INTEGER), limit = integer(req.limit, 100, 500);
             if (!limit || req.view !== undefined && (req.view !== 'compact' || req.cursor !== undefined)) throw new ControlError('INVALID_REQUEST');
             const metadata = obj(session.metadata);
-            const includeServiceErrors = metadata.flavor === 'codebuddy';
+            const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy';
             if (req.view === 'compact') {
                 const read = this.transport.messagesBefore;
                 if (!read) throw new ControlError('COMPACT_READ_UNAVAILABLE');

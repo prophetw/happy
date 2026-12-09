@@ -102,6 +102,16 @@ describe('resolveMessageModeMeta', () => {
         });
     });
 
+    it.each(['acp', 'stream-json'])('leaves the established %s permission mode with the native session', agyEngine => {
+        const session = {
+            permissionMode: null, modelMode: null, effortLevel: null,
+            metadata: { flavor: 'agy', agyEngine, automationTask: true, dangerouslySkipPermissions: true },
+        } as const;
+        expect(resolveMessageModeMeta(session as any)).toEqual({});
+        expect(resolveMessageModeMeta({ ...session, permissionMode: 'bypassPermissions' } as any))
+            .toEqual({ permissionMode: 'bypassPermissions' });
+    });
+
     it('omits the model for an existing Agy session that has not reported one', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,
