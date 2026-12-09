@@ -128,6 +128,20 @@ describe('durable encrypted automation RPC contract', () => {
         expect(await s.control(cancel)).toMatchObject({ state: 'cancel_requested', process: 'stopped' });
         expect(s.stop).toHaveBeenCalledTimes(1);
     });
+    it('cancels an existing session with an AGY-only grant without selecting the default launch agent', async () => {
+        const s = setup();
+        const catalog = [{ agent: 'agy', models: ['default'], permissionModes: ['default'], efforts: [],
+            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' }];
+        const agents = [{ agent: 'agy' as const, models: [], permissionModes: ['default'] }];
+        const control = createAutomationControl({ ...s, options: () => ({ defaultAgent: 'codex', catalog, policy: { version: 1, agents } }) });
+        const grant = { options: { agents } };
+        expect(await control(create, grant)).toMatchObject({ errorCode: 'OPTION_DENIED' });
+        const cancel = { version: 1, operation: 'cancel', requestID: 'c1', sessionID: 's1' };
+        expect(await control(cancel, grant)).toMatchObject({ state: 'cancel_requested', process: 'running' });
+        expect(await control(cancel, grant)).toMatchObject({ state: 'cancel_requested' });
+        expect(s.stop).toHaveBeenCalledExactlyOnceWith('s1');
+        expect(s.spawn).not.toHaveBeenCalled();
+    });
     it('fails closed on bad IDs/versions and keeps dispatch exceptions uncertain', async () => {
         const s = setup();
         expect(await s.control({ ...create, version: 2 })).toMatchObject({ errorCode: 'UNSUPPORTED_VERSION' });

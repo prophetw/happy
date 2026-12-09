@@ -195,7 +195,7 @@ export function createAutomationControl(deps: Dependencies) {
             let launch: ResolvedTaskOptions = CODEX_AUTOMATION_DEFAULTS;
             const parsed = taskOptionsSchema.safeParse(req.options ?? {});
             if (!parsed.success) throw new Error('INVALID_REQUEST');
-            if (deps.options) {
+            if (operation === 'create' && deps.options) {
                 const { defaultAgent, catalog, policy } = deps.options();
                 try { launch = resolveTaskOptions(parsed.data, policyForCodeBuddyApproval(policy, grant?.codebuddyLaunch), grant?.options, defaultAgent, catalog); }
                 catch (error) { if (error instanceof OptionsDenied) return { version: 1, errorCode: 'OPTION_DENIED' }; throw error; }
