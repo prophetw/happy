@@ -241,3 +241,9 @@ export function mergeAcpSessionConfigIntoMetadata<T extends AcpMetadata>(metadat
 
   return next;
 }
+
+export function codeBuddyNativeEfforts(meta: Record<string, unknown> | null | undefined): string[] | undefined {
+  if (!Array.isArray(meta?.effortOptions)) return undefined;
+  return [...new Set(flattenConfigSelectOptions(meta.effortOptions).map(option => option.code)
+    .filter(code => /^[A-Za-z0-9_.:\[\]-]{1,128}$/.test(code)))].slice(0, 32);
+}

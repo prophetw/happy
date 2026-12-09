@@ -14,7 +14,7 @@ export type TaskResumeContext = {
     afterSeq: number;
     options?: ResolvedTaskOptions;
     workspace?: { id: string; temporaryDirectory: string; port: number; restriction?: 'text' | 'inspect'; idleSleep?: boolean };
-    beforeLaunch: (parked?: boolean) => Promise<void>;
+    beforeLaunch: (parked?: boolean, codeBuddySelection?: { model: string; effort: string }) => Promise<void>;
 };
 
 export type MessagePage = { messages: { id: string; seq: number; localId: string | null; content: unknown }[]; hasMore: boolean };

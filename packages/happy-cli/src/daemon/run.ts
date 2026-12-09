@@ -450,9 +450,6 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (options.token) {
           return { type: 'error', errorMessage: 'CodeBuddy uses the CLI login on the selected machine. Run codebuddy and use /login there.' };
         }
-        if (options.effortLevel) {
-          return { type: 'error', errorMessage: 'Select CodeBuddy reasoning level after the session starts.' };
-        }
       }
       let directoryCreated = false;
 
@@ -1344,12 +1341,13 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           || (!nativeSleepSessionId(metadata) && metadata.flavor === 'agy')
           || (!metadata.codebuddySessionId && metadata.flavor === 'codebuddy');
         const refreshAgyPermission = flavor === 'agy' && savedAgyEngine(metadata) === 'acp' && !sleeping && !task;
-        if (needsFetch || refreshAgyPermission) {
+        const refreshCodeBuddy = flavor === 'codebuddy' && !sleeping && !task;
+        if (needsFetch || refreshAgyPermission || refreshCodeBuddy) {
           logger.debug(`[DAEMON RUN] Refreshing provider metadata for session ${happySessionId}`);
           // Ordinary ACP resume needs the latest mode, which may have changed
           // since startup. Read the specific session, including older rows
           // outside the legacy /v1/sessions listing.
-          const page = refreshAgyPermission
+          const page = refreshAgyPermission || refreshCodeBuddy
             ? await readCodexSleepPage(configuration.serverUrl, credentials.token, happySessionId, 0, 1, encryption).catch(() => undefined)
             : undefined;
           const serverMetadata = page?.kind === 'page' ? page.metadata : page?.kind === 'deleted' ? null
@@ -1360,17 +1358,32 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             || (metadata.agyAcpSessionId && serverMetadata.agyAcpSessionId !== metadata.agyAcpSessionId))) {
             throw new Error('The saved AGY ACP session and permissions could not be confirmed on Relay.');
           }
-          if (serverMetadata && (flavor !== 'agy' || !metadata.agyEngine
+          if (refreshCodeBuddy && (serverMetadata?.machineId !== metadata.machineId
+            || serverMetadata?.path !== metadata.path || serverMetadata?.flavor !== 'codebuddy'
+            || (metadata.codebuddySessionId && serverMetadata.codebuddySessionId !== metadata.codebuddySessionId))) {
+            if (metadata.codebuddyConfirmedEffort || fallback?.metadata.codebuddyConfirmedEffort) {
+              throw new Error('The latest CodeBuddy model and reasoning level could not be confirmed on Relay.');
+            }
+          } else if (serverMetadata && (flavor !== 'agy' || !metadata.agyEngine
             || savedAgyEngine(serverMetadata) === savedAgyEngine(metadata))) {
             metadata = serverMetadata;
+            if (refreshCodeBuddy && page?.kind === 'page') {
+              const { seq, metadataVersion, agentStateVersion } = page.sleepState;
+              encryption = { ...encryption, seq, metadataVersion, agentStateVersion };
+            }
             if (tracked && !task) {
               tracked.happySessionMetadataFromLocalWebhook = serverMetadata;
             }
           }
         }
 
+        const codeBuddyModelOverride = flavor === 'codebuddy' && !task && options?.model !== 'default' ? options?.model : undefined;
+        const codeBuddySelection = flavor === 'codebuddy'
+          && (!codeBuddyModelOverride || metadata.codebuddyConfirmedEffort?.model === codeBuddyModelOverride)
+          ? metadata.codebuddyConfirmedEffort : undefined;
         const launch = buildResumeLaunch(
-          { id: happySessionId, active: true, metadata },
+          { id: happySessionId, active: true, metadata: codeBuddySelection === metadata.codebuddyConfirmedEffort
+            ? metadata : { ...metadata, codebuddyConfirmedEffort: undefined } },
           { startedBy: 'daemon', claudeStartingMode: 'remote' },
         );
 
@@ -1382,8 +1395,14 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               || (task.options && launch.args[0] !== task.options.agent)) {
             throw new Error('Automation resume requires the original directory and native agent session.');
           }
-          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: task.options?.model,
-            permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode, effortLevel: task.options?.effort }, launch.args[0]);
+          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: codeBuddySelection ? undefined : task.options?.model,
+            permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode,
+            effortLevel: flavor === 'codebuddy' ? undefined : task.options?.effort }, launch.args[0]);
+        } else if (flavor === 'codebuddy') {
+          const resume = sleeping?.codexSleep.resume;
+          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd,
+            modelMode: codeBuddySelection ? undefined : codeBuddyModelOverride ?? resume?.model,
+            permissionMode: options?.permissionMode ?? resume?.permissionMode }, flavor);
         } else if (sleeping?.codexSleep.resume) {
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: sleeping.codexSleep.resume.model,
             permissionMode: resumeAgyAcp ? undefined : sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, launch.args[0]);
@@ -1433,7 +1452,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               return { type: 'error', errorMessage: 'The previous task backend may still be running.' };
             }
           }
-          await task?.beforeLaunch(!!parkedTask);
+          await task?.beforeLaunch(!!parkedTask, codeBuddySelection);
           if (cancelledResumes.has(happySessionId)) {
             return { type: 'error', errorMessage: `Resume of session ${happySessionId} was cancelled by a stop request.` };
           }

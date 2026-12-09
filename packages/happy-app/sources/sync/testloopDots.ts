@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
+import { codeBuddyModelEfforts, defaultCodeBuddyEffort, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -30,7 +30,21 @@ export const dotDispatchCatalog = z.object({
         agent: launchID, models: z.array(launchModel).max(256), efforts: z.array(launchID).max(32),
         defaultModel: launchModel, defaultEffort: launchID.or(z.literal('')),
     })).max(8),
+    codebuddy: z.object({
+        currentModel: launchModel.optional(),
+        models: z.array(z.object({ model: launchModel, effortOptions: z.array(launchID).max(32).optional() })).max(256),
+    }).optional(),
 });
+
+type DispatchCatalog = z.infer<typeof dotDispatchCatalog>;
+
+export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined, agent: DispatchCatalog['agents'][number] | undefined, model?: string) {
+    if (!agent) return { values: [], defaultEffort: undefined, known: false };
+    if (agent.agent !== 'codebuddy') return { values: agent.efforts, defaultEffort: agent.defaultEffort, known: true };
+    const values = codeBuddyModelEfforts(catalog?.codebuddy, model ?? agent.defaultModel);
+    return { values: values ?? [], defaultEffort: defaultCodeBuddyEffort(values), known: values !== undefined };
+}
+
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const dotAgentSchema = z.enum(['codex', 'claude']);
 const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();

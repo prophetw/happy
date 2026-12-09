@@ -4,7 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useUnistyles } from 'react-native-unistyles';
 import { NativeOptionsPicker, type NativeOptionsPickerOption } from '@/components/NativeOptionsPicker';
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
-import type { TestloopDot } from '@/sync/testloopDots';
+import { dispatchModelEfforts, type TestloopDot } from '@/sync/testloopDots';
 import type { useDotDispatchOptions } from './useDotDispatchOptions';
 
 type DispatchDefaults = NonNullable<TestloopDot['dispatchDefaults']>;
@@ -50,12 +50,16 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
     const agent = catalog?.agents.find(option => option.agent === (value?.agent ?? catalog.defaultAgent));
     const agentChoices = toChoices(catalog?.agents.map(option => option.agent) ?? []);
     const models = toChoices(agent?.models ?? []);
-    const efforts = toChoices(agent?.efforts ?? []);
+    const reasoning = dispatchModelEfforts(catalog, agent, value?.model);
+    const efforts = toChoices(reasoning.values);
     const agentState = optionState(value?.agent, agentChoices, systemDefault(catalog?.defaultAgent), !!catalog);
     const modelDefault = systemDefault(agent?.defaultModel);
-    const effortDefault = agent && !efforts.length && !agent.defaultEffort ? '无可选推理强度' : systemDefault(agent?.defaultEffort);
+    const effortDefault = agent?.agent === 'codebuddy' && !reasoning.known ? '当前模型的推理档位未确认'
+        : agent && !efforts.length && !reasoning.defaultEffort ? '无可选推理强度' : systemDefault(reasoning.defaultEffort);
     const modelState = optionState(value?.model, models, modelDefault, !!agent);
-    const effortState = optionState(value?.effort, efforts, effortDefault, !!agent);
+    const effortState = value?.effort && agent?.agent === 'codebuddy' && !reasoning.known
+        ? { label: `未确认 · ${value.effort}`, invalid: true }
+        : optionState(value?.effort, efforts, effortDefault, !!agent);
     const chooseAgent = (id: string) => onChange(id ? { ...value, agent: id } : null);
     const chooseModel = (id?: string) => { if (value) onChange({ ...value, model: id }); };
     const chooseEffort = (id?: string) => { if (value) onChange({ ...value, effort: id }); };

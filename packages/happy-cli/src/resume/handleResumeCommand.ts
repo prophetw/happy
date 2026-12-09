@@ -118,6 +118,8 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
             throw new Error(`Happy session ${session.id} has no loadable CodeBuddy session ID.`);
         }
         const args = ['codebuddy', '--resume', metadata.codebuddySessionId];
+        const selection = metadata.codebuddyConfirmedEffort;
+        if (selection?.model && selection.effort) args.push('--model', selection.model, '--effort', selection.effort);
         if (options.startedBy) args.push('--started-by', options.startedBy);
         return { cwd: metadata.path, args };
     }
@@ -199,7 +201,7 @@ export async function handleResumeCommand(args: string[]): Promise<void> {
     } catch (error) {
         localError = error;
         if (error instanceof LocalResumeSessionError
-            && (error.code === 'ambiguous' || error.code === 'sleeping' || error.code === 'registry_unavailable')) {
+            && (error.code === 'ambiguous' || error.code === 'sleeping' || error.code === 'registry_unavailable' || error.code === 'codebuddy_configuration_unavailable')) {
             throw error;
         }
     }

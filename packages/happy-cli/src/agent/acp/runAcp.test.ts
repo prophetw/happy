@@ -900,6 +900,33 @@ describe('runAcp', () => {
     expect(mocks.backendState.setModelCalls).toEqual([]);
   });
 
+  it('rejects CodeBuddy effort advertised by the selector but unsupported by the selected model', async () => {
+    mocks.mockApiCreate.mockResolvedValueOnce({
+      getOrCreateMachine: mocks.mockGetOrCreateMachine,
+      getOrCreateSession: mocks.mockGetOrCreateSession,
+      sessionSyncClient: () => mocks.mockSession,
+    });
+    mocks.backendState.startSessionMessages = [
+      { type: 'event', name: 'models_update', payload: {
+        currentModelId: 'hy4flash-free', availableModels: [
+          { modelId: 'hy4flash-free', name: 'Flash Free', _meta: { effortOptions: [{ value: 'high', name: 'High' }] } },
+        ],
+      } },
+      { type: 'event', name: 'config_options_update', payload: { configOptions: [{
+        type: 'select', id: 'thought_level', category: 'thought_level', name: 'Reasoning', currentValue: 'high',
+        options: [{ value: 'high', name: 'High' }, { value: 'max', name: 'Max' }],
+      }] } },
+    ];
+
+    await expect(runAcp({
+      credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
+      agentName: 'codebuddy', command: 'codebuddy', args: ['--acp'], initialEffort: 'max',
+    })).rejects.toThrow('reasoning level "max" could not be confirmed for model "hy4flash-free"');
+    expect(mocks.backendState.setConfigOptionCalls).toEqual([]);
+    expect(mocks.backendState.prompts).toEqual([]);
+    expect(mocks.mockNotifyDaemonSessionStarted).not.toHaveBeenCalled();
+  });
+
   it('switches dsh thought level through its reasoning_effort config option and back to the provider default', async () => {
     // dsh's ACP profile advertises reasoning as a thought_level-category
     // select whose values are provider effort names; the provider default is

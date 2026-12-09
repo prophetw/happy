@@ -369,6 +369,8 @@ export type Metadata = {
   currentOperatingModeCode?: string,
   thoughtLevels?: Array<{ code: string; value: string; description?: string | null }>,
   currentThoughtLevelCode?: string,
+  /** A model-specific selection verified before a CodeBuddy prompt can run. */
+  codebuddyConfirmedEffort?: { model: string; effort: string },
   path: string,
   host: string,
   version?: string,

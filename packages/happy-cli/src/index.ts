@@ -558,7 +558,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
     }
   } else if (subcommand === 'codebuddy') {
     if (args.includes('--help') || args.includes('-h')) {
-      console.log('Usage: happy codebuddy [--model <id>] [--permission-mode <mode>] [--resume <CodeBuddy session ID>] [--verbose]');
+      console.log('Usage: happy codebuddy [--model <id>] [--effort <level>] [--permission-mode <mode>] [--resume <CodeBuddy session ID>] [--verbose]');
       return;
     }
     const { runCodeBuddy, formatCodeBuddyError } = await import('@/codebuddy/runCodeBuddy');
@@ -567,6 +567,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       let verbose = false;
       let resumeSessionId: string | undefined;
       let initialModel: string | undefined;
+      let initialEffort: string | undefined;
       let initialPermissionMode: string | undefined;
       for (let i = 1; i < args.length; i++) {
         const flag = args[i];
@@ -588,7 +589,10 @@ Conversation history is preserved on the server, but in-flight tool calls are in
             resumeSessionId = value;
             break;
           case '--model':
-            initialModel = value;
+            initialModel = value === 'default' ? undefined : value;
+            break;
+          case '--effort':
+            initialEffort = value;
             break;
           case '--permission-mode':
             initialPermissionMode = value;
@@ -599,7 +603,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
       }
       const { credentials } = await authAndSetupMachineIfNeeded();
       await ensureDaemonRunning();
-      await runCodeBuddy({ credentials, startedBy, verbose, resumeSessionId, initialModel, initialPermissionMode });
+      await runCodeBuddy({ credentials, startedBy, verbose, resumeSessionId, initialModel, initialEffort, initialPermissionMode });
     } catch (error) {
       const message = formatCodeBuddyError(error);
       if (startedBy === 'daemon') {

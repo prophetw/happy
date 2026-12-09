@@ -3,6 +3,7 @@ import axios, { AxiosError } from 'axios';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import type { Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
+import { readCodexSleepPage } from '@/daemon/codexSleep';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { readCredentials, readPersistedSessions, type PersistedSession } from '@/persistence';
 
@@ -19,7 +20,7 @@ type PersistedSessionRecord = PersistedSession & {
 export class LocalResumeSessionError extends Error {
     constructor(
         message: string,
-        public readonly code: 'not_found' | 'ambiguous' | 'unavailable' | 'sleeping' | 'registry_unavailable',
+        public readonly code: 'not_found' | 'ambiguous' | 'unavailable' | 'sleeping' | 'registry_unavailable' | 'codebuddy_configuration_unavailable',
     ) {
         super(message);
         this.name = 'LocalResumeSessionError';
@@ -118,18 +119,26 @@ export async function resolveLocalReconnectableSession(sessionId: string): Promi
 
     const encryptionKey = decodeBase64(matched.encryptionKey);
     let metadata = parseResumableMetadata(matched.id, matched.metadata);
+    const encryption = { encryptionKey, encryptionVariant: matched.encryptionVariant };
+    let { seq, metadataVersion, agentStateVersion } = matched;
+    if (metadata.flavor === 'codebuddy') {
+        const credentials = await readCredentials();
+        const page = credentials && await readCodexSleepPage(configuration.serverUrl, credentials.token, matched.id, 0, 1, {
+            ...encryption, seq, metadataVersion, agentStateVersion,
+        }).catch(() => null);
+        if (page?.kind === 'page' && page.metadata.flavor === 'codebuddy' && page.metadata.path === metadata.path
+            && page.metadata.machineId === metadata.machineId
+            && (!metadata.codebuddySessionId || metadata.codebuddySessionId === page.metadata.codebuddySessionId)) {
+            metadata = page.metadata;
+            ({ seq, metadataVersion, agentStateVersion } = page.sleepState);
+        } else if (metadata.codebuddyConfirmedEffort) {
+            throw new LocalResumeSessionError('The latest CodeBuddy reasoning level could not be confirmed on Relay.',
+                'codebuddy_configuration_unavailable');
+        }
+    }
     if (needsFreshMetadata(metadata)) {
         metadata = await fetchServerMetadata(matched.id, encryptionKey, matched.encryptionVariant) ?? metadata;
     }
 
-    return {
-        id: matched.id,
-        active: false,
-        metadata,
-        seq: matched.seq,
-        metadataVersion: matched.metadataVersion,
-        agentStateVersion: matched.agentStateVersion,
-        encryptionKey,
-        encryptionVariant: matched.encryptionVariant,
-    };
+    return { id: matched.id, active: false, metadata, seq, metadataVersion, agentStateVersion, ...encryption };
 }

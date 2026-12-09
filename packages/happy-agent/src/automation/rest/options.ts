@@ -1,3 +1,4 @@
+import { codeBuddyModelEfforts, defaultCodeBuddyEffort } from '@slopus/happy-wire';
 /**
  * Owner-approved launch option allowlists and the option resolution contract.
  *
@@ -188,7 +189,8 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     };
     const defaultsOf = (agent: string): ResolvedTaskOptions => {
         const c = entry(agent);
-        return { agent: c.agent, model: c.defaultModel, permissionMode: c.defaultPermissionMode, effort: c.defaultEffort };
+        return { agent: c.agent, model: c.defaultModel, permissionMode: c.defaultPermissionMode,
+            effort: c.agent === 'codebuddy' ? defaultCodeBuddyEffort(codeBuddyModelEfforts(c.codebuddy, c.defaultModel)) ?? '' : c.defaultEffort };
     };
     const agent = requested.agent ?? defaultAgent;
     const anyOverride = requested.agent !== undefined || requested.model !== undefined
@@ -217,7 +219,11 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     check(resolved.model, requested.model, workerAgent.modelSource === 'machine' ? c.models : workerAgent.models,
         grantAgent?.modelSource === 'machine' ? undefined : grantAgent?.models, c.models);
     check(resolved.permissionMode, requested.permissionMode, workerAgent.permissionModes, grantAgent?.permissionModes, c.permissionModes);
-    if (requested.effort !== undefined && (c.efforts.length || agent === 'codebuddy') && !c.efforts.includes(resolved.effort)) throw new OptionsDenied();
+    if (agent === 'codebuddy') {
+        const efforts = codeBuddyModelEfforts(c.codebuddy, resolved.model);
+        if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied();
+        resolved.effort = requested.effort ?? defaultCodeBuddyEffort(efforts) ?? '';
+    } else if (requested.effort !== undefined && c.efforts.length && !c.efforts.includes(resolved.effort)) throw new OptionsDenied();
     return resolved;
 }
 

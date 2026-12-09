@@ -801,17 +801,16 @@ export class ScopedWorker {
             || !['create', 'request', 'status', 'cancel'].every(op => (capabilities.operations as unknown[]).includes(op))) throw new ApiError('UNSUPPORTED_VERSION', 426);
         // Launch-option catalog is served by the daemon that actually spawns;
         // a daemon without it cannot honour overrides or discovery.
-        const catalog = async (includeCodeBuddyDetails = false): Promise<OptionCatalog> => {
+        const catalog = async (): Promise<OptionCatalog> => {
             if (!(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options',
-                ...(includeCodeBuddyDetails ? { includeCodeBuddyDetails: true } : {}) });
+            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true });
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             return parsed.data;
         };
         if (command.method === 'options.list') {
             if (command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
-            const reply = await catalog(true);
+            const reply = await catalog();
             // Only the options this grant may select leave the machine.
             await check(true); return { version: 1, ok: true, data: filterCatalogForGrant(reply, launchPolicy, live.options) };
         }
@@ -869,11 +868,11 @@ export class ScopedWorker {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
                     const resolved = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
                     const launched = w.resolvedOptions as Partial<ResolvedTaskOptions>;
-                    // Omitted Codex model and effort were settled when this session was created.
-                    if (resolved.agent === 'codex') {
-                        if (requested.model === undefined && typeof launched.model === 'string') resolved.model = launched.model;
-                        if (requested.effort === undefined && typeof launched.effort === 'string') resolved.effort = launched.effort;
-                    }
+                    // Ambient defaults are settled at create, including legacy CodeBuddy receipts with no effort flag.
+                    if (resolved.agent === 'codex' && requested.model === undefined && typeof launched.model === 'string')
+                        resolved.model = launched.model;
+                    if ((resolved.agent === 'codex' || resolved.agent === 'codebuddy')
+                        && requested.effort === undefined && typeof launched.effort === 'string') resolved.effort = launched.effort;
                     if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
                 } catch { throw new ApiError('OPTION_DENIED', 403); }
             }
@@ -926,20 +925,31 @@ export class ScopedWorker {
             }
             const resume = () => this.transport.resumeSession!(session, {
                 directory, options, afterSeq: preparing.cursor,
-                beforeLaunch: async parked => {
-                    if (parked && w && options) {
+                beforeLaunch: async (parked, codeBuddySelection) => {
+                    if (w && options && (parked || codeBuddySelection)) {
                         const available = await catalog();
                         try {
                             const requested = taskOptionsSchema.parse(w.options ?? {});
                             const ambient = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
                             const selected = resolveTaskOptions({
                                 ...requested,
                                 ...(options.model !== ambient.model ? { model: options.model } : {}),
-                                ...(options.effort !== ambient.effort ? { effort: options.effort } : {}),
+                                ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
                             }, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            if (settledCodeBuddyEffort) selected.effort = options.effort;
                             if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
+                            if (codeBuddySelection) {
+                                const entry = available.agents.find(row => row.agent === 'codebuddy');
+                                const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
+                                resolveTaskOptions({
+                                    ...requested,
+                                    ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
+                                    effort: codeBuddySelection.effort,
+                                }, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            }
                         } catch { throw new ApiError('OPTION_DENIED', 403); }
-                        if (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w))
+                        if (parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
                             throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                     }
                     await check(true);

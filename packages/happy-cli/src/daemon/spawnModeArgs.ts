@@ -31,7 +31,7 @@ export function appendDaemonSpawnModeArgs(
   if (options.modelMode && options.modelMode !== 'default') {
     args.push('--model', options.modelMode);
   }
-  if (options.effortLevel && agent !== 'codebuddy') {
+  if (options.effortLevel) {
     args.push('--effort', options.effortLevel);
   }
 }

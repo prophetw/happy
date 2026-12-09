@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { runAcp } from '@/agent/acp';
 import { AcpBackend } from '@/agent/acp/AcpBackend';
 import {
+  codeBuddyNativeEfforts,
   extractConfigOptionsFromPayload,
   extractModelStateFromPayload,
   extractModeStateFromPayload,
@@ -126,13 +127,14 @@ export function codeBuddyOptionsFromSnapshot(snapshot: AcpSessionConfigSnapshot)
       .slice(0, 255).map(({ code }) => {
         const native = nativeModels.get(code);
         const maxInputTokens = native?.maxInputTokens;
+        const effortOptions = codeBuddyNativeEfforts(native);
         const currentEffort = code === model ? optionID(currentThoughtLevelCode) : undefined;
         const context = code === model && contextSelector?.type === 'select' ? contextSelector : undefined;
         const currentContext = optionID(context?.currentValue);
         return {
           model: code,
           ...(typeof maxInputTokens === 'number' && Number.isSafeInteger(maxInputTokens) && maxInputTokens > 0 ? { maxInputTokens } : {}),
-          ...(Array.isArray(native?.effortOptions) ? { effortOptions: optionIDs(flattenConfigSelectOptions(native.effortOptions).map(item => item.code)) } : {}),
+          ...(effortOptions ? { effortOptions } : {}),
           ...(code === model && thoughtLevels ? { sessionEffort: {
             values: optionIDs(thoughtLevels.map(item => item.code)), ...(currentEffort ? { current: currentEffort } : {}),
           } } : {}),
@@ -186,6 +188,7 @@ export async function runCodeBuddy(opts: {
   verbose?: boolean;
   resumeSessionId?: string;
   initialModel?: string;
+  initialEffort?: string;
   initialPermissionMode?: string;
 }): Promise<void> {
   await runAcp({

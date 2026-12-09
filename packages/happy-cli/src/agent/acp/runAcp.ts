@@ -7,7 +7,7 @@ import type { AgentMessage } from '@/agent/core';
 import { AcpBackend, USER_CANCELLED_DETAIL, type AcpPermissionHandler } from './AcpBackend';
 import { DefaultTransport, type TransportHandler } from '@/agent/transport';
 import { AcpSessionManager } from './AcpSessionManager';
-import type { SessionEnvelope } from '@slopus/happy-wire';
+import { defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -29,6 +29,7 @@ import { BasePermissionHandler, type PermissionResult } from '@/utils/BasePermis
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { wrapHappySystem } from '@/utils/happySystemBlock';
 import {
+  codeBuddyNativeEfforts,
   extractConfigOptionsFromPayload,
   extractCurrentModeIdFromPayload,
   extractModeStateFromPayload,
@@ -534,6 +535,7 @@ export async function runAcp(opts: {
   transportHandler?: TransportHandler;
   resumeSessionId?: string;
   initialModel?: string;
+  initialEffort?: string;
   initialPermissionMode?: string;
 }): Promise<void> {
   const verbose = opts.verbose === true;
@@ -616,7 +618,11 @@ export async function runAcp(opts: {
   const taskSleep = sleepWorkspace && response ? createTaskIdleSleep(session, response, wakeAfterSeq, {
     policy: sleepPolicy,
     ordinary: typeof sleepWorkspace !== 'string',
-    resume: () => ({ permissionMode: currentPermissionMode, model: currentModel ?? undefined }),
+    resume: () => ({
+      permissionMode: currentPermissionMode,
+      model: selectedCodeBuddyModel(),
+      effort: session.getMetadata()?.codebuddyConfirmedEffort?.effort,
+    }),
   }) : undefined;
   if (reconnectId) session.suppressNextArchiveSignal();
 
@@ -874,6 +880,25 @@ export async function runAcp(opts: {
     return switched;
   };
 
+  const selectedCodeBuddyModel = () => modelSelector?.currentCode ?? legacyModels?.currentModelId;
+  const codeBuddyEfforts = () => codeBuddyNativeEfforts(legacyModels?.availableModels
+    .find(model => model.modelId === selectedCodeBuddyModel())?._meta);
+
+  const selectedCodeBuddyEffort = () => thoughtLevelSelector?.currentCode;
+
+  const applyCodeBuddyEffort = async (requested?: string) => {
+    const model = selectedCodeBuddyModel();
+    const efforts = codeBuddyEfforts();
+    const effort = requested ?? defaultCodeBuddyEffort(efforts);
+    if (effort === undefined) return;
+    if (!model || !efforts?.includes(effort) || !thoughtLevelSelector?.options.some(option => option.code === effort)
+      || !await backend.setSessionConfigOption(thoughtLevelSelector.configId, effort, true)
+      || selectedCodeBuddyModel() !== model) {
+      throw new Error(`CodeBuddy reasoning level "${effort}" could not be confirmed for model "${model ?? 'unknown'}".`);
+    }
+    await session.updateMetadata(current => ({ ...current, codebuddyConfirmedEffort: { model, effort } }));
+  };
+
   const onBackendMessage = (msg: AgentMessage) => {
     if (verbose) {
       logAcp('muted', `Outgoing raw backend message from ${opts.agentName}: ${formatUnknownForConsole(msg, ACP_RAW_PREVIEW_CHARS)}`);
@@ -1079,7 +1104,7 @@ export async function runAcp(opts: {
     messageQueue.push(message.content.text, {
       permissionMode: currentPermissionMode,
       model: currentModel,
-      effort: currentEffort,
+      effort: isCodeBuddy ? message.meta?.effort : currentEffort,
     }, undefined, isCodeBuddy ? message.seq : undefined);
   });
   session.keepAlive(thinking, 'remote');
@@ -1143,6 +1168,9 @@ export async function runAcp(opts: {
       }
       if (opts.initialModel && !(await switchModelIfRequested(opts.initialModel))) {
         throw new Error(`CodeBuddy did not accept model "${opts.initialModel}".`);
+      }
+      if (opts.initialEffort !== undefined || opts.initialModel || !opts.resumeSessionId) {
+        await applyCodeBuddyEffort(opts.initialEffort);
       }
       if (taskSleep && wakeAfterSeq !== undefined) {
         if (started.providerSessionId !== opts.resumeSessionId) throw new Error('CodeBuddy loaded a different native session.');
@@ -1234,17 +1262,25 @@ export async function runAcp(opts: {
             throw new Error(`CodeBuddy did not accept permission mode "${batch.mode.permissionMode}".`);
           }
         }
+        const priorCodeBuddyModel = isCodeBuddy ? selectedCodeBuddyModel() : undefined;
         if (typeof batch.mode.model === 'string' && batch.mode.model.length > 0) {
           const switched = await switchModelIfRequested(batch.mode.model);
           if (isCodeBuddy && !switched) {
             throw new Error(`CodeBuddy did not accept model "${batch.mode.model}".`);
           }
         }
-        if (Object.prototype.hasOwnProperty.call(batch.mode, 'effort')) {
-          const switched = await switchThoughtLevelIfRequested(batch.mode.effort ?? null);
-          if (isCodeBuddy && batch.mode.effort && !switched) {
-            throw new Error(`CodeBuddy did not accept reasoning level "${batch.mode.effort}".`);
+        if (isCodeBuddy) {
+          if (batch.mode.effort !== undefined || selectedCodeBuddyModel() !== priorCodeBuddyModel) {
+            if (!batch.mode.effort) await session.updateMetadata(current => ({ ...current, codebuddyConfirmedEffort: undefined }));
+            await applyCodeBuddyEffort(batch.mode.effort ?? undefined);
           }
+          const confirmed = session.getMetadata()?.codebuddyConfirmedEffort;
+          if (confirmed && (confirmed.model !== selectedCodeBuddyModel()
+            || confirmed.effort !== selectedCodeBuddyEffort() || !codeBuddyEfforts()?.includes(confirmed.effort))) {
+            throw new Error(`CodeBuddy reasoning level "${confirmed.effort}" is no longer available for the active model. Select a supported level and resend.`);
+          }
+        } else if (Object.prototype.hasOwnProperty.call(batch.mode, 'effort')) {
+          await switchThoughtLevelIfRequested(batch.mode.effort ?? null);
         }
         if (isCodeBuddy) {
           if (signal.aborted) throw new TurnCancelledError('CodeBuddy cancelled by user');

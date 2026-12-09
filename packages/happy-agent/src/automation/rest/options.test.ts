@@ -155,6 +155,35 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect((await options()).data).toEqual({ defaultAgent: 'codex', agents: [] });
     });
 
+    it('validates and launches the selected CodeBuddy model effort through a signed Worker request', async () => {
+        const flash = 'deepseek-v4.1-flash', free = 'hy4flash-free';
+        const codebuddy: OptionCatalogEntry = {
+            agent: 'codebuddy', models: ['default', flash, free], permissionModes: ['default'], efforts: [],
+            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+            codebuddy: { currentModel: free, models: [
+                { model: flash, effortOptions: ['low', 'high', 'max'] },
+                { model: free, effortOptions: ['high'] },
+            ] },
+        };
+        const launchOptions = { version: 1 as const, agents: [
+            { agent: 'codebuddy' as const, modelSource: 'machine' as const, models: [], permissionModes: ['default'] },
+        ] };
+        const r = await setup({ launchOptions, catalog: () => [...catalog, codebuddy] });
+        const grant = await r.connect({ options: { agents: [{ agent: 'codebuddy', models: [flash], permissionModes: [] }] } });
+        await r.startWorker();
+        const { callControlTool } = await import('./mcp');
+        const create = (requestID: string, options: object) => callControlTool(r.client, grant, 'happy_create_task', {
+            requestID, machineID: 'machineA', projectID: 'projectA', options: { agent: 'codebuddy', ...options },
+        });
+        expect((await create('wrong-effort', { effort: 'max' })).error.code).toBe('OPTION_DENIED');
+        expect((await create('outside-model-scope', { model: free, effort: 'high' })).error.code).toBe('OPTION_DENIED');
+        expect(r.launches).toHaveLength(0);
+        expect((await create('cli-default', {})).data.options).toMatchObject({ model: 'default', effort: 'high' });
+        expect((await create('supports-max', { model: flash })).data.options).toMatchObject({ model: flash, effort: 'max' });
+        expect((await create('explicit-low', { model: flash, effort: 'low' })).data.options).toMatchObject({ model: flash, effort: 'low' });
+        expect(r.launches.map(({ options }: { options: { effort: string } }) => options.effort)).toEqual(['high', 'max', 'low']);
+    });
+
     it('routes CodeBuddy MCP tasks to the authorized directory with native defaults', async () => {
         const codebuddy = { agent: 'codebuddy', models: ['default'], permissionModes: ['default'], efforts: [],
             defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' };

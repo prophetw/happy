@@ -8,7 +8,7 @@ Happy 可以在所选机器和目录中启动 CodeBuddy Code。机器上的 Happ
 2. 在 Happy 新建会话中选机器、项目目录和 **CodeBuddy**。模型和权限菜单显示所选机器的 CLI 通过 ACP 发布的选项。也可以在目标目录运行 `happy codebuddy`，然后从 Happy 向该会话发送消息。
 3. 会话启动后，Happy 使用 CLI 通过 ACP 发布的模型、权限和推理选项。工具审批沿用 Happy 会话内的授权界面。
 
-启动参数为 `codebuddy --acp --permission-mode default`。发送首条消息前，Happy 通过 ACP 应用所选的模型和权限。默认模型沿用本机 CLI 的配置，默认权限为询问。探测目录期间无需发送消息，登录状态由本机 CodeBuddy 管理。 [CodeBuddy ACP 文档](https://www.codebuddy.cn/docs/cli/acp) · [CodeBuddy CLI 参考](https://www.codebuddy.cn/docs/cli/cli-reference)
+启动参数为 `codebuddy --acp --permission-mode default`。发送首条消息前，Happy 通过 ACP 确认所选模型和权限，再按该模型公布的档位设置推理强度。默认模型沿用本机 CLI 的配置，默认权限为询问。探测目录期间无需发送消息，登录状态由本机 CodeBuddy 管理。 [CodeBuddy ACP 文档](https://www.codebuddy.cn/docs/cli/acp) · [CodeBuddy CLI 参考](https://www.codebuddy.cn/docs/cli/cli-reference)
 
 Happy 显示 ACP 文本流，按原生 `session/prompt` 结果记录完成、部分完成、失败或取消。`end_turn + PARTIAL_SUCCESS` 只有在 CodeBuddy 提供错误详情时才记录为 `partial`，保留本轮文本、工具结果及脱敏错误详情，不按全成功验收，也不进入异常重跑；没有错误详情时按 `completed` 处理，避免把已被后续步骤恢复的工具失败显示成任务错误。明确失败和认证错误保持失败。登录过期的轮次会提示重新登录。停止当前轮次会发送 `session/cancel`。当 CLI 发布 `loadSession` 能力且原始会话仍存在时，**恢复会话**或 `happy resume <Happy session ID>` 会在原机器和目录中加载它。
 
@@ -28,9 +28,9 @@ Dot 通过目标机器的 Worker 读取该机 CodeBuddy 登录账号的 ACP 目�
 
 从旧的逐连接开关切换时，只更新目标机器的 CodeBuddy 注册条目并移除 `launchOptions.allowCodeBuddyApproval`，保留其他条目和连接记录。旧的 `codebuddyLaunch` 是在机器基础上追加能力的记录。旧客户端关闭两项时会删除该记录，与从未设置的连接无法区分。这些连接继承机器策略。需要长期收窄的范围由显式的 `options.agents` 表达。只有保留旧开关策略的机器仍展示逐连接追加授权的按钮。
 
-在现有 Worker 的 `launchOptions.agents` 中授权 `codebuddy`，并按连接授权的项目范围派活。`happy_options` 接收 `machineID`，`agents` 中的 CodeBuddy 条目列出机器与连接均允许的启动选项。`default` 模型沿用该机器的 CLI 配置。可以用 `options.model` 或 `options.permissionMode` 选择获准的创建覆盖值，Happy 通过 ACP 确认后报告会话就绪。省略推理档位时由 CLI 决定。使用授权中的 `projectID` 指定工作目录。
+在现有 Worker 的 `launchOptions.agents` 中授权 `codebuddy`，并按连接授权的项目范围派活。`happy_options` 接收 `machineID`，`agents` 中的 CodeBuddy 条目列出机器与连接均允许的启动选项。`default` 模型沿用该机器的 CLI 配置。可以用 `options.model`、`options.permissionMode` 和 `options.effort` 选择获准的覆盖值。Dot 表单随模型显示可用档位。一次性交办的明确选择优先，其次采用当前模型仍支持的 Dot 偏好。省略档位时，支持 `max` 的模型使用 `max`，只有 `high` 的模型使用 `high`，目录未确认时采用 CLI 的实际选择。指定了模型不支持的档位时拒绝创建。Happy 在确认模型后设置并回读 ACP `thought_level`，确认后才报告就绪。已验证的会话档位随会话恢复，含用户之后在会话内的有效调整。使用授权中的 `projectID` 指定工作目录。
 
-`happy_options.data.codebuddy` 仅在得到 ACP 探测结果时出现，包含获准模型和探测会话的默认模型。每个模型的 `effortOptions` 与 `maxInputTokens` 来自 CLI 公布的模型元数据，后者是只读输入上限。`sessionEffort` 和 `contextWindow` 仅在探测会话选中的模型公布对应选择器时出现。Happy 创建接口当前没有 CodeBuddy 推理、上下文或自动压缩参数。`--autocompact` 由 CodeBuddy CLI 管理，表示自动压缩基准。缺少探测结果时，目录退回默认启动选项。 [CodeBuddy ACP](https://www.codebuddy.cn/docs/cli/acp) · [CodeBuddy CLI 设置](https://www.codebuddy.cn/docs/cli/settings)
+`happy_options.data.codebuddy` 仅在得到 ACP 探测结果时出现，包含获准模型和探测会话的默认模型。每个模型的 `effortOptions` 与 `maxInputTokens` 来自 CLI 公布的模型元数据，后者是只读输入上限。`sessionEffort` 和 `contextWindow` 仅在探测会话选中的模型公布对应选择器时出现。Happy 创建接口当前没有上下文窗口或自动压缩参数。在本机 2.190.0 的外部 ACP 验证中，Flash、M4 和 M2.7 均未公布 `context_window` 选择器，设置 `400000` 被拒；原生 `--context-window 400k` 与外部 ACP 收到的 `/context-window 400k --session` 均未改变 Flash 的 ACP `usage_update.size=1000000`。`--autocompact` 由 CodeBuddy CLI 管理，表示自动压缩基准。缺少探测结果时，目录退回默认启动选项。 [CodeBuddy ACP](https://www.codebuddy.cn/docs/cli/acp) · [CodeBuddy CLI 设置](https://www.codebuddy.cn/docs/cli/settings)
 
 例如，先调用 `happy_create_task`。
 

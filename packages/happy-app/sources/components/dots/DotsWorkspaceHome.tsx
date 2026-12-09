@@ -20,7 +20,7 @@ import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefault
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot } from '@/sync/testloopDots';
+import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -148,7 +148,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const selectedAgent = dispatchOptions.catalog?.agents.find(option => option.agent === dispatch?.agent);
     const launchValid = !launchChanged || dispatch === null || Boolean(dispatchOptions.target && selectedAgent
         && (dispatch.model === undefined || selectedAgent.models.includes(dispatch.model))
-        && (dispatch.effort === undefined || selectedAgent.efforts.includes(dispatch.effort)));
+        && (dispatch.effort === undefined || dispatchModelEfforts(dispatchOptions.catalog, selectedAgent, dispatch.model).values.includes(dispatch.effort)));
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
     const savedWorkerInstruction = editing?.workerInstruction ?? '';

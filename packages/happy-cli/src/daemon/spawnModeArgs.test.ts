@@ -41,14 +41,14 @@ describe('daemon spawn mode arguments', () => {
     ]);
   });
 
-  it('forwards the selected CodeBuddy model ID and native permission mode', () => {
+  it('forwards the selected CodeBuddy model ID and native permission mode and per-model effort', () => {
     const args: string[] = [];
 
     appendDaemonSpawnModeArgs(args, {
-      directory: '/repo', permissionMode: 'bypassPermissions', modelMode: 'host-model',
+      directory: '/repo', permissionMode: 'bypassPermissions', modelMode: 'host-model', effortLevel: 'low',
     }, 'codebuddy');
 
-    expect(args).toEqual(['--permission-mode', 'bypassPermissions', '--model', 'host-model']);
+    expect(args).toEqual(['--permission-mode', 'bypassPermissions', '--model', 'host-model', '--effort', 'low']);
   });
 
   it('uses the same Codex default rule for resume launches', () => {

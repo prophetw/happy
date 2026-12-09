@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
     mockReadPersistedSessions: vi.fn(),
     mockReadCredentials: vi.fn(),
+    mockReadCodexSleepPage: vi.fn(),
 }));
 
 vi.mock('@/persistence', () => ({
@@ -17,6 +18,8 @@ vi.mock('@/configuration', () => ({
         currentCliVersion: '1.1.10',
     },
 }));
+
+vi.mock('@/daemon/codexSleep', () => ({ readCodexSleepPage: mocks.mockReadCodexSleepPage }));
 
 import { LocalResumeSessionError, resolveLocalReconnectableSession } from './localResumeStore';
 
@@ -57,6 +60,28 @@ describe('resolveLocalReconnectableSession', () => {
             metadata: {
                 codexThreadId: 'thread-1',
             },
+        });
+    });
+
+    it('restores the latest CodeBuddy effort instead of the startup selection', async () => {
+        const metadata = { path: '/tmp/repo', machineId: 'machine', flavor: 'codebuddy', codebuddySessionId: 'native',
+            codebuddyConfirmedEffort: { model: 'flash', effort: 'max' } };
+        mocks.mockReadPersistedSessions.mockReturnValue({
+            'session-1': { encryptionKey: 'AQIDBA==', encryptionVariant: 'dataKey', seq: 12,
+                metadataVersion: 3, agentStateVersion: 4, metadata, savedAt: Date.now() },
+        });
+        mocks.mockReadCredentials.mockResolvedValue({ token: 'test' });
+        mocks.mockReadCodexSleepPage.mockResolvedValueOnce({
+            kind: 'page',
+            metadata: { ...metadata, codebuddyConfirmedEffort: { model: 'flash', effort: 'low' } },
+            sleepState: { seq: 17, metadataVersion: 8, agentStateVersion: 5 },
+        }).mockResolvedValueOnce({ kind: 'deleted' });
+        await expect(resolveLocalReconnectableSession('session-1')).resolves.toMatchObject({
+            seq: 17, metadataVersion: 8, agentStateVersion: 5,
+            metadata: { codebuddyConfirmedEffort: { model: 'flash', effort: 'low' } },
+        });
+        await expect(resolveLocalReconnectableSession('session-1')).rejects.toMatchObject({
+            code: 'codebuddy_configuration_unavailable',
         });
     });
 
