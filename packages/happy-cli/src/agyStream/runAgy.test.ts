@@ -28,22 +28,21 @@ describe('AGY launch routing', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each([undefined, 'default', 'acceptEdits', 'auto', 'plan'] as const)('routes a verified fresh %s launch to ACP without retrying on startup failure', async permissionMode => {
+  it.each([undefined, 'default', 'acceptEdits', 'auto', 'plan', 'yolo', 'bypassPermissions'] as const)('routes a verified fresh %s launch to ACP without retrying on startup failure', async permissionMode => {
     mocks.run.mockRejectedValueOnce(new Error('ACP unavailable'));
     await expect(runAgy({ credentials, permissionMode })).rejects.toThrow('ACP unavailable');
     expect(mocks.run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ forceEngine: 'acp' }));
   });
 
   it('requires explicit full tool access for fresh stream-json and preserves SDK selection for API-key users', async () => {
+    mocks.supportsDefaultAcp.mockResolvedValue(false);
     await runAgy({ credentials, permissionMode: 'bypassPermissions' });
     expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: undefined }));
-    expect(mocks.supportsDefaultAcp).not.toHaveBeenCalled();
-    mocks.supportsDefaultAcp.mockResolvedValueOnce(false);
     await expect(runAgy({ credentials })).rejects.toThrow('cannot enforce approval permissions');
     vi.stubEnv('GEMINI_API_KEY', 'fixture-api-key');
     await runAgy({ credentials });
     expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: undefined }));
-    expect(mocks.supportsDefaultAcp).toHaveBeenCalledOnce();
+    expect(mocks.supportsDefaultAcp).toHaveBeenCalledTimes(2);
     vi.stubEnv('HAPPY_AGY_ENGINE', 'acp');
     await expect(runAgy({ credentials, engine: 'stream-json' })).rejects.toThrow('cannot enforce approval permissions');
     await runAgy({ credentials, engine: 'stream-json', permissionMode: 'bypassPermissions' });

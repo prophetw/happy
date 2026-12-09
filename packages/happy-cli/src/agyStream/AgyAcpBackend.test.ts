@@ -109,6 +109,42 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     ]);
   });
 
+  it.each(['yolo', 'bypassPermissions'] as const)('passes the native approval flag only for %s and reloads the same context when leaving it', async mode => {
+    const first = create();
+    first.backend.setPermissionMode(mode);
+    await first.backend.startSession();
+    await first.backend.sendTurn('permission', [], vi.fn());
+    expect(first.permission).not.toHaveBeenCalled();
+    const id = first.backend.getConversationId()!;
+    await first.backend.dispose(true);
+
+    const resumed = create(id);
+    resumed.backend.setPermissionMode(mode);
+    await resumed.backend.startSession();
+    await resumed.backend.sendTurn('permission', [], vi.fn());
+    expect(resumed.permission).not.toHaveBeenCalled();
+    expect(journal().filter(event => event.args)).toEqual(Array.from({ length: 2 }, () => ({
+      args: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
+    })));
+
+    resumed.backend.setPermissionMode('default');
+    await expect(resumed.backend.sendTurn('permission', [], vi.fn())).rejects.toThrow('not ready');
+    await resumed.backend.startSession();
+    await resumed.backend.sendTurn('permission', [], vi.fn());
+    expect(resumed.permission).toHaveBeenCalledOnce();
+    expect(journal().filter(event => event.method === 'session/load')).toEqual([
+      { method: 'session/load', id }, { method: 'session/load', id },
+    ]);
+    expect(journal().filter(event => event.args)).toHaveLength(2);
+  });
+
+  it('refuses explicit bypass when the ACP subcommand does not advertise the flag', async () => {
+    vi.stubEnv('AGY_TEST_NO_BYPASS_FLAG', '1');
+    const { backend } = create();
+    backend.setPermissionMode('yolo');
+    await expect(backend.startSession()).rejects.toThrow('does not advertise --dangerously-skip-permissions');
+  });
+
   it.each(['read-only', 'safe-yolo'] as const)('rejects %s when ACP cannot enforce it', async mode => {
     const { backend } = create();
     backend.setPermissionMode(mode);

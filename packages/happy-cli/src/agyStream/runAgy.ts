@@ -18,7 +18,7 @@ import { runAgy as runLegacyAgy } from '@/agy/runAgy';
 import { parseAgyEngine, resolveAgyEngine } from './engine';
 import { supportsDefaultAgyAcp } from './AgyAcpBackend';
 import { shouldUseSdkEngine } from './createAgyBackend';
-import { agyStreamJsonPermissionError, allowsAgyStreamJsonTools, unsupportedAgyPermission } from './permissionModes';
+import { agyStreamJsonPermissionError, bypassesAgyApprovals, unsupportedAgyPermission } from './permissionModes';
 import { runStreamJsonAgy, type RunStreamJsonAgyOptions } from './runStreamJsonAgy';
 
 export type RunAgyOptions = RunStreamJsonAgyOptions;
@@ -37,7 +37,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   let engine = opts.resumeConversationId ? explicitEngine ?? 'stream-json' : resolveAgyEngine(opts.engine, envValue, settings.agyEngine);
   const cwd = process.cwd();
   const isFresh = !opts.resumeConversationId && !process.env.HAPPY_RECONNECT_SESSION_ID;
-  if (isFresh && !configuredEngine && !opts.forceEngine && !allowsAgyStreamJsonTools(permissionMode)
+  if (isFresh && !configuredEngine && !opts.forceEngine
       && !shouldUseSdkEngine({ cwd, permissionMode }) && await supportsDefaultAgyAcp(cwd)) {
     engine = 'acp';
   }
@@ -76,7 +76,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   // auto-detect the SDK bridge when an API key is configured. 'sdk'
   // always forces the bridge.
   const forceEngine = engine === 'sdk' ? 'sdk' : configuredEngine || opts.resumeConversationId ? 'cli' : opts.forceEngine;
-  if (isFresh && forceEngine !== 'acp' && !allowsAgyStreamJsonTools(permissionMode)
+  if (isFresh && forceEngine !== 'acp' && !bypassesAgyApprovals(permissionMode)
       && !shouldUseSdkEngine({ cwd, permissionMode, forceEngine })) {
     throw new Error(agyStreamJsonPermissionError);
   }

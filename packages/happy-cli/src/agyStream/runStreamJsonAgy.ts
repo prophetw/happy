@@ -44,7 +44,7 @@ import type { SessionNotificationKind } from '@/api/pushNotifications';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
 import { createAgyBackend, shouldUseSdkEngine } from './createAgyBackend';
 import { AgyAcpBackend, AgyAcpUnconfirmedError } from './AgyAcpBackend';
-import { agyStreamJsonPermissionError, allowsAgyStreamJsonTools, unsupportedAgyPermission } from './permissionModes';
+import { agyStreamJsonPermissionError, bypassesAgyApprovals, unsupportedAgyPermission } from './permissionModes';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
 import { DEFAULT_AGY_MODEL } from './constants';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
@@ -115,12 +115,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     metadata: initialMachineMetadata,
   });
 
-  const isSkipPermissions =
-    opts.dangerouslySkipPermissions === true ||
-    opts.permissionMode === 'bypassPermissions' ||
-    opts.permissionMode === 'yolo';
   const initialPermissionMode: PermissionMode =
-    opts.permissionMode ?? (isSkipPermissions ? 'bypassPermissions' : 'default');
+    opts.permissionMode ?? (opts.dangerouslySkipPermissions ? 'bypassPermissions' : 'default');
   const acp = opts.forceEngine === 'acp';
   const native = acp || !shouldUseSdkEngine({ cwd: process.cwd(), permissionMode: initialPermissionMode,
     forceEngine: opts.forceEngine === 'sdk' ? 'sdk' : opts.forceEngine === 'cli' ? 'cli' : undefined });
@@ -136,7 +132,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     flavor: 'agy',
     machineId: settings.machineId,
     startedBy: opts.startedBy,
-    dangerouslySkipPermissions: isSkipPermissions,
+    dangerouslySkipPermissions: bypassesAgyApprovals(initialPermissionMode),
   });
   metadata.agyEngine = acp ? 'acp' : native ? 'stream-json' : 'sdk';
   metadata.models = discoveredModels.map((m) => ({
@@ -282,7 +278,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   let permissionMode = initialPermissionMode;
   function turnPermissionError(requested: PermissionMode | undefined): string | undefined {
     return unsupportedAgyPermission(requested) ?? (
-      native && !acp && requested && requested !== initialPermissionMode && !allowsAgyStreamJsonTools(requested)
+      native && !acp && requested && requested !== initialPermissionMode && !bypassesAgyApprovals(requested)
         ? agyStreamJsonPermissionError
         : undefined
     );
@@ -335,15 +331,19 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     if (!acpBackend) return;
     const id = acpBackend.getConversationId() ?? undefined;
     const prior = session.getMetadata();
-    const patch = mergeAcpSessionConfigIntoMetadata({}, acpBackend.config);
+    const patch = {
+      ...mergeAcpSessionConfigIntoMetadata({}, acpBackend.config),
+      dangerouslySkipPermissions: bypassesAgyApprovals(permissionMode),
+    };
     displayedModel = patch.currentModelCode ?? displayedModel;
     Object.assign(metadata, patch, { agyAcpSessionId: id, agyAcpPermissionMode: permissionMode });
     if (prior?.agyAcpSessionId === id && prior?.agyAcpPermissionMode === permissionMode
+      && prior?.dangerouslySkipPermissions === patch.dangerouslySkipPermissions
       && prior?.currentModelCode === patch.currentModelCode
       && prior?.currentThoughtLevelCode === patch.currentThoughtLevelCode
       && prior?.currentOperatingModeCode === patch.currentOperatingModeCode) return;
     await session.updateMetadata(current => ({
-      ...mergeAcpSessionConfigIntoMetadata(current, acpBackend.config),
+      ...mergeAcpSessionConfigIntoMetadata({ ...current, dangerouslySkipPermissions: patch.dangerouslySkipPermissions }, acpBackend.config),
       agyEngine: 'acp', agyAcpSessionId: id, agyAcpPermissionMode: permissionMode,
     }), true);
   };

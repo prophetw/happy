@@ -20,7 +20,7 @@ export function unsupportedAgyPermission(mode: string | undefined): string | und
   return undefined;
 }
 
-export function allowsAgyStreamJsonTools(mode: PermissionMode): boolean {
+export function bypassesAgyApprovals(mode: PermissionMode): boolean {
   return mode === 'bypassPermissions' || mode === 'yolo';
 }
 

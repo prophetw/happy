@@ -5,7 +5,7 @@ Happy selects an Antigravity engine when starting a session. All engines use the
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
 | `stream-json` | `packages/happy-cli/src/agyStream/` | Compatibility path | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
-| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh approval-mode launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh ordinary launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
 | `legacy` | `packages/happy-cli/src/agy/` | no | One `agy --print` process per turn; conversation id recovered from agy's on-disk cache |
 
@@ -23,8 +23,9 @@ Resolution order (first valid value wins):
 1. `--engine <acp|stream-json|sdk|legacy>` flag (daemon spawns can pass it through)
 2. `HAPPY_AGY_ENGINE` environment variable
 3. `agyEngine` field in `~/.happy/settings.json`
-4. Fresh `default`, `acceptEdits`, `auto` and `plan` sessions without a Gemini
-   or Google API key use ACP on the tested CLI version (1.5.27).
+4. Fresh `default`, `acceptEdits`, `auto`, `plan`, `yolo` and
+   `bypassPermissions` sessions without a Gemini or Google API key use ACP
+   on the tested CLI version (1.5.27).
    `yolo` and `bypassPermissions` use stream-json. API-key sessions retain the
    SDK selection. A new session that requires approvals fails closed when
    the configuration would select stream-json.
@@ -68,8 +69,11 @@ determine which launch choices the custom ACP client can apply.
 
 ACP waits for the native prompt response to settle a turn and sends images
 as content blocks. It applies native execution modes and answers the
-agent's typed approval requests. All AGY engines refuse launches or model
-turns requesting `read-only` or `safe-yolo`. See [permission handling](agy-permission-handling.md)
+agent's typed approval requests. Explicit `yolo` and `bypassPermissions`
+launch ACP with `--dangerously-skip-permissions`. Entering or leaving bypass
+reloads the same native session in a process with the new approval setting.
+All AGY engines refuse launches or model turns requesting `read-only` or
+`safe-yolo`. See [permission handling](agy-permission-handling.md)
 for tested behavior. A failed ACP launch surfaces the startup error. An
 interrupted connection leaves the input unconfirmed and terminates the
 runner without resubmitting it. There is no fixed one-hour turn deadline.
@@ -94,9 +98,10 @@ keep using the `AGY_CONVERSATIONS_CACHE` heuristic.
 
 - Select the persistent engine for a new full-access session with
   `happy agy --engine stream-json --permission-mode bypassPermissions`.
-  Setting `HAPPY_AGY_ENGINE=stream-json` pauses automatic ACP for new
-  approval-mode launches. Existing sessions can still resume in their saved
-  engines.
+  AGY versions outside the automatically verified ACP version still route
+  explicit full-access launches through stream-json by default. Setting
+  `HAPPY_AGY_ENGINE=stream-json` also selects this fallback. Existing
+  sessions resume in their saved engines.
 
 - Roll back a broken stream-json session:
   `HAPPY_AGY_ENGINE=legacy happy agy` (or `"agyEngine": "legacy"` in

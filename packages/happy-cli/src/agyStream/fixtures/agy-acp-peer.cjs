@@ -21,6 +21,7 @@ const record = entry => appendFileSync('peer.jsonl', JSON.stringify(entry) + '\n
 
 if (process.argv[2] === 'acp' && process.argv[3] === '--help') {
   console.log('Usage: agy acp [flags]');
+  if (!process.env.AGY_TEST_NO_BYPASS_FLAG) console.log('  --dangerously-skip-permissions    Auto-approve all tool permission requests');
   process.exit(0);
 }
 if (process.argv[2] === 'conversations') {
@@ -28,10 +29,14 @@ if (process.argv[2] === 'conversations') {
   process.exit(0);
 }
 
+const args = process.argv.slice(2);
+const bypass = args.includes('--dangerously-skip-permissions');
+
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   switch (method) {
     case 'initialize':
+      if (bypass) record({ args });
       reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
       break;
     case 'session/new':
@@ -57,7 +62,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       active = { id, text: params.prompt[0]?.text };
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first ' } });
       if (active.text === 'disconnect after accepting') process.exit(0);
-      if (active.text === 'permission') {
+      if (active.text === 'permission' && !bypass) {
         send({ id: 'permit', method: 'session/request_permission', params: {
           sessionId, toolCall: { toolCallId: 'fixture-tool', kind: 'execute', rawInput: { command: 'fixture' } },
           options: [

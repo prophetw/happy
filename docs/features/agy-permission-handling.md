@@ -13,7 +13,7 @@ AGY 1.5.27 的 `session/new` 公布四档原生模式。Happy 用
 | `acceptEdits` | `accept-edits` | 工作区写入成功，未发送审批请求。 |
 | `auto` | `auto` | 工作区写入成功，未发送审批请求。 |
 | `plan` | `plan` | 可读。批准后可编辑工作区文件，也可运行带越界写入副作用的 shell。 |
-| `yolo` / `bypassPermissions` | `default` 加 Happy 单次自动同意 | 此映射仅回答原生已发出的请求。 |
+| `yolo` / `bypassPermissions` | `agy acp --dangerously-skip-permissions` | 原生 shell 写入隔离标记，ACP 客户端收到 0 次审批请求。拒绝同一 `default` 测试的审批后未写入。 |
 | `read-only` / `safe-yolo` | 无 | `session/set_config_option` 与 `session/set_mode` 都返回 `-32602 Unknown mode`。 |
 
 `--sandbox` 下仍观察到批准后的原生文件编辑。隔离 profile 的
@@ -23,6 +23,8 @@ AGY 1.5.27 的 `session/new` 公布四档原生模式。Happy 用
 
 原生 `session/load` 曾将已确认的 `plan` 恢复为 `default`。
 Happy 保存最后确认的权限，续接同一个原生 session 时先重新应用再接收输入。
+原生绕过审批参数在进程启动时生效。进入或退出该档时，Happy 等待工具
+结束，并用相应参数重新加载同一原生 session。退出后，ACP 客户端恢复接收审批。
 Happy 的会话级同意在 ACP 中按本次工具请求回复，避免新增原生持久规则。
 
 ## 历史 stream-json

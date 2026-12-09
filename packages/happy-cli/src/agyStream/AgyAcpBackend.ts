@@ -12,7 +12,7 @@ import type { PendingAttachment } from '@/utils/MessageQueue2';
 import { hasSavedAgyConversation } from './AgyBackend';
 import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
-import { nativeAgyPermissionMode } from './permissionModes';
+import { bypassesAgyApprovals, nativeAgyPermissionMode } from './permissionModes';
 import { AgyTurnCancelledError } from './types';
 
 class AgyAcpTransport extends DefaultTransport {
@@ -26,6 +26,7 @@ export class AgyAcpUnconfirmedError extends Error {
 }
 
 const cancelGraceMs = 3000;
+const bypassFlag = '--dangerously-skip-permissions';
 // Only versions with an integrated approval and resume acceptance run are
 // eligible for automatic routing. Explicit ACP still probes the subcommand.
 export async function supportsDefaultAgyAcp(cwd: string): Promise<boolean> {
@@ -58,6 +59,7 @@ type Options = {
 
 export class AgyAcpBackend {
   private backend?: AcpBackend;
+  private processBypassesApprovals = false;
   private active?: Promise<PromptResponse>;
   private unconfirmed = false;
   private id?: string;
@@ -67,6 +69,7 @@ export class AgyAcpBackend {
   private effort?: string | null;
   private defaultEffort?: string;
   private permissionMode: PermissionMode;
+  private appliedPermissionMode?: PermissionMode;
 
   constructor(private readonly options: Options) {
     this.id = options.conversationId;
@@ -108,11 +111,22 @@ export class AgyAcpBackend {
 
   async startSession(): Promise<void> {
     if (this.unconfirmed) throw new AgyAcpUnconfirmedError();
-    const mode = nativeAgyPermissionMode(this.permissionMode);
+    const permissionMode = this.permissionMode;
+    const mode = nativeAgyPermissionMode(permissionMode);
     if (!mode || process.env.HAPPY_TASK_RESTRICTION) {
       throw new Error(`AGY ACP cannot enforce permission mode "${this.permissionMode}" for this launch.`);
     }
+    const bypass = bypassesAgyApprovals(permissionMode);
+    this.appliedPermissionMode = undefined;
     if (this.backend && !this.backend.isProcessAlive()) await this.dispose();
+    if (this.backend && this.processBypassesApprovals !== bypass) {
+      if (this.active || !this.backend.idleProcessPID()) {
+        throw new Error('AGY ACP must finish the current tool calls before changing approval mode.');
+      }
+      // The bypass flag is process-wide. Load the same native session in a new
+      // process before delivering a prompt under the changed permission mode.
+      await this.dispose(true);
+    }
     if (!this.backend) {
       const command = resolveAgyBin();
       const env = {
@@ -126,13 +140,19 @@ export class AgyAcpBackend {
       const { stdout, stderr } = await promisify(execFile)(command, ['acp', '--help'], {
         cwd: this.options.cwd, env, timeout: 5000, maxBuffer: 64 * 1024,
       });
-      if (!/^Usage:\s+agy acp\b/m.test(stdout + '\n' + stderr)) {
+      const help = stdout + '\n' + stderr;
+      if (!/^Usage:\s+agy acp\b/m.test(help)) {
         throw new Error('The installed AGY CLI does not advertise the ACP subcommand.');
       }
+      if (bypass && !/^\s+--dangerously-skip-permissions\b/m.test(help)) {
+        throw new Error(`The installed AGY ACP does not advertise ${bypassFlag}.`);
+      }
+      const args = ['acp', '--disable-telemetry'];
+      if (bypass) args.push(bypassFlag);
       const backend = new AcpBackend({
         agentName: 'Antigravity',
         command,
-        args: ['acp', '--disable-telemetry'],
+        args,
         cwd: this.options.cwd,
         spawnEnv: env,
         resumeSessionId: this.id,
@@ -148,6 +168,7 @@ export class AgyAcpBackend {
         },
       });
       this.backend = backend;
+      this.processBypassesApprovals = bypass;
       backend.onMessage(message => {
         if (message.type === 'event' && message.name === 'config_options_update') {
           this.configOptions = extractConfigOptionsFromPayload(message.payload) ?? this.configOptions;
@@ -172,11 +193,15 @@ export class AgyAcpBackend {
     if (this.model) await this.select('model', variant?.[1] ?? this.model);
     const effort = requestedEffort === null ? this.defaultEffort : requestedEffort;
     if (effort) await this.select('thought_level', effort);
+    this.appliedPermissionMode = permissionMode;
   }
 
   async sendTurn(text: string, attachments: readonly PendingAttachment[], markDelivered: () => void): Promise<void> {
     const backend = this.backend;
-    if (!backend || !this.id || this.active || this.unconfirmed) throw new Error('AGY ACP is not ready to accept an input.');
+    if (!backend || !this.id || this.active || this.unconfirmed
+      || this.appliedPermissionMode !== this.permissionMode) {
+      throw new Error('AGY ACP is not ready to accept an input.');
+    }
     const prompt: ContentBlock[] = text.trim() ? [{ type: 'text', text }] : [];
     for (const attachment of attachments) {
       const type = detectSupportedImageType(attachment.data);
@@ -239,6 +264,7 @@ export class AgyAcpBackend {
   async dispose(sleeping = false): Promise<void> {
     const backend = this.backend;
     this.backend = undefined;
+    this.appliedPermissionMode = undefined;
     await backend?.dispose(sleeping);
   }
 }
