@@ -13,6 +13,7 @@ import { t } from '@/text';
 import { FileIcon } from '@/components/FileIcon';
 import { resolveSessionFilePath } from '@/utils/sessionFileLinks';
 import { MobileGlassSurface } from '@/components/MobileGlass';
+import { SessionTextFilePreview } from '@/components/SessionTextFilePreview';
 
 interface FileContent {
     content: string;
@@ -83,6 +84,12 @@ const DiffDisplay: React.FC<{ diffContent: string }> = ({ diffContent }) => {
 };
 
 export default React.memo(function FileScreen() {
+    const { id, preview } = useLocalSearchParams<{ id: string; preview?: string }>();
+    if (preview !== undefined) return <SessionTextFilePreview key={JSON.stringify([id, preview])} sessionId={id} previewId={preview} />;
+    return <LegacyFileScreen />;
+});
+
+const LegacyFileScreen = React.memo(function LegacyFileScreen() {
     const { theme } = useUnistyles();
     const { id: sessionId } = useLocalSearchParams<{ id: string }>();
     const searchParams = useLocalSearchParams();

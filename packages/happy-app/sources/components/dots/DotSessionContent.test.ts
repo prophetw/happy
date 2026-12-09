@@ -668,6 +668,14 @@ it.each(['web', 'ios'])('replaces old hosted fragments with one static report af
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
     expect(mocks.rpc).toHaveBeenCalledTimes(1);
     expect(renderer.root.findAllByType('ReportMarkdown')).toHaveLength(1);
+    mocks.platform = 'ios';
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    const href = { pathname: '/session/[id]/file', params: { id: 'dot-session', preview: 'opaque-fixture-id' } };
+    await act(async () => renderer.root.findByType('ReportMarkdown').props.onOpenFilePreview(href));
+    expect(renderer.root.findByType('Modal').props.visible).toBe(false);
+    expect(mocks.push).not.toHaveBeenCalled();
+    await act(async () => renderer.root.findByType('Modal').props.onDismiss());
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(href);
     await act(async () => renderer.unmount());
 });
 

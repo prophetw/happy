@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSessionFileLink, resolveSessionFilePath, splitSessionFileText } from './sessionFileLinks';
+import { parseMarkdownFileReference, parseSessionFileLink, resolveSessionFilePath, splitSessionFileText } from './sessionFileLinks';
 
 describe('sessionFileLinks', () => {
     const sessionRoot = '/Users/kirilldubovitskiy/projects/happy';
@@ -109,4 +109,15 @@ describe('sessionFileLinks', () => {
             column: null,
         });
     });
+});
+
+describe('explicit Markdown file references', () => {
+    it('keeps a filename, its line and the original path for the host to validate', () => {
+        expect(parseMarkdownFileReference('DEPLOY.md:328')).toEqual({ path: 'DEPLOY.md', line: 328 });
+        expect(parseMarkdownFileReference('/approved/../outside/file.json')).toEqual({ path: '/approved/../outside/file.json', line: null });
+    });
+
+    it.each(['https://example.com/DEPLOY.md', 'file:///etc/file.json', '//another-host/file.md', '/session/example', './file.ts:1'])(
+        'leaves %s to its existing handler', url => expect(parseMarkdownFileReference(url)).toBeNull(),
+    );
 });

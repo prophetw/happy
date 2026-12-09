@@ -20,6 +20,7 @@ vi.mock('expo-clipboard', () => ({ setStringAsync: vi.fn() }));
 vi.mock('expo-web-browser', () => ({}));
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock('@/sync/storage', () => ({ useLocalSetting: () => false }));
+vi.mock('@/sync/sessionFilePreview', () => ({ storeSessionFilePreview: vi.fn() }));
 vi.mock('@/sync/persistence', () => ({ storeTempText: vi.fn() }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => vi.fn() }));
 vi.mock('@/modal', () => ({ Modal: { alert: vi.fn() } }));

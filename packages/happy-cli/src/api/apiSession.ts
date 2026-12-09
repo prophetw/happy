@@ -1,3 +1,4 @@
+import { readSessionFilePreview } from '@/modules/common/readSessionFilePreview';
 import { logger } from '@/ui/logger'
 import { EventEmitter } from 'node:events'
 import { io, Socket } from 'socket.io-client'
@@ -305,7 +306,11 @@ export class ApiSessionClient extends EventEmitter {
             encryptionVariant: this.encryptionVariant,
             logger: (msg, data) => logger.debug(msg, data)
         });
-        if (options.commonHandlers !== false) registerCommonHandlers(this.rpcHandlerManager, this.metadata.path);
+        if (options.commonHandlers !== false) {
+            const workingDirectory = this.metadata.path;
+            registerCommonHandlers(this.rpcHandlerManager, workingDirectory);
+            this.rpcHandlerManager.registerHandler('readFilePreview', input => readSessionFilePreview(workingDirectory, input));
+        }
 
         this.socket = this.createSocket({ serverUrl: this.serverUrl, token });
         if (relayCredential) {

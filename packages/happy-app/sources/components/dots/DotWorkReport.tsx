@@ -1,11 +1,12 @@
 import * as React from 'react';
 import { Text, View, type TextStyle } from 'react-native';
 import { randomUUID } from 'expo-crypto';
+import type { Href } from 'expo-router';
 import { MarkdownView } from '@/components/markdown/MarkdownView';
 import { readDotWorkReport, type DotWorkReportData, type DotWorkReportRequest } from '@/sync/dotsWorkspaceRead';
 
-export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId, finished, scope, heading, muted }:
-    DotWorkReportRequest & { workspaceSessionId: string; finished: boolean; scope: object; heading: TextStyle; muted: TextStyle }) {
+export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId, finished, scope, heading, muted, onOpenFilePreview }:
+    DotWorkReportRequest & { workspaceSessionId: string; finished: boolean; scope: object; heading: TextStyle; muted: TextStyle; onOpenFilePreview: (href: Href) => void }) {
     const [loaded, setLoaded] = React.useState<{ scope: object; report: DotWorkReportData }>();
     React.useEffect(() => {
         if (!finished) return;
@@ -28,7 +29,8 @@ export function DotWorkReport({ workspaceSessionId, workspaceId, dotId, dotSessi
         {message && <Text accessibilityLiveRegion="polite" style={muted}>{message}</Text>}
         {report?.status === 'ready' && <>
             {report.truncated && <Text style={muted}>本轮回报未完整取得，可查看原执行会话。</Text>}
-            {report.markdown.length > 0 && <MarkdownView markdown={report.markdown} preserveWhitespace />}
+            {report.markdown.length > 0 && <MarkdownView markdown={report.markdown} preserveWhitespace sessionId={dotSessionId}
+                workReport={{ workspaceSessionId, workspaceId, dotId, dotSessionId, taskId }} onOpenFilePreview={onOpenFilePreview} />}
         </>}
     </View>;
 }

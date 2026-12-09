@@ -110,7 +110,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [workFeedback, setWorkFeedback] = React.useState<{ taskId: string; text: string; error?: true; pending?: true } | null>(null);
     const [diagnosticMode, setDiagnosticMode] = React.useState<'activity' | 'basis' | null>(null);
     const [taskId, setTaskId] = React.useState<string | null>(null), [error, setError] = React.useState<string | null>(null);
-    const [workspaceAfterDismiss, setWorkspaceAfterDismiss] = React.useState<Href | null>(null);
+    const [taskRouteAfterDismiss, setTaskRouteAfterDismiss] = React.useState<Href | null>(null);
     const [memoryEdit, setMemoryEdit] = React.useState<MemoryDraft | null>(null);
     const [memoryBusy, setMemoryBusy] = React.useState(false), [memoryUnknown, setMemoryUnknown] = React.useState(false);
     const [memoryError, setMemoryError] = React.useState<string | null>(null), [memoryRefresh, setMemoryRefresh] = React.useState(0);
@@ -171,14 +171,22 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const sessionMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
     const taskMachineID = selectedTask?.workspaceCreation?.machineID ?? sessionMachineID;
     React.useEffect(() => {
-        if (workspaceAfterDismiss && !selectedTask) setWorkspaceAfterDismiss(null);
-    }, [selectedTask, workspaceAfterDismiss]);
+        if (taskRouteAfterDismiss && !selectedTask) setTaskRouteAfterDismiss(null);
+    }, [selectedTask, taskRouteAfterDismiss]);
+    const openTaskRoute = (destination: Href) => {
+        if (Platform.OS === 'ios') {
+            setTaskRouteAfterDismiss(destination);
+            return;
+        }
+        if (Platform.OS !== 'web') closeWorkTask();
+        router.push(destination);
+    };
     const openProjectWorkspaces = (projectID: string, requestID?: string) => {
         const query = new URLSearchParams({ projectID, ...(requestID ? { requestID } : {}),
             ...(requestID && taskMachineID ? { machineID: taskMachineID } : {}) });
         const destination = `/settings/project-workspaces?${query}` as Href;
         if (requestID && Platform.OS === 'ios') {
-            setWorkspaceAfterDismiss(destination);
+            setTaskRouteAfterDismiss(destination);
             return;
         }
         if (requestID) closeWorkTask();
@@ -785,7 +793,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             </View>}
             {observationPanel(diagnosticMode)}
         </>)}
-        {workSheetRow && (selectedTask ? active || workspaceAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setWorkspaceAfterDismiss(null); }, selectedTask ? <>
+        {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
@@ -807,7 +815,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     ? current : {scope:memoryBinding,taskId:selectedTask.id})}
                 dismiss={releasedTask=>currentDots.current.actOnWork({operation:'dismiss',dotId:metadata.dotId,
                     dotSessionId:session.id,taskId:selectedTask.id,...(releasedTask ? { releasedTask } : {})})} />}
-            {active && !selectedWorkspaceReleased && !workspaceAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
+            {active && !selectedWorkspaceReleased && !taskRouteAfterDismiss && openSelectedWorkspace && selectedTask.execution?.mode==='worktree' && selectedTask.sendRequestID
                 && !selectedTask.execution.closeoutHeld && (selectedTask.execution.closeoutChoice!=='keep' || !!selectedTask.execution.admissionPolicy)
                 && <DotTaskReclaimNotice projectID={selectedTask.execution.projectID} requestID={selectedTask.sendRequestID}
                     directory={selectedTask.execution.directory} machineID={taskMachineID}
@@ -854,7 +862,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 ? active && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
                     workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}
                     dotSessionId={session.id} taskId={selectedTask.id} finished={finishedWork.has(selectedTask.status)}
-                    scope={memoryBinding} heading={heading} muted={muted} />
+                    scope={memoryBinding} heading={heading} muted={muted} onOpenFilePreview={openTaskRoute} />
                 : selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
@@ -862,11 +870,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </> : <>
             <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || '正在读取工作详情…'}</Text>
             {workError && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
-        </>, selectedTask ? { visible: active && !workspaceAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
-            if (!workspaceAfterDismiss) return;
-            setWorkspaceAfterDismiss(null);
+        </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
+            if (!taskRouteAfterDismiss) return;
+            setTaskRouteAfterDismiss(null);
             closeWorkTask();
-            if (active) router.push(workspaceAfterDismiss);
+            if (active) router.push(taskRouteAfterDismiss);
         } } : undefined)}
         {!memoryOpen && memoryEdit?.binding === memoryBinding && memoryAttempt.current && <View style={{ padding: 12 }}>
             {action('恢复上次记忆操作', () => setMemoryOpen(true))}

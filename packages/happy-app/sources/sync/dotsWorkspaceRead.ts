@@ -86,6 +86,38 @@ export async function readDotWorkReport(sessionId: string, requestId: string, bi
     return parsed.data.report;
 }
 
+const fileReplyBinding = workReportReply.omit({ report: true, ok: true, action: true, taskId: true }).extend({
+    action: z.literal('file-preview'), taskId: z.string().uuid().optional(), file: z.unknown(),
+});
+export async function readDotFilePreview(
+    scope: Omit<DotWorkReportRequest, 'taskId'> & { workspaceSessionId: string; taskId?: string },
+    requestId: string, path: string,
+) {
+    const { workspaceSessionId, ...binding } = scope;
+    const reply = await requestWorkspaceRead(workspaceSessionId, { schemaVersion: 1, action: 'file-preview', requestId, ...binding, path });
+    if ((reply as { error?: string } | null)?.error === 'workspace_not_authorized') return { ok: false, status: 'denied' };
+    const parsed = fileReplyBinding.safeParse(reply);
+    if (!parsed.success || parsed.data.requestId !== requestId || parsed.data.workspaceId !== binding.workspaceId
+        || parsed.data.dotId !== binding.dotId || parsed.data.dotSessionId !== binding.dotSessionId
+        || parsed.data.taskId !== binding.taskId) throw new Error('dots_file_preview_unconfirmed');
+    return parsed.data.file;
+}
+
+const executionFileReply = fileReplyBinding.omit({ dotId: true, dotSessionId: true, taskId: true }).extend({
+    action: z.literal('execution-file-preview'), executionSessionId: z.string(),
+});
+export async function readDotExecutionFilePreview(
+    workspaceSessionId: string, workspaceId: string, executionSessionId: string, requestId: string, path: string,
+) {
+    const reply = await requestWorkspaceRead(workspaceSessionId, {
+        schemaVersion: 1, action: 'execution-file-preview', workspaceId, executionSessionId, requestId, path,
+    });
+    const parsed = executionFileReply.safeParse(reply);
+    if (!parsed.success || parsed.data.workspaceId !== workspaceId || parsed.data.executionSessionId !== executionSessionId
+        || parsed.data.requestId !== requestId) throw new Error('dots_file_preview_unconfirmed');
+    return parsed.data.file;
+}
+
 
 const workDiscardReply = z.strictObject({ schemaVersion:z.literal(1), action:z.literal('work-discard-target'), ok:z.literal(true),
     workspaceId:z.string().uuid(), requestId:z.string().uuid(), dotId:z.string().uuid(), dotSessionId:z.string(), taskId:z.string().uuid(),

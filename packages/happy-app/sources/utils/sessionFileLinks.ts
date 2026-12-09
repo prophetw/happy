@@ -298,6 +298,17 @@ export function parseSessionFileLink(
     );
 }
 
+/** Explicit Markdown references preserve their raw path for server-side validation. */
+export function parseMarkdownFileReference(url: string) {
+    const target = url.trim();
+    const { path } = parseLineAndColumn(target);
+    if (path.startsWith('//') || URL_SCHEME.test(path) || !/\.(md|json)$/i.test(path)) return null;
+    // A bare filename followed by :line resembles a URI scheme to the general parser.
+    const link = parseSessionFileLink(path.includes('/') ? target : './' + target, { sessionRoot: '/' });
+    if (!link) return null;
+    return { path: path.replace(/^\.\//, ''), line: link.line };
+}
+
 type TokenMatch = {
     start: number;
     end: number;

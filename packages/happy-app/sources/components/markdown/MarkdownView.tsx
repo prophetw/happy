@@ -10,7 +10,7 @@ import { SimpleSyntaxHighlighter } from '../SimpleSyntaxHighlighter';
 import { Modal } from '@/modal';
 import { useLocalSetting } from '@/sync/storage';
 import { storeTempText } from '@/sync/persistence';
-import { useRouter } from 'expo-router';
+import { useRouter, type Href } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import * as WebBrowser from 'expo-web-browser';
 import { MermaidRenderer } from './MermaidRenderer';
@@ -19,6 +19,11 @@ import { isHttpMarkdownLink, markdownSessionId } from './linkUtils';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { isToolConfirmationCommand } from '../toolConfirmation';
+import { parseMarkdownFileReference } from '@/utils/sessionFileLinks';
+import { storeSessionFilePreview } from '@/sync/sessionFilePreview';
+import type { DotWorkReportRequest } from '@/sync/dotsWorkspaceRead';
+
+const FileLinksEnabled = React.createContext(false);
 
 // Option type for callback
 export type Option = {
@@ -33,6 +38,8 @@ export const MarkdownView = React.memo((props: {
     toolConfirmation?: string;
     toolConfirmationPending?: boolean;
     sessionId?: string;
+    workReport?: DotWorkReportRequest & { workspaceSessionId: string };
+    onOpenFilePreview?: (href: Href) => void;
     /**
      * The parent owns long-press copy (see LongPressCopyable). Suppresses native
      * selection and the built-in copy gesture so only one of them fires.
@@ -57,12 +64,19 @@ export const MarkdownView = React.memo((props: {
             navigateToSession(sessionId);
             return;
         }
-        if (!isHttpMarkdownLink(url)) {
+        if (isHttpMarkdownLink(url)) {
+            void openExternalUrl(url);
             return;
         }
-
-        void openExternalUrl(url);
-    }, [navigateToSession]);
+        const origin = props.sessionId;
+        const reference = origin && parseMarkdownFileReference(url);
+        if (origin && reference) {
+            const preview = storeSessionFilePreview(origin, reference, props.workReport);
+            const href = { pathname: '/session/[id]/file', params: { id: origin, preview } } as const;
+            if (props.onOpenFilePreview) props.onOpenFilePreview(href);
+            else router.push(href);
+        }
+    }, [navigateToSession, props.sessionId, props.workReport, props.onOpenFilePreview, router]);
 
     const handleLongPress = React.useCallback(() => {
         try {
@@ -73,7 +87,7 @@ export const MarkdownView = React.memo((props: {
             Modal.alert('Error', 'Failed to open text selection. Please try again.');
         }
     }, [props.markdown, router]);
-    const renderContent = () => {
+    const renderBlocks = () => {
         return (
             <View style={{ width: '100%' }}>
                 {blocks.map((block, index) => {
@@ -104,6 +118,10 @@ export const MarkdownView = React.memo((props: {
             </View>
         );
     }
+
+    const renderContent = () => (
+        <FileLinksEnabled.Provider value={Boolean(props.sessionId)}>{renderBlocks()}</FileLinksEnabled.Provider>
+    );
 
     if (props.externalCopyHandler || !markdownCopyV2) {
         return renderContent();
@@ -289,17 +307,22 @@ function RenderOptionsBlock(props: {
 }
 
 function RenderSpans(props: RenderSpanProps) {
+    const fileLinks = React.useContext(FileLinksEnabled);
     return (<>
         {props.spans.map((span, index) => {
             if (span.url) {
-                const isLink = isHttpMarkdownLink(span.url) || markdownSessionId(span.url) !== null;
+                const isLink = isHttpMarkdownLink(span.url) || markdownSessionId(span.url) !== null
+                    || (fileLinks && parseMarkdownFileReference(span.url) !== null);
                 return (
                     <Text
                         key={index}
                         selectable={props.selectable}
                         accessibilityRole={isLink ? 'link' : undefined}
                         style={[props.baseStyle, isLink && style.link, span.styles.map(s => style[s])]}
-                        {...(isLink && Platform.OS === 'web' ? { onClick: () => props.onLinkPress(span.url!) } as any : {})}
+                        {...(isLink && Platform.OS === 'web' ? { onClick: () => props.onLinkPress(span.url!), tabIndex: 0,
+                            onKeyDown: (event: React.KeyboardEvent) => {
+                                if (event.key === 'Enter') props.onLinkPress(span.url!);
+                            } } as any : {})}
                         onPress={isLink && Platform.OS !== 'web'
                             ? () => props.onLinkPress(span.url!)
                             : undefined}
