@@ -83,7 +83,7 @@ interface AgentInputProps {
     availableModels?: ModelMode[];
     onModelModeChange?: (mode: ModelMode) => void;
     effortLevel?: EffortLevel | null;
-    executionConfiguration?: { model: string | null; effort: string | null } | null;
+    executionConfiguration?: { model: string | null; effort: string | null; effortUnsupported?: boolean } | null;
     availableEffortLevels?: EffortLevel[];
     onEffortLevelChange?: (level: EffortLevel) => void;
     metadata?: Metadata | null;
@@ -2423,7 +2423,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         effortLabel={props.zenMode ? null : props.effortLevel?.name}
                         executionLabel={execution && !props.zenMode ? [t('workspaces.executionConfiguration'),
                             execution.model ?? t('workspaces.workerModelUnreported'),
-                            execution.effort ?? t('workspaces.workerEffortUnreported')].join(' · ') : undefined}
+                            ...(execution.effortUnsupported ? [] : [execution.effort ?? t('workspaces.workerEffortUnreported')])].join(' · ') : undefined}
                     />
                 </AnimatedFade>
             </View>

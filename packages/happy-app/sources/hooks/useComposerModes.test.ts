@@ -111,6 +111,33 @@ describe('useComposerModes', () => {
         expect(modes.availableModels.some(model => model.key === 'Orchestrator (Neon)')).toBe(true);
     });
 
+    it('uses confirmed ACP labels and distinguishes unsupported effort from an absent report', () => {
+        const metadata = {
+            ...BASE_METADATA, agyEngine: 'acp', agyAcpSessionId: 'native-session', automationTask: true as const,
+            models: [{ code: 'neon', value: 'Orchestrator (Neon)' }, { code: 'hydrogen', value: 'Gemini 4 Hydrogen' }],
+            currentModelCode: 'neon',
+        };
+        const session = agySession({ metadata });
+        const modes = useComposerModes(session, { established: true });
+        expect(modes.running).toEqual({ model: 'Orchestrator (Neon)', effort: null });
+
+        const noEffort = useComposerModes(agySession({
+            metadata: { ...metadata, thoughtLevels: [] },
+            effortLevel: 'high',
+        }), { established: true });
+        expect(noEffort.running).toEqual({ model: 'Orchestrator (Neon)', effort: null, effortUnsupported: true });
+        expect(noEffort.effortLevel).toBeNull();
+
+        const hydrogen = useComposerModes(agySession({
+            metadata: { ...metadata, currentModelCode: 'hydrogen', currentThoughtLevelCode: 'high',
+                thoughtLevels: [{ code: 'high', value: 'High' }] },
+            modelMode: 'Gemini 4 Hydrogen',
+        }), { established: true });
+        expect(hydrogen.running).toEqual({ model: 'Gemini 4 Hydrogen', effort: 'High' });
+        expect(hydrogen.modelMode?.key).toBe('hydrogen');
+        expect(hydrogen.availableEffortLevels).toEqual([{ key: 'high', name: 'High' }]);
+    });
+
     it('keeps the CodeBuddy task runtime separate from saved defaults and next-turn choices', () => {
         mocks.agentDefaultOverrides = { codebuddy: { modelMode: 'deepseek-v4.1-flash', effortLevel: 'max' } };
         const metadata = {

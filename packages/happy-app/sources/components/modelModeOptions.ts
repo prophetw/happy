@@ -500,10 +500,17 @@ export function getAvailableModels(
     if (flavor === 'codex' && machineMetadata?.codexModels?.options.length) {
         return includeConfiguredModel(flavor, getCodexModelModes(machineMetadata.codexModels), selectedKey);
     }
-    if (flavor === 'agy' && machineMetadata?.agyModels) {
-        return includeConfiguredModel(flavor, getAgyModelModes(machineMetadata.agyModels), selectedKey);
-    }
     const metadataModels = mapMetadataOptions(metadata?.models);
+    if (flavor === 'agy') {
+        if (metadataModels.length > 0) {
+            const active = includeConfiguredModel(flavor, metadataModels, metadata?.currentModelCode);
+            const key = active.find(model => model.name === selectedKey)?.key ?? selectedKey;
+            return includeConfiguredModel(flavor, active, key);
+        }
+        if (machineMetadata?.agyModels) {
+            return includeConfiguredModel(flavor, getAgyModelModes(machineMetadata.agyModels), selectedKey);
+        }
+    }
     const isClaude = !flavor || flavor === 'claude';
     if (isClaude && (metadataModels.length > 0 || metadata?.currentModelCode)) {
         const models: ModelMode[] = metadataModels.some(model => model.key === 'default')
@@ -739,6 +746,11 @@ export function getEffortLevelsForModel(
         return getCodexEffortLevels(modelKey);
     }
     if (flavor === 'agy') {
+        if (metadata?.agyEngine === 'acp' || metadata?.agyAcpSessionId) {
+            return modelKey === metadata.currentModelCode
+                ? (metadata.thoughtLevels ?? []).map(level => ({ key: level.code, name: level.value }))
+                : [];
+        }
         return getAgyEffortLevels(modelKey);
     }
     if (flavor === 'codebuddy') {

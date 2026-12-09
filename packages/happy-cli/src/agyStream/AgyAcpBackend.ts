@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { ContentBlock, PromptResponse, SessionConfigOption } from '@agentclientprotocol/sdk';
+import type { ContentBlock, PromptResponse, SessionConfigOption, SessionUpdate } from '@agentclientprotocol/sdk';
+import { redact } from 'happy-agent/automation';
 
 import { AcpBackend, type AcpPermissionHandler } from '@/agent/acp/AcpBackend';
 import { extractConfigOptionsFromPayload, flattenConfigSelectOptions, type AcpSessionConfigSnapshot } from '@/agent/acp/sessionConfigMetadata';
@@ -13,17 +14,17 @@ import { hasSavedAgyConversation } from './AgyBackend';
 import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
 import { bypassesAgyApprovals, nativeAgyPermissionMode } from './permissionModes';
-import { AgyTurnCancelledError } from './types';
+import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 
 class AgyAcpTransport extends DefaultTransport {
   turnEndOnPromptResponse(): boolean { return true; }
 }
 
-export class AgyAcpUnconfirmedError extends Error {
-  constructor(cause?: unknown) {
-    super('AGY lost confirmation of the ACP turn. The input was not retried.', { cause });
-  }
-}
+// AGY 1.5.27 sent this exact standalone chunk before end_turn. Keep the
+// original frame boundary; matching flattened text could catch quoted errors.
+const terminalWarning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+
+type LiveTurn = { output: boolean; warning?: string };
 
 const cancelGraceMs = 3000;
 const bypassFlag = '--dangerously-skip-permissions';
@@ -62,8 +63,9 @@ export class AgyAcpBackend {
   private processBypassesApprovals = false;
   private active?: Promise<PromptResponse>;
   private unconfirmed = false;
+  private liveTurn?: LiveTurn;
   private id?: string;
-  private configOptions: SessionConfigOption[] = [];
+  private configOptions?: SessionConfigOption[];
   private listeners = new Set<AgentMessageHandler>();
   private model?: string;
   private effort?: string | null;
@@ -80,7 +82,49 @@ export class AgyAcpBackend {
   onMessage(handler: AgentMessageHandler): void { this.listeners.add(handler); }
   offMessage(handler: AgentMessageHandler): void { this.listeners.delete(handler); }
   getConversationId(): string | null { return this.id ?? null; }
-  get config(): AcpSessionConfigSnapshot { return { configOptions: this.configOptions }; }
+  get config(): AcpSessionConfigSnapshot {
+    // AGY versions can use the category name as the option ID and omit the
+    // category. Publish the same selectors we use to apply the configuration.
+    return { configOptions: this.configOptions?.map(option => option.category ? option : { ...option, category: option.id }) };
+  }
+
+  private emit(message: Parameters<AgentMessageHandler>[0]): void {
+    for (const listener of this.listeners) listener(message);
+  }
+
+  private handleTurnUpdate(update: SessionUpdate): boolean {
+    const turn = this.liveTurn;
+    if (!turn) return false;
+    if (update.sessionUpdate === 'usage_update') {
+      const { used, size } = update;
+      if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(size) && size > 0) {
+        this.emit({ type: 'event', name: 'agy_context_usage', payload: { used, size } });
+      }
+      return true;
+    }
+    if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
+      const { text } = update.content;
+      if (text === terminalWarning && !turn.warning) {
+        turn.warning = text;
+        return true;
+      }
+      if (!text.trim()) return Boolean(turn.warning);
+      this.releaseWarning(turn);
+      // The shared ACP mapper treats these chunks as thought, not visible output.
+      if (!/^\*\*[^*]+\*\*\n/.test(text)) turn.output = true;
+    } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'
+      || update.sessionUpdate === 'agent_thought_chunk') {
+      this.releaseWarning(turn);
+    }
+    return false;
+  }
+
+  private releaseWarning(turn: LiveTurn): void {
+    if (!turn.warning) return;
+    this.emit({ type: 'model-output', textDelta: turn.warning });
+    turn.warning = undefined;
+    turn.output = true;
+  }
 
   setPermissionMode(mode: PermissionMode): void {
     this.permissionMode = mode;
@@ -91,9 +135,13 @@ export class AgyAcpBackend {
     this.effort = effort;
   }
 
-  private async select(category: 'mode' | 'model' | 'thought_level', requested: string): Promise<void> {
-    const selector = this.configOptions.find(option => option.type === 'select'
+  private selector(category: 'mode' | 'model' | 'thought_level') {
+    return this.configOptions?.find(option => option.type === 'select'
       && (option.category === category || (!option.category && option.id === category)));
+  }
+
+  private async select(category: 'mode' | 'model' | 'thought_level', requested: string): Promise<void> {
+    const selector = this.selector(category);
     const normalized = requested.toLowerCase();
     const choices = selector?.type === 'select' ? flattenConfigSelectOptions(selector.options) : [];
     const matches = (value: string) => choices.find(option =>
@@ -110,7 +158,7 @@ export class AgyAcpBackend {
   }
 
   async startSession(): Promise<void> {
-    if (this.unconfirmed) throw new AgyAcpUnconfirmedError();
+    if (this.unconfirmed) throw new AgyTurnUnconfirmedError();
     const permissionMode = this.permissionMode;
     const mode = nativeAgyPermissionMode(permissionMode);
     if (!mode || process.env.HAPPY_TASK_RESTRICTION) {
@@ -158,6 +206,7 @@ export class AgyAcpBackend {
         resumeSessionId: this.id,
         startupAttempts: 1,
         strictPermissions: true,
+        onLiveSessionUpdate: update => this.handleTurnUpdate(update),
         transportHandler: new AgyAcpTransport('Antigravity'),
         permissionHandler: {
           handleToolCall: async (id, name, input) => {
@@ -167,19 +216,19 @@ export class AgyAcpBackend {
           },
         },
       });
+      this.configOptions = undefined;
       this.backend = backend;
       this.processBypassesApprovals = bypass;
       backend.onMessage(message => {
         if (message.type === 'event' && message.name === 'config_options_update') {
           this.configOptions = extractConfigOptionsFromPayload(message.payload) ?? this.configOptions;
         }
-        for (const listener of this.listeners) listener(message);
+        this.emit(message);
       });
       try {
         const started = await backend.startSession();
         this.id = started.providerSessionId;
-        const effort = this.configOptions.find(option => option.type === 'select'
-          && (option.id === 'thought_level' || option.category === 'thought_level'));
+        const effort = this.selector('thought_level');
         this.defaultEffort = effort?.type === 'select' ? effort.currentValue : undefined;
       } catch (error) {
         await this.dispose();
@@ -189,9 +238,22 @@ export class AgyAcpBackend {
     await this.select('mode', mode);
     // Existing Happy catalogs can advertise a combined Gemini model and effort.
     const variant = this.model?.match(/^(.+?)(?: \((low|medium|high|xhigh|extra|max)\)|-(low|medium|high|xhigh|extra|max))$/i);
-    const requestedEffort = variant?.[2] ?? variant?.[3] ?? this.effort;
-    if (this.model) await this.select('model', variant?.[1] ?? this.model);
-    const effort = requestedEffort === null ? this.defaultEffort : requestedEffort;
+    const priorModel = this.selector('model');
+    const previousModel = priorModel?.type === 'select' ? priorModel.currentValue : undefined;
+    let requestedEffort = this.effort;
+    if (this.model) {
+      const isExactModel = priorModel?.type === 'select' && flattenConfigSelectOptions(priorModel.options).some(
+        option => [option.code, option.value].some(value => value.toLowerCase() === this.model!.toLowerCase()),
+      );
+      await this.select('model', isExactModel ? this.model : variant?.[1] ?? this.model);
+      if (!isExactModel && variant) requestedEffort = variant[2] ?? variant[3];
+    }
+    const effortSelector = this.selector('thought_level');
+    const activeModel = this.selector('model');
+    if (activeModel?.type === 'select' && activeModel.currentValue !== previousModel) {
+      this.defaultEffort = effortSelector?.type === 'select' ? effortSelector.currentValue : undefined;
+    }
+    const effort = requestedEffort === null && effortSelector ? this.defaultEffort : requestedEffort;
     if (effort) await this.select('thought_level', effort);
     this.appliedPermissionMode = permissionMode;
   }
@@ -213,38 +275,58 @@ export class AgyAcpBackend {
     // The cursor is written immediately before native handoff. Never resubmit this input
     // after a transport failure, since the provider might already have executed a tool.
     markDelivered();
+    const turn: LiveTurn = { output: false };
+    this.liveTurn = turn;
     const active = backend.sendPromptContent(prompt);
     this.active = active;
     let result: PromptResponse;
     try {
       result = await active;
     } catch (error) {
+      // The installed ACP SDK rejects a matching JSON-RPC error response
+      // with the plain error object. Transport and process errors are Error instances.
+      if (!this.unconfirmed && error && typeof error === 'object' && !(error instanceof Error)
+        && 'code' in error && typeof error.code === 'number' && 'message' in error && typeof error.message === 'string') {
+        throw new AgyTurnError(redact(error.message), 'agyNativeError');
+      }
       this.unconfirmed = true;
-      throw new AgyAcpUnconfirmedError(error);
+      throw new AgyTurnUnconfirmedError();
     } finally {
       this.active = undefined;
+      this.liveTurn = undefined;
     }
-    if (this.unconfirmed) throw new AgyAcpUnconfirmedError();
+    if (this.unconfirmed) throw new AgyTurnUnconfirmedError();
     if (result.stopReason === 'cancelled') throw new AgyTurnCancelledError();
     if (result.usage) {
       const usage = result.usage;
-      for (const listener of this.listeners) listener({
+      this.emit({
         type: 'token-count', input_tokens: usage.inputTokens, output_tokens: usage.outputTokens,
         total_tokens: usage.totalTokens, cache_read_tokens: usage.cachedReadTokens,
+        agy_usage_scope: 'acp_turn',
       });
     }
-    if (result.stopReason !== 'end_turn') throw new Error(`AGY ACP ended with ${result.stopReason}.`);
+    if (result.stopReason === 'end_turn' && turn.warning) {
+      throw new AgyTurnError(turn.warning.trim(), 'agyNativeNotFound', turn.output ? 'partial' : 'failed');
+    }
+    if (result.stopReason === 'max_tokens' || result.stopReason === 'max_turn_requests') {
+      throw new AgyTurnError(`AGY ACP ended with ${result.stopReason}.`, 'agyNativeLimit', turn.output ? 'partial' : 'failed');
+    }
+    if (result.stopReason === 'refusal') throw new AgyTurnError('AGY ACP refused the input.', 'agyNativeRefusal');
+    if (result.stopReason !== 'end_turn') {
+      this.unconfirmed = true;
+      throw new AgyTurnUnconfirmedError();
+    }
   }
 
   async cancel(): Promise<void> {
     const active = this.active;
     if (!active || !this.backend || !this.id) return;
     try {
-      await withDeadline(Promise.all([this.backend.cancel(this.id), active]), cancelGraceMs, 'AGY ACP did not confirm cancellation.');
-    } catch (error) {
+      await withDeadline(Promise.all([this.backend.cancel(this.id), active.catch(() => undefined)]), cancelGraceMs, 'AGY ACP did not confirm cancellation.');
+    } catch {
       this.unconfirmed = true;
       await this.dispose();
-      throw new AgyAcpUnconfirmedError(error);
+      throw new AgyTurnUnconfirmedError();
     }
   }
 
@@ -258,7 +340,7 @@ export class AgyAcpBackend {
   async reset(): Promise<void> {
     await this.dispose();
     this.id = undefined;
-    this.configOptions = [];
+    this.configOptions = undefined;
   }
 
   async dispose(sleeping = false): Promise<void> {

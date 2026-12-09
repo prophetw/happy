@@ -31,8 +31,8 @@ import type {
 } from '@/agent/core/AgentBackend';
 import { resolveAgyBin, AGY_PRINT_TIMEOUT } from './constants';
 import { resolveAgyModelName, type DiscoveredModel } from './discoverModels';
-import { StreamJsonParser, type AgyResult, type AgyStepUpdate, type StreamJsonParserOptions } from './streamJson';
-import { AgyTurnCancelledError } from './types';
+import { StreamJsonParser, type AgyStepUpdate, type StreamJsonParserOptions } from './streamJson';
+import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import type { AgyPermissionHandler } from './permissionHandler';
 
 export type SpawnFn = typeof spawn;
@@ -96,6 +96,7 @@ export class AgyBackend implements AgentBackend {
   private model?: string;
   private models?: DiscoveredModel[];
   private conversationId: string | null = null;
+  private cancelledChild?: ChildProcess;
 
   private child: ChildProcess | null = null;
   private readonly liveParsers = new Map<ChildProcess, StreamJsonParser>();
@@ -222,7 +223,7 @@ export class AgyBackend implements AgentBackend {
     return { sessionId: this.cwd };
   }
 
-  async sendPrompt(_sessionId: SessionId, prompt: string): Promise<void> {
+  async sendPrompt(_sessionId: SessionId, prompt: string, markDelivered?: () => void): Promise<void> {
     if (this.isDisposed) {
       throw new Error('AgyBackend is disposed');
     }
@@ -239,64 +240,67 @@ export class AgyBackend implements AgentBackend {
     this.isTurnRunning = true;
     this.activeTurnStderr = '';
 
+    let handedOff = false;
     try {
       await this.ensureChildRunning();
+      const stdin = this.child?.stdin;
+      if (!stdin?.writable) throw new Error('AGY exited before receiving the input.');
 
-      let lastResult: AgyResult | null = null;
-      let hasProducedOutput = false;
+      let response = '';
+      let responseStep: number | undefined;
+      let responseComplete = false;
       const turnPromise = new Promise<void>((resolve, reject) => {
         this.activeTurnResolve = resolve;
         this.activeTurnReject = reject;
       });
 
       this.currentTurn = {
-        onStepUpdate: event => this.onStepUpdate?.(event.step_update),
+        onStepUpdate: ({ step_update: step }) => {
+          if (!step) return;
+          this.onStepUpdate?.(step);
+          if (step.step_type === 'agent_response') {
+            if (responseStep !== step.step_index) response = '';
+            responseStep = step.step_index;
+            response += step.text_delta ?? '';
+            responseComplete = step.state === 'DONE';
+          } else if (step.step_type === 'tool' || step.step_type === 'reasoning' || step.step_type === 'process') {
+            responseComplete = false;
+          }
+        },
         onInit: (event) => {
-          if (event.conversation_id) {
+          if (event.conversation_id && this.requireOriginalConversation && this.conversationId
+            && event.conversation_id !== this.conversationId) {
+            this.activeTurnReject?.(new AgyTurnUnconfirmedError());
+          } else if (event.conversation_id) {
             this.setConversationId(event.conversation_id);
           }
         },
-        onResult: (event) => {
-          lastResult = event.result;
-          if (this.requireOriginalConversation && this.conversationId && event.result.conversation_id !== this.conversationId) {
-            this.activeTurnReject?.(new Error('AGY returned a different conversation.'));
-            return;
-          }
-          if (event.result.conversation_id) {
-            this.setConversationId(event.result.conversation_id);
-          }
-          if (event.result.status === 'CANCELED' || event.result.status === 'CANCELLED') {
+        onResult: ({ result }) => {
+          // A result may be repeated in the same read. Only the first can settle the prompt.
+          if (this.requireOriginalConversation && this.conversationId && result.conversation_id && result.conversation_id !== this.conversationId) {
+            this.activeTurnReject?.(new AgyTurnUnconfirmedError());
+          } else if (result.status === 'CANCELED' || result.status === 'CANCELLED') {
             this.activeTurnReject?.(new AgyTurnCancelledError());
-            return;
-          }
-          // agy CLI stream-json emits a result event when turn execution finishes.
-          // Note: agy CLI sets result.status = 'ERROR' and result.error = '<tool error>'
-          // whenever ANY step in the conversation trajectory (such as a past tool failure)
-          // had an error. If the turn produced an agent response (either streamed via
-          // model-output or in result.response), the turn completed successfully and the
-          // historical error must NOT fail this or subsequent turns.
-          const hasResponse = Boolean(
-            event.result.response && event.result.response.trim().length > 0,
-          );
-          if (event.result.status === 'SUCCESS' || hasProducedOutput || hasResponse) {
-            if (event.result.status !== 'SUCCESS' && event.result.error) {
-              this.log(
-                `Result event had status "${event.result.status}" with error "${event.result.error}", ` +
-                  `but turn produced output — resolving successfully`,
-              );
-            }
+          } else if (result.status === 'SUCCESS') {
             this.activeTurnResolve?.();
+          } else if (result.status === 'ERROR') {
+            // Some versions repeat historical tool errors in result.status.
+            // Require a completed response step from this prompt that matches
+            // result.response before treating that legacy result as successful.
+            const hasAnswer = Boolean(response.trim());
+            if (responseComplete && hasAnswer && result.response?.trim() === response.trim()) {
+              this.activeTurnResolve?.();
+            } else {
+              this.activeTurnReject?.(new AgyTurnError(result.error || 'AGY reported a failed turn.',
+                'agyNativeError', hasAnswer ? 'partial' : 'failed'));
+            }
           } else {
-            const err = new Error(event.result.error || event.result.response || 'Turn failed');
-            this.activeTurnReject?.(err);
+            this.activeTurnReject?.(new AgyTurnUnconfirmedError());
           }
+          this.activeTurnResolve = null;
+          this.activeTurnReject = null;
         },
-        onMessage: (msg) => {
-          if (msg.type === 'model-output' && msg.textDelta) {
-            hasProducedOutput = true;
-          }
-          this.emit(msg);
-        },
+        onMessage: msg => this.emit(msg),
       };
 
       // Send prompt via stream-json user event
@@ -308,15 +312,26 @@ export class AgyBackend implements AgentBackend {
       };
 
       this.log(`Dispatching user turn to persistent agy process (length: ${prompt.length})`);
-      this.child?.stdin?.write(JSON.stringify(payload) + '\n');
+      markDelivered?.();
+      handedOff = true;
+      const rejectWrite = this.activeTurnReject;
+      try {
+        stdin.write(JSON.stringify(payload) + '\n', error => {
+          if (error) rejectWrite?.(error);
+        });
+      } catch (error) {
+        this.activeTurnReject?.(new AgyTurnUnconfirmedError(error));
+      }
 
       await turnPromise;
       this.emit({ type: 'status', status: 'idle' });
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const failure = handedOff && !(err instanceof AgyTurnError) && !(err instanceof AgyTurnCancelledError)
+        ? new AgyTurnUnconfirmedError(err) : err;
+      const errorMsg = failure instanceof Error ? failure.message : String(failure);
       this.emit({
         type: 'status',
-        status: err instanceof AgyTurnCancelledError ? 'stopped' : 'error',
+        status: failure instanceof AgyTurnCancelledError ? 'stopped' : 'error',
         detail: errorMsg,
       });
       // When a turn fails with an error (e.g. tool failure or unhandled exception in agy),
@@ -328,7 +343,7 @@ export class AgyBackend implements AgentBackend {
         this.child.kill('SIGTERM');
         this.child = null;
       }
-      throw err;
+      throw failure;
     } finally {
       this.isTurnRunning = false;
       this.activeTurnResolve = null;
@@ -458,6 +473,13 @@ export class AgyBackend implements AgentBackend {
                   reject(new Error('AGY failed to load the saved conversation.'));
                   return;
                 }
+                const nativeModel = data.init?.model;
+                if (this.model && typeof nativeModel === 'string' && nativeModel.trim()
+                  && resolveAgyModelName(nativeModel, this.models) !== this.model) {
+                  child.stdin?.end();
+                  reject(new Error(`AGY stream-json reported model "${nativeModel}" instead of "${this.model}".`));
+                  return;
+                }
                 if (data.conversation_id) {
                   this.setConversationId(data.conversation_id);
                   this.log(`Persistent agy initialized with conversation ID: ${data.conversation_id}`);
@@ -525,14 +547,17 @@ export class AgyBackend implements AgentBackend {
         // `this.child === null` covers cancel()/abort, which nulls the
         // reference before this event arrives and still needs the rejection.
         if (this.isTurnRunning && (this.child === child || this.child === null)) {
-          this.activeTurnReject?.(new Error(`agy process exited unexpectedly during turn (code ${code})`));
+          this.activeTurnReject?.(this.cancelledChild === child ? new AgyTurnCancelledError()
+            : new Error(`agy process exited unexpectedly during turn (code ${code})`));
         }
+        if (this.cancelledChild === child) this.cancelledChild = undefined;
       });
     });
   }
 
   async cancel(_sessionId?: SessionId): Promise<void> {
     if (this.child) {
+      if (this.activeTurnReject) this.cancelledChild = this.child;
       this.child.kill('SIGTERM');
       this.child = null;
     }

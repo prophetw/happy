@@ -13,6 +13,19 @@ export class AgyTurnCancelledError extends Error {
   }
 }
 
+export class AgyTurnError extends Error {
+  constructor(message: string, readonly errorCode: string, readonly status: 'failed' | 'partial' = 'failed') {
+    super(message);
+  }
+}
+
+export class AgyTurnUnconfirmedError extends AgyTurnError {
+  constructor(cause?: unknown) {
+    super('AGY lost confirmation of the turn. The input was not retried.', 'agyTurnUnconfirmed');
+    this.cause = cause;
+  }
+}
+
 /**
  * Mode configuration for an agy turn, derived from the incoming user message meta.
  */

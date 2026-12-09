@@ -22,7 +22,7 @@ export interface ComposerModes {
     modelMode: ModelMode | null;
     availableEffortLevels: EffortLevel[];
     effortLevel: EffortLevel | null;
-    running: { model: string | null; effort: string | null } | null;
+    running: { model: string | null; effort: string | null; effortUnsupported?: boolean } | null;
 }
 
 /**
@@ -49,6 +49,8 @@ export function useComposerModes(
     const cliVersion = metadata?.version;
     const isRig = isRigMetadata(metadata);
     const isClaude = !flavor || flavor === 'claude';
+    const isAgyAcp = flavor === 'agy' && (metadata?.agyEngine === 'acp' || !!metadata?.agyAcpSessionId);
+    const effortUnsupported = isAgyAcp && metadata?.thoughtLevels?.length === 0;
     const showExecution = options?.established === true && !isRig && !!metadata && (
         options.dotExecution || metadata.automationTask === true || !!metadata.happyTask || !!metadata.happyTaskRestriction || flavor === 'codebuddy'
     );
@@ -62,7 +64,10 @@ export function useComposerModes(
     // A session picked on a since-retired row (`claude-opus-5[1m]`) shows the
     // row that runs the same model. The key itself is left alone, so the
     // session keeps sending exactly what it was started with.
-    const sessionModelMode = isRig ? session?.modelMode : retireModelMode(flavor, session?.modelMode);
+    const stagedModel = isRig ? session?.modelMode : retireModelMode(flavor, session?.modelMode);
+    const sessionModelMode = isAgyAcp && stagedModel
+        ? metadata?.models?.find(model => model.value === stagedModel)?.code ?? stagedModel
+        : stagedModel;
     // The model an existing Agy session is actually running. The daemon, the
     // terminal and automation workers all launch Agy with their own `--model`,
     // and the runner reports it here; it is evidence, not a default.
@@ -131,6 +136,9 @@ export function useComposerModes(
     ), [flavor, modelKey, metadata, machine?.metadata]);
     const savedEffort = session?.effortLevel;
     const effortLevel = React.useMemo<EffortLevel | null>(() => {
+        if (isAgyAcp) {
+            return resolveCurrentOption(availableEffortLevels, [savedEffort, metadata?.currentThoughtLevelCode]);
+        }
         if (showExecution) {
             const key = savedEffort ?? (modelKey === reportedModel ? reportedEffort : undefined);
             return key ? resolveCurrentOption(availableEffortLevels, [key]) ?? { key, name: effortDisplayName(key) } : null;
@@ -145,7 +153,7 @@ export function useComposerModes(
             isRig ? getRigReasoningSelection(metadata, modelKey)
                 : flavor === 'codebuddy' ? metadata?.currentThoughtLevelCode : effectiveAgentDefaults.effortLevel,
         ]);
-    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, flavor, showExecution, reportedModel, reportedEffort]);
+    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, isAgyAcp, flavor, showExecution, reportedModel, reportedEffort]);
 
     return {
         availableModes,
@@ -156,8 +164,9 @@ export function useComposerModes(
         effortLevel,
         running: showExecution ? {
             model: runningModelLabel,
-            effort: reportedEffort ? metadata?.thoughtLevels?.find(option => option.code === reportedEffort)?.value
+            effort: !effortUnsupported && reportedEffort ? metadata?.thoughtLevels?.find(option => option.code === reportedEffort)?.value
                 ?? effortDisplayName(reportedEffort) : null,
+            ...(effortUnsupported ? { effortUnsupported: true } : {}),
         } : null,
     };
 }

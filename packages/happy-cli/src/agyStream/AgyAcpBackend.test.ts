@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
-import { AgyAcpBackend, AgyAcpUnconfirmedError } from './AgyAcpBackend';
-import { AgyTurnCancelledError } from './types';
+import { AgyAcpBackend } from './AgyAcpBackend';
+import { AgyTurnCancelledError, AgyTurnUnconfirmedError } from './types';
 
 describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
   let cwd: string;
@@ -82,12 +82,60 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     await backend.sendTurn('another input', [], vi.fn());
   });
 
-  it('does not retry an accepted turn after a lost transport', async () => {
+  it('uses the current ACP model catalog and clears effort when the model has no selector', async () => {
+    const { backend } = create();
+    backend.setModelSelection('Orchestrator (Neon)', null);
+    await backend.startSession();
+    expect(backend.config.configOptions).not.toContainEqual(expect.objectContaining({ category: 'thought_level' }));
+    await backend.sendTurn('describe 404', [], vi.fn());
+    expect(journal()).toContainEqual({ method: 'session/set_config_option', config: 'model', value: 'gemini-pro-orchestrator-neon' });
+    expect(journal().filter(event => event.config === 'thought_level')).toEqual([]);
+  });
+
+  it.each([
+    ['native warning', 'failed', 'agyNativeNotFound'],
+    ['partial then warning', 'partial', 'agyNativeNotFound'],
+    ['structured native failure', 'failed', 'agyNativeError'],
+  ])('reports %s with its native outcome', async (prompt, status, errorCode) => {
+    const { backend, messages } = create();
+    await backend.startSession();
+    const delivered = vi.fn();
+    await expect(backend.sendTurn(prompt, [], delivered)).rejects.toMatchObject({ status, errorCode });
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(journal().filter(event => event.method === 'session/prompt')).toHaveLength(1);
+    expect(messages.filter(message => message.type === 'model-output')).toEqual(
+      status === 'partial' ? [{ type: 'model-output', textDelta: 'Partial answer' }] : [],
+    );
+    if (prompt === 'native warning') {
+      expect(messages).toContainEqual({ type: 'event', name: 'agy_context_usage', payload: { used: 123, size: 1048576 } });
+    }
+  });
+
+  it.each(['describe 404', 'warning then recovery'])('keeps %s as ordinary output', async prompt => {
+    const { backend, messages } = create();
+    await backend.startSession();
+    await backend.sendTurn(prompt, [], vi.fn());
+    expect(messages.some(message => message.type === 'model-output' && message.textDelta?.includes(
+      prompt === 'describe 404' ? 'HTTP 404' : 'Recovered.',
+    ))).toBe(true);
+  });
+
+  it('keeps native cancellation authoritative even after a warning', async () => {
+    const { backend, messages } = create();
+    await backend.startSession();
+    const result = expect(backend.sendTurn('warning then cancel', [], vi.fn())).rejects.toBeInstanceOf(AgyTurnCancelledError);
+    await vi.waitFor(() => expect(journal().some(event => event.text === 'warning then cancel')).toBe(true));
+    await backend.cancel();
+    await result;
+    expect(messages.filter(message => message.type === 'model-output')).toEqual([]);
+  });
+
+  it.each(['disconnect after accepting', 'warning then disconnect'])('does not retry an accepted turn after %s', async (prompt) => {
     const { backend } = create();
     await backend.startSession();
     const delivered = vi.fn();
-    await expect(backend.sendTurn('disconnect after accepting', [], delivered)).rejects.toBeInstanceOf(AgyAcpUnconfirmedError);
-    await expect(backend.startSession()).rejects.toBeInstanceOf(AgyAcpUnconfirmedError);
+    await expect(backend.sendTurn(prompt, [], delivered)).rejects.toBeInstanceOf(AgyTurnUnconfirmedError);
+    await expect(backend.startSession()).rejects.toBeInstanceOf(AgyTurnUnconfirmedError);
     expect(delivered).toHaveBeenCalledTimes(1);
     expect(journal().filter(event => event.method === 'session/prompt')).toHaveLength(1);
   });

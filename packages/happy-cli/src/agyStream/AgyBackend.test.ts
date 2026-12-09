@@ -7,6 +7,7 @@ import { AgyTokenSpeedTracker } from './tokenSpeed';
 
 function makeFakeChild() {
   const stdin = {
+    writable: true,
     write: vi.fn(),
     end: vi.fn(),
   };
@@ -50,6 +51,39 @@ describe('isRetryableAgyError', () => {
 });
 
 describe('AgyBackend persistent single-process', () => {
+  it('refuses a model mismatch before writing the prompt', async () => {
+    const { child, stdin, stdout } = makeFakeChild();
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'default', model: 'Orchestrator (Neon)',
+      spawnFn: vi.fn(() => child) as unknown as SpawnFn, maxRetries: 0 });
+    const delivered = vi.fn();
+    const result = expect(backend.sendPrompt('/work', 'prompt', delivered)).rejects.toThrow('reported model');
+    stdout.emit('data', JSON.stringify({ event: 'init', conversation_id: 'native-session',
+      init: { model: 'Gemini 4 Hydrogen (High)' } }) + '\n');
+    await result;
+    expect(stdin.write).not.toHaveBeenCalled();
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it('does not promote a partial delta or a historical response to a completed turn', async () => {
+    const { child, stdout, stdin } = makeFakeChild();
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'default',
+      spawnFn: vi.fn(() => child) as unknown as SpawnFn });
+    const startup = backend.startSession();
+    const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
+    frame({ event: 'init', conversation_id: 'native-session' });
+    await startup;
+    const result = expect(backend.sendPrompt('/work', 'prompt')).rejects.toMatchObject({
+      errorCode: 'agyNativeError', status: 'partial',
+    });
+    await vi.waitFor(() => expect(stdin.write).toHaveBeenCalled());
+    frame({ event: 'step_update', step_update: {
+      step_index: 1, step_type: 'agent_response', state: 'ACTIVE', text_delta: 'Partial answer',
+    } });
+    frame({ event: 'result', result: { conversation_id: 'native-session', status: 'ERROR',
+      response: 'Old answer', error: 'Native generation failed' } });
+    await result;
+  });
+
   it('tracks background tools across turns and retires only the exited child generation', async () => {
     const old = makeFakeChild(), replacement = makeFakeChild();
     const spawnFn = vi.fn().mockReturnValueOnce(old.child).mockReturnValueOnce(replacement.child) as unknown as SpawnFn;
@@ -198,7 +232,7 @@ describe('AgyBackend persistent single-process', () => {
       JSON.stringify({
         event: 'user',
         message: { content: 'first question' },
-      }) + '\n'
+      }) + '\n', expect.any(Function),
     );
 
     stdout.emit(
@@ -231,7 +265,7 @@ describe('AgyBackend persistent single-process', () => {
       JSON.stringify({
         event: 'user',
         message: { content: 'second question' },
-      }) + '\n'
+      }) + '\n', expect.any(Function),
     );
 
     stdout.emit(
@@ -584,7 +618,7 @@ describe('AgyBackend persistent single-process', () => {
 
     child.emit('close', 1);
 
-    await expect(turn).rejects.toThrow('agy process exited unexpectedly during turn');
+    await expect(turn).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed' });
 
     const errorStatuses = messages.filter((m) => m.type === 'status' && m.status === 'error');
     expect(errorStatuses).toHaveLength(1);
@@ -774,7 +808,7 @@ describe('AgyBackend model switching', () => {
     // fix, the late close nulled `this.child` and the write was silently dropped,
     // leaving the turn pending forever ("处理中").
     expect(second.stdin.write).toHaveBeenCalledWith(
-      JSON.stringify({ event: 'user', message: { content: 'hello on the new model' } }) + '\n'
+      JSON.stringify({ event: 'user', message: { content: 'hello on the new model' } }) + '\n', expect.any(Function),
     );
 
     second.stdout.emit(
@@ -808,7 +842,7 @@ describe('AgyBackend model switching', () => {
     await backend.cancel();
     child.emit('close', null);
 
-    await expect(turn).rejects.toThrow('agy process exited unexpectedly during turn');
+    await expect(turn).rejects.toThrow('AGY turn cancelled');
   });
 
   it('reset clears conversation ID, terminates child, and respawns without --conversation on next turn', async () => {

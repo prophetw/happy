@@ -291,7 +291,7 @@ describe('AGY session push notifications', () => {
     const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
     const result = (response: string) => frame({ event: 'result', result: { status: 'SUCCESS', response } });
     const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
-      stdin: { write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
+      stdin: { writable: true, write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
     child.kill.mockImplementation((signal: string) => {
       child.killed = true;
       queueMicrotask(() => child.emit('close', null, signal));
@@ -346,7 +346,7 @@ describe('AGY session push notifications', () => {
     const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
     const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
     const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
-      stdin: { write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
+      stdin: { writable: true, write: vi.fn(), end: vi.fn() }, kill: vi.fn() });
     child.kill.mockImplementation(() => { child.killed = true; queueMicrotask(() => child.emit('close', 0)); return true; });
     child.stdin.write.mockImplementation(() => {
       queueMicrotask(() => {

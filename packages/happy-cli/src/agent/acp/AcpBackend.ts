@@ -222,6 +222,9 @@ export interface AcpBackendOptions {
   /** Transport handler for agent-specific behavior (timeouts, filtering, etc.) */
   transportHandler?: TransportHandler;
 
+  /** Handle native updates for the active prompt before generic text mapping. */
+  onLiveSessionUpdate?: (update: SessionNotification['update']) => boolean | void;
+
   resumeSessionId?: string;
   startupAttempts?: number;
 
@@ -1044,6 +1047,8 @@ export class AcpBackend implements AgentBackend {
         `Incoming raw session update from ${this.options.agentName}: ${JSON.stringify(update)}`,
       );
     }
+
+    if (this.waitingForResponse && this.options.onLiveSessionUpdate?.(params.update)) return;
 
     const ctx = this.createHandlerContext();
 

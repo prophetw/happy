@@ -9,10 +9,10 @@ let active;
 const choices = { model: 'gemini-4-neon', thought_level: 'high', mode: 'default' };
 const config = () => ({
   configOptions: [
-    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
+    ['model', [['gemini-4-neon', 'Gemini 4 Neon'], ['gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'], ['gemini-3.8-flash', 'Gemini 3.8 Flash']]],
     ['thought_level', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']]],
     ['mode', [['default', 'Default'], ['plan', 'Plan']]],
-  ].map(([id, options]) => ({
+  ].filter(([id]) => id !== 'thought_level' || choices.model !== 'gemini-pro-orchestrator-neon').map(([id, options]) => ({
     id, category: id, type: 'select', currentValue: choices[id],
     options: options.map(([value, name]) => ({ value, name })),
   })),
@@ -29,6 +29,7 @@ if (process.argv[2] === 'conversations') {
   process.exit(0);
 }
 
+const warning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
 const args = process.argv.slice(2);
 const bypass = args.includes('--dangerously-skip-permissions');
 
@@ -60,7 +61,25 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     case 'session/prompt':
       record({ method, types: params.prompt.map(block => block.type), text: params.prompt[0]?.text });
       active = { id, text: params.prompt[0]?.text };
-      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first ' } });
+      const chunk = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+      const status = active.text;
+      if (status === 'structured native failure') {
+        send({ id, error: { code: -32603, message: 'Native generation failed', data: { status: 'NOT_FOUND' } } });
+        active = undefined;
+        break;
+      }
+      if (['native warning', 'partial then warning', 'describe 404', 'warning then recovery', 'warning then cancel', 'warning then disconnect'].includes(status)) {
+        update({ sessionUpdate: 'usage_update', used: 123, size: 1048576 });
+        if (status === 'partial then warning') chunk('Partial answer');
+        chunk(status === 'describe 404' ? 'The request returned HTTP 404.' : warning);
+        if (status === 'warning then cancel') break;
+        if (status === 'warning then disconnect') process.exit(0);
+        if (status === 'warning then recovery') chunk('Recovered.');
+        reply(id, { stopReason: 'end_turn' });
+        active = undefined;
+        break;
+      }
+      chunk('first ');
       if (active.text === 'disconnect after accepting') process.exit(0);
       if (active.text === 'permission' && !bypass) {
         send({ id: 'permit', method: 'session/request_permission', params: {
