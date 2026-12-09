@@ -617,6 +617,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
     private cachedInstructions: string | undefined;
     private cachedEnv: Record<string, string> = {};
     private cachedSettings: Settings | undefined;
+    private activeQuerySettings: HostedDotSettings | undefined;
 
     constructor(private readonly host: HostedDotBackendHost, config: ClaudeHostedDotConfig) {
         this.config = config;
@@ -740,8 +741,12 @@ class ClaudeHostedBackend implements HostedDotBackend {
             environment: this.config.environment,
         }, opts.servers, claudeSettings?.env as Record<string, string> | undefined);
         const requestedModel = resolveRequestedClaudeModel(settings.model, this.config.model, claudeSettings, env);
+        const effectiveClaudeSettings = claudeSettings && requestedModel && claudeSettings.model !== requestedModel
+            ? { ...claudeSettings, model: requestedModel }
+            : claudeSettings;
         this.cachedEnv = env;
         this.cachedSettings = claudeSettings;
+        this.activeQuerySettings = { ...settings };
         const queue = new AsyncMessageQueue();
         const q = query({
             prompt: queue.stream(),
@@ -760,7 +765,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 tools: [],
                 disallowedTools: CLAUDE_BUILTIN_DISALLOWED_TOOLS,
                 settingSources: [],
-                ...(claudeSettings ? { settings: claudeSettings } : {}),
+                ...(effectiveClaudeSettings ? { settings: effectiveClaudeSettings } : {}),
                 strictMcpConfig: true,
                 verbatimPrompts: true,
                 extraArgs: { 'disable-slash-commands': null },
@@ -1528,6 +1533,14 @@ class ClaudeHostedBackend implements HostedDotBackend {
             });
             this.host.persist();
             return;
+        }
+        if (!this.activeQuerySettings
+            || params.settings.model !== this.activeQuerySettings.model
+            || params.settings.effort !== this.activeQuerySettings.effort) {
+            await this.applySettings(params.settings);
+            if (!this.currentQuery || !this.inputQueue || !this.host.state.threadId) {
+                throw new Error('hosted_claude_not_connected');
+            }
         }
 
         const turnUuid = randomUUID();

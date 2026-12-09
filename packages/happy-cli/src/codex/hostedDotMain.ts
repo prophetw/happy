@@ -977,6 +977,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 onTurnCompletionConfirmed: (row, terminal) => finishInput(row, terminal),
             });
         }
+        const startupSettings = { ...settings };
         await backend.connect(taskServers);
         models = await backend.readModels();
         const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort));
@@ -988,6 +989,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const settingsSchema = hostedDotSettingsSchema.strict();
         if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
         validateSettings(settings);
+        if (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort) {
+            await backend.applySettings(settings);
+        }
         let deferredNativeRecovery = state.error === 'hosted_pending_delivery_queue_full';
         if (!deferredNativeRecovery) await backend.recoverNativeThread(taskServers);
         const api = await ApiClient.create(credentials, { serverUrl: config.serverUrl });

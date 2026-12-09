@@ -914,6 +914,27 @@ describe('Hosted Claude Code Dot Runner', () => {
                 await fSelected.stop();
             }
             expect(peer.requests.some(r => r.url.includes('/v1/messages') && r.body?.stream === true && r.body?.model === 'ccs-gateway--beta')).toBe(true);
+
+            // Replicate testLoop creation/restart where config.model stays 'default' while persisted settings.json selects a different model
+            peer.requests.length = 0;
+            h.rows.length = 0;
+            const fPersistedOverride = createBaseFixture({ withApiKey: true, baseUrl: peer.baseUrl, model: 'default', effort: 'max', settingsFile });
+            savePrivate(join(fPersistedOverride.data, 'settings.json'), { model: 'ccs-gateway--beta', effort: 'high' });
+            fPersistedOverride.start();
+            try {
+                await vi.waitFor(() => expect(fPersistedOverride.state().status).toBe('ready'), { timeout: 15000 });
+                expect(h.metadata.at(-1)?.modelMode).toBe('ccs-gateway--beta');
+                expect(h.metadata.at(-1)?.effortLevel).toBe('high');
+                h.rows.push(textRow(1, 'hello persisted beta'));
+                await vi.waitFor(() => expect(fPersistedOverride.state().inputs[0]?.status).toBe('completed'), { timeout: 20000 });
+            } finally {
+                await fPersistedOverride.stop();
+            }
+            const persistedWireModels = peer.requests
+                .filter(r => r.url.includes('/v1/messages') && r.body?.stream === true)
+                .map(r => r.body?.model);
+            expect(persistedWireModels).toContain('ccs-gateway--beta');
+            expect(persistedWireModels).not.toContain('ccs-gateway--alpha');
         } finally {
             await peer.close();
         }
