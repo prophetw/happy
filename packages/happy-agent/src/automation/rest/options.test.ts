@@ -89,6 +89,27 @@ describe('launch option resolution', () => {
         // No override requested: the ambient default launch stays permitted.
         expect(resolve({}, grant)).toEqual({ agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'high' });
     });
+    it('requires worker and grant authorization for native CodeBuddy fullAccess', () => {
+        const codebuddy: OptionCatalogEntry = { agent: 'codebuddy', models: ['default'],
+            permissionModes: ['default', 'bypassPermissions', 'fullAccess'], efforts: [],
+            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' };
+        const withFull = { version: 1 as const, agents: [{ agent: 'codebuddy' as const, models: [], permissionModes: ['fullAccess'] }] };
+        const withoutFull = { version: 1 as const, agents: [{ agent: 'codebuddy' as const, models: [], permissionModes: ['bypassPermissions'] }] };
+        expect(resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, withFull, undefined, 'codebuddy', [codebuddy])
+            .permissionMode).toBe('fullAccess');
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, withoutFull, undefined, 'codebuddy', [codebuddy]))
+            .toThrow(OptionsDenied);
+        const grantFull = { agents: [{ agent: 'codebuddy' as const, models: [], permissionModes: ['fullAccess'] }] };
+        expect(resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, withFull, grantFull, 'codebuddy', [codebuddy])
+            .permissionMode).toBe('fullAccess');
+        expect(validateGrantOptions(grantFull, withFull)).toBe(true);
+        expect(validateGrantOptions(grantFull, withoutFull)).toBe(false);
+        const revoked = { version: 1 as const, agents: [{ ...withFull.agents[0], permissionModes: [] as string[] }] };
+        expect(filterCatalogForGrant({ version: 1, defaultAgent: 'codebuddy', agents: [codebuddy] }, revoked, undefined)
+            .agents[0].permissionModes).toEqual(['default']);
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, revoked, undefined, 'codebuddy', [codebuddy]))
+            .toThrow(OptionsDenied);
+    });
     it('only accepts grant option subsets of the worker allowlist', () => {
         expect(validateGrantOptions({ agents: [{ agent: 'codex', models: ['gpt-6-sol'], permissionModes: ['yolo'] }] }, policy)).toBe(true);
         expect(validateGrantOptions({ agents: [{ agent: 'codex', models: [], permissionModes: ['safe-yolo'] }] }, policy)).toBe(false);

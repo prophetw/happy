@@ -19,6 +19,9 @@ const mocks = vi.hoisted(() => {
     updateAgentState: vi.fn((handler: (state: Record<string, unknown>) => Record<string, unknown>) => {
       handler({});
     }),
+    getMetadata: vi.fn(() => null),
+    markUserMessageDelivered: vi.fn(),
+    suppressNextArchiveSignal: vi.fn(),
     rpcHandlerManager: {
       registerHandler: vi.fn((name: string, handler: (params: any) => Promise<any> | any) => {
         sessionHandlers.set(name, handler);
@@ -30,6 +33,7 @@ const mocks = vi.hoisted(() => {
     listeners: [] as Array<(message: any) => void>,
     prompts: [] as Array<{ sessionId: string; prompt: string }>,
     setConfigOptionCalls: [] as Array<{ configId: string; value: string }>,
+    setConfigOptionResult: true,
     setModeCalls: [] as string[],
     setModelCalls: [] as string[],
     startSessionMessages: [] as any[],
@@ -176,7 +180,7 @@ vi.mock('./AcpBackend', () => ({
 
     async setSessionConfigOption(configId: string, value: string) {
       mocks.backendState.setConfigOptionCalls.push({ configId, value });
-      return true;
+      return mocks.backendState.setConfigOptionResult;
     }
 
     async setSessionMode(modeId: string) {
@@ -220,6 +224,7 @@ describe('runAcp', () => {
     mocks.backendState.listeners = [];
     mocks.backendState.prompts = [];
     mocks.backendState.setConfigOptionCalls = [];
+    mocks.backendState.setConfigOptionResult = true;
     mocks.backendState.setModeCalls = [];
     mocks.backendState.setModelCalls = [];
     mocks.backendState.startSessionMessages = [];
@@ -237,6 +242,7 @@ describe('runAcp', () => {
       push: () => ({ sendSessionNotification: vi.fn() }),
       getOrCreateMachine: mocks.mockGetOrCreateMachine,
       getOrCreateSession: mocks.mockGetOrCreateSession,
+      sessionSyncClient: vi.fn(() => mocks.mockSession),
     });
     mocks.mockSetupOfflineReconnection.mockImplementation(() => ({
       session: mocks.mockSession,
@@ -925,6 +931,92 @@ describe('runAcp', () => {
     expect(mocks.backendState.setConfigOptionCalls).toEqual([]);
     expect(mocks.backendState.prompts).toEqual([]);
     expect(mocks.mockNotifyDaemonSessionStarted).not.toHaveBeenCalled();
+  });
+
+  const codeBuddyModeOptions = {
+    type: 'event',
+    name: 'config_options_update',
+    payload: {
+      configOptions: [
+        {
+          type: 'select',
+          id: 'mode',
+          name: 'Permission Mode',
+          category: 'mode',
+          currentValue: 'default',
+          options: [
+            { value: 'default', name: 'Always Ask' },
+            { value: 'bypassPermissions', name: 'Bypass Permissions' },
+            { value: 'fullAccess', name: 'Full Access' },
+          ],
+        },
+      ],
+    },
+  } as const;
+
+  it('applies the authenticated CodeBuddy fullAccess mode through the native ACP selector', async () => {
+    mocks.backendState.startSessionMessages = [codeBuddyModeOptions];
+    const runPromise = runAcp({
+      credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
+      agentName: 'codebuddy',
+      command: 'codebuddy',
+      args: ['--acp'],
+    });
+
+    await vi.waitFor(() => {
+      expect(mocks.getUserMessageHandler()).toBeTypeOf('function');
+    });
+    mocks.getUserMessageHandler()!({
+      role: 'user',
+      content: { type: 'text', text: 'Run the isolated check' },
+      meta: { permissionMode: 'fullAccess' },
+    });
+    await vi.waitFor(() => {
+      expect(mocks.backendState.prompts).toHaveLength(1);
+    });
+
+    await mocks.getKillHandler()!();
+    await runPromise;
+
+    expect(mocks.backendState.setConfigOptionCalls).toEqual([{ configId: 'mode', value: 'fullAccess' }]);
+    expect(mocks.backendState.setModeCalls).toEqual([]);
+  });
+
+  it('reapplies CodeBuddy fullAccess after a session load and fails loudly when ACP cannot confirm it', async () => {
+    mocks.backendState.startSessionMessages = [codeBuddyModeOptions];
+    mocks.backendState.setConfigOptionResult = false;
+    const failed = runAcp({
+      credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
+      agentName: 'codebuddy',
+      command: 'codebuddy',
+      args: ['--acp'],
+      resumeSessionId: 'native-session-1',
+      initialPermissionMode: 'fullAccess',
+    });
+    await expect(failed).rejects.toThrow('CodeBuddy did not accept permission mode "fullAccess".');
+    expect(mocks.backendState.setConfigOptionCalls).toEqual([{ configId: 'mode', value: 'fullAccess' }]);
+    expect(mocks.backendState.prompts).toEqual([]);
+  });
+
+  it('fails loudly when the CodeBuddy catalog does not advertise fullAccess', async () => {
+    mocks.backendState.startSessionMessages = [{
+      type: 'event',
+      name: 'config_options_update',
+      payload: { configOptions: [{
+        type: 'select', id: 'mode', name: 'Permission Mode', category: 'mode', currentValue: 'default',
+        options: [{ value: 'default', name: 'Always Ask' }],
+      }] },
+    }];
+    const failed = runAcp({
+      credentials: { token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) } },
+      agentName: 'codebuddy',
+      command: 'codebuddy',
+      args: ['--acp'],
+      initialPermissionMode: 'fullAccess',
+    });
+    await expect(failed).rejects.toThrow('CodeBuddy did not accept permission mode "fullAccess".');
+    expect(mocks.backendState.setConfigOptionCalls).toEqual([]);
+    expect(mocks.backendState.prompts).toEqual([]);
   });
 
   it('switches dsh thought level through its reasoning_effort config option and back to the provider default', async () => {

@@ -167,6 +167,25 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         expect(await control(command, {codebuddyLaunch})).toMatchObject({state:'confirmed'});
         expect(s.spawn).toHaveBeenCalledTimes(1);
     });
+    it('enforces native CodeBuddy fullAccess in the daemon launch allowlist', async () => {
+        const catalog = [{agent:'codebuddy',models:['default'],
+            permissionModes:['default','bypassPermissions','fullAccess'], efforts:[],
+            defaultModel:'default',defaultPermissionMode:'default',defaultEffort:''}];
+        const command = {...create, options:{agent:'codebuddy',model:'default',permissionMode:'fullAccess'}};
+        const allowedPolicy: LaunchOptionsPolicy = {version:1,
+            agents:[{agent:'codebuddy',models:['default'],permissionModes:['fullAccess']}]};
+        const allowedSetup = setup();
+        const allowed = createAutomationControl({...allowedSetup, options:()=>({defaultAgent:'codex',catalog,policy:allowedPolicy})});
+        expect(await allowed(command)).toMatchObject({state:'confirmed'});
+        expect(allowedSetup.spawn.mock.calls[0]![1])
+            .toEqual({agent:'codebuddy',model:'default',permissionMode:'fullAccess',effort:''});
+        const deniedSetup = setup();
+        const deniedPolicy: LaunchOptionsPolicy = {version:1,
+            agents:[{agent:'codebuddy',models:['default'],permissionModes:['bypassPermissions']}]};
+        const denied = createAutomationControl({...deniedSetup, options:()=>({defaultAgent:'codex',catalog,policy:deniedPolicy})});
+        expect(await denied({...command, requestID:'r-fullaccess-denied'})).toMatchObject({errorCode:'OPTION_DENIED'});
+        expect(deniedSetup.spawn).not.toHaveBeenCalled();
+    });
     const policy: LaunchOptionsPolicy = { version: 1, agents: [
         { agent: 'codex', models: ['gpt-6-sol'], permissionModes: ['auto', 'yolo'] },
         { agent: 'claude', models: ['claude-opus-5'], permissionModes: ['acceptEdits'] },
@@ -261,4 +280,31 @@ it('persists an exact withdrawal before delayed, mismatched and competing create
     expect(created).toMatchObject({state:'confirmed'}); expect(raced).toMatchObject({state:'pending'});
     expect(await createAutomationControl(fixture)({...close,createAttempt:final.createAttempt})).toMatchObject({state:'confirmed'});
     expect(fixture.spawn).toHaveBeenCalledTimes(1);
+});
+
+describe('CodeBuddy native permission catalog', () => {
+    it('keeps fullAccess distinct from bypassPermissions for delegated launch', () => {
+        const metadata = {
+            cliAvailability: { codebuddy: true },
+            codebuddyOptions: {
+                models: [
+                    { code: 'default', value: 'CLI default' },
+                    { code: 'host-model', value: 'Host Model' },
+                ],
+                currentModelCode: 'host-model',
+                permissionModes: [
+                    { code: 'default', value: 'Always Ask' },
+                    { code: 'bypassPermissions', value: 'Bypass Permissions', description: 'Skips all permission prompts' },
+                    { code: 'fullAccess', value: 'Full Access',
+                        description: 'Skips ALL permission checks including dangerous commands for all agents' },
+                ],
+            },
+        } as unknown as import('@/api/types').MachineMetadata;
+        const entry = buildAutomationCatalog(metadata).find(item => item.agent === 'codebuddy')!;
+        expect(entry.permissionModes.map(mode => mode.key)).toEqual(['default', 'bypassPermissions', 'fullAccess']);
+        expect(entry.permissionModes.find(mode => mode.key === 'bypassPermissions')?.description)
+            .toContain('all permission prompts');
+        expect(entry.permissionModes.find(mode => mode.key === 'fullAccess')?.description)
+            .toContain('ALL permission checks');
+    });
 });

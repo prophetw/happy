@@ -73,6 +73,20 @@ describe('modelModeOptions', () => {
 
         expect(getMachinePermissionModes('codebuddy', machine, translate).map(mode => mode.key))
             .toEqual(['default', 'dontAsk', 'bypassPermissions', 'fullAccess']);
+        const modes = getMachinePermissionModes('codebuddy', machine, translate);
+        expect(modes.find(mode => mode.key === 'bypassPermissions')).toMatchObject({ name: 'Bypass Permissions' });
+        expect(modes.find(mode => mode.key === 'bypassPermissions')?.description).toContain('HIGH/CRITICAL');
+        expect(modes.find(mode => mode.key === 'fullAccess')).toMatchObject({ name: 'Full Access' });
+        expect(modes.find(mode => mode.key === 'fullAccess')?.description).toContain('including HIGH/CRITICAL');
+        const running = getAvailablePermissionModes('codebuddy', { operatingModes: [
+            { code: 'default', value: 'Always Ask' },
+            { code: 'bypassPermissions', value: 'Bypass Permissions', description: 'Skips all permission prompts' },
+            { code: 'fullAccess', value: 'Full Access', description: 'Skips ALL permission checks including dangerous commands for all agents' },
+        ] } as any, translate);
+        expect(running.find(mode => mode.key === 'bypassPermissions')?.description)
+            .toContain('HIGH/CRITICAL commands still require approval.');
+        expect(running.find(mode => mode.key === 'fullAccess')?.description)
+            .toContain('including HIGH/CRITICAL commands');
         expect(getMachinePermissionModes('codebuddy', null, translate).map(mode => mode.key)).toEqual(['default']);
         expect(getMachinePermissionModes('claude', machine, translate).map(mode => mode.key)).not.toContain('fullAccess');
     });

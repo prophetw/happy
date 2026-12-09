@@ -356,6 +356,23 @@ export function getHardcodedPermissionModes(flavor: AgentFlavor, translate: Tran
     return getClaudePermissionModes(translate);
 }
 
+/**
+ * CodeBuddy publishes two distinct elevated modes. Keep the provider's names
+ * but make the safety difference explicit: "Bypass Permissions" still asks for
+ * HIGH/CRITICAL commands, while the native "Full Access" mode skips every
+ * check. Without this note both rows read as "no prompts".
+ */
+function describeCodeBuddyPermissionMode(mode: PermissionMode): PermissionMode {
+    if (mode.key !== 'bypassPermissions' && mode.key !== 'fullAccess') {
+        return mode;
+    }
+    const note = mode.key === 'bypassPermissions'
+        ? 'HIGH/CRITICAL commands still require approval.'
+        : 'Skips all permission checks, including HIGH/CRITICAL commands.';
+    const native = mode.description?.trim();
+    return { ...mode, description: native ? `${native} ${note}` : note };
+}
+
 export function getMachinePermissionModes(
     flavor: AgentFlavor,
     metadata: MachineMetadata | null | undefined,
@@ -363,7 +380,8 @@ export function getMachinePermissionModes(
 ): PermissionMode[] {
     const base = getHardcodedPermissionModes(flavor, translate);
     if (flavor === 'codebuddy') {
-        const modes = mapMetadataOptions(metadata?.codebuddyOptions?.permissionModes);
+        const modes = mapMetadataOptions(metadata?.codebuddyOptions?.permissionModes)
+            .map(describeCodeBuddyPermissionMode);
         return modes.some(mode => mode.key === 'default') ? modes : [...base, ...modes];
     }
     return filterPermissionModesForCli(base, metadata?.happyCliVersion);
@@ -608,7 +626,9 @@ export function getAvailablePermissionModes(
 
     const metadataModes = mapMetadataOptions(metadata?.operatingModes);
     if (metadataModes.length > 0) {
-        return sortPermissionModes(hackModes(metadataModes));
+        return sortPermissionModes(hackModes(
+            flavor === 'codebuddy' ? metadataModes.map(describeCodeBuddyPermissionMode) : metadataModes,
+        ));
     }
 
     return hackModes(getHardcodedPermissionModes(flavor, translate));

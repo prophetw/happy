@@ -52,6 +52,17 @@ describe('daemon spawn mode arguments', () => {
     expect(args).toEqual(['--permission-mode', 'bypassPermissions', '--model', 'host-model', '--effort', 'low']);
   });
 
+  it('forwards the native CodeBuddy fullAccess mode for launch and resume', () => {
+    const args: string[] = [];
+
+    appendDaemonSpawnModeArgs(args, {
+      directory: '/repo', permissionMode: 'fullAccess',
+    }, 'codebuddy');
+
+    expect(args).toEqual(['--permission-mode', 'fullAccess']);
+    expect(shouldForwardDaemonPermissionMode('codebuddy', 'fullAccess')).toBe(true);
+  });
+
   it('uses the same Codex default rule for resume launches', () => {
     expect(shouldForwardDaemonPermissionMode('codex', 'default')).toBe(true);
     expect(shouldForwardDaemonPermissionMode('claude', 'default')).toBe(false);
