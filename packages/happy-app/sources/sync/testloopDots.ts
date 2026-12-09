@@ -34,7 +34,7 @@ export const dotDispatchCatalog = z.object({
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
 const dotAgentSchema = z.enum(['codex', 'claude']);
 const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
-const modelOptionSchema = z.object({ code: z.string(), value: z.string(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string() });
+const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
@@ -157,7 +157,7 @@ const dotDetail = z.object({ dotId: uuid, taskTotal: z.number().int().nonnegativ
 const workbench = z.object({ schemaVersion: z.literal(1), revision: z.number().int().nonnegative(), asOf: z.string(),
     recordRevision: z.number().int().nonnegative().optional(),
     dots: z.array(z.object({ id: uuid, available: z.boolean(), taskTotal: z.number().int().nonnegative().nullable(),
-        tasks: z.array(workSummary).max(5), error: z.string().max(200).optional() })).max(9), detail: dotDetail.optional() });
+        tasks: z.array(workSummary).max(5), error: z.string().max(200).optional() })).max(50), detail: dotDetail.optional() });
 
 export const TestloopDotsSnapshotSchema = z.object({
     schemaVersion: z.literal(1), workspaceId: uuid, revision: z.number().int().nonnegative(), requestId: uuid,

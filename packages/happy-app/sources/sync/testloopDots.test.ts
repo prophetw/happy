@@ -330,9 +330,20 @@ it('supports selectable claude chat agent and agentModelOptions while keeping co
         dots: [{ ...dot, settings: { agent: 'claude', model: 'sonnet', effort: 'high' } }],
         agentModelOptions: {
             codex: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
-            claude: [{ code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
+            claude: [{ code: 'default', value: '默认 · Custom', description: 'Claude Code default', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'max', isDefault: true }],
         },
     }))], workspaceId);
     expect(dualSnapshot.snapshot?.dots[0]?.settings?.agent).toBe('claude');
-    expect(dualSnapshot.snapshot?.agentModelOptions?.claude?.[0]?.code).toBe('sonnet');
+    expect(dualSnapshot.snapshot?.agentModelOptions?.claude?.[0]).toMatchObject({ code: 'default', isDefault: true, description: 'Claude Code default' });
+
+    const twelveDots = Array.from({ length: 12 }, (_, idx) => {
+        const id = `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`;
+        return { ...dot, id, name: `Dot ${idx + 1}`, sessionId: `dot-session-${idx + 1}` };
+    });
+    const manyDots = twelveDots.map(item => ({ id: item.id, available: true, taskTotal: 0, tasks: [] }));
+    const manyDotsResult = projectTestloopDotsMessages([agent(snapshot({
+        dots: twelveDots,
+        workbench: { schemaVersion: 1, revision: 1, asOf: '2026-11-05T00:00:00Z', dots: manyDots },
+    }))], workspaceId);
+    expect(manyDotsResult.snapshot?.workbench?.dots).toHaveLength(12);
 });

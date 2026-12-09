@@ -226,11 +226,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const selectAgent = (nextAgent: 'codex' | 'claude') => {
         setAgent(nextAgent);
         const options = agentOptionsFor(nextAgent);
-        const customClaudeOption = nextAgent === 'claude'
-            ? options.find(option => !['default', 'opus', 'fable', 'sonnet', 'haiku'].includes(option.code))
-            : undefined;
-        const preferred = customClaudeOption
-            ?? options.find(option => option.code === (nextAgent === 'codex' ? 'gpt-6.1-sol' : 'sonnet'));
+        const preferred = nextAgent === 'codex'
+            ? (options.find(option => option.code === 'gpt-6.1-sol') ?? options.find(option => option.isDefault))
+            : (options.find(option => option.isDefault) ?? options.find(option => option.code === 'default'));
         const option = preferred ?? options[0];
         setModel(option?.code ?? '');
         setEffort(nextAgent === 'codex' && preferred?.thinkingLevels.includes('xhigh')

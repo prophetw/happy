@@ -83,7 +83,16 @@ vi.mock('../api/apiSession', () => ({
 }));
 
 import { main as hostedDotCliMain, runHostedDot } from '../codex/hostedDotMain';
-import { buildClaudeChildEnv, CLAUDE_BUILTIN_DISALLOWED_TOOLS, probeClaudeModelCatalog } from './hostedClaudeRunner';
+import {
+    buildClaudeChildEnv,
+    CLAUDE_BUILTIN_DISALLOWED_TOOLS,
+    probeClaudeModelCatalog,
+    readSanitizedClaudeSettings,
+    resolveRequestedClaudeModel,
+    buildClaudeHostedModelCatalog,
+} from './hostedClaudeRunner';
+import { claudeModelsFromSettings } from './utils/discoverModels';
+import { buildAutomationCatalog } from '../daemon/automationOptions';
 
 type RecordedRequest = {
     url: string;
@@ -189,6 +198,9 @@ const prevAnthropicApiKey = process.env.ANTHROPIC_API_KEY;
 function createBaseFixture(options?: {
     withApiKey?: boolean;
     baseUrl?: string;
+    model?: string;
+    effort?: ClaudeHostedDotConfig['effort'];
+    settingsFile?: string;
     instruction?: string;
     gatewayServers?: Record<string, any>;
     seed?: (state: any, config: ClaudeHostedDotConfig, dir: string) => void;
@@ -222,10 +234,11 @@ function createBaseFixture(options?: {
         serverUrl: 'http://127.0.0.1:1234',
         directory: data,
         args: [],
-        model: 'sonnet',
-        effort: 'high',
+        model: options?.model ?? 'sonnet',
+        effort: options?.effort ?? 'high',
         provider: 'anthropic',
         providerConfig: options?.baseUrl ? { base_url: options.baseUrl } : {},
+        ...(options?.settingsFile ? { settingsFile: options.settingsFile } : {}),
         instruction: options?.instruction ?? 'initial claude dot duty',
         ...(options?.bootstrap ? { bootstrap: options.bootstrap } : {}),
         claudeHome,
@@ -290,7 +303,7 @@ afterEach(() => {
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
     if (prevAnthropicApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prevAnthropicApiKey;
-    for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
 });
 
 describe('Hosted Claude Code Dot Runner', () => {
@@ -764,4 +777,145 @@ describe('Hosted Claude Code Dot Runner', () => {
         expect(Array.isArray(parsed)).toBe(true);
         expect(parsed.some((m: any) => m.code === 'sonnet')).toBe(true);
     }, 30000);
+
+    it('aligns Claude model catalog with dispatch settings, strips secrets, avoids generic leakage, and starts selected/default models', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'claude-dispatch-parity-'));
+        createdDirs.push(dir);
+        const claudeHome = join(dir, 'claude-home');
+        mkdirSync(claudeHome, { mode: 0o700 });
+        const settingsFile = join(dir, 'settings.json');
+        writeFileSync(settingsFile, JSON.stringify({
+            model: 'ccs-gateway--alpha[1M]',
+            availableModels: ['ccs-gateway--alpha[1M]', 'ccs-gateway--beta'],
+            modelPicker: {
+                replaceBuiltInOptions: true,
+                options: [
+                    { model: 'ccs-gateway--alpha[1M]', label: 'Alpha Pro (Gateway)' },
+                    { model: 'ccs-gateway--beta', label: 'Beta Fast (Gateway)' },
+                    { model: 'ccs-gateway--excluded', label: 'Excluded By Allowlist' },
+                ],
+            },
+            env: {
+                ANTHROPIC_AUTH_TOKEN: 'sk-secret-must-not-leak',
+                ANTHROPIC_API_KEY: 'sk-ant-secret-must-not-leak',
+                ANTHROPIC_BASE_URL: 'https://secret.example.invalid',
+                CLAUDE_CODE_EFFORT_LEVEL: 'max',
+            },
+        }), { mode: 0o600 });
+
+        const sanitized = readSanitizedClaudeSettings(settingsFile);
+        expect(sanitized?.model).toBe('ccs-gateway--alpha[1M]');
+        expect(sanitized?.env).toEqual({ CLAUDE_CODE_EFFORT_LEVEL: 'max' });
+        expect((sanitized?.env as Record<string, unknown> | undefined)?.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+        expect((sanitized?.env as Record<string, unknown> | undefined)?.ANTHROPIC_API_KEY).toBeUndefined();
+        expect((sanitized?.env as Record<string, unknown> | undefined)?.ANTHROPIC_BASE_URL).toBeUndefined();
+
+        const peer = await startAnthropicPeer(async ({ url, body }, res) => {
+            if (!url.includes('/v1/messages')) {
+                res.writeHead(404).end();
+                return;
+            }
+            if (!body?.stream) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    id: 'msg_probe',
+                    type: 'message',
+                    role: 'assistant',
+                    model: body.model,
+                    content: [{ type: 'text', text: 'ok' }],
+                    stop_reason: 'end_turn',
+                    usage: { input_tokens: 1, output_tokens: 1 },
+                }));
+                return;
+            }
+            writeSse(res, [
+                { event: 'message_start', data: { type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 1 } } } },
+                { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `using:${body.model}` } } },
+                { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } } },
+                { event: 'message_stop', data: { type: 'message_stop' } },
+            ]);
+        });
+
+        try {
+            const probed = await probeClaudeModelCatalog({
+                runner: 'claude',
+                providerConfig: { base_url: peer.baseUrl },
+                claudeHome,
+                environment: [],
+                model: 'default',
+                effort: 'high',
+                settingsFile,
+            });
+            const dispatchBase = claudeModelsFromSettings(sanitized!, sanitized!.env as Record<string, string>);
+            const dispatchCatalog = buildAutomationCatalog({
+                host: 'h',
+                platform: 'linux',
+                happyCliVersion: '1.0.0',
+                homeDir: dir,
+                happyHomeDir: dir,
+                happyLibDir: dir,
+                claudeModels: { ...dispatchBase, detectedAt: Date.now() },
+            })
+                .find(a => a.agent === 'claude')!;
+            expect(probed.map(m => m.code)).toEqual(dispatchCatalog.models.map(m => m.key));
+            expect(probed.map(m => m.code)).toEqual(['default', 'ccs-gateway--alpha[1M]', 'ccs-gateway--beta']);
+            expect(probed[0]).toMatchObject({ code: 'default', value: '默认 · Alpha Pro (Gateway)', isDefault: true, defaultThinkingLevel: 'max' });
+            expect(probed.some(m => ['opus', 'fable', 'sonnet', 'haiku', 'ccs-gateway--excluded'].includes(m.code))).toBe(false);
+
+            // Empty allowlist must offer only the ambient default (never merge built-in aliases back in)
+            const emptyAllowlistCatalog = buildClaudeHostedModelCatalog({
+                infos: [{ value: 'default', displayName: 'Default', description: '' }, { value: 'sonnet', displayName: 'Sonnet', description: '' }],
+                env: { ANTHROPIC_BASE_URL: peer.baseUrl },
+                settings: { availableModels: [] },
+            });
+            expect(emptyAllowlistCatalog.map(m => m.code)).toEqual(['default']);
+
+            // Gateway without settingsFile keeps only explicit gateway/configured model without leaking built-ins
+            const gatewayCatalog = buildClaudeHostedModelCatalog({
+                infos: [{ value: 'default', displayName: 'Default', description: '' }, { value: 'opus', displayName: 'Opus', description: '' }, { value: 'sonnet', displayName: 'Sonnet', description: '' }],
+                env: { ANTHROPIC_BASE_URL: peer.baseUrl },
+                configuredModel: 'ccs-gateway--custom',
+                configuredEffort: 'high',
+            });
+            expect(gatewayCatalog.map(m => m.code)).toEqual(['ccs-gateway--custom']);
+
+            // Verify resolveRequestedClaudeModel + actual turn startup on 'default' and curated selection
+            expect(resolveRequestedClaudeModel('default', 'default', sanitized, {})).toBe('ccs-gateway--alpha[1M]');
+            expect(resolveRequestedClaudeModel('ccs-gateway--beta', 'default', sanitized, {})).toBe('ccs-gateway--beta');
+
+            const fDefault = createBaseFixture({ withApiKey: true, baseUrl: peer.baseUrl, model: 'default', effort: 'max', settingsFile });
+            fDefault.start();
+            try {
+                await vi.waitFor(() => expect(fDefault.state().status).toBe('ready'), { timeout: 15000 });
+                h.rows.push(textRow(1, 'hello default'));
+                await vi.waitFor(() => expect(fDefault.state().inputs[0]?.status).toBe('completed'), { timeout: 20000 });
+            } finally {
+                await fDefault.stop();
+            }
+            // Claude Code CLI resolves 'default' -> settings.model ('ccs-gateway--alpha[1M]'),
+            // stripping the [1M] context-window suffix on the wire model field.
+            const defaultWireModels = peer.requests
+                .filter(r => r.url.includes('/v1/messages') && r.body?.stream === true)
+                .map(r => r.body?.model);
+            expect(defaultWireModels).toContain('ccs-gateway--alpha');
+            expect(defaultWireModels).not.toContain('claude-sonnet-4-5-20250929');
+
+            peer.requests.length = 0;
+            h.rows.length = 0;
+            const fSelected = createBaseFixture({ withApiKey: true, baseUrl: peer.baseUrl, model: 'ccs-gateway--beta', effort: 'high', settingsFile });
+            fSelected.start();
+            try {
+                await vi.waitFor(() => expect(fSelected.state().status).toBe('ready'), { timeout: 15000 });
+                h.rows.push(textRow(1, 'hello beta'));
+                await vi.waitFor(() => expect(fSelected.state().inputs[0]?.status).toBe('completed'), { timeout: 20000 });
+            } finally {
+                await fSelected.stop();
+            }
+            expect(peer.requests.some(r => r.url.includes('/v1/messages') && r.body?.stream === true && r.body?.model === 'ccs-gateway--beta')).toBe(true);
+        } finally {
+            await peer.close();
+        }
+    }, 60000);
 });

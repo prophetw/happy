@@ -516,21 +516,25 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     });
     await press(button(renderer, '关闭编辑表单'));
 
-    // Selecting claude prefers an explicit custom gateway model over generic sonnet when present.
+    // Selecting claude prefers an option marked isDefault and honors its defaultThinkingLevel, without hardcoding any model ID.
     mocks.data = { projection: { snapshot: {
         ...snapshot,
         agentModelOptions: {
             codex: snapshot.agentModelOptions.codex,
             claude: [
-                { code: 'ccs-claude-kimi--k3.1-pro[1M]', value: 'ccs-claude-kimi--k3.1-pro[1M]', thinkingLevels: ['low', 'medium', 'high', 'max'], defaultThinkingLevel: 'high' },
-                ...snapshot.agentModelOptions.claude,
+                { code: 'gateway-alt', value: 'Gateway Alt', thinkingLevels: ['low', 'medium', 'high', 'max'], defaultThinkingLevel: 'high' },
+                { code: 'default', value: '默认 · Gateway Default', thinkingLevels: ['low', 'medium', 'high', 'max'], defaultThinkingLevel: 'max', isDefault: true },
             ],
         },
     }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
     await press(button(renderer, '新建 Dot'));
     await pick(renderer, '对话后端', 'claude');
-    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')?.props.selectedKey).toBe('ccs-claude-kimi--k3.1-pro[1M]');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')?.props.selectedKey).toBe('default');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话推理强度')?.props.selectedKey).toBe('max');
+    await pick(renderer, '对话后端', 'codex');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')?.props.selectedKey).toBe('gpt-6.1-sol');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话推理强度')?.props.selectedKey).toBe('xhigh');
     await press(button(renderer, '关闭创建表单'));
 
     // Legacy snapshot without agentModelOptions.claude hides the executor selector on create.

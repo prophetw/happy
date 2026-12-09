@@ -50,6 +50,7 @@ export const ClaudeHostedDotConfig = z.strictObject({
     instruction: z.string().min(1),
     bootstrap: z.strictObject({ file: z.string().startsWith('/'), digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
     claudeHome: z.string().startsWith('/'),
+    settingsFile: z.string().startsWith('/').optional(),
     environment: claudeEnvSchema,
 });
 export const HostedDotConfig = z.union([CodexHostedDotConfig, ClaudeHostedDotConfig]);

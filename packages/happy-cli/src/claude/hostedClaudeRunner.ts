@@ -1,7 +1,7 @@
-import { existsSync, lstatSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, parse, resolve } from 'node:path';
 import { z } from 'zod';
 import {
     getSessionMessages,
@@ -13,6 +13,7 @@ import {
     type SDKResultMessage,
     type SDKUserMessage,
     type SessionMessage,
+    type Settings,
 } from '@anthropic-ai/claude-agent-sdk';
 import { createEnvelope, type SessionTurnEndStatus, type SessionUsage } from '@slopus/happy-wire';
 import type { Metadata } from '../api/types';
@@ -23,6 +24,7 @@ import {
     hostedDotEffortSchema,
     hostedDotProviderConfigSchema,
     hostedThreadHasDispatchedInput,
+    readPrivate,
 } from '../codex/hostedDotState';
 import type { InputItem } from '../codex/codexAppServerTypes';
 import type {
@@ -93,17 +95,96 @@ const CLAUDE_SAFE_INHERITED_ENV = [
 
 const SUPPORTED_EFFORTS = new Set<string>(hostedDotEffortSchema.options);
 const SAFE_EFFORT_FALLBACK = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const CLAUDE_SETTINGS_ALLOWED_ENV_KEYS = new Set([
+    'ANTHROPIC_MODEL',
+    'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+    'ANTHROPIC_DEFAULT_FABLE_MODEL',
+    'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL_NAME',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME',
+    'ANTHROPIC_DEFAULT_FABLE_MODEL_NAME',
+    'CLAUDE_CODE_EFFORT_LEVEL',
+    'CLAUDE_CODE_DISABLE_1M_CONTEXT',
+    'CLAUDE_CODE_MAX_CONTEXT_TOKENS',
+    'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+]);
 
 const ProbeConfigSchema = z.object({
     runner: z.literal('claude'),
     executable: z.string().min(1).optional(),
     args: z.array(z.string()).default([]),
     model: z.string().min(1).optional(),
+    effort: hostedDotEffortSchema.optional(),
     provider: z.string().optional(),
     providerConfig: hostedDotProviderConfigSchema,
     claudeHome: z.string().startsWith('/'),
+    settingsFile: z.string().startsWith('/').optional(),
     environment: z.array(z.string()).default([]),
 });
+
+function assertNoSymlinkFilePath(filePath: string): void {
+    const abs = resolve(filePath);
+    const { root } = parse(abs);
+    const parts = abs.slice(root.length).split('/').filter(Boolean);
+    let current = root;
+    for (const part of parts) {
+        current = join(current, part);
+        if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            throw new Error('hosted_settings_symlink');
+        }
+    }
+}
+
+/** Extract only non-secret Claude model/picker/context settings, never copying tokens or URLs. */
+export function readSanitizedClaudeSettings(settingsFile?: string): Settings | undefined {
+    if (!settingsFile) return undefined;
+    assertNoSymlinkFilePath(settingsFile);
+    const raw = readPrivate(settingsFile);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('hosted_settings_invalid');
+    }
+    const obj = raw as Record<string, unknown>;
+    const sanitized: Settings = {};
+    if (typeof obj.model === 'string' && obj.model.trim()) {
+        sanitized.model = obj.model.trim();
+    }
+    if (Array.isArray(obj.availableModels)) {
+        sanitized.availableModels = obj.availableModels
+            .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+            .map(item => item.trim());
+    }
+    if (obj.modelPicker && typeof obj.modelPicker === 'object' && !Array.isArray(obj.modelPicker)) {
+        const picker = obj.modelPicker as { replaceBuiltInOptions?: unknown; options?: unknown };
+        const options = Array.isArray(picker.options)
+            ? picker.options.flatMap(entry => {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+                const row = entry as { model?: unknown; label?: unknown; description?: unknown };
+                if (typeof row.model !== 'string' || !row.model.trim()) return [];
+                return [{
+                    model: row.model.trim(),
+                    ...(typeof row.label === 'string' && row.label.trim() ? { label: row.label.trim() } : {}),
+                    ...(typeof row.description === 'string' && row.description.trim() ? { description: row.description.trim() } : {}),
+                }];
+            })
+            : undefined;
+        sanitized.modelPicker = {
+            ...(typeof picker.replaceBuiltInOptions === 'boolean' ? { replaceBuiltInOptions: picker.replaceBuiltInOptions } : {}),
+            options: options ?? [],
+        };
+    }
+    if (obj.env && typeof obj.env === 'object' && !Array.isArray(obj.env)) {
+        const safeEnv: Record<string, string> = {};
+        for (const [key, value] of Object.entries(obj.env)) {
+            if (CLAUDE_SETTINGS_ALLOWED_ENV_KEYS.has(key) && typeof value === 'string') {
+                safeEnv[key] = value;
+            }
+        }
+        if (Object.keys(safeEnv).length > 0) sanitized.env = safeEnv;
+    }
+    return sanitized;
+}
 
 export function assertIsolatedClaudeHome(claudeHome: string): void {
     const stat = lstatSync(claudeHome, { throwIfNoEntry: false });
@@ -129,8 +210,14 @@ export function buildClaudeChildEnv(
         environment: readonly string[];
     },
     servers: Record<string, unknown> = {},
+    settingsEnv: Record<string, string> = {},
 ): Record<string, string> {
     const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(settingsEnv)) {
+        if (CLAUDE_SETTINGS_ALLOWED_ENV_KEYS.has(key) && typeof value === 'string') {
+            env[key] = value;
+        }
+    }
     for (const key of CLAUDE_SAFE_INHERITED_ENV) {
         if (process.env[key]) env[key] = process.env[key]!;
     }
@@ -160,55 +247,146 @@ export function buildClaudeChildEnv(
     return env;
 }
 
-function mapModelInfosToOptions(
-    infos: Awaited<ReturnType<Query['supportedModels']>>,
+function resolveClaudeDefaultEffort(
     env: Record<string, string>,
-    configuredModel?: string,
-): HostedModelOption[] {
-    const nonDefault = infos.filter(m => m.value !== 'default');
-    const source = nonDefault.length > 0 ? nonDefault : infos;
-    const options: HostedModelOption[] = [];
-    const seen = new Set<string>();
-    const addOption = (code: string, value: string, description: string, rawLevels?: string[]) => {
-        if (!code || seen.has(code)) return;
-        seen.add(code);
-        const levels = (rawLevels ?? [...SAFE_EFFORT_FALLBACK]).filter(l => SUPPORTED_EFFORTS.has(l));
-        const thinkingLevels = levels.length > 0 ? levels : ['none'];
-        const defaultThinkingLevel = thinkingLevels.includes('high') ? 'high' : thinkingLevels[0];
-        options.push({ code, value, description, thinkingLevels, defaultThinkingLevel });
-    };
-    const addSdkInfo = (item: Awaited<ReturnType<Query['supportedModels']>>[number]) => {
-        const rawLevels = item.supportsEffort === false
-            ? ['none']
-            : (item.supportedEffortLevels?.length ? item.supportedEffortLevels : [...SAFE_EFFORT_FALLBACK]);
-        addOption(item.value, item.displayName || item.value, item.description || '', rawLevels);
+    configuredEffort: string | undefined,
+    thinkingLevels: readonly string[],
+): string {
+    const envEffort = env.CLAUDE_CODE_EFFORT_LEVEL?.trim().toLowerCase();
+    if (envEffort && thinkingLevels.includes(envEffort)) return envEffort;
+    if (configuredEffort && thinkingLevels.includes(configuredEffort)) return configuredEffort;
+    if (thinkingLevels.includes('high')) return 'high';
+    return thinkingLevels[0]!;
+}
+
+export function buildClaudeHostedModelCatalog(params: {
+    infos: Awaited<ReturnType<Query['supportedModels']>>;
+    env: Record<string, string>;
+    configuredModel?: string;
+    configuredEffort?: string;
+    settings?: Settings;
+}): HostedModelOption[] {
+    const { infos, env, configuredModel, configuredEffort, settings } = params;
+    const sdkNonDefault = infos.filter(m => m.value !== 'default');
+    const sdkByCode = new Map(sdkNonDefault.map(m => [m.value, m]));
+    const effectiveSettings = settings ?? {};
+    const configuredCatalog = claudeModelsFromSettings(effectiveSettings, env);
+
+    const resolveLevels = (code?: string): string[] => {
+        const sdkItem = code ? sdkByCode.get(code) : undefined;
+        const rawLevels = sdkItem
+            ? (sdkItem.supportsEffort === false ? ['none'] : (sdkItem.supportedEffortLevels?.length ? sdkItem.supportedEffortLevels : [...SAFE_EFFORT_FALLBACK]))
+            : [...SAFE_EFFORT_FALLBACK];
+        const filtered = rawLevels.filter(level => SUPPORTED_EFFORTS.has(level));
+        return filtered.length > 0 ? filtered : ['none'];
     };
 
-    const configuredCatalog = claudeModelsFromSettings({ env }, env);
-    for (const row of configuredCatalog.options) {
-        addOption(row.code, row.value, row.description ?? `Configured Claude model (${row.code})`);
-    }
+    const options: HostedModelOption[] = [];
+    const seen = new Set<string>();
+    const addOption = (code: string, value: string, description: string, rawLevels?: string[], isDefault = false) => {
+        if (!code || seen.has(code)) return;
+        seen.add(code);
+        const thinkingLevels = rawLevels && rawLevels.length > 0 ? rawLevels : resolveLevels(code);
+        const defaultThinkingLevel = resolveClaudeDefaultEffort(env, configuredEffort, thinkingLevels);
+        options.push({
+            code,
+            value,
+            description,
+            thinkingLevels,
+            defaultThinkingLevel,
+            ...(isDefault ? { isDefault: true } : {}),
+        });
+    };
+
     const preferredCode = configuredModel?.trim();
-    if (preferredCode) {
-        const matched = source.find(item => item.value === preferredCode);
-        if (matched) addSdkInfo(matched);
-        else addOption(preferredCode, preferredCode, `Configured Claude model (${preferredCode})`);
+    const hasAllowlist = effectiveSettings.availableModels !== undefined;
+    const hasCuratedPicker = Boolean(effectiveSettings.modelPicker?.options?.length);
+    const hasSettingsModel = Boolean(effectiveSettings.model);
+    const hasGateway = Boolean(env.ANTHROPIC_BASE_URL);
+    const hasCustomConfiguredModel = Boolean(preferredCode && preferredCode !== 'default' && !sdkByCode.has(preferredCode));
+    const isBareNative = !hasSettingsModel
+        && !hasAllowlist
+        && !hasCuratedPicker
+        && !hasGateway
+        && !configuredCatalog.currentCode
+        && configuredCatalog.options.length === 0
+        && !hasCustomConfiguredModel;
+
+    if (isBareNative) {
+        const defaultItem = infos.find(m => m.value === 'default');
+        if (defaultItem) {
+            addOption(
+                'default',
+                defaultItem.displayName || 'Default (recommended)',
+                defaultItem.description || 'Claude Code default',
+                resolveLevels(),
+                true,
+            );
+        }
+        for (const item of sdkNonDefault) {
+            addOption(item.value, item.displayName || item.value, item.description || '', resolveLevels(item.value), !defaultItem && options.length === 0);
+        }
+        return options;
     }
-    for (const item of source) {
-        addSdkInfo(item);
+
+    const effectiveDefaultCode = configuredCatalog.currentCode ?? (preferredCode && preferredCode !== 'default' ? preferredCode : null);
+    const emitDefaultEntry = hasSettingsModel || hasAllowlist || hasCuratedPicker || preferredCode === 'default' || Boolean(configuredCatalog.currentCode);
+    if (emitDefaultEntry) {
+        const matchedRow = effectiveDefaultCode ? configuredCatalog.options.find(row => row.code === effectiveDefaultCode) : undefined;
+        const defaultDisplay = matchedRow?.value ?? effectiveDefaultCode ?? 'Default model';
+        addOption(
+            'default',
+            `默认 · ${defaultDisplay}`,
+            'Claude Code default',
+            resolveLevels(effectiveDefaultCode ?? undefined),
+            true,
+        );
     }
+
+    for (const row of configuredCatalog.options) {
+        addOption(
+            row.code,
+            row.value,
+            row.description ?? `Configured Claude model (${row.code})`,
+            resolveLevels(row.code),
+            !emitDefaultEntry && row.code === (configuredCatalog.currentCode ?? preferredCode),
+        );
+    }
+
+    if (preferredCode && preferredCode !== 'default' && !hasAllowlist && !effectiveSettings.modelPicker?.replaceBuiltInOptions) {
+        addOption(
+            preferredCode,
+            preferredCode,
+            `Configured Claude model (${preferredCode})`,
+            resolveLevels(preferredCode),
+            options.length === 0,
+        );
+    }
+
     return options;
+}
+
+export function resolveRequestedClaudeModel(
+    selectedModel: string,
+    configModel: string,
+    settings: Settings | undefined,
+    env: Record<string, string>,
+): string | undefined {
+    if (selectedModel !== 'default') return selectedModel;
+    const configuredCatalog = claudeModelsFromSettings(settings ?? {}, env);
+    return configuredCatalog.currentCode ?? (configModel !== 'default' ? configModel : undefined);
 }
 
 export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<HostedModelOption[]> {
     const runtime = ProbeConfigSchema.parse(rawProbe);
     assertIsolatedClaudeHome(runtime.claudeHome);
     process.env.CLAUDE_CONFIG_DIR = runtime.claudeHome;
+    const settings = readSanitizedClaudeSettings(runtime.settingsFile);
     const env = buildClaudeChildEnv({
         claudeHome: runtime.claudeHome,
         providerConfig: runtime.providerConfig,
         environment: runtime.environment,
-    });
+    }, {}, settings?.env as Record<string, string> | undefined);
     const executable = runtime.executable ?? resolveClaudeCodeExecutable();
     const pendingInput = (async function* (): AsyncGenerator<SDKUserMessage> {
         await new Promise<void>(() => {});
@@ -220,6 +398,7 @@ export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<Hosted
             cwd: runtime.claudeHome,
             env,
             settingSources: [],
+            ...(settings ? { settings } : {}),
             tools: [],
             disallowedTools: CLAUDE_BUILTIN_DISALLOWED_TOOLS,
             strictMcpConfig: true,
@@ -230,7 +409,13 @@ export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<Hosted
     });
     try {
         const infos = await probe.supportedModels();
-        const options = mapModelInfosToOptions(infos, env, runtime.model);
+        const options = buildClaudeHostedModelCatalog({
+            infos,
+            env,
+            configuredModel: runtime.model,
+            configuredEffort: runtime.effort,
+            settings,
+        });
         if (options.length === 0) throw new Error('Claude returned an empty model catalog');
         return options;
     } finally {
@@ -431,6 +616,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
     private activeTurn: ActiveTurnState | undefined;
     private cachedInstructions: string | undefined;
     private cachedEnv: Record<string, string> = {};
+    private cachedSettings: Settings | undefined;
 
     constructor(private readonly host: HostedDotBackendHost, config: ClaudeHostedDotConfig) {
         this.config = config;
@@ -547,12 +733,15 @@ class ClaudeHostedBackend implements HostedDotBackend {
         this.activeQuerySessionId = opts.threadId;
         this.cachedInstructions = opts.instructions;
         const settings = opts.settings ?? this.host.getSettings();
+        const claudeSettings = readSanitizedClaudeSettings(this.config.settingsFile);
         const env = buildClaudeChildEnv({
             claudeHome: this.config.claudeHome,
             providerConfig: this.config.providerConfig,
             environment: this.config.environment,
-        }, opts.servers);
+        }, opts.servers, claudeSettings?.env as Record<string, string> | undefined);
+        const requestedModel = resolveRequestedClaudeModel(settings.model, this.config.model, claudeSettings, env);
         this.cachedEnv = env;
+        this.cachedSettings = claudeSettings;
         const queue = new AsyncMessageQueue();
         const q = query({
             prompt: queue.stream(),
@@ -560,7 +749,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 pathToClaudeCodeExecutable: this.executable,
                 cwd: this.workspaceDir,
                 env,
-                model: settings.model,
+                ...(requestedModel ? { model: requestedModel } : {}),
                 effort: toClaudeEffort(settings.effort),
                 ...(opts.mode === 'resume' ? { resume: opts.threadId } : { sessionId: opts.threadId }),
                 systemPrompt: {
@@ -571,6 +760,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 tools: [],
                 disallowedTools: CLAUDE_BUILTIN_DISALLOWED_TOOLS,
                 settingSources: [],
+                ...(claudeSettings ? { settings: claudeSettings } : {}),
                 strictMcpConfig: true,
                 verbatimPrompts: true,
                 extraArgs: { 'disable-slash-commands': null },
@@ -937,8 +1127,16 @@ class ClaudeHostedBackend implements HostedDotBackend {
     async readModels(): Promise<HostedModelOption[]> {
         if (!this.currentQuery) throw new Error('hosted_claude_not_connected');
         const infos = await this.currentQuery.supportedModels();
-        const configuredModel = this.host.getSettings().model || this.config.model;
-        const options = mapModelInfosToOptions(infos, this.cachedEnv, configuredModel);
+        const hostSettings = this.host.getSettings();
+        const configuredModel = hostSettings.model || this.config.model;
+        const claudeSettings = readSanitizedClaudeSettings(this.config.settingsFile) ?? this.cachedSettings;
+        const options = buildClaudeHostedModelCatalog({
+            infos,
+            env: this.cachedEnv,
+            configuredModel,
+            configuredEffort: hostSettings.effort || this.config.effort,
+            settings: claudeSettings,
+        });
         if (options.length === 0) throw new Error('Claude returned an empty model catalog');
         this.host.saveModelsCatalog(options);
         return options;

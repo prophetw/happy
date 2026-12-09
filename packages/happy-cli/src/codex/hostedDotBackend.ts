@@ -11,6 +11,7 @@ export type HostedModelOption = {
     description?: string;
     thinkingLevels: string[];
     defaultThinkingLevel: string;
+    isDefault?: boolean;
 };
 
 export type HostedDotInputFailure = { code: string; reason: string };
