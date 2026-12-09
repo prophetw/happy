@@ -118,8 +118,14 @@ it('uses the original AGY protocol and refuses an ACP session without its native
     const agy = { ...session, metadata: { ...metadata, flavor: 'agy' } };
     expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyConversationId: 'old-native' } }).args)
         .toEqual(['agy', '--resume', 'old-native']);
-    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyEngine: 'acp', agyAcpSessionId: 'acp-native' } }).args)
-        .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp']);
+    const acp = { ...agy, metadata: { ...agy.metadata, agyEngine: 'acp' as const, agyAcpSessionId: 'acp-native' } };
+    expect(buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, currentOperatingModeCode: 'plan' } }).args)
+        .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp', '--permission-mode', 'plan']);
+    expect(buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, currentOperatingModeCode: 'default',
+        agyAcpPermissionMode: 'bypassPermissions' } }).args).toContain('bypassPermissions');
+    expect(() => buildResumeLaunch(acp)).toThrow('no confirmed AGY ACP permission mode');
+    expect(() => buildResumeLaunch({ ...acp, metadata: { ...acp.metadata, agyAcpPermissionMode: 'read-only',
+        currentOperatingModeCode: 'default' } })).toThrow('no confirmed AGY ACP permission mode');
     expect(() => buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyEngine: 'acp', agyConversationId: 'old-native' } }))
         .toThrow('missing its native AGY session ID');
 });

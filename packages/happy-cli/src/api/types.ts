@@ -393,6 +393,7 @@ export type Metadata = {
   codexThreadId?: string, // Codex app-server thread ID
   agyConversationId?: string, // Antigravity stream-json conversation ID
   agyAcpSessionId?: string,
+  agyAcpPermissionMode?: PermissionMode,
   agyEngine?: 'acp' | 'stream-json' | 'sdk',
   codebuddySessionId?: string, // CodeBuddy ACP session ID when the agent supports loading it
   tools?: string[],

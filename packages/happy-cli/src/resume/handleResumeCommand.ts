@@ -1,3 +1,4 @@
+import { savedAgyAcpPermissionMode } from '@/agyStream/permissionModes';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { existsSync } from 'node:fs';
 
@@ -101,6 +102,11 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         if (!id) throw new Error(`Happy session ${session.id} is missing its native AGY session ID.`);
         args.push('--resume', id);
         if (engine !== 'stream-json') args.push('--engine', engine);
+        if (engine === 'acp') {
+            const mode = savedAgyAcpPermissionMode(metadata);
+            if (!mode) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
+            args.push('--permission-mode', mode);
+        }
         return {
             cwd: metadata.path,
             args,

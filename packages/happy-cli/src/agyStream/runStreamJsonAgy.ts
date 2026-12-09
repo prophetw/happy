@@ -44,6 +44,7 @@ import type { SessionNotificationKind } from '@/api/pushNotifications';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
 import { createAgyBackend, shouldUseSdkEngine } from './createAgyBackend';
 import { AgyAcpBackend, AgyAcpUnconfirmedError } from './AgyAcpBackend';
+import { unsupportedAgyPermission } from './permissionModes';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
 import { DEFAULT_AGY_MODEL } from './constants';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
@@ -329,14 +330,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     const prior = session.getMetadata();
     const patch = mergeAcpSessionConfigIntoMetadata({}, acpBackend.config);
     displayedModel = patch.currentModelCode ?? displayedModel;
-    Object.assign(metadata, patch, { agyAcpSessionId: id });
-    if (prior?.agyAcpSessionId === id && prior?.currentModelCode === patch.currentModelCode
+    Object.assign(metadata, patch, { agyAcpSessionId: id, agyAcpPermissionMode: permissionMode });
+    if (prior?.agyAcpSessionId === id && prior?.agyAcpPermissionMode === permissionMode
+      && prior?.currentModelCode === patch.currentModelCode
       && prior?.currentThoughtLevelCode === patch.currentThoughtLevelCode
       && prior?.currentOperatingModeCode === patch.currentOperatingModeCode) return;
     await session.updateMetadata(current => ({
       ...mergeAcpSessionConfigIntoMetadata(current, acpBackend.config),
-      agyEngine: 'acp', agyAcpSessionId: id,
-    }), opts.startedBy === 'daemon' || wakeAfterSeq !== undefined);
+      agyEngine: 'acp', agyAcpSessionId: id, agyAcpPermissionMode: permissionMode,
+    }), true);
   };
 
   const nativeBackend = acpBackend ?? (backend instanceof AgyBackend ? backend : undefined);
@@ -348,7 +350,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     ? createTaskIdleSleep(session, response, wakeAfterSeq, {
       policy: sleepPolicy,
       ordinary: typeof sleepScope !== 'string',
-      resume: () => ({ permissionMode, model: displayedModel,
+      resume: () => ({ permissionMode: acpBackend ? metadata.agyAcpPermissionMode : permissionMode, model: displayedModel,
         ...(acpBackend ? { effort: session.getMetadata()?.currentThoughtLevelCode } : {}),
       }),
     }) : undefined;
@@ -576,7 +578,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     // session that was launched with another model.
     const readOnlyCommand = specialCommand?.type === 'clear'
       || specialCommand?.type === 'usage' || specialCommand?.type === 'skills';
-    if (!readOnlyCommand) {
+    const requestedPermissionMode = normalizeRemotePermissionMode(message.meta?.permissionMode);
+    const permissionError = unsupportedAgyPermission(requestedPermissionMode);
+    if (!readOnlyCommand && !permissionError) {
       if (message.meta?.model) {
         selectedModel = message.meta.model;
       }
@@ -587,7 +591,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
 
     const mode: AgyTurnMode = {
-      permissionMode: normalizeRemotePermissionMode(message.meta?.permissionMode),
+      permissionMode: requestedPermissionMode,
       model: acpBackend ? selectedModel : resolveAgyModelSelection(selectedModel, selectedEffort, discoveredModels),
       ...(acpBackend ? { effort: selectedEffort } : {}),
     };
@@ -616,7 +620,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       messageBuffer.addMessage(`📎 [${attachmentsForThisMessage.length} image attachment(s)]`, 'user');
     }
 
-    messageQueue.push(promptText, mode, attachmentsForThisMessage, taskSleep || acpBackend ? message.seq : undefined);
+    messageQueue.push(promptText, mode, attachmentsForThisMessage, taskSleep || acpBackend || permissionError ? message.seq : undefined);
   });
   session.keepAlive(thinking, 'remote');
 
@@ -714,6 +718,16 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       // that never runs, so only real turns may change the running selection.
       const readOnlyCommand = specialCommand.type === 'clear'
         || specialCommand.type === 'usage' || specialCommand.type === 'skills';
+      const permissionError = !readOnlyCommand && unsupportedAgyPermission(batch.mode.permissionMode);
+      if (permissionError) {
+        session.markUserMessageDelivered(batch.seq);
+        sendEnvelopes(sessionManager.startTurn());
+        sendEnvelopes([createEnvelope('agent', { t: 'service', text: permissionError })]);
+        sendEnvelopes(sessionManager.endTurn('failed'));
+        taskSleep?.completed(batch.seq, backend.getConversationId());
+        session.sendSessionEvent({ type: 'ready' });
+        continue;
+      }
       if (!readOnlyCommand) {
         if (batch.mode.permissionMode) {
           permissionMode = batch.mode.permissionMode;
@@ -745,11 +759,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         permissionHandler.reset();
         delete metadata.agyConversationId;
         delete metadata.agyAcpSessionId;
+        delete metadata.agyAcpPermissionMode;
         delete metadata.summary;
         session.updateMetadata((currentMetadata) => {
           const nextMetadata = { ...currentMetadata };
           delete nextMetadata.agyConversationId;
           delete nextMetadata.agyAcpSessionId;
+          delete nextMetadata.agyAcpPermissionMode;
           delete nextMetadata.summary;
           return nextMetadata;
         });

@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => {
       updateAgentState: vi.fn((update: any) => { agentState = update(agentState); }),
       onUserMessage: vi.fn((_handler: (message: any) => Promise<void>) => {}),
       onFileEvent: vi.fn(),
+      markUserMessageDelivered: vi.fn(),
       drainAttachmentsForUserMessage: vi.fn(async (): Promise<any[]> => []),
       keepAlive: vi.fn(),
       sendAgentMessage: vi.fn(),
@@ -508,6 +509,22 @@ describe('AGY session push notifications', () => {
     }
     expect(mocks.backend.sendPrompt).not.toHaveBeenCalled();
     expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['read-only', 'safe-yolo'])('refuses a %s turn before handing input to stream-json', async permissionMode => {
+    await start('cli');
+    const onMessage = session.onUserMessage.mock.calls[0][0];
+    await onMessage({ content: { text: 'Must stay restricted' }, meta: { permissionMode }, seq: 11 });
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['failed']));
+    expect(mocks.backend.sendPrompt).not.toHaveBeenCalled();
+    expect(mocks.backend.setPermissionMode).not.toHaveBeenCalled();
+    expect(session.markUserMessageDelivered).toHaveBeenCalledWith(11);
+    expect(session.sendSessionProtocolMessage).toHaveBeenCalledWith(expect.objectContaining({
+      ev: expect.objectContaining({ t: 'service', text: expect.stringContaining(permissionMode) }),
+    }));
+    await onMessage({ content: { text: 'Normal input' }, meta: { permissionMode: 'default' }, seq: 12 });
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['failed', 'completed']));
+    expect(mocks.backend.sendPrompt).toHaveBeenCalledOnce();
   });
 
   it('does not re-model or change permissions from a read-only command envelope', async () => {

@@ -3,14 +3,14 @@
  *
  * Backend choices (see docs/features/agy-engines.md):
  *   - stream-json: persistent single-process engine driving agy's
- *     `--input-format stream-json` NDJSON protocol (default).
+ *     `--input-format stream-json` NDJSON protocol (compatibility path).
  *   - legacy: the original per-turn `agy --print` backend (src/agy).
- *   - acp: native Antigravity ACP with opt-in selection.
+ *   - acp: native Antigravity ACP. The dispatcher can select it for verified fresh launches.
  *   - sdk: optional Python SDK bridge engine (requires the
  *     google-antigravity package; only when an API key is configured).
  *
  * Resolution order: explicit CLI flag > HAPPY_AGY_ENGINE env >
- * settings.json agyEngine > default ('stream-json'). Invalid values fall
+ * settings.json agyEngine > compatibility fallback ('stream-json'). Invalid values fall
  * through to the next level. 'cli' is accepted as an alias for
  * 'stream-json' for compatibility with the original HAPPY_AGY_ENGINE
  * vocabulary (sdk|cli).

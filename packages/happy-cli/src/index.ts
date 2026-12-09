@@ -448,12 +448,14 @@ Conversation history is preserved on the server, but in-flight tool calls are in
   } else if (subcommand === 'agy') {
     try {
       const { runAgy } = await import('@/agyStream/runAgy');
+      const { unsupportedAgyPermission } = await import('@/agyStream/permissionModes');
+      const { isPermissionMode } = await import('@/claude/utils/permissionMode');
 
       let startedBy: 'daemon' | 'terminal' | undefined = undefined;
       let verbose = false;
       let model: string | undefined = undefined;
       let effort: string | undefined;
-      let permissionMode: any = undefined;
+      let permissionMode: import('@/api/types').PermissionMode | undefined;
       let dangerouslySkipPermissions = false;
       let resumeConversationId: string | undefined = undefined;
       let engine: string | undefined = undefined;
@@ -466,8 +468,12 @@ Conversation history is preserved on the server, but in-flight tool calls are in
           model = args[++i];
         } else if (args[i] === '--effort') {
           effort = args[++i];
-        } else if (args[i] === '--permission-mode') {
-          permissionMode = args[++i];
+        } else if (args[i] === '--permission-mode' || args[i].startsWith('--permission-mode=')) {
+          const value = args[i] === '--permission-mode' ? args[++i] : args[i].slice('--permission-mode='.length);
+          const unsupported = unsupportedAgyPermission(value);
+          if (unsupported) throw new Error(unsupported);
+          if (!isPermissionMode(value)) throw new Error('Pass a supported AGY permission mode with --permission-mode.');
+          permissionMode = value;
         } else if (args[i] === '--resume') {
           resumeConversationId = args[++i];
         } else if (args[i] === '--engine') {
@@ -478,6 +484,7 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         }
       }
 
+      if (process.env.HAPPY_TASK_RESTRICTION) throw new Error('AGY cannot enforce Happy task restrictions.');
       const { credentials } = await authAndSetupMachineIfNeeded();
       await ensureDaemonRunning()
 
@@ -493,7 +500,12 @@ Conversation history is preserved on the server, but in-flight tool calls are in
         engine,
       });
     } catch (error) {
-      console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const startedByArg = args.indexOf('--started-by');
+      if (startedByArg >= 0 && args[startedByArg + 1] === 'daemon') {
+        await notifyDaemonSessionStartupFailed(process.pid, message);
+      }
+      console.error(chalk.red('Error:'), message);
       if (process.env.DEBUG) {
         console.error(error)
       }

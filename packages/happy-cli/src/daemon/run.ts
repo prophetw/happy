@@ -1,4 +1,5 @@
 import { savedAgyEngine } from '@/agyStream/engine';
+import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
 import { cleanupAutomationDaemon } from './automationShutdown';
 import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
@@ -1316,6 +1317,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // Persisted startup metadata may lack the provider ID even though the
         // client has it. Fill only that gap; keep the tracked path and live IDs.
         const flavor = metadata.flavor ?? 'claude';
+        if (flavor === 'agy') {
+          const permissionError = unsupportedAgyPermission(options?.permissionMode);
+          if (permissionError) throw new Error(permissionError);
+        }
         if (fallback && (fallback.metadata.flavor ?? 'claude') === flavor) {
           if (flavor === 'claude' && !metadata.claudeSessionId && fallback.metadata.claudeSessionId) {
             metadata = { ...metadata, claudeSessionId: fallback.metadata.claudeSessionId };
@@ -1338,9 +1343,23 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           || (!metadata.codexThreadId && metadata.flavor === 'codex')
           || (!nativeSleepSessionId(metadata) && metadata.flavor === 'agy')
           || (!metadata.codebuddySessionId && metadata.flavor === 'codebuddy');
-        if (needsFetch) {
-          logger.debug(`[DAEMON RUN] Session ${happySessionId} has no agent session ID in the metadata at hand, fetching from server`);
-          const serverMetadata = await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
+        const refreshAgyPermission = flavor === 'agy' && savedAgyEngine(metadata) === 'acp' && !sleeping && !task;
+        if (needsFetch || refreshAgyPermission) {
+          logger.debug(`[DAEMON RUN] Refreshing provider metadata for session ${happySessionId}`);
+          // Ordinary ACP resume needs the latest mode, which may have changed
+          // since startup. Read the specific session, including older rows
+          // outside the legacy /v1/sessions listing.
+          const page = refreshAgyPermission
+            ? await readCodexSleepPage(configuration.serverUrl, credentials.token, happySessionId, 0, 1, encryption).catch(() => undefined)
+            : undefined;
+          const serverMetadata = page?.kind === 'page' ? page.metadata : page?.kind === 'deleted' ? null
+            : await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
+          if (refreshAgyPermission && (!serverMetadata || serverMetadata.machineId !== metadata.machineId
+            || serverMetadata.path !== metadata.path || serverMetadata.flavor !== 'agy'
+            || savedAgyEngine(serverMetadata) !== 'acp'
+            || (metadata.agyAcpSessionId && serverMetadata.agyAcpSessionId !== metadata.agyAcpSessionId))) {
+            throw new Error('The saved AGY ACP session and permissions could not be confirmed on Relay.');
+          }
           if (serverMetadata && (flavor !== 'agy' || !metadata.agyEngine
             || savedAgyEngine(serverMetadata) === savedAgyEngine(metadata))) {
             metadata = serverMetadata;
@@ -1355,6 +1374,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           { startedBy: 'daemon', claudeStartingMode: 'remote' },
         );
 
+        const resumeAgyAcp = flavor === 'agy' && savedAgyEngine(metadata) === 'acp';
         if (sleeping && flavor === 'agy' && !launch.args.includes('--engine')) launch.args.push('--engine', 'stream-json');
 
         if (task) {
@@ -1363,10 +1383,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             throw new Error('Automation resume requires the original directory and native agent session.');
           }
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: task.options?.model,
-            permissionMode: task.options?.permissionMode, effortLevel: task.options?.effort }, launch.args[0]);
+            permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode, effortLevel: task.options?.effort }, launch.args[0]);
         } else if (sleeping?.codexSleep.resume) {
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: sleeping.codexSleep.resume.model,
-            permissionMode: sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, launch.args[0]);
+            permissionMode: resumeAgyAcp ? undefined : sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, launch.args[0]);
           if (launch.args[0] === 'claude' && sleeping.codexSleep.resume.permissionMode === 'default') {
             launch.args.push('--permission-mode', 'default');
           }
@@ -1377,7 +1397,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: metadata.currentModelCode,
               effortLevel: metadata.currentThoughtLevelCode }, launch.args[0]);
           }
-          if (shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
+          if (!resumeAgyAcp && shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
             launch.args.push('--permission-mode', options.permissionMode);
           }
         }

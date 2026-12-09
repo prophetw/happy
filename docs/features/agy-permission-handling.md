@@ -1,74 +1,38 @@
-# Antigravity (Agy) Permission Handling
+# Antigravity (AGY) 权限
 
-本文档说明 Happy CLI 中 Antigravity (`agy`) 代理的权限管理架构、数据流向及与移动端（Happy iOS/Android/Web）的权限确认交互机制。
+## 原生 ACP
 
-## 1. 功能目标
-在 Happy 客户端与 `agy` CLI 交互时，支持非 YOLO（`default` / `safe-yolo` / `read-only` / `acceptEdits`）模式下的工具与命令执行权限审批。
-当底层代理准备执行需要确认的工具时，在客户端（如 Happy iOS）对话流中实时展示待审批工具卡片（`PermissionFooter`），支持用户点击“允许（Yes）”、“拒绝（No）”或“会话允许（Allow for session）”。
+AGY 1.5.27 的 `session/new` 公布四档原生模式。Happy 用
+`session/set_config_option` 应用选择并检查返回值，收到 ACP
+`session/request_permission` 后才通过现有 Happy 审批 RPC 回复。
+原生 CLI 的设置也会影响哪些工具进入审批。参见 [AGY 官方权限文档](https://antigravity.google/docs/permissions/?tab=cli)。
 
-## 2. 核心入口
-- `packages/happy-cli/src/agyStream/permissionHandler.ts` (`AgyPermissionHandler`)：负责权限判定、自动审批规则、待决请求管理与 RPC 响应处理。
-- `packages/happy-cli/src/agyStream/runStreamJsonAgy.ts`：会话入口，初始化 `AgyPermissionHandler` 并挂载至 `session.rpcHandlerManager`，监听 `tool-call` / `tool-result` 事件并同步状态至 `agentState.requests`。
-- `packages/happy-cli/src/agyStream/AgyBackend.ts` & `AgySdkBackend.ts`：底层执行引擎，透传 `permissionHandler` 与当前权限模式配置。
+| Happy 选择 | 原生模式 | 隔离 OAuth 试验 |
+| --- | --- | --- |
+| `default` | `default` | 读取测试文件成功。拒绝越界写和 shell 后，两个标记都没有出现。一次允许只执行一次，重启加载后同命令再次询问。 |
+| `acceptEdits` | `accept-edits` | 工作区写入成功，未发送审批请求。 |
+| `auto` | `auto` | 工作区写入成功，未发送审批请求。 |
+| `plan` | `plan` | 可读。批准后可编辑工作区文件，也可运行带越界写入副作用的 shell。 |
+| `yolo` / `bypassPermissions` | `default` 加 Happy 单次自动同意 | 此映射仅回答原生已发出的请求。 |
+| `read-only` / `safe-yolo` | 无 | `session/set_config_option` 与 `session/set_mode` 都返回 `-32602 Unknown mode`。 |
 
-## 3. 架构关系与数据流
+`--sandbox` 下仍观察到批准后的原生文件编辑。隔离 profile 的
+`permissions.deny` 夹具也未挡住 ACP 中批准后的写入和 shell，不能用作
+本版本的严格会话隔离。Happy 启动或收到带 `read-only` / `safe-yolo`
+的模型请求时会直接拒绝，且该输入不会投递给 AGY。
 
-```mermaid
-sequenceDiagram
-    participant App as Happy App (iOS/Web)
-    participant Server as Happy Server
-    participant CLI as Happy CLI (runAgy)
-    participant Handler as AgyPermissionHandler
-    participant Backend as AgyBackend / SDK
+原生 `session/load` 曾将已确认的 `plan` 恢复为 `default`。
+Happy 保存最后确认的权限，续接同一个原生 session 时先重新应用再接收输入。
+Happy 的会话级同意在 ACP 中按本次工具请求回复，避免新增原生持久规则。
 
-    App->>Server: 发送用户 Prompt (含 permissionMode)
-    Server->>CLI: 投递消息
-    CLI->>Backend: dispatch prompt
-    Backend-->>CLI: 产生 tool-call 事件 (如 run_command / write_to_file)
-    CLI->>Handler: handleToolCall(callId, toolName, args)
-    alt shouldAutoApprove (yolo 或安全只读工具)
-        Handler-->>CLI: auto-approve (返回 approved/approved_for_session，不写入 requests / completedRequests)
-        CLI->>Backend: 继续执行工具
-    else 需用户确认 (default 模式)
-        Handler->>Server: 更新 agentState.requests (写入待审批项)
-        Server->>App: 同步 agentState.requests
-        App->>App: 对话流渲染 PermissionFooter 审批卡片
-        App->>Server: 用户点击允许/拒绝 (RPC 'permission')
-        Server->>CLI: RPC 调用 'permission'
-        Handler->>Handler: resolve pending Promise，转移到 completedRequests
-        Handler->>Server: 同步 agentState (清除 requests)
-    end
-```
+## 历史 stream-json
 
-## 4. 关键数据结构
-- `PermissionMode`：`'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'read-only' | 'safe-yolo' | 'yolo'`
-- `PendingRequest`：
-  ```ts
-  interface PendingRequest {
-    resolve: (value: PermissionResult) => void;
-    reject: (error: Error) => void;
-    toolName: string;
-    input: unknown;
-  }
-  ```
-- `agentState.requests`：
-  ```json
-  {
-    "agy-step-1": {
-      "tool": "run_command",
-      "arguments": { "CommandLine": "ls -la" },
-      "createdAt": 1771978800000
-    }
-  }
-  ```
-
-## 5. 权限模式策略矩阵
-| 模式 (`permissionMode`) | 行为策略 |
-| :--- | :--- |
-| `yolo` / `bypassPermissions` | 全部工具自动放行（`approved_for_session`），带 `--dangerously-skip-permissions`，不产生审批请求与确认卡片 |
-| `safe-yolo` / `read-only` | 安全只读工具（`view_file`, `list_dir`, `grep_search` 等）自动放行，危险工具（`run_command`, `write` 等）需审批 |
-| `acceptEdits` | 文件修改类工具自动放行，命令执行类工具（`bash`, `run_command`）需审批 |
-| `default` | 除内省与元数据工具（`change_title`, `think`）外，所有工具均需用户确认 |
+持久子进程使用 `--dangerously-skip-permissions`，工具事件到达后
+Happy 才更新 `agentState.requests`。在此协议下，旧
+`read-only` 和 `safe-yolo` 使用同一个基于工具名称的提示规则，
+审批卡片无法阻止原生执行。实际使用同一子进程配置时，测试 shell
+在没有审批应答的情况下仍写入工作区外的隔离标记。
+历史会话保留原协议恢复；严格模式请求同样会被拒绝。
 
 ## 6. 异常路径与容错
 - **用户中止（Abort）**：调用 `handler.abortAll()`，将未决审批标记为取消，并以 `{ decision: 'abort' }` 释放等待。
@@ -76,7 +40,7 @@ sequenceDiagram
 - **掉线重连（Session Swap）**：通过 `updateSession(newSession)` 无缝重新绑定 RPC Handler 与 Session 句柄。
 
 ## 7. 测试验证方式
-- `packages/happy-cli/src/agyStream/permissionHandler.test.ts`：覆盖所有权限模式的自动审批规则、RPC 审批流程、`abortAll()` 与 `reset()` 容错行为。
+- `packages/happy-cli/src/agyStream/permissionHandler.test.ts` 覆盖 Happy 手势与审批状态。`AgyAcpBackend.test.ts` 覆盖 ACP 审批和续接时重设模式。
 - `pnpm --filter happy typecheck`：验证 TypeScript 类型完整性。
 
 ## 8. 变更记录

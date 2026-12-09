@@ -12,6 +12,7 @@ import type { PendingAttachment } from '@/utils/MessageQueue2';
 import { hasSavedAgyConversation } from './AgyBackend';
 import { resolveAgyBin } from './constants';
 import { detectSupportedImageType } from './imageInput';
+import { nativeAgyPermissionMode } from './permissionModes';
 import { AgyTurnCancelledError } from './types';
 
 class AgyAcpTransport extends DefaultTransport {
@@ -25,14 +26,18 @@ export class AgyAcpUnconfirmedError extends Error {
 }
 
 const cancelGraceMs = 3000;
-const permissionModes: Partial<Record<PermissionMode, string>> = {
-  default: 'default',
-  auto: 'auto',
-  acceptEdits: 'accept-edits',
-  bypassPermissions: 'default',
-  yolo: 'default',
-  plan: 'plan',
-};
+// Only versions with an integrated approval and resume acceptance run are
+// eligible for automatic routing. Explicit ACP still probes the subcommand.
+export async function supportsDefaultAgyAcp(cwd: string): Promise<boolean> {
+  try {
+    const { stdout } = await promisify(execFile)(resolveAgyBin(), ['--version'], {
+      cwd, env: sanitizeSessionEnvironment(), timeout: 5000, maxBuffer: 64 * 1024,
+    });
+    return stdout.trim() === '1.5.27';
+  } catch {
+    return false;
+  }
+}
 
 function withDeadline<T>(operation: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
@@ -103,7 +108,7 @@ export class AgyAcpBackend {
 
   async startSession(): Promise<void> {
     if (this.unconfirmed) throw new AgyAcpUnconfirmedError();
-    const mode = permissionModes[this.permissionMode];
+    const mode = nativeAgyPermissionMode(this.permissionMode);
     if (!mode || process.env.HAPPY_TASK_RESTRICTION) {
       throw new Error(`AGY ACP cannot enforce permission mode "${this.permissionMode}" for this launch.`);
     }

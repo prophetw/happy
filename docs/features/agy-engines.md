@@ -4,21 +4,17 @@ Happy selects an Antigravity engine when starting a session. All engines use the
 
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
-| `stream-json` | `packages/happy-cli/src/agyStream/` | **yes** | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
-| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | opt-in | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
+| `stream-json` | `packages/happy-cli/src/agyStream/` | Compatibility path | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh `default` launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
 | `legacy` | `packages/happy-cli/src/agy/` | no | One `agy --print` process per turn; conversation id recovered from agy's on-disk cache |
 
 The stream-json engine is a strict superset of legacy: it adds structured tool
-call/result events, permission prompts, live model switching, skills, title and
-statusline/quota channels, and precise `agyConversationId` bookkeeping. Legacy
-is kept frozen as an escape hatch.
+call/result events, tool notifications, live model switching, skills, title and
+statusline/quota channels, and precise `agyConversationId` bookkeeping.
 
 > **Directory layout is intentional.** `src/agy/` holds the original per-turn
-> engine and is kept byte-identical to upstream (`slopus/happy`); it must not
-> be edited locally, so upstream changes to it merge cleanly. All new-engine,
-> dispatcher, and engine-switch code lives in `src/agyStream/` (new directory,
-> unknown to upstream) and therefore never conflicts with upstream merges.
+> engine. The persistent engines and dispatcher live in `src/agyStream/`.
 
 ## Engine selection
 
@@ -27,7 +23,9 @@ Resolution order (first valid value wins):
 1. `--engine <acp|stream-json|sdk|legacy>` flag (daemon spawns can pass it through)
 2. `HAPPY_AGY_ENGINE` environment variable
 3. `agyEngine` field in `~/.happy/settings.json`
-4. Default: `stream-json`
+4. Fresh `default`-permission sessions without a Gemini or Google API key
+   use ACP when the installed CLI reports the tested version (1.5.27). Other
+   automatic selections retain the existing stream-json/SDK paths.
 
 `cli` is accepted as an alias for `stream-json` (the original
 `HAPPY_AGY_ENGINE` vocabulary was `sdk|cli`). Invalid values fall through to
@@ -39,9 +37,8 @@ the session to the SDK bridge when `GEMINI_API_KEY` is set. An explicit
 presence of an API key cannot silently change behavior; `--engine sdk` pins
 the bridge.
 
-Legacy ignores spawn overrides that do not exist in its world
-(`--model`, `--permission-mode`, `--resume`, `--dangerously-skip-permissions`)
-and logs a warning instead of failing.
+Legacy logs a warning for ignored model and supported permission overrides.
+It rejects native resume and the unsupported strict modes.
 
 ## Model & effort contract
 
@@ -61,30 +58,33 @@ level in message meta (`meta.model`, `meta.effort`; `null` effort = reset).
 
 ## ACP sessions
 
-Try a fresh ordinary session with `happy agy --engine acp`. To opt a daemon or
-Worker into ACP for new AGY launches, set `HAPPY_AGY_ENGINE=acp` in that
-process's environment. ACP uses the installed Antigravity CLI and its
+A fresh ordinary session can also select ACP explicitly with
+`happy agy --engine acp`. A daemon or Worker can set `HAPPY_AGY_ENGINE=acp`
+to select ACP explicitly for new sessions. ACP uses the installed Antigravity CLI and its
 existing sign-in. The session's advertised model and reasoning selectors
 determine which launch choices the custom ACP client can apply.
 
 ACP waits for the native prompt response to settle a turn and sends images
 as content blocks. It applies native execution modes and answers the
-agent's typed approval requests. Launches requiring strict read-only or
-safe-yolo are refused in ACP. An interrupted connection leaves the input
-unconfirmed and terminates the runner without resubmitting it. There is
-no fixed one-hour turn deadline.
+agent's typed approval requests. All AGY engines refuse launches or model
+turns requesting `read-only` or `safe-yolo`. See [permission handling](agy-permission-handling.md)
+for tested behavior. A failed ACP launch surfaces the startup error. An
+interrupted connection leaves the input unconfirmed and terminates the
+runner without resubmitting it. There is no fixed one-hour turn deadline.
 
 ## Resume
 
-Happy stores a separate `agyAcpSessionId` and passes `--engine acp` on
-resume. Direct terminal resume uses `happy agy --engine acp --resume <id>`.
-Loaded history remains in the existing Happy transcript. A missing ACP
-session ID blocks resume, and a bare `--resume` selects stream-json even
-when ACP is configured for new sessions.
+Happy stores `agyAcpSessionId` and the last confirmed Happy permission mode.
+Resume, including idle wake, applies that mode on the same native ID before
+accepting input. Older ACP records can use their known native mode, treating
+native `default` as requiring approval. Missing or unknown permission state
+blocks automatic ACP resume. Direct native resume requires the original mode
+with `happy agy --engine acp --resume <id> --permission-mode <mode>`.
+Loaded history remains in the existing Happy transcript. Bare `--resume`
+selects stream-json even when ACP is configured for new sessions.
 
-`--resume <agyConversationId>` and app-side resume land on the **stream-json
-engine** (`runStreamJsonAgy` passes the conversation id through to the backend
-and persists new ids into session metadata). The daemon also re-fetches agy
+App-side resume of a historical stream-json session also passes the saved
+`agyConversationId` through to the same stream-json engine. The daemon also re-fetches agy
 session records that predate `agyConversationId` bookkeeping. Legacy sessions
 keep using the `AGY_CONVERSATIONS_CACHE` heuristic.
 

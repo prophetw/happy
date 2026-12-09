@@ -16,7 +16,7 @@ import { render, type Instance as InkInstance } from 'ink';
 import { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
-import type { SessionEnvelope } from '@slopus/happy-wire';
+import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { Credentials, readSettings } from '@/persistence';
@@ -32,6 +32,7 @@ import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
 import type { AgentMessage } from '@/agent/core';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
+import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import { AgyBackend } from './AgyBackend';
 import {
   DEFAULT_AGY_EFFORT,
@@ -215,12 +216,14 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     const hasAttachments = Boolean(attachmentsForThisMessage && attachmentsForThisMessage.length > 0);
     if (!hasText && !hasAttachments) return;
 
-    if (message.meta?.permissionMode) {
-      const mode = normalizeRemotePermissionMode(message.meta.permissionMode);
-      if (mode) {
-        backend.setPermissionMode(mode);
-      }
+    const mode = normalizeRemotePermissionMode(message.meta?.permissionMode);
+    const permissionError = unsupportedAgyPermission(mode);
+    if (permissionError) {
+      session.markUserMessageDelivered(message.seq);
+      session.sendSessionProtocolMessage(createEnvelope('agent', { t: 'service', text: permissionError }));
+      return;
     }
+    if (mode) backend.setPermissionMode(mode);
     let selectionChanged = false;
     if (message.meta?.hasOwnProperty('model') && message.meta.model) {
       selectedModel = message.meta.model;

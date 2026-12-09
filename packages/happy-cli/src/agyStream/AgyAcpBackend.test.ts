@@ -92,9 +92,26 @@ describe.runIf(process.platform !== 'win32')('AGY ACP over stdio', () => {
     expect(journal().filter(event => event.method === 'session/prompt')).toHaveLength(1);
   });
 
-  it('rejects a permission mode the ACP path cannot enforce', async () => {
+  it('reapplies the saved ACP mode after session/load resets it, before sending new input', async () => {
+    const first = create();
+    first.backend.setPermissionMode('plan');
+    await first.backend.startSession();
+    const id = first.backend.getConversationId()!;
+    await first.backend.dispose(true);
+
+    const resumed = create(id);
+    resumed.backend.setPermissionMode('plan');
+    await resumed.backend.startSession();
+    await resumed.backend.sendTurn('after loading', [], vi.fn());
+    expect(journal().map(event => [event.method, event.value])).toEqual([
+      ['session/new', undefined], ['session/set_config_option', 'plan'],
+      ['session/load', undefined], ['session/set_config_option', 'plan'], ['session/prompt', undefined],
+    ]);
+  });
+
+  it.each(['read-only', 'safe-yolo'] as const)('rejects %s when ACP cannot enforce it', async mode => {
     const { backend } = create();
-    backend.setPermissionMode('read-only');
-    await expect(backend.startSession()).rejects.toThrow('cannot enforce permission mode "read-only"');
+    backend.setPermissionMode(mode);
+    await expect(backend.startSession()).rejects.toThrow(`cannot enforce permission mode "${mode}"`);
   });
 });

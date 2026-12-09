@@ -391,9 +391,8 @@ export class AgyBackend implements AgentBackend {
         'stream-json',
         '--output-format',
         'stream-json',
-        // agy stream-json runs in headless mode and cannot prompt for permissions
-        // on an interactive terminal. We must pass --dangerously-skip-permissions to
-        // allow the subprocess to execute tools while Happy manages user permissions.
+        // This headless protocol executes tools independently of Happy's
+        // tool notifications. Use ACP for native pre-execution approvals.
         '--dangerously-skip-permissions',
       ];
 
