@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { claudeRemote } from './claudeRemote';
 import { query } from '@/claude/sdk';
 import type { EnhancedMode } from './loop';
@@ -66,6 +69,44 @@ describe('claudeRemote', () => {
             { type: 'result', subtype: 'success', is_error: false, result: 'Done' },
         ]);
         expect(callbacks.onSDKMetadata).toHaveBeenCalledWith(expect.objectContaining({ currentModelCode: 'gateway-model' }));
+    });
+
+    it('pins the turn effort in the hook settings file before spawning the query', async () => {
+        const directory = mkdtempSync(join(tmpdir(), 'happy-claude-remote-effort-'));
+        const filepath = join(directory, 'session-hook.json');
+        const hooks = { SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: 'forward' }] }] };
+        writeFileSync(filepath, JSON.stringify({ hooks, env: { KEEP: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low' } }));
+        let seen: Record<string, unknown> | undefined;
+        vi.mocked(query).mockImplementation(() => {
+            seen = JSON.parse(readFileSync(filepath, 'utf8'));
+            return {
+                close: vi.fn(),
+                async *[Symbol.asyncIterator]() {
+                    yield { type: 'result', subtype: 'success', is_error: false, result: 'Done' };
+                },
+            } as any;
+        });
+        try {
+            await claudeRemote({
+                sessionId: null,
+                path: '/fixture/project',
+                allowedTools: [],
+                hookSettingsPath: filepath,
+                nextMessage: vi.fn()
+                    .mockResolvedValueOnce({ message: 'Original prompt', mode: { permissionMode: 'default', effort: 'max' } })
+                    .mockResolvedValue(null),
+                onReady: vi.fn(),
+                onCompletionEvent: vi.fn(),
+                onMessage: vi.fn(),
+                canCallTool: async () => ({ behavior: 'allow', updatedInput: {} }),
+                isAborted: () => false,
+                onSessionFound: vi.fn(),
+            });
+            expect(seen).toEqual({ hooks, env: { KEEP: '1', CLAUDE_CODE_EFFORT_LEVEL: 'max' } });
+            expect(JSON.parse(readFileSync(filepath, 'utf8'))).toEqual(seen);
+        } finally {
+            rmSync(directory, { recursive: true, force: true });
+        }
     });
 
     it('forwards stream content and lifecycle to the timing callback without logging partial content', async () => {

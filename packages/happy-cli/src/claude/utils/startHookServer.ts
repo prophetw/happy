@@ -14,8 +14,8 @@
  *     │                                         
  *     ├─► startHookServer() ──► HTTP server on random port (e.g., 52290)
  *     │                                         
- *     ├─► generateHookSettingsFile(port) ──► ~/.happy/tmp/hooks/session-hook-<pid>.json
- *     │   (contains SessionStart hook pointing to our server)
+ *     ├─► generateHookSettingsFile(port, effort) ──► ~/.happy/tmp/hooks/session-hook-<pid>.json
+ *     │   (SessionStart hook pointing to our server; pins the Claude effort)
  *     │                                         
  *     └─► loop() ──► claudeLocal/claudeRemote
  *             │

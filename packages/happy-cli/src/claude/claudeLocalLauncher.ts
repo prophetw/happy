@@ -4,6 +4,7 @@ import { Session } from "./session";
 import { Future } from "@/utils/future";
 import { createSessionScanner } from "./utils/sessionScanner";
 import { launchFailureMessage } from "./utils/launchFailureMessage";
+import { updateHookSettingsEffort } from "./utils/generateHookSettings";
 
 export type LauncherResult = { type: 'switch' } | { type: 'exit', code: number };
 
@@ -110,6 +111,10 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
             // Launch
             logger.debug('[local]: launch');
             try {
+                // Local interactive Claude owns its effort (settings, /effort).
+                // Drop any pin left by a previous remote query so this process
+                // is not frozen to the last App/worker selection.
+                updateHookSettingsEffort(session.hookSettingsPath, undefined);
                 await claudeLocal({
                     path: session.path,
                     sessionId: session.sessionId,

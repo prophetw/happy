@@ -1,5 +1,25 @@
 import type { SpawnSessionOptions } from '@/modules/common/registerCommonHandlers';
 
+const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+/**
+ * Effort for a resumed Claude turn. A saved explicit session pick wins, then
+ * the latest effort the executor reported, then the task's original launch
+ * option. Invalid values are ignored so a stale wire value cannot make the
+ * Claude CLI exit on its `--effort` enum.
+ */
+export function resolveClaudeResumeEffort(
+    metadata: { effortLevel?: string | null; currentThoughtLevelCode?: string | null },
+    taskEffort?: string | null,
+): string | undefined {
+    const valid = (value: string | null | undefined): string | undefined => (
+        value && CLAUDE_EFFORT_LEVELS.has(value) ? value : undefined
+    );
+    return valid(metadata.effortLevel)
+        ?? valid(metadata.currentThoughtLevelCode)
+        ?? valid(taskEffort);
+}
+
 export function shouldForwardDaemonPermissionMode(
   agent: string,
   permissionMode: string | undefined,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendDaemonSpawnModeArgs,
+  resolveClaudeResumeEffort,
   shouldForwardDaemonPermissionMode,
   spawnWebhookTimeoutMs,
   DEFAULT_SPAWN_STARTUP_TIMEOUT_MS,
@@ -54,6 +55,31 @@ describe('daemon spawn mode arguments', () => {
   it('uses the same Codex default rule for resume launches', () => {
     expect(shouldForwardDaemonPermissionMode('codex', 'default')).toBe(true);
     expect(shouldForwardDaemonPermissionMode('claude', 'default')).toBe(false);
+  });
+});
+
+describe('Claude resume effort', () => {
+  it('prefers the saved explicit session pick over the running and task values', () => {
+    expect(resolveClaudeResumeEffort(
+      { effortLevel: 'medium', currentThoughtLevelCode: 'max' },
+      'low',
+    )).toBe('medium');
+  });
+
+  it('falls back to the latest reported effort when no saved pick exists', () => {
+    expect(resolveClaudeResumeEffort({ currentThoughtLevelCode: 'high' }, 'low')).toBe('high');
+  });
+
+  it('falls back to the original task launch option when nothing newer is known', () => {
+    expect(resolveClaudeResumeEffort({}, 'low')).toBe('low');
+  });
+
+  it('ignores invalid values instead of letting the CLI reject its flag', () => {
+    expect(resolveClaudeResumeEffort(
+      { effortLevel: 'ultra', currentThoughtLevelCode: 'not-an-effort' },
+      'low',
+    )).toBe('low');
+    expect(resolveClaudeResumeEffort({}, undefined)).toBeUndefined();
   });
 });
 

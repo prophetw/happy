@@ -16,6 +16,7 @@ import { fromRateLimitEvent, windowsFromGetUsage, type UnboundRateLimit, type Us
 import type { UsageLimitWindow } from "@/api/types";
 import { pluginsFromArgs } from './utils/pluginsFromArgs';
 import { claudeProviderAuthMessage } from './utils/providerAuth';
+import { updateHookSettingsEffort } from './utils/generateHookSettings';
 
 export async function claudeRemote(opts: {
 
@@ -132,8 +133,12 @@ export async function claudeRemote(opts: {
         }
     }
 
-    // Prepare SDK options
+    // Prepare SDK options. Refresh the settings file first: the SDK spawns a
+    // fresh Claude process for this query and reads `--settings` at startup.
+    // Without this, a query rebuild after a model/effort change (or resume)
+    // would keep the previous effort pinned in the file.
     let mode = initial.mode;
+    updateHookSettingsEffort(opts.hookSettingsPath, initial.mode.effort);
     const sdkOptions: QueryOptions = {
         onTokenSpeedBoundary: opts.onTokenSpeedBoundary,
         cwd: opts.path,

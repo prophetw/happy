@@ -77,6 +77,30 @@ describe('useComposerModes', () => {
         mocks.agentDefaultOverrides = { agy: { modelMode: 'Gemini 4 Hydrogen (XHigh)' } };
     });
 
+    it('shows the worker-reported Claude execution effort and keeps explicit picks', () => {
+        mocks.machineMetadata = null;
+        const session = agySession({
+            metadata: {
+                ...BASE_METADATA,
+                flavor: 'claude',
+                automationTask: true,
+                currentModelCode: 'ccs-claude-kimi--k3.1-pro[1M]',
+                currentThoughtLevelCode: 'max',
+            },
+        });
+
+        const modes = useComposerModes(session, { established: true, dotExecution: true });
+        expect(modes.running).toEqual({ model: 'ccs-claude-kimi--k3.1-pro[1M]', effort: 'Max' });
+        expect(modes.effortLevel?.key).toBe('max');
+
+        const edited = useComposerModes(agySession({
+            metadata: session.metadata,
+            effortLevel: 'medium',
+        }), { established: true, dotExecution: true });
+        expect(edited.effortLevel?.key).toBe('medium');
+        expect(edited.running?.effort).toBe('Max');
+    });
+
     it('shows the Agy model the session is actually running, not the account default', () => {
         const modes = useComposerModes(agySession(), { established: true });
 

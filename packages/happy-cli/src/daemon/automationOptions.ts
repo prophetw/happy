@@ -30,6 +30,21 @@ export const CODEX_AUTOMATION_DEFAULTS = {
     permissionMode: 'default',
     effort: 'max',
 } as const;
+/**
+ * Ordinary Claude dispatch defaults to max. The executor's own settings can
+ * otherwise raise the requested level silently (for example a personal
+ * `CLAUDE_CODE_EFFORT_LEVEL=max`), so an empty "no override" default made the
+ * receipt and UI disagree with the request. Explicit task options and saved
+ * session picks still override this value. The catalog publishes the union of
+ * Claude effort levels, not per-model capability; Claude Code clamps a level a
+ * model does not offer, so keep the catalog and the executor's report aligned.
+ */
+export const CLAUDE_AUTOMATION_DEFAULTS = {
+    agent: 'claude',
+    model: 'default',
+    permissionMode: 'default',
+    effort: 'max',
+} as const;
 
 const CODEX_PERMISSION_MODES: AutomationOption[] = [
     { key: 'auto', name: 'Auto', description: 'Codex reviews its own calls and asks when needed' },
@@ -69,7 +84,8 @@ export function buildAutomationCatalog(metadata: MachineMetadata | null | undefi
             defaultModel: codexDefaultModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
             defaultEffort: codexDefaultModel ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
-            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' },
+            defaultModel: CLAUDE_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
+            defaultEffort: CLAUDE_AUTOMATION_DEFAULTS.effort },
     ];
     if (metadata?.agyModels) agents.push({ agent: 'agy',
         models: [{ key: 'default', name: metadata.agyModels.currentCode ?? 'Default model' },

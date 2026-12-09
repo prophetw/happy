@@ -102,6 +102,7 @@ vi.mock('@/claude/claudeLocal', () => ({
 }));
 
 import { runClaude } from './runClaude';
+import { generateHookSettingsFile } from '@/claude/utils/generateHookSettings';
 
 function createDeferred<T>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
@@ -870,7 +871,7 @@ describe('runClaude remote JSONL scanner', () => {
             expect(harness.api.getOrCreateSession).toHaveBeenCalledWith(expect.objectContaining({
                 metadata: expect.objectContaining({ happyTask: {
                     schemaVersion: 1, taskId: 'task-a', origin: { path: '/project' }, displayTitle: '可读任务',
-                } }),
+                }, automationTask: true, currentThoughtLevelCode: 'max' }),
             }));
             await harness.finish();
         } finally {
@@ -958,6 +959,30 @@ describe('runClaude remote JSONL scanner', () => {
             model: 'claude-fable-5-20260115',
             effort: 'high',
         });
+
+        await harness.finish();
+    });
+
+    it('defaults remote Claude effort to max and pins it in the hook settings', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+
+        await userMessageHandler({ content: { text: 'first turn' }, meta: {} });
+        expect(harness.loopOptions.messageQueue.queue[0].mode).toMatchObject({ effort: 'max' });
+        expect(vi.mocked(generateHookSettingsFile)).toHaveBeenCalledWith(expect.any(Number), 'max');
+
+        await harness.finish();
+    });
+
+    it('keeps an explicit Claude effort and returns to max when the app resets it', async () => {
+        const harness = await startRemoteRunClaudeHarness();
+        const userMessageHandler = harness.sessionClient.onUserMessage.mock.calls[0][0];
+
+        await userMessageHandler({ content: { text: 'medium turn' }, meta: { effort: 'medium' } });
+        expect(harness.loopOptions.messageQueue.queue[0].mode).toMatchObject({ effort: 'medium' });
+
+        await userMessageHandler({ content: { text: 'reset turn' }, meta: { effort: null } });
+        expect(harness.loopOptions.messageQueue.queue[1].mode).toMatchObject({ effort: 'max' });
 
         await harness.finish();
     });

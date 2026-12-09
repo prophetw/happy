@@ -46,7 +46,7 @@ import {
   wrapTmuxCommandWithSessionEnvironmentSanitizer,
 } from './sessionEnvironment';
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
-import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
+import { appendDaemonSpawnModeArgs, resolveClaudeResumeEffort, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
 import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
@@ -1397,7 +1397,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           }
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: codeBuddySelection ? undefined : task.options?.model,
             permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode,
-            effortLevel: flavor === 'codebuddy' ? undefined : task.options?.effort }, launch.args[0]);
+            effortLevel: flavor === 'codebuddy' ? undefined
+              : flavor === 'claude' ? resolveClaudeResumeEffort(metadata, task.options?.effort)
+              : task.options?.effort }, launch.args[0]);
         } else if (flavor === 'codebuddy') {
           const resume = sleeping?.codexSleep.resume;
           appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd,
@@ -1414,7 +1416,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             launch.args.push('--model', options.model);
           } else if (isTaskExecution(metadata)) {
             appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: metadata.currentModelCode,
-              effortLevel: metadata.currentThoughtLevelCode }, launch.args[0]);
+              effortLevel: flavor === 'claude' ? resolveClaudeResumeEffort(metadata) : metadata.currentThoughtLevelCode }, launch.args[0]);
           }
           if (!resumeAgyAcp && shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
             launch.args.push('--permission-mode', options.permissionMode);

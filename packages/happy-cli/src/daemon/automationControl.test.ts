@@ -196,7 +196,7 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         expect(codex).toMatchObject({ defaultModel: 'gpt-6.2-sol', defaultPermissionMode: 'default', defaultEffort: 'max' });
         expect(codex.models).toEqual(expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.1-sol']));
         expect(codex.efforts).toContain('max');
-        expect(reply.agents.find((a: any) => a.agent === 'claude').defaultEffort).toBe('');
+        expect(reply.agents.find((a: any) => a.agent === 'claude').defaultEffort).toBe('max');
     });
     it('spawns with resolved allowlisted overrides and echoes the selection in the receipt', async () => {
         const s = optionSetup(policy);
@@ -217,6 +217,18 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         const noPolicy = optionSetup(undefined);
         expect(await noPolicy.control({ ...create, options: { permissionMode: 'yolo' } })).toMatchObject({ errorCode: 'OPTION_DENIED' });
         expect(noPolicy.spawn).not.toHaveBeenCalled();
+    });
+    it('defaults an ordinary Claude launch to max and keeps an explicit lower level', async () => {
+        const s = optionSetup(policy);
+        const base = { agent: 'claude', model: 'claude-opus-5', permissionMode: 'acceptEdits' };
+        expect(await s.control({ ...create, requestID: 'rc1', options: base }))
+            .toMatchObject({ state: 'confirmed', options: { ...base, effort: 'max' } });
+        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: 'max' },
+            undefined, expect.objectContaining({ binding: expect.anything() }));
+        expect(await s.control({ ...create, requestID: 'rc2', options: { ...base, effort: 'medium' } }))
+            .toMatchObject({ state: 'confirmed', options: { ...base, effort: 'medium' } });
+        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: 'medium' },
+            undefined, expect.objectContaining({ binding: expect.anything() }));
     });
 });
 

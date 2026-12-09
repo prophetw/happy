@@ -13,6 +13,12 @@ describe('agent defaults', () => {
         expect(getCodeAgentDefaults('codex').permissionMode).toBe('auto');
     });
 
+    it('defaults Claude effort to max while keeping saved explicit picks', () => {
+        expect(getCodeAgentDefaults('claude').effortLevel).toBe('max');
+        expect(resolveAgentDefaultConfig({}, 'claude').effortLevel).toBe('max');
+        expect(resolveAgentDefaultConfig({ claude: { effortLevel: 'medium' } }, 'claude').effortLevel).toBe('medium');
+    });
+
     it.each(['claude', 'codex'] as const)('falls back to Default for %s on an old CLI', (flavor) => {
         expect(getCodeAgentDefaults(flavor, '1.2.0').permissionMode).toBe('default');
         expect(resolveAgentDefaultConfig({}, flavor, '1.2.1-beta.1').permissionMode).toBe('default');

@@ -566,9 +566,23 @@ describe('daemon resume fallback', () => {
     });
   });
 
-  it('resumes a task with the latest reported model and effort from Relay', async () => {
+  it('resumes a task with the saved explicit effort and latest reported model from Relay', async () => {
     const started = { ...metadata, automationTask: true, currentModelCode: 'launch-model', currentThoughtLevelCode: 'low' };
     const latest = { ...started, currentModelCode: 'current-model', currentThoughtLevelCode: 'high', modelMode: 'next-model', effortLevel: 'max' };
+    mocks.persisted = { 'old-session': { ...fallback, metadata: started } };
+    await boot();
+    mocks.get.mockResolvedValue({ data: { sessions: [{ id: 'old-session', metadata: encodeBase64(encrypt(dataKey, 'dataKey', latest)) }] } });
+    expect(await mocks.handlers.resumeSession('old-session', { fallback: { ...fallback, metadataVersion: 9, metadata: latest } }))
+      .toEqual({ type: 'success', sessionId: 'old-session' });
+    expect(mocks.spawn).toHaveBeenCalledWith(
+      ['claude', '--happy-starting-mode', 'remote', '--started-by', 'daemon', '--resume', 'claude-old', '--model', 'current-model', '--effort', 'max'],
+      expect.objectContaining({ env: expect.objectContaining({ HAPPY_AUTOMATION_EXECUTION: '1' }) }),
+    );
+  });
+
+  it('falls back to the latest reported effort when no saved pick exists', async () => {
+    const started = { ...metadata, automationTask: true, currentModelCode: 'launch-model', currentThoughtLevelCode: 'low' };
+    const latest = { ...started, currentModelCode: 'current-model', currentThoughtLevelCode: 'high', modelMode: 'next-model' };
     mocks.persisted = { 'old-session': { ...fallback, metadata: started } };
     await boot();
     mocks.get.mockResolvedValue({ data: { sessions: [{ id: 'old-session', metadata: encodeBase64(encrypt(dataKey, 'dataKey', latest)) }] } });

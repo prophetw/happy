@@ -43,6 +43,12 @@ describe('automation catalog parity with published Happy machine models', () => 
             .toMatchObject({ defaultModel: 'gpt-6.2-sol', defaultEffort: 'max' });
     });
 
+    it('defaults ordinary Claude dispatch to max while keeping explicit levels selectable', () => {
+        const claude = buildAutomationCatalog(metadata).find(a => a.agent === 'claude');
+        expect(claude).toMatchObject({ defaultEffort: 'max' });
+        expect(claude?.efforts).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh', 'max']));
+    });
+
     it('shares CodeBuddy discovery with automation without changing its defaults', () => {
         const codebuddy = buildAutomationCatalog({ ...metadata,
             cliAvailability: { ...metadata.cliAvailability, codebuddy: true },
