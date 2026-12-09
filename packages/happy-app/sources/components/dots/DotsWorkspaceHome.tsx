@@ -22,6 +22,15 @@ import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
 import { readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot } from '@/sync/testloopDots';
 
+function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
+    const { theme } = useUnistyles();
+    return <View accessibilityRole="alert" style={{ gap: 10, padding: 12, borderRadius: 10, borderWidth: 1,
+        backgroundColor: theme.colors.box.error.background, borderColor: theme.colors.box.error.border }}>
+        <Text style={{ color: theme.colors.box.error.text, fontSize: 13, lineHeight: 20 }}>{message}</Text>
+        {children}
+    </View>;
+}
+
 function DotRow({ dot, onOpen, onEdit, disabled }: {
     dot: TestloopDot; onOpen: () => void; onEdit: () => void; disabled: boolean;
 }) {
@@ -191,6 +200,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
+    const archiveError = data.archiveError;
+    const workspaceError = data.error || openError;
     const agentOptionsFor = (targetAgent: 'codex' | 'claude') => (
         snapshot?.agentModelOptions?.[targetAgent]
         ?? (targetAgent === 'codex' ? (snapshot?.modelOptions ?? []) : [])
@@ -273,10 +284,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text style={s.muted}>{t('workspaces.title')}</Text></Pressable>
             </View>
             {limits && <Text style={s.muted}>{limits}</Text>}
-            {(data.error || openError) && <Text accessibilityRole="alert" style={s.muted}>{data.error || openError}</Text>}
-            {data.archiveError && <View style={s.row}><Text accessibilityRole="alert" style={[s.muted, { flex: 1, minWidth: 220 }]}>{data.archiveError}</Text>
-                <Pressable accessibilityRole="button" accessibilityLabel="重试本地归档" disabled={data.archivePending} onPress={() => data.retryArchive()} style={s.button}>
-                    <Text style={s.muted}>{data.archivePending ? '正在归档…' : '重试本地归档'}</Text></Pressable></View>}
+            {workspaceError && <DotsErrorBanner message={workspaceError} />}
+            {archiveError && <DotsErrorBanner message={archiveError}>
+                <Pressable accessibilityRole="button" accessibilityLabel="重试本地归档" disabled={data.archivePending} onPress={() => data.retryArchive()}
+                    style={{ alignSelf: 'flex-start', minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
+                        borderWidth: 1, borderColor: theme.colors.box.error.border, justifyContent: 'center', alignItems: 'center' }}>
+                    <Text style={{ color: theme.colors.box.error.text, fontWeight: '600' }}>{data.archivePending ? '正在归档…' : '重试本地归档'}</Text></Pressable>
+            </DotsErrorBanner>}
             {data.notice && <Text accessibilityLiveRegion="polite" style={s.muted}>{data.notice}</Text>}
             {data.refreshing && <View style={s.row}><ActivityIndicator /><Text style={s.muted}>正在刷新{snapshot ? '，当前显示上次读取的内容' : ' Dots 列表'}…</Text></View>}
             {data.pendingCommands.map(({ request, message, checking }) => {
@@ -366,7 +380,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         <Pressable accessibilityRole="button" accessibilityLabel="核对编辑表单的回执" disabled={formPending.checking}
                             onPress={() => void data.checkReceipt(formPending.request.requestId)} style={s.button}><Text style={s.muted}>核对回执</Text></Pressable>
                     </View>}
-                    {formError && <Text accessibilityRole="alert" style={s.muted}>{formError}</Text>}
+                    {formError && <DotsErrorBanner message={formError} />}
                     <Pressable accessibilityRole="button" accessibilityLabel={editing ? '保存 Dot' : '创建 Dot'} disabled={!canSubmit} onPress={() => void saveForm()}
                         style={[s.button, { backgroundColor: '#6650b7', opacity: canSubmit ? 1 : 0.5 }]}><Text style={{ color: '#fff' }}>{editing ? '保存修改' : '创建 Dot'}</Text></Pressable>
                     <Pressable accessibilityRole="button" accessibilityLabel={editing ? '关闭编辑表单' : '关闭创建表单'}

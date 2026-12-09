@@ -18,6 +18,8 @@ vi.mock('react-native', async () => {
 });
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: {
     text: '#000', textSecondary: '#666', textLink: '#00c', surface: '#fff', surfaceHigh: '#eee', divider: '#ccc',
+    box: { error: { background: '#fff0f0', border: '#ff3b30', text: '#ff3b30' },
+        warning: { background: '#fff8f0', border: '#ff9500', text: '#ff9500' } },
 } } }) }));
 vi.mock('@expo/vector-icons', async () => {
     const module = await import('react'); return { Ionicons: (props: any) => module.createElement('Ionicons', props) };
@@ -212,6 +214,21 @@ it('keeps deletion behind confirmation and pending, preserves failures, and clos
     expect(management(renderer).props.visible).toBe(false);
     expect(renderer.root.findAllByType('Pressable').some((node: any) => node.props.accessibilityLabel === '打开 写作助理 的专属对话')).toBe(false);
     expect(mocks.navigate).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
+it('renders a rejected create as a high-contrast alert banner that keeps the original text and diagnostic code', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '新建 Dot'));
+    mocks.data = { error: '后台未接受本次操作（assistant_dots_channel_limit）。' };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    const alert = management(renderer).findAllByType('View').find((node: any) => node.props.accessibilityRole === 'alert');
+    expect(alert).toBeTruthy();
+    expect(alert!.props.style).toMatchObject({ backgroundColor: '#fff0f0', borderColor: '#ff3b30', borderWidth: 1 });
+    const message = alert!.findAllByType('Text').find((node: any) => node.props.children === '后台未接受本次操作（assistant_dots_channel_limit）。');
+    expect(message?.props.style).toMatchObject({ color: '#ff3b30' });
     await act(async () => renderer.unmount());
 });
 
