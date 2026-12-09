@@ -7,7 +7,7 @@
  *   legacy      → src/agy: per-turn `agy --print` processes. Spawn
  *                 overrides (--model/--permission-mode/--resume) do not
  *                 exist there and are reported, not applied.
- *   acp         → native ACP for verified fresh default-permission sessions.
+ *   acp         → native ACP for supported fresh approval-mode sessions.
  *   stream-json → this directory's persistent NDJSON engine and historic resume.
  *   sdk         → the Python SDK bridge, forced.
  */
@@ -18,7 +18,7 @@ import { runAgy as runLegacyAgy } from '@/agy/runAgy';
 import { parseAgyEngine, resolveAgyEngine } from './engine';
 import { supportsDefaultAgyAcp } from './AgyAcpBackend';
 import { shouldUseSdkEngine } from './createAgyBackend';
-import { unsupportedAgyPermission } from './permissionModes';
+import { agyStreamJsonPermissionError, allowsAgyStreamJsonTools, unsupportedAgyPermission } from './permissionModes';
 import { runStreamJsonAgy, type RunStreamJsonAgyOptions } from './runStreamJsonAgy';
 
 export type RunAgyOptions = RunStreamJsonAgyOptions;
@@ -36,8 +36,8 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   // settings only select the protocol for new sessions.
   let engine = opts.resumeConversationId ? explicitEngine ?? 'stream-json' : resolveAgyEngine(opts.engine, envValue, settings.agyEngine);
   const cwd = process.cwd();
-  if (!configuredEngine && !opts.resumeConversationId && !process.env.HAPPY_RECONNECT_SESSION_ID
-      && !opts.forceEngine && permissionMode === 'default'
+  const isFresh = !opts.resumeConversationId && !process.env.HAPPY_RECONNECT_SESSION_ID;
+  if (isFresh && !configuredEngine && !opts.forceEngine && !allowsAgyStreamJsonTools(permissionMode)
       && !shouldUseSdkEngine({ cwd, permissionMode }) && await supportsDefaultAgyAcp(cwd)) {
     engine = 'acp';
   }
@@ -76,5 +76,9 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   // auto-detect the SDK bridge when an API key is configured. 'sdk'
   // always forces the bridge.
   const forceEngine = engine === 'sdk' ? 'sdk' : configuredEngine || opts.resumeConversationId ? 'cli' : opts.forceEngine;
+  if (isFresh && forceEngine !== 'acp' && !allowsAgyStreamJsonTools(permissionMode)
+      && !shouldUseSdkEngine({ cwd, permissionMode, forceEngine })) {
+    throw new Error(agyStreamJsonPermissionError);
+  }
   return runStreamJsonAgy({ ...opts, forceEngine });
 }

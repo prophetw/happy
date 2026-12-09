@@ -5,7 +5,7 @@ Happy selects an Antigravity engine when starting a session. All engines use the
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
 | `stream-json` | `packages/happy-cli/src/agyStream/` | Compatibility path | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
-| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh `default` launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | Fresh approval-mode launches on AGY 1.5.27 | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
 | `legacy` | `packages/happy-cli/src/agy/` | no | One `agy --print` process per turn; conversation id recovered from agy's on-disk cache |
 
@@ -23,9 +23,11 @@ Resolution order (first valid value wins):
 1. `--engine <acp|stream-json|sdk|legacy>` flag (daemon spawns can pass it through)
 2. `HAPPY_AGY_ENGINE` environment variable
 3. `agyEngine` field in `~/.happy/settings.json`
-4. Fresh `default`-permission sessions without a Gemini or Google API key
-   use ACP when the installed CLI reports the tested version (1.5.27). Other
-   automatic selections retain the existing stream-json/SDK paths.
+4. Fresh `default`, `acceptEdits`, `auto` and `plan` sessions without a Gemini
+   or Google API key use ACP on the tested CLI version (1.5.27).
+   `yolo` and `bypassPermissions` use stream-json. API-key sessions retain the
+   SDK selection. A new session that requires approvals fails closed when
+   the configuration would select stream-json.
 
 `cli` is accepted as an alias for `stream-json` (the original
 `HAPPY_AGY_ENGINE` vocabulary was `sdk|cli`). Invalid values fall through to
@@ -90,7 +92,11 @@ keep using the `AGY_CONVERSATIONS_CACHE` heuristic.
 
 ## Operations
 
-- Select the persistent backup explicitly with `happy agy --engine stream-json`.
+- Select the persistent engine for a new full-access session with
+  `happy agy --engine stream-json --permission-mode bypassPermissions`.
+  Setting `HAPPY_AGY_ENGINE=stream-json` pauses automatic ACP for new
+  approval-mode launches. Existing sessions can still resume in their saved
+  engines.
 
 - Roll back a broken stream-json session:
   `HAPPY_AGY_ENGINE=legacy happy agy` (or `"agyEngine": "legacy"` in

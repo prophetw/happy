@@ -44,7 +44,7 @@ import type { SessionNotificationKind } from '@/api/pushNotifications';
 import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
 import { createAgyBackend, shouldUseSdkEngine } from './createAgyBackend';
 import { AgyAcpBackend, AgyAcpUnconfirmedError } from './AgyAcpBackend';
-import { unsupportedAgyPermission } from './permissionModes';
+import { agyStreamJsonPermissionError, allowsAgyStreamJsonTools, unsupportedAgyPermission } from './permissionModes';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
 import { DEFAULT_AGY_MODEL } from './constants';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
@@ -280,6 +280,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   let displayedModel = initialModel;
   let reportedModel = initialModel;
   let permissionMode = initialPermissionMode;
+  function turnPermissionError(requested: PermissionMode | undefined): string | undefined {
+    return unsupportedAgyPermission(requested) ?? (
+      native && !acp && requested && requested !== initialPermissionMode && !allowsAgyStreamJsonTools(requested)
+        ? agyStreamJsonPermissionError
+        : undefined
+    );
+  }
   // Last model/effort selection received from the app (message meta). Unlike the
   // per-message mode below, these persist across turns so an effort-only update
   // re-combines with the current model, mirroring the legacy engine's contract.
@@ -579,7 +586,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     const readOnlyCommand = specialCommand?.type === 'clear'
       || specialCommand?.type === 'usage' || specialCommand?.type === 'skills';
     const requestedPermissionMode = normalizeRemotePermissionMode(message.meta?.permissionMode);
-    const permissionError = unsupportedAgyPermission(requestedPermissionMode);
+    const permissionError = turnPermissionError(requestedPermissionMode);
     if (!readOnlyCommand && !permissionError) {
       if (message.meta?.model) {
         selectedModel = message.meta.model;
@@ -718,7 +725,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       // that never runs, so only real turns may change the running selection.
       const readOnlyCommand = specialCommand.type === 'clear'
         || specialCommand.type === 'usage' || specialCommand.type === 'skills';
-      const permissionError = !readOnlyCommand && unsupportedAgyPermission(batch.mode.permissionMode);
+      const permissionError = !readOnlyCommand && turnPermissionError(batch.mode.permissionMode);
       if (permissionError) {
         session.markUserMessageDelivered(batch.seq);
         sendEnvelopes(sessionManager.startTurn());

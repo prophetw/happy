@@ -28,25 +28,25 @@ describe('AGY launch routing', () => {
 
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each([undefined, 'default'] as const)('routes a verified fresh %s launch to ACP without retrying on startup failure', async permissionMode => {
+  it.each([undefined, 'default', 'acceptEdits', 'auto', 'plan'] as const)('routes a verified fresh %s launch to ACP without retrying on startup failure', async permissionMode => {
     mocks.run.mockRejectedValueOnce(new Error('ACP unavailable'));
     await expect(runAgy({ credentials, permissionMode })).rejects.toThrow('ACP unavailable');
     expect(mocks.run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ forceEngine: 'acp' }));
   });
 
-  it('preserves the old backend selection for other modes, overrides, old versions, and API-key users', async () => {
+  it('requires explicit full tool access for fresh stream-json and preserves SDK selection for API-key users', async () => {
     await runAgy({ credentials, permissionMode: 'bypassPermissions' });
     expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: undefined }));
     expect(mocks.supportsDefaultAcp).not.toHaveBeenCalled();
     mocks.supportsDefaultAcp.mockResolvedValueOnce(false);
-    await runAgy({ credentials });
-    expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: undefined }));
+    await expect(runAgy({ credentials })).rejects.toThrow('cannot enforce approval permissions');
     vi.stubEnv('GEMINI_API_KEY', 'fixture-api-key');
     await runAgy({ credentials });
     expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: undefined }));
     expect(mocks.supportsDefaultAcp).toHaveBeenCalledOnce();
     vi.stubEnv('HAPPY_AGY_ENGINE', 'acp');
-    await runAgy({ credentials, engine: 'stream-json' });
+    await expect(runAgy({ credentials, engine: 'stream-json' })).rejects.toThrow('cannot enforce approval permissions');
+    await runAgy({ credentials, engine: 'stream-json', permissionMode: 'bypassPermissions' });
     expect(mocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ forceEngine: 'cli' }));
   });
 
