@@ -2,10 +2,12 @@ import { lstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
     getSessionMessages,
     query,
+    type McpServerStatus,
     type McpStdioServerConfig,
     type Query,
     type SDKAssistantMessage,
@@ -477,6 +479,25 @@ function toClaudeMcpServers(rawServers: Record<string, unknown>): Record<string,
     return result;
 }
 
+function projectMcpServers(servers: Record<string, McpStdioServerConfig>) {
+    return Object.fromEntries(hostedProjectGatewayNames(servers).map(name => [name, servers[name]!]));
+}
+
+const expectedToolsArg = '--expected-tools=';
+
+function matchesProjectCatalog(server: McpServerStatus, config: McpStdioServerConfig): boolean {
+    const prefix = `mcp__${server.name}__`;
+    const names = new Set(server.tools?.map(tool => tool.name.startsWith(prefix) ? tool.name.slice(prefix.length) : tool.name));
+    const expected = config.args?.at(-1);
+    // Older TestLoop versions publish no catalog contract. Require a real catalog
+    // on the new Query in that case too.
+    if (!expected?.startsWith(expectedToolsArg)) return names.size > 0;
+    const entries = expected.slice(expectedToolsArg.length).split(',');
+    const required = entries.filter(name => !name.startsWith('?'));
+    const allowed = new Set(entries.map(name => name.startsWith('?') ? name.slice(1) : name));
+    return names.size > 0 && required.every(name => names.has(name)) && [...names].every(name => allowed.has(name));
+}
+
 function isAuthorizedMcpTool(toolName: string, allowedServers: ReadonlySet<string>): boolean {
     for (const server of allowedServers) {
         if (toolName.startsWith(`mcp__${server}__`)) return true;
@@ -612,13 +633,14 @@ class ClaudeHostedBackend implements HostedDotBackend {
     private consumePromise: Promise<void> | undefined;
     private closingQueries = new WeakSet<Query>();
     private activeServers = new Set<string>();
+    private activeMcpServers: Record<string, McpStdioServerConfig> = {};
     private activeServersRecord: Record<string, unknown> = {};
     private activeQuerySessionId: string | undefined;
     private activeTurn: ActiveTurnState | undefined;
     private cachedInstructions: string | undefined;
     private cachedEnv: Record<string, string> = {};
     private cachedSettings: Settings | undefined;
-    private projectGatewaysConnected = false;
+    private projectCatalogNeedsResume = false;
     private activeQuerySettings: HostedDotSettings | undefined;
 
     constructor(private readonly host: HostedDotBackendHost, config: ClaudeHostedDotConfig) {
@@ -731,7 +753,8 @@ class ClaudeHostedBackend implements HostedDotBackend {
         settings?: HostedDotSettings;
     }): Query {
         const mcpServers = toClaudeMcpServers(opts.servers);
-        this.projectGatewaysConnected = false;
+        this.projectCatalogNeedsResume = false;
+        this.activeMcpServers = mcpServers;
         this.activeServers = new Set(Object.keys(mcpServers));
         this.activeServersRecord = { ...opts.servers };
         this.activeQuerySessionId = opts.threadId;
@@ -1372,21 +1395,19 @@ class ClaudeHostedBackend implements HostedDotBackend {
     }
 
     async applyTaskServers(next: Record<string, unknown>, _initialServers: Record<string, unknown>): Promise<boolean> {
-        const nextMcp = toClaudeMcpServers(next);
         if (!this.currentQuery) {
-            const instructions = this.cachedInstructions
-                ?? (await this.host.initialInstructions())
-                ?? this.host.currentInstructions({ version: 0, text: '' });
-            const mode = this.host.state.threadId && hostedThreadHasDispatchedInput(this.host.state) ? 'resume' : 'start';
-            this.openQuery({
-                mode,
-                threadId: this.host.state.threadId ?? randomUUID(),
-                servers: next,
-                instructions,
-            });
+            await this.reconnectAndResume(next);
             return false;
         }
-        if (hash(next) === hash(this.activeServersRecord)) return false;
+        const nextMcp = toClaudeMcpServers(next);
+        if (isDeepStrictEqual(nextMcp, this.activeMcpServers)) {
+            this.activeServersRecord = next;
+            return false;
+        }
+        const projectsChanged = !isDeepStrictEqual(projectMcpServers(nextMcp), projectMcpServers(this.activeMcpServers));
+        if (projectsChanged && (!this.host.canRotate(true) || !this.host.admissionPermits(false))) {
+            throw new Error('hosted_project_mcp_resume_pending');
+        }
         if (!hostedThreadHasDispatchedInput(this.host.state)) {
             const instructions = this.cachedInstructions
                 ?? (await this.host.initialInstructions())
@@ -1400,33 +1421,47 @@ class ClaudeHostedBackend implements HostedDotBackend {
             this.host.persist();
             return true;
         }
-        // A replaced configuration may still contain disconnected servers.
-        // Revoke removed servers in the tool guard even if applying the new set fails.
-        this.projectGatewaysConnected = false;
+        // A hot attach can report connected while the next model request still
+        // uses an old catalog. Pass project changes through native resume.
+        if (projectsChanged) {
+            await this.reconnectAndResume(next);
+            return false;
+        }
         this.activeServers = new Set(Object.keys(nextMcp));
         const result = await this.currentQuery.setMcpServers(nextMcp);
-        this.activeServersRecord = { ...next };
+        this.activeMcpServers = nextMcp;
+        this.activeServersRecord = next;
         if (Object.keys(result.errors ?? {}).length) throw new Error('hosted_mcp_refresh_failed');
         return false;
     }
 
     async ensureProjectGateways(servers: Record<string, unknown>): Promise<void> {
         const names = hostedProjectGatewayNames(servers);
-        if (names.length === 0 || this.projectGatewaysConnected) return;
+        if (!names.length) return;
+        if (this.projectCatalogNeedsResume) {
+            if (!this.host.canRotate(true) || !this.host.admissionPermits(false)) {
+                throw new Error('hosted_project_mcp_resume_pending');
+            }
+            await this.reconnectAndResume(servers);
+        }
         const query = this.currentQuery;
         if (!query) throw new Error('hosted_mcp_refresh_failed');
-        const status = await query.mcpServerStatus();
-        const disconnected = names.filter(name => !status.some(server => server.name === name && server.status === 'connected'));
-        if (disconnected.length) {
-            // Setting the same definitions again can return no errors while the MCP stays failed.
-            for (const name of disconnected) await query.reconnectMcpServer(name);
-            const reconnected = await query.mcpServerStatus();
-            if (names.some(name => !reconnected.some(server => server.name === name && server.status === 'connected'))) {
-                throw new Error('hosted_mcp_refresh_failed');
-            }
+        let status = await query.mcpServerStatus();
+        const failed = status.filter(server => names.includes(server.name) && server.status === 'failed');
+        if (failed.length) {
+            for (const server of failed) await query.reconnectMcpServer(server.name);
+            status = await query.mcpServerStatus();
         }
         if (this.currentQuery !== query) throw new Error('hosted_mcp_refresh_failed');
-        this.projectGatewaysConnected = true;
+        for (const name of names) {
+            const server = status.find(server => server.name === name && server.status === 'connected');
+            if (!server) throw new Error('hosted_project_mcp_unavailable');
+            const config = this.activeMcpServers[name];
+            if (!config || !matchesProjectCatalog(server, config)) {
+                this.projectCatalogNeedsResume = true;
+                throw new Error('hosted_project_mcp_catalog_mismatch');
+            }
+        }
     }
 
     async rotateNativeThreadIfNeeded(

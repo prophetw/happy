@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -132,17 +133,23 @@ function writeSse(res: ServerResponse, events: Array<{ event: string; data: unkn
     res.end();
 }
 
-function writeMcpEchoServer(filePath: string, toolName: string, replyText: string, failWhileFileExists?: string) {
+function writeMcpEchoServer(filePath: string, toolName: string, replyText: string, fixture?: {
+    initializeUrl?: string;
+    overrideCatalog?: string;
+    initializations?: string;
+    calls?: string;
+}) {
     writeFileSync(filePath, `
 import { createInterface } from 'node:readline';
-import { existsSync } from 'node:fs';
-const unavailable = ${JSON.stringify(failWhileFileExists)};
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const { initializeUrl, overrideCatalog, initializations, calls } = ${JSON.stringify(fixture ?? {})};
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', line => {
+rl.on('line', async line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
-    if (unavailable && existsSync(unavailable)) process.exit(1);
+    if (initializeUrl && !(await fetch(initializeUrl)).ok) process.exit(1);
+    if (initializations) appendFileSync(initializations, 'init\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
@@ -150,14 +157,16 @@ rl.on('line', line => {
     } }) + '\\n');
   } else if (msg.method === 'notifications/initialized') {
   } else if (msg.method === 'tools/list') {
+    const names = overrideCatalog && existsSync(overrideCatalog) ? JSON.parse(readFileSync(overrideCatalog, 'utf8')) : [${JSON.stringify(toolName)}];
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
-      tools: [{
-        name: ${JSON.stringify(toolName)},
+      tools: names.map(name => ({
+        name,
         description: 'Fixture Happy tool',
         inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
-      }],
+      })),
     } }) + '\\n');
   } else if (msg.method === 'tools/call') {
+    if (calls) appendFileSync(calls, msg.params.name + '\\n');
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
       content: [{ type: 'text', text: ${JSON.stringify(replyText)} + ':' + String(msg.params?.arguments?.value ?? '') }],
     } }) + '\\n');
@@ -300,13 +309,13 @@ beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
 });
 
-afterEach(() => {
+afterEach(async () => {
     vi.unstubAllGlobals();
     if (prevClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
     if (prevAnthropicApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prevAnthropicApiKey;
-    for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+    for (const dir of createdDirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 describe('Hosted Claude Code Dot Runner', () => {
@@ -492,13 +501,10 @@ describe('Hosted Claude Code Dot Runner', () => {
         }
     }, 30000);
 
-    it.each(['restart', 'revoke'] as const)('retains one queued input when a project gateway cannot initialize until %s', async recovery => {
+    it.each(['restart', 'revoke', 'retry'] as const)('retains one queued input after a project gateway 503 until %s', async recovery => {
         const dir = mkdtempSync(join(tmpdir(), 'claude-project-mcp-'));
         createdDirs.push(dir);
-        const unavailable = join(dir, 'unavailable');
         const script = join(dir, 'mcp.mjs');
-        writeFileSync(unavailable, '');
-        writeMcpEchoServer(script, 'happy_connection', 'project', unavailable);
         const projectServer = 'happy_mcp-project';
         const project = {
             [projectServer]: { command: process.execPath, args: [script], startup_timeout_sec: 30, tool_timeout_sec: 30,
@@ -506,7 +512,19 @@ describe('Hosted Claude Code Dot Runner', () => {
         };
 
         let replyCount = 0;
-        const peer = await startAnthropicPeer((req, res) => {
+        let available = false;
+        let startupFailures = 0;
+        const peer = await startAnthropicPeer(async (req, res) => {
+            if (req.url === '/fixture/mcp-initialize') {
+                if (!available) {
+                    startupFailures++;
+                    res.writeHead(503).end();
+                    return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 250));
+                res.writeHead(204).end();
+                return;
+            }
             if (!req.url.startsWith('/v1/messages')) {
                 res.writeHead(404).end();
                 return;
@@ -523,6 +541,7 @@ describe('Hosted Claude Code Dot Runner', () => {
                 { event: 'message_stop', data: { type: 'message_stop' } },
             ]);
         });
+        writeMcpEchoServer(script, 'happy_connection', 'project', { initializeUrl: peer.baseUrl + '/fixture/mcp-initialize' });
         const f = createBaseFixture({ baseUrl: peer.baseUrl, withApiKey: true, instruction: 'isolated project availability test' });
         const modelRequests = (text: string) => peer.requests.filter(req =>
             req.url.startsWith('/v1/messages') && JSON.stringify(req.body?.system ?? '').includes('isolated project availability test')
@@ -545,29 +564,154 @@ describe('Hosted Claude Code Dot Runner', () => {
             await vi.waitFor(() => expect(h.sent.filter(row => row.envelope?.ev?.text?.includes('项目工具正在连接'))).toHaveLength(1));
             expect(f.state().inputs[1]?.turnId).toBeUndefined();
             expect(modelRequests(text)).toEqual([]);
+            expect(startupFailures).toBeGreaterThan(0);
 
+            available = true;
             if (recovery === 'restart') {
                 await f.stop();
                 expect(f.state().inputs[1]).toMatchObject({ id: 'msg-2', status: 'queued' });
-                rmSync(unavailable);
                 f.start();
-            } else {
+            } else if (recovery === 'revoke') {
                 f.setGateway({});
             }
 
-            await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 12000 });
+            await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: recovery === 'retry' ? 42000 : 12000 });
             expect(f.state().threadId).toBe(thread);
             expect(f.state().inputs).toHaveLength(2);
             expect(f.state().inputs[1]?.id).toBe('msg-2');
             expect(modelRequests(text)).toHaveLength(1);
             const tools = (modelRequests(text)[0]!.body.tools ?? []).map((tool: { name: string }) => tool.name);
-            expect(tools).toEqual(recovery === 'restart' ? ['mcp__happy_mcp-project__happy_connection'] : []);
+            expect(tools).toEqual(recovery === 'revoke' ? [] : ['mcp__happy_mcp-project__happy_connection']);
             expect(h.sent.filter(row => row.envelope?.ev?.text?.includes('项目工具正在连接'))).toHaveLength(1);
         } finally {
             await f.stop();
             await peer.close();
         }
-    }, 45000);
+    }, 65000);
+
+    it.each([
+        { title: 'healthy project grant', unavailableTools: undefined },
+        { title: 'prebound project grant', unavailableTools: undefined, prebound: true },
+        { title: 'connected with no tools', unavailableTools: [] },
+        { title: 'connected with a stale tool', unavailableTools: ['stale_tool'] },
+    ])('applies a $title without changing the original Claude thread', async ({ unavailableTools, prebound }) => {
+        const dir = mkdtempSync(join(tmpdir(), 'claude-project-catalog-'));
+        createdDirs.push(dir);
+        const overrideCatalog = join(dir, 'catalog.json');
+        const initializations = join(dir, 'initializations');
+        const calls = join(dir, 'calls');
+        const script = join(dir, 'mcp.mjs');
+        const server = 'happy_mcp-project';
+        const tool = `mcp__${server}__happy_connection`;
+        const instruction = 'isolated project catalog test';
+        const grantPrompt = 'Read the project connection once.';
+        const repeatPrompt = 'Keep the same effective project grant.';
+        let finishRepeat!: () => void;
+        const repeatDone = new Promise<void>(resolve => { finishRepeat = resolve; });
+        if (unavailableTools) writeFileSync(overrideCatalog, JSON.stringify(unavailableTools));
+        writeMcpEchoServer(script, 'happy_connection', 'fixture grant receipt', { overrideCatalog, initializations, calls });
+        const project = {
+            [server]: { command: process.execPath, args: [script, '--expected-tools=happy_connection'],
+                startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' },
+        };
+
+        const hasLastUserText = (body: any, text: string) => {
+            const content = body?.messages?.findLast((message: any) => message.role === 'user')?.content;
+            return typeof content === 'string' ? content.includes(text)
+                : content?.some((block: any) => block.type === 'text' && block.text.includes(text));
+        };
+        const userRequests = (text: string) => peer.requests.filter(({ url, body }) =>
+            url.startsWith('/v1/messages') && body?.stream && JSON.stringify(body.system ?? '').includes(instruction) && hasLastUserText(body, text));
+        const wireTools = (request: RecordedRequest) => (request.body.tools ?? []).map((entry: { name: string }) => entry.name);
+        const peer = await startAnthropicPeer(async ({ url, body }, res) => {
+            if (!url.startsWith('/v1/messages')) {
+                res.writeHead(404).end();
+                return;
+            }
+            const dotRequest = JSON.stringify(body.system ?? '').includes(instruction);
+            if (dotRequest && hasLastUserText(body, repeatPrompt)) await repeatDone;
+            const call = dotRequest && hasLastUserText(body, grantPrompt)
+                && (body.tools ?? []).some((entry: { name: string }) => entry.name === tool);
+            const block = call ? { type: 'tool_use', id: 'project-read', name: tool, input: {} } : { type: 'text', text: '' };
+            writeSse(res, [
+                { event: 'message_start', data: { type: 'message_start', message: {
+                    id: randomUUID(), type: 'message', role: 'assistant', model: body.model,
+                    content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 },
+                } } },
+                { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: block } },
+                { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: call
+                    ? { type: 'input_json_delta', partial_json: '{"value":"readonly"}' }
+                    : { type: 'text_delta', text: 'done' } } },
+                { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                { event: 'message_delta', data: { type: 'message_delta', delta: {
+                    stop_reason: call ? 'tool_use' : 'end_turn', stop_sequence: null,
+                }, usage: { output_tokens: 1 } } },
+                { event: 'message_stop', data: { type: 'message_stop' } },
+            ]);
+        });
+        const f = createBaseFixture({ baseUrl: peer.baseUrl, withApiKey: true, instruction, gatewayServers: prebound ? project : undefined });
+        const diagnostics = vi.spyOn(console, 'error');
+        try {
+            f.start();
+            await vi.waitFor(() => expect(f.state().status).toBe('ready'), { timeout: 15000 });
+            const first = 'Before project authorization.';
+            h.rows.push(textRow(1, first));
+            await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 15000 });
+            expect(userRequests(first).map(wireTools)).toEqual([prebound ? [tool] : []]);
+            const { threadId, epoch, threadInstructionsDigest } = f.state();
+
+            f.setGateway(project);
+            h.rows.push(textRow(2, grantPrompt));
+            if (unavailableTools) {
+                await vi.waitFor(() => {
+                    expect(userRequests(grantPrompt).map(wireTools)).toEqual([]);
+                    expect(f.state()).toMatchObject({
+                        error: 'hosted_mcp_refresh_failed',
+                        inputs: [{ status: 'completed' }, { id: 'msg-2', status: 'queued' }],
+                    });
+                }, { timeout: 7000 });
+                expect(diagnostics).toHaveBeenCalledWith('[HostedDot] Failed to apply the Happy MCP binding',
+                    'hosted_project_mcp_catalog_mismatch');
+                expect(f.state().inputs[1]?.turnId).toBeUndefined();
+                expect(userRequests(grantPrompt)).toEqual([]);
+                rmSync(overrideCatalog);
+            }
+
+            await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 42000 });
+            expect(userRequests(grantPrompt).map(wireTools)).toEqual([[tool]]);
+            expect(userRequests(grantPrompt)[0]!.body.model).toBe(userRequests(first)[0]!.body.model);
+            expect(JSON.stringify(userRequests(grantPrompt)[0]!.body.messages)).toContain(first);
+            expect(readFileSync(calls, 'utf8')).toBe('happy_connection\n');
+            await vi.waitFor(() => expect(h.sent.filter(row => row.envelope?.ev?.t === 'tool-call-end'
+                && row.envelope.ev.call === 'project-read' && row.envelope.ev.result?.includes('fixture grant receipt'))).toHaveLength(1));
+
+            const attached = readFileSync(initializations, 'utf8');
+            expect(attached).toBe(unavailableTools ? 'init\ninit\n' : 'init\n');
+            f.setGateway({ [server]: { ...project[server], tool_timeout_sec: 55 } });
+            h.rows.push(textRow(3, repeatPrompt));
+            await vi.waitFor(() => expect(userRequests(repeatPrompt).map(wireTools)).toEqual([[tool]]));
+            expect(readFileSync(initializations, 'utf8')).toBe(attached);
+
+            const revokedPrompt = 'Project grant revoked.';
+            f.setGateway({});
+            h.rows.push(textRow(4, revokedPrompt));
+            await vi.waitFor(() => expect(f.state().inputs[3]?.status).toBe('queued'));
+            expect(f.state().status).toBe('running');
+            expect(userRequests(revokedPrompt)).toEqual([]);
+            finishRepeat();
+            await vi.waitFor(() => expect(f.state().inputs[3]?.status).toBe('completed'), { timeout: 15000 });
+            expect(userRequests(repeatPrompt).map(wireTools)).toEqual([[tool]]);
+            expect(userRequests(revokedPrompt).map(wireTools)).toEqual([[]]);
+            expect(readFileSync(calls, 'utf8')).toBe('happy_connection\n');
+            expect(f.state()).toMatchObject({ threadId, epoch, threadInstructionsDigest, error: null,
+                inputs: [1, 2, 3, 4].map(seq => ({ id: `msg-${seq}`, status: 'completed' })) });
+        } finally {
+            finishRepeat();
+            diagnostics.mockRestore();
+            await f.stop();
+            await peer.close();
+        }
+    }, 65000);
 
     it('enforces strict MCP-only tool lockdown, Happy MCP execution, streaming compaction, dynamic MCP/instructions, images, abort, and restart resume', async () => {
         const scriptDir = mkdtempSync(join(tmpdir(), 'claude-mcp-scripts-'));

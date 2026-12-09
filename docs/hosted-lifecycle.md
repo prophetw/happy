@@ -121,3 +121,25 @@ Hosted Dot 默认对已确定且有 native thread 锚点的用户输入做检查
 宿主通知文件在匹配 Dot 和 epoch、内容进入 SQLite 事务后才移出目录。重启遇到同 ID 同内容只核对既有接收记录。错误归属、异内容重复、未来 epoch 和没有热配额的事件保留，使用有界目录扫描处理。回收目录与 Relay 交付是两个不同阶段。
 
 需要暂停进一步输入检查点可设置 `HAPPY_HOSTED_INPUT_CHECKPOINT=0`。暂停新增历史搬迁可设置 `HAPPY_HOSTED_COLD_HISTORY=0`，它仍识别旧的历史库和精确回执。出现历史读写标记之后，维护和回退必须使用支持此标记的版本，并且把 `state-history.sqlite` 连同主库、标记和原生会话一起冷备。数据卷空间有限，停止运行后应先保全未确认数据。队列拥塞不授权清理历史或重派。
+
+## Claude Dot 项目 MCP 刷新
+
+TestLoop 将项目授权的工具名称随 gateway 启动参数发布到 `task-gateway.json`。目录包括宿主提供的工具和当前白名单允许的 Control 工具。部分 Control 版本提供的 `happy_remote_ref` 在有权限时标为可选。只变更项目选择但工具目录相同的更新仍由网关的逐次调用鉴权处理。
+
+项目网关的有效配置改变后，Claude producer 在空闲边界用当前 MCP 配置重建 SDK Query。已有对话按原 native thread ID 恢复。派发前通过 SDK 的 `mcpServerStatus()` 检查连接和 SDK 当前提供的工具名称。旧版 TestLoop 的网关启动参数没有预期目录时，仍要求新 Query 读到非空工具目录。初始化失败或目录不符时，原输入维持排队并沿用 30 秒退避。撤权后的工具调用仍由网关校验当前授权。
+
+完整目录校验由 Happy CLI hosted producer 和 TestLoop 的目录发布器及网关共同提供。隔离验证使用仓库锁定的 Claude SDK 与 CLI、回环 SSE 模型和临时 MCP。测试覆盖首轮无项目、只新增授权后的请求 `tools[].name`、一次只读回执、目录陈旧、503、同线程续接与运行中撤权。Happy 仓库根目录执行以下命令。
+
+```sh
+pnpm --filter @slopus/happy-wire run build
+pnpm --filter happy-agent run build
+TMPDIR=/tmp pnpm exec vitest run --config vitest.hosted-authority.config.ts \
+  packages/happy-cli/src/claude/hostedClaudeRunner.test.ts
+```
+
+在 TestLoop 候选根目录编译宿主并核对授权发布与实际 stdio 网关目录、白名单和撤权回执。
+
+```sh
+pnpm exec tsc -p tsconfig.json
+node --test --test-name-pattern='project binding publishes' test/assistant-hosted-tasks.test.mjs
+```

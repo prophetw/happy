@@ -1089,7 +1089,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 persist();
                 failedGatewayDigest = digest;
                 refreshRetryAt = Date.now() + 30_000;
-                console.error('[HostedDot] Failed to apply the Happy MCP binding', error);
+                if (runner === 'claude') {
+                    const code = error instanceof Error && ['hosted_project_mcp_resume_pending',
+                        'hosted_project_mcp_unavailable', 'hosted_project_mcp_catalog_mismatch'].includes(error.message)
+                        ? error.message : 'hosted_mcp_refresh_failed';
+                    console.error('[HostedDot] Failed to apply the Happy MCP binding', code);
+                } else console.error('[HostedDot] Failed to apply the Happy MCP binding', error);
                 return false;
             }
         };
@@ -1218,8 +1223,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         const latestDigest = hash(latest);
                         if (runner === 'claude' || latestDigest !== taskServersDigest) {
                             const refreshed = await refreshTaskServers(latest, latestDigest);
-                            if (!refreshed && runner === 'claude' && hostedProjectGatewayNames(latest).length) {
-                                if (row.origin !== 'task-result' && addOutput(state, failureNotice(
+                            if (!refreshed && runner === 'claude') {
+                                if (row.origin !== 'task-result' && hostedProjectGatewayNames(latest).length && addOutput(state, failureNotice(
                                     'project-mcp-wait:' + row.id,
                                     '项目工具正在连接。这条消息已排队，连接恢复后会自动继续。',
                                     row.id,
