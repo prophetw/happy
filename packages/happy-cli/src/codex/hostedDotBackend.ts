@@ -57,6 +57,9 @@ export interface HostedDotBackendHost {
     readPreparedImages(inputItems: ReadonlyArray<InputItem>): PreparedHostedImage[];
 }
 
+export const hostedProjectGatewayNames = (servers: Record<string, unknown>) =>
+    Object.keys(servers).filter(name => name.startsWith('happy_mcp-'));
+
 export interface HostedDotBackend {
     readonly runner: 'codex' | 'claude';
     readonly supportsSteering: boolean;
@@ -66,6 +69,7 @@ export interface HostedDotBackend {
     recoverNativeThread(initialServers: Record<string, unknown>): Promise<void>;
     reconcileNativeThread(allowTimeoutBlock?: boolean): Promise<void>;
     applyTaskServers(next: Record<string, unknown>, initialServers: Record<string, unknown>): Promise<boolean>;
+    ensureProjectGateways?(servers: Record<string, unknown>): Promise<void>;
     rotateNativeThreadIfNeeded(
         taskServers: Record<string, unknown>,
         instructions?: string,

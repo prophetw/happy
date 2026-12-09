@@ -132,14 +132,17 @@ function writeSse(res: ServerResponse, events: Array<{ event: string; data: unkn
     res.end();
 }
 
-function writeMcpEchoServer(filePath: string, toolName: string, replyText: string) {
+function writeMcpEchoServer(filePath: string, toolName: string, replyText: string, failWhileFileExists?: string) {
     writeFileSync(filePath, `
 import { createInterface } from 'node:readline';
+import { existsSync } from 'node:fs';
+const unavailable = ${JSON.stringify(failWhileFileExists)};
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
+    if (unavailable && existsSync(unavailable)) process.exit(1);
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
@@ -488,6 +491,83 @@ describe('Hosted Claude Code Dot Runner', () => {
             await f.stop();
         }
     }, 30000);
+
+    it.each(['restart', 'revoke'] as const)('retains one queued input when a project gateway cannot initialize until %s', async recovery => {
+        const dir = mkdtempSync(join(tmpdir(), 'claude-project-mcp-'));
+        createdDirs.push(dir);
+        const unavailable = join(dir, 'unavailable');
+        const script = join(dir, 'mcp.mjs');
+        writeFileSync(unavailable, '');
+        writeMcpEchoServer(script, 'happy_connection', 'project', unavailable);
+        const projectServer = 'happy_mcp-project';
+        const project = {
+            [projectServer]: { command: process.execPath, args: [script], startup_timeout_sec: 30, tool_timeout_sec: 30,
+                required: true, default_tools_approval_mode: 'approve' },
+        };
+
+        let replyCount = 0;
+        const peer = await startAnthropicPeer((req, res) => {
+            if (!req.url.startsWith('/v1/messages')) {
+                res.writeHead(404).end();
+                return;
+            }
+            writeSse(res, [
+                { event: 'message_start', data: { type: 'message_start', message: {
+                    id: 'm-' + (++replyCount), type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
+                    content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 },
+                } } },
+                { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } } },
+                { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } } },
+                { event: 'message_stop', data: { type: 'message_stop' } },
+            ]);
+        });
+        const f = createBaseFixture({ baseUrl: peer.baseUrl, withApiKey: true, instruction: 'isolated project availability test' });
+        const modelRequests = (text: string) => peer.requests.filter(req =>
+            req.url.startsWith('/v1/messages') && JSON.stringify(req.body?.system ?? '').includes('isolated project availability test')
+            && JSON.stringify(req.body?.messages ?? '').includes(text));
+
+        try {
+            f.start();
+            await vi.waitFor(() => expect(f.state().status).toBe('ready'), { timeout: 15000 });
+            h.rows.push(textRow(1, 'a normal round with no project'));
+            await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'), { timeout: 15000 });
+            const thread = f.state().threadId;
+
+            f.setGateway(project);
+            const text = 'query the newly bound project';
+            h.rows.push(textRow(2, text));
+            await vi.waitFor(() => expect(f.state()).toMatchObject({
+                error: 'hosted_mcp_refresh_failed',
+                inputs: [{ status: 'completed' }, { id: 'msg-2', status: 'queued' }],
+            }), { timeout: 8000 });
+            await vi.waitFor(() => expect(h.sent.filter(row => row.envelope?.ev?.text?.includes('项目工具正在连接'))).toHaveLength(1));
+            expect(f.state().inputs[1]?.turnId).toBeUndefined();
+            expect(modelRequests(text)).toEqual([]);
+
+            if (recovery === 'restart') {
+                await f.stop();
+                expect(f.state().inputs[1]).toMatchObject({ id: 'msg-2', status: 'queued' });
+                rmSync(unavailable);
+                f.start();
+            } else {
+                f.setGateway({});
+            }
+
+            await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 12000 });
+            expect(f.state().threadId).toBe(thread);
+            expect(f.state().inputs).toHaveLength(2);
+            expect(f.state().inputs[1]?.id).toBe('msg-2');
+            expect(modelRequests(text)).toHaveLength(1);
+            const tools = (modelRequests(text)[0]!.body.tools ?? []).map((tool: { name: string }) => tool.name);
+            expect(tools).toEqual(recovery === 'restart' ? ['mcp__happy_mcp-project__happy_connection'] : []);
+            expect(h.sent.filter(row => row.envelope?.ev?.text?.includes('项目工具正在连接'))).toHaveLength(1);
+        } finally {
+            await f.stop();
+            await peer.close();
+        }
+    }, 45000);
 
     it('enforces strict MCP-only tool lockdown, Happy MCP execution, streaming compaction, dynamic MCP/instructions, images, abort, and restart resume', async () => {
         const scriptDir = mkdtempSync(join(tmpdir(), 'claude-mcp-scripts-'));

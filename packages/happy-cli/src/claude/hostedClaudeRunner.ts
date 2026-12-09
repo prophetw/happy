@@ -27,6 +27,7 @@ import {
     readPrivate,
 } from '../codex/hostedDotState';
 import type { InputItem } from '../codex/codexAppServerTypes';
+import { hostedProjectGatewayNames } from '../codex/hostedDotBackend';
 import type {
     HostedDotBackend,
     HostedDotBackendHost,
@@ -617,6 +618,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
     private cachedInstructions: string | undefined;
     private cachedEnv: Record<string, string> = {};
     private cachedSettings: Settings | undefined;
+    private projectGatewaysConnected = false;
     private activeQuerySettings: HostedDotSettings | undefined;
 
     constructor(private readonly host: HostedDotBackendHost, config: ClaudeHostedDotConfig) {
@@ -729,6 +731,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
         settings?: HostedDotSettings;
     }): Query {
         const mcpServers = toClaudeMcpServers(opts.servers);
+        this.projectGatewaysConnected = false;
         this.activeServers = new Set(Object.keys(mcpServers));
         this.activeServersRecord = { ...opts.servers };
         this.activeQuerySessionId = opts.threadId;
@@ -1383,6 +1386,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
             });
             return false;
         }
+        if (hash(next) === hash(this.activeServersRecord)) return false;
         if (!hostedThreadHasDispatchedInput(this.host.state)) {
             const instructions = this.cachedInstructions
                 ?? (await this.host.initialInstructions())
@@ -1396,17 +1400,33 @@ class ClaudeHostedBackend implements HostedDotBackend {
             this.host.persist();
             return true;
         }
-        // Keep activeServers as union during transition if setMcpServers succeeds, then tighten to next.
-        const nextNames = new Set(Object.keys(nextMcp));
-        this.activeServers = new Set([...this.activeServers, ...nextNames]);
+        // A replaced configuration may still contain disconnected servers.
+        // Revoke removed servers in the tool guard even if applying the new set fails.
+        this.projectGatewaysConnected = false;
+        this.activeServers = new Set(Object.keys(nextMcp));
         const result = await this.currentQuery.setMcpServers(nextMcp);
-        if (result.errors && Object.keys(result.errors).length > 0) {
-            this.activeServers = new Set(Object.keys(this.activeServersRecord));
-            throw new Error(`hosted_mcp_refresh_failed: ${JSON.stringify(result.errors)}`);
-        }
-        this.activeServers = nextNames;
         this.activeServersRecord = { ...next };
+        if (Object.keys(result.errors ?? {}).length) throw new Error('hosted_mcp_refresh_failed');
         return false;
+    }
+
+    async ensureProjectGateways(servers: Record<string, unknown>): Promise<void> {
+        const names = hostedProjectGatewayNames(servers);
+        if (names.length === 0 || this.projectGatewaysConnected) return;
+        const query = this.currentQuery;
+        if (!query) throw new Error('hosted_mcp_refresh_failed');
+        const status = await query.mcpServerStatus();
+        const disconnected = names.filter(name => !status.some(server => server.name === name && server.status === 'connected'));
+        if (disconnected.length) {
+            // Setting the same definitions again can return no errors while the MCP stays failed.
+            for (const name of disconnected) await query.reconnectMcpServer(name);
+            const reconnected = await query.mcpServerStatus();
+            if (names.some(name => !reconnected.some(server => server.name === name && server.status === 'connected'))) {
+                throw new Error('hosted_mcp_refresh_failed');
+            }
+        }
+        if (this.currentQuery !== query) throw new Error('hosted_mcp_refresh_failed');
+        this.projectGatewaysConnected = true;
     }
 
     async rotateNativeThreadIfNeeded(

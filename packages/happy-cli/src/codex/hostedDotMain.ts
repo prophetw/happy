@@ -21,7 +21,7 @@ import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, HostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, hostedDotProviderConfigSchema, hostedDotRunner, hostedDotRuntimeHome, hostedDotSettingsSchema, type CodexHostedDotConfig, type HostedAttachmentRef, type HostedState } from './hostedDotState';
-import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputFailure, HostedDotSettings, HostedDotTerminalTurn, HostedModelOption } from './hostedDotBackend';
+import { hostedProjectGatewayNames, type HostedDotBackend, type HostedDotBackendHost, type HostedDotInputFailure, type HostedDotSettings, type HostedDotTerminalTurn, type HostedModelOption } from './hostedDotBackend';
 import {
     HOSTED_THREAD_PROBE_TIMEOUT_MS,
     HOSTED_THREAD_READ_TIMEOUT_MS,
@@ -1050,6 +1050,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (failure) throw failure;
         };
         let refreshRetryAt = 0;
+        let failedGatewayDigest: string | undefined;
         let pendingThreadMetadata = false;
         let mirroredInstruction: string | undefined;
         const mirrorInstruction = async () => {
@@ -1067,17 +1068,30 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             });
             mirroredInstruction = written;
         };
-        const applyTaskServers = async (next: Record<string, unknown>) => {
-            const digest = hash(next);
-            if (digest !== taskServersDigest) {
-                if (await backend!.applyTaskServers(next, taskServers)) {
-                    pendingThreadMetadata = true;
+        const refreshTaskServers = async (next: Record<string, unknown>, digest = hash(next)) => {
+            if (Date.now() < refreshRetryAt && (runner !== 'claude' || digest === failedGatewayDigest)) return false;
+            try {
+                // A changed policy (including revocation) supersedes an earlier failed attach.
+                if (digest !== taskServersDigest || runner === 'claude' && failedGatewayDigest !== undefined && digest !== failedGatewayDigest) {
+                    if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
                 }
-                taskServers = next; taskServersDigest = digest;
+                await backend!.ensureProjectGateways?.(next);
+                taskServers = next;
+                taskServersDigest = digest;
+                if (pendingThreadMetadata) { await metadata(); pendingThreadMetadata = false; }
+                await backend!.ensureMemoryPolicy();
+                if (state.error === 'hosted_mcp_refresh_failed') { state.error = null; persist(); }
+                failedGatewayDigest = undefined;
+                refreshRetryAt = 0;
+                return true;
+            } catch (error) {
+                state.error = 'hosted_mcp_refresh_failed';
+                persist();
+                failedGatewayDigest = digest;
+                refreshRetryAt = Date.now() + 30_000;
+                console.error('[HostedDot] Failed to apply the Happy MCP binding', error);
+                return false;
             }
-            if (pendingThreadMetadata) { await metadata(); pendingThreadMetadata = false; }
-            await backend!.ensureMemoryPolicy();
-            if (state.error === 'hosted_mcp_refresh_failed') { state.error = null; persist(); }
         };
         const rotateNativeThreadIfNeeded = async (instructions?: string) => {
             const rotated = await backend!.rotateNativeThreadIfNeeded(taskServers, instructions);
@@ -1087,15 +1101,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             admission.permits(Boolean(active));
             if (!active && state.status !== 'blocked') {
                 const next = taskGateway();
-                if ((hash(next) !== taskServersDigest || pendingThreadMetadata || state.error === 'hosted_mcp_refresh_failed') && Date.now() >= refreshRetryAt) {
-                    try { await applyTaskServers(next); }
-                    catch (error) {
-                        // A binding refresh must not take down a working conversation; keep the
-                        // current servers and retry with a bounded cadence.
-                        state.error = 'hosted_mcp_refresh_failed'; persist();
-                        refreshRetryAt = Date.now() + 30_000;
-                        console.error('[HostedDot] Failed to apply the Happy MCP binding', error);
-                    }
+                const nextDigest = hash(next);
+                if (nextDigest !== taskServersDigest || pendingThreadMetadata || failedGatewayDigest !== undefined) {
+                    await refreshTaskServers(next, nextDigest);
                 }
                 if (Date.now() >= nextHistoryMaintenance && !retentionPaused()) {
                     nextHistoryMaintenance = Date.now() + 60_000;
@@ -1207,22 +1215,27 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // A binding RPC can publish while flush() awaits Relay delivery.
                         // Refresh again at dispatch, then recheck after the async resume.
                         const latest = taskGateway();
-                        if (hash(latest) !== taskServersDigest && Date.now() >= refreshRetryAt) {
-                            let refreshed = false;
-                            try { await applyTaskServers(latest); refreshed = true; }
-                            catch (error) {
-                                state.error = 'hosted_mcp_refresh_failed'; persist(); refreshRetryAt = Date.now() + 30_000;
-                                console.error('[HostedDot] Failed to apply the MCP binding before dispatch', error);
+                        const latestDigest = hash(latest);
+                        if (runner === 'claude' || latestDigest !== taskServersDigest) {
+                            const refreshed = await refreshTaskServers(latest, latestDigest);
+                            if (!refreshed && runner === 'claude' && hostedProjectGatewayNames(latest).length) {
+                                if (row.origin !== 'task-result' && addOutput(state, failureNotice(
+                                    'project-mcp-wait:' + row.id,
+                                    '项目工具正在连接。这条消息已排队，连接恢复后会自动继续。',
+                                    row.id,
+                                ))) persist();
+                                await waitLoop(150);
+                                continue;
                             }
-                            if (refreshed && hash(taskGateway()) !== taskServersDigest) continue;
-                            if (stop || signal?.aborted || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
+                            if (stop || signal?.aborted || transportLost || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
                         }
                         if (!admission.permits(false)) continue;
                         const global = await readGlobalInstructions();
                         // A stop, admission pause, or transport exit can arrive during the read.
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
-                        if (Date.now() >= refreshRetryAt && hash(taskGateway()) !== taskServersDigest) continue;
+                        if (runner === 'claude' ? hash(taskGateway()) !== latestDigest
+                            : Date.now() >= refreshRetryAt && hash(taskGateway()) !== taskServersDigest) continue;
                         if (existsSync(settingsFile)) {
                             let changed = false;
                             try {
@@ -1243,7 +1256,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         if (!prepared) continue;
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)
-                            || currentInstructions(global) !== instructions) {
+                            || currentInstructions(global) !== instructions
+                            || runner === 'claude' && hash(taskGateway()) !== latestDigest) {
                             persist();
                             continue;
                         }
