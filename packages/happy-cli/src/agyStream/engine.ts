@@ -1,10 +1,11 @@
 /**
  * agy Engine Selection
  *
- * Two backends coexist (see docs/features/agy-engines.md):
+ * Backend choices (see docs/features/agy-engines.md):
  *   - stream-json: persistent single-process engine driving agy's
  *     `--input-format stream-json` NDJSON protocol (default).
  *   - legacy: the original per-turn `agy --print` backend (src/agy).
+ *   - acp: native Antigravity ACP with opt-in selection.
  *   - sdk: optional Python SDK bridge engine (requires the
  *     google-antigravity package; only when an API key is configured).
  *
@@ -15,7 +16,7 @@
  * vocabulary (sdk|cli).
  */
 
-export type AgyEngine = 'legacy' | 'stream-json' | 'sdk';
+export type AgyEngine = 'legacy' | 'stream-json' | 'sdk' | 'acp';
 
 export const DEFAULT_AGY_ENGINE: AgyEngine = 'stream-json';
 
@@ -30,8 +31,8 @@ export function parseAgyEngine(value: string | undefined | null): AgyEngine | nu
   if (normalized === 'stream-json' || normalized === 'cli') {
     return 'stream-json';
   }
-  if (normalized === 'sdk') {
-    return 'sdk';
+  if (normalized === 'sdk' || normalized === 'acp') {
+    return normalized;
   }
   return null;
 }
@@ -52,4 +53,10 @@ export function resolveAgyEngine(
     parseAgyEngine(settingsValue) ??
     DEFAULT_AGY_ENGINE
   );
+}
+
+
+/** Identify the protocol saved with a Happy session; ambient launch settings are unrelated. */
+export function savedAgyEngine(metadata: { agyEngine?: Exclude<AgyEngine, 'legacy'>; agyAcpSessionId?: string }): Exclude<AgyEngine, 'legacy'> {
+  return metadata.agyAcpSessionId ? 'acp' : metadata.agyEngine ?? 'stream-json';
 }

@@ -93,6 +93,7 @@ export function getResumeAvailability(session: Session, machine: Machine | null 
         session.metadata?.claudeSessionId ||
         session.metadata?.codexThreadId ||
         session.metadata?.agyConversationId ||
+        session.metadata?.agyAcpSessionId ||
         session.metadata?.codebuddySessionId
     );
     if (!hasBackendResumeId) {

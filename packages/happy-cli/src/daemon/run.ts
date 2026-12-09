@@ -1,3 +1,4 @@
+import { savedAgyEngine } from '@/agyStream/engine';
 import fs from 'fs/promises';
 import { cleanupAutomationDaemon } from './automationShutdown';
 import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
@@ -1304,6 +1305,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             throw new Error('Automation session binding changed before resume.');
           }
           if (parkedTask && (nativeSleepSessionId(metadata) !== nativeSleepSessionId(task.metadata)
+              || (metadata.flavor === 'agy' && savedAgyEngine(metadata) !== savedAgyEngine(task.metadata))
               || metadata.happyTaskRestriction !== task.workspace?.restriction
               || (metadata.happyTaskRestriction && task.options?.permissionMode !== 'read-only'))) {
             throw new Error('The parked native session or restriction changed.');
@@ -1334,12 +1336,13 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // sessions, and an older session simply keeps what the client sent.
         const needsFetch = (!metadata.claudeSessionId && (!metadata.flavor || metadata.flavor === 'claude'))
           || (!metadata.codexThreadId && metadata.flavor === 'codex')
-          || (!metadata.agyConversationId && metadata.flavor === 'agy')
+          || (!nativeSleepSessionId(metadata) && metadata.flavor === 'agy')
           || (!metadata.codebuddySessionId && metadata.flavor === 'codebuddy');
         if (needsFetch) {
           logger.debug(`[DAEMON RUN] Session ${happySessionId} has no agent session ID in the metadata at hand, fetching from server`);
           const serverMetadata = await fetchServerSessionMetadata(happySessionId, encryption.encryptionKey, encryption.encryptionVariant);
-          if (serverMetadata) {
+          if (serverMetadata && (flavor !== 'agy' || !metadata.agyEngine
+            || savedAgyEngine(serverMetadata) === savedAgyEngine(metadata))) {
             metadata = serverMetadata;
             if (tracked && !task) {
               tracked.happySessionMetadataFromLocalWebhook = serverMetadata;
@@ -1351,7 +1354,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           { id: happySessionId, active: true, metadata },
           { startedBy: 'daemon', claudeStartingMode: 'remote' },
         );
-        if (sleeping && flavor === 'agy') launch.args.push('--engine', 'stream-json');
+
+        if (sleeping && flavor === 'agy' && !launch.args.includes('--engine')) launch.args.push('--engine', 'stream-json');
 
         if (task) {
           if (metadata.machineId !== machineId || launch.cwd !== task.directory || !launch.args.includes('--resume')

@@ -50,7 +50,7 @@ interface Settings {
   serverUrl?: string
   webappUrl?: string
   /** Which agy backend engine sessions spawn with (see src/agy/engine.ts). */
-  agyEngine?: 'legacy' | 'stream-json' | 'sdk'
+  agyEngine?: 'legacy' | 'stream-json' | 'sdk' | 'acp'
 }
 
 const defaultSettings: Settings = {

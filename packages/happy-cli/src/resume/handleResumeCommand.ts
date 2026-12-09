@@ -1,3 +1,4 @@
+import { savedAgyEngine } from '@/agyStream/engine';
 import { existsSync } from 'node:fs';
 
 import type { Metadata } from '@/api/types';
@@ -48,7 +49,7 @@ function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'agy' | 'codebu
     if (metadata.flavor === 'claude' || metadata.claudeSessionId) {
         return 'claude';
     }
-    if (metadata.flavor === 'agy' || metadata.agyConversationId) {
+    if (metadata.flavor === 'agy' || metadata.agyConversationId || metadata.agyAcpSessionId) {
         return 'agy';
     }
     return null;
@@ -95,9 +96,11 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         if (options.startedBy) {
             args.push('--started-by', options.startedBy);
         }
-        if (metadata.agyConversationId) {
-            args.push('--resume', metadata.agyConversationId);
-        }
+        const engine = savedAgyEngine(metadata);
+        const id = engine === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId;
+        if (!id) throw new Error(`Happy session ${session.id} is missing its native AGY session ID.`);
+        args.push('--resume', id);
+        if (engine !== 'stream-json') args.push('--engine', engine);
         return {
             cwd: metadata.path,
             args,

@@ -44,6 +44,11 @@ describe('buildResumeCommand', () => {
         })).toBe(`cd '/tmp/project' && happy agy --resume c3b66b04-1234-5678`);
     });
 
+    it('pins ACP when resuming a native AGY ACP session', () => {
+        expect(buildResumeCommand({ flavor: 'agy', agyAcpSessionId: 'native-acp' }))
+            .toBe("happy agy --engine acp --resume 'native-acp'");
+    });
+
     it('returns null when there is no resumable session identifier', () => {
         expect(buildResumeCommand({
             path: '/tmp/project',

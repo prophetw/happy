@@ -20,6 +20,7 @@ import {
   type NewSessionRequest,
   type NewSessionResponse,
   type PromptRequest,
+  type PromptResponse,
   type ContentBlock,
 } from '@agentclientprotocol/sdk';
 import { randomUUID } from 'node:crypto';
@@ -206,11 +207,17 @@ export interface AcpBackendOptions {
   /** Environment variables to pass to the agent */
   env?: Record<string, string>;
 
+  /** Exact child environment for callers that own the credential boundary. */
+  spawnEnv?: NodeJS.ProcessEnv;
+
   /** MCP servers to make available to the agent */
   mcpServers?: Record<string, McpServerConfig>;
 
   /** Optional permission handler for tool approval */
   permissionHandler?: AcpPermissionHandler;
+
+  /** Require a live session, an explicit decision and typed ACP permission options. */
+  strictPermissions?: boolean;
 
   /** Transport handler for agent-specific behavior (timeouts, filtering, etc.) */
   transportHandler?: TransportHandler;
@@ -338,6 +345,7 @@ export class AcpBackend implements AgentBackend {
   private connection: ClientSideConnection | null = null;
   private acpSessionId: string | null = null;
   private disposed = false;
+  private readonly processClosed = new AbortController();
   /** Track active tool calls to prevent duplicate events */
   private activeToolCalls = new Set<string>();
   private toolCallTimeouts = new Map<string, NodeJS.Timeout>();
@@ -411,14 +419,14 @@ export class AcpBackend implements AgentBackend {
         const fullCommand = [this.options.command, ...args].join(' ');
         this.process = spawn('cmd.exe', ['/c', fullCommand], {
           cwd: this.options.cwd,
-          env: { ...process.env, ...this.options.env },
+          env: this.options.spawnEnv ?? { ...process.env, ...this.options.env },
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
       } else {
         this.process = spawn(this.options.command, args, {
           cwd: this.options.cwd,
-          env: { ...process.env, ...this.options.env },
+          env: this.options.spawnEnv ?? { ...process.env, ...this.options.env },
           // Use 'pipe' for all stdio to capture output without printing to console
           // stdout and stderr will be handled by our event listeners
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -486,15 +494,17 @@ export class AcpBackend implements AgentBackend {
 
       this.process.on('error', (err) => {
         signalStartupFailure(err);
+        this.processClosed.abort(err);
         // Log to file only, not console
         logger.debug(`[AcpBackend] Process error:`, err);
         startupStatusErrorEmitted = true;
         this.emit({ type: 'status', status: 'error', detail: err.message });
       });
 
-      this.process.on(this.transport.getPromptError ? 'close' : 'exit', (code, signal) => {
-        if (!this.disposed && (this.transport.getPromptError || (code !== 0 && code !== null))) {
-          const detail = signal ? `Signal: ${signal}` : `Exit code: ${code}`;
+      this.process.on(this.confirmsPrompt ? 'close' : 'exit', (code, signal) => {
+        const detail = signal ? `Signal: ${signal}` : `Exit code: ${code}`;
+        this.processClosed.abort(new Error(detail));
+        if (!this.disposed && (this.confirmsPrompt || (code !== 0 && code !== null))) {
           signalStartupFailure(new Error(detail));
           logger.debug(`[AcpBackend] Process exited with code ${code}, signal ${signal}`);
           this.emit({ type: 'status', status: 'stopped', detail });
@@ -586,6 +596,10 @@ export class AcpBackend implements AgentBackend {
           this.handleSessionUpdate(params);
         },
         requestPermission: async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+          if (this.options.strictPermissions && (!this.options.permissionHandler || !this.waitingForResponse
+            || params.sessionId !== this.acpSessionId || !params.options?.length || !params.options.every(option => option.kind))) {
+            return { outcome: { outcome: 'cancelled' } };
+          }
           
           const extendedParams = params as ExtendedRequestPermissionRequest;
           const toolCall = extendedParams.toolCall;
@@ -636,7 +650,7 @@ export class AcpBackend implements AgentBackend {
           }, null, 2));
           
           // Emit permission request event for UI/mobile handling
-          this.emit({
+          if (!this.options.strictPermissions) this.emit({
             type: 'permission-request',
             id: permissionId,
             reason: toolName,
@@ -673,7 +687,7 @@ export class AcpBackend implements AgentBackend {
                 // Approval is not an execution result. CodeBuddy sends that
                 // later under the same ID; denial is already terminal.
                 const approved = option?.kind?.startsWith('allow_') === true;
-                if (!this.codeBuddyTools || !approved) {
+                if (!this.options.strictPermissions && (!this.codeBuddyTools || !approved)) {
                   this.emit({
                     type: 'tool-result',
                     toolName,
@@ -825,6 +839,7 @@ export class AcpBackend implements AgentBackend {
       if (initializeResponse.protocolVersion !== initRequest.protocolVersion) {
         throw new Error(`Unsupported protocol version: ${initializeResponse.protocolVersion}`);
       }
+      this.imageInput = initializeResponse.agentCapabilities?.promptCapabilities?.image === true;
       const resumeSessionId = this.options.resumeSessionId;
       if (resumeSessionId && !initializeResponse.agentCapabilities?.loadSession) {
         throw new Error(`${this.options.agentName} does not support loading a saved ACP session.`);
@@ -996,6 +1011,7 @@ export class AcpBackend implements AgentBackend {
   }
 
   private handleSessionUpdate(params: SessionNotification): void {
+    if (this.options.strictPermissions && this.acpSessionId && params.sessionId !== this.acpSessionId) return;
     const notification = params as ExtendedSessionNotification;
     const update = notification.update;
 
@@ -1016,7 +1032,7 @@ export class AcpBackend implements AgentBackend {
     }
     // session/load replays provider history. Happy already owns its transcript
     // and only records text and tool activity from live prompts here.
-    if (this.transport.getPromptError && !this.waitingForResponse &&
+    if (this.confirmsPrompt && !this.waitingForResponse &&
         (updateType === 'agent_message_chunk' || updateType === 'agent_thought_chunk' ||
          updateType === 'tool_call' || updateType === 'tool_call_update')) {
       return;
@@ -1120,10 +1136,35 @@ export class AcpBackend implements AgentBackend {
   // Promise resolver for waitForIdle - set when waiting for response to complete
   private idleResolver: (() => void) | null = null;
   private waitingForResponse = false;
+  private imageInput = false;
+
+  supportsImages(): boolean { return this.imageInput; }
+
+  private get confirmsPrompt(): boolean {
+    return this.options.strictPermissions === true || this.transport.getPromptError !== undefined;
+  }
+
+  private async promptWithProcessLifetime(connection: ClientSideConnection, request: PromptRequest): Promise<PromptResponse> {
+    if (!this.confirmsPrompt) return connection.prompt(request);
+    const { signal } = this.processClosed;
+    signal.throwIfAborted();
+    let onClose: () => void;
+    const closed = new Promise<never>((_, reject) => {
+      onClose = () => reject(signal.reason);
+      signal.addEventListener('abort', onClose, { once: true });
+    });
+    try {
+      return await Promise.race([connection.prompt(request), closed]);
+    } finally {
+      signal.removeEventListener('abort', onClose!);
+    }
+  }
 
   async sendPrompt(sessionId: SessionId, prompt: string): Promise<void> {
-    // Check if prompt contains change_title instruction (via optional callback)
-    const promptHasChangeTitle = this.options.hasChangeTitleInstruction?.(prompt) ?? false;
+    await this.sendPromptContent([{ type: 'text', text: prompt }], this.options.hasChangeTitleInstruction?.(prompt));
+  }
+
+  async sendPromptContent(content: ContentBlock[], promptHasChangeTitle = false): Promise<PromptResponse> {
 
     // Reset tool call counter and set flag
     this.toolCallCountSincePrompt = 0;
@@ -1144,30 +1185,18 @@ export class AcpBackend implements AgentBackend {
     this.waitingForResponse = true;
 
     try {
-      logger.debug(`[AcpBackend] Sending prompt (length: ${prompt.length}): ${prompt.substring(0, 100)}...`);
-      logger.debug(`[AcpBackend] Full prompt: ${prompt}`);
-      
-      const contentBlock: ContentBlock = {
-        type: 'text',
-        text: prompt,
-      };
-
-      const promptRequest: PromptRequest = {
-        sessionId: this.acpSessionId,
-        prompt: [contentBlock],
-      };
-
-      logger.debug(`[AcpBackend] Prompt request:`, JSON.stringify(promptRequest, null, 2));
-      const response = await this.connection.prompt(promptRequest);
+      const promptRequest: PromptRequest = { sessionId: this.acpSessionId, prompt: content };
+      logger.debug(`[AcpBackend] Sending prompt with ${content.length} content block(s)`);
+      const response = await this.promptWithProcessLifetime(this.connection, promptRequest);
       logger.debug('[AcpBackend] Prompt request sent to ACP connection');
 
-      if (this.transport.getPromptError) {
-        const detail = this.transport.getPromptError(response);
+      if (this.confirmsPrompt) {
+        const detail = this.transport.getPromptError?.(response);
         if (detail) throw new Error(detail);
         if (response.stopReason === 'cancelled') {
           this.waitingForResponse = false;
           this.emit({ type: 'status', status: 'stopped', detail: USER_CANCELLED_DETAIL });
-          return;
+          return response;
         }
       }
       const partialDetail = this.transport.getPromptPartialError?.(response);
@@ -1185,7 +1214,7 @@ export class AcpBackend implements AgentBackend {
         // Don't emit 'idle' here - it will be emitted after all message chunks are received
         // The idle timeout in handleSessionUpdate will emit 'idle' after the last chunk
       }
-
+      return response;
     } catch (error) {
       logger.debug('[AcpBackend] Error sending prompt:', error);
       this.waitingForResponse = false;
@@ -1362,7 +1391,7 @@ export class AcpBackend implements AgentBackend {
     // Signal the turn end locally first: the in-flight turn resolves
     // immediately and the runner stays alive for later prompts. The ACP
     // session itself is not torn down — the agent process keeps running.
-    if (!this.transport.getPromptError) {
+    if (!this.confirmsPrompt) {
       this.emit({ type: 'status', status: 'stopped', detail: USER_CANCELLED_DETAIL });
     }
     try {
@@ -1370,7 +1399,7 @@ export class AcpBackend implements AgentBackend {
     } catch (error) {
       // Log to file only, not console
       logger.debug('[AcpBackend] Error cancelling:', error);
-      if (this.transport.getPromptError) throw error;
+      if (this.confirmsPrompt) throw error;
     }
   }
 
@@ -1394,20 +1423,24 @@ export class AcpBackend implements AgentBackend {
     this.emit({ type: 'permission-response', id: requestId, approved });
   }
 
+  isProcessAlive(): boolean {
+    return this.process?.exitCode === null && this.process.signalCode === null;
+  }
+
   idleProcessPID(): number | undefined {
-    if (!this.waitingForResponse && !this.pendingPermissions.size && !this.activeToolCalls.size
+    if (this.isProcessAlive() && !this.waitingForResponse && !this.pendingPermissions.size && !this.activeToolCalls.size
         && !this.codeBuddyTools?.hasPending()) return this.process?.pid;
     return undefined;
   }
 
-  async dispose(): Promise<void> {
+  async dispose(graceful = false): Promise<void> {
     if (this.disposed) return;
     
     logger.debug('[AcpBackend] Disposing backend');
     this.disposed = true;
 
     // Try graceful shutdown first
-    if (this.connection && this.acpSessionId && (!this.transport.getPromptError || this.waitingForResponse)) {
+    if (this.connection && this.acpSessionId && (!this.confirmsPrompt || this.waitingForResponse)) {
       try {
         // Send cancel to stop any ongoing work
         await Promise.race([
@@ -1419,11 +1452,10 @@ export class AcpBackend implements AgentBackend {
       }
     }
 
-    // Kill the process
-    if (this.process) {
-      // Try SIGTERM first, then SIGKILL after timeout
-      this.process.kill('SIGTERM');
-      
+    if (this.process?.exitCode === null && this.process.signalCode === null) {
+      if (graceful) this.process.stdin?.end();
+      else this.process.kill('SIGTERM');
+
       // Give process 1 second to terminate gracefully
       await new Promise<void>((resolve) => {
         const timeout = setTimeout(() => {
@@ -1442,6 +1474,8 @@ export class AcpBackend implements AgentBackend {
       
       this.process = null;
     }
+
+    this.processClosed.abort(new Error('ACP backend disposed.'));
 
     // Clear timeouts
     if (this.idleTimeout) {

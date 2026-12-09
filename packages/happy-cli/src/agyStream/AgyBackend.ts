@@ -557,11 +557,7 @@ export class AgyBackend implements AgentBackend {
   }
 
   async hasSavedConversation(id: string): Promise<boolean> {
-    if (id !== this.conversationId || !/^[a-f0-9-]{36}$/i.test(id)) return false;
-    const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
-      cwd: this.cwd, timeout: 5000, maxBuffer: 1024 * 1024,
-    });
-    return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
+    return id === this.conversationId && await hasSavedAgyConversation(this.cwd, id);
   }
 
   async dispose(sleeping = false): Promise<void> {
@@ -592,4 +588,13 @@ export class AgyBackend implements AgentBackend {
       }
     }
   }
+}
+
+
+export async function hasSavedAgyConversation(cwd: string, id: string): Promise<boolean> {
+  if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
+  const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
+    cwd, timeout: 5000, maxBuffer: 1024 * 1024,
+  });
+  return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
 }

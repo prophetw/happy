@@ -7,6 +7,12 @@ describe('resolveAgyEngine', () => {
     expect(DEFAULT_AGY_ENGINE).toBe('stream-json');
   });
 
+  it('accepts ACP as an explicit or configured engine', () => {
+    expect(resolveAgyEngine('ACP', 'sdk')).toBe('acp');
+    expect(resolveAgyEngine(undefined, 'acp')).toBe('acp');
+    expect(resolveAgyEngine(undefined, undefined, 'acp')).toBe('acp');
+  });
+
   it('explicit value wins over env and settings', () => {
     expect(resolveAgyEngine('legacy', 'sdk', 'stream-json')).toBe('legacy');
     expect(resolveAgyEngine('sdk', 'legacy', 'legacy')).toBe('sdk');

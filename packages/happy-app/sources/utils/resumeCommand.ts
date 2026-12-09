@@ -5,6 +5,8 @@ export type ResumeCommandMetadata = {
     claudeSessionId?: string | null;
     codexThreadId?: string | null;
     agyConversationId?: string | null;
+    agyAcpSessionId?: string | null;
+    agyEngine?: string | null;
     codebuddySessionId?: string | null;
     client?: { id?: string | null } | null;
     capabilities?: { resume?: boolean | null } | null;
@@ -34,8 +36,14 @@ function buildResumeInvocation(metadata: ResumeCommandMetadata): string | null {
     if ((metadata.flavor === 'codex' || metadata.flavor === 'openai' || metadata.flavor === 'gpt') && metadata.codexThreadId) {
         return `happy codex --resume ${metadata.codexThreadId}`;
     }
+    if ((metadata.flavor === 'agy' || metadata.flavor === 'antigravity') && metadata.agyAcpSessionId) {
+        const quote = isWindows(metadata) ? quotePowerShellPath : quotePosixPath;
+        return `happy agy --engine acp --resume ${quote(metadata.agyAcpSessionId)}`;
+    }
     if ((metadata.flavor === 'agy' || metadata.flavor === 'antigravity') && metadata.agyConversationId) {
-        return `happy agy --resume ${metadata.agyConversationId}`;
+        if (metadata.agyEngine === 'acp') return null;
+        const engine = metadata.agyEngine === 'sdk' ? '--engine sdk ' : '';
+        return `happy agy ${engine}--resume ${metadata.agyConversationId}`;
     }
     if (metadata.flavor === 'codebuddy' && metadata.codebuddySessionId) {
         const quote = isWindows(metadata) ? quotePowerShellPath : quotePosixPath;

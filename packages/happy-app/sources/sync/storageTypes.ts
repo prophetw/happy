@@ -187,6 +187,8 @@ export const MetadataSchema = z.object({
     codexThreadId: z.string().optional(), // Codex app-server thread ID
     hostedDotThreadId: z.string().optional(), // Hosted Dot native thread/session ID
     agyConversationId: z.string().optional(), // Antigravity CLI conversation ID
+    agyAcpSessionId: z.string().optional(),
+    agyEngine: z.string().optional(),
     codebuddySessionId: z.string().optional(),
     tools: z.array(z.string()).optional(),
     slashCommands: z.array(z.string()).optional(),

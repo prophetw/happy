@@ -112,6 +112,18 @@ it.each(['sleeping', 'registry_unavailable'] as const)('does not bypass %s throu
     expect(spawnHappyCLI).not.toHaveBeenCalled();
 });
 
+it('uses the original AGY protocol and refuses an ACP session without its native ID', () => {
+    const session = createReconnectableSession();
+    const { codexThreadId: _, ...metadata } = session.metadata;
+    const agy = { ...session, metadata: { ...metadata, flavor: 'agy' } };
+    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyConversationId: 'old-native' } }).args)
+        .toEqual(['agy', '--resume', 'old-native']);
+    expect(buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyEngine: 'acp', agyAcpSessionId: 'acp-native' } }).args)
+        .toEqual(['agy', '--resume', 'acp-native', '--engine', 'acp']);
+    expect(() => buildResumeLaunch({ ...agy, metadata: { ...agy.metadata, agyEngine: 'acp', agyConversationId: 'old-native' } }))
+        .toThrow('missing its native AGY session ID');
+});
+
 describe('parseResumeCommandArgs', () => {
     it('parses the happy session id', () => {
         expect(parseResumeCommandArgs(['cmmij8olq00dp5jcxr3wtbpau'])).toEqual({

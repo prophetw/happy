@@ -391,7 +391,9 @@ export type Metadata = {
   gitBranch?: string,
   claudeSessionId?: string, // Claude Code session ID
   codexThreadId?: string, // Codex app-server thread ID
-  agyConversationId?: string, // Antigravity CLI conversation ID
+  agyConversationId?: string, // Antigravity stream-json conversation ID
+  agyAcpSessionId?: string,
+  agyEngine?: 'acp' | 'stream-json' | 'sdk',
   codebuddySessionId?: string, // CodeBuddy ACP session ID when the agent supports loading it
   tools?: string[],
   slashCommands?: string[],

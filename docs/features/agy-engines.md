@@ -1,12 +1,11 @@
-# agy Dual-Engine Architecture
+# AGY execution engines
 
-Happy ships two interchangeable backends for the Antigravity (agy) agent flavor.
-`happy agy` dispatches to one of them at session start; both share the same
-Happy session protocol, app UI, and resume plumbing.
+Happy selects an Antigravity engine when starting a session. All engines use the same Happy session protocol and app UI.
 
 | Engine | Directory | Default | Process model |
 |--------|-----------|---------|---------------|
 | `stream-json` | `packages/happy-cli/src/agyStream/` | **yes** | One persistent `agy --output-format stream-json` process per session; NDJSON events mapped to Happy envelopes |
+| `acp` | `packages/happy-cli/src/agyStream/AgyAcpBackend.ts` | opt-in | Persistent `agy acp` stdio JSON-RPC session with native approvals and image blocks |
 | `sdk` | `packages/happy-cli/src/agyStream/` (`AgySdkBackend`) | no | Python SDK bridge (`bridge/server.py`); only when a Gemini API key is configured |
 | `legacy` | `packages/happy-cli/src/agy/` | no | One `agy --print` process per turn; conversation id recovered from agy's on-disk cache |
 
@@ -25,7 +24,7 @@ is kept frozen as an escape hatch.
 
 Resolution order (first valid value wins):
 
-1. `--engine <legacy|stream-json|sdk>` flag (daemon spawns can pass it through)
+1. `--engine <acp|stream-json|sdk|legacy>` flag (daemon spawns can pass it through)
 2. `HAPPY_AGY_ENGINE` environment variable
 3. `agyEngine` field in `~/.happy/settings.json`
 4. Default: `stream-json`
@@ -60,7 +59,28 @@ level in message meta (`meta.model`, `meta.effort`; `null` effort = reset).
   Note the legacy engine's bare-CLI default resolves to
   `'Gemini 3.8 Flash (Medium)'` — the one intentional behavior difference.
 
+## ACP sessions
+
+Try a fresh ordinary session with `happy agy --engine acp`. To opt a daemon or
+Worker into ACP for new AGY launches, set `HAPPY_AGY_ENGINE=acp` in that
+process's environment. ACP uses the installed Antigravity CLI and its
+existing sign-in. The session's advertised model and reasoning selectors
+determine which launch choices the custom ACP client can apply.
+
+ACP waits for the native prompt response to settle a turn and sends images
+as content blocks. It applies native execution modes and answers the
+agent's typed approval requests. Launches requiring strict read-only or
+safe-yolo are refused in ACP. An interrupted connection leaves the input
+unconfirmed and terminates the runner without resubmitting it. There is
+no fixed one-hour turn deadline.
+
 ## Resume
+
+Happy stores a separate `agyAcpSessionId` and passes `--engine acp` on
+resume. Direct terminal resume uses `happy agy --engine acp --resume <id>`.
+Loaded history remains in the existing Happy transcript. A missing ACP
+session ID blocks resume, and a bare `--resume` selects stream-json even
+when ACP is configured for new sessions.
 
 `--resume <agyConversationId>` and app-side resume land on the **stream-json
 engine** (`runStreamJsonAgy` passes the conversation id through to the backend
@@ -69,6 +89,8 @@ session records that predate `agyConversationId` bookkeeping. Legacy sessions
 keep using the `AGY_CONVERSATIONS_CACHE` heuristic.
 
 ## Operations
+
+- Select the persistent backup explicitly with `happy agy --engine stream-json`.
 
 - Roll back a broken stream-json session:
   `HAPPY_AGY_ENGINE=legacy happy agy` (or `"agyEngine": "legacy"` in
