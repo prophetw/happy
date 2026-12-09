@@ -105,12 +105,14 @@ export function buildAgyUsageEnvelope(
     'max_tokens',
   ]);
 
+  // `total_tokens` alone is a session/billing aggregate, not a request-sized
+  // context snapshot. Without at least one request-scoped count there is no
+  // honest numerator for the gauge.
   if (
     input === undefined &&
     output === undefined &&
     cacheRead === undefined &&
-    cacheCreation === undefined &&
-    total === undefined
+    cacheCreation === undefined
   ) {
     return null;
   }
@@ -158,27 +160,40 @@ export function buildUsageEnvelopeFromContextWindow(
   }
 
   const currentUsage = contextWindow.currentUsage;
-  const inputTokens = currentUsage?.inputTokens ?? contextWindow.totalInputTokens;
-  const outputTokens = currentUsage?.inputTokens !== undefined
-    ? currentUsage.outputTokens ?? 0
-    : contextWindow.totalOutputTokens ?? 0;
-  if (inputTokens === undefined && contextWindow.contextWindowSize === undefined) {
+  const contextWindowSize =
+    contextWindow.contextWindowSize ?? resolveAgyModelContextWindow(currentModel);
+  // Current occupancy only. `totalInputTokens` is cumulative consumption across
+  // the conversation (it keeps growing after compaction), so using it as the
+  // numerator would show a session that has billed 2M tokens as 200% of a 1M
+  // window. Without a per-request snapshot or agy's own used percentage, the
+  // honest state is "unknown" and the composer omits the gauge.
+  const usedPercentage = typeof contextWindow.usedPercentage === 'number'
+    ? contextWindow.usedPercentage
+    : typeof contextWindow.remainingPercentage === 'number'
+      ? 100 - contextWindow.remainingPercentage
+      : undefined;
+  const inputTokens = currentUsage?.inputTokens
+    ?? (contextWindowSize > 0 && typeof usedPercentage === 'number' && Number.isFinite(usedPercentage) && usedPercentage >= 0
+      ? Math.round(contextWindowSize * usedPercentage / 100)
+      : undefined);
+  if (inputTokens === undefined || contextWindowSize <= 0) {
     return null;
   }
 
-  const contextWindowSize =
-    contextWindow.contextWindowSize ?? resolveAgyModelContextWindow(currentModel);
-
   const usage: SessionUsage = {
-    input_tokens: inputTokens ?? 0,
-    output_tokens: outputTokens,
-    ...(contextWindow.currentUsage?.cacheReadInputTokens
-      ? { cache_read_input_tokens: contextWindow.currentUsage.cacheReadInputTokens }
+    input_tokens: inputTokens,
+    // Output is a billing statistic here; it is not part of the context
+    // occupancy denominator. Current request output wins when reported.
+    output_tokens: currentUsage?.inputTokens !== undefined
+      ? currentUsage.outputTokens ?? 0
+      : contextWindow.totalOutputTokens ?? 0,
+    ...(currentUsage?.cacheReadInputTokens
+      ? { cache_read_input_tokens: currentUsage.cacheReadInputTokens }
       : {}),
-    ...(contextWindow.currentUsage?.cacheCreationInputTokens
-      ? { cache_creation_input_tokens: contextWindow.currentUsage.cacheCreationInputTokens }
+    ...(currentUsage?.cacheCreationInputTokens
+      ? { cache_creation_input_tokens: currentUsage.cacheCreationInputTokens }
       : {}),
-    ...(contextWindowSize > 0 ? { context_window: contextWindowSize } : {}),
+    context_window: contextWindowSize,
   };
 
   return createEnvelope('agent', { t: 'service', text: '' }, { usage });

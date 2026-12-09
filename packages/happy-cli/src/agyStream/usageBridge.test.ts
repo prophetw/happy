@@ -40,6 +40,11 @@ describe('buildAgyUsageEnvelope', () => {
     expect(buildAgyUsageEnvelope({ irrelevant: 'value' })).toBeNull();
   });
 
+  it('does not treat an unscoped total as current request usage', () => {
+    expect(buildAgyUsageEnvelope({ total_tokens: 2_000_000 })).toBeNull();
+    expect(buildAgyUsageEnvelope({ totalTokens: 2_000_000 })).toBeNull();
+  });
+
   it('builds a usage-only service envelope from token-count payload', () => {
     const envelope = buildAgyUsageEnvelope(
       {
@@ -110,11 +115,11 @@ describe('buildUsageEnvelopeFromContextWindow', () => {
     }, undefined, 'active')?.usage).toMatchObject({ input_tokens: 0, output_tokens: 0 });
   });
 
-  it('builds a service envelope from statusline contextWindow when conversationId matches', () => {
+  it('does not turn cumulative statusline totals into current context occupancy', () => {
     const envelope = buildUsageEnvelopeFromContextWindow(
       {
         conversationId: '55f39843-57a6-4bc1-ad20-31ae77fffddf',
-        totalInputTokens: 94926,
+        totalInputTokens: 2_000_000,
         totalOutputTokens: 29652,
         contextWindowSize: 1048576,
       },
@@ -122,12 +127,38 @@ describe('buildUsageEnvelopeFromContextWindow', () => {
       '55f39843-57a6-4bc1-ad20-31ae77fffddf',
     );
 
-    expect(envelope).toBeDefined();
+    // The old fallback would have published 2M as context usage against a 1M
+    // window. No current snapshot means the gauge is unknown, not overfull.
+    expect(envelope).toBeNull();
+  });
+
+  it('derives current occupancy from the statusline used percentage', () => {
+    const envelope = buildUsageEnvelopeFromContextWindow(
+      {
+        conversationId: 'active',
+        totalInputTokens: 2_000_000,
+        totalOutputTokens: 29652,
+        contextWindowSize: 1_000_000,
+        usedPercentage: 28,
+      },
+      'Gemini 3.8 Flash (High)',
+      'active',
+    );
+
     expect(envelope?.usage).toEqual({
-      input_tokens: 94926,
+      input_tokens: 280_000,
       output_tokens: 29652,
-      context_window: 1048576,
+      context_window: 1_000_000,
     });
+  });
+
+  it('accepts a remaining percentage as the inverse of current occupancy', () => {
+    const envelope = buildUsageEnvelopeFromContextWindow({
+      conversationId: 'active', totalInputTokens: 900_000, contextWindowSize: 1_000_000,
+      remainingPercentage: 65,
+    }, 'Gemini 3.8 Flash (High)', 'active');
+
+    expect(envelope?.usage).toMatchObject({ input_tokens: 350_000, context_window: 1_000_000 });
   });
 
   it('returns null if conversationId does not match current conversation (prevents 9% stale token pollution)', () => {

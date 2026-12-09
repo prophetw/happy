@@ -26,8 +26,8 @@ import { useSetting } from '@/sync/storage';
 import { hackMode, hackModes } from '@/sync/modeHacks';
 import { getPermissionModeMenuLabel, getPermissionModeShortLabel } from '@/utils/permissionModeLabels';
 import { getUsageLimitDisplayPercentage, getUsageLimitRows, formatUsageLimitResetTime, getUsageLimitRefreshDisplay, type UsageLimitsLike, type UsageLimitRefreshDisplay } from '@/utils/sessionStatusBar';
+import { formatTokenCount, getContextStatus, type ContextStatus } from '@/utils/contextUsage';
 import { useAgyUsageRefresh } from '@/hooks/useAgyUsageRefresh';
-import { Theme } from '@/theme';
 import { t } from '@/text';
 import { Metadata } from '@/sync/storageTypes';
 import { isRunningOnMac } from '@/utils/platform';
@@ -505,47 +505,8 @@ const stylesheet = StyleSheet.create((theme, runtime) => ({
     },
 }));
 
-const formatTokenCount = (tokens: number): string => {
-    if (tokens < 1000) {
-        return `${Math.max(0, Math.round(tokens))}`;
-    }
-    if (tokens < 999500) {
-        return `${Math.round(tokens / 1000)}k`;
-    }
-    const millions = tokens / 1000000;
-    return `${millions >= 10 ? Math.round(millions) : Math.round(millions * 10) / 10}M`;
-};
-
-const getContextStatus = (contextSize: number, alwaysShow: boolean = false, theme: Theme, contextWindow: number | undefined) => {
-    // Until the session reports its window there is no honest denominator, so
-    // nothing is shown rather than dividing by a guess — a percentage that
-    // later corrects itself upward reads as the context refilling.
-    if (typeof contextWindow !== 'number' || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-        return null;
-    }
-    const percentageUsed = Math.max(0, Math.min(100, (contextSize / contextWindow) * 100));
-    const percentageRemaining = 100 - percentageUsed;
-
-    let color: string;
-    if (percentageRemaining <= 5) {
-        color = theme.colors.warningCritical;
-    } else if (percentageRemaining <= 10) {
-        color = theme.colors.warning;
-    } else if (alwaysShow) {
-        color = theme.colors.textSecondary;
-    } else {
-        return null; // No display needed
-    }
-
-    return {
-        percent: Math.round(percentageUsed),
-        detailText: t('agentInput.context.detailContext', {
-            used: formatTokenCount(contextSize),
-            total: formatTokenCount(contextWindow),
-        }),
-        color,
-    };
-};
+// Context occupancy formatting lives in a pure helper so the gauge can be
+// covered by node tests without mounting the composer.
 
 // Stable sub-trees extracted from AgentInput so they don't reconcile when
 // the input's keystroke-derived state (hasText / inputState) flips. Their
@@ -732,7 +693,7 @@ function formatUsageRefreshDisplay(display: UsageLimitRefreshDisplay): string {
 }
 
 type UsageRowProps = {
-    contextStatus: { percent: number; detailText: string; color: string } | null;
+    contextStatus: ContextStatus | null;
     weekPercent: number | null;
     isSessionOnly?: boolean;
     /** "Session" for most agents; AGY calls its rolling window "5 hours". */
@@ -754,9 +715,13 @@ type UsageRowProps = {
 const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowProps) {
     const { theme } = useUnistyles();
     const [showPreciseContext, setShowPreciseContext] = React.useState(false);
+    const [expandedLabel, setExpandedLabel] = React.useState(false);
     const modelEffortText = p.executionLabel ?? (Platform.OS === 'web'
         ? [p.modelLabel, p.effortLabel].filter(Boolean).join(' · ')
         : '');
+    // A new model or execution configuration is a new string; start collapsed
+    // so the row does not stay tall for a label the user has not asked about.
+    React.useEffect(() => { setExpandedLabel(false); }, [modelEffortText]);
     if (!p.contextStatus && p.weekPercent == null && !modelEffortText) {
         return null;
     }
@@ -767,6 +732,22 @@ const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowPro
                 : t('agentInput.context.percentWeek', { percent: Math.round(p.weekPercent) })}
         </Text>
     ) : null;
+    // The narrow row shows the whole execution configuration only as far as it
+    // fits. Tapping the label reveals all of it on its own line, so the add
+    // button, permission chip, send button, week quota and context gauge keep
+    // their geometry instead of sharing width with a long model name.
+    const showExpandControl = Boolean(p.executionLabel) || (modelEffortText?.length ?? 0) > 24;
+    const contextDetail = p.contextStatus
+        ? t('agentInput.context.detailContext', {
+            used: formatTokenCount(p.contextStatus.usedTokens),
+            total: formatTokenCount(p.contextStatus.windowTokens),
+        })
+        : null;
+    const contextVisible = showPreciseContext
+        ? contextDetail
+        : p.contextStatus
+            ? t('agentInput.context.percentContext', { percent: p.contextStatus.percent })
+            : null;
     return (
         <View style={{
             flexDirection: 'row',
@@ -778,23 +759,51 @@ const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowPro
             paddingHorizontal: 18,
             paddingTop: 6,
             minHeight: 18,
+            flexWrap: expandedLabel ? 'wrap' : 'nowrap',
         }}>
             {modelEffortText ? (
-                <Text
-                    numberOfLines={1}
+                <Pressable
+                    accessibilityRole="button"
                     accessibilityLabel={modelEffortText}
+                    accessibilityState={{ expanded: expandedLabel }}
+                    aria-expanded={expandedLabel}
+                    onPress={() => setExpandedLabel((current) => !current)}
+                    hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
                     style={{
-                        flexShrink: 1,
+                        // Collapsed: shrink before the quota/context readings
+                        // do. Expanded: own a full row so the long name wraps
+                        // without overlapping the readings next to it.
+                        flexShrink: expandedLabel ? 0 : 1,
+                        flexGrow: 0,
                         minWidth: 0,
-                        fontSize: 11,
-                        color: theme.colors.textSecondary,
-                        // Pushes the quota and context readouts to the edge.
-                        marginRight: 'auto',
-                        ...Typography.default(),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        marginRight: expandedLabel ? 0 : 'auto',
+                        flexBasis: expandedLabel ? '100%' : undefined,
+                        width: expandedLabel ? '100%' : undefined,
                     }}
                 >
-                    {modelEffortText}
-                </Text>
+                    <Text
+                        numberOfLines={expandedLabel ? undefined : 1}
+                        style={{
+                            flexShrink: 1,
+                            minWidth: 0,
+                            fontSize: 11,
+                            color: theme.colors.textSecondary,
+                            ...Typography.default(),
+                        }}
+                    >
+                        {modelEffortText}
+                    </Text>
+                    {showExpandControl && (
+                        <Ionicons
+                            name={expandedLabel ? 'chevron-up' : 'chevron-down'}
+                            size={11}
+                            color={theme.colors.textSecondary}
+                        />
+                    )}
+                </Pressable>
             ) : null}
             {weekText && (
                 p.usageMenuOptions.length > 0 ? (
@@ -820,14 +829,16 @@ const AgentInputUsageRow = React.memo(function AgentInputUsageRow(p: UsageRowPro
             )}
             {p.contextStatus && (
                 <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={contextVisible ?? undefined}
+                    accessibilityState={{ expanded: showPreciseContext }}
+                    aria-expanded={showPreciseContext}
                     onPress={() => setShowPreciseContext((current) => !current)}
                     hitSlop={{ top: 12, bottom: 14, left: 10, right: 14 }}
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
                 >
                     <Text style={{ fontSize: 11, color: p.contextStatus.color, ...Typography.default() }}>
-                        {showPreciseContext
-                            ? p.contextStatus.detailText
-                            : t('agentInput.context.percentContext', { percent: p.contextStatus.percent })}
+                        {contextVisible}
                     </Text>
                     <ContextGaugeIcon percent={p.contextStatus.percent} />
                 </Pressable>
@@ -1027,7 +1038,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     }, [props.sessionStatusUsageLimits]);
     const activeQuotaRow = usageRows.week ?? usageRows.session;
     const isSessionOnly = !usageRows.week && usageRows.session != null;
-    const weekPercent = activeQuotaRow?.utilization != null && (props.alwaysShowContextSize || contextStatus != null)
+    // Quota and context are independent readings. A missing context window
+    // must not hide the week percentage — unknown context is not "no quota".
+    const weekPercent = activeQuotaRow?.utilization != null
         ? getUsageLimitDisplayPercentage(activeQuotaRow.utilization, usageLimitShowRemaining)
         : null;
     const usageSessionLabel = isAgySession
@@ -2226,7 +2239,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 <View style={{ flex: 1 }} />
                                 {useNativeSettingsMenus && modelProviderSettingsGroups.length > 0 ? (
                                     <NativeSettingsMenu
-                                        accessibilityLabel={modelTitle}
+                                        accessibilityLabel={`${modelTitle}: ${modelName}`}
                                         groups={modelProviderSettingsGroups}
                                         triggerLabel={modelLabel}
                                         triggerAlignment="trailing"
@@ -2246,7 +2259,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                             { opacity: p.pressed && canOpenModelPicker ? 0.7 : canOpenModelPicker ? 1 : 0.58 },
                                         ]}
                                         accessibilityRole="button"
-                                        accessibilityLabel={modelTitle}
+                                        accessibilityLabel={`${modelTitle}: ${modelName}`}
                                     >
                                         {renderModelValue()}
                                     </BubblePressable>
