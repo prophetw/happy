@@ -625,6 +625,124 @@ Happy hosted/state13项、App面板16项及类型/changelog检查通过。公网
 - 验证范围按变更选择。发布 App / Web 时检查类型与 changelog 一致性；不因修改文档
   自动执行完整构建、全量测试、部署或 daemon 重启。测试失败必须调查，不能套用旧失败名单。
 
+## 受控组件独立发布与 Worker 切换指南
+
+个人项目没有“双人审批”或 `approvalOwner` 强制流程；按受影响组件分别执行，封存制品直接从已验证目录发布，不在原仓共享主干工作树里强制合入或切分支。
+
+### 1. 受影响组件范围判定
+
+先按在服基准提交到候选提交核对变更路径（示例以 `fork/main` 为远端）：
+
+```bash
+git fetch fork main
+git diff --name-only <live_happy_sha>..<candidate_happy_sha>
+```
+
+| 变更范围 | 发布路径 | 是否跑 11/11 派发矩阵 |
+| --- | --- | --- |
+| 仅 `packages/happy-app/**` 且现有协议/存储/Worker 兼容 | 走 TestLoop `dot-deploy` **纯 Web 静态快路径**（见 TestLoop `DEPLOY.md`） | 否（只检隔离浏览器、配置与前后首页哈希） |
+| 仅 `packages/happy-cli/**`、`packages/happy-agent/**` 或 `deploy/automation/**` | 使用本节 **Happy Worker / 全局 CLI 清单切换** | 若未改调度账本契约可按 Worker 独立校验；改及调度/控制协议/TestLoop 时必须走 TestLoop 矩阵 |
+| 同时包含 Web 与协议/Worker 变更，或跨 TestLoop/Happy 协同变更 | 按组件顺序分别预检：先建/切兼容 Worker 与宿主，再切 Web | 是（且 `TESTLOOP_E2E_HAPPY_REPO` 须指向干净的 `peerSourceSHA` 检出，避免在测工作树提交引发 `acceptance_inputs_changed`） |
+
+### 2. Happy Worker 与全局 CLI 制品绑定与只读预检
+
+- **受支持的安装目录**：所有候选与基线发布包必须位于 `/home/dev/.local/share/happy-automation/releases/<release-name>`（非符号链接、规范绝对路径）；放在 `~/.local/state/` 下会被 `worker-release-switch.py` 与 `worker-release.py` 直接以 `UNSAFE_RELEASE` 拒绝。
+- **清单绑定（`schemaVersion: 1`）**：在发布清单 JSON 中显式绑定 `requestId`、`machineID`、`allowedReleaseRoot`、`git`（`repo` / `remote` / `branch` / `expectedRemoteUrl`）及 1 或 2 个 `stages`（每段含 `stageId`、`unitBase`、`role`、`baseline` 与 `target` 的 `release` / `sourceSHA` / `manifestSHA256`）。
+  - 两阶段切换时，`stage[0]`（`role: "establish-compat-baseline"`）的 `target` 必须与 `stage[1]`（`role: "final-target"`）的 `baseline`（含 `release`、`sourceSHA`、`globalCliRelease`、`globalCliSourceSHA`）完全一致。
+  - 若在服基线已有 AGY 会话且缺少回放能力（例如历史 `b9da6e064`），`role` 为 `final-target` 或 `direct` 时会要求回退目标自身通过 `deploy/automation/resume-compat-probe.mjs`，避免切入后无法安全回退。
+- **最少真实预检（无需 root，不写生产）**：
+
+```bash
+# 1) 隔离单测与逻辑回归（含 python3 -I、Stage A/B 连续性、git 祖先可达、SIGTERM 恢复、同 ID 重试与 drop-in 排序）
+python3 -I -B deploy/automation/site-99-55/worker-release-switch.test.py -v
+python3 -I -B deploy/automation/worker-release.test.py -v
+
+# 2) 对实际发布清单执行只读全量验证（核对全部文件 SHA-256、git merge-base --is-ancestor、AGY ACP/stream-json 回放与 drop-in 名称）
+python3 -I -B deploy/automation/worker-release.py \
+  --verify-manifest /absolute/worker-release-manifest.json \
+  --sessions /home/dev/.happy/sessions.json \
+  --processes-dir /home/dev/.happy/sessions.json.processes \
+  --existing-dropins /etc/systemd/system/happy-automation-worker.service.d
+```
+
+- `git` 校验使用 `git merge-base --is-ancestor <target_sha> <remote_tip>`：只要目标提交仍在 `fork/main` 历史可达（例如后续又有纯 Web 提交推上 `fork/main`），不会再误报 `REMOTE_MAIN_CHANGED`；未合并分支或被改写历史仍会被拒绝。
+- drop-in 文件名由 `next_dropin_name` 生成 `~NNNNNN-<stageId>.conf`（ASCII `~` 排序严格高于既有 `z*` 前缀且上限 180 字节），无需删除既有 drop-in。
+
+### 3. 受控切换、失败续办、实际版本读回与回退
+
+所有维护指令始终用 `python3 -I` 显式路径加载并保留原请求目录与既往尝试记录（`attempts/attempt-<N>/`）。
+
+#### 3.1 何时需要用户实际权限
+
+- **无需额外口头或双人审批**：发布工具已含的锁、冷备、兼容探针和同 ID 重试均自动校验，不要求虚构的“双人审批”。
+- **真正需要用户实际权限（宿主机 root / systemd / `/etc`）的时刻**：
+  1. 向 `/var/lib/happy-automation-maintenance/<stage-dir>` 安装、运行 `--check` / `--launch` / `--rollback-launch`（或通过已授权宿主机 WSL root 入口执行）。
+  2. 修改 `/etc/happy-control/worker.json` 中的能力策略（例如新增 CodeBuddy `fullAccess` 等注册配置字段）。
+
+#### 3.2 原请求目录安装、预检、启动、续办与回退命令
+
+以下命令由已授权的 WSL `root` 通道执行（示例以单个 `stage_id` 为例；两阶段时先完成 `stage-a` 再执行 `stage-b`）：
+
+```bash
+MAINT_DIR="/var/lib/happy-automation-maintenance/${unit_base}"
+
+# 首次安装并锁定脚本与清单摘要
+/usr/bin/python3 -I /absolute/deploy/automation/worker-release.py \
+  --install --manifest /absolute/worker-release-manifest.json \
+  --stage "$stage_id" --dest "$MAINT_DIR"
+
+# 在线预检与锁获取（记录 attempts/attempt-1/preflight.json）
+/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --check --stage "$stage_id"
+
+# 提交独立 systemd-run oneshot 单元执行切换（KillMode=process，独立于调用会话持续）
+/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --launch --stage "$stage_id"
+```
+
+- **失败原 ID 同目录续办**：若前置检查或切换中断并已自动恢复到基线（`phase` 为 `preflight-failed` 或 `original-worker-restored`），使用 `--install --retry` 校验原清单并保留 `attempts/attempt-1/*` 历史记录，随后继续 `--check` 与 `--launch`（自动使用 `attempt-2` 与 `<unitBase>-a2.service` 避免旧 `failed` 单元占名）：
+
+```bash
+/usr/bin/python3 -I /absolute/deploy/automation/worker-release.py \
+  --install --retry --manifest /absolute/worker-release-manifest.json \
+  --stage "$stage_id" --dest "$MAINT_DIR"
+/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --check --stage "$stage_id"
+/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --launch --stage "$stage_id"
+```
+
+- **显式回退（保留当前最新账本/队列状态，不覆盖新提交记录）**：回退仅在 `worker-verified` 后执行，由 `queue_rollback_guard` 核验回退目标可读取当前队列与 AGY 会话后，仅摘除本次新增 drop-in 并切回基线入口与全局 CLI：
+
+```bash
+/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --rollback-launch --stage "$stage_id"
+```
+
+#### 3.3 普通用户只读版本回读
+
+```bash
+# 1) 读取跨尝试脱敏汇总（无密钥/私密配置）
+python3 -I -B /absolute/deploy/automation/worker-release.py --status --dest "$MAINT_DIR" --stage "$stage_id"
+# 或读取清单里配置的 publicStatusPath（0644）
+
+# 2) 核对实际服务 PID、生效入口、环境变量与全局 CLI 符号链接
+systemctl show happy-automation-worker.service -p ActiveState -p SubState -p MainPID -p ExecStart -p DropInPaths
+readlink -f /home/dev/.local/bin/happy
+cat /home/dev/.happy/daemon.state.json
+```
+
+### 4. 区分实际阻塞与已有/非阻塞场景
+
+| 现象 | 属于什么 | 正确处置 |
+| --- | --- | --- |
+| `UNSAFE_RELEASE` | **安全边界（制品不在受控目录）** | 将发布包正式构建/物化到 `/home/dev/.local/share/happy-automation/releases/<name>` 后重跑 `--verify-manifest` |
+| `BASELINE_ROLLBACK_INCOMPATIBLE` / `TARGET_REPLAY_INCOMPATIBLE` | **真实兼容阻塞**（例如 `b9da6e064` 缺 AGY 完整回放） | 先走 `establish-compat-baseline` 阶段切到兼容基线（如 `0b928a698`），再切目标版 |
+| `RECOVERY_UNCONFIRMED_CANNOT_RETRY` / `recovery-unconfirmed` | **真实安全阻塞**（回退未确认） | 先以 root 核对实际服务、drop-in 与账本状态，确认回到明确基线后再处理 |
+| `fork/main` 已新增纯 Web 提交、`worker-release.py` 报错 | 若使用旧 `worker-ops.py` 则是**工具历史局限**；新版使用祖先判定不会因此阻塞 | 改用 `worker-release.py` 与清单校验 |
+| 调用终端断开，但 `systemd-run` 单元仍在运行 | **已有正常特性**（独立单元持续执行） | 用 `--status` 与 `systemctl status <unit>` 查询结果，不要重复发起新单 |
+| 要求“双人审批 / approvalOwner” | **非规范限制**（无代码与规则依据） | 不添加该门槛；只检查客观技术前置与对应授权 |
+
+### 5. 需另行立项的已知边界外问题
+
+1. **宿主授权读竞态误判（`hosted_authority_file_changed`）**：[hostedDotAuthority.ts](packages/happy-cli/src/codex/hostedDotAuthority.ts#L101-L114) 二次哈希仍包含会随 output ACK 递增的 `authority.revision`，需单独对照 TestLoop `assistant-hosted-input.ts` / `assistant-mandate.ts` 做受控追踪与回归修复（本轮未修改授权语义）。
+2. **只读沙箱网络 `EPERM` 与验收分层**：[executionPolicy.ts](packages/happy-cli/src/codex/executionPolicy.ts#L49) 将 `read-only` 映射为无网络沙箱且 [runAgy.ts](packages/happy-cli/src/agyStream/runAgy.ts#L29) 拒绝 `HAPPY_TASK_RESTRICTION`，使线上浏览器（`9222`/`18194`/Tailnet）无法在纯 `read-only` 沙箱直接连通；需单独立项把“线上业务验收”与“无网代码审查”解耦，不靠临时放开全局权限或端口解决。
+
 ## Happy Web
 
 当前私网入口为 <https://desktop-8ut4p0p.taild92624.ts.net/happy/>，同源 Relay 基址为

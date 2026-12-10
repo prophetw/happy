@@ -142,5 +142,41 @@ class SwitchSafety(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError,'UNEXPECTED_WORKER_CONFIG_DELTA'):s.candidate_files()
     before['registration']['directorySelection']={'roots':['/fixture']};s.plan['expectedDirectorySelection']=before['registration']['directorySelection'];(pathlib.Path(root)/'before-worker.json').write_text(json.dumps(before))
     with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
+ def test_next_dropin_name_sorts_after_long_z_prefix_without_growing_and_bounds_length(self):
+  legacy=['/etc/systemd/system/happy-automation-worker.service.d/'+('z'*129)+'-twofix-099265003ce3.conf']
+  first=m.next_dropin_name(legacy,'stage-a-0b928a698')
+  self.assertTrue(first.startswith('~000001-stage-a-0b928a698'))
+  self.assertLessEqual(len(first.encode('utf-8')),m.MAX_DROPIN_NAME_BYTES)
+  self.assertGreater(first,pathlib.Path(legacy[0]).name)
+  second=m.next_dropin_name(legacy+[first],'stage-b-099265003ce3')
+  self.assertTrue(second.startswith('~000002-stage-b-099265003ce3'))
+  self.assertGreater(second,first)
+  self.assertLessEqual(len(second.encode('utf-8')),61)
+  same_len=m.next_dropin_name(legacy+[first,second],'stage-c-099265003ce3')
+  self.assertEqual(len(same_len),len(second))
+  with self.assertRaisesRegex(RuntimeError,'DROPIN_NAME_TOO_LONG'):
+   m.verify_dropin_precedence('~000003-'+('a'*180)+'.conf',legacy+[first,second])
+  with self.assertRaisesRegex(RuntimeError,'INVALID_DROPIN_NAME'):
+   m.verify_dropin_precedence('../bad.txt',[])
+  with self.assertRaisesRegex(RuntimeError,'DROPIN_ORDER_CONFLICT'):
+   m.verify_dropin_precedence('90-release.conf',legacy)
+ def test_verify_release_directory_rejects_state_paths_symlinks_and_traversal(self):
+  with tempfile.TemporaryDirectory() as root:
+   base=pathlib.Path(root)/'releases';base.mkdir()
+   valid=base/'pkg-a';valid.mkdir()
+   outside=pathlib.Path(root)/'state';outside.mkdir()
+   link=base/'linked';link.symlink_to(outside)
+   self.assertEqual(m.verify_release_directory(valid,allowed_root=base),valid)
+   for bad in [base,outside,outside/'pkg',link,base/'..'/'state'/'pkg','relative/pkg']:
+    with self.assertRaisesRegex(RuntimeError,'UNSAFE_RELEASE'):
+     m.verify_release_directory(bad,allowed_root=base)
+ def test_config_change_none_keeps_live_worker_config_untouched_on_run_and_recover(self):
+  import json
+  with tempfile.TemporaryDirectory() as root:
+   s=self.fixture(root);s.plan['configChange']='none'
+   for name in ['before-worker.json','candidate-worker.json']: (pathlib.Path(root)/name).write_text(json.dumps({'registration':{'projects':[]}}))
+   s.stop_attempted=True
+   with patch.object(s,'record'),patch.object(s,'stop'),patch.object(s,'config_metadata'),patch.object(s,'effective_entry'),patch.object(s,'capture_started'),patch.object(m,'sha',return_value='old'),patch.object(m,'atomic') as atomic,patch.object(m,'command'),patch.object(s,'ready'),patch.object(s,'changed_sessions',return_value=[]):
+    s.recover();atomic.assert_not_called()
 
 if __name__=='__main__':unittest.main()

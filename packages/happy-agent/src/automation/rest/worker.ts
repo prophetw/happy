@@ -762,7 +762,7 @@ export class ScopedWorker {
                 const delivery = w?.admission?.choice === 'deliver' && !w.closeoutHeld
                     ? '\n\n【本单交付】请在专属分支验收并只提交本单文件，核对暂存差异，把候选 SHA 与验收结果写入原卡。由项目 Owner 处理已授权的 PR，或在原仓实际检出的本地主干验收合入后从该主干普通推送。请把主干交付交给此 Owner 流程，禁止从任务 HEAD 或临时克隆直推远端主干。'
                     : w?.execution.mode==='worktree' && !w.execution.candidate
-                        ? '\n\n【主干交付】如果本单获授权提交并推送主干，须先在原仓实际检出的本地主干安全合入，再从该主干普通推送并回读。禁止从任务 HEAD 或临时克隆直推远端主干。主检出受阻时保留候选并报告。按原授权处理仅提交、仅推任务分支或 PR。'
+                        ? '\n\n【主干交付】如果本单获授权提交并推送主干，须先在原仓实际检出的本地主干安全合入，再从该主干普通推送并回读。禁止从任务 HEAD 或临时克隆直推远端主干。主检出受阻时保留候选并报告。按原授权处理仅提交、仅推任务分支或 PR。若本单仅部署已提交或封存制品、不向主干合入新代码，请直接使用指定封存制品或独立发布检出，无需操作或合入原仓本地主干。'
                         : '';
                 const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction + delivery + (w?.permanentReclaim ? workspaceReportInstruction : ''));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();

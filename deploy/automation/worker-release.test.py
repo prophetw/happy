@@ -1,0 +1,734 @@
+#!/usr/bin/python3
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+AUTOMATION_DIR = Path(__file__).resolve().parent
+SCRIPT = AUTOMATION_DIR / 'worker-release.py'
+SWITCH_SCRIPT = AUTOMATION_DIR / 'site-99-55' / 'worker-release-switch.py'
+NODE = '/home/dev/.local/share/pnpm/nodejs/22.22.0/bin/node'
+if not Path(NODE).exists():
+    NODE = shutil.which('node') or 'node'
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+wr = load_module('worker_release_tested', SCRIPT)
+sw = wr.m
+
+
+def sha_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha_file(path: Path) -> str:
+    return sha_bytes(path.read_bytes())
+
+
+def git(cwd, *args):
+    proc = subprocess.run(
+        ['/usr/bin/git', '-C', str(cwd), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def write_bundle_package(release_dir: Path, source_sha: str, compat_mode: str, remote_refs: str = '{"fork":"pinned"}\n'):
+    """Create a realistic Happy Worker + CLI package whose built dist exposes buildResumeLaunch."""
+    release_dir.mkdir(parents=True, exist_ok=True)
+    files_to_hash = {}
+
+    def put(rel: str, text: str):
+        p = release_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        files_to_hash[rel] = sha_file(p)
+        return p
+
+    put('packages/happy-cli/bin/happy.mjs', f'// happy cli {source_sha}\n')
+    put('packages/happy-cli/bin/happy-control-worker.mjs', f'// worker {source_sha}\n')
+    put('packages/happy-agent/dist/automation/rest/index.mjs', 'export class TaskQueue {}\n')
+
+    if compat_mode == 'b9':
+        # Missing --model, --effort, and stream-json --permission-mode bypassPermissions
+        bundle = """
+function buildResumeLaunch(session) {
+  const md = session.metadata || {};
+  if (md.agyAcpSessionId) {
+    return { cwd: md.path || '/', args: ['agy', '--resume', md.agyAcpSessionId, '--engine', 'acp', '--permission-mode', md.agyAcpPermissionMode] };
+  }
+  return { cwd: md.path || '/', args: ['agy', '--resume', md.agyConversationId] };
+}
+"""
+    elif compat_mode == 'compat':
+        bundle = """
+function buildResumeLaunch(session) {
+  const md = session.metadata || {};
+  const engine = md.agyAcpSessionId ? 'acp' : (md.agyEngine || (md.agyConversationId ? 'stream-json' : null));
+  const id = engine === 'acp' ? md.agyAcpSessionId : md.agyConversationId;
+  const args = ['agy', '--resume', id];
+  if (engine !== 'stream-json') args.push('--engine', engine);
+  if (engine === 'acp') {
+    args.push('--permission-mode', md.agyAcpPermissionMode);
+    if (md.currentThoughtLevelCode && md.thoughtLevels?.length !== 0) args.push('--effort', md.currentThoughtLevelCode);
+  } else if (engine === 'stream-json' && md.dangerouslySkipPermissions) {
+    args.push('--permission-mode', 'bypassPermissions');
+  }
+  if (md.currentModelCode && md.currentModelCode !== 'default') args.push('--model', md.currentModelCode);
+  return { cwd: md.path || '/', args };
+}
+"""
+    else:
+        raise ValueError(compat_mode)
+
+    put('packages/happy-cli/dist/cli-bundle.mjs', bundle)
+    pins = release_dir / 'remote-refs.json'
+    pins.write_text(remote_refs)
+    pins.chmod(0o600)
+    (release_dir / 'stack-release.json').write_text(json.dumps({'sourceSHA': source_sha}) + '\n')
+    manifest_obj = {'sourceSHA': source_sha, 'files': files_to_hash}
+    manifest_file = release_dir / 'manifest.json'
+    manifest_file.write_text(json.dumps(manifest_obj, indent=2) + '\n')
+    return sha_file(manifest_file)
+
+
+def setup_git_history(tmp: Path):
+    """Create bare fork remote + local checkout with commits: b9 -> compat -> target -> later_web_only."""
+    remote = tmp / 'fork.git'
+    subprocess.run(['/usr/bin/git', 'init', '--bare', str(remote)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    repo = tmp / 'repo'
+    subprocess.run(['/usr/bin/git', 'init', '-b', 'main', str(repo)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    git(repo, 'config', 'user.email', 'test@example.invalid')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'remote', 'add', 'fork', str(remote))
+
+    def commit_msg(name):
+        (repo / 'track.txt').write_text(name + '\n')
+        git(repo, 'add', 'track.txt')
+        git(repo, 'commit', '-m', name)
+        return git(repo, 'rev-parse', 'HEAD')
+
+    sha_b9 = commit_msg('b9')
+    sha_a = commit_msg('stage-a-compat')
+    sha_b = commit_msg('stage-b-target')
+    sha_web = commit_msg('web-only-ahead')
+    git(repo, 'push', 'fork', 'main')
+
+    git(repo, 'checkout', '-b', 'unmerged-topic', sha_b9)
+    sha_unmerged = commit_msg('off-main-branch')
+    git(repo, 'checkout', 'main')
+    return {
+        'repo': repo,
+        'remote_url': str(remote),
+        'b9': sha_b9,
+        'stage_a': sha_a,
+        'stage_b': sha_b,
+        'web_ahead': sha_web,
+        'unmerged': sha_unmerged,
+    }
+
+
+def write_sessions(profile: Path):
+    profile.mkdir(parents=True, exist_ok=True)
+    sessions = {
+        'sessions': {
+            's-acp': {
+                'metadata': {
+                    'path': '/home/dev/code/testLoop',
+                    'agyAcpSessionId': 'acp-1',
+                    'agyEngine': 'acp',
+                    'agyAcpPermissionMode': 'bypassPermissions',
+                    'currentModelCode': 'gemini-3-pro',
+                    'currentThoughtLevelCode': 'high',
+                }
+            },
+            's-stream': {
+                'metadata': {
+                    'path': '/home/dev/code/testLoop',
+                    'agyConversationId': 'conv-1',
+                    'agyEngine': 'stream-json',
+                    'dangerouslySkipPermissions': True,
+                    'currentModelCode': 'gemini-3-flash',
+                }
+            },
+        }
+    }
+    (profile / 'sessions.json').write_text(json.dumps(sessions) + '\n')
+    (profile / 'sessions.json.processes').mkdir(exist_ok=True)
+
+
+class WorkerReleaseHardeningTest(unittest.TestCase):
+    def _build_fixture(self, tmp: Path):
+        releases = tmp / 'releases'
+        releases.mkdir()
+        profile = tmp / 'profile'
+        write_sessions(profile)
+        (profile / 'access.key').write_text(json.dumps({'serverUrl': 'https://relay.example.invalid'}) + '\n')
+        g = setup_git_history(tmp)
+
+        pkg_b9 = releases / 'pkg-b9'
+        pkg_a = releases / 'pkg-stage-a'
+        pkg_b = releases / 'pkg-stage-b'
+        write_bundle_package(pkg_b9, g['b9'], 'b9')
+        man_a = write_bundle_package(pkg_a, g['stage_a'], 'compat')
+        man_b = write_bundle_package(pkg_b, g['stage_b'], 'compat')
+
+        dropin_dir = tmp / 'dropins'
+        dropin_dir.mkdir()
+        legacy_dropin = dropin_dir / (('z' * 129) + '-twofix-old.conf')
+        legacy_dropin.write_text('[Service]\nExecStart=\nExecStart=/node /old/worker --config /etc/worker.json\n')
+
+        machine_file = tmp / 'machine-id'
+        machine_file.write_text('5b58110d57254c4ea4afecc4d0662e2e\n')
+
+        bin_dir = tmp / 'bin'
+        bin_dir.mkdir()
+        global_cli = bin_dir / 'happy'
+        global_cli.symlink_to(pkg_b9 / wr.CLI)
+
+        config_file = tmp / 'worker.json'
+        config_file.write_text(json.dumps({
+            'role': 'worker',
+            'happyHomeDirectory': str(profile),
+            'relayURL': 'https://relay.example.invalid',
+            'registration': {
+                'id': 'w1',
+                'userID': 'u1',
+                'machineID': '5b58110d57254c4ea4afecc4d0662e2e',
+                'projects': [{'id': 'p1', 'directory': '/home/dev/code/testLoop'}],
+            },
+        }) + '\n')
+        config_file.chmod(0o600)
+
+        unit_frag = tmp / 'happy-automation-worker.service'
+        unit_frag.write_text('[Service]\nKillMode=process\nUser=dev\n')
+
+        lock_file = tmp / 'daemon.state.json.lock'
+        state_file = tmp / 'daemon.state.json'
+        maint_lock = tmp / 'maint.lock'
+        maint_lock.write_text('')
+        public_status = tmp / 'public' / 'worker-release-status.json'
+
+        queue_base = tmp / 'queues'
+        queue_dir = queue_base / sha_bytes(b'5b58110d57254c4ea4afecc4d0662e2e')
+        queue_dir.mkdir(parents=True)
+        (queue_dir / '.queue-lock').write_text('')
+        (queue_dir / 'ledger.json').write_text('{"seq":1}\n')
+
+        manifest = {
+            'schemaVersion': 1,
+            'requestId': 'req-twofix-hardening',
+            'machineID': '5b58110d57254c4ea4afecc4d0662e2e',
+            'allowedReleaseRoot': str(releases),
+            'publicStatusPath': str(public_status),
+            'locks': [{'path': str(maint_lock), 'expectedUid': os.geteuid()}],
+            'git': {
+                'repo': str(g['repo']),
+                'remote': 'fork',
+                'branch': 'main',
+                'expectedRemoteUrl': g['remote_url'],
+            },
+            'stages': [
+                {
+                    'stageId': 'stage-a',
+                    'unitBase': 'happy-automation-maintenance-stage-a',
+                    'role': 'establish-compat-baseline',
+                    'baseline': {
+                        'release': str(pkg_b9),
+                        'sourceSHA': g['b9'],
+                        'globalCliRelease': str(pkg_b9),
+                        'globalCliSourceSHA': g['b9'],
+                    },
+                    'target': {
+                        'release': str(pkg_a),
+                        'sourceSHA': g['stage_a'],
+                        'manifestSHA256': man_a,
+                    },
+                },
+                {
+                    'stageId': 'stage-b',
+                    'unitBase': 'happy-automation-maintenance-stage-b',
+                    'role': 'final-target',
+                    'baseline': {
+                        'release': str(pkg_a),
+                        'sourceSHA': g['stage_a'],
+                        'globalCliRelease': str(pkg_a),
+                        'globalCliSourceSHA': g['stage_a'],
+                    },
+                    'target': {
+                        'release': str(pkg_b),
+                        'sourceSHA': g['stage_b'],
+                        'manifestSHA256': man_b,
+                    },
+                },
+            ],
+        }
+        manifest_path = tmp / 'release-manifest.json'
+        manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+
+        env = {
+            'dev': tmp,
+            'profile': profile,
+            'globalCli': global_cli,
+            'nodeExecutable': NODE,
+            'dropinDir': dropin_dir,
+            'machineIdFile': machine_file,
+            'queueBaseDir': queue_base,
+            'locks': manifest['locks'],
+        }
+        return SimpleNamespace(
+            tmp=tmp, releases=releases, profile=profile, git=g,
+            pkg_b9=pkg_b9, pkg_a=pkg_a, pkg_b=pkg_b, man_a=man_a, man_b=man_b,
+            dropin_dir=dropin_dir, legacy_dropin=legacy_dropin, machine_file=machine_file,
+            global_cli=global_cli, config_file=config_file, unit_frag=unit_frag,
+            lock_file=lock_file, state_file=state_file, public_status=public_status,
+            queue_dir=queue_dir, manifest=manifest, manifest_path=manifest_path, env=env,
+        )
+
+    def test_python_isolated_mode_from_repo_and_standalone_install_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                res = wr.verify_manifest(
+                    f.manifest,
+                    machine_id='5b58110d57254c4ea4afecc4d0662e2e',
+                    probe_script=AUTOMATION_DIR / 'resume-compat-probe.mjs',
+                    node_executable=NODE,
+                    sessions_path=f.profile / 'sessions.json',
+                    processes_dir=f.profile / 'sessions.json.processes',
+                    existing_dropins=[str(f.legacy_dropin)],
+                )
+            self.assertEqual(res['verdict'], 'passed', res)
+            self.assertEqual(res['remoteTip'], f.git['web_ahead'])
+            self.assertTrue(res['stages'][0]['dropinPreview'].startswith('~000001-stage-a'))
+            self.assertTrue(res['stages'][1]['dropinPreview'].startswith('~000002-stage-b'))
+            self.assertEqual(res['stages'][0]['targetReplayProbe']['pass'], 2)
+            self.assertEqual(res['stages'][1]['baselineReplayProbe']['pass'], 2)
+
+            # Now test real subprocess `python3 -I -B` on installed standalone copy!
+            dest = Path(td) / 'installed-stage-b'
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                wr.install_stage(f.manifest_path, 'stage-b', dest, env=f.env)
+            proc = subprocess.run(
+                [sys.executable, '-I', '-B', str(dest / 'worker-release.py'), '--status', '--stage', 'stage-b'],
+                cwd='/tmp',
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            status_out = json.loads(proc.stdout)
+            self.assertEqual(status_out['stageId'], 'stage-b')
+            self.assertEqual(status_out['verdict'], 'installed')
+
+    def test_manifest_rejects_broken_stage_chain_unsafe_dirs_tampered_hashes_and_incompatible_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            probe = AUTOMATION_DIR / 'resume-compat-probe.mjs'
+
+            def run_verify(manifest_override):
+                with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                    return wr.verify_manifest(
+                        manifest_override,
+                        machine_id='5b58110d57254c4ea4afecc4d0662e2e',
+                        probe_script=probe,
+                        node_executable=NODE,
+                        sessions_path=f.profile / 'sessions.json',
+                        processes_dir=f.profile / 'sessions.json.processes',
+                        existing_dropins=[str(f.legacy_dropin)],
+                    )
+
+            # 1. Stage A/B discontinuity
+            bad_chain = json.loads(json.dumps(f.manifest))
+            bad_chain['stages'][1]['baseline']['release'] = str(f.pkg_b9)
+            bad_chain['stages'][1]['baseline']['sourceSHA'] = f.git['b9']
+            res_chain = run_verify(bad_chain)
+            self.assertEqual(res_chain['verdict'], 'blocked')
+            self.assertIn('STAGE_CHAIN_RELEASE_MISMATCH', res_chain['issues'])
+            self.assertIn('STAGE_CHAIN_SHA_MISMATCH', res_chain['issues'])
+            self.assertIn('BASELINE_ROLLBACK_INCOMPATIBLE:stage-b', res_chain['issues'])
+
+            # 2. Unsupported release directory (~/.local/state)
+            state_pkg = Path(td) / 'state-dir' / 'pkg-state'
+            man_state = write_bundle_package(state_pkg, f.git['stage_b'], 'compat')
+            bad_dir = json.loads(json.dumps(f.manifest))
+            bad_dir['stages'][1]['target']['release'] = str(state_pkg)
+            bad_dir['stages'][1]['target']['manifestSHA256'] = man_state
+            res_dir = run_verify(bad_dir)
+            self.assertEqual(res_dir['verdict'], 'blocked')
+            self.assertIn('UNSAFE_RELEASE', res_dir['issues'])
+
+            # 3. Direct skip of Stage A from b9 -> stage_b fails real AGY probe on baseline!
+            direct_skip = json.loads(json.dumps(f.manifest))
+            direct_skip['stages'] = [{
+                'stageId': 'direct-skip',
+                'unitBase': 'happy-automation-maintenance-direct-skip',
+                'role': 'direct',
+                'baseline': f.manifest['stages'][0]['baseline'],
+                'target': f.manifest['stages'][1]['target'],
+            }]
+            res_skip = run_verify(direct_skip)
+            self.assertEqual(res_skip['verdict'], 'blocked')
+            self.assertIn('BASELINE_ROLLBACK_INCOMPATIBLE:direct-skip', res_skip['issues'])
+
+            # 4. Off-main commit rejected while main-ahead commit accepted
+            pkg_off = f.releases / 'pkg-off'
+            man_off = write_bundle_package(pkg_off, f.git['unmerged'], 'compat')
+            bad_git = json.loads(json.dumps(f.manifest))
+            bad_git['stages'][1]['target'] = {'release': str(pkg_off), 'sourceSHA': f.git['unmerged'], 'manifestSHA256': man_off}
+            res_git = run_verify(bad_git)
+            self.assertEqual(res_git['verdict'], 'blocked')
+            self.assertIn('TARGET_NOT_REACHABLE_FROM_REMOTE_MAIN', res_git['issues'])
+
+            # 5. Tampered artifact file rejected
+            cli_file = f.pkg_b / wr.CLI
+            orig_bytes = cli_file.read_bytes()
+            cli_file.write_bytes(orig_bytes + b'// tampered\n')
+            res_tamper = run_verify(f.manifest)
+            self.assertEqual(res_tamper['verdict'], 'blocked')
+            self.assertIn('CANDIDATE_CHANGED', res_tamper['issues'])
+            cli_file.write_bytes(orig_bytes)
+
+    def test_end_to_end_two_stage_interruption_rollback_and_same_id_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            dest_a = Path(td) / 'maint-a'
+            dest_b = Path(td) / 'maint-b'
+
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                wr.install_stage(f.manifest_path, 'stage-a', dest_a, env=f.env)
+                wr.install_stage(f.manifest_path, 'stage-b', dest_b, env=f.env)
+
+            # Live worker simulator state
+            sim = {
+                'pid': 41001,
+                'startTicks': '100',
+                'invocationID': 'a' * 32,
+                'entry': str(f.pkg_b9 / wr.WORKER),
+                'sha': f.git['b9'],
+                'active': True,
+                'dropins': [str(f.legacy_dropin)],
+                'env': {},
+                'started_us': '0',
+            }
+
+            def fake_unit():
+                return {
+                    'MainPID': str(sim['pid']),
+                    'ExecMainPID': str(sim['pid']),
+                    'ActiveState': 'active' if sim['active'] else 'inactive',
+                    'SubState': 'running' if sim['active'] else 'dead',
+                    'KillMode': 'process',
+                    'User': 'dev',
+                    'InvocationID': sim['invocationID'],
+                    'ExecMainStartTimestampMonotonic': sim['started_us'],
+                    'DropInPaths': ' '.join(sorted(sim['dropins'])),
+                }
+
+            def fake_process(pid):
+                if not sim['active'] and pid == sim['pid']:
+                    return None
+                if pid == sim['pid']:
+                    return {
+                        'pid': sim['pid'],
+                        'startTicks': sim['startTicks'],
+                        'exe': NODE,
+                        'uid': os.geteuid(),
+                        'cgroup': '/worker.slice',
+                        'args': [NODE.encode(), sim['entry'].encode(), b'--config', str(f.config_file).encode()],
+                    }
+                if pid == os.getpid():
+                    return {'pid': os.getpid(), 'startTicks': '1', 'exe': sys.executable, 'uid': os.geteuid(), 'cgroup': '/maint.slice', 'args': []}
+                return None
+
+            def fake_metadata():
+                if not f.state_file.exists():
+                    return None
+                return json.loads(f.state_file.read_text())
+
+            def sync_state():
+                f.state_file.write_text(json.dumps({'pid': sim['pid'], 'httpPort': 49999}) + '\n')
+                f.lock_file.write_text(str(sim['pid']))
+
+            sync_state()
+
+            def fake_command(args, timeout=45):
+                cmd = list(args)
+                if cmd[:2] == ['systemctl', 'show']:
+                    if '--value' in cmd and 'FragmentPath' in cmd:
+                        return str(f.unit_frag)
+                    if '--value' in cmd and 'ExecStart' in cmd:
+                        return f'{{ path={NODE} ; argv[]={NODE} {sim["entry"]} --config {f.config_file} ; ignore_errors=no ; }}'
+                    if 'SendSIGKILL' in cmd:
+                        return 'SendSIGKILL=no\nExecStop=\nExecStopPost=\n'
+                    if 'ControlGroup' in cmd:
+                        return f'KillMode=process\nMainPID={os.getpid()}\nControlGroup=/maint.slice\n'
+                if cmd == ['systemctl', 'stop', sw.UNIT]:
+                    sim['active'] = False
+                    if f.state_file.exists():
+                        f.state_file.unlink()
+                    if f.lock_file.exists():
+                        f.lock_file.unlink()
+                    return ''
+                if cmd == ['systemctl', 'daemon-reload']:
+                    installed_dropins = sorted(str(p) for p in f.dropin_dir.glob('*.conf'))
+                    sim['dropins'] = installed_dropins
+                    top = Path(installed_dropins[-1]).read_text()
+                    for line in top.splitlines():
+                        if line.startswith('ExecStart=') and len(line) > len('ExecStart='):
+                            parts = line[len('ExecStart='):].split()
+                            sim['entry'] = parts[1]
+                        if line.startswith('Environment='):
+                            k, _, v = line[len('Environment='):].partition('=')
+                            sim['env'][k] = v
+                    return ''
+                if cmd == ['systemctl', 'start', sw.UNIT]:
+                    import time as _t
+                    sim['pid'] += 1
+                    sim['startTicks'] = str(int(sim['startTicks']) + 1)
+                    sim['invocationID'] = hex(int(sim['invocationID'], 16) + 1)[2:].rjust(32, '0')
+                    sim['started_us'] = str(int(_t.monotonic() * 1000000) + 100)
+                    sim['active'] = True
+                    sync_state()
+                    return ''
+                raise AssertionError(f'Unexpected command: {cmd}')
+
+            def fake_local(port, route):
+                if route == '/status':
+                    return {'connected': True, 'machineId': '5b58110d57254c4ea4afecc4d0662e2e'}
+                if route == '/list':
+                    return {'children': []}
+                raise AssertionError(route)
+
+            def fake_run_as_dev(cmd, stdin_bytes=None, timeout=40):
+                c = [str(x) for x in cmd]
+                if '--preflight' in c:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({'ok': True, 'data': {'relayURL': 'https://relay.example.invalid', 'userID': 'u1', 'machineID': '5b58110d57254c4ea4afecc4d0662e2e'}}).encode(),
+                        stderr=b'',
+                    )
+                if Path(c[1]).name == 'check-worker-queue.mjs':
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({'policy': wr.DEFAULT_POLICY, 'globalHolders': [], 'uncertain': [], 'counts': {}}).encode(),
+                        stderr=b'',
+                    )
+                if Path(c[1]).name == 'queue-check.mjs':
+                    action = c[2]
+                    if action == 'cold-baseline':
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True, 'taskBindings': [{'id': 't1'}], 'workspaceBindings': []}).encode(), stderr=b'')
+                    if action in ('handoff', 'compatibility', 'retention'):
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True}).encode(), stderr=b'')
+                raise AssertionError(f'Unexpected dev command: {c}')
+
+            def fake_worker_env(pid):
+                return dict(sim['env'])
+
+            def fake_ready(self_tx, entry, old_pid):
+                return {'pid': sim['pid'], 'startTicks': sim['startTicks'], 'entry': entry, 'invocationID': sim['invocationID']}
+
+            def fake_state_lstat():
+                return SimpleNamespace(st_mode=0o100600, st_uid=os.geteuid(), st_nlink=1)
+
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases), \
+                 patch.object(sw, 'CONFIG', f.config_file), \
+                 patch.object(sw, 'STATE', f.state_file), \
+                 patch.object(sw, 'LOCK', f.lock_file), \
+                 patch.object(sw, 'command', side_effect=fake_command), \
+                 patch.object(sw, 'process', side_effect=fake_process), \
+                 patch.object(sw, 'unit', side_effect=fake_unit), \
+                 patch.object(sw, 'metadata', side_effect=fake_metadata), \
+                 patch.object(sw, 'local', side_effect=fake_local), \
+                 patch.object(wr, 'worker_env', side_effect=fake_worker_env), \
+                 patch.object(wr.ReleaseTransaction, 'ready', fake_ready):
+
+                # Ensure worker.json lstat uid matches current user and drop-in lstat uid check passes in non-root fixture
+                orig_verify_base = sw.Switch.verify_base
+                orig_reconcile = sw.Switch.reconcile_dropin
+
+                def patched_verify_base(self_s):
+                    with patch.object(Path, 'lstat', autospec=True, side_effect=lambda p: os.lstat(p) if not str(p).endswith('.conf') else SimpleNamespace(st_mode=0o100600, st_uid=0, st_nlink=1)):
+                        return orig_verify_base(self_s)
+
+                def patched_reconcile(self_s):
+                    if not self_s.install_attempted:
+                        return
+                    if not os.path.lexists(str(self_s.dropin)):
+                        self_s.installed = False
+                        return
+                    st = os.lstat(self_s.dropin)
+                    fake_st = SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_nlink=1, st_dev=st.st_dev, st_ino=st.st_ino)
+                    with patch.object(Path, 'lstat', return_value=fake_st):
+                        return orig_reconcile(self_s)
+
+                with patch.object(sw.Switch, 'verify_base', patched_verify_base), \
+                     patch.object(sw.Switch, 'reconcile_dropin', patched_reconcile), \
+                     patch.object(sw, 'atomic', side_effect=lambda p, d, mode=0o600, uid=0, gid=0, identity=None: (
+                         Path(p).write_bytes(d),
+                         Path(p).chmod(mode),
+                         identity.update({'dev': os.stat(p).st_dev, 'ino': os.stat(p).st_ino}) if identity is not None else None,
+                     )):
+
+                    # --- Stage A: check & activate b9 -> stage_a ---
+                    ctl_a = wr.ReleaseController(dest_a, env=f.env, run_as_dev=fake_run_as_dev)
+                    chk_a = ctl_a.check('stage-a')
+                    self.assertEqual(chk_a['attempt'], 1)
+                    self.assertTrue(Path(chk_a['dropin']).name.startswith('~000001-stage-a'))
+                    launched = []
+                    ctl_a.launch('stage-a', runner=lambda cmd, check=True: launched.append(cmd))
+                    self.assertIn('--unit=happy-automation-maintenance-stage-a', launched[-1])
+                    res_a = ctl_a.activate('stage-a')
+                    self.assertEqual(res_a['verdict'], 'passed')
+                    self.assertEqual(f.global_cli.resolve(), (f.pkg_a / wr.CLI).resolve())
+                    self.assertEqual(sim['entry'], str(f.pkg_a / wr.WORKER))
+
+                    # --- Stage B attempt 1: interrupted by SIGTERM mid-switch -> auto-recovers to Stage A ---
+                    ctl_b = wr.ReleaseController(dest_b, env=f.env, run_as_dev=fake_run_as_dev)
+                    chk_b1 = ctl_b.check('stage-b')
+                    self.assertEqual(chk_b1['attempt'], 1)
+                    self.assertTrue(Path(chk_b1['dropin']).name.startswith('~000002-stage-b'))
+
+                    def sigterm_once(self_tx, entry, old_pid):
+                        if entry == str(f.pkg_b / wr.WORKER):
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        return {'pid': sim['pid'], 'startTicks': sim['startTicks'], 'entry': entry, 'invocationID': sim['invocationID']}
+
+                    with patch.object(wr.ReleaseTransaction, 'ready', sigterm_once):
+                        with self.assertRaisesRegex(RuntimeError, 'MAINTENANCE_INTERRUPTED'):
+                            ctl_b.activate('stage-b')
+
+                    # Stage B dropin was unlinked, Stage A dropin intact, worker restored to Stage A, public status updated!
+                    self.assertFalse(Path(chk_b1['dropin']).exists())
+                    self.assertTrue(Path(chk_a['dropin']).exists())
+                    self.assertEqual(sim['entry'], str(f.pkg_a / wr.WORKER))
+                    self.assertEqual(f.global_cli.resolve(), (f.pkg_a / wr.CLI).resolve())
+
+                    attempt1_status_path = dest_b / 'attempts' / 'attempt-1' / 'status.json'
+                    attempt1_status_bytes = attempt1_status_path.read_bytes()
+                    attempt1_status = json.loads(attempt1_status_bytes)
+                    self.assertEqual(attempt1_status['phase'], 'original-worker-restored')
+                    self.assertEqual(attempt1_status['rollback'], 'restored-current-state-preserved')
+                    self.assertEqual(attempt1_status['error'], 'MAINTENANCE_INTERRUPTED')
+
+                    # --- Same-ID retry on Stage B (attempt 2, unit -a2) preserving attempt 1 ---
+                    with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                        retry_info = wr.install_stage(f.manifest_path, 'stage-b', dest_b, retry=True, env=f.env)
+                    self.assertEqual(retry_info['nextAttempt'], 2)
+                    chk_b2 = ctl_b.check('stage-b')
+                    self.assertEqual(chk_b2['attempt'], 2)
+                    self.assertEqual(chk_b2['unit'], 'happy-automation-maintenance-stage-b-a2.service')
+                    ctl_b.launch('stage-b', runner=lambda cmd, check=True: launched.append(cmd))
+                    self.assertIn('--unit=happy-automation-maintenance-stage-b-a2', launched[-1])
+
+                    # Simulate post-rollback ledger mutation preserved across retry
+                    (f.queue_dir / 'ledger.json').write_text('{"seq":2}\n')
+                    res_b2 = ctl_b.activate('stage-b')
+                    self.assertEqual(res_b2['verdict'], 'passed')
+                    self.assertEqual(res_b2['latestAttempt'], 2)
+                    self.assertEqual(len(res_b2['attempts']), 2)
+                    # Attempt 1 original record MUST remain byte-for-byte untouched!
+                    self.assertEqual(attempt1_status_path.read_bytes(), attempt1_status_bytes)
+                    self.assertEqual(sim['entry'], str(f.pkg_b / wr.WORKER))
+                    self.assertEqual(f.global_cli.resolve(), (f.pkg_b / wr.CLI).resolve())
+                    # Retry must now fail closed because latest attempt is worker-verified
+                    with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                        with self.assertRaisesRegex(RuntimeError, 'PRIOR_ATTEMPT_NOT_RETRYABLE'):
+                            wr.install_stage(f.manifest_path, 'stage-b', dest_b, retry=True, env=f.env)
+
+                    # --- Explicit rollback after Stage B verified preserves new ledger and restores Stage A ---
+                    (f.queue_dir / 'ledger.json').write_text('{"seq":3}\n')
+                    rb_res = ctl_b.rollback('stage-b')
+                    self.assertEqual(rb_res['verdict'], 'rolled_back')
+                    self.assertFalse(Path(chk_b2['dropin']).exists())
+                    self.assertTrue(Path(chk_a['dropin']).exists())
+                    self.assertEqual(sim['entry'], str(f.pkg_a / wr.WORKER))
+                    self.assertEqual(f.global_cli.resolve(), (f.pkg_a / wr.CLI).resolve())
+                    self.assertEqual((f.queue_dir / 'ledger.json').read_text(), '{"seq":3}\n')
+
+                    # Verify incompatible rollback target on Stage A fails closed if attempted via rollback
+                    with self.assertRaisesRegex(RuntimeError, 'ACP_RECORDS_REQUIRE_COMPATIBLE_WORKER'):
+                        ctl_a.rollback('stage-a')
+
+                    # Verify sanitized public summary has no secrets/tokens
+                    pub = json.loads(f.public_status.read_text())
+                    self.assertEqual(pub['requestId'], 'req-twofix-hardening')
+                    self.assertEqual(len(pub['attempts']), 2)
+                    self.assertEqual(pub['attempts'][0]['verdict'], 'rolled_back')
+                    self.assertEqual(pub['attempts'][1]['verdict'], 'rolled_back')
+
+    def test_systemd_analyze_verify_real_dropin_precedence_and_rollback(self):
+        if not shutil.which('systemd-analyze'):
+            self.skipTest('systemd-analyze unavailable')
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            unit = p / 'happy-automation-worker.service'
+            unit.write_text('[Unit]\nDescription=test\n[Service]\nExecStart=/bin/false\n')
+            dd = p / 'happy-automation-worker.service.d'
+            dd.mkdir()
+            legacy = dd / (('z' * 129) + '-twofix-099265003ce3.conf')
+            legacy.write_text('[Service]\nExecStart=\nExecStart=/nonexistent/legacy\n')
+            d1_name = sw.next_dropin_name([str(legacy)], 'stage-a')
+            d1 = dd / d1_name
+            d1.write_text('[Service]\nExecStart=\nExecStart=/nonexistent/stage-a\n')
+            d2_name = sw.next_dropin_name([str(legacy), str(d1)], 'stage-b')
+            d2 = dd / d2_name
+            d2.write_text('[Service]\nExecStart=\nExecStart=/bin/true\n')
+
+            r1 = subprocess.run(['systemd-analyze', 'verify', str(unit)], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d2.unlink()
+            r2 = subprocess.run(['systemd-analyze', 'verify', str(unit)], capture_output=True, text=True)
+            self.assertIn('/nonexistent/stage-a', r2.stderr)
+
+    def test_retry_refuses_unconfirmed_or_in_progress_and_incompatible_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            dest = Path(td) / 'maint-guard'
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                wr.install_stage(f.manifest_path, 'stage-b', dest, env=f.env)
+            a1 = dest / 'attempts' / 'attempt-1'
+            a1.mkdir(parents=True)
+            for bad_phase in ('recovery-unconfirmed', 'installing-candidate'):
+                (a1 / 'status.json').write_text(json.dumps({'version': 1, 'phase': bad_phase, 'rollback': 'not-needed'}) + '\n')
+                with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                    with self.assertRaisesRegex(RuntimeError, 'PRIOR_ATTEMPT_NOT_RETRYABLE'):
+                        wr.install_stage(f.manifest_path, 'stage-b', dest, retry=True, env=f.env)
+
+            # Target incompatible with AGY records must also block manifest verification
+            pkg_bad_target = f.releases / 'pkg-bad-target'
+            man_bad = write_bundle_package(pkg_bad_target, f.git['stage_b'], 'b9')
+            bad_manifest = json.loads(json.dumps(f.manifest))
+            bad_manifest['stages'][1]['target'] = {'release': str(pkg_bad_target), 'sourceSHA': f.git['stage_b'], 'manifestSHA256': man_bad}
+            with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
+                res = wr.verify_manifest(
+                    bad_manifest,
+                    machine_id='5b58110d57254c4ea4afecc4d0662e2e',
+                    probe_script=AUTOMATION_DIR / 'resume-compat-probe.mjs',
+                    node_executable=NODE,
+                    sessions_path=f.profile / 'sessions.json',
+                    processes_dir=f.profile / 'sessions.json.processes',
+                )
+            self.assertEqual(res['verdict'], 'blocked')
+            self.assertIn('TARGET_REPLAY_INCOMPATIBLE:stage-b', res['issues'])
+
+
+if __name__ == '__main__':
+    unittest.main()

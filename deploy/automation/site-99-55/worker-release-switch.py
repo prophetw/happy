@@ -18,6 +18,10 @@ UNIT = 'happy-automation-worker.service'
 STATE = pathlib.Path('/home/dev/.happy/daemon.state.json')
 LOCK = pathlib.Path('/home/dev/.happy/daemon.state.json.lock')
 CONFIG = pathlib.Path('/etc/happy-control/worker.json')
+ALLOWED_RELEASE_ROOT = pathlib.Path('/home/dev/.local/share/happy-automation/releases')
+MAX_DROPIN_NAME_BYTES = 180
+DROPIN_NAME_RE = re.compile(r'^[~A-Za-z0-9][~A-Za-z0-9._-]*\.conf$')
+DROPIN_SEQ_RE = re.compile(r'^~(\d{6})-[a-z0-9][a-z0-9._-]*\.conf$')
 
 
 def dynamic_model_policy(previous):
@@ -50,11 +54,60 @@ def command(args, timeout=45):
 def sha(path): return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
-def verify_dropin_precedence(candidate, previous):
-    """Later drop-in filenames win, independently of their creation time."""
-    name = pathlib.Path(candidate).name
-    if any(pathlib.Path(path).name >= name for path in previous):
+def verify_dropin_precedence(candidate, previous, max_name_bytes=MAX_DROPIN_NAME_BYTES):
+    """Later drop-in filenames win, independently of their creation time, within bounded length."""
+    path = pathlib.Path(candidate)
+    if not path.parts:
+        raise RuntimeError('INVALID_DROPIN_NAME')
+    name = path.name
+    if not name or not DROPIN_NAME_RE.fullmatch(name):
+        raise RuntimeError('INVALID_DROPIN_NAME')
+    if len(name.encode('utf-8')) > max_name_bytes:
+        raise RuntimeError('DROPIN_NAME_TOO_LONG')
+    if any(pathlib.Path(item).name >= name for item in previous):
         raise RuntimeError('DROPIN_ORDER_CONFLICT')
+
+
+def next_dropin_name(previous, label, max_name_bytes=MAX_DROPIN_NAME_BYTES):
+    """Generate a compact monotonic drop-in filename sorting strictly after existing drop-ins."""
+    slug = re.sub(r'[^a-z0-9]+', '-', str(label).lower()).strip('-')[:48] or 'release'
+    max_seq = 0
+    for item in previous:
+        match = DROPIN_SEQ_RE.match(pathlib.Path(item).name)
+        if match:
+            max_seq = max(max_seq, int(match.group(1)))
+    candidate = f'~{max_seq + 1:06d}-{slug}.conf'
+    verify_dropin_precedence(candidate, previous, max_name_bytes=max_name_bytes)
+    return candidate
+
+
+def verify_release_directory(release_path, allowed_root=None):
+    """Require a canonical non-symlink subdirectory under the supported release root."""
+    base = pathlib.Path(allowed_root) if allowed_root is not None else ALLOWED_RELEASE_ROOT
+    raw = str(release_path)
+    root = pathlib.Path(raw)
+    if not raw or not root.is_absolute() or '..' in root.parts or root.is_symlink():
+        raise RuntimeError('UNSAFE_RELEASE')
+    resolved_base = base.resolve()
+    resolved_root = root.resolve()
+    if str(root) != str(resolved_root) or resolved_root == resolved_base or not resolved_root.is_relative_to(resolved_base):
+        raise RuntimeError('UNSAFE_RELEASE')
+    return root
+
+
+def snapshot_inventory(source, queue):
+    """Hash files in source recursively, skipping live worktree/temp dirs on the active queue."""
+    if not source.is_dir():
+        return {'': sha(source.resolve())}
+    result = {}
+    for base, directories, files in os.walk(source, followlinks=False):
+        if source == queue:
+            directories[:] = [name for name in directories if name not in ['worktrees', 'temporary', 'workspace-locks']]
+        for name in files:
+            path = pathlib.Path(base) / name
+            if path.is_file():
+                result[str(path.relative_to(source))] = sha(path)
+    return result
 
 
 def atomic(path, data, mode=0o600, uid=0, gid=0, identity=None):
@@ -109,10 +162,19 @@ class Switch:
         self.report = {'version': 1, 'phase': 'initial', 'success': False, 'rollback': 'not-needed', 'accountOrGrantCreated': False}
         self.stop_attempted = False; self.installed = False; self.install_attempted = False; self.dropin_identity = {}; self.baseline = []
         self.owner = {'pid': plan['oldPID'], 'startTicks': plan['oldStartTicks'], 'entry': plan['oldEntry'], 'invocationID': plan['oldInvocationID']}
+        self.status_sink = None
 
     def record(self, phase, **values):
         self.report.update(values); self.report['phase'] = phase
         atomic(self.root / 'status.json', (json.dumps(self.report, indent=2) + '\n').encode())
+        if self.status_sink is not None:
+            self.status_sink(dict(self.report))
+
+    def cold_snapshot(self, name):
+        pass
+
+    def queue_rollback_guard(self):
+        pass
 
     def verify_base(self):
         if sha(self.plan['unitFragment']) != self.plan['unitSHA256']: raise RuntimeError('UNIT_CHANGED')
@@ -135,15 +197,24 @@ class Switch:
             raise RuntimeError('EFFECTIVE_WORKER_ENTRY_MISMATCH')
 
     def candidate_files(self):
-        root = pathlib.Path(self.plan['release'])
-        if root.is_symlink() or not str(root).startswith('/home/dev/.local/share/happy-automation/releases/'): raise RuntimeError('UNSAFE_RELEASE')
+        root = verify_release_directory(self.plan['release'])
+        resolved_root = root.resolve()
         for relative, digest in self.plan['fileHashes'].items():
-            path = root / relative
-            if not str(path.resolve()).startswith(str(root.resolve()) + '/') or sha(path) != digest: raise RuntimeError('CANDIDATE_CHANGED')
+            rel = pathlib.Path(relative)
+            if not relative or rel.is_absolute() or '..' in rel.parts:
+                raise RuntimeError('CANDIDATE_CHANGED')
+            path = root / rel
+            if path.is_symlink():
+                raise RuntimeError('CANDIDATE_CHANGED')
+            resolved = path.resolve()
+            if resolved == resolved_root or not resolved.is_relative_to(resolved_root) or not resolved.is_file() or sha(resolved) != digest:
+                raise RuntimeError('CANDIDATE_CHANGED')
         if sha(self.root / 'candidate-worker.json') != self.plan['candidateConfigSHA256'] or sha(self.root / 'before-worker.json') != self.plan['oldConfigSHA256']: raise RuntimeError('CONFIG_CANDIDATE_CHANGED')
         if sha(self.root / 'candidate-release.conf') != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_CANDIDATE_CHANGED')
         before = json.loads((self.root / 'before-worker.json').read_text()); after = json.loads((self.root / 'candidate-worker.json').read_text())
-        if self.plan.get('configChange') == 'directory-selection':
+        if self.plan.get('configChange') == 'none':
+            pass
+        elif self.plan.get('configChange') == 'directory-selection':
             if self.plan.get('authorizedDirectoryRoots') != ['/home/dev/code'] or 'directorySelection' in before['registration'] or self.plan.get('expectedDirectorySelection') is not None: raise RuntimeError('UNAPPROVED_DIRECTORY_POLICY')
             before['registration']['directorySelection'] = {'roots': self.plan['authorizedDirectoryRoots']}
         elif self.plan.get('configChange') == 'dynamic-model-catalog':
@@ -203,6 +274,7 @@ class Switch:
         command(['systemctl', 'stop', UNIT], timeout=45)
         if pid and process(pid): raise RuntimeError('WORKER_DID_NOT_EXIT')
         if os.path.lexists(str(STATE)) or os.path.lexists(str(LOCK)): raise RuntimeError('OWNER_METADATA_NOT_RELEASED')
+        self.cold_snapshot('after-stop-' + str(pid))
 
     def ready(self, entry, old_pid):
         end = time.monotonic() + 55
@@ -248,7 +320,10 @@ class Switch:
         self.record('stopping-old-worker', protectedSessionCount=len(self.baseline)); self.stop_attempted = True
         self.stop(self.plan['oldEntry']); self.record('installing-candidate')
         # Existing account credentials and signer providers are untouched; only the reviewed public registration delta changes.
-        atomic(CONFIG, (self.root / 'candidate-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
+        self.config_metadata()
+        if sha(CONFIG) != self.plan['oldConfigSHA256']: raise RuntimeError('LIVE_CONFIG_CHANGED')
+        if self.plan.get('configChange') != 'none':
+            atomic(CONFIG, (self.root / 'candidate-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
         self.dropin.parent.mkdir(mode=0o755, exist_ok=True); self.install_attempted = True
         atomic(self.dropin, (self.root / 'candidate-release.conf').read_bytes(), identity=self.dropin_identity); self.reconcile_dropin()
         command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['newEntry']); self.record('starting-new-worker'); started_us = int(time.monotonic() * 1000000);
@@ -261,6 +336,8 @@ class Switch:
     def recover(self):
         if not self.stop_attempted:
             self.record('preflight-failed', rollback='not-needed'); return
+        if self.installed:
+            self.queue_rollback_guard()
         self.record('recovering-original-worker', rollback='pending'); self.reconcile_dropin()
         self.stop(self.plan['newEntry'] if self.installed else self.plan['oldEntry'])
         if self.installed:
@@ -269,7 +346,9 @@ class Switch:
         # No credential or journal restore. Only this transaction's public registration delta is withdrawn.
         self.config_metadata()
         if sha(CONFIG) not in [self.plan['oldConfigSHA256'], self.plan['candidateConfigSHA256']]: raise RuntimeError('WORKER_CONFIG_OWNERSHIP_CHANGED')
-        atomic(CONFIG, (self.root / 'before-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID']); command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['oldEntry']); started_us = int(time.monotonic() * 1000000);
+        if self.plan.get('configChange') != 'none':
+            atomic(CONFIG, (self.root / 'before-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
+        command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['oldEntry']); started_us = int(time.monotonic() * 1000000);
         try: command(['systemctl', 'start', UNIT])
         finally: self.capture_started(self.plan['oldEntry'], started_us)
         restored = self.ready(self.plan['oldEntry'], self.plan['oldPID']); changed = self.changed_sessions()
