@@ -3,6 +3,7 @@ import type { Settings } from './settings';
 import type { MessageMeta } from './typesMessageMeta';
 import { resolveSessionState } from './sessionState';
 import { getAgentDefaultOverride, resolveAgentDefaultConfig, retirePermissionMode } from './agentDefaults';
+import { readTestloopDotsMetadata } from './testloopDots';
 import { permissionModeSupportedByCli } from '@/components/modelModeOptions';
 import type { PermissionModeKey } from '@/components/PermissionModeSelector';
 import {
@@ -112,6 +113,13 @@ export function resolveMessageModeMeta(
 
     const flavor = session.metadata?.flavor;
     const execution = options?.dotExecution || session.metadata?.automationTask || session.metadata?.happyTask || session.metadata?.happyTaskRestriction || flavor === 'codebuddy';
+    // A Dot message carries the permission the host authenticates for the
+    // dispatch. Only a real per-session pick may travel there: an ordinary
+    // agent default is not a Dot dispatch choice and would shadow the saved
+    // CodeBuddy dispatch default (the Worker applies it when no permission is
+    // sent). Legacy clients keep sending their value, so the host still fails
+    // closed for data it cannot classify.
+    const dotSession = options?.dotExecution === true || readTestloopDotsMetadata(session.metadata)?.kind === 'dot';
     const agentOverrides = getAgentDefaultOverride(settings?.agentDefaultOverrides, flavor);
     const meta: MessageModeMeta = {};
     // The happy-cli version running this session. A mode key saved before the
@@ -134,7 +142,10 @@ export function resolveMessageModeMeta(
                 || session.metadata?.agyAcpSessionId || session.metadata?.agyConversationId);
         // An established AGY process owns its launch permissions. Sending the
         // account default here could restart ACP or make stream-json reject the input.
-        const mode = session.permissionMode ?? (nativeAgySession ? undefined : defaults.permissionMode);
+        // A Dot session likewise only carries an explicit session pick; its
+        // ordinary agent default must not become the child dispatch's
+        // authenticated permission.
+        const mode = session.permissionMode ?? (nativeAgySession || dotSession ? undefined : defaults.permissionMode);
         if (mode !== undefined) meta.permissionMode = supported(retirePermissionMode(mode));
 
         if (flavor === 'agy') {
@@ -181,7 +192,10 @@ export function resolveMessageModeMeta(
         // A session picked before a mode was retired still carries the old key,
         // and the CLI rejects the whole message envelope on an unknown one.
         meta.permissionMode = supported(retirePermissionMode(session.permissionMode, flavor));
-    } else if (agentOverrides.permissionMode !== undefined) {
+    } else if (!dotSession && agentOverrides.permissionMode !== undefined) {
+        // Ordinary sessions still seed their first move from the agent default.
+        // Dot messages omit it: the dispatch default belongs to the Worker and
+        // an inherited agent default must not bind the child task.
         meta.permissionMode = supported(agentOverrides.permissionMode);
     }
 

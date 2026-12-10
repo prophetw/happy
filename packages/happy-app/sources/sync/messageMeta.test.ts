@@ -308,6 +308,108 @@ describe('resolveMessageModeMeta', () => {
         });
     });
 
+    const dotMetadata = (flavor: string) => ({
+        flavor,
+        testloopDots: {
+            schemaVersion: 1,
+            kind: 'dot',
+            workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace-session',
+            dotId: '22222222-2222-4222-8222-222222222222',
+        },
+    });
+
+    it('does not turn an ordinary agent default into a Dot message permission', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: dotMetadata('claude'),
+        } as any, {
+            agentDefaultOverrides: { claude: { permissionMode: 'bypassPermissions' } },
+        } as any);
+
+        expect(meta.permissionMode).toBeUndefined();
+    });
+
+    it('keeps an explicit persistent Dot session pick', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: 'bypassPermissions',
+            modelMode: null,
+            effortLevel: null,
+            metadata: dotMetadata('claude'),
+        } as any, {
+            agentDefaultOverrides: { claude: { permissionMode: 'acceptEdits' } },
+        } as any);
+
+        expect(meta.permissionMode).toBe('bypassPermissions');
+    });
+
+    it('treats a dotExecution session as a Dot message even before its metadata arrives', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: { flavor: 'claude' },
+        } as any, {
+            agentDefaultOverrides: { claude: { permissionMode: 'bypassPermissions' } },
+        } as any, { dotExecution: true });
+
+        expect(meta.permissionMode).toBeUndefined();
+    });
+
+    it('does not send the Codex agent default on a Dot message', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: dotMetadata('codex'),
+        } as any, {
+            agentDefaultOverrides: { codex: { permissionMode: 'yolo' } },
+        } as any);
+
+        expect(meta.permissionMode).toBeUndefined();
+    });
+
+    it('keeps an explicit Codex mode on a Dot message', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: 'yolo',
+            modelMode: null,
+            effortLevel: null,
+            metadata: dotMetadata('codex'),
+        } as any, {
+            agentDefaultOverrides: { codex: { permissionMode: 'auto' } },
+        } as any);
+
+        expect(meta.permissionMode).toBe('yolo');
+    });
+
+    it('does not send the Agy agent default on a Dot message', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: dotMetadata('agy'),
+        } as any, {
+            agentDefaultOverrides: { agy: { permissionMode: 'bypassPermissions' } },
+        } as any);
+
+        expect(meta.permissionMode).toBeUndefined();
+    });
+
+    it('still sends the ordinary agent default outside Dot sessions', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: null,
+            modelMode: null,
+            effortLevel: null,
+            metadata: { flavor: 'claude' },
+        } as any, {
+            agentDefaultOverrides: { claude: { permissionMode: 'bypassPermissions' } },
+        } as any);
+
+        expect(meta.permissionMode).toBe('bypassPermissions');
+    });
+
     it('sends settings-level overrides for a new session with no override', () => {
         const meta = resolveMessageModeMeta({
             permissionMode: null,

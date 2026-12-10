@@ -89,6 +89,8 @@ daemon 使用自身账号 token 读取该记录（10 秒 TTL，读取失败保�
 - `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、档位或权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务继续使用创建时冻结的 `resolvedOptions`，之后修改策略不影响 send/resume。
 - 该策略只影响自动化派发，不改变普通手动会话的模型/权限目录、worker/grant 白名单或任何授权判断；每个 daemon 只读取自己账号的记录，连接不能读取其他账号的策略。新版策略需要升级实际运行 worker 的 daemon 才能生效。
 
+Dot 宿主把用户消息里的 `meta.permissionMode` 当作本次派活已认证的权限。Happy Web/iOS 的消息构造因此只在 Dot 会话存在**显式会话选择**时写入该字段；普通 session 的 agent 默认不再作为 Dot 消息权限发送，避免它遮蔽已保存且受授权的派发默认。显式选择（包括用户在 Dot 会话里持续生效的选择）仍优先；没有显式值时由 Worker 解析默认。旧客户端继续按原行为发送其会话/agent 默认，宿主无法判定来源时保持保守绑定，并返回带 `requestedMode`、`messageMode` 和可执行恢复说明的 `message_mode_mismatch`；用户可在 Dot 会话中重新选择权限后由下一次用户轮次派发。冲突的显式请求仍在登记前拒绝，不派发、不自动重试；Full Access 只有同时获 Workers/grant 授权且被显式选择时才可用。
+
 对于已被 Worker 领取但尚未到达 daemon 的 create，支持 `withdraw-create` 的执行端在原回执位置持久登记已撤回的尝试。记录绑定授权作用域内的原 requestID、命令摘要、启动参数和前序尝试编号。领取与撤回在同一 daemon 的同步回执写入区间完成。已开始启动时返回原回执，迟到的旧 create 会被拒绝。网关核对签名 Worker 回传的证明并复核授权，后续可用原 ID 和相同内容重新派发。对端缺少这项证明时保持查询原回执。服务令牌的最后使用时间单独存储，旧 Control 可以读取凭据原记录。
 
 ## 独立助手连接协议
