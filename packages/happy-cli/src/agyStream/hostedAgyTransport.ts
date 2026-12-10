@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -115,6 +115,13 @@ export async function openHostedAgyTransport(options: Options): Promise<{
 }> {
     if (!isAbsolute(options.executable) || !isAbsolute(options.agyHome) || !options.instructions.trim()) throw Error('hosted_agy_profile_invalid');
     const servers = HostedTaskGateway.shape.servers.parse(options.servers);
+    // AGY 1.5.27 rejects mcp_<server>_<tool> names longer than 64 characters.
+    // Stable aliases keep UUID-based Hosted gateway names out of that limit across session/load.
+    const gateways = new Map(Object.entries(servers).map(([sourceName, config]) => {
+        const alias = 'g' + createHash('sha256').update(sourceName).digest('hex').slice(0, 12);
+        return [alias, { sourceName, config }] as const;
+    }));
+    if (gateways.size !== Object.keys(servers).length) throw Error('hosted_agy_gateway_name_conflict');
     const profile = join(options.agyHome, 'hosted-profile');
     await mkdir(profile, { recursive: true, mode: 0o700 });
     if (await realpath(profile) !== profile) throw Error('hosted_agy_profile_invalid');
@@ -125,18 +132,23 @@ export async function openHostedAgyTransport(options: Options): Promise<{
 
     let closed = false;
     const current = (name: string) => {
-        try { return !closed && Object.hasOwn(servers, name) && isDeepStrictEqual(options.currentServers()[name], servers[name]); }
+        try {
+            const binding = gateways.get(name);
+            if (closed || !binding) return false;
+            const currentServers = options.currentServers();
+            return Object.hasOwn(currentServers, binding.sourceName) && isDeepStrictEqual(currentServers[binding.sourceName], binding.config);
+        }
         catch { return false; }
     };
     const catalogs = new Map<string, Set<string>>();
     const approvals = new AgyApprovals(call => current(call.ServerName) && catalogs.get(call.ServerName)?.has(call.ToolName) === true);
-    const tokens = new Map(Object.keys(servers).map(name => [name, randomBytes(32).toString('base64url')]));
+    const tokens = new Map([...gateways.keys()].map(name => [name, randomBytes(32).toString('base64url')]));
     const clients = new Map<string, { client: Client; ready: Promise<void> }>();
     async function clientFor(name: string) {
         let existing = clients.get(name);
         if (!existing) {
             const client = new Client({ name: 'happy-hosted-agy', version: '1' }, { capabilities: {} });
-            const { command, args } = servers[name];
+            const { command, args } = gateways.get(name)!.config;
             const ready = client.connect(new StdioClientTransport({ command, args, stderr: 'ignore' }));
             existing = { client, ready };
             clients.set(name, existing);
@@ -166,7 +178,7 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
             const client = await clientFor(name);
             if (!approvals.consume({ ServerName: name, ToolName: params.name, Arguments: params.arguments ?? {} })) throw Error('hosted_agy_tool_not_approved');
-            return client.callTool(params, undefined, { timeout: servers[name].tool_timeout_sec * 1000 });
+            return client.callTool(params, undefined, { timeout: gateways.get(name)!.config.tool_timeout_sec * 1000 });
         });
         try {
             await server.connect(transport);

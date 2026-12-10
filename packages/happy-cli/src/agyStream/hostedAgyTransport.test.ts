@@ -30,13 +30,16 @@ for await(const text of createInterface({input:process.stdin})) {
 }`);
     const descriptor = { command: process.execPath, args: [gateway, calls],
         startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' };
-    const servers = { happy_test: descriptor };
+    const sourceName = 'happy_mcp-139600ec-9661-4adc-9b81-3f074bba36b1';
+    const servers = { [sourceName]: descriptor };
     let current: Record<string, unknown> = servers;
     const peer = await openHostedAgyTransport({ executable, agyHome: join(root, 'profile'),
         instructions: 'Fixture duty', servers, currentServers: () => current });
     try {
         const http = peer.mcpServers[0];
         if (!('url' in http)) throw Error('HTTP MCP endpoint missing');
+        expect(('mcp_' + sourceName + '_happy_create_task').length).toBeGreaterThan(64);
+        expect('mcp_' + http.name + '_happy_create_task').toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
         const exchange = async (method: string, params: unknown, authenticated = true) => {
             const res = await fetch(http.url, { method: 'POST', headers: { 'content-type': 'application/json',
                 accept: 'application/json, text/event-stream', authorization: authenticated ? http.headers[0].value : 'Bearer unrelated' },
@@ -47,7 +50,7 @@ for await(const text of createInterface({input:process.stdin})) {
         expect((await exchange('tools/list', {})).body).toMatchObject({ result: { tools: [{ name: 'read' }] } });
         const invoke = () => exchange('tools/call', { name: 'read', arguments: {} });
         const reader = peer.stream.readable.getReader(), writer = peer.stream.writable.getWriter();
-        const args = { ServerName: 'happy_test', ToolName: 'read', Arguments: {} };
+        const args = { ServerName: http.name, ToolName: 'read', Arguments: {} };
         const native = { name: 'call_mcp_tool', kind: 'execute', args, rawInput: args };
         const ask = async (tool: object, observed?: object) => {
             await writer.write({ jsonrpc: '2.0', id: 11, method: 'session/prompt',
@@ -67,6 +70,8 @@ for await(const text of createInterface({input:process.stdin})) {
         expect((await invoke()).body).toMatchObject({ result: { content: [{ text: 'fixture receipt' }] } });
         expect((await invoke()).body).toHaveProperty('error');
         expect(await ask(native, native)).toBe('yes');
+        current = { [sourceName]: { ...descriptor, args: [gateway, 'different-target'] } };
+        expect((await invoke()).status).toBe(403);
         current = {};
         expect((await invoke()).status).toBe(403);
         expect(await ask(native, native)).toBe('no');
