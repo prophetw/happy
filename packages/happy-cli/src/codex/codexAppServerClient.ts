@@ -323,14 +323,27 @@ export class CodexAppServerClient {
         return typeof status === 'string' && status.length > 0 ? status : null;
     }
 
-    private isSessionThreadNotification(params: any): boolean {
-        const threadId = stringOrNull(params?.threadId)
+    private notificationThreadId(params: any): string | null {
+        return stringOrNull(params?.threadId)
             ?? stringOrNull(params?.thread_id)
             ?? stringOrNull(params?.conversationId)
             ?? stringOrNull(params?.msg?.thread_id)
             ?? stringOrNull(params?.msg?.threadId);
+    }
+
+    private isSessionThreadNotification(params: any): boolean {
+        const threadId = this.notificationThreadId(params);
         // Older notifications omit thread identity; retain their existing behavior.
         return !threadId || !this._threadId || threadId === this._threadId;
+    }
+
+    private emitThreadEvent(params: any, event: EventMsg): void {
+        const threadId = this.notificationThreadId(params);
+        this.eventHandler?.(threadId && this._threadId && threadId !== this._threadId ? {
+            ...event,
+            agent_thread_id: stringOrNull(event.agent_thread_id) ?? stringOrNull(event.agentThreadId) ?? threadId,
+            turn_id: stringOrNull(event.turn_id) ?? stringOrNull(event.turnId) ?? this.extractTurnId(params),
+        } : event);
     }
 
     private isCurrentTurn(turnId: string | null): boolean {
@@ -495,13 +508,14 @@ export class CodexAppServerClient {
         if (!item || typeof item !== 'object') {
             return method.startsWith('item/');
         }
+        const emitItemEvent = (event: EventMsg) => this.emitThreadEvent(params, event);
 
         if (method === 'item/started' && item.type === 'commandExecution') {
             const itemId = typeof item.id === 'string' ? item.id : '';
             // Scoped the same way as the approval request for this item, so
             // the app can attach the permission card to the tool call.
             const callId = itemId ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId) : '';
-            this.eventHandler?.({
+            emitItemEvent({
                 type: 'exec_command_begin',
                 call_id: callId,
                 callId,
@@ -515,7 +529,7 @@ export class CodexAppServerClient {
         if (method === 'item/completed' && item.type === 'commandExecution') {
             const itemId = typeof item.id === 'string' ? item.id : '';
             const callId = itemId ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId) : '';
-            this.eventHandler?.({
+            emitItemEvent({
                 type: 'exec_command_end',
                 call_id: callId,
                 callId,
@@ -540,7 +554,7 @@ export class CodexAppServerClient {
             }
 
             if (method === 'item/started') {
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'patch_apply_begin',
                     call_id: itemKey,
                     callId: itemKey,
@@ -550,7 +564,7 @@ export class CodexAppServerClient {
             }
 
             if (method === 'item/completed') {
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'patch_apply_end',
                     call_id: itemKey,
                     callId: itemKey,
@@ -584,7 +598,7 @@ export class CodexAppServerClient {
             };
 
             if (method === 'item/started') {
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'collab_agent_begin',
                     ...payload,
                 });
@@ -592,7 +606,7 @@ export class CodexAppServerClient {
             }
 
             if (method === 'item/completed') {
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'collab_agent_end',
                     ...payload,
                 });
@@ -621,7 +635,7 @@ export class CodexAppServerClient {
                     signatures.add(signature);
                     this.rawSubagentActivitySignaturesByItemId.set(itemKey, signatures);
                 }
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'subagent_activity',
                     item_id: item.id,
                     kind: item.kind,
@@ -637,7 +651,7 @@ export class CodexAppServerClient {
         if (method === 'item/completed' && item.type === 'agentMessage') {
             const text = typeof item.text === 'string' ? item.text : '';
             if (text.length > 0) {
-                this.eventHandler?.({
+                emitItemEvent({
                     type: 'agent_message',
                     message: text,
                     item_id: item.id,
@@ -662,7 +676,7 @@ export class CodexAppServerClient {
                 : '';
             // Legacy MCP event names keep the structured result intact for the
             // session mapper, and token speed recognizes their begin/end pair.
-            this.eventHandler?.({
+            emitItemEvent({
                 type: method === 'item/started' ? 'mcp_tool_call_begin' : 'mcp_tool_call_end',
                 call_id: callId,
                 callId,
@@ -683,12 +697,12 @@ export class CodexAppServerClient {
             if (['dynamicToolCall', 'webSearch', 'imageGeneration',
                 'imageView', 'sleep', 'contextCompaction'].includes(item.type)) {
                 const itemId = typeof item.id === 'string' ? item.id : '';
-                this.eventHandler?.({
+                emitItemEvent({
                     type: method === 'item/started' ? 'token_speed_tool_begin' : 'token_speed_tool_end',
                     call_id: itemId ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId) : '',
                 });
             } else if (!['agentMessage', 'reasoning', 'userMessage'].includes(item.type)) {
-                this.eventHandler?.({ type: 'token_speed_unknown_activity' });
+                emitItemEvent({ type: 'token_speed_unknown_activity' });
             }
         }
 
@@ -1840,7 +1854,7 @@ export class CodexAppServerClient {
                     this.markPendingTurnStarted(msg.turn_id ?? msg.turnId ?? null);
                 }
                 // Fire event handler first (so consumer processes the event)
-                this.eventHandler?.(msg);
+                this.emitThreadEvent(params, msg);
                 // Then resolve turn completion promise
                 if (msg.type === 'task_complete' || msg.type === 'turn_aborted') {
                     const turnId = msg.turn_id ?? msg.turnId ?? null;

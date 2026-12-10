@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SandboxConfig } from '@/persistence';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
+import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { CodexTokenSpeedTracker } from '@/utils/tokenSpeed';
 
 const {
@@ -1474,6 +1475,69 @@ describe('CodexAppServerClient sandbox integration', () => {
         expect(events.filter((event) => event.type === 'task_complete')).toHaveLength(1);
 
         await client.disconnect();
+    });
+
+    it('keeps late child tools and text in the sidechain after the parent turn ends', async () => {
+        const proc = createMockProcess({
+            onRequest: (msg, stdout) => {
+                if (msg.method === 'thread/start' && msg.id != null) {
+                    pushJsonLine(stdout, { id: msg.id, result: {
+                        thread: { id: 'thread-main', path: '/tmp/thread-main' },
+                        model: 'gpt-test', modelProvider: 'openai', cwd: '/tmp/project',
+                        approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' }, reasoningEffort: null,
+                    } });
+                }
+            },
+        });
+        mockSpawn.mockImplementation(() => proc);
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        let state: CodexTurnState = { currentTurnId: null };
+        const textStream = new CodexSessionTextStream();
+        const envelopes: ReturnType<typeof mapCodexMcpMessageToSessionEnvelopes>['envelopes'] = [];
+        client.setEventHandler(message => {
+            const mapped = mapCodexMcpMessageToSessionEnvelopes(message, { ...state, textStream });
+            envelopes.push(...mapped.envelopes);
+            state = mapped;
+        });
+
+        await client.connect();
+        try {
+            await client.startThread({ model: 'gpt-test', cwd: '/tmp/project', approvalPolicy: 'never', sandbox: 'danger-full-access' });
+            pushJsonLine(proc.stdout, { method: 'turn/started', params: {
+                threadId: 'thread-main', turn: { id: 'turn-main', status: 'inProgress' },
+            } });
+            pushJsonLine(proc.stdout, { method: 'turn/completed', params: {
+                threadId: 'thread-main', turn: { id: 'turn-main', status: 'failed' },
+            } });
+            pushJsonLine(proc.stdout, { method: 'item/started', params: {
+                threadId: 'thread-child', turnId: 'turn-child',
+                item: { type: 'commandExecution', id: 'exec-1', command: 'pwd' },
+            } });
+            pushJsonLine(proc.stdout, { method: 'item/completed', params: {
+                threadId: 'thread-child', turnId: 'turn-child',
+                item: { type: 'commandExecution', id: 'exec-1', aggregatedOutput: 'done', exitCode: 0 },
+            } });
+            pushJsonLine(proc.stdout, { method: 'item/completed', params: {
+                threadId: 'thread-child', turnId: 'turn-child',
+                item: { type: 'agentMessage', id: 'result-1', text: 'Child finished', phase: 'final_answer' },
+            } });
+            await waitFor(() => envelopes.some(e => e.ev.t === 'text' && e.ev.text === 'Child finished'));
+
+            expect(envelopes.filter(e => e.ev.t === 'turn-start' || e.ev.t === 'turn-end').map(e => [e.turn, e.ev.t]))
+                .toEqual([['turn-main', 'turn-start'], ['turn-main', 'turn-end']]);
+            expect(state.currentTurnId).toBeNull();
+            const child = envelopes.filter(e => e.ev.t === 'tool-call-start' || e.ev.t === 'tool-call-end' || e.ev.t === 'text');
+            expect(child.map(e => e.ev.t)).toEqual(['tool-call-start', 'tool-call-end', 'text']);
+            for (const envelope of child) {
+                expect(envelope).toMatchObject({ turn: 'turn-child', subagent: expect.any(String) });
+            }
+            expect(new Set(child.map(e => e.subagent)).size).toBe(1);
+            expect(child[0].ev).toMatchObject({ call: 'thread-child:exec-1' });
+            expect(child[1].ev).toMatchObject({ call: 'thread-child:exec-1' });
+        } finally {
+            await client.disconnect();
+        }
     });
 
     it.each([
