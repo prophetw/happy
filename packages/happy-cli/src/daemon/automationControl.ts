@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { createWorkspaceFailure, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
 import type { AutomationCreateBinding, AutomationCreateCode, AutomationCreateLaunch } from './automationCreate';
@@ -39,10 +40,12 @@ type Dependencies = {
     // A false value is not evidence of exit. Only the owner may attest stopped.
     observe: (sessionID: string) => 'running' | 'stopping' | 'stopped' | 'unknown';
     /**
-     * Live launch catalog plus the owner's allowlist (worker registration).
-     * Absent = fixed defaults; any requested override is rejected.
+     * Live launch catalog plus the owner's allowlist (worker registration) and
+     * the account-level Dot dispatch visibility policy. Absent catalog = fixed
+     * defaults; any requested override is rejected.
      */
-    options?: () => { defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy };
+    options?: () => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
+        | Promise<{ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy }>;
 };
 
 /** Only a daemon-owned child and ESRCH for both parent/group can prove stopped. */
@@ -170,8 +173,10 @@ export function createAutomationControl(deps: Dependencies) {
             if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'restricted-task-v1', ...(deps.options ? ['options'] : [])] };
             if (req.operation === 'options') {
                 if (!deps.options) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
-                const { defaultAgent, catalog } = deps.options();
-                // Older workers validate the keys-only shape strictly.
+                const { defaultAgent, catalog } = await deps.options();
+                // Older workers validate the keys-only shape strictly. The
+                // account policy is filtered by the worker per grant so hidden
+                // items do not leak through the raw catalog here.
                 const agents = req.includeCodeBuddyDetails === true ? catalog : catalog.map(({ codebuddy, ...entry }) => entry);
                 return { version: 1, defaultAgent, agents };
             }
@@ -196,8 +201,8 @@ export function createAutomationControl(deps: Dependencies) {
             const parsed = taskOptionsSchema.safeParse(req.options ?? {});
             if (!parsed.success) throw new Error('INVALID_REQUEST');
             if (operation === 'create' && deps.options) {
-                const { defaultAgent, catalog, policy } = deps.options();
-                try { launch = resolveTaskOptions(parsed.data, policyForCodeBuddyApproval(policy, grant?.codebuddyLaunch), grant?.options, defaultAgent, catalog); }
+                const { defaultAgent, catalog, policy, dispatchModels } = await deps.options();
+                try { launch = resolveTaskOptions(parsed.data, policyForCodeBuddyApproval(policy, grant?.codebuddyLaunch), grant?.options, defaultAgent, catalog, dispatchModels); }
                 catch (error) { if (error instanceof OptionsDenied) return { version: 1, errorCode: 'OPTION_DENIED' }; throw error; }
             } else if (Object.values(parsed.data).some(v => v !== undefined)) return { version: 1, errorCode: 'OPTION_DENIED' };
             // Fixed key order: idempotency is stable regardless of caller JSON order.

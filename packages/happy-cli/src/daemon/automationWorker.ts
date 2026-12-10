@@ -1,4 +1,4 @@
-import { workspaceAdmissionSchema } from '@slopus/happy-wire';
+import { workspaceAdmissionSchema, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from '@/api/workspaceOwnerRpc';
 import { join } from 'node:path';
 import { verifyAutomationWorkerOwner } from '@/api/automationIdentity';
@@ -19,6 +19,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     sessions: () => TrackedSession[]; control: DaemonTransportBindings['control'];
     resumeSession?: DaemonTransportBindings['resumeSession'];
     localSessionStopped?: (sessionID: string) => boolean;
+    dispatchModels?: () => Promise<DotDispatchModelsPolicy | undefined>;
     reconcileStoppedSessions?: () => Promise<void>;
     startupSignal?: AbortSignal;
 }) {
@@ -31,6 +32,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
         get serverUrl() { return bindings.serverUrl; },
         get token() { return bindings.token; },
         control: bindings.control,
+        dispatchModels: bindings.dispatchModels,
         resumeSession: bindings.resumeSession,
         localSessionStopped: bindings.localSessionStopped,
         machine: () => ({ ...machine, seq: 0, createdAt: 0, updatedAt: 0, active: true, activeAt: Date.now(), daemonState: null, dataEncryptionKey: null,

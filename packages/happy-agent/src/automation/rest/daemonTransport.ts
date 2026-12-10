@@ -1,4 +1,5 @@
 import axios, { type AxiosInstance } from 'axios';
+import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { decryptField, type RawSession } from '../../api';
 import type { DecryptedMachine, DecryptedSession } from '../../api';
 import { ControlError, recordMessageTransport, type Transport } from '../relay';
@@ -13,6 +14,8 @@ export type DaemonTransportBindings = {
     sessions: () => DecryptedSession[];
     localSessionStopped?: (sessionID: string) => boolean;
     resumeSession?: Transport['resumeSession'];
+    /** Account-level Dot dispatch visibility policy, read by the local daemon. */
+    dispatchModels?: () => Promise<DotDispatchModelsPolicy | undefined>;
     control: (input: unknown, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>) => Promise<unknown>;
 };
 function sessionProcessID(localMetadata: unknown, relayMetadata: unknown, machineID: string): number | undefined {
@@ -42,6 +45,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         localSessions: () => bindings.sessions().filter(s => s.encryption.variant === 'dataKey'),
         localSessionStopped: bindings.localSessionStopped,
         resumeSession: bindings.resumeSession,
+        dispatchModels: bindings.dispatchModels,
         sessions: async (cursor, limit = 100) => {
             if (cursor !== undefined && !/^cursor_v1_[A-Za-z0-9_-]+$/.test(cursor)) throw new ControlError('INVALID_CURSOR');
             const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit } });

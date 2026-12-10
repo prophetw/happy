@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
+import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import { filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
     optionCatalogSchema, taskOptionsSchema, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
 
 const catalog: OptionCatalogEntry[] = [
@@ -132,6 +133,137 @@ describe('launch option resolution', () => {
             defaultModel: 'gpt-6.1-sol', defaultPermissionMode: 'default', defaultEffort: 'high' }]);
     });
 });
+
+describe('owner account dispatch visibility policy', () => {
+    const codex = {
+        agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna'], permissionModes: ['default', 'auto', 'yolo'],
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultModel: 'gpt-6.1-sol', defaultPermissionMode: 'default', defaultEffort: 'max',
+    } as OptionCatalogEntry;
+    const claude = {
+        agent: 'claude', models: ['default', 'claude-opus-5'], permissionModes: ['default', 'acceptEdits'],
+        efforts: ['low', 'medium', 'high'], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+    } as OptionCatalogEntry;
+    const codebuddy = {
+        agent: 'codebuddy', models: ['default', 'machine-default', 'allowed-model', 'private-model'], permissionModes: ['default', 'bypassPermissions'],
+        efforts: [], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+        codebuddy: { currentModel: 'machine-default', permissionModes: ['default'], models: [
+            { model: 'machine-default', effortOptions: ['low', 'high'] },
+            { model: 'allowed-model', effortOptions: ['high', 'max'] },
+            { model: 'private-model', effortOptions: ['max'] },
+        ] },
+    } as OptionCatalogEntry;
+    const entries = [codex, claude, codebuddy];
+    const workerPolicy: LaunchOptionsPolicy = { version: 1, agents: entries.map(entry => ({
+        agent: entry.agent as 'codex', modelSource: 'machine' as const, models: [], permissionModes: entry.permissionModes })) };
+    const view = (agents: OptionCatalogEntry[], defaultAgent = 'codex') => filterCatalogForGrant({ version: 1, defaultAgent, agents }, workerPolicy, undefined);
+    const policy: DotDispatchModelsPolicy = { version: 1, agents: [
+        { agent: 'codex', hiddenModels: ['gpt-6-sol', 'gpt-6-luna'], hiddenEfforts: { 'gpt-6.1-sol': ['high'] } },
+        { agent: 'claude', hiddenModels: ['default'], hiddenEfforts: { 'claude-opus-5': ['high'] } },
+        { agent: 'codebuddy', hiddenModels: ['private-model'], hiddenEfforts: { 'allowed-model': ['max'] } },
+    ] };
+    const resolve = (requested: Parameters<typeof resolveTaskOptions>[0],
+        dispatchPolicy: DotDispatchModelsPolicy | undefined = policy,
+        catalog: OptionCatalogEntry[] = entries) => resolveTaskOptions(requested, workerPolicy, undefined, 'codex', catalog, dispatchPolicy);
+
+    it('keeps every view and resolution byte-identical without a policy', () => {
+        const open = view(entries);
+        expect(filterCatalogForDispatchPolicy(open, undefined)).toBe(open);
+        expect(filterCatalogForDispatchPolicy(open, { version: 1, agents: [] })).toBe(open);
+        expect(resolve({}, undefined)).toEqual(resolveTaskOptions({}, workerPolicy, undefined, 'codex', entries));
+        expect(resolve({}, { version: 1, agents: [] })).toEqual(resolveTaskOptions({}, workerPolicy, undefined, 'codex', entries));
+        // An empty policy must not start enforcing a catalog that publishes no efforts.
+        const noEfforts = { ...codex, efforts: [], defaultEffort: '' };
+        const codexOnly: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: [] }] };
+        expect(resolveTaskOptions({ model: 'gpt-6.1-sol', effort: 'any-level' }, codexOnly, undefined, 'codex', [noEfforts], { version: 1, agents: [] }))
+            .toMatchObject({ model: 'gpt-6.1-sol', effort: 'any-level' });
+    });
+
+    it('removes hidden models from the reply and from every CodeBuddy/effort duplicate', () => {
+        const filtered = filterCatalogForDispatchPolicy(view(entries), policy);
+        const filteredCodex = filtered.agents.find(entry => entry.agent === 'codex')!;
+        expect(filteredCodex.models).toEqual(['gpt-6.1-sol']);
+        expect(filteredCodex.efforts).toEqual(['low', 'medium', 'xhigh', 'max']);
+        expect(filtered.agents.find(entry => entry.agent === 'claude')).toMatchObject({ models: ['claude-opus-5'], defaultModel: 'claude-opus-5' });
+        const cb = filtered.agents.find(entry => entry.agent === 'codebuddy')!;
+        expect(cb.models).toEqual(['default', 'machine-default', 'allowed-model']);
+        expect(cb).not.toHaveProperty('codebuddy');
+        expect(filtered.codebuddy).toEqual({ currentModel: 'machine-default', permissionModes: ['default'], models: [
+            { model: 'machine-default', effortOptions: ['low', 'high'] },
+            { model: 'allowed-model', effortOptions: ['high'] },
+        ] });
+        expect(JSON.stringify(filtered).includes('private-model')).toBe(false);
+        expect(JSON.stringify(filtered).includes('gpt-6-sol')).toBe(false);
+    });
+
+    it('denies explicit hidden models/efforts instead of falling back to another choice', () => {
+        expect(() => resolve({ model: 'gpt-6-sol' })).toThrow(OptionsDenied);
+        expect(() => resolve({ agent: 'claude', model: 'default' })).toThrow(OptionsDenied);
+        expect(() => resolve({ effort: 'high' })).toThrow(OptionsDenied);
+        expect(resolve({ effort: 'xhigh' })).toMatchObject({ agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' });
+        expect(() => resolve({ agent: 'codebuddy', model: 'private-model' })).toThrow(OptionsDenied);
+        expect(() => resolve({ agent: 'codebuddy', model: 'allowed-model', effort: 'max' })).toThrow(OptionsDenied);
+        expect(resolve({ agent: 'codebuddy', model: 'allowed-model', effort: 'high' })).toMatchObject({ agent: 'codebuddy', model: 'allowed-model', effort: 'high' });
+    });
+
+    it('resolves ambient defaults to a visible model and effort after the original default is hidden', () => {
+        expect(resolve({})).toEqual({ agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'max' });
+        expect(resolve({ agent: 'claude' })).toEqual({ agent: 'claude', model: 'claude-opus-5', permissionMode: 'default', effort: '' });
+        expect(resolve({ agent: 'claude', model: 'claude-opus-5' })).toMatchObject({ effort: '' });
+        // Hiding the ambient effort moves it to a visible level for that model only.
+        const effortPolicy: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'claude', hiddenModels: [], hiddenEfforts: { default: ['high'] } }] };
+        const claudeHigh = { ...claude, defaultEffort: 'high' };
+        expect(resolve({ agent: 'claude' }, effortPolicy, [codex, claudeHigh, codebuddy])).toMatchObject({ model: 'default', effort: 'medium' });
+        expect(resolve({ agent: 'claude', model: 'claude-opus-5', effort: 'high' }, effortPolicy, [codex, claudeHigh, codebuddy]))
+            .toMatchObject({ model: 'claude-opus-5', effort: 'high' });
+        expect(resolve({ agent: 'codebuddy' }, policy)).toMatchObject({ model: 'default', effort: '' });
+    });
+
+    it('drops agents with no visible model and moves the default away from them', () => {
+        const hiddenAll: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'claude', hiddenModels: ['default', 'claude-opus-5'], hiddenEfforts: {} }] };
+        const filtered = filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'claude', agents: entries }, workerPolicy, undefined), hiddenAll);
+        expect(filtered.agents.map(entry => entry.agent)).toEqual(['codex', 'codebuddy']);
+        expect(filtered.defaultAgent).toBe('codex');
+        expect(() => resolve({ agent: 'claude' }, hiddenAll)).toThrow(OptionsDenied);
+        expect(resolveTaskOptions({}, workerPolicy, undefined, 'claude', entries, hiddenAll))
+            .toMatchObject({ agent: 'codex', model: 'gpt-6.1-sol' });
+    });
+
+    it('does not let a hidden CodeBuddy current model remain reachable through default', () => {
+        const hideCurrent: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: ['machine-default'], hiddenEfforts: {} }] };
+        const workerPolicy: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: [] }] };
+        const filtered = filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codebuddy', agents: [codebuddy] }, workerPolicy, undefined), hideCurrent);
+        expect(filtered.agents[0].models).toEqual(['allowed-model', 'private-model']);
+        expect(filtered.agents[0].defaultModel).toBe('allowed-model');
+        expect(filtered.codebuddy?.currentModel).toBeUndefined();
+        expect(filtered.codebuddy?.models.map(profile => profile.model)).toEqual(['allowed-model', 'private-model']);
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', model: 'default' }, workerPolicy, undefined, 'codebuddy', [codebuddy], hideCurrent))
+            .toThrow(OptionsDenied);
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, workerPolicy, undefined, 'codebuddy', [codebuddy], hideCurrent))
+            .toMatchObject({ model: 'allowed-model', effort: 'max' });
+        // Hiding an effort on the native current model also hides it for the
+        // `default` alias that resolves to the same model.
+        const hideEffort: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: { 'machine-default': ['max', 'low'] } }] };
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', effort: 'max' }, workerPolicy, undefined, 'codebuddy', [codebuddy], hideEffort))
+            .toThrow(OptionsDenied);
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, workerPolicy, undefined, 'codebuddy', [codebuddy], hideEffort))
+            .toMatchObject({ model: 'default', effort: 'high' });
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', model: 'machine-default', effort: 'max' }, workerPolicy, undefined, 'codebuddy', [codebuddy], hideEffort))
+            .toThrow(OptionsDenied);
+    });
+
+    it('keeps legacy defaults-only entries selectable at their ambient default', () => {
+        const legacy = { agent: 'codex', models: [], permissionModes: [], efforts: [], defaultModel: 'gpt-6.1-sol',
+            defaultPermissionMode: 'default', defaultEffort: 'max' } as OptionCatalogEntry;
+        const keep: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: {} }] };
+        expect(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [legacy] }, undefined, undefined)).toEqual({
+            defaultAgent: 'codex', agents: [legacy] });
+        expect(filterCatalogForDispatchPolicy({ defaultAgent: 'codex', agents: [legacy] }, keep)).toEqual({ defaultAgent: 'codex', agents: [legacy] });
+        const hidden: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {} }] };
+        expect(filterCatalogForDispatchPolicy({ defaultAgent: 'codex', agents: [legacy] }, hidden).agents).toEqual([]);
+        expect(() => resolveTaskOptions({}, undefined, undefined, 'codex', [legacy], hidden)).toThrow(OptionsDenied);
+    });
+});
+
 
 const fixturePath = new URL('../../../examples/rest-fixture.ts', import.meta.url).pathname;
 const rigs: any[] = [];
@@ -338,6 +470,84 @@ describe('REST option discovery and allowlisted task creation', () => {
         const grant = await r.connect(); await r.startWorker();
         expect((await r.client.request('GET', '/options?machineID=other', undefined, grant)).error.code).toBe('SCOPE_DENIED');
     });
+    it('filters the real happy_options MCP reply and its dispatch by the owner account policy', async () => {
+        const codebuddy: OptionCatalogEntry = { agent: 'codebuddy', models: ['default', 'machine-default', 'allowed-model', 'private-model'],
+            permissionModes: ['default'], efforts: [], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+            codebuddy: { currentModel: 'machine-default', models: [
+                { model: 'machine-default', effortOptions: ['low', 'high'] },
+                { model: 'allowed-model', effortOptions: ['high', 'max'] },
+                { model: 'private-model', effortOptions: ['max'] },
+            ] } };
+        const launchOptions = { version: 1 as const, agents: ['codex', 'claude', 'codebuddy'].map(agent => ({
+            agent, modelSource: 'machine' as const, models: [], permissionModes: [],
+        })) };
+        let active: DotDispatchModelsPolicy | undefined;
+        const r = await setup({ launchOptions, catalog: () => [...catalog, codebuddy], dispatchModels: async () => active });
+        const grant = await r.connect(); await r.startWorker();
+        const { callControlTool } = await import('./mcp');
+        const before = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
+        expect(before.data.agents.flatMap((agent: any) => agent.models)).toContain('gpt-6-sol');
+        expect(before.data.codebuddy.models.map((profile: any) => profile.model)).toContain('private-model');
+
+        active = { version: 1, agents: [
+            { agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: { 'gpt-6.1-sol': ['high', 'medium'] } },
+            { agent: 'claude', hiddenModels: ['default'], hiddenEfforts: {} },
+            { agent: 'codebuddy', hiddenModels: ['private-model'], hiddenEfforts: { 'allowed-model': ['max'] } },
+        ] };
+        const after = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
+        expect(JSON.stringify(after).length).toBeLessThan(JSON.stringify(before).length);
+        const codex = after.data.agents.find((agent: any) => agent.agent === 'codex');
+        expect(codex).toMatchObject({ models: ['gpt-6.1-sol'], efforts: ['low'], defaultModel: 'gpt-6.1-sol', defaultEffort: 'low' });
+        expect(after.data.agents.find((agent: any) => agent.agent === 'claude')).toMatchObject({
+            models: ['claude-opus-5'], defaultModel: 'claude-opus-5', permissionModes: ['default'] });
+        expect(after.data.codebuddy.models).toEqual([
+            { model: 'machine-default', effortOptions: ['low', 'high'] },
+            { model: 'allowed-model', effortOptions: ['high'] },
+        ]);
+        expect(JSON.stringify(after)).not.toContain('private-model');
+        expect(JSON.stringify(after)).not.toContain('gpt-6-sol');
+
+        const create = (requestID: string, options?: object) => callControlTool(r.client, grant, 'happy_create_task', {
+            requestID, machineID: 'machineA', projectID: 'projectA', ...(options ? { options } : {}),
+        });
+        expect((await create('hidden-model', { model: 'gpt-6-sol' })).error.code).toBe('OPTION_DENIED');
+        expect((await create('hidden-effort', { effort: 'high' })).error.code).toBe('OPTION_DENIED');
+        expect((await create('hidden-codebuddy', { agent: 'codebuddy', model: 'private-model' })).error.code).toBe('OPTION_DENIED');
+        expect(r.launches).toHaveLength(0);
+        const ambient = await create('ambient');
+        expect(ambient.data.options).toEqual({ agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'low' });
+        expect(r.launches[0].options).toEqual({ agent: 'codex', model: 'gpt-6.1-sol', permissionMode: 'default', effort: 'low' });
+        const visible = await create('visible', { agent: 'claude', model: 'claude-opus-5', effort: 'medium' });
+        expect(visible.data.options).toMatchObject({ agent: 'claude', model: 'claude-opus-5', effort: 'medium' });
+
+        // Removing the policy restores the full authorized reply.
+        active = undefined;
+        const restored = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
+        expect(restored.data).toEqual(before.data);
+    });
+
+    it('keeps a task created before a policy change dispatchable with its frozen options', async () => {
+        const live: OptionCatalogEntry[] = [{ agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol'], permissionModes: ['default'],
+            efforts: ['low', 'high'], defaultModel: 'gpt-6.1-sol', defaultPermissionMode: 'default', defaultEffort: 'high' }];
+        const launchOptions = { version: 1 as const, agents: [{ agent: 'codex' as const, modelSource: 'machine' as const, models: [], permissionModes: ['default'] }] };
+        let active: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {} }] };
+        const r = await setup({ launchOptions, catalog: () => live, dispatchModels: async () => active });
+        const grant = await r.connect(); await r.startWorker();
+        const { callControlTool } = await import('./mcp');
+        const created = await callControlTool(r.client, grant, 'happy_create_task', { requestID: 'frozen', machineID: 'machineA', projectID: 'projectA' });
+        expect(created.data.options).toMatchObject({ model: 'gpt-6-sol' });
+
+        // The owner now hides the model that task actually launched with. The
+        // running task keeps its frozen options; only new dispatches narrow.
+        active = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol', 'gpt-6-sol'], hiddenEfforts: {} }] };
+        const sent = await callControlTool(r.client, grant, 'happy_send', { requestID: 'frozen-send', sessionID: created.data.sessionID, text: 'fixture follow-up' });
+        expect(sent.data.state).toBe('queued');
+        await r.waitForSubmitted(grant, 'frozen-send');
+        expect(r.sendCount).toBe(1);
+        expect((await callControlTool(r.client, grant, 'happy_create_task', { requestID: 'new-dispatch', machineID: 'machineA', projectID: 'projectA' })).error.code)
+            .toBe('OPTION_DENIED');
+    });
+
     it('keeps idempotency per options payload and passes options through startTask', async () => {
         const r = await setup({ launchOptions: policy }), grant = await r.connect(); await r.startWorker();
         expect((await create(r, grant, 'same', { permissionMode: 'yolo' })).ok).toBe(true);

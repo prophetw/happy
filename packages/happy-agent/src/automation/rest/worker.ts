@@ -18,7 +18,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { filterCatalogForGrant, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { filterCatalogForDispatchPolicy, filterCatalogForGrant, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
@@ -811,15 +811,21 @@ export class ScopedWorker {
         if (command.method === 'options.list') {
             if (command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
             const reply = await catalog();
-            // Only the options this grant may select leave the machine.
-            await check(true); return { version: 1, ok: true, data: filterCatalogForGrant(reply, launchPolicy, live.options) };
+            const dispatchPolicy = await this.transport.dispatchModels?.();
+            // Only the options this grant may select leave the machine, further
+            // narrowed by the owner's account policy. Both copies of the
+            // CodeBuddy model/effort evidence are filtered so hidden choices do
+            // not keep costing tokens in the MCP reply.
+            await check(true);
+            return { version: 1, ok: true, data: filterCatalogForDispatchPolicy(filterCatalogForGrant(reply, launchPolicy, live.options), dispatchPolicy) };
         }
         if (command.method === 'tasks.create') {
             const requested = taskOptionsSchema.parse(command.options ?? {});
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
                 const reply = await catalog();
-                try { resolveTaskOptions(requested, launchPolicy, live.options, reply.defaultAgent, reply.agents); }
+                const dispatchPolicy = await this.transport.dispatchModels?.();
+                try { resolveTaskOptions(requested, launchPolicy, live.options, reply.defaultAgent, reply.agents, dispatchPolicy); }
                 catch (error) { if (error instanceof OptionsDenied) throw new ApiError('OPTION_DENIED', 403); throw error; }
             }
         }
@@ -868,11 +874,14 @@ export class ScopedWorker {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
                     const resolved = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
                     const launched = w.resolvedOptions as Partial<ResolvedTaskOptions>;
-                    // Ambient defaults are settled at create, including legacy CodeBuddy receipts with no effort flag.
-                    if (resolved.agent === 'codex' && requested.model === undefined && typeof launched.model === 'string')
-                        resolved.model = launched.model;
-                    if ((resolved.agent === 'codex' || resolved.agent === 'codebuddy')
-                        && requested.effort === undefined && typeof launched.effort === 'string') resolved.effort = launched.effort;
+                    // Ambient options are settled at create, including the owner's
+                    // dispatch policy. Continue with exactly the frozen launch rather
+                    // than resolving a newer ambient default (which hiding a model or
+                    // effort may have moved); explicit requests are still checked.
+                    if (requested.agent === undefined && typeof launched.agent === 'string') resolved.agent = launched.agent;
+                    if (requested.model === undefined && typeof launched.model === 'string') resolved.model = launched.model;
+                    if (requested.permissionMode === undefined && typeof launched.permissionMode === 'string') resolved.permissionMode = launched.permissionMode;
+                    if (requested.effort === undefined && typeof launched.effort === 'string') resolved.effort = launched.effort;
                     if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
                 } catch { throw new ApiError('OPTION_DENIED', 403); }
             }
@@ -934,6 +943,7 @@ export class ScopedWorker {
                             const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
                             const selected = resolveTaskOptions({
                                 ...requested,
+                                ...(options.agent !== ambient.agent ? { agent: options.agent as NonNullable<typeof requested.agent> } : {}),
                                 ...(options.model !== ambient.model ? { model: options.model } : {}),
                                 ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
                             }, launchPolicy, live.options, available.defaultAgent, available.agents);

@@ -8,6 +8,7 @@ import { createAutomationControl, observeOwnedProcess, observePersistedProcess }
 import type { AutomationCreateLaunch } from './automationCreate';
 import { buildAutomationCatalog, AUTOMATION_DEFAULT_AGENT } from './automationOptions';
 import type { LaunchOptionsPolicy } from 'happy-agent/automation';
+import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach(p => rmSync(p, { recursive: true, force: true })));
@@ -248,6 +249,26 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
             .toMatchObject({ state: 'confirmed', options: { ...base, effort: 'medium' } });
         expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { ...base, effort: 'medium' },
             undefined, expect.objectContaining({ binding: expect.anything() }));
+    });
+    it('applies the account Dot dispatch policy at the final spawn resolution', async () => {
+        const s = setup();
+        const catalog = [{ agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol'], permissionModes: ['default', 'yolo'],
+            efforts: ['low', 'high'], defaultModel: 'gpt-6.1-sol', defaultPermissionMode: 'default', defaultEffort: 'high' }];
+        const workerPolicy: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'yolo'] }] };
+        const dispatchModels: DotDispatchModelsPolicy = { version: 1, agents: [
+            { agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: { 'gpt-6-sol': ['high'] } },
+        ] };
+        const control = createAutomationControl({ ...s, options: async () => ({ defaultAgent: 'codex', catalog, policy: workerPolicy, dispatchModels }) });
+        expect(await control(create)).toMatchObject({ state: 'confirmed', options: { agent: 'codex', model: 'gpt-6-sol', effort: 'low' } });
+        expect(s.spawn).toHaveBeenLastCalledWith('/fixture', { agent: 'codex', model: 'gpt-6-sol', permissionMode: 'default', effort: 'low' },
+            undefined, expect.objectContaining({ binding: expect.anything() }));
+        expect(await control({ ...create, requestID: 'r-hidden-model', options: { model: 'gpt-6.1-sol' } }))
+            .toMatchObject({ errorCode: 'OPTION_DENIED' });
+        expect(await control({ ...create, requestID: 'r-hidden-effort', options: { model: 'gpt-6-sol', effort: 'high' } }))
+            .toMatchObject({ errorCode: 'OPTION_DENIED' });
+        expect(s.spawn).toHaveBeenCalledTimes(1);
+        expect(await control({ ...create, requestID: 'r-visible', options: { model: 'gpt-6-sol', effort: 'low' } }))
+            .toMatchObject({ state: 'confirmed', options: { model: 'gpt-6-sol', effort: 'low' } });
     });
 });
 

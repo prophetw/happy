@@ -189,6 +189,10 @@ export default function RootLayout() {
                 options={{ headerTitle: '接单指令' }}
             />
             <Stack.Screen
+                name="settings/dispatch-models"
+                options={{ headerTitle: 'Dot 派发模型' }}
+            />
+            <Stack.Screen
                 name="settings/appearance"
                 options={{
                     headerTitle: t('settings.appearance'),

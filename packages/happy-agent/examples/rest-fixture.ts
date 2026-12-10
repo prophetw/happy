@@ -28,7 +28,8 @@ import type { DecryptedSession, DecryptedMachine } from '../src/api';
 /** Isolated real loopback HTTP + real receipts + synthetic encrypted relay. Never reads Happy home. */
 export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
     origin?: string; additionalBrowserOrigins?: string[]; workerIntervalMs?: number; multipleProjects?: boolean; directorySelection?: boolean; serviceTokens?: import('../src/automation/rest/schema').ServiceTokensConfig;
-    projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[] } = {}) {
+    projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[];
+    dispatchModels?: () => Promise<import('@slopus/happy-wire').DotDispatchModelsPolicy | undefined> } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'happy-rest-fixture-')), project = join(dir, 'project'); mkdirSync(project);
     const projectB = join(dir, 'project-b'), projectC = join(dir, 'project-c'); mkdirSync(projectB); mkdirSync(projectC);
     const now = options.clock ?? Date.now;
@@ -84,7 +85,8 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
             };
             return options.managedWorkspaceLaunch ? withManagedWorkspaceLaunch(directory, start, machines) : start();
         },
-        options: () => ({ defaultAgent: 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions }),
+        options: async () => ({ defaultAgent: 'codex', catalog: options.catalog?.() ?? fixtureCatalog, policy: options.launchOptions,
+            ...(options.dispatchModels ? { dispatchModels: await options.dispatchModels() } : {}) }),
         stop: () => { processState = 'unknown'; return true; }, observe: () => processState as 'running' | 'stopping' | 'stopped' | 'unknown' });
     function readMessages(session: DecryptedSession, cursor: number, limit: number, backward = false) {
         const rows = ciphertext.get(session.id)!.filter(row => backward ? row.seq < cursor : row.seq > cursor);
@@ -95,6 +97,7 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
     }
     const transport: Transport = {
         machines: async () => [machine], sessions: async () => ({ sessions, nextCursor: null }),
+        dispatchModels: options.dispatchModels,
         rpc: async (_machine, command, grant) => await control(command, grant) as Record<string, unknown>,
         messages: async (s, after, limit) => readMessages(s, after, limit),
         messagesBefore: async (s, before, limit) => readMessages(s, before, limit, true),

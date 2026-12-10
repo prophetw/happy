@@ -351,6 +351,9 @@ export const SettingsView = React.memo(function SettingsView({
                 {auth.isAuthenticated && <Item title="接单指令" subtitle="仅发给派发出去的接单 Agent（账号级默认，可选，留空不附）"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/worker-instructions' as Href)} />}
+                {auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="选择 Dot 可派发的模型与推理档位，可随时恢复默认"
+                    icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
+                    onPress={() => router.push('/settings/dispatch-models' as Href)} />}
                 <Item title="助手连接" subtitle="审查扫码授权、有限范围和有效期，或撤销访问"
                     icon={<Ionicons name="shield-checkmark-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/automation')} />

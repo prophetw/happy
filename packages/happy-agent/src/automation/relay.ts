@@ -6,6 +6,7 @@ import { decodeBase64, encodeBase64, encrypt, decrypt } from '../encryption';
 import type { Credentials } from '../credentials';
 import type { Connection } from './rest/schema';
 
+import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import type { ResolvedTaskOptions } from './rest/options';
 
 export type TaskResumeContext = {
@@ -31,6 +32,8 @@ export interface Transport {
     localSessionStopped?(sessionID: string): boolean;
     /** Private daemon hook. Resolves with the original ID only after its reconnect webhook. */
     resumeSession?(session: TransportSession, context: TaskResumeContext): Promise<string | undefined>;
+    /** Owner account's Dot dispatch visibility policy. Absent = offer everything. */
+    dispatchModels?(): Promise<DotDispatchModelsPolicy | undefined>;
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
     messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
     messagesBefore?(session: DecryptedSession, before: number, limit: number): Promise<MessagePage>;

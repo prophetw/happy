@@ -1,4 +1,5 @@
-import { codeBuddyModelEfforts, defaultCodeBuddyEffort } from '@slopus/happy-wire';
+import { codeBuddyModelEfforts, defaultCodeBuddyEffort, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+    type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
  * Owner-approved launch option allowlists and the option resolution contract.
  *
@@ -175,13 +176,145 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
 
 export type ResolvedTaskOptions = { agent: string; model: string; permissionMode: string; effort: string };
 
+export type DispatchCatalogView = {
+    defaultAgent: string;
+    agents: OptionCatalogEntry[];
+    codebuddy?: CodeBuddyOptionsDetails;
+};
+
+/**
+ * Selectable models after the owner's account policy. A legacy entry with an
+ * empty model list exposes only its ambient default, matching its fixed-launch
+ * discovery shape; a CodeBuddy `default` row is dropped when the native current
+ * model it resolves to is hidden, so no hidden model can be launched through it.
+ */
+export function exposableDispatchModels(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
+    currentModel: string | undefined = entry.codebuddy?.currentModel): string[] {
+    const hidden = hiddenDotDispatchModels(policy, entry.agent);
+    if (!entry.models.length) return hidden.has(entry.defaultModel) ? [] : entry.models;
+    const models = entry.models.filter(model => !hidden.has(model));
+    return currentModel && hidden.has(currentModel) ? models.filter(model => model !== 'default') : models;
+}
+
+function dispatchableModels(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
+    currentModel?: string): boolean {
+    if (!entry.models.length) return !hiddenDotDispatchModels(policy, entry.agent).has(entry.defaultModel);
+    return exposableDispatchModels(policy, entry, currentModel).length > 0;
+}
+
+/** Hidden efforts for a model, treating CodeBuddy's `default` as an alias of its native current model. */
+function hiddenEffortsForModel(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): ReadonlySet<string> {
+    const direct = hiddenDotDispatchEfforts(policy, entry.agent, model);
+    const native = entry.agent === 'codebuddy' && model === 'default' ? entry.codebuddy?.currentModel : undefined;
+    if (!native || native === model) return direct;
+    const alias = hiddenDotDispatchEfforts(policy, entry.agent, native);
+    return alias.size ? new Set([...direct, ...alias]) : direct;
+}
+
+/** Per-model effort exposure. CodeBuddy keeps returning undefined for an unprobed model. */
+export function exposedDispatchEfforts(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string[] | undefined {
+    const hidden = hiddenEffortsForModel(policy, entry, model);
+    if (entry.agent === 'codebuddy') return codeBuddyModelEfforts(entry.codebuddy, model)?.filter(effort => !hidden.has(effort));
+    return entry.efforts.filter(effort => !hidden.has(effort));
+}
+
+/** Ambient effort for a model: the same value as before unless the policy hides it. */
+function ambientDispatchEffort(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string {
+    if (entry.agent === 'codebuddy') return defaultCodeBuddyEffort(exposedDispatchEfforts(policy, entry, model)) ?? '';
+    const hidden = hiddenEffortsForModel(policy, entry, model);
+    if (!hidden.has(entry.defaultEffort)) return entry.defaultEffort;
+    const visible = entry.efforts.filter(effort => !hidden.has(effort));
+    return visible[visible.length - 1] ?? '';
+}
+
+function ambientDispatchModel(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
+    currentModel: string | undefined = entry.codebuddy?.currentModel): string | undefined {
+    if (!policy?.agents.length) return entry.defaultModel;
+    const hidden = hiddenDotDispatchModels(policy, entry.agent);
+    if (!entry.models.length) return hidden.has(entry.defaultModel) ? undefined : entry.defaultModel;
+    const models = exposableDispatchModels(policy, entry, currentModel);
+    if (models.includes(entry.defaultModel)) return entry.defaultModel;
+    // Only the policy may replace the catalog's ambient model. A default that
+    // was already absent from the catalog list for another reason stays as-is.
+    const removedByPolicy = hidden.has(entry.defaultModel)
+        || (entry.defaultModel === 'default' && !!currentModel && hidden.has(currentModel));
+    return removedByPolicy ? models[0] : entry.defaultModel;
+}
+
+function dispatchDefaultAgent(policy: DotDispatchModelsPolicy | undefined, fallback: string, catalog: OptionCatalogEntry[]): string {
+    if (!policy?.agents.length) return fallback;
+    const preferred = catalog.find(entry => entry.agent === fallback);
+    if (preferred && dispatchableModels(policy, preferred)) return fallback;
+    return catalog.find(entry => dispatchableModels(policy, entry))?.agent ?? fallback;
+}
+
+function filterCodeBuddyDetails(details: CodeBuddyOptionsDetails, policy: DotDispatchModelsPolicy, agent: string,
+    visibleModels: ReadonlySet<string>): CodeBuddyOptionsDetails {
+    const hiddenModels = hiddenDotDispatchModels(policy, agent);
+    return {
+        ...(details.currentModel && !hiddenModels.has(details.currentModel) ? { currentModel: details.currentModel } : {}),
+        ...(details.currentPermissionMode ? { currentPermissionMode: details.currentPermissionMode } : {}),
+        ...(details.permissionModes ? { permissionModes: details.permissionModes } : {}),
+        models: details.models.filter(profile => visibleModels.has(profile.model)).map(profile => {
+            const hidden = hiddenDotDispatchEfforts(policy, agent, profile.model);
+            return { ...profile, ...(profile.effortOptions ? { effortOptions: profile.effortOptions.filter(effort => !hidden.has(effort)) } : {}) };
+        }),
+    };
+}
+
+/**
+ * Apply the owner's account policy to a grant-filtered discovery view. Hidden
+ * models, and every duplicate CodeBuddy/effort listing of them, leave the
+ * reply; a hidden ambient default is replaced by the first visible model so Dot
+ * never adopts a launch default the owner removed. Agents left without a
+ * selectable model are omitted. An absent or empty policy returns the view
+ * unchanged, which keeps accounts without a saved policy byte-for-byte stable.
+ */
+export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy: DotDispatchModelsPolicy | undefined): DispatchCatalogView {
+    if (!policy?.agents.length) return view;
+    const agents = view.agents.flatMap(entry => {
+        if (!policy.agents.some(row => row.agent === entry.agent)) return [entry];
+        // Grant-filtered entries drop the per-entry CodeBuddy block; the
+        // observed native default model stays on the view-level copy.
+        const currentModel = entry.agent === 'codebuddy' ? entry.codebuddy?.currentModel ?? view.codebuddy?.currentModel : undefined;
+        if (!dispatchableModels(policy, entry, currentModel)) return [];
+        const models = exposableDispatchModels(policy, entry, currentModel);
+        const efforts = entry.efforts.filter(effort => models.some(model => exposedDispatchEfforts(policy, entry, model)?.includes(effort)));
+        const model = ambientDispatchModel(policy, entry, currentModel)!;
+        const codebuddy = entry.codebuddy ? filterCodeBuddyDetails(entry.codebuddy, policy, entry.agent,
+            new Set([...models, ...(entry.codebuddy.currentModel && !hiddenDotDispatchModels(policy, entry.agent).has(entry.codebuddy.currentModel)
+                ? [entry.codebuddy.currentModel] : [])])) : undefined;
+        return [{
+            ...entry, models, efforts, defaultModel: model, defaultEffort: ambientDispatchEffort(policy, entry, model),
+            ...(codebuddy ? { codebuddy } : {}),
+        }];
+    });
+    const byAgent = new Map(agents.map(entry => [entry.agent, entry]));
+    let codebuddy = view.codebuddy;
+    if (view.codebuddy) {
+        const entry = byAgent.get('codebuddy');
+        const current = view.codebuddy.currentModel;
+        codebuddy = entry && policy.agents.some(row => row.agent === 'codebuddy')
+            ? filterCodeBuddyDetails(view.codebuddy, policy, 'codebuddy', new Set([...entry.models,
+                ...(current && !hiddenDotDispatchModels(policy, 'codebuddy').has(current) ? [current] : [])]))
+            : entry ? view.codebuddy : undefined;
+    }
+    const defaultAgent = agents.some(entry => entry.agent === view.defaultAgent)
+        ? view.defaultAgent : agents[0]?.agent ?? view.defaultAgent;
+    return { defaultAgent, agents, ...(codebuddy ? { codebuddy } : {}) };
+}
+
 /**
  * Resolve requested options against the worker allowlist and the grant's own
  * approved subset. The allowlists constrain *overrides*; the ambient defaults
- * (what the owner's automation already launches with no options) stay valid.
+ * (what the owner's automation already launches with no options) stay valid,
+ * except that the owner's account policy may hide them: a hidden default model
+ * is replaced by a visible one and a hidden default effort by a visible level,
+ * so an omitted option never resolves back to a hidden choice.
  */
 export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchOptionsPolicy | undefined,
-    grantOptions: ConnectionOptions | undefined, defaultAgent: string, catalog: OptionCatalogEntry[]): ResolvedTaskOptions {
+    grantOptions: ConnectionOptions | undefined, defaultAgent: string, catalog: OptionCatalogEntry[],
+    dispatchPolicy?: DotDispatchModelsPolicy): ResolvedTaskOptions {
     const entry = (agent: string) => {
         const found = catalog.find(c => c.agent === agent);
         if (!found) throw new OptionsDenied();
@@ -189,10 +322,12 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     };
     const defaultsOf = (agent: string): ResolvedTaskOptions => {
         const c = entry(agent);
-        return { agent: c.agent, model: c.defaultModel, permissionMode: c.defaultPermissionMode,
-            effort: c.agent === 'codebuddy' ? defaultCodeBuddyEffort(codeBuddyModelEfforts(c.codebuddy, c.defaultModel)) ?? '' : c.defaultEffort };
+        const model = ambientDispatchModel(dispatchPolicy, c);
+        if (model === undefined) throw new OptionsDenied();
+        return { agent: c.agent, model, permissionMode: c.defaultPermissionMode,
+            effort: ambientDispatchEffort(dispatchPolicy, c, model) };
     };
-    const agent = requested.agent ?? defaultAgent;
+    const agent = requested.agent ?? dispatchDefaultAgent(dispatchPolicy, defaultAgent, catalog);
     const anyOverride = requested.agent !== undefined || requested.model !== undefined
         || requested.permissionMode !== undefined || requested.effort !== undefined;
     // Legacy workers without an allowlist keep the old fixed-launch behaviour.
@@ -205,10 +340,12 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     const grantAgent = grantOptions?.agents.find(a => a.agent === agent);
     if (grantOptions && !grantAgent) throw new OptionsDenied();
     const c = entry(agent);
-    const resolved: ResolvedTaskOptions = { agent,
-        model: requested.model ?? c.defaultModel,
+    if (!dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied();
+    const model = requested.model ?? ambientDispatchModel(dispatchPolicy, c);
+    if (model === undefined) throw new OptionsDenied();
+    const resolved: ResolvedTaskOptions = { agent, model,
         permissionMode: requested.permissionMode ?? c.defaultPermissionMode,
-        effort: requested.effort ?? c.defaultEffort };
+        effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model) };
     const check = (value: string, requestedValue: string | undefined, workerList: string[], grantList: string[] | undefined, catalogList: string[]) => {
         if (requestedValue === undefined) return; // Ambient default, see doc comment.
         if (!workerList.includes(value)) throw new OptionsDenied();
@@ -218,12 +355,23 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     };
     check(resolved.model, requested.model, workerAgent.modelSource === 'machine' ? c.models : workerAgent.models,
         grantAgent?.modelSource === 'machine' ? undefined : grantAgent?.models, c.models);
+    // The owner's policy narrows discovery and dispatch independently of the
+    // worker/grant allowlists; an explicit request for a hidden value fails
+    // instead of silently falling back to a different model or effort.
+    if (requested.model !== undefined) {
+        const hiddenModels = hiddenDotDispatchModels(dispatchPolicy, agent);
+        const nativeDefault = c.codebuddy?.currentModel;
+        if (hiddenModels.has(requested.model)
+            || (requested.model === 'default' && !!nativeDefault && hiddenModels.has(nativeDefault))) throw new OptionsDenied();
+    }
     check(resolved.permissionMode, requested.permissionMode, workerAgent.permissionModes, grantAgent?.permissionModes, c.permissionModes);
+    const efforts = exposedDispatchEfforts(dispatchPolicy, c, resolved.model);
     if (agent === 'codebuddy') {
-        const efforts = codeBuddyModelEfforts(c.codebuddy, resolved.model);
         if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied();
-        resolved.effort = requested.effort ?? defaultCodeBuddyEffort(efforts) ?? '';
-    } else if (requested.effort !== undefined && c.efforts.length && !c.efforts.includes(resolved.effort)) throw new OptionsDenied();
+    } else if (requested.effort !== undefined && ((c.efforts.length && !(efforts ?? []).includes(resolved.effort))
+        || hiddenEffortsForModel(dispatchPolicy, c, resolved.model).has(resolved.effort))) {
+        throw new OptionsDenied();
+    }
     return resolved;
 }
 

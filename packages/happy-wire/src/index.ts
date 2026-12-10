@@ -10,4 +10,5 @@ export * from './humanIntervention';
 export * from './workspaceManagement';
 export * from './sessionSleep';
 export * from './dotGlobalInstructions';
+export * from './dotDispatchModels';
 export * from './codeBuddyEffort';

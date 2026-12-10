@@ -1,0 +1,50 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { emptyDotDispatchModelsPolicy, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import { saveDotDispatchModelsPolicy } from './dotDispatchModelsKv';
+
+const decode = (value: string) => JSON.parse(Buffer.from(value, 'base64').toString('utf8'));
+const policy: DotDispatchModelsPolicy = { version: 1, agents: [
+    { agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: { 'gpt-6.1-sol': ['high'] } },
+] };
+
+describe('save Dot dispatch models policy', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('writes the versioned account KV record and accepts the saved version', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        fetchMock.mockResolvedValueOnce(Response.json({ success: true, results: [{ key: 'dots:dispatch-models', version: 8 }] }));
+        await expect(saveDotDispatchModelsPolicy('https://relay.example/', 'token-a', 7, policy))
+            .resolves.toEqual({ saved: true, current: { policy, version: 8 } });
+        const [url, init] = fetchMock.mock.calls[0]!;
+        expect(url).toBe('https://relay.example/v1/kv');
+        expect(init).toMatchObject({ method: 'POST', headers: expect.objectContaining({ Authorization: 'Bearer token-a' }) });
+        const body = JSON.parse(String(init!.body));
+        expect(body).toEqual({ mutations: [{ key: 'dots:dispatch-models', value: expect.any(String), version: 7 }] });
+        expect(decode(body.mutations[0].value)).toEqual(policy);
+    });
+
+    it('reports a version conflict with the current saved policy so the draft can be rebased', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        const current = { version: 1, agents: [{ agent: 'claude', hiddenModels: ['default'], hiddenEfforts: {} }] };
+        fetchMock.mockResolvedValueOnce(Response.json({ success: false, errors: [{ key: 'dots:dispatch-models',
+            error: 'version-mismatch', version: 9, value: Buffer.from(JSON.stringify(current)).toString('base64') }] }, { status: 409 }));
+        await expect(saveDotDispatchModelsPolicy('https://relay.example', 'token-a', 7, policy))
+            .resolves.toEqual({ saved: false, current: { policy: current, version: 9 } });
+    });
+
+    it('treats an identical concurrent save as success and a missing record as the empty policy', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        fetchMock.mockResolvedValueOnce(Response.json({ success: false, errors: [{ key: 'dots:dispatch-models',
+            error: 'version-mismatch', version: 9, value: Buffer.from(JSON.stringify(policy)).toString('base64') }] }, { status: 409 }))
+            .mockResolvedValueOnce(Response.json({ success: false, errors: [{ key: 'dots:dispatch-models',
+                error: 'version-mismatch', version: -1, value: null }] }, { status: 409 }));
+        await expect(saveDotDispatchModelsPolicy('https://relay.example', 'token-a', 7, policy)).resolves.toMatchObject({ saved: true });
+        await expect(saveDotDispatchModelsPolicy('https://relay.example', 'token-a', -1, emptyDotDispatchModelsPolicy))
+            .resolves.toEqual({ saved: true, current: { policy: emptyDotDispatchModelsPolicy, version: -1 } });
+    });
+});

@@ -683,6 +683,16 @@ export const MachineMetadataSchema = z.object({
         models: z.array(codeBuddyOptionSchema),
         currentModelCode: z.string().nullish(),
         permissionModes: z.array(codeBuddyOptionSchema),
+        // Native ACP observations (per-model reasoning levels) power the Dot
+        // dispatch settings; older CLIs omit them.
+        details: z.object({
+            currentModel: z.string().optional().catch(undefined),
+            models: z.array(z.object({
+                model: z.string(),
+                maxInputTokens: z.number().optional(),
+                effortOptions: z.array(z.string()).optional(),
+            }).passthrough()).optional().catch([]),
+        }).passthrough().optional().catch(undefined),
     }).optional().catch(undefined),
 }).passthrough();
 

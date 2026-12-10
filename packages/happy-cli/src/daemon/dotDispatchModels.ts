@@ -1,0 +1,64 @@
+import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
+
+/**
+ * Account-level "models Dot may dispatch" policy read from the Happy KV store.
+ *
+ * The value is owner-edited in the app and owned by the account behind the
+ * daemon's own access token, so connections cannot read another account's
+ * policy. Reads are short-lived and single-flight; a failed refresh keeps the
+ * last known policy (a transient relay error must not silently re-expose a
+ * model the owner hid). Missing records and failed first reads mean "offer
+ * everything", matching accounts that never saved a policy.
+ */
+export type DotDispatchModelsReader = {
+    /** Latest policy, refreshed when older than the TTL. Never throws. */
+    get(): Promise<DotDispatchModelsPolicy | undefined>;
+    /** Force a read; used by tests and explicit refreshes. */
+    refresh(): Promise<void>;
+};
+
+type Snapshot = {
+    serverUrl: string;
+    token: string;
+    policy?: DotDispatchModelsPolicy;
+    checkedAt: number;
+};
+
+export function createDotDispatchModelsReader(deps: {
+    serverUrl: () => string;
+    token: () => string;
+    now?: () => number;
+    ttlMs?: number;
+    timeoutMs?: number;
+}): DotDispatchModelsReader {
+    const now = deps.now ?? Date.now, ttlMs = deps.ttlMs ?? 10_000, timeoutMs = deps.timeoutMs ?? 5_000;
+    let snapshot: Snapshot | undefined;
+    let inFlight: Promise<void> | undefined;
+    const current = (serverUrl: string, token: string) => snapshot?.serverUrl === serverUrl && snapshot.token === token ? snapshot : undefined;
+    const read = async () => {
+        const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
+        let policy: DotDispatchModelsPolicy | undefined;
+        try {
+            const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs));
+            policy = result.policy;
+        } catch {
+            // Keep the last known policy; it is visibility, never authorization.
+        }
+        const previous = current(serverUrl, token);
+        snapshot = { serverUrl, token, policy: policy ?? previous?.policy, checkedAt: now() };
+    };
+    return {
+        async get() {
+            const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
+            const fresh = current(serverUrl, token);
+            if (fresh && now() - fresh.checkedAt < ttlMs) return fresh.policy;
+            if (!inFlight) inFlight = read().finally(() => { inFlight = undefined; });
+            await inFlight;
+            return current(serverUrl, token)?.policy;
+        },
+        async refresh() {
+            if (!inFlight) inFlight = read().finally(() => { inFlight = undefined; });
+            await inFlight;
+        },
+    };
+}

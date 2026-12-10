@@ -48,6 +48,7 @@ import {
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, resolveClaudeResumeEffort, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
 import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
+import { createDotDispatchModelsReader } from './dotDispatchModels';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
@@ -1771,6 +1772,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       });
     };
 
+    // Account-level "models Dot may dispatch" visibility, read with this
+    // daemon's own credentials. The worker and the final spawn resolution share
+    // one reader so discovery and what actually launches cannot disagree.
+    const dispatchModels = options.automation
+        ? createDotDispatchModelsReader({ serverUrl: () => configuration.serverUrl, token: () => credentials.token })
+        : undefined;
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({
         directory: join(configuration.happyHomeDir, 'automation-receipts', machineId),
@@ -1778,7 +1785,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         spawn: (directory, launch, environmentVariables, automationCreate) => spawnSession({ directory, environmentVariables, agent: launch.agent as SpawnSessionOptions['agent'],
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
-        options: () => {
+        options: async () => {
+            const dispatchPolicy = await dispatchModels?.get();
             const entries = buildAutomationCatalog(apiMachine.machineMetadata, options.automation?.codexDefaultModel);
             const catalog = entries.map(entry => ({
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
@@ -1786,7 +1794,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 defaultEffort: entry.defaultEffort,
                 ...(entry.codebuddy ? { codebuddy: entry.codebuddy } : {}),
             }));
-            return { defaultAgent: automationDefaultAgent(entries), catalog, policy: options.automation?.registration.launchOptions };
+            return { defaultAgent: automationDefaultAgent(entries), catalog, policy: options.automation?.registration.launchOptions,
+                ...(dispatchPolicy ? { dispatchModels: dispatchPolicy } : {}) };
         },
         stop: stopSession,
         observe: observeAutomationSession,
@@ -1828,6 +1837,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return observeSavedProcessExit(readPersistedSession(sessionID), machineId, bootTimeMs) === 'stopped';
       },
       control: localAutomationControl,
+      ...(dispatchModels ? { dispatchModels: () => dispatchModels.get() } : {}),
       reconcileStoppedSessions,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;

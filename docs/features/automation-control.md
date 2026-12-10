@@ -79,6 +79,14 @@ Claude Code 和 Codex 使用 Happy 选择器读取的 `machine.claudeModels/code
 
 机器发布 CodeBuddy 能力且 Worker 和连接授权允许时，调用方可以在创建任务时选择 `options.agent: "codebuddy"`。`options.list` 的 `agents` 提供获准的模型与权限覆盖值，可选的 `codebuddy` 对象提供来自 ACP 的模型元数据和会话选择器。省略覆盖项时沿用本机 CLI 模型和默认权限，推理档位由 CLI 决定。 [CodeBuddy 使用和派活说明](codebuddy-cli.md)
 
+**账号级 Dot 派发模型可见性。** 用户可在 Happy「设置 → 个人助理 → Dot 派发模型」为当前账号编辑一份可见性策略，保存在既有账号 KV `dots:dispatch-models`（与接单指令相同的 `/v1/kv` 持久化和版本冲突流程）。策略是隐藏名单：按执行器记录 `hiddenModels` 和逐模型的 `hiddenEfforts`，同时列出服务再上报的模型/档位仍默认可见；记录缺失或 `agents` 为空等价于“全部可用”，与未配置账号的行为一致。设置页无论在线机器是否仍上报某个被隐藏项，都会继续显示该项以便重新勾选，也可一键恢复默认（写入空策略）。
+
+daemon 使用自身账号 token 读取该记录（10 秒 TTL，读取失败保留上次结果；首次失败按未配置处理），并在真实入口上执行：
+
+- `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；某执行器没有可见模型时从 `agents` 中移除；被隐藏的原默认模型/档位会改写为第一个可见值，避免 Dot 把已隐藏项当成环境默认。
+- `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型或档位返回 `OPTION_DENIED`，不会静默回落到其他选项。已在运行的任务继续使用创建时冻结的 `resolvedOptions`，之后修改策略不影响 send/resume。
+- 该策略只影响自动化派发，不改变普通手动会话的模型目录、worker/grant 白名单或任何授权判断；每个 daemon 只读取自己账号的记录，连接不能读取其他账号的策略。新版策略需要升级实际运行 worker 的 daemon 才能生效。
+
 对于已被 Worker 领取但尚未到达 daemon 的 create，支持 `withdraw-create` 的执行端在原回执位置持久登记已撤回的尝试。记录绑定授权作用域内的原 requestID、命令摘要、启动参数和前序尝试编号。领取与撤回在同一 daemon 的同步回执写入区间完成。已开始启动时返回原回执，迟到的旧 create 会被拒绝。网关核对签名 Worker 回传的证明并复核授权，后续可用原 ID 和相同内容重新派发。对端缺少这项证明时保持查询原回执。服务令牌的最后使用时间单独存储，旧 Control 可以读取凭据原记录。
 
 ## 独立助手连接协议
