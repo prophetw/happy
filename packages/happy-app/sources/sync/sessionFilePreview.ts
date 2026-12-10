@@ -101,6 +101,11 @@ export async function loadSessionFilePreview(sessionId: string, id: string) {
         workspaceSessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId,
         dotId: metadata.dotId, dotSessionId: sessionId,
     } : undefined);
+    if (scope && !preview.account.getSessionEncryption(scope.workspaceSessionId)) {
+        // A direct link can restore the Dot before the separate workspace session is hydrated.
+        await sync.refreshDotsSessions();
+        if (!current(preview)) return { ok: false, status: 'expired' } as const;
+    }
     const reply = scope
         ? await readDotFilePreview(scope, randomUUID(), preview.path)
         : await readOrdinaryPreview(preview);
