@@ -1,4 +1,5 @@
 import { randomUUID } from 'expo-crypto';
+import { MMKV } from 'react-native-mmkv';
 import { z } from 'zod';
 import { apiSocket } from './apiSocket';
 import { readDotExecutionFilePreview, readDotFilePreview, type DotWorkReportRequest } from './dotsWorkspaceRead';
@@ -15,13 +16,47 @@ type Preview = FileReference & {
 };
 
 const previews = new Map<string, Preview>();
+const savedPreviews = new MMKV({ id: 'session-file-previews' });
+const previewLimit = 32;
+const referenceSchema = z.object({
+    id: z.string().uuid(), sessionId: z.string(), server: z.string(),
+    path: z.string().min(1).max(4096), line: z.number().int().positive().nullable(),
+    workReport: z.object({
+        workspaceSessionId: z.string(), workspaceId: z.string().uuid(), dotId: z.string().uuid(),
+        dotSessionId: z.string(), taskId: z.string().uuid(),
+    }).optional(),
+});
 
-// References stay in memory. An Expo route or browser history entry contains only the random ID.
-export function storeSessionFilePreview(sessionId: string, reference: FileReference, workReport?: Preview['workReport']) {
+// The route contains only the random ID. The account key protects the reference on this device.
+export async function storeSessionFilePreview(sessionId: string, reference: FileReference, workReport?: Preview['workReport']) {
     const id = randomUUID();
-    if (previews.size >= 32) previews.delete(previews.keys().next().value!);
-    previews.set(id, { ...reference, sessionId, workReport, account: sync.encryption, server: getServerUrl() });
+    const account = sync.encryption;
+    const data = { ...reference, sessionId, workReport, server: getServerUrl() };
+    const preview = { ...data, account };
+    if (previews.size >= previewLimit) previews.delete(previews.keys().next().value!);
+    previews.set(id, preview);
+    try {
+        const encrypted = await account.encryptRaw({ id, ...data });
+        if (current(preview)) {
+            const keys = savedPreviews.getAllKeys();
+            for (const key of keys.slice(0, Math.max(0, keys.length - previewLimit + 1))) savedPreviews.delete(key);
+            savedPreviews.set(id, encrypted);
+        }
+    } catch { /* The current view can still use its in-memory reference. */ }
     return id;
+}
+
+async function restorePreview(sessionId: string, id: string): Promise<Preview | undefined> {
+    const account = sync.encryption;
+    try {
+        const raw = savedPreviews.getString(id);
+        if (!raw) return;
+        const result = referenceSchema.safeParse(await account.decryptRaw(raw));
+        if (!result.success || result.data.id !== id || result.data.sessionId !== sessionId
+            || result.data.server !== getServerUrl() || account !== sync.encryption) return;
+        await sync.ensureSessionReady(sessionId);
+        return { ...result.data, account };
+    } catch { return undefined; }
 }
 
 function current(preview: Preview) {
@@ -58,7 +93,7 @@ async function readOrdinaryPreview(preview: Preview) {
 }
 
 export async function loadSessionFilePreview(sessionId: string, id: string) {
-    const preview = previews.get(id);
+    const preview = previews.get(id) ?? await restorePreview(sessionId, id);
     if (!preview || preview.sessionId !== sessionId || !current(preview)) return { ok: false, status: 'expired' } as const;
     const session = storage.getState().sessions[sessionId];
     const metadata = session?.metadata?.testloopDots;
