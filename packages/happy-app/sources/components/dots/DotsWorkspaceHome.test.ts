@@ -487,7 +487,9 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
 
     // Selecting claude updates models, efforts, and submits agent: 'claude'.
     await press(button(renderer, '新建 Dot'));
-    expect(renderer.root.findByProps({ testID: 'dots-form-agy-hosted-block' }).props.children).toContain('主对话暂不可用');
+    const blockNotice = renderer.root.findByProps({ testID: 'dots-form-agy-hosted-block' }).props.children;
+    expect(blockNotice).toContain('本机宿主尚未配置可用的 AGY ACP 主对话');
+    expect(blockNotice).toContain('派活执行器可单独选择');
     const chatAgents = renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话后端');
     expect(chatAgents?.props.sections[0].options.map((entry: any) => entry.key)).toEqual(['codex', 'claude']);
     await pick(renderer, '对话后端', 'claude');
@@ -539,6 +541,29 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     await pick(renderer, '对话后端', 'codex');
     expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话模型')?.props.selectedKey).toBe('gpt-6.1-sol');
     expect(renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话推理强度')?.props.selectedKey).toBe('xhigh');
+    await press(button(renderer, '关闭创建表单'));
+
+    mocks.data = { projection: { snapshot: {
+        ...snapshot, hostedAgentBlocks: undefined, agentModelOptions: {
+            ...snapshot.agentModelOptions,
+            agy: [{ code: 'claude-sonnet-5-5', value: 'Sonnet', thinkingLevels: ['low'], defaultThinkingLevel: 'low' }],
+        },
+    }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '新建 Dot'));
+    const picker = (title: string) => renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === title);
+    expect(picker('对话后端')?.props.selectedKey).toBe('codex');
+    await pick(renderer, '对话后端', 'agy');
+    expect(picker('对话模型')?.props.selectedKey).toBe('claude-sonnet-5-5');
+    expect(picker('对话推理强度')?.props.selectedKey).toBe('low');
+    await act(async () => {
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('AGY 助理');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('核对工作回执');
+    });
+    await press(button(renderer, '创建 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith(expect.objectContaining({
+        action: 'create', settings: { agent: 'agy', model: 'claude-sonnet-5-5', effort: 'low' },
+    }));
     await press(button(renderer, '关闭创建表单'));
 
     // Legacy snapshot without agentModelOptions.claude hides the executor selector on create.

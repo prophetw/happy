@@ -30,14 +30,11 @@ describe('TestLoop Dots directory protocol', () => {
         expect(() => TestloopDotsRequestSchema.parse({ ...request, requestId: 'not-an-id' })).toThrow();
     });
 
-    it('reads the optional Hosted AGY block without allowing AGY chat settings', () => {
+    it('reads the optional Hosted AGY block from an unconfigured host', () => {
         const hostedAgentBlocks = { agy: 'agy_hosted_acp_unverified' };
         expect(projectTestloopDotsMessages([agent(snapshot({ hostedAgentBlocks }))], workspaceId).snapshot?.hostedAgentBlocks)
             .toEqual(hostedAgentBlocks);
         expect(projectTestloopDotsMessages([agent(snapshot())], workspaceId).snapshot?.hostedAgentBlocks).toBeUndefined();
-        expect(TestloopDotsRequestSchema.safeParse({
-            ...request, settings: { agent: 'agy', model: 'fixture', effort: 'high' },
-        }).success).toBe(false);
     });
 
     it('emits an edit command that only targets one Dot in the workspace', () => {
@@ -345,6 +342,15 @@ it('supports selectable claude chat agent and agentModelOptions while keeping co
     }))], workspaceId);
     expect(dualSnapshot.snapshot?.dots[0]?.settings?.agent).toBe('claude');
     expect(dualSnapshot.snapshot?.agentModelOptions?.claude?.[0]).toMatchObject({ code: 'default', isDefault: true, description: 'Claude Code default' });
+
+    const agySettings = { agent: 'agy', model: 'claude-sonnet-5-5', effort: 'low' };
+    const agyOption = { code: agySettings.model, value: 'Sonnet', thinkingLevels: ['low'], defaultThinkingLevel: 'low' };
+    expect(TestloopDotsRequestSchema.safeParse({ ...request, settings: agySettings }).success).toBe(true);
+    const agySnapshot = projectTestloopDotsMessages([agent(snapshot({
+        dots: [dot], hostedAgy: { modelOptions: [agyOption], settings: { [dot.id]: agySettings } },
+    }))], workspaceId).snapshot;
+    expect(agySnapshot?.dots[0]?.settings).toEqual(agySettings);
+    expect(agySnapshot?.agentModelOptions?.agy).toEqual([agyOption]);
 
     const twelveDots = Array.from({ length: 12 }, (_, idx) => {
         const id = `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`;

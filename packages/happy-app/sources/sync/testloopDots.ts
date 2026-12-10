@@ -46,7 +46,8 @@ export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined
 }
 
 const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.boolean() });
-const dotAgentSchema = z.enum(['codex', 'claude']);
+const dotAgentSchema = z.enum(['codex', 'claude', 'agy']);
+export type DotConversationAgent = z.infer<typeof dotAgentSchema>;
 const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
 const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
@@ -183,10 +184,15 @@ export const TestloopDotsSnapshotSchema = z.object({
     deletedDot: z.object({ id: uuid, sessionId }).strict().optional(),
     deletedDots: z.array(z.object({ requestId: uuid, revision: z.number().int().nonnegative(), id: uuid, sessionId }).strict()).max(50).optional(),
     modelOptions: z.array(modelOptionSchema).optional(),
+    hostedAgy: z.object({
+        modelOptions: z.array(modelOptionSchema),
+        settings: z.record(uuid, modelSettings.extend({ agent: z.literal('agy') })),
+    }).optional(),
     hostedAgentBlocks: z.object({ agy: z.string().optional() }).optional(),
     agentModelOptions: z.object({
         codex: z.array(modelOptionSchema).optional(),
         claude: z.array(modelOptionSchema).optional(),
+        agy: z.array(modelOptionSchema).optional(),
     }).optional(),
     limits: z.unknown().optional(),
     workbench: workbench.optional(),
@@ -200,7 +206,13 @@ export const TestloopDotsSnapshotSchema = z.object({
             && !value.dots.some(dot => dot.id === deletion.id || dot.sessionId === deletion.sessionId)), 'invalid_deleted_dots_binding')
     .refine(value => !value.workbench || (new Set(value.workbench.dots.map(dot => dot.id)).size === value.workbench.dots.length
         && value.workbench.dots.every(dot => value.dots.some(item => item.id === dot.id))
-        && (!value.workbench.detail || value.dots.some(dot => dot.id === value.workbench!.detail!.dotId))), 'workbench_dot_binding_changed');
+        && (!value.workbench.detail || value.dots.some(dot => dot.id === value.workbench!.detail!.dotId))), 'workbench_dot_binding_changed')
+    .transform(snapshot => {
+        const agy = snapshot.hostedAgy;
+        if (!agy) return snapshot;
+        return { ...snapshot, agentModelOptions: { ...snapshot.agentModelOptions, agy: agy.modelOptions },
+            dots: snapshot.dots.map(dot => agy.settings[dot.id] ? { ...dot, settings: agy.settings[dot.id] } : dot) };
+    });
 export type TestloopDotsSnapshot = z.infer<typeof TestloopDotsSnapshotSchema>;
 export type TestloopDot = TestloopDotsSnapshot['dots'][number];
 export type TestloopDotDetail = z.infer<typeof dotDetail>;

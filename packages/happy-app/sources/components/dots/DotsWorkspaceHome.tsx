@@ -20,7 +20,7 @@ import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefault
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot } from '@/sync/testloopDots';
+import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -70,7 +70,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [creating, setCreating] = React.useState(false);
     const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
-    const [agent, setAgent] = React.useState<'codex' | 'claude'>('codex');
+    const [agent, setAgent] = React.useState<DotConversationAgent>('codex');
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
     const [dispatch, setDispatch] = React.useState<NonNullable<TestloopDot['dispatchDefaults']> | null>(null);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
@@ -202,17 +202,19 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const formError = data.errorFor(editing?.id) || openError;
     const archiveError = data.archiveError;
     const workspaceError = data.error || openError;
-    const agentOptionsFor = (targetAgent: 'codex' | 'claude') => (
+    const agentOptionsFor = (targetAgent: DotConversationAgent) => (
         snapshot?.agentModelOptions?.[targetAgent]
         ?? (targetAgent === 'codex' ? (snapshot?.modelOptions ?? []) : [])
     );
     const activeAgent = editing ? (editing.settings?.agent ?? 'codex') : agent;
     const claudeAvailable = Boolean(snapshot?.agentModelOptions?.claude?.length);
+    const agyAvailable = Boolean(snapshot?.agentModelOptions?.agy?.length);
     const agentChoices = [
         { key: 'codex', label: 'Codex' },
         ...(claudeAvailable ? [{ key: 'claude', label: 'Claude Code' }] : []),
+        ...(agyAvailable ? [{ key: 'agy', label: 'AGY' }] : []),
     ];
-    const agentLabel = activeAgent === 'claude' ? 'Claude Code' : 'Codex';
+    const agentLabel = { codex: 'Codex', claude: 'Claude Code', agy: 'AGY' }[activeAgent];
     const modelOptions = agentOptionsFor(activeAgent);
     const chatSettingsValid = (editing && !chatSettingsChanged) || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
     const modelChoices = modelOptions.map(option => ({ key: option.code, label: option.value }));
@@ -223,7 +225,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const createNotice = isDotSetupWeb()
         ? '新 Dot 会自动使用首次配置时授权的项目。'
         : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。';
-    const selectAgent = (nextAgent: 'codex' | 'claude') => {
+    const selectAgent = (nextAgent: DotConversationAgent) => {
         setAgent(nextAgent);
         const options = agentOptionsFor(nextAgent);
         const preferred = nextAgent === 'codex'
@@ -330,13 +332,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text style={s.muted}>名称</Text><TextInput accessibilityLabel="Dot 名称" value={editing ? editName : name}
                         onChangeText={editing ? setEditName : setName} maxLength={80} editable={!formPending} style={s.input} />
                     {(!editing || editing.settings) && <>
-                    {!editing && claudeAvailable && <>
+                    {!editing && (claudeAvailable || agyAvailable) && <>
                         <Text style={s.muted}>对话后端</Text>
                         <View style={s.choiceField}><DotChoicePicker title="对话后端" value={agent} label={agentLabel} choices={agentChoices}
-                            disabled={Boolean(formPending)} onSelect={value => selectAgent(value as 'codex' | 'claude')} /></View>
+                            disabled={Boolean(formPending)} onSelect={value => selectAgent(value as DotConversationAgent)} /></View>
                     </>}
-                    {!editing && snapshot?.hostedAgentBlocks?.agy === 'agy_hosted_acp_unverified' &&
-                        <Text testID="dots-form-agy-hosted-block" style={s.muted}>AGY（Antigravity）主对话暂不可用。宿主尚未验证 AGY 的工具权限与授权网关。派活执行器可单独选择。</Text>}
+                    {!editing && !agyAvailable && snapshot?.hostedAgentBlocks?.agy === 'agy_hosted_acp_unverified' &&
+                        <Text testID="dots-form-agy-hosted-block" style={s.muted}>AGY（Antigravity）主对话暂不可用。本机宿主尚未配置可用的 AGY ACP 主对话。派活执行器可单独选择。</Text>}
                     <Text style={s.muted}>Dot 对话：{activeAgent} · 当前轮次完成后应用</Text>
                     <Text style={s.muted}>模型</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}
