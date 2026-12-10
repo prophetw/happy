@@ -417,7 +417,8 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     // forced by the visibility policy must also be allowed by the worker and
     // the grant; otherwise there is no safe permission default and dispatch
     // fails instead of silently promoting access.
-    const allowedPermissions = new Set([...workerAgent.permissionModes, ...(grantAgent?.permissionModes ?? [])]);
+    const allowedPermissions = new Set(workerAgent.permissionModes
+        .filter(mode => !grantAgent || grantAgent.permissionModes.includes(mode)));
     const ambientPermission = ambientDispatchPermissionMode(dispatchPolicy, c, allowedPermissions);
     if (ambientPermission === undefined) throw new OptionsDenied();
     const model = requested.model ?? ambientDispatchModel(dispatchPolicy, c);

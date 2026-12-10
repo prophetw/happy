@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
-    optionCatalogSchema, taskOptionsSchema, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
+    optionCatalogSchema, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
 
 const catalog: OptionCatalogEntry[] = [
     { agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol'], permissionModes: ['default', 'auto', 'safe-yolo', 'read-only', 'yolo'],
@@ -275,6 +275,14 @@ describe('owner account dispatch visibility policy', () => {
         expect(filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [readCodex] }, readWorker, undefined), noSafe).agents).toEqual([]);
         expect(() => resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex], noSafe)).toThrow(OptionsDenied);
         expect(() => resolveTaskOptions({ permissionMode: 'auto' }, readWorker, undefined, 'codex', [readCodex], noSafe)).toThrow(OptionsDenied);
+
+        // A hidden-default replacement must be in both allowlists, not just one:
+        // the connection grant narrows the worker's list and can remove read-only.
+        const hideDefaultOnly: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['default'] }] };
+        const grantDefault: ConnectionOptions = { agents: [{ agent: 'codex', models: [], permissionModes: ['default'] }] };
+        expect(() => resolveTaskOptions({}, readWorker, grantDefault, 'codex', [readCodex], hideDefaultOnly)).toThrow(OptionsDenied);
+        const grantReadOnly: ConnectionOptions = { agents: [{ agent: 'codex', models: [], permissionModes: ['default', 'read-only'] }] };
+        expect(resolveTaskOptions({}, readWorker, grantReadOnly, 'codex', [readCodex], hideDefaultOnly).permissionMode).toBe('read-only');
     });
 
     it('keeps CodeBuddy bypass and fullAccess independent in both catalog copies', () => {
