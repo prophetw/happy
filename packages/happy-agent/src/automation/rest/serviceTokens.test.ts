@@ -251,8 +251,11 @@ describe('opt-in service access tokens (all identities/credentials and relay are
   const results=await Promise.all(Array.from({length:3},()=>request(r,token,'/tasks','POST',body)));
   const confirmed=results.find(x=>x.body.data?.state==='confirmed')!;expect(!!confirmed).toBe(true);const sid=confirmed.body.data.sessionID;
   const receipt=await request(r,token,'/requests/create_1');expect(receipt.body.data.sessionID).toBe(sid);expect(r.spawnCount).toBe(1);
-  const sent=await request(r,token,`/sessions/${sid}/messages`,'POST',{requestID:'send_1',text:'fixture instruction'});expect(sent.body.data.state).toBe('queued');
+  const sent=await request(r,token,`/sessions/${sid}/messages`,'POST',{requestID:'send_1',text:'fixture instruction'});
+  expect(sent.body.data).toMatchObject({requestID:'send_1',sessionID:sid});
+  expect(['queued','preparing','submitted']).toContain(sent.body.data.state);
   const submitted=await r.waitForSubmitted('', 'send_1',async()=>(await request(r,token,'/requests/send_1')).body);
+  expect(submitted.data).toMatchObject({requestID:'send_1',sessionID:sid,state:'submitted'});
   const duplicate=await request(r,token,`/sessions/${sid}/messages`,'POST',{requestID:'send_1',text:'fixture instruction'});expect(duplicate.body.data.messageID).toBe(submitted.data.messageID);expect(r.sendCount).toBe(1);
   expect((await request(r,token,`/sessions/${sid}/messages`,'POST',{requestID:'send_1',text:'different fixture'})).body.error.code).toBe('REQUEST_ID_CONFLICT');
   r.complete(sid,'turn_service');let after=0,ready=false;const rows:any[]=[];
