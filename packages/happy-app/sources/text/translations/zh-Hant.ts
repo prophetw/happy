@@ -720,7 +720,9 @@ export const zhHant: TranslationStructure = {
         fullView: {
             description: '描述',
             inputParams: '輸入參數',
+            copyInputParams: '複製輸入參數',
             output: '輸出',
+            copyOutput: '複製輸出',
             error: '錯誤',
             completed: '工具已成功完成',
             noOutput: '未產生輸出',

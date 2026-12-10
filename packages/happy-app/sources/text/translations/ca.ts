@@ -688,7 +688,9 @@ export const ca: TranslationStructure = {
         fullView: {
             description: 'Descripció',
             inputParams: 'Paràmetres d\'entrada',
+            copyInputParams: 'Copia els paràmetres d\'entrada',
             output: 'Sortida',
+            copyOutput: 'Copia la sortida',
             error: 'Error',
             completed: 'Eina completada amb èxit',
             noOutput: 'No s\'ha produït cap sortida',

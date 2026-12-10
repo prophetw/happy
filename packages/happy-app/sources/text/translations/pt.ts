@@ -687,7 +687,9 @@ export const pt: TranslationStructure = {
         fullView: {
             description: 'Descrição',
             inputParams: 'Parâmetros de entrada',
+            copyInputParams: 'Copiar parâmetros de entrada',
             output: 'Saída',
+            copyOutput: 'Copiar saída',
             error: 'Erro',
             completed: 'Ferramenta concluída com sucesso',
             noOutput: 'Nenhuma saída foi produzida',

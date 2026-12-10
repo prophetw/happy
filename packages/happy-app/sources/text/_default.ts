@@ -767,7 +767,9 @@ export const en = {
         fullView: {
             description: 'Description',
             inputParams: 'Input Parameters',
+            copyInputParams: 'Copy input parameters',
             output: 'Output',
+            copyOutput: 'Copy output',
             error: 'Error',
             completed: 'Tool completed successfully',
             noOutput: 'No output was produced',

@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { Text, View, ScrollView, Platform, useWindowDimensions } from 'react-native';
+import { Text, View, ScrollView, Platform, Pressable, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import { ToolCall, Message } from '@/sync/typesMessage';
 import { CodeView } from '../CodeView';
 import { Metadata } from '@/sync/storageTypes';
@@ -9,7 +10,7 @@ import { toolResultText } from '@/utils/toolResult';
 import { getToolFullViewComponent } from './views/_all';
 import { layout } from '../layout';
 import { useLocalSetting } from '@/sync/storage';
-import { StyleSheet } from 'react-native-unistyles';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
 import { ToolError } from './ToolError';
 import { ToolSectionView } from './ToolSectionView';
@@ -28,6 +29,11 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
     const screenWidth = useWindowDimensions().width;
     const devModeEnabled = (useLocalSetting('devModeEnabled') || __DEV__);
     const wideContent = getToolSummaryCategory(tool.name) === 'edit';
+    // Copy exactly the text each section renders, so long JSON and multiline
+    // output arrive complete.
+    const inputText = tool.input ? JSON.stringify(tool.input, null, 2) ?? '' : '';
+    const hasOutput = tool.state === 'completed' && tool.result != null;
+    const outputText = hasOutput ? toolResultText(tool.result) ?? '' : '';
 
     return (
         <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
@@ -57,21 +63,25 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
                             <View style={styles.sectionHeader}>
                                 <Ionicons name="log-in" size={20} color="#5856D6" />
                                 <Text style={styles.sectionTitle}>{t('tools.fullView.inputParams')}</Text>
+                                {inputText.trim().length > 0 && (
+                                    <SectionCopyButton text={inputText} label={t('tools.fullView.copyInputParams')} />
+                                )}
                             </View>
-                            <CodeView code={JSON.stringify(tool.input, null, 2)} />
+                            <CodeView code={inputText} />
                         </View>
                     )}
 
                     {/* Result/Output */}
-                    {tool.state === 'completed' && tool.result != null && (
+                    {hasOutput && (
                         <View style={styles.section}>
                             <View style={styles.sectionHeader}>
                                 <Ionicons name="log-out" size={20} color="#34C759" />
                                 <Text style={styles.sectionTitle}>{t('tools.fullView.output')}</Text>
+                                {outputText.trim().length > 0 && (
+                                    <SectionCopyButton text={outputText} label={t('tools.fullView.copyOutput')} />
+                                )}
                             </View>
-                            <CodeView
-                                code={typeof tool.result === 'string' ? tool.result : JSON.stringify(tool.result, null, 2)}
-                            />
+                            <CodeView code={outputText} />
                         </View>
                     )}
 
@@ -153,6 +163,53 @@ export function ToolFullView({ tool, metadata, messages = [], focusFile }: ToolF
     );
 }
 
+// The glyph is deliberately small, so widen the touch target well past it.
+const COPY_HIT_SLOP = { top: 10, bottom: 10, left: 12, right: 12 };
+
+function SectionCopyButton({ text, label }: { text: string; label: string }) {
+    const { theme } = useUnistyles();
+    const [copied, setCopied] = React.useState(false);
+    const resetTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    React.useEffect(() => () => {
+        if (resetTimerRef.current) {
+            clearTimeout(resetTimerRef.current);
+        }
+    }, []);
+
+    const handleCopy = React.useCallback(async () => {
+        try {
+            await Clipboard.setStringAsync(text);
+            setCopied(true);
+            if (resetTimerRef.current) {
+                clearTimeout(resetTimerRef.current);
+            }
+            resetTimerRef.current = setTimeout(() => setCopied(false), 1500);
+        } catch (error) {
+            console.error('Failed to copy tool section:', error);
+        }
+    }, [text]);
+
+    return (
+        <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={copied ? t('common.copied') : label}
+            hitSlop={COPY_HIT_SLOP}
+            onPress={handleCopy}
+            style={({ pressed }) => [
+                styles.sectionCopyAction,
+                pressed && styles.sectionCopyActionPressed,
+            ]}
+        >
+            <Ionicons
+                name={copied ? 'checkmark' : 'copy-outline'}
+                size={18}
+                color={theme.colors.text}
+            />
+        </Pressable>
+    );
+}
+
 const styles = StyleSheet.create((theme) => ({
     container: {
         flex: 1,
@@ -184,6 +241,14 @@ const styles = StyleSheet.create((theme) => ({
         alignItems: 'center',
         marginBottom: 12,
         gap: 8,
+    },
+    sectionCopyAction: {
+        marginLeft: 'auto',
+        padding: 4,
+        justifyContent: 'center',
+    },
+    sectionCopyActionPressed: {
+        opacity: 0.5,
     },
     sectionTitle: {
         fontSize: 17,

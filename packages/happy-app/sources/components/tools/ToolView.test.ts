@@ -6,6 +6,8 @@ import type { ToolCall } from '@/sync/typesMessage';
 
 const settings = vi.hoisted(() => ({ compact: false, platform: 'ios', width: 390 }));
 const router = vi.hoisted(() => ({ push: vi.fn() }));
+const clipboard = vi.hoisted(() => ({ setStringAsync: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('expo-clipboard', () => clipboard);
 vi.mock('react-native', async () => {
     const React = await import('react');
     const host = (name: string) => (props: any) => React.createElement(name, props, props.children);
@@ -109,6 +111,7 @@ afterEach(() => {
     settings.platform = 'ios';
     settings.width = 390;
     router.push.mockClear();
+    clipboard.setStringAsync.mockClear();
 });
 
 describe('tool rendering on mobile and web', () => {
@@ -266,6 +269,54 @@ describe('tool rendering on mobile and web', () => {
             tool: { ...tool('future_tool'), state: 'error', result: undefined },
         }));
         expect(JSON.stringify(full.toJSON())).toContain('tools.fullView.error');
+    });
+
+    it('copies the complete input and output of a generic MCP tool detail', async () => {
+        const input = { machineID: 'machineA', nested: { models: ['a', 'b'], limit: 10 } };
+        const result = 'line one\nline two\n{"ok":true,"count":42}';
+        const full = render(React.createElement(ToolFullView, {
+            tool: { ...tool('mcp__happy__options', input), state: 'completed', result },
+        }));
+        const buttons = full.root.findAllByType('Pressable');
+        expect(buttons).toHaveLength(2);
+        expect(buttons[0].props.accessibilityLabel).toBe('tools.fullView.copyInputParams');
+        expect(buttons[1].props.accessibilityLabel).toBe('tools.fullView.copyOutput');
+        const codes = full.root.findAllByType('CodeView').map((node: any) => node.props.code);
+        expect(codes).toEqual([JSON.stringify(input, null, 2), result]);
+
+        await act(async () => { await buttons[0].props.onPress(); });
+        expect(clipboard.setStringAsync).toHaveBeenLastCalledWith(codes[0]);
+        expect(full.root.findAllByType('Pressable')[0].props.accessibilityLabel).toBe('common.copied');
+
+        await act(async () => { await buttons[1].props.onPress(); });
+        expect(clipboard.setStringAsync).toHaveBeenLastCalledWith(result);
+        expect(full.root.findAllByType('Pressable')[1].props.accessibilityLabel).toBe('common.copied');
+    });
+
+    it('copies object output as the JSON its block displays', async () => {
+        const result = { models: [{ id: 'a' }, { id: 'b' }], next: null };
+        const full = render(React.createElement(ToolFullView, {
+            tool: { ...tool('mcp__happy__options', { machineID: 'machineA' }), state: 'completed', result },
+        }));
+        const code = full.root.findAllByType('CodeView')[1].props.code;
+        expect(code).toBe(JSON.stringify(result, null, 2));
+        await act(async () => { await full.root.findAllByType('Pressable')[1].props.onPress(); });
+        expect(clipboard.setStringAsync).toHaveBeenLastCalledWith(code);
+    });
+
+    it('offers no copy action for empty or whitespace-only sections', () => {
+        const empty = render(React.createElement(ToolFullView, {
+            tool: { ...tool('mcp__happy__options', null), state: 'completed', result: '' },
+        }));
+        expect(empty.root.findAllByType('Pressable')).toHaveLength(0);
+
+        const whitespace = render(React.createElement(ToolFullView, {
+            tool: { ...tool('mcp__happy__options', {}), state: 'completed', result: '  \n  ' },
+        }));
+        // Only the non-empty "{}" input keeps an actionable copy button.
+        expect(whitespace.root.findAllByType('Pressable')).toHaveLength(1);
+        expect(whitespace.root.findAllByType('Pressable')[0].props.accessibilityLabel)
+            .toBe('tools.fullView.copyInputParams');
     });
 
     it('renders shell input distinctly from its output and keeps failures visible', () => {

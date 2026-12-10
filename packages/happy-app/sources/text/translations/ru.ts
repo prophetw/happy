@@ -704,7 +704,9 @@ export const ru: TranslationStructure = {
         fullView: {
             description: 'Описание',
             inputParams: 'Входные параметры',
+            copyInputParams: 'Копировать входные параметры',
             output: 'Результат',
+            copyOutput: 'Копировать результат',
             error: 'Ошибка',
             completed: 'Инструмент выполнен успешно',
             noOutput: 'Результат не получен',

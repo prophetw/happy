@@ -732,7 +732,9 @@ export const zhHans: TranslationStructure = {
         fullView: {
             description: '描述',
             inputParams: '输入参数',
+            copyInputParams: '复制输入参数',
             output: '输出',
+            copyOutput: '复制输出',
             error: '错误',
             completed: '工具已成功完成',
             noOutput: '未产生输出',

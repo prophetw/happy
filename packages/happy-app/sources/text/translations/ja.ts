@@ -689,7 +689,9 @@ export const ja: TranslationStructure = {
         fullView: {
             description: '説明',
             inputParams: '入力パラメータ',
+            copyInputParams: '入力パラメータをコピー',
             output: '出力',
+            copyOutput: '出力をコピー',
             error: 'エラー',
             completed: 'ツールが正常に完了しました',
             noOutput: '出力がありません',
