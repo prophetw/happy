@@ -603,7 +603,9 @@ export class ScopedWorker {
                 && laterTurnCompleted && !awaitingInput && !!messageID && sentSeq !== undefined && boundStart > sentSeq
                 && !!endedAt && !!processID && t.processID === processID,
             idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
-            externalRunning: latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID),
+            // A confirmed process exit ends its ownership of all turns seen through this cursor.
+            externalRunning: process !== 'stopped'
+                && (latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID)),
             ...this.schedulingProof(local, state.process) };
         if (!workspace) return result;
         if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);

@@ -257,6 +257,52 @@ it('recovers a genuinely killed dispatcher before its send boundary and fails st
     const session=f.sessions().find(s=>s.id===a.sessionID);process.kill(-session.metadata.hostPid,'SIGKILL');
     await until(async()=>{await f.tick();return f.state('one')==='failed';});expect(f.messages(a.sessionID).filter(m=>m.localId)).toHaveLength(1);
 });
+
+it('releases a stale later turn after confirmed exit and dispatches only the original waiter', async () => {
+    const f = setup(), { sessionID } = await f.create('stale-turn', { mode: 'legacy' });
+    const receipt = async (requestID: string) => (await f.call('requests.get', { requestID })).data;
+    await f.send(sessionID, 'old', 'missing-directory/failure.txt');
+    await f.tick();
+    f.release('old');
+    await until(() => f.messages(sessionID).some(m => m.content.content.ev?.status === 'failed'));
+    const old = await receipt('old');
+    const ghostSeq = f.messages(sessionID).length + 1;
+    appendFileSync(join(f.root, 'sessions', sessionID, 'events'), JSON.stringify({
+        id: 'stale-start', seq: ghostSeq,
+        content: { role: 'session', content: { role: 'agent', turn: 'stale-child-turn', ev: { t: 'turn-start' } } },
+    }) + '\n');
+    const waiter = await f.send(sessionID, 'next');
+    await f.tick();
+    expect(await receipt('old')).toMatchObject({ executionState: 'blocked', queueReason: 'external_turn_running' });
+    expect(await receipt('next')).toMatchObject({ queueID: waiter.queueID, queueReason: 'session_turn', executionDispatched: false });
+
+    const [previous] = f.sessions();
+    const rpc = f.transport.rpc;
+    f.transport.rpc = async (machine, command, grant) => {
+        const reply = await rpc(machine, command, grant);
+        if (command.operation === 'status' && command.sessionID === sessionID && reply.process === 'running'
+            && f.sessions()[0].metadata.hostPid === previous.metadata.hostPid) return { ...reply, process: 'unknown' };
+        return reply;
+    };
+    await f.tick();
+    expect(await receipt('next')).toMatchObject({ queueID: waiter.queueID, queueReason: 'session_turn', executionDispatched: false });
+
+    process.kill(-previous.metadata.hostPid, 'SIGKILL');
+    const [machine] = await f.transport.machines();
+    await until(async () => (await f.transport.rpc(machine, { version: 1, operation: 'status', sessionID })).process === 'stopped');
+    await f.tick();
+
+    expect(await receipt('old')).toMatchObject({ executionState: 'failed', seq: old.seq, turnID: 'turn' + old.seq });
+    const resumed = await receipt('next');
+    expect(resumed).toMatchObject({ queueID: waiter.queueID, sessionID, executionState: 'running', executionDispatched: true });
+    expect(resumed.seq).toBeGreaterThan(ghostSeq);
+    expect(f.sessions()).toHaveLength(1);
+    expect(f.sessions()[0].metadata.hostPid).not.toBe(previous.metadata.hostPid);
+    f.release('next');
+    await until(async () => { await f.tick(); return f.state('next') === 'completed'; });
+    expect(f.messages(sessionID).filter(m => m.localId).map(m => m.seq)).toEqual([old.seq, resumed.seq]);
+});
+
 it('resumes an inactive session before delivering only the new request, even with an interrupted historical turn', async () => {
     const f = setup(), { sessionID } = await f.create('original');
     await f.send(sessionID, 'old');

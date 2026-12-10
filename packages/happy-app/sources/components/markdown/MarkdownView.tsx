@@ -58,7 +58,7 @@ export const MarkdownView = React.memo((props: {
     const router = useRouter();
     const navigateToSession = useNavigateToSession();
 
-    const handleLinkPress = React.useCallback((url: string) => {
+    const handleLinkPress = React.useCallback(async (url: string) => {
         const sessionId = markdownSessionId(url);
         if (sessionId) {
             navigateToSession(sessionId);
@@ -71,7 +71,7 @@ export const MarkdownView = React.memo((props: {
         const origin = props.sessionId;
         const reference = origin && parseMarkdownFileReference(url);
         if (origin && reference) {
-            const preview = storeSessionFilePreview(origin, reference, props.workReport);
+            const preview = await storeSessionFilePreview(origin, reference, props.workReport);
             const href = { pathname: '/session/[id]/file', params: { id: origin, preview } } as const;
             if (props.onOpenFilePreview) props.onOpenFilePreview(href);
             else router.push(href);

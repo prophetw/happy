@@ -1032,9 +1032,10 @@ function patchDescription(changes: unknown): string {
 }
 
 export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unknown>, state: CodexTurnState): CodexMapperResult {
-    const speed = state.tokenSpeedTracker?.observe(message);
+    const subagent = pickProviderSubagent(message);
+    const speed = subagent ? undefined : state.tokenSpeedTracker?.observe(message);
     const result = mapCodexMcpMessageToSessionEnvelopesInner(message, state);
-    const text = state.textStream?.map(message);
+    const text = subagent ? undefined : state.textStream?.map(message);
     if (text !== null && text !== undefined) {
         result.envelopes = text;
         if (text.length && !state.currentTurnId && typeof message.turn_id === 'string') {
@@ -1070,26 +1071,25 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             }
         }
     }
-    ensureCodexEnvelopeTurn(result);
+    ensureCodexEnvelopeTurn(result, subagent ? pickString(message.turn_id ?? message.turnId) : undefined);
     return result;
 }
 
-function ensureCodexEnvelopeTurn(result: Pick<CodexMapperResult, 'currentTurnId' | 'envelopes'>): void {
-    // Automatic continuations may deliver content without a task_started event.
-    // Keep usage-only service envelopes turn-less for older client compatibility.
+function ensureCodexEnvelopeTurn(result: Pick<CodexMapperResult, 'currentTurnId' | 'envelopes'>, childTurn?: string): void {
+    // Automatic main-thread continuations can emit content before task_started.
+    // Child content keeps its sidechain turn when the main thread is idle.
     const requiresTurn = (envelope: SessionEnvelope) => envelope.role === 'agent'
         && !envelope.turn
         && !(envelope.ev.t === 'service' && !envelope.ev.text.trim() && envelope.usage);
     if (!result.envelopes.some(requiresTurn)) return;
 
-    const turn = result.currentTurnId ?? createId();
-    result.envelopes = result.envelopes.map((envelope) => requiresTurn(envelope)
-        ? { ...envelope, turn }
-        : envelope);
-    if (!result.currentTurnId) {
-        result.envelopes.unshift(createEnvelope('agent', { t: 'turn-start' }, { turn }));
+    if (!result.currentTurnId && result.envelopes.some(envelope => !envelope.subagent && requiresTurn(envelope))) {
+        result.currentTurnId = createId();
+        result.envelopes.unshift(createEnvelope('agent', { t: 'turn-start' }, { turn: result.currentTurnId }));
     }
-    result.currentTurnId = turn;
+    result.envelopes = result.envelopes.map((envelope) => requiresTurn(envelope)
+        ? { ...envelope, turn: result.currentTurnId ?? childTurn ?? envelope.subagent }
+        : envelope);
 }
 
 function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unknown>, state: CodexTurnState): CodexMapperResult {
@@ -1192,7 +1192,8 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
             providerSubagentToSessionSubagent,
             subagentTitles,
         );
-        const turnOpts = buildEnvelopeOptions(state.currentTurnId);
+        const sender = resolveSessionSubagent(message, providerSubagentToSessionSubagent);
+        const turnOpts = buildEnvelopeOptions(state.currentTurnId, sender);
         const envelopes: SessionEnvelope[] = [];
 
         if (type === 'collab_agent_begin') {
