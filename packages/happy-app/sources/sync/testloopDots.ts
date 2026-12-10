@@ -340,6 +340,8 @@ export function testloopWorkQueueReason(reason: string): string {
         preparation_interrupted: '准备进程中断，需原请求恢复', session_process_unknown: '执行进程状态待确认', execution_unavailable: '等待执行端恢复',
         dispatch_receipt_unknown: '正在确认原交办是否送达，确认后自动继续；不会重复派发。',
         external_turn_running: '执行会话还有其他轮次在运行，正在核对其结果。',
+        process_stopped_without_result: '进程已退出，未取得本轮结果',
+        turn_ended_process_unconfirmed: '已看到轮次结束，进程状态待确认',
         observation_unavailable: '暂时无法读取执行状态，系统正在自动重试；原任务没有被停止。',
         hosted_task_unavailable: '最新执行状态暂时无法读取，系统正在自动核对原请求。',
         QUEUE_CAPACITY_EXCEEDED: '执行机的持久队列已满，本次未获入队回执。',
