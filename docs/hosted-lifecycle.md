@@ -18,6 +18,41 @@
 - `clearHostedDot(同一个 clear request)`：同步。仅在调用方完成 Relay 会话轮换后调用。Happy 保留 epoch floor，清除自身 journal/config/control/events/recovery/bootstrap 与该独占 home 的 sessions/archived_sessions，保留认证和记忆。清理 receipt 先于 fence 解除；崩溃重试沿用原请求。
 - `assertHostedDotStopped(binding)`：供配置切换使用。调用方须持有共享 launch lock 直到其配置提交；校验 producer 不活跃、无待处理 clear、runtime lock 可获得。它不负责主动停止。
 
+### AGY 主对话
+
+Hosted Dot 主对话当前支持 Codex 和 Claude。设置 `runner: "agy"` 调用生命周期启动、直接运行 Hosted CLI 或使用 `--models` 探测目录，都会在启动原生进程之前返回 `agy_hosted_acp_unverified`。开放 AGY 主对话需要验证内建工具的权限限制，以及按 Dot 授权加载和撤销的 MCP 网关。
+
+TestLoop 工作台可在快照顶层发布 `hostedAgentBlocks: { agy: "agy_hosted_acp_unverified" }`。Happy 创建表单据此显示原因。AGY 派活仍通过该 Dot 独立的派活执行器目录选择。
+
+#### 复验断线后的原生回放
+
+在 Happy 仓库根目录运行 Node 22 的探针。它发送一条独立的测试输入，在写入管道后立即或等待 350 ms 强制断开，随后从新进程加载相同的原生会话。每次调用使用新会话，只发送一次输入。
+
+```sh
+node packages/happy-cli/scripts/probe-agy-hosted-resume.mjs /absolute/test-fixture/launch-acp 0
+node packages/happy-cli/scripts/probe-agy-hosted-resume.mjs /absolute/test-fixture/launch-acp 350
+```
+
+启动器必须在临时隔离环境内运行 AGY 1.5.27，并把测试工作区映射为 `/project`。同一次调用的两个进程共用隔离 HOME。探针只传入临时 HOME、基础 PATH 和 LANG。启动器使用自己的绝对路径。工具审批一律拒绝，ACP 文件和终端能力关闭，MCP 列表为空。
+
+Linux 上可在一次性测试目录放置经核验的 `agy`、可执行的 `launch-acp` 和已获授权、只读挂载的测试身份文件 `auth-mount`。在该目录新建 `project/.agents/agents/hosted-receipt.md`，其 YAML front matter 设置 `name: hosted-receipt`、`description: Isolated receipt probe`、`mainAgent: true`、`subagent: false`、`tools: []`、`mcpServers: []`。新建 `home/.gemini/antigravity-cli/settings.json`，内容为 `{"useG1Credits":false}`。以下启动器只读挂载授权文件，原生历史写入测试目录。
+
+```sh
+#!/bin/sh
+set -eu
+fixture=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec /usr/bin/bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --symlink usr/bin /bin \
+  --proc /proc --dev /dev --tmpfs /tmp --ro-bind "$fixture/agy" /agy \
+  --bind "$fixture/home" /private --bind "$fixture/project" /project \
+  --ro-bind "$fixture/auth-mount" /private/.gemini/antigravity-cli/antigravity-oauth-token \
+  --ro-bind /etc/resolv.conf /etc/resolv.conf --ro-bind /etc/ssl/certs /etc/ssl/certs \
+  --clearenv --setenv HOME /private --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 \
+  --chdir /project /agy "$@" --agent hosted-receipt
+```
+
+输出包含是否回放了本次文本、是否出现原生消息 ID 和本次独立的客户端输入 ID。2026-12-10 的 1.5.27 实测中，两次都加载了原会话。立即断开时没有用户块，350 ms 时回放了匹配的文本，但缺少这两个 ID。两次均未收到 prompt 终态响应，工具调用均为零。单次样本的时序可能变化，收到终态或会话标识不匹配时探针返回非零。
+
 ## 所有权和安全边界
 
 正式消费者通过本页接口访问私有账本。start/recover/clear 使用 launch 与 runtime 锁，控制遵循 control→launch 顺序。写入使用限制大小的原子文件发布并同步父目录。所有读写拒绝符号链接，冷迁旧 JSON 限制 128 MiB 并校验 inode 与字节快照。进程身份绑定 PID、启动时间和 boot ID。

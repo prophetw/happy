@@ -39,6 +39,17 @@ function fixture() {
 function replace(file: string, value: unknown, mode = 0o600) {
     const tmp = file + '.' + randomUUID(); writeFileSync(tmp, JSON.stringify(value), { mode }); chmodSync(tmp, mode); renameSync(tmp, file);
 }
+it('blocks an unverified AGY launch before creating the Dot directory', () => {
+    const f = fixture();
+    try {
+        const directory = join(f.directory, 'new-dot');
+        const config = { ...f.config, runner: 'agy', directory };
+        expect(() => startHostedDot({ config, entrypoint: process.execPath })).toThrow('agy_hosted_acp_unverified');
+        expect(existsSync(directory)).toBe(false);
+        replace(join(f.directory, 'config.json'), { ...f.config, runner: 'agy' });
+        expect(() => statusHostedDot(f.binding)).toThrow('agy_hosted_acp_unverified');
+    } finally { rmSync(f.directory, { recursive: true, force: true }); }
+});
 for (const target of ['config.json', 'reset-epoch.json'] as const) {
     for (const timing of ['onOpen', 'onRead'] as const) it(`${target}: ${timing} rename discards old bytes and reopens the current private inode`, () => {
         const f = fixture(), file = join(f.directory, target); let replacements = 0;

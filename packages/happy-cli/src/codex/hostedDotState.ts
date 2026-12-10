@@ -58,8 +58,15 @@ export type CodexHostedDotConfig = z.infer<typeof CodexHostedDotConfig>;
 export type ClaudeHostedDotConfig = z.infer<typeof ClaudeHostedDotConfig>;
 export type HostedDotConfig = z.infer<typeof HostedDotConfig>;
 export type HostedDotRunnerKind = 'codex' | 'claude';
-export function hostedDotRunner(config: HostedDotConfig): HostedDotRunnerKind {
-    return 'runner' in config && config.runner === 'claude' ? 'claude' : 'codex';
+export function hostedDotRunner(raw: unknown): HostedDotRunnerKind {
+    const runner = raw && typeof raw === 'object' && 'runner' in raw ? raw.runner : undefined;
+    if (runner === undefined || runner === 'codex') return 'codex';
+    if (runner === 'claude') return runner;
+    if (runner === 'agy') throw Error('agy_hosted_acp_unverified');
+    throw Error('hosted_runner_unsupported');
+}
+export function parseHostedDotConfig(raw: unknown): HostedDotConfig {
+    return hostedDotRunner(raw) === 'claude' ? ClaudeHostedDotConfig.parse(raw) : CodexHostedDotConfig.parse(raw);
 }
 export function hostedDotRuntimeHome(config: HostedDotConfig): string {
     return 'claudeHome' in config ? config.claudeHome : config.codexHome;

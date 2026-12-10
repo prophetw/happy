@@ -20,7 +20,7 @@ import { ApiSessionClient, type ReceivedSessionMessage } from '../api/apiSession
 import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
-import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, HostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, hostedDotProviderConfigSchema, hostedDotRunner, hostedDotRuntimeHome, hostedDotSettingsSchema, type CodexHostedDotConfig, type HostedAttachmentRef, type HostedState } from './hostedDotState';
+import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, parseHostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, hostedDotProviderConfigSchema, hostedDotRunner, hostedDotRuntimeHome, hostedDotSettingsSchema, type HostedDotConfig, type CodexHostedDotConfig, type HostedAttachmentRef, type HostedState } from './hostedDotState';
 import { hostedProjectGatewayNames, type HostedDotBackend, type HostedDotBackendHost, type HostedDotInputFailure, type HostedDotSettings, type HostedDotTerminalTurn, type HostedModelOption } from './hostedDotBackend';
 import {
     HOSTED_THREAD_PROBE_TIMEOUT_MS,
@@ -493,7 +493,7 @@ function createCodexHostedBackend(
     return backend;
 }
 export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<void> {
-    const config = HostedDotConfig.parse(raw), dir = config.directory, runner = hostedDotRunner(config);
+    const config = parseHostedDotConfig(raw), dir = config.directory, runner = hostedDotRunner(config);
     for (const path of [dir, hostedDotRuntimeHome(config)]) {
         mkdirSync(path, { recursive: true, mode: 0o700 });
         if (lstatSync(path).isSymbolicLink()) throw new Error('hosted_directory_symlink');
@@ -1347,7 +1347,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
 export async function main(): Promise<void> {
     if (process.argv.length === 4 && process.argv[2] === '--models') {
         const raw = readPrivate(process.argv[3]);
-        if (raw && typeof raw === 'object' && (raw as { runner?: unknown }).runner === 'claude') {
+        if (hostedDotRunner(raw) === 'claude') {
             const { probeClaudeModelCatalog } = await import('../claude/hostedClaudeRunner');
             process.stdout.write(JSON.stringify(await probeClaudeModelCatalog(raw)));
             return;

@@ -183,6 +183,7 @@ export const TestloopDotsSnapshotSchema = z.object({
     deletedDot: z.object({ id: uuid, sessionId }).strict().optional(),
     deletedDots: z.array(z.object({ requestId: uuid, revision: z.number().int().nonnegative(), id: uuid, sessionId }).strict()).max(50).optional(),
     modelOptions: z.array(modelOptionSchema).optional(),
+    hostedAgentBlocks: z.object({ agy: z.string().optional() }).optional(),
     agentModelOptions: z.object({
         codex: z.array(modelOptionSchema).optional(),
         claude: z.array(modelOptionSchema).optional(),

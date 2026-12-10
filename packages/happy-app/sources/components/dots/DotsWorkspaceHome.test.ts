@@ -470,6 +470,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     const snapshot = {
         schemaVersion: 1, workspaceId: 'workspace-id', revision: 2, requestId: 'list-claude', ok: true,
         dots: [dot, claudeDot],
+        hostedAgentBlocks: { agy: 'agy_hosted_acp_unverified' },
         modelOptions: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
         agentModelOptions: {
             codex: [{ code: 'gpt-6.1-sol', value: 'Sol', thinkingLevels: ['xhigh'], defaultThinkingLevel: 'xhigh' }],
@@ -486,7 +487,9 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
 
     // Selecting claude updates models, efforts, and submits agent: 'claude'.
     await press(button(renderer, '新建 Dot'));
-    expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(true);
+    expect(renderer.root.findByProps({ testID: 'dots-form-agy-hosted-block' }).props.children).toContain('主对话暂不可用');
+    const chatAgents = renderer.root.findAllByType('NativeOptionsPicker').find((n: any) => n.props.title === '对话后端');
+    expect(chatAgents?.props.sections[0].options.map((entry: any) => entry.key)).toEqual(['codex', 'claude']);
     await pick(renderer, '对话后端', 'claude');
     await pick(renderer, '对话模型', 'opus');
     await pick(renderer, '对话推理强度', 'max');
@@ -503,6 +506,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     await press(button(renderer, '关闭创建表单'));
 
     await press(button(renderer, '管理 Claude 助理'));
+    expect(renderer.root.findAllByProps({ testID: 'dots-form-agy-hosted-block' })).toHaveLength(0);
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(false);
     const joinedTexts = renderer.root.findAllByType('Text')
         .map((n: any) => Array.isArray(n.props.children) ? n.props.children.join('') : n.props.children);
@@ -544,6 +548,7 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
     await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
     await press(button(renderer, '新建 Dot'));
+    expect(renderer.root.findAllByProps({ testID: 'dots-form-agy-hosted-block' })).toHaveLength(0);
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(false);
     await act(async () => renderer.unmount());
 });

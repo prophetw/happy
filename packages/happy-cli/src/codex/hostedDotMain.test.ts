@@ -48,9 +48,27 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
     sendSessionProtocolMessageVerified = async (envelope: unknown, localId: string) => { await h.flush(); h.sent.push({ localId, envelope }); };
     sendSessionProtocolMessagesVerified = async (rows: any[]) => { await h.flush(); h.sent.push(...rows); return rows.map(row => row.localId); };
 } }));
-import { runHostedDot } from './hostedDotMain';
+import { main, runHostedDot } from './hostedDotMain';
 import { CodexRpcError } from './codexAppServerClient';
 import { readHostedAdmission, requestHostedAdmission } from './hostedDotAdmission';
+it.each([['agy', 'agy_hosted_acp_unverified'], ['unknown-runner', 'hosted_runner_unsupported']])(
+    'rejects the %s Hosted runner before launching or probing Codex', async (runner, code) => {
+        const dir = mkdtempSync(join(tmpdir(), 'hosted-runner-check-'));
+        const config = { runner, executable: 'codex', args: [], provider: 'fixture', codexHome: dir };
+        const file = join(dir, 'probe.json');
+        const argv = process.argv;
+        try {
+            await expect(runHostedDot(config)).rejects.toThrow(code);
+            writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+            process.argv = [...argv.slice(0, 2), '--models', file];
+            await expect(main()).rejects.toThrow(code);
+            expect(h.clients).toHaveLength(0);
+        } finally {
+            process.argv = argv;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    },
+);
 function fixture(gateway = false, imported = false, seed?: (state: any) => void, _sqlite = false, options?: {
     token: string;
     config: Partial<ReturnType<typeof HostedDotConfig.parse>>;

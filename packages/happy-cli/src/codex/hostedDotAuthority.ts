@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { hash, HOSTED_STATE_MAX_BYTES, HostedAuthorityMetadata, HostedDotConfig } from './hostedDotState';
+import { hash, HOSTED_STATE_MAX_BYTES, HostedAuthorityMetadata, parseHostedDotConfig } from './hostedDotState';
 import { hostedStorageBackend, readHostedStorage, type HostedArchivedInput, type HostedInputKey } from './hostedDotStorage';
 
 export const HOSTED_INPUT_AUTHORITY_VERSION = 1 as const;
@@ -65,7 +65,7 @@ function readSnapshot(expected: Request, observe: (value: unknown, revision: num
     assertNotClearing(expected.directory);
     const directoryStamp = stamp(expected.directory);
     const configFile = join(expected.directory, 'config.json'), stateFile = join(expected.directory, 'state.json');
-    const configRead = readBounded(configFile), config = HostedDotConfig.parse(configRead.value);
+    const configRead = readBounded(configFile), config = parseHostedDotConfig(configRead.value);
     if (config.dotId !== expected.dotId || config.sessionId !== expected.sessionId || config.directory !== expected.directory)
         throw new Error('hosted_authority_binding_changed');
     if (hostedStorageBackend(expected.directory) !== 'sqlite') throw Error('hosted_storage_migration_required');

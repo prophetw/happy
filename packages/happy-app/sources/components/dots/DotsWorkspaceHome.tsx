@@ -335,6 +335,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         <View style={s.choiceField}><DotChoicePicker title="对话后端" value={agent} label={agentLabel} choices={agentChoices}
                             disabled={Boolean(formPending)} onSelect={value => selectAgent(value as 'codex' | 'claude')} /></View>
                     </>}
+                    {!editing && snapshot?.hostedAgentBlocks?.agy === 'agy_hosted_acp_unverified' &&
+                        <Text testID="dots-form-agy-hosted-block" style={s.muted}>AGY（Antigravity）主对话暂不可用。宿主尚未验证 AGY 的工具权限与授权网关。派活执行器可单独选择。</Text>}
                     <Text style={s.muted}>Dot 对话：{activeAgent} · 当前轮次完成后应用</Text>
                     <Text style={s.muted}>模型</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}

@@ -30,6 +30,16 @@ describe('TestLoop Dots directory protocol', () => {
         expect(() => TestloopDotsRequestSchema.parse({ ...request, requestId: 'not-an-id' })).toThrow();
     });
 
+    it('reads the optional Hosted AGY block without allowing AGY chat settings', () => {
+        const hostedAgentBlocks = { agy: 'agy_hosted_acp_unverified' };
+        expect(projectTestloopDotsMessages([agent(snapshot({ hostedAgentBlocks }))], workspaceId).snapshot?.hostedAgentBlocks)
+            .toEqual(hostedAgentBlocks);
+        expect(projectTestloopDotsMessages([agent(snapshot())], workspaceId).snapshot?.hostedAgentBlocks).toBeUndefined();
+        expect(TestloopDotsRequestSchema.safeParse({
+            ...request, settings: { agent: 'agy', model: 'fixture', effort: 'high' },
+        }).success).toBe(false);
+    });
+
     it('emits an edit command that only targets one Dot in the workspace', () => {
         const update = { schemaVersion: 1 as const, requestId: otherRequest, action: 'update' as const,
             dotId: dot.id, name: '新名称', instruction: '新职责' };

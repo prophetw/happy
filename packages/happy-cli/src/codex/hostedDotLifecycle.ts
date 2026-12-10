@@ -3,7 +3,7 @@ import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSyn
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { z } from 'zod';
-import { HostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
+import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
 import { withLockedHostedAdmission } from './hostedDotAdmission';
 import { hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
@@ -108,7 +108,7 @@ function binding(raw: HostedDotBinding) { const b = Binding.parse(raw); safePath
 function configFor(b: HostedDotBinding) {
     const file = join(b.directory, 'config.json');
     if (!present(file)) return null;
-    const config = HostedDotConfig.parse(read(file));
+    const config = parseHostedDotConfig(read(file));
     if (config.directory !== b.directory || config.dotId !== b.dotId || config.sessionId !== b.sessionId) throw Error('hosted_lifecycle_binding_changed');
     return config;
 }
@@ -231,7 +231,7 @@ export function recoverHostedDot(raw: HostedDotBinding) {
     const release = lock(join(b.directory, 'launch.lock')); try { return recoverLocked(b); } finally { release(); }
 }
 export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: string; settings?: z.infer<typeof settingsSchema>; authFile?: string }) {
-    const desired = HostedDotConfig.parse(raw.config), b = binding({ directory: desired.directory, dotId: desired.dotId, sessionId: desired.sessionId });
+    const desired = parseHostedDotConfig(raw.config), b = binding({ directory: desired.directory, dotId: desired.dotId, sessionId: desired.sessionId });
     safePath(raw.entrypoint); if (!lstatSync(raw.entrypoint).isFile()) throw Error('hosted_lifecycle_entrypoint_invalid');
     mkdirSync(b.directory, { recursive: true, mode: 0o700 });
     const release = lock(join(b.directory, 'launch.lock'));
