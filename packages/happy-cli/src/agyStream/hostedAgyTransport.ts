@@ -1,0 +1,212 @@
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, realpath, rename, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { isAbsolute, join } from 'node:path';
+import { Readable, Writable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
+import { ndJsonStream, type NewSessionRequest } from '@agentclientprotocol/sdk';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { HostedTaskGateway } from '../codex/hostedDotState';
+
+type Options = {
+    executable: string;
+    agyHome: string;
+    instructions: string;
+    servers: Record<string, unknown>;
+    currentServers(): Record<string, unknown>;
+};
+
+type McpCall = { ServerName: string; ToolName: string; Arguments: Record<string, unknown> };
+type AcpStream = ReturnType<typeof ndJsonStream>;
+type AcpMessage = AcpStream['readable'] extends ReadableStream<infer Message> ? Message : never;
+const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+function nativeMcpCall(tool: Record<string, unknown>): McpCall | undefined {
+    const { ServerName, ToolName, Arguments } = record(tool.args);
+    if (tool.name !== 'call_mcp_tool' || tool.kind !== 'execute' || typeof ServerName !== 'string'
+        || typeof ToolName !== 'string' || !Arguments || typeof Arguments !== 'object' || Array.isArray(Arguments)) return;
+    const call = { ServerName, ToolName, Arguments: Arguments as Record<string, unknown> };
+    return isDeepStrictEqual(tool.args, call) && isDeepStrictEqual(tool.rawInput, call) ? call : undefined;
+}
+
+/** AGY 1.5.27 carries its typed tool identity in extension fields removed by the generic ACP SDK. */
+class AgyApprovals {
+    private session?: string;
+    private request: unknown;
+    private observed = new Map<string, McpCall>();
+    private issued = new Set<string>();
+    private pending = new Map<string, McpCall>();
+    constructor(private allows: (call: McpCall) => boolean) {}
+
+    reset() {
+        this.session = undefined;
+        this.request = undefined;
+        this.observed.clear();
+        this.issued.clear();
+        this.pending.clear();
+    }
+
+    outgoing(message: AcpMessage) {
+        if (!('method' in message)) return;
+        if (message.method === 'session/cancel') this.reset();
+        if (message.method === 'session/prompt' && 'id' in message) {
+            this.reset();
+            const id = record(message.params).sessionId;
+            if (typeof id === 'string') { this.session = id; this.request = message.id; }
+        }
+    }
+
+    incoming(message: AcpMessage): AcpMessage | undefined {
+        if (!('method' in message)) {
+            if (message.id === this.request) this.reset();
+            return;
+        }
+        const params = record(message.params);
+        const active = this.session !== undefined && this.session === params.sessionId;
+        if (message.method === 'session/update' && active) {
+            const tool = record(params.update);
+            const id = tool.toolCallId;
+            if (typeof id !== 'string' || !['tool_call', 'tool_call_update'].includes(String(tool.sessionUpdate))) return;
+            if (tool.status === 'completed' || tool.status === 'failed') {
+                this.observed.delete(id); this.pending.delete(id); return;
+            }
+            const call = nativeMcpCall(tool);
+            if (call && (tool.status === 'pending' || tool.status === 'in_progress')) this.observed.set(id, call);
+        }
+        if (message.method !== 'session/request_permission' || !('id' in message)) return;
+        const tool = record(params.toolCall);
+        const call = nativeMcpCall(tool);
+        const id = tool.toolCallId;
+        const accept = active && typeof id === 'string' && tool.status === 'pending' && !!call
+            && !this.issued.has(id) && isDeepStrictEqual(this.observed.get(id), call) && this.allows(call);
+        const kind = accept ? 'allow_once' : 'reject_once';
+        const option = Array.isArray(params.options) ? params.options.find(o => record(o).kind === kind) : undefined;
+        const optionId = record(option).optionId;
+        if (accept && typeof optionId === 'string') { this.issued.add(id); this.pending.set(id, call); }
+        return { jsonrpc: '2.0', id: message.id, result: { outcome: typeof optionId === 'string'
+            ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } };
+    }
+
+    consume(call: McpCall) {
+        for (const [id, approved] of this.pending) {
+            if (!isDeepStrictEqual(approved, call)) continue;
+            this.pending.delete(id);
+            return this.allows(call);
+        }
+        return false;
+    }
+}
+
+async function writeProfileFile(profile: string, name: string, text: string) {
+    const tmp = join(profile, '.' + randomUUID());
+    await writeFile(tmp, text, { mode: 0o600, flag: 'wx' });
+    await rename(tmp, join(profile, name));
+}
+
+export async function openHostedAgyTransport(options: Options): Promise<{
+    stream: AcpStream; mcpServers: NewSessionRequest['mcpServers']; close(): Promise<void>;
+}> {
+    if (!isAbsolute(options.executable) || !isAbsolute(options.agyHome) || !options.instructions.trim()) throw Error('hosted_agy_profile_invalid');
+    const servers = HostedTaskGateway.shape.servers.parse(options.servers);
+    const profile = join(options.agyHome, 'hosted-profile');
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    if (await realpath(profile) !== profile) throw Error('hosted_agy_profile_invalid');
+    await writeProfileFile(profile, 'role.md', '---\nname: happy-hosted-dot\ndescription: Hosted Dot\nmainAgent: true\nsubagent: false\ntools: []\nmcpServers: []\n---\n' + options.instructions + '\n');
+    await writeProfileFile(profile, 'policy.json', JSON.stringify({ useG1Credits: false, permissions: {
+        ask: ['mcp(*)'], deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)'],
+    } }));
+
+    let closed = false;
+    const current = (name: string) => {
+        try { return !closed && Object.hasOwn(servers, name) && isDeepStrictEqual(options.currentServers()[name], servers[name]); }
+        catch { return false; }
+    };
+    const catalogs = new Map<string, Set<string>>();
+    const approvals = new AgyApprovals(call => current(call.ServerName) && catalogs.get(call.ServerName)?.has(call.ToolName) === true);
+    const tokens = new Map(Object.keys(servers).map(name => [name, randomBytes(32).toString('base64url')]));
+    const clients = new Map<string, { client: Client; ready: Promise<void> }>();
+    async function clientFor(name: string) {
+        let existing = clients.get(name);
+        if (!existing) {
+            const client = new Client({ name: 'happy-hosted-agy', version: '1' }, { capabilities: {} });
+            const { command, args } = servers[name];
+            const ready = client.connect(new StdioClientTransport({ command, args, stderr: 'ignore' }));
+            existing = { client, ready };
+            clients.set(name, existing);
+            ready.catch(() => { if (clients.get(name)?.client === client) clients.delete(name); void client.close().catch(() => {}); });
+        }
+        await existing.ready;
+        if (!current(name)) throw Error('hosted_agy_gateway_revoked');
+        return existing.client;
+    }
+
+    const gateway = createServer(async (req, res) => {
+        const name = req.url?.slice(1) ?? '';
+        if (!current(name) || req.headers.authorization !== 'Bearer ' + tokens.get(name)) { res.writeHead(403).end(); return; }
+        if (req.method !== 'POST') { res.writeHead(405).end(); return; }
+        const server = new Server({ name, version: '1' }, { capabilities: { tools: {} } });
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        res.on('close', () => { void server.close().catch(() => {}); });
+        server.setRequestHandler(ListToolsRequestSchema, async ({ params }) => {
+            const client = await clientFor(name);
+            const result = await client.listTools(params);
+            if (!current(name)) throw Error('hosted_agy_gateway_revoked');
+            const names = params?.cursor ? (catalogs.get(name) ?? new Set<string>()) : new Set<string>();
+            result.tools.forEach(tool => names.add(tool.name));
+            catalogs.set(name, names);
+            return result;
+        });
+        server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+            const client = await clientFor(name);
+            if (!approvals.consume({ ServerName: name, ToolName: params.name, Arguments: params.arguments ?? {} })) throw Error('hosted_agy_tool_not_approved');
+            return client.callTool(params, undefined, { timeout: servers[name].tool_timeout_sec * 1000 });
+        });
+        try {
+            await server.connect(transport);
+            await transport.handleRequest(req, res);
+        } catch {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+        }
+    });
+    await new Promise<void>((resolve, reject) => { gateway.once('error', reject); gateway.listen(0, '127.0.0.1', resolve); });
+    const address = gateway.address();
+    if (!address || typeof address === 'string') throw Error('hosted_agy_gateway_unavailable');
+    const mcpServers: NewSessionRequest['mcpServers'] = [...tokens].map(([name, token]) => ({
+        type: 'http', name, url: 'http://127.0.0.1:' + address.port + '/' + name,
+        headers: [{ name: 'Authorization', value: 'Bearer ' + token }],
+    }));
+    const child = spawn(options.executable, ['--profile', profile], { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'ignore'] });
+    async function close() {
+        if (closed) return;
+        closed = true;
+        approvals.reset();
+        gateway.close(); gateway.closeAllConnections();
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+            const exited = once(child, 'close').catch(() => {});
+            child.kill('SIGTERM');
+            const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
+            try { await exited; } finally { clearTimeout(timer); }
+        }
+        await Promise.allSettled([...clients.values()].map(({ client }) => client.close()));
+    }
+    try { await once(child, 'spawn'); } catch (error) { await close(); throw error; }
+    child.once('exit', () => { void close(); });
+    const raw = ndJsonStream(Writable.toWeb(child.stdin) as WritableStream<Uint8Array>, Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>);
+    const writer = raw.writable.getWriter();
+    const stream: AcpStream = {
+        writable: new WritableStream({ async write(message) { approvals.outgoing(message); await writer.write(message); } }),
+        readable: raw.readable.pipeThrough(new TransformStream({ async transform(message, controller) {
+            const reply = approvals.incoming(message);
+            if (reply) await writer.write(reply); else controller.enqueue(message);
+        } })),
+    };
+    return { stream, mcpServers, close };
+}

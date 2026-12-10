@@ -1,0 +1,281 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ClientSideConnection, type ContentBlock, type SessionConfigOption, type SessionNotification } from '@agentclientprotocol/sdk';
+import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
+import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
+import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
+import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
+import type { HostedDotBackend, HostedDotBackendHost, HostedDotInputRow, HostedDotSettings, HostedModelOption } from '../codex/hostedDotBackend';
+import { openHostedAgyTransport } from './hostedAgyTransport';
+
+type Transport = Awaited<ReturnType<typeof openHostedAgyTransport>>;
+type Servers = Record<string, unknown>;
+const supportedModel = 'claude-sonnet-5-5';
+const nativeNotFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+
+// The installed SDK leaves a request pending if its peer exits. Every RPC is also fenced by its transport.
+function rpc<T>(operation: Promise<T>, signal: AbortSignal, timeoutMs?: number): Promise<T> {
+    return new Promise((resolve, reject) => {
+        const clean = () => { signal.removeEventListener('abort', lost); clearTimeout(timer); };
+        const lost = () => { clean(); reject(Error('hosted_agy_transport_lost')); };
+        const timer = timeoutMs === undefined ? undefined : setTimeout(() => { clean(); reject(Error('hosted_agy_rpc_timeout')); }, timeoutMs);
+        signal.addEventListener('abort', lost, { once: true });
+        if (signal.aborted) lost();
+        operation.then(value => { clean(); resolve(value); }, error => { clean(); reject(error); });
+    });
+}
+
+class AgySession {
+    readonly connection: ClientSideConnection;
+    id?: string;
+    images = false;
+    private options: SessionConfigOption[] = [];
+
+    constructor(readonly transport: Transport, update: (event: SessionNotification) => void) {
+        this.connection = new ClientSideConnection(() => ({
+            sessionUpdate: async event => {
+                if (event.update.sessionUpdate === 'config_option_update') this.options = event.update.configOptions;
+                update(event);
+            },
+            // The transport handles only its currently authorized MCP tools. Deny any other request.
+            requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        }), transport.stream);
+    }
+
+    async start(prior?: string, beforeNew?: () => void) {
+        const c = this.connection;
+        const info = await rpc(c.initialize({ protocolVersion: 1, clientInfo: { name: 'happy-hosted-dot', version: '1' },
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }), c.signal, 15_000);
+        if (info.protocolVersion !== 1 || info.agentInfo?.version !== '1.5.27' || !info.agentCapabilities?.loadSession)
+            throw Error('agy_hosted_acp_unverified');
+        this.images = info.agentCapabilities.promptCapabilities?.image === true;
+        const params = { cwd: '/project', mcpServers: this.transport.mcpServers };
+        if (!prior) beforeNew?.();
+        const result = prior ? await rpc(c.loadSession({ ...params, sessionId: prior }), c.signal, 30_000)
+            : await rpc(c.newSession(params), c.signal, 30_000);
+        // AGY 1.5.27 echoes the loaded ID although base ACP makes it optional in the load response.
+        if (!('sessionId' in result) || typeof result.sessionId !== 'string' || !result.sessionId ||
+            prior && result.sessionId !== prior) throw Error('hosted_native_thread_mismatch');
+        this.id = result.sessionId;
+        this.options = result.configOptions ?? [];
+    }
+
+    private selector(name: string) {
+        return this.options.find(option => option.type === 'select' && (option.id === name || option.category === name));
+    }
+
+    private async select(name: string, code: string) {
+        const selector = this.selector(name);
+        if (!selector || !flattenConfigSelectOptions(selector.options).some(option => option.code === code))
+            throw Error('hosted_model_effort_unsupported');
+        if (selector.currentValue === code) return;
+        const response = await rpc(this.connection.setSessionConfigOption({ sessionId: this.id!, configId: selector.id, value: code }),
+            this.connection.signal, 15_000);
+        this.options = response.configOptions;
+        if (this.selector(name)?.currentValue !== code) throw Error('hosted_model_effort_unsupported');
+    }
+
+    async modelOption(): Promise<HostedModelOption> {
+        await this.select('model', supportedModel);
+        const model = flattenConfigSelectOptions(this.selector('model')!.options).find(option => option.code === supportedModel)!;
+        const thought = this.selector('thought_level');
+        const normalize = (value: string) => value === 'extra' ? 'xhigh' : value;
+        const levels = thought ? flattenConfigSelectOptions(thought.options).map(option => normalize(option.code))
+            .filter(level => hostedDotEffortSchema.safeParse(level).success) : ['none'];
+        const preferred = thought ? normalize(thought.currentValue) : 'none';
+        if (!levels.includes(preferred)) throw Error('hosted_model_effort_unsupported');
+        return { code: model.code, value: model.value, thinkingLevels: [...new Set(levels)], defaultThinkingLevel: preferred, isDefault: true };
+    }
+
+    async apply(settings: HostedDotSettings) {
+        const option = await this.modelOption();
+        if (settings.model !== option.code || !option.thinkingLevels.includes(settings.effort)) throw Error('hosted_model_effort_unsupported');
+        const thought = this.selector('thought_level');
+        if (thought) {
+            const choices = flattenConfigSelectOptions(thought.options);
+            const native = choices.find(value => value.code === settings.effort)
+                ?? choices.find(value => settings.effort === 'xhigh' && value.code === 'extra');
+            if (!native) throw Error('hosted_model_effort_unsupported');
+            await this.select('thought_level', native.code);
+        }
+    }
+}
+
+export async function probeAgyHostedModels(raw: unknown): Promise<HostedModelOption[]> {
+    const launch = AgyHostedLaunch.strict().parse(raw);
+    const directory = await mkdtemp(join(tmpdir(), 'happy-agy-models-'));
+    let transport: Transport | undefined;
+    try {
+        transport = await openHostedAgyTransport({ executable: launch.executable, agyHome: directory,
+            instructions: 'Return the available model configuration.', servers: {}, currentServers: () => ({}) });
+        const native = new AgySession(transport, () => {});
+        await native.start();
+        return [await native.modelOption()];
+    } finally {
+        try { await transport?.close(); } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+}
+
+type LiveTurn = {
+    id: string; row: HostedDotInputRow; number: number; text: string; warning: boolean;
+    started: boolean; textStream: CodexSessionTextStream; closed: Promise<void>;
+};
+
+export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHostedDotConfig, currentServers: () => Servers): HostedDotBackend {
+    const state = host.state;
+    let session: AgySession | undefined, live: LiveTurn | undefined;
+    let currentInstructions = '', servers: Servers = {};
+    const add = (envelope: SessionEnvelope) => { if (host.addOutput(envelope)) host.persist(); };
+    function started(turn: LiveTurn) {
+        if (turn.started) return;
+        turn.started = true;
+        host.onTurnStarted(turn.row, turn.id);
+        add(createEnvelope('agent', { t: 'turn-start' }, { id: 'turn-start:' + turn.id, turn: turn.id }));
+    }
+    function visible(turn: LiveTurn, delta?: string) {
+        if (!turn.text && !delta) return;
+        if (delta !== undefined) turn.text += delta;
+        const item = turn.id + '-' + turn.number;
+        for (const envelope of turn.textStream.map({ thread_id: state.threadId, turn_id: turn.id, item_id: item,
+            ...(delta === undefined ? { type: 'agent_message', message: turn.text } : { type: 'agent_message_delta', delta }) }) ?? []) add(envelope);
+        if (delta === undefined) { turn.text = ''; turn.number++; }
+    }
+    function update(event: SessionNotification) {
+        // session/load can replay complete history. Only a live local handoff owns output and receipts.
+        const turn = live;
+        if (!turn || event.sessionId !== state.threadId) return;
+        const u = event.update;
+        if (!['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(u.sessionUpdate)) return;
+        host.notificationTransaction(() => {
+            started(turn);
+            if (turn.warning) { visible(turn, nativeNotFound); turn.warning = false; }
+            if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') {
+                if (u.content.text === nativeNotFound) turn.warning = true;
+                else visible(turn, u.content.text);
+                return;
+            }
+            visible(turn);
+            if (u.sessionUpdate === 'agent_thought_chunk' && u.content.type === 'text') {
+                add(createEnvelope('agent', { t: 'text', text: u.content.text, thinking: true },
+                    { id: turn.id + ':thought:' + turn.number++, turn: turn.id }));
+            } else if (u.sessionUpdate === 'tool_call') {
+                const name = u.title || 'MCP';
+                add(createEnvelope('agent', { t: 'tool-call-start', call: u.toolCallId, name, title: name, description: name, args: {} },
+                    { id: turn.id + ':call:' + u.toolCallId, turn: turn.id }));
+            } else if (u.sessionUpdate === 'tool_call_update' && (u.status === 'completed' || u.status === 'failed')) {
+                add(createEnvelope('agent', { t: 'tool-call-end', call: u.toolCallId, isError: u.status === 'failed' },
+                    { id: turn.id + ':result:' + u.toolCallId, turn: turn.id }));
+            }
+        });
+    }
+    async function disconnect() {
+        const old = session;
+        session = undefined;
+        await old?.transport.close();
+    }
+    async function open(nextServers: Servers, instructions: string) {
+        await disconnect();
+        if (!state.threadId && (state.creating || state.inputs.some(row => ['dispatching', 'accepted', 'unknown'].includes(row.status))))
+            throw Error('hosted_thread_creation_unconfirmed');
+        const native = new AgySession(await openHostedAgyTransport({ executable: config.executable, agyHome: config.agyHome,
+            instructions, servers: nextServers, currentServers }), update);
+        try {
+            await native.start(state.threadId ?? undefined, () => { state.creating = true; host.persist(); });
+            // Persist the returned anchor as soon as new/load succeeds, before a separate model RPC can fail.
+            state.threadId = native.id!;
+            state.creating = false;
+            state.threadInstructionsDigest = hash(instructions);
+            host.persist();
+            await native.apply(host.getSettings());
+            session = native;
+            servers = nextServers;
+            currentInstructions = instructions;
+            native.connection.signal.addEventListener('abort', () => {
+                if (session === native) { host.onTransportLost(); host.wakeLoop(); }
+            }, { once: true });
+        } catch (error) { await native.transport.close(); throw error; }
+    }
+    const instructionsNow = async () => host.currentInstructions(await host.readGlobalInstructions());
+    const reconcile = async () => {
+        host.notificationTransaction(() => {
+            for (const row of state.inputs) if (row.epoch === state.epoch && ['dispatching', 'accepted', 'unknown'].includes(row.status))
+                host.markUnconfirmed(row, 'hosted_input_unconfirmed');
+            host.persist();
+        });
+    };
+    return {
+        runner: 'agy', supportsSteering: false, supportsBootstrap: false,
+        async connect(initial) { await open(initial, await instructionsNow()); },
+        async readModels() { return [await session!.modelOption()]; },
+        recoverNativeThread: reconcile, reconcileNativeThread: reconcile,
+        async applyTaskServers(next) { await open(next, currentInstructions); return true; },
+        async ensureProjectGateways(next) {
+            if (!session || hash(next) !== hash(servers) || hash(next) !== hash(currentServers()))
+                throw Error('hosted_project_mcp_unavailable');
+        },
+        async rotateNativeThreadIfNeeded(next, instructions) {
+            if (instructions && hash(instructions) !== state.threadInstructionsDigest) {
+                await open(next, instructions); return { metadataDirty: true };
+            }
+            return { metadataDirty: false };
+        },
+        async applySettings(next) { await session!.apply(next); },
+        async reconnectAndResume(next) { await open(next, await instructionsNow()); return true; },
+        async ensureMemoryPolicy() {},
+        async startTurn({ row, promptText, inputItems, settings }) {
+            const native = session;
+            if (!native || live || !state.threadId || native.id !== state.threadId) throw Error('hosted_agy_not_connected');
+            const content: ContentBlock[] = promptText ? [{ type: 'text', text: promptText }] : [];
+            const images = host.readPreparedImages(inputItems);
+            if (images.length && !native.images) {
+                host.rejectInput(row, { code: 'hosted_model_image_unsupported', reason: '当前 AGY 模型不支持图片输入。' }); host.persist(); return;
+            }
+            for (const image of images) content.push({ type: 'image', data: image.data, mimeType: image.mediaType });
+            if (!content.length) throw Error('hosted_agy_empty_input');
+            if (hash(currentServers()) !== hash(servers) ||
+                !host.admissionPermits(false) || host.isStopping() || session !== native) return;
+            if (settings.model !== supportedModel) throw Error('hosted_model_effort_unsupported');
+            let settled!: () => void;
+            const closed = new Promise<void>(resolve => { settled = resolve; });
+            const turn: LiveTurn = { id: 'agy-' + hash([state.epoch, row.id]), row, started: false, number: 0, text: '',
+                warning: false, textStream: new CodexSessionTextStream(), closed };
+            row.status = 'dispatching'; row.turnId = turn.id; row.beforeTurns = []; state.status = 'running';
+            host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
+            live = turn;
+            const finish = (status: 'completed' | 'failed' | 'interrupted') => host.notificationTransaction(() => {
+                started(turn); visible(turn);
+                add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status },
+                    { id: 'turn-end:' + turn.id, turn: turn.id }));
+                host.finishInput(row, { status, ...(status === 'failed' ? { failure: { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
+                host.persist();
+            });
+            try {
+                const result = await rpc(native.connection.prompt({ sessionId: native.id!, prompt: content,
+                    _meta: { hostedDotInputId: turn.id } }), native.connection.signal);
+                if (result.stopReason === 'cancelled') finish('interrupted');
+                else if (result.stopReason === 'end_turn') finish(turn.warning ? 'failed' : 'completed');
+                else if (['max_tokens', 'max_turn_requests', 'refusal'].includes(result.stopReason)) finish('failed');
+                else throw Error('hosted_input_unconfirmed');
+            } catch (error) {
+                if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'number') finish('failed');
+                else { host.markUnconfirmed(row, 'hosted_input_unconfirmed'); host.persist(); }
+            } finally { live = undefined; settled(); }
+        },
+        async abortTurn(options) {
+            const turn = live, native = session;
+            if (!turn || !native?.id) return;
+            try {
+                await rpc(Promise.all([native.connection.cancel({ sessionId: native.id }), turn.closed]), native.connection.signal,
+                    options?.gracePeriodMs ?? 3_000);
+            } catch {
+                if (live === turn) { host.markUnconfirmed(turn.row, 'hosted_input_unconfirmed'); host.persist(); }
+                await disconnect(); host.onTransportLost(); host.wakeLoop();
+            }
+        },
+        sessionMetadataPatch(settings) { return { flavor: 'agy', agyAcpSessionId: state.threadId ?? undefined,
+            hostedDotThreadId: state.threadId ?? undefined, hostedDotAgent: 'agy', hostedDotSettings: { ...settings },
+            currentModelCode: settings.model, currentThoughtLevelCode: settings.effort }; },
+        disconnect,
+    };
+}

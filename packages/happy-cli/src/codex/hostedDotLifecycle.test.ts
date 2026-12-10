@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, saveHostedStorage } from './hostedDotStorage';
 import { statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot } from './hostedDotLifecycle';
-import { HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
+import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
     paths: new Map<number, string>(),
@@ -48,6 +48,26 @@ it('blocks an unverified AGY launch before creating the Dot directory', () => {
         expect(existsSync(directory)).toBe(false);
         replace(join(f.directory, 'config.json'), { ...f.config, runner: 'agy' });
         expect(() => statusHostedDot(f.binding)).toThrow('agy_hosted_acp_unverified');
+    } finally { rmSync(f.directory, { recursive: true, force: true }); }
+});
+it('clears only its bound AGY profile and preserves external authentication and other Dot homes', async () => {
+    const f = fixture(), agyHome = join(f.directory, 'agy'), foreign = join(f.directory, 'other-agy');
+    try {
+        const config = AgyHostedDotConfig.parse({ ...f.binding, version: 1, happyHome: f.config.happyHome,
+            serverUrl: f.config.serverUrl, instruction: 'fixture', runner: 'agy', executable: '/fixture/launcher',
+            agyHome, model: 'claude-sonnet-5-5', effort: 'high' });
+        replace(join(f.directory, 'config.json'), config);
+        mkdirSync(agyHome); mkdirSync(foreign);
+        checkHostedAgyHome(agyHome, config.dotId, config.directory, true);
+        checkHostedAgyHome(foreign, randomUUID(), config.directory, true);
+        mkdirSync(join(agyHome, 'hosted-profile')); mkdirSync(join(foreign, 'hosted-profile'));
+        writeFileSync(join(agyHome, 'external-reference'), 'keep');
+        const c = { ...f.binding, epoch: 1, agyHome, requestId: randomUUID() };
+        await expect(prepareHostedDotClear({ ...c, agyHome: foreign })).rejects.toThrow('hosted_agy_home_unbound');
+        await prepareHostedDotClear(c); clearHostedDot(c); clearHostedDot(c);
+        expect(existsSync(join(agyHome, 'hosted-profile'))).toBe(false);
+        expect(existsSync(join(agyHome, 'external-reference'))).toBe(true);
+        expect(existsSync(join(foreign, 'hosted-profile'))).toBe(true);
     } finally { rmSync(f.directory, { recursive: true, force: true }); }
 });
 for (const target of ['config.json', 'reset-epoch.json'] as const) {

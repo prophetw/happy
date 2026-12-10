@@ -20,7 +20,7 @@ import { ApiSessionClient, type ReceivedSessionMessage } from '../api/apiSession
 import { FileEventMessageSchema, UserMessageSchema } from '../api/types';
 import { mapCodexMcpMessageToSessionEnvelopes, type CodexTurnState } from './utils/sessionProtocolMapper';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
-import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, parseHostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, hostedDotProviderConfigSchema, hostedDotRunner, hostedDotRuntimeHome, hostedDotSettingsSchema, type HostedDotConfig, type CodexHostedDotConfig, type HostedAttachmentRef, type HostedState } from './hostedDotState';
+import { compactSettledDispatchSnapshots, compactFinalTextOutputs, reclaimDeliveredOutputPrefix, hostedProducerIdentity, checkHostedAgyHome, parseHostedDotConfig, loadHostedState, readPrivate, savePrivate, addOutput, HostedTaskGateway, hash, hostedTaskStatusNotice, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, HOSTED_MAX_ATTACHMENTS_PER_MESSAGE, hostedDotProviderConfigSchema, hostedDotRunner, hostedDotRuntimeHome, hostedDotSettingsSchema, type HostedDotConfig, type CodexHostedDotConfig, type HostedAttachmentRef, type HostedState } from './hostedDotState';
 import { hostedProjectGatewayNames, type HostedDotBackend, type HostedDotBackendHost, type HostedDotInputFailure, type HostedDotSettings, type HostedDotTerminalTurn, type HostedModelOption } from './hostedDotBackend';
 import {
     HOSTED_THREAD_PROBE_TIMEOUT_MS,
@@ -498,6 +498,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         mkdirSync(path, { recursive: true, mode: 0o700 });
         if (lstatSync(path).isSymbolicLink()) throw new Error('hosted_directory_symlink');
     }
+    if ('agyHome' in config) checkHostedAgyHome(config.agyHome, config.dotId, dir, true);
     const fd = openSync(join(dir, 'runtime.lock'), 'a', 0o600);
     if (spawnSync('flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd] }).status !== 0) {
         closeSync(fd); throw new Error('hosted_already_running');
@@ -965,7 +966,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             admissionPermits: activeTurn => admission.permits(activeTurn),
             readPreparedImages: items => readPreparedHostedImages(items),
         };
-        if (runner === 'claude') {
+        if ('agyHome' in config) {
+            const { createAgyHostedBackend } = await import('../agyStream/hostedAgyRunner');
+            backend = createAgyHostedBackend(backendHost, config, taskGateway);
+        } else if (runner === 'claude') {
             const { createClaudeHostedBackend } = await import('../claude/hostedClaudeRunner');
             backend = createClaudeHostedBackend(backendHost, config as Extract<HostedDotConfig, { runner: 'claude' }>);
         } else {
@@ -1069,10 +1073,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             mirroredInstruction = written;
         };
         const refreshTaskServers = async (next: Record<string, unknown>, digest = hash(next)) => {
-            if (Date.now() < refreshRetryAt && (runner !== 'claude' || digest === failedGatewayDigest)) return false;
+            if (Date.now() < refreshRetryAt && (runner === 'codex' || digest === failedGatewayDigest)) return false;
             try {
                 // A changed policy (including revocation) supersedes an earlier failed attach.
-                if (digest !== taskServersDigest || runner === 'claude' && failedGatewayDigest !== undefined && digest !== failedGatewayDigest) {
+                if (digest !== taskServersDigest || runner !== 'codex' && failedGatewayDigest !== undefined && digest !== failedGatewayDigest) {
                     if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
                 }
                 await backend!.ensureProjectGateways?.(next);
@@ -1089,7 +1093,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 persist();
                 failedGatewayDigest = digest;
                 refreshRetryAt = Date.now() + 30_000;
-                if (runner === 'claude') {
+                if (runner !== 'codex') {
                     const code = error instanceof Error && ['hosted_project_mcp_resume_pending',
                         'hosted_project_mcp_unavailable', 'hosted_project_mcp_catalog_mismatch'].includes(error.message)
                         ? error.message : 'hosted_mcp_refresh_failed';
@@ -1221,9 +1225,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // Refresh again at dispatch, then recheck after the async resume.
                         const latest = taskGateway();
                         const latestDigest = hash(latest);
-                        if (runner === 'claude' || latestDigest !== taskServersDigest) {
+                        if (runner !== 'codex' || latestDigest !== taskServersDigest) {
                             const refreshed = await refreshTaskServers(latest, latestDigest);
-                            if (!refreshed && runner === 'claude') {
+                            if (!refreshed && runner !== 'codex') {
                                 if (row.origin !== 'task-result' && hostedProjectGatewayNames(latest).length && addOutput(state, failureNotice(
                                     'project-mcp-wait:' + row.id,
                                     '项目工具正在连接。这条消息已排队，连接恢复后会自动继续。',
@@ -1239,7 +1243,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // A stop, admission pause, or transport exit can arrive during the read.
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
-                        if (runner === 'claude' ? hash(taskGateway()) !== latestDigest
+                        if (runner !== 'codex' ? hash(taskGateway()) !== latestDigest
                             : Date.now() >= refreshRetryAt && hash(taskGateway()) !== taskServersDigest) continue;
                         if (existsSync(settingsFile)) {
                             let changed = false;
@@ -1262,7 +1266,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)
                             || currentInstructions(global) !== instructions
-                            || runner === 'claude' && hash(taskGateway()) !== latestDigest) {
+                            || runner !== 'codex' && hash(taskGateway()) !== latestDigest) {
                             persist();
                             continue;
                         }
@@ -1347,7 +1351,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
 export async function main(): Promise<void> {
     if (process.argv.length === 4 && process.argv[2] === '--models') {
         const raw = readPrivate(process.argv[3]);
-        if (hostedDotRunner(raw) === 'claude') {
+        const runner = hostedDotRunner(raw);
+        if (runner === 'agy') {
+            const { probeAgyHostedModels } = await import('../agyStream/hostedAgyRunner');
+            process.stdout.write(JSON.stringify(await probeAgyHostedModels(raw)));
+            return;
+        }
+        if (runner === 'claude') {
             const { probeClaudeModelCatalog } = await import('../claude/hostedClaudeRunner');
             process.stdout.write(JSON.stringify(await probeClaudeModelCatalog(raw)));
             return;

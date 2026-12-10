@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, openSync, closeSync, fsyncSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, lstatSync, openSync, closeSync, fsyncSync, readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { SessionEnvelope } from '@slopus/happy-wire';
@@ -53,23 +54,61 @@ export const ClaudeHostedDotConfig = z.strictObject({
     settingsFile: z.string().startsWith('/').optional(),
     environment: claudeEnvSchema,
 });
-export const HostedDotConfig = z.union([CodexHostedDotConfig, ClaudeHostedDotConfig]);
+export const AgyHostedLaunch = z.object({
+    runner: z.literal('agy'),
+    executable: z.string().startsWith('/'),
+    agyHome: z.string().startsWith('/'),
+    args: z.tuple([]).default([]),
+    environment: z.tuple([]).default([]),
+    provider: z.literal('antigravity').default('antigravity'),
+    providerConfig: z.strictObject({}).default({}),
+    model: z.literal('claude-sonnet-5-5'),
+    effort: hostedDotEffortSchema,
+});
+export const AgyHostedDotConfig = z.strictObject({
+    ...CodexHostedDotConfig.pick({ version: true, dotId: true, sessionId: true, happyHome: true, serverUrl: true,
+        directory: true, instruction: true }).shape,
+    ...AgyHostedLaunch.shape,
+    bootstrap: z.never().optional(),
+});
+export const HostedDotConfig = z.union([CodexHostedDotConfig, ClaudeHostedDotConfig, AgyHostedDotConfig]);
 export type CodexHostedDotConfig = z.infer<typeof CodexHostedDotConfig>;
 export type ClaudeHostedDotConfig = z.infer<typeof ClaudeHostedDotConfig>;
+export type AgyHostedDotConfig = z.infer<typeof AgyHostedDotConfig>;
 export type HostedDotConfig = z.infer<typeof HostedDotConfig>;
-export type HostedDotRunnerKind = 'codex' | 'claude';
+export type HostedDotRunnerKind = 'codex' | 'claude' | 'agy';
 export function hostedDotRunner(raw: unknown): HostedDotRunnerKind {
     const runner = raw && typeof raw === 'object' && 'runner' in raw ? raw.runner : undefined;
     if (runner === undefined || runner === 'codex') return 'codex';
     if (runner === 'claude') return runner;
-    if (runner === 'agy') throw Error('agy_hosted_acp_unverified');
+    if (runner === 'agy') {
+        if (!AgyHostedLaunch.safeParse(raw).success) throw Error('agy_hosted_acp_unverified');
+        return runner;
+    }
     throw Error('hosted_runner_unsupported');
 }
 export function parseHostedDotConfig(raw: unknown): HostedDotConfig {
-    return hostedDotRunner(raw) === 'claude' ? ClaudeHostedDotConfig.parse(raw) : CodexHostedDotConfig.parse(raw);
+    return ({ codex: CodexHostedDotConfig, claude: ClaudeHostedDotConfig, agy: AgyHostedDotConfig })[hostedDotRunner(raw)].parse(raw);
 }
 export function hostedDotRuntimeHome(config: HostedDotConfig): string {
-    return 'claudeHome' in config ? config.claudeHome : config.codexHome;
+    return 'agyHome' in config ? config.agyHome : 'claudeHome' in config ? config.claudeHome : config.codexHome;
+}
+
+/** A clear or second Dot must never adopt another Dot's writable native profile. */
+export function checkHostedAgyHome(home: string, dotId: string, directory: string, claim = false) {
+    if (!existsSync(home) && !claim) return;
+    if (realpathSync(home) !== home) throw Error('hosted_agy_home_unbound');
+    const marker = join(home, '.hosted-dot-owner');
+    const owner = hash([dotId, directory]);
+    if (!lstatSync(marker, { throwIfNoEntry: false })) {
+        if (lstatSync(join(home, 'hosted-profile'), { throwIfNoEntry: false })) throw Error('hosted_agy_home_unbound');
+        if (!claim) return;
+        try { writeFileSync(marker, owner, { flag: 'wx', mode: 0o600, flush: true }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    }
+    const stat = lstatSync(marker);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || stat.mode & 0o077
+        || stat.size !== owner.length || readFileSync(marker, 'utf8') !== owner) throw Error('hosted_agy_home_unbound');
 }
 export const HostedInstructionSettings = z.strictObject({
     dotId: hostedDotIdSchema, sessionId: hostedSessionIdSchema,

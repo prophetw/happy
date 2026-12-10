@@ -354,6 +354,7 @@ export type MessageContent = z.infer<typeof MessageContentSchema>
 export type Metadata = {
   codexCapabilities?: { steering: boolean; asyncUserInput: boolean },
   /** Saved choices read by the session composer. */
+  hostedDotAgent?: 'agy',
   hostedDotSettings?: { agent?: 'codex' | 'claude'; model: string; effort: string },
   hostedDotThreadId?: string,
   modelMode?: string | null,

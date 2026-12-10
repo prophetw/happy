@@ -1,0 +1,78 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import { openHostedAgyTransport } from './hostedAgyTransport';
+
+it('lists live gateway tools and binds each execution to one native permission on the active prompt', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'hosted-agy-authority-'));
+    const executable = join(root, 'agent.mjs'), gateway = join(root, 'gateway.mjs'), calls = join(root, 'calls');
+    const fixture = "import {createInterface} from 'node:readline';\nconst line=(m)=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));\n";
+    await writeFile(executable, '#!' + process.execPath + '\n' + fixture + `
+for await (const text of createInterface({input:process.stdin})) {
+    const m=JSON.parse(text);
+    if(m.method==='session/prompt') {
+        const {sessionId,callId,tool,observed}=m.params;
+        if(observed) line({method:'session/update',params:{sessionId,update:{...observed,sessionUpdate:'tool_call',toolCallId:callId,status:'in_progress'}}});
+        line({id:'ask',method:'session/request_permission',params:{sessionId,toolCall:{...tool,toolCallId:callId,status:'pending'},options:[
+            {kind:'allow_once',optionId:'yes'}, {kind:'reject_once',optionId:'no'}]}});
+    } else if(m.id==='ask') line({method:'fixture/decision',params:m.result});
+}`, { mode: 0o700 });
+    await writeFile(gateway, fixture + `
+import {appendFileSync} from 'node:fs';
+for await(const text of createInterface({input:process.stdin})) {
+    const m=JSON.parse(text); if(!('id' in m))continue;
+    let result={};
+    if(m.method==='initialize') result={protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'read',version:'1'}};
+    if(m.method==='tools/list') result={tools:[{name:'read',inputSchema:{type:'object',properties:{}}}]};
+    if(m.method==='tools/call') { appendFileSync(process.argv[2],m.params.name+'\\n'); result={content:[{type:'text',text:'fixture receipt'}]}; }
+    line({id:m.id,result});
+}`);
+    const descriptor = { command: process.execPath, args: [gateway, calls],
+        startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' };
+    const servers = { happy_test: descriptor };
+    let current: Record<string, unknown> = servers;
+    const peer = await openHostedAgyTransport({ executable, agyHome: join(root, 'profile'),
+        instructions: 'Fixture duty', servers, currentServers: () => current });
+    try {
+        const http = peer.mcpServers[0];
+        if (!('url' in http)) throw Error('HTTP MCP endpoint missing');
+        const exchange = async (method: string, params: unknown, authenticated = true) => {
+            const res = await fetch(http.url, { method: 'POST', headers: { 'content-type': 'application/json',
+                accept: 'application/json, text/event-stream', authorization: authenticated ? http.headers[0].value : 'Bearer unrelated' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+            return { status: res.status, body: res.ok ? await res.json() : null };
+        };
+        expect((await exchange('tools/list', {}, false)).status).toBe(403);
+        expect((await exchange('tools/list', {})).body).toMatchObject({ result: { tools: [{ name: 'read' }] } });
+        const invoke = () => exchange('tools/call', { name: 'read', arguments: {} });
+        const reader = peer.stream.readable.getReader(), writer = peer.stream.writable.getWriter();
+        const args = { ServerName: 'happy_test', ToolName: 'read', Arguments: {} };
+        const native = { name: 'call_mcp_tool', kind: 'execute', args, rawInput: args };
+        const ask = async (tool: object, observed?: object) => {
+            await writer.write({ jsonrpc: '2.0', id: 11, method: 'session/prompt',
+                params: { sessionId: 'native', callId: 'one', observed, tool } });
+            for (;;) {
+                const { value } = await reader.read();
+                if (!value) throw Error('unexpected EOF');
+                if ('method' in value && value.method === 'fixture/decision') return (value.params as { outcome: { optionId: string } }).outcome.optionId;
+            }
+        };
+        expect((await invoke()).body).toHaveProperty('error');
+        expect(await ask(native)).toBe('no');
+        expect(await ask({ ...native, name: 'run_command' }, native)).toBe('no');
+        expect(await ask({ ...native, args: { ...args, ToolName: 'delete' } }, native)).toBe('no');
+        expect(await ask(native, native)).toBe('yes');
+        expect((await exchange('tools/call', { name: 'read', arguments: { changed: true } })).body).toHaveProperty('error');
+        expect((await invoke()).body).toMatchObject({ result: { content: [{ text: 'fixture receipt' }] } });
+        expect((await invoke()).body).toHaveProperty('error');
+        expect(await ask(native, native)).toBe('yes');
+        current = {};
+        expect((await invoke()).status).toBe(403);
+        expect(await ask(native, native)).toBe('no');
+        expect(await readFile(calls, 'utf8')).toBe('read\n');
+    } finally {
+        await peer.close();
+        await rm(root, { recursive: true, force: true });
+    }
+});

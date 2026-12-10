@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
 import { withLockedHostedAdmission } from './hostedDotAdmission';
-import { hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
+import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -20,7 +20,8 @@ const Clear = Binding.extend({
     epoch: integer.positive(),
     codexHome: z.string().startsWith('/').optional(),
     claudeHome: z.string().startsWith('/').optional(),
-}).refine(value => Boolean(value.codexHome) !== Boolean(value.claudeHome), 'hosted_lifecycle_clear_home_invalid');
+    agyHome: z.string().startsWith('/').optional(),
+}).refine(value => [value.codexHome, value.claudeHome, value.agyHome].filter(Boolean).length === 1, 'hosted_lifecycle_clear_home_invalid');
 type ClearRequest = z.infer<typeof Clear>;
 const settingsSchema = hostedDotSettingsSchema;
 const recoverable = new Set(['hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed']);
@@ -232,6 +233,7 @@ export function recoverHostedDot(raw: HostedDotBinding) {
 }
 export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: string; settings?: z.infer<typeof settingsSchema>; authFile?: string }) {
     const desired = parseHostedDotConfig(raw.config), b = binding({ directory: desired.directory, dotId: desired.dotId, sessionId: desired.sessionId });
+    if ('agyHome' in desired && raw.authFile !== undefined) throw Error('hosted_agy_authfile_forbidden');
     safePath(raw.entrypoint); if (!lstatSync(raw.entrypoint).isFile()) throw Error('hosted_lifecycle_entrypoint_invalid');
     mkdirSync(b.directory, { recursive: true, mode: 0o700 });
     const release = lock(join(b.directory, 'launch.lock'));
@@ -277,6 +279,7 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             }
             const runtimeHome = hostedDotRuntimeHome(config);
             safePath(runtimeHome); mkdirSync(runtimeHome, { recursive: true, mode: 0o700 });
+            if ('agyHome' in config) checkHostedAgyHome(runtimeHome, config.dotId, config.directory, true);
             if (raw.authFile) {
                 const authTarget = hostedDotRunner(config) === 'claude' ? join(runtimeHome, '.credentials.json') : join(runtimeHome, 'auth.json');
                 if (!present(authTarget)) write(authTarget, read(raw.authFile, 1024 * 1024));
@@ -403,12 +406,18 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
         }
     } finally { release(); }
 }
-function clearTargetHome(c: ClearRequest) { return c.claudeHome ?? c.codexHome!; }
-function clearRequest(raw: ClearRequest) { const c = Clear.parse(raw); binding({ directory: c.directory, dotId: c.dotId, sessionId: c.sessionId }); safePath(clearTargetHome(c)); return c; }
+function clearTargetHome(c: ClearRequest) { return c.agyHome ?? c.claudeHome ?? c.codexHome!; }
+function clearRequest(raw: ClearRequest) {
+    const c = Clear.parse(raw);
+    binding({ directory: c.directory, dotId: c.dotId, sessionId: c.sessionId });
+    safePath(clearTargetHome(c));
+    if (c.agyHome) checkHostedAgyHome(c.agyHome, c.dotId, c.directory);
+    return c;
+}
 function assertMatchingClearHome(config: HostedDotConfig | null, c: ClearRequest) {
     if (!config) return;
     const expectedRunner = hostedDotRunner(config);
-    if ((expectedRunner === 'claude') !== Boolean(c.claudeHome) || hostedDotRuntimeHome(config) !== clearTargetHome(c)) {
+    if (expectedRunner !== (c.agyHome ? 'agy' : c.claudeHome ? 'claude' : 'codex') || hostedDotRuntimeHome(config) !== clearTargetHome(c)) {
         throw Error('hosted_lifecycle_home_changed');
     }
 }
@@ -452,7 +461,7 @@ export function clearHostedDot(raw: ClearRequest) {
                 const path = join(c.directory, name); safePath(path); rmSync(path, { recursive: true, force: true });
             }
             const home = clearTargetHome(c);
-            const cleanNames = c.claudeHome
+            const cleanNames = c.agyHome ? ['hosted-profile'] : c.claudeHome
                 ? ['projects', 'sessions', 'session-env', 'file-history', 'tasks', 'plans', 'shell-snapshots', 'todos', 'debug']
                 : ['sessions', 'archived_sessions'];
             for (const name of cleanNames) { const path = join(home, name); safePath(path); rmSync(path, { recursive: true, force: true }); }

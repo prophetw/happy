@@ -61,7 +61,7 @@ export const hostedProjectGatewayNames = (servers: Record<string, unknown>) =>
     Object.keys(servers).filter(name => name.startsWith('happy_mcp-'));
 
 export interface HostedDotBackend {
-    readonly runner: 'codex' | 'claude';
+    readonly runner: 'codex' | 'claude' | 'agy';
     readonly supportsSteering: boolean;
     readonly supportsBootstrap: boolean;
     connect(initialServers: Record<string, unknown>): Promise<void>;

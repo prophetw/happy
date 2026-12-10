@@ -20,9 +20,11 @@
 
 ### AGY 主对话
 
-Hosted Dot 主对话当前支持 Codex 和 Claude。设置 `runner: "agy"` 调用生命周期启动、直接运行 Hosted CLI 或使用 `--models` 探测目录，都会在启动原生进程之前返回 `agy_hosted_acp_unverified`。开放 AGY 主对话需要验证内建工具的权限限制，以及按 Dot 授权加载和撤销的 MCP 网关。
+Hosted 配置用 `runner: "agy"` 选择 ACP，`executable` 指向宿主配置的隔离启动器，`agyHome` 是本 Dot 专有目录。宿主须提供有效受限角色、已授权的只读登录态和可用模型。模型和推理强度取自原生 ACP 目录，可用 `node bin/happy-hosted-dot.mjs --models <配置绝对路径>` 核对。已验证的 Linux x64 版本是 1.5.27，模型为 `claude-sonnet-5-5`、强度 `low`。
 
-TestLoop 工作台可在快照顶层发布 `hostedAgentBlocks: { agy: "agy_hosted_acp_unverified" }`。Happy 创建表单据此显示原因。AGY 派活仍通过该 Dot 独立的派活执行器目录选择。
+首次启动使用 `session/new`，恢复使用原生线程 ID 的 `session/load` 和原 profile。只有单条消息的原生处理证据才能推进输入账本。恢复时结果不明的输入保留待确认。角色和 Dot 职责由宿主提供，MCP 通过该 Dot 已有的授权网关执行。工作卡和结果回传沿用相同账本。
+
+TestLoop 用工作台快照扩展 `hostedAgy` 发布 AGY 目录和已有 Dot 的模型设置。旧客户端可继续读取共享字段。未配置的宿主返回 `hostedAgentBlocks.agy = "agy_hosted_acp_unverified"`。新建对话的默认值仍为 Codex；派活执行器按用户当前策略选择。
 
 #### 复验断线后的原生回放
 

@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { hash, HostedDotConfig, HostedTaskGateway, loadHostedState, readPrivate, addOutput } from './hostedDotState';
+import { hash, CodexHostedDotConfig, HostedDotConfig, HostedTaskGateway, loadHostedState, readPrivate, addOutput } from './hostedDotState';
 import { readHostedStorage, saveHostedStorage } from './hostedDotStorage';
 import { createEnvelope } from '@slopus/happy-wire';
-const config = () => HostedDotConfig.parse({ version: 1, dotId: randomUUID(), sessionId: 'isolated', happyHome: '/tmp/happy',
+const config = () => CodexHostedDotConfig.parse({ version: 1, dotId: randomUUID(), sessionId: 'isolated', happyHome: '/tmp/happy',
     serverUrl: 'http://127.0.0.1:4567', directory: '/tmp/dot', executable: 'codex', args: [], model: 'test', provider: 'openai', instruction: 'chat', codexHome: '/tmp/codex' });
 it('accepts ordinary host-bound MCP gateways and bounded service timeouts alongside Happy and memory', () => {
     const gateway = { version: 1, dotId: randomUUID(), sessionId: 'isolated', servers: {
