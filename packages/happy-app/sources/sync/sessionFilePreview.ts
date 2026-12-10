@@ -54,7 +54,10 @@ async function restorePreview(sessionId: string, id: string): Promise<Preview | 
         const result = referenceSchema.safeParse(await account.decryptRaw(raw));
         if (!result.success || result.data.id !== id || result.data.sessionId !== sessionId
             || result.data.server !== getServerUrl() || account !== sync.encryption) return;
-        await sync.ensureSessionReady(sessionId);
+        if (!storage.getState().sessions[sessionId] || !account.getSessionEncryption(sessionId)) {
+            await sync.refreshDotsSessions();
+        }
+        if (!account.getSessionEncryption(sessionId)) return;
         return { ...result.data, account };
     } catch { return undefined; }
 }
@@ -77,17 +80,17 @@ async function readOrdinaryPreview(preview: Preview) {
         const parsed = FileReply.safeParse(reply);
         if (parsed.success && (parsed.data.ok || parsed.data.status === 'missing')) return parsed.data;
     } catch { /* A registered execution can outlive its session RPC. */ }
-    if (!current(preview)) return reply;
-    const workspaces = Object.values(storage.getState().sessions).filter(s => s.metadata?.testloopDots?.kind === 'workspace');
-    const workspace = workspaces.length === 1 ? workspaces[0] : undefined;
-    if (workspace?.metadata?.testloopDots?.kind === 'workspace') {
-        // The workspace host may read only a task explicitly registered for this exact execution session.
+    for (const workspace of Object.values(storage.getState().sessions)) {
+        const binding = workspace.metadata?.testloopDots;
+        if (binding?.kind !== 'workspace') continue;
+        if (!current(preview)) return reply;
+        // Each host verifies the registration for this exact execution session.
         try {
-            const recovered = await readDotExecutionFilePreview(workspace.id, workspace.metadata.testloopDots.workspaceId,
+            const recovered = await readDotExecutionFilePreview(workspace.id, binding.workspaceId,
                 sessionId, randomUUID(), path);
             const parsed = FileReply.safeParse(recovered);
             if (parsed.success && (parsed.data.ok || parsed.data.status === 'missing')) return parsed.data;
-        } catch { /* Preserve the original session failure if the host cannot confirm a matching execution. */ }
+        } catch { /* An unavailable workspace does not rule out a registration in another workspace. */ }
     }
     return reply;
 }
