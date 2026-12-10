@@ -251,6 +251,70 @@ describe('owner account dispatch visibility policy', () => {
             .toThrow(OptionsDenied);
     });
 
+    it('filters executor permission modes and never auto-promotes above a hidden default', () => {
+        const readCodex = { ...codex, permissionModes: ['default', 'auto', 'read-only', 'yolo'] } as OptionCatalogEntry;
+        const readWorker: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: readCodex.permissionModes }] };
+        const hideYolo: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['yolo'] }] };
+        const filtered = filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [readCodex] }, readWorker, undefined), hideYolo);
+        expect(filtered.agents[0].permissionModes).toEqual(['default', 'auto', 'read-only']);
+        expect(filtered.agents[0].defaultPermissionMode).toBe('default');
+        expect(() => resolveTaskOptions({ permissionMode: 'yolo' }, readWorker, undefined, 'codex', [readCodex], hideYolo)).toThrow(OptionsDenied);
+        expect(resolveTaskOptions({ permissionMode: 'auto' }, readWorker, undefined, 'codex', [readCodex], hideYolo).permissionMode).toBe('auto');
+
+        const hideDefault: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['default'] }] };
+        const safe = filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [readCodex] }, readWorker, undefined), hideDefault);
+        expect(safe.agents[0].permissionModes).toEqual(['auto', 'read-only', 'yolo']);
+        // The replacement must not be more permissive than the hidden default.
+        expect(safe.agents[0].defaultPermissionMode).toBe('read-only');
+        expect(resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex], hideDefault).permissionMode).toBe('read-only');
+        expect(() => resolveTaskOptions({ permissionMode: 'default' }, readWorker, undefined, 'codex', [readCodex], hideDefault)).toThrow(OptionsDenied);
+
+        // Only higher-privilege modes remain: the executor is not dispatchable,
+        // even when the caller explicitly asks for one of those visible modes.
+        const noSafe: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['default', 'read-only'] }] };
+        expect(filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [readCodex] }, readWorker, undefined), noSafe).agents).toEqual([]);
+        expect(() => resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex], noSafe)).toThrow(OptionsDenied);
+        expect(() => resolveTaskOptions({ permissionMode: 'auto' }, readWorker, undefined, 'codex', [readCodex], noSafe)).toThrow(OptionsDenied);
+    });
+
+    it('keeps CodeBuddy bypass and fullAccess independent in both catalog copies', () => {
+        const cb = { ...codebuddy, permissionModes: ['default', 'bypassPermissions', 'fullAccess'],
+            codebuddy: { ...codebuddy.codebuddy!, currentPermissionMode: 'bypassPermissions',
+                permissionModes: ['default', 'bypassPermissions', 'fullAccess'] } } as OptionCatalogEntry;
+        const worker: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: cb.permissionModes }] };
+        const filteredWith = (hiddenPermissionModes: string[]) => filterCatalogForDispatchPolicy(
+            filterCatalogForGrant({ version: 1, defaultAgent: 'codebuddy', agents: [cb] }, worker, undefined),
+            { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes }] });
+        const hideBypass = filteredWith(['bypassPermissions']);
+        expect(hideBypass.agents[0].permissionModes).toEqual(['default', 'fullAccess']);
+        expect(hideBypass.codebuddy?.permissionModes).toEqual(['default', 'fullAccess']);
+        expect(hideBypass.codebuddy?.currentPermissionMode).toBeUndefined();
+        expect(hideBypass.agents[0].defaultPermissionMode).toBe('default');
+        expect(resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, worker, undefined, 'codebuddy', [cb],
+            { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['bypassPermissions'] }] }).permissionMode)
+            .toBe('fullAccess');
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'bypassPermissions' }, worker, undefined, 'codebuddy', [cb],
+            { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['bypassPermissions'] }] })).toThrow(OptionsDenied);
+
+        const hideFull = filteredWith(['fullAccess']);
+        expect(hideFull.agents[0].permissionModes).toEqual(['default', 'bypassPermissions']);
+        expect(hideFull.codebuddy?.permissionModes).toEqual(['default', 'bypassPermissions']);
+        expect(hideFull.codebuddy?.currentPermissionMode).toBe('bypassPermissions');
+        expect(resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'bypassPermissions' }, worker, undefined, 'codebuddy', [cb],
+            { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['fullAccess'] }] }).permissionMode)
+            .toBe('bypassPermissions');
+        expect(() => resolveTaskOptions({ agent: 'codebuddy', permissionMode: 'fullAccess' }, worker, undefined, 'codebuddy', [cb],
+            { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['fullAccess'] }] })).toThrow(OptionsDenied);
+    });
+
+    it('drops a legacy defaults-only executor when its permission default is hidden', () => {
+        const legacy = { agent: 'codex', models: [], permissionModes: [], efforts: [], defaultModel: 'gpt-6.1-sol',
+            defaultPermissionMode: 'default', defaultEffort: 'max' } as OptionCatalogEntry;
+        const hidden: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['default'] }] };
+        expect(filterCatalogForDispatchPolicy({ defaultAgent: 'codex', agents: [legacy] }, hidden).agents).toEqual([]);
+        expect(() => resolveTaskOptions({}, undefined, undefined, 'codex', [legacy], hidden)).toThrow(OptionsDenied);
+    });
+
     it('keeps legacy defaults-only entries selectable at their ambient default', () => {
         const legacy = { agent: 'codex', models: [], permissionModes: [], efforts: [], defaultModel: 'gpt-6.1-sol',
             defaultPermissionMode: 'default', defaultEffort: 'max' } as OptionCatalogEntry;

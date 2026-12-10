@@ -6,11 +6,12 @@ import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { useAuth } from '@/auth/AuthContext';
 import { ItemList } from '@/components/ItemList';
 import { Modal } from '@/modal';
+import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
 import { collectDotDispatchCatalog, countHiddenDispatchChoices, emptyDispatchPolicy,
-    withDispatchEffortVisible, withDispatchModelVisible } from '@/sync/dotDispatchModelCatalog';
+    withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 function Check({ checked }: { checked: boolean }) {
     const { theme } = useUnistyles();
@@ -34,7 +35,7 @@ function Editor({ server, token }: { server: string; token: string }) {
     const pending = React.useRef(false);
     const base = draft?.base ?? value;
     const policy = draft?.policy ?? base?.policy ?? emptyDispatchPolicy();
-    const catalog = React.useMemo(() => collectDotDispatchCatalog(machines, policy), [machines, policy]);
+    const catalog = React.useMemo(() => collectDotDispatchCatalog(machines, policy, t), [machines, policy]);
     const hidden = countHiddenDispatchChoices(policy);
     const savedHidden = countHiddenDispatchChoices(base?.policy ?? emptyDispatchPolicy());
     const changed = !!draft && JSON.stringify(draft.policy) !== JSON.stringify(draft.base.policy);
@@ -70,7 +71,7 @@ function Editor({ server, token }: { server: string; token: string }) {
     };
     const restore = async () => {
         if (!base || pending.current || latest) return;
-        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '将清除所有隐藏设置，Dot 可以使用各连接已授权的全部模型和推理档位。已保存的设置会立即被替换。',
+        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '将清除所有隐藏设置，Dot 可以使用各连接已授权的全部模型、推理档位和权限模式。已保存的设置会立即被替换。',
             { cancelText: '取消', confirmText: '恢复默认' });
         if (confirmed) await save(emptyDispatchPolicy());
     };
@@ -90,8 +91,8 @@ function Editor({ server, token }: { server: string; token: string }) {
                 这里只影响 Dot 通过助手连接派发新任务时可看到的模型和推理档位，不改变手动会话的模型目录，也不扩大任何授权。未做任何设置时，Dot 可以使用连接本来已授权的全部选项；取消勾选即对后续派发隐藏该模型，或该模型下的某个推理档位。
             </Text>
             <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
-                {hidden.models || hidden.efforts
-                    ? `当前隐藏 ${hidden.models} 个模型、${hidden.efforts} 个推理档位。被隐藏的选项仍会列在这里，可随时重新勾选。`
+                {hidden.models || hidden.efforts || hidden.permissionModes
+                    ? `当前隐藏 ${hidden.models} 个模型、${hidden.efforts} 个推理档位、${hidden.permissionModes} 个权限模式。被隐藏的选项仍会列在这里，可随时重新勾选。`
                     : '当前没有隐藏任何选项，Dot 使用连接授权的完整目录。'}
             </Text>
             {!!latest && <View style={styles.notice}>
@@ -113,8 +114,8 @@ function Editor({ server, token }: { server: string; token: string }) {
                     style={[styles.button, { backgroundColor: theme.colors.button.primary.background }, (!changed || saving || latest) && styles.dimmed]}>
                     <Text style={[styles.buttonText, { color: theme.colors.button.primary.tint }]}>{saving ? '保存中…' : '保存设置'}</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="恢复 Dot 派发模型默认值" accessibilityState={{ disabled: saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !changed) }}
-                    disabled={saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !changed)} onPress={() => void restore()}
+                <Pressable accessibilityRole="button" accessibilityLabel="恢复 Dot 派发模型默认值" accessibilityState={{ disabled: saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !changed) }}
+                    disabled={saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !changed)} onPress={() => void restore()}
                     style={[styles.button, { borderWidth: 1, borderColor: theme.colors.divider }, (saving || latest) && styles.dimmed]}>
                     <Text style={[styles.buttonText, { color: theme.colors.text }]}>恢复默认</Text>
                 </Pressable>
@@ -162,6 +163,31 @@ function Editor({ server, token }: { server: string; token: string }) {
                         </View>}
                     </View>;
                 })}
+                {agent.permissionModes.length > 0 && <View style={[styles.permissions, { borderTopColor: theme.colors.divider }]}>
+                    <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>可用于 Dot 的权限模式</Text>
+                    {agentHidden.permissionModes === agent.permissionModes.length && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
+                        该执行器的权限模式已全部隐藏，Dot 不能派发到 {agent.label}。
+                    </Text>}
+                    <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
+                        默认档位被隐藏时，Dot 只会自动选择不高于原默认权限的可见档位；没有安全档位时不会向该执行器派发。
+                    </Text>
+                    {agent.permissionModes.map(mode => {
+                        const visible = !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key);
+                        return <Pressable key={mode.key} accessibilityRole="checkbox" accessibilityState={{ checked: visible }}
+                            accessibilityLabel={`${visible ? '隐藏' : '显示'} ${agent.label} 权限模式 ${mode.label}`}
+                            onPress={() => update(withDispatchPermissionModeVisible(policy, agent.agent, mode.key, !visible))}
+                            style={styles.modelRow}>
+                            <Check checked={visible} />
+                            <View style={styles.permissionText}>
+                                <View style={styles.permissionTitle}>
+                                    <Text style={[styles.modelLabel, { color: visible ? theme.colors.text : theme.colors.textSecondary }]} numberOfLines={1}>{mode.label}</Text>
+                                    <Text style={[styles.modelKey, { color: theme.colors.textSecondary }]} numberOfLines={1}>{mode.key}</Text>
+                                </View>
+                                {!!mode.description && <Text style={[styles.permissionDescription, { color: theme.colors.textSecondary }]} numberOfLines={2}>{mode.description}</Text>}
+                            </View>
+                        </Pressable>;
+                    })}
+                </View>}
             </Card>;
         })}
     </View>;
@@ -196,6 +222,10 @@ const styles = StyleSheet.create(theme => ({
     modelLabel: { flex: 1, minWidth: 0, fontSize: 15, lineHeight: 21 },
     modelKey: { maxWidth: '45%', fontSize: 11 },
     efforts: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, paddingLeft: 32 },
+    permissions: { paddingTop: 10, gap: 8, borderTopWidth: 1 },
+    permissionText: { flex: 1, minWidth: 0, gap: 2 },
+    permissionTitle: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
+    permissionDescription: { fontSize: 11, lineHeight: 16 },
     caption: { fontSize: 12 },
     chip: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6 },
     chipText: { fontSize: 12 },

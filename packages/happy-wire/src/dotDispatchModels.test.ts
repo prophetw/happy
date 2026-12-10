@@ -7,6 +7,7 @@ import {
     emptyDotDispatchModelsPolicy,
     hiddenDotDispatchEfforts,
     hiddenDotDispatchModels,
+    hiddenDotDispatchPermissionModes,
     readDotDispatchModels,
     type DotDispatchModelsPolicy,
 } from './dotDispatchModels';
@@ -18,18 +19,21 @@ describe('dot dispatch models policy', () => {
         vi.unstubAllGlobals();
     });
 
-    it('round-trips hidden models and per-model efforts while preserving unknown fields rejection', () => {
+    it('round-trips hidden models, per-model efforts and permission modes while preserving unknown fields rejection', () => {
         const policy: DotDispatchModelsPolicy = {
             version: 1 as const,
             agents: [
-                { agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: { 'gpt-6-sol': ['ultra', 'max'] } },
-                { agent: 'claude', hiddenModels: [], hiddenEfforts: {} },
+                { agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: { 'gpt-6-sol': ['ultra', 'max'] }, hiddenPermissionModes: ['yolo'] },
+                { agent: 'claude', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] },
             ],
         };
         expect(decodeDotDispatchModels(encode(policy))).toEqual(policy);
         expect(hiddenDotDispatchModels(policy, 'codex')).toEqual(new Set(['gpt-6-luna']));
         expect(hiddenDotDispatchEfforts(policy, 'codex', 'gpt-6-sol')).toEqual(new Set(['ultra', 'max']));
         expect(hiddenDotDispatchEfforts(policy, 'codex', 'gpt-6.1-sol')).toEqual(new Set());
+        expect(hiddenDotDispatchPermissionModes(policy, 'codex')).toEqual(new Set(['yolo']));
+        expect(hiddenDotDispatchPermissionModes(policy, 'claude')).toEqual(new Set());
+        expect(hiddenDotDispatchPermissionModes(policy, 'agy')).toEqual(new Set());
         expect(dotDispatchModelsHasHiding(policy)).toBe(true);
         expect(dotDispatchModelsHasHiding(emptyDotDispatchModelsPolicy)).toBe(false);
         expect(dotDispatchModelsHasHiding(undefined)).toBe(false);
@@ -37,6 +41,9 @@ describe('dot dispatch models policy', () => {
         expect(dotDispatchModelsPolicySchema.safeParse({ version: 2, agents: [] }).success).toBe(false);
         expect(dotDispatchModelsPolicySchema.safeParse({ version: 1 }).success).toBe(true);
         expect(() => decodeDotDispatchModels(encode({ version: 1, agents: [{ agent: 'x', hiddenModels: [1] }] }))).toThrow();
+        // Records written before permission modes existed still decode as "all visible".
+        expect(decodeDotDispatchModels(encode({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {} }] })))
+            .toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] }] });
     });
 
     it('treats a missing record as "offer everything" and rejects malformed or foreign records', async () => {
@@ -55,7 +62,7 @@ describe('dot dispatch models policy', () => {
             }),
         );
 
-        const policy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: {} }] };
+        const policy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: {}, hiddenPermissionModes: [] }] };
         fetchMock.mockResolvedValueOnce(Response.json({ key: DOT_DISPATCH_MODELS_KEY, version: 4, value: encode(policy) }));
         await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined))
             .resolves.toEqual({ policy, version: 4 });

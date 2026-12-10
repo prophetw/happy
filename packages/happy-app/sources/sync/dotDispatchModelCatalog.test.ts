@@ -7,18 +7,22 @@ import {
     emptyDispatchPolicy,
     withDispatchEffortVisible,
     withDispatchModelVisible,
+    withDispatchPermissionModeVisible,
 } from './dotDispatchModelCatalog';
 
 function metadata(overrides: Partial<MachineMetadata> = {}): MachineMetadata {
     return {
-        host: 'fixture', platform: 'linux', happyCliVersion: '1.0.0', happyHomeDir: '/home/.happy', homeDir: '/home',
+        host: 'fixture', platform: 'linux', happyCliVersion: '1.2.5', happyHomeDir: '/home/.happy', homeDir: '/home',
         cliAvailability: { claude: true, codex: true, gemini: false, openclaw: false, agy: true, codebuddy: true, detectedAt: 0 },
         codexModels: { options: [{ code: 'gpt-6.1-sol', value: 'GPT-6.1 Sol', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }], currentCode: 'gpt-6.1-sol' },
         claudeModels: { options: [{ code: 'claude-opus-5', value: 'Opus 5' }], currentCode: 'claude-opus-5' },
         agyModels: { options: [{ code: 'Gemini 3.8 Flash', value: 'Gemini 3.8 Flash' }], currentCode: 'Gemini 3.8 Flash' },
         codebuddyOptions: {
             models: [{ code: 'default', value: 'Default' }, { code: 'deepseek-v4.1-flash', value: 'DeepSeek Flash' }],
-            currentModelCode: 'deepseek-v4.1-flash', permissionModes: [],
+            currentModelCode: 'deepseek-v4.1-flash', permissionModes: [
+                { code: 'bypassPermissions', value: 'Bypass Permissions', description: 'Still asks for HIGH/CRITICAL commands.' },
+                { code: 'fullAccess', value: 'Full Access', description: 'Skips all permission checks.' },
+            ],
             details: { currentModel: 'deepseek-v4.1-flash', models: [{ model: 'deepseek-v4.1-flash', effortOptions: ['low', 'max'] }] },
         },
         ...overrides,
@@ -47,31 +51,37 @@ describe('Dot dispatch settings catalog', () => {
         expect(codebuddy.models.map(model => model.model)).toEqual(['default', 'deepseek-v4.1-flash']);
         expect(codebuddy.models[1].efforts.map(effort => effort.key)).toEqual(['low', 'max']);
         expect(codebuddy.models[0].efforts).toEqual([]);
+        expect(codebuddy.permissionModes.map(mode => mode.key)).toEqual(['fullAccess', 'bypassPermissions', 'default']);
+        expect(codebuddy.permissionModes.find(mode => mode.key === 'fullAccess')?.description).toContain('Skips all permission checks');
+        expect(codex.permissionModes.map(mode => mode.key)).toEqual(['auto', 'safe-yolo', 'read-only', 'yolo', 'default']);
     });
 
     it('keeps hidden entries visible even after the live catalog stops reporting them', () => {
         const policy: DotDispatchModelsPolicy = { version: 1, agents: [
-            { agent: 'codex', hiddenModels: ['retired-model'], hiddenEfforts: { 'gpt-6.1-sol': ['ultra'] } },
-            { agent: 'claude', hiddenModels: ['claude-opus-5'], hiddenEfforts: {} },
+            { agent: 'codex', hiddenModels: ['retired-model'], hiddenEfforts: { 'gpt-6.1-sol': ['ultra'] }, hiddenPermissionModes: ['yolo'] },
+            { agent: 'claude', hiddenModels: ['claude-opus-5'], hiddenEfforts: {}, hiddenPermissionModes: [] },
         ] };
         const catalog = collectDotDispatchCatalog([machine('a', metadata())], policy);
         const codex = catalog.find(agent => agent.agent === 'codex')!;
         expect(codex.models.map(model => model.model)).toEqual(['gpt-6.1-sol', 'retired-model']);
         expect(codex.models[0].efforts.map(effort => effort.key)).toContain('ultra');
+        expect(codex.permissionModes.map(mode => mode.key)).toContain('yolo');
+        expect(codex.permissionModes.map(mode => mode.key)).toContain('read-only');
         expect(catalog.find(agent => agent.agent === 'claude')!.models.map(model => model.model)).toEqual(['default', 'claude-opus-5']);
         // An agent with no live machine data but a saved hidden entry stays reachable.
-        const legacy = collectDotDispatchCatalog([], { version: 1, agents: [{ agent: 'agy', hiddenModels: ['retired-agy'], hiddenEfforts: {} }] });
-        expect(legacy).toEqual([{ agent: 'agy', label: 'Antigravity', models: [{ model: 'retired-agy', label: 'retired-agy', efforts: [] }] }]);
+        const legacy = collectDotDispatchCatalog([], { version: 1, agents: [{ agent: 'agy', hiddenModels: ['retired-agy'], hiddenEfforts: {}, hiddenPermissionModes: ['bypassPermissions'] }] });
+        expect(legacy).toEqual([{ agent: 'agy', label: 'Antigravity', models: [{ model: 'retired-agy', label: 'retired-agy', efforts: [] }],
+            permissionModes: [{ key: 'bypassPermissions', label: 'bypassPermissions', description: null }] }]);
     });
 
     it('toggles models and per-model efforts without disturbing other choices', () => {
         let policy = emptyDispatchPolicy();
-        expect(countHiddenDispatchChoices(policy)).toEqual({ models: 0, efforts: 0 });
+        expect(countHiddenDispatchChoices(policy)).toEqual({ models: 0, efforts: 0, permissionModes: 0 });
         policy = withDispatchModelVisible(policy, 'codex', 'gpt-6.1-sol', false);
-        expect(policy).toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {} }] });
+        expect(policy).toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {}, hiddenPermissionModes: [] }] });
         policy = withDispatchEffortVisible(policy, 'claude', 'claude-opus-5', 'high', false);
         policy = withDispatchEffortVisible(policy, 'claude', 'claude-opus-5', 'max', false);
-        expect(countHiddenDispatchChoices(policy)).toEqual({ models: 1, efforts: 2 });
+        expect(countHiddenDispatchChoices(policy)).toEqual({ models: 1, efforts: 2, permissionModes: 0 });
         policy = withDispatchModelVisible(policy, 'codex', 'gpt-6.1-sol', true);
         expect(policy.agents.find(row => row.agent === 'codex')).toBeUndefined();
         policy = withDispatchEffortVisible(policy, 'claude', 'claude-opus-5', 'high', true);
@@ -86,5 +96,21 @@ describe('Dot dispatch settings catalog', () => {
         expect(policy.agents[0].hiddenEfforts).toEqual({});
         const reShown = withDispatchModelVisible(policy, 'codex', 'gpt-6.1-sol', true);
         expect(reShown).toEqual(emptyDispatchPolicy());
+    });
+
+    it('toggles executor permission modes independently and preserves model/effort hides', () => {
+        let policy = withDispatchPermissionModeVisible(emptyDispatchPolicy(), 'codebuddy', 'bypassPermissions', false);
+        expect(countHiddenDispatchChoices(policy).permissionModes).toBe(1);
+        expect(policy.agents[0].hiddenPermissionModes).toEqual(['bypassPermissions']);
+        // Bypass and fullAccess are separate keys: hiding one leaves the other visible.
+        policy = withDispatchPermissionModeVisible(policy, 'codebuddy', 'fullAccess', false);
+        expect(policy.agents[0].hiddenPermissionModes).toEqual(['bypassPermissions', 'fullAccess']);
+        policy = withDispatchPermissionModeVisible(policy, 'codebuddy', 'bypassPermissions', true);
+        expect(policy.agents[0].hiddenPermissionModes).toEqual(['fullAccess']);
+        policy = withDispatchModelVisible(policy, 'codex', 'gpt-6.1-sol', false);
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.hiddenPermissionModes).toEqual(['fullAccess']);
+        expect(policy.agents.find(row => row.agent === 'codex')?.hiddenPermissionModes).toEqual([]);
+        policy = withDispatchPermissionModeVisible(policy, 'codebuddy', 'fullAccess', true);
+        expect(policy).toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {}, hiddenPermissionModes: [] }] });
     });
 });

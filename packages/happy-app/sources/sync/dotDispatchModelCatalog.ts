@@ -3,12 +3,19 @@ import {
     dotDispatchModelsAgent,
     type DotDispatchModelsPolicy,
 } from '@slopus/happy-wire';
-import { getEffortLevelsForModel, effortDisplayName } from '@/components/modelModeOptions';
+import { getEffortLevelsForModel, effortDisplayName, getMachinePermissionModes } from '@/components/modelModeOptions';
+import { sortPermissionModes } from '@/utils/permissionModeLabels';
 import type { Machine, MachineMetadata } from './storageTypes';
 
 export type DotDispatchEffort = { key: string; label: string };
+export type DotDispatchPermissionMode = { key: string; label: string; description?: string | null };
 export type DotDispatchModel = { model: string; label: string; efforts: DotDispatchEffort[] };
-export type DotDispatchAgentCatalog = { agent: string; label: string; models: DotDispatchModel[] };
+export type DotDispatchAgentCatalog = {
+    agent: string;
+    label: string;
+    models: DotDispatchModel[];
+    permissionModes: DotDispatchPermissionMode[];
+};
 
 const agentOrder = ['codex', 'claude', 'agy', 'codebuddy'] as const;
 const agentLabels: Record<string, string> = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', codebuddy: 'CodeBuddy' };
@@ -43,8 +50,10 @@ function effortList(keys: readonly string[]): DotDispatchEffort[] {
 export function collectDotDispatchCatalog(
     machines: readonly Machine[] | null | undefined,
     policy?: DotDispatchModelsPolicy,
+    translate: (key: any) => string = () => '',
 ): DotDispatchAgentCatalog[] {
     const agents = new Map<string, Map<string, { label: string; efforts: Set<string> }>>();
+    const permissions = new Map<string, Map<string, { label: string; description?: string | null }>>();
     const add = (agent: string, model: string, label: string | null | undefined, efforts: readonly string[]) => {
         if (!model) return;
         const rows = agents.get(agent) ?? new Map();
@@ -53,6 +62,15 @@ export function collectDotDispatchCatalog(
         if (!row.label && label) row.label = label;
         for (const effort of efforts) row.efforts.add(effort);
         rows.set(model, row);
+    };
+    const addPermission = (agent: string, key: string, label: string | null | undefined, description?: string | null) => {
+        if (!key) return;
+        const rows = permissions.get(agent) ?? new Map();
+        permissions.set(agent, rows);
+        const row = rows.get(key) ?? { label: '', description: null };
+        if (!row.label && label) row.label = label;
+        if (!row.description && description) row.description = description;
+        rows.set(key, row);
     };
     for (const machine of machines ?? []) {
         const metadata = machine.metadata;
@@ -77,12 +95,28 @@ export function collectDotDispatchCatalog(
                 if (option.code !== 'default') add('codebuddy', option.code, option.value, modelEfforts('codebuddy', option.code, metadata));
             }
         }
+        // Permission modes are executor-wide, not per model. Read the same
+        // machine catalog the manual pickers use; CodeBuddy only publishes
+        // bypass/full-access when the current CLI actually offers them.
+        if (availability?.codex !== false) {
+            for (const mode of getMachinePermissionModes('codex', metadata, translate)) addPermission('codex', mode.key, mode.name, mode.description);
+        }
+        if (availability?.claude !== false) {
+            for (const mode of getMachinePermissionModes('claude', metadata, translate)) addPermission('claude', mode.key, mode.name, mode.description);
+        }
+        if (availability?.agy !== false && metadata.agyModels) {
+            for (const mode of getMachinePermissionModes('agy', metadata, translate)) addPermission('agy', mode.key, mode.name, mode.description);
+        }
+        if (availability?.codebuddy === true) {
+            for (const mode of getMachinePermissionModes('codebuddy', metadata, translate)) addPermission('codebuddy', mode.key, mode.name, mode.description);
+        }
     }
     // A saved hidden entry outlives the catalog it came from. Show it so the
     // owner can unhide it; restore-default clears such stale keys for good.
     for (const row of policy?.agents ?? []) {
         for (const model of row.hiddenModels) add(row.agent, model, model, row.hiddenEfforts[model] ?? []);
         for (const [model, efforts] of Object.entries(row.hiddenEfforts)) add(row.agent, model, model, efforts);
+        for (const mode of row.hiddenPermissionModes ?? []) addPermission(row.agent, mode, mode, null);
     }
     const ordered = [...agents.keys()].sort((a, b) => {
         const left = agentOrder.indexOf(a as typeof agentOrder[number]), right = agentOrder.indexOf(b as typeof agentOrder[number]);
@@ -93,6 +127,9 @@ export function collectDotDispatchCatalog(
         models: [...agents.get(agent)!.entries()].map(([model, value]) => ({
             model, label: value.label || model, efforts: effortList([...value.efforts]),
         })),
+        permissionModes: sortPermissionModes([...permissions.get(agent)?.entries() ?? []]
+            .map(([key, value]) => ({ key, name: value.label || key, description: value.description })))
+            .map(mode => ({ key: mode.key, label: mode.name, description: mode.description })),
     })).filter(agent => agent.models.length > 0);
 }
 
@@ -106,8 +143,9 @@ function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPol
                 const list = [...new Set(efforts)];
                 if (list.length) hiddenEfforts[model] = list;
             }
-            return hiddenModels.length || Object.keys(hiddenEfforts).length
-                ? [{ agent: row.agent, hiddenModels, hiddenEfforts }] : [];
+            const hiddenPermissionModes = [...new Set(row.hiddenPermissionModes ?? [])];
+            return hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length
+                ? [{ agent: row.agent, hiddenModels, hiddenEfforts, hiddenPermissionModes }] : [];
         }),
     };
 }
@@ -127,7 +165,10 @@ export function withDispatchModelVisible(
     // resurrect old effort hides the owner cannot see anymore.
     if (!visible) delete hiddenEfforts[model];
     const agents = policy.agents.filter(item => item.agent !== agent);
-    return normalizedPolicy({ version: 1, agents: [...agents, { agent, hiddenModels: [...hiddenModels], hiddenEfforts }] });
+    return normalizedPolicy({ version: 1, agents: [...agents, {
+        agent, hiddenModels: [...hiddenModels], hiddenEfforts,
+        hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])],
+    }] });
 }
 
 /** One per-model effort level's visibility. */
@@ -148,18 +189,38 @@ export function withDispatchEffortVisible(
     if (!hidden.size) delete hiddenEfforts[model];
     const agents = policy.agents.filter(item => item.agent !== agent);
     return normalizedPolicy({ version: 1, agents: [...agents,
-        { agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])], hiddenEfforts }] });
+        { agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])], hiddenEfforts,
+            hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])] }] });
+}
+
+/** One executor-wide permission mode's visibility. */
+export function withDispatchPermissionModeVisible(
+    policy: DotDispatchModelsPolicy,
+    agent: string,
+    mode: string,
+    visible: boolean,
+): DotDispatchModelsPolicy {
+    const row = dotDispatchModelsAgent(policy, agent);
+    const hidden = new Set(row?.hiddenPermissionModes ?? []);
+    if (visible) hidden.delete(mode); else hidden.add(mode);
+    const agents = policy.agents.filter(item => item.agent !== agent);
+    return normalizedPolicy({ version: 1, agents: [...agents, {
+        agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])],
+        hiddenEfforts: { ...(row?.hiddenEfforts ?? {}) },
+        hiddenPermissionModes: [...hidden],
+    }] });
 }
 
 export function emptyDispatchPolicy(): DotDispatchModelsPolicy {
     return { ...emptyDotDispatchModelsPolicy, agents: [] };
 }
 
-export function countHiddenDispatchChoices(policy: DotDispatchModelsPolicy): { models: number; efforts: number } {
-    let models = 0, efforts = 0;
+export function countHiddenDispatchChoices(policy: DotDispatchModelsPolicy): { models: number; efforts: number; permissionModes: number } {
+    let models = 0, efforts = 0, permissionModes = 0;
     for (const row of policy.agents) {
         models += row.hiddenModels.length;
+        permissionModes += row.hiddenPermissionModes?.length ?? 0;
         for (const list of Object.values(row.hiddenEfforts)) efforts += list.length;
     }
-    return { models, efforts };
+    return { models, efforts, permissionModes };
 }

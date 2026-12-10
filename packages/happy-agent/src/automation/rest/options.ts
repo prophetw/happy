@@ -1,4 +1,5 @@
 import { codeBuddyModelEfforts, defaultCodeBuddyEffort, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+    hiddenDotDispatchPermissionModes,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
  * Owner-approved launch option allowlists and the option resolution contract.
@@ -211,6 +212,65 @@ function hiddenEffortsForModel(policy: DotDispatchModelsPolicy | undefined, entr
     return alias.size ? new Set([...direct, ...alias]) : direct;
 }
 
+/**
+ * Safety order for permission modes, lowest privilege first. Only modes with a
+ * known rank may replace a hidden ambient default, and only when the
+ * replacement is no more permissive than the default. Unknown harness modes are
+ * deliberately unranked; auto-selecting them could silently raise access.
+ *
+ * CodeBuddy publishes two elevated modes: `bypassPermissions` still asks for
+ * HIGH/CRITICAL commands, while `fullAccess` skips every check. They are
+ * independent keys and are never aliased to one another.
+ */
+const PERMISSION_MODE_SAFETY_RANK: Record<string, number> = {
+    'read-only': 0,
+    plan: 0,
+    default: 1,
+    auto: 2,
+    acceptEdits: 3,
+    'safe-yolo': 3,
+    bypassPermissions: 4,
+    yolo: 4,
+    fullAccess: 5,
+};
+
+function permissionModeSafetyRank(mode: string): number | undefined {
+    return PERMISSION_MODE_SAFETY_RANK[mode];
+}
+
+/** Permission modes the owner exposes for one executor. */
+export function exposableDispatchPermissionModes(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
+    allowed?: ReadonlySet<string>): string[] {
+    const hidden = hiddenDotDispatchPermissionModes(policy, entry.agent);
+    return entry.permissionModes.filter(mode => !hidden.has(mode) && (!allowed || allowed.has(mode)));
+}
+
+/**
+ * Ambient permission mode: the same value as before unless the policy hides it.
+ * A hidden default is replaced only by a visible mode at or below its safety
+ * rank, so an omitted option never quietly gains permissions. No safe
+ * replacement (including an unknown default/mode) yields undefined, and the
+ * caller must not dispatch that agent automatically.
+ */
+function ambientDispatchPermissionMode(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
+    allowed?: ReadonlySet<string>): string | undefined {
+    const hidden = hiddenDotDispatchPermissionModes(policy, entry.agent);
+    if (!hidden.has(entry.defaultPermissionMode)) return entry.defaultPermissionMode;
+    const defaultRank = permissionModeSafetyRank(entry.defaultPermissionMode);
+    if (defaultRank === undefined) return undefined;
+    let selected: string | undefined;
+    let selectedRank = -1;
+    for (const mode of entry.permissionModes) {
+        if (hidden.has(mode) || allowed && !allowed.has(mode)) continue;
+        const rank = permissionModeSafetyRank(mode);
+        if (rank === undefined || rank > defaultRank || rank < selectedRank) continue;
+        selected = mode;
+        selectedRank = rank;
+    }
+    return selected;
+}
+
+
 /** Per-model effort exposure. CodeBuddy keeps returning undefined for an unprobed model. */
 export function exposedDispatchEfforts(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string[] | undefined {
     const hidden = hiddenEffortsForModel(policy, entry, model);
@@ -243,18 +303,22 @@ function ambientDispatchModel(policy: DotDispatchModelsPolicy | undefined, entry
 
 function dispatchDefaultAgent(policy: DotDispatchModelsPolicy | undefined, fallback: string, catalog: OptionCatalogEntry[]): string {
     if (!policy?.agents.length) return fallback;
+    const dispatchable = (entry: OptionCatalogEntry) => dispatchableModels(policy, entry)
+        && ambientDispatchPermissionMode(policy, entry) !== undefined;
     const preferred = catalog.find(entry => entry.agent === fallback);
-    if (preferred && dispatchableModels(policy, preferred)) return fallback;
-    return catalog.find(entry => dispatchableModels(policy, entry))?.agent ?? fallback;
+    if (preferred && dispatchable(preferred)) return fallback;
+    return catalog.find(dispatchable)?.agent ?? fallback;
 }
 
 function filterCodeBuddyDetails(details: CodeBuddyOptionsDetails, policy: DotDispatchModelsPolicy, agent: string,
     visibleModels: ReadonlySet<string>): CodeBuddyOptionsDetails {
     const hiddenModels = hiddenDotDispatchModels(policy, agent);
+    const hiddenPermissionModes = hiddenDotDispatchPermissionModes(policy, agent);
     return {
         ...(details.currentModel && !hiddenModels.has(details.currentModel) ? { currentModel: details.currentModel } : {}),
-        ...(details.currentPermissionMode ? { currentPermissionMode: details.currentPermissionMode } : {}),
-        ...(details.permissionModes ? { permissionModes: details.permissionModes } : {}),
+        ...(details.currentPermissionMode && !hiddenPermissionModes.has(details.currentPermissionMode)
+            ? { currentPermissionMode: details.currentPermissionMode } : {}),
+        ...(details.permissionModes ? { permissionModes: details.permissionModes.filter(mode => !hiddenPermissionModes.has(mode)) } : {}),
         models: details.models.filter(profile => visibleModels.has(profile.model)).map(profile => {
             const hidden = hiddenDotDispatchEfforts(policy, agent, profile.model);
             return { ...profile, ...(profile.effortOptions ? { effortOptions: profile.effortOptions.filter(effort => !hidden.has(effort)) } : {}) };
@@ -278,6 +342,12 @@ export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy
         // observed native default model stays on the view-level copy.
         const currentModel = entry.agent === 'codebuddy' ? entry.codebuddy?.currentModel ?? view.codebuddy?.currentModel : undefined;
         if (!dispatchableModels(policy, entry, currentModel)) return [];
+        const permissionModes = exposableDispatchPermissionModes(policy, entry);
+        const permissionMode = ambientDispatchPermissionMode(policy, entry);
+        // A hidden default without a visible mode at or below its safety rank
+        // leaves no safe automatic permission; the executor is not dispatchable
+        // until the owner re-opens one. Never auto-promote to a higher mode.
+        if (permissionMode === undefined) return [];
         const models = exposableDispatchModels(policy, entry, currentModel);
         const efforts = entry.efforts.filter(effort => models.some(model => exposedDispatchEfforts(policy, entry, model)?.includes(effort)));
         const model = ambientDispatchModel(policy, entry, currentModel)!;
@@ -285,7 +355,8 @@ export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy
             new Set([...models, ...(entry.codebuddy.currentModel && !hiddenDotDispatchModels(policy, entry.agent).has(entry.codebuddy.currentModel)
                 ? [entry.codebuddy.currentModel] : [])])) : undefined;
         return [{
-            ...entry, models, efforts, defaultModel: model, defaultEffort: ambientDispatchEffort(policy, entry, model),
+            ...entry, models, permissionModes, efforts, defaultModel: model, defaultPermissionMode: permissionMode,
+            defaultEffort: ambientDispatchEffort(policy, entry, model),
             ...(codebuddy ? { codebuddy } : {}),
         }];
     });
@@ -323,9 +394,9 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     const defaultsOf = (agent: string): ResolvedTaskOptions => {
         const c = entry(agent);
         const model = ambientDispatchModel(dispatchPolicy, c);
-        if (model === undefined) throw new OptionsDenied();
-        return { agent: c.agent, model, permissionMode: c.defaultPermissionMode,
-            effort: ambientDispatchEffort(dispatchPolicy, c, model) };
+        const permissionMode = ambientDispatchPermissionMode(dispatchPolicy, c);
+        if (model === undefined || permissionMode === undefined) throw new OptionsDenied();
+        return { agent: c.agent, model, permissionMode, effort: ambientDispatchEffort(dispatchPolicy, c, model) };
     };
     const agent = requested.agent ?? dispatchDefaultAgent(dispatchPolicy, defaultAgent, catalog);
     const anyOverride = requested.agent !== undefined || requested.model !== undefined
@@ -341,10 +412,18 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     if (grantOptions && !grantAgent) throw new OptionsDenied();
     const c = entry(agent);
     if (!dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied();
+    // Automatic permission resolution may use the ambient default even when it
+    // is absent from the allowlists, matching the old behaviour. A replacement
+    // forced by the visibility policy must also be allowed by the worker and
+    // the grant; otherwise there is no safe permission default and dispatch
+    // fails instead of silently promoting access.
+    const allowedPermissions = new Set([...workerAgent.permissionModes, ...(grantAgent?.permissionModes ?? [])]);
+    const ambientPermission = ambientDispatchPermissionMode(dispatchPolicy, c, allowedPermissions);
+    if (ambientPermission === undefined) throw new OptionsDenied();
     const model = requested.model ?? ambientDispatchModel(dispatchPolicy, c);
     if (model === undefined) throw new OptionsDenied();
     const resolved: ResolvedTaskOptions = { agent, model,
-        permissionMode: requested.permissionMode ?? c.defaultPermissionMode,
+        permissionMode: requested.permissionMode ?? ambientPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model) };
     const check = (value: string, requestedValue: string | undefined, workerList: string[], grantList: string[] | undefined, catalogList: string[]) => {
         if (requestedValue === undefined) return; // Ambient default, see doc comment.
@@ -364,6 +443,8 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         if (hiddenModels.has(requested.model)
             || (requested.model === 'default' && !!nativeDefault && hiddenModels.has(nativeDefault))) throw new OptionsDenied();
     }
+    if (requested.permissionMode !== undefined
+        && hiddenDotDispatchPermissionModes(dispatchPolicy, agent).has(requested.permissionMode)) throw new OptionsDenied();
     check(resolved.permissionMode, requested.permissionMode, workerAgent.permissionModes, grantAgent?.permissionModes, c.permissionModes);
     const efforts = exposedDispatchEfforts(dispatchPolicy, c, resolved.model);
     if (agent === 'codebuddy') {

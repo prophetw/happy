@@ -6,7 +6,7 @@ const encode = (value: unknown) => Buffer.from(JSON.stringify(value), 'utf8').to
 const record = (policy: DotDispatchModelsPolicy, version = 1) =>
     Response.json({ key: 'dots:dispatch-models', version, value: encode(policy) });
 const policyFor = (agent: string, model: string): DotDispatchModelsPolicy => ({
-    version: 1, agents: [{ agent, hiddenModels: [model], hiddenEfforts: {} }],
+    version: 1, agents: [{ agent, hiddenModels: [model], hiddenEfforts: {}, hiddenPermissionModes: [] }],
 });
 
 describe('account Dot dispatch policy reader', () => {

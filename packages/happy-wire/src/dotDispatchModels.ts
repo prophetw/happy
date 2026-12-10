@@ -24,13 +24,26 @@ export const dotDispatchModelsAgentSchema = z.object({
     hiddenModels: z.array(policyKey).max(256).default([]),
     /** Model key -> effort levels hidden for that model. */
     hiddenEfforts: z.record(policyKey, z.array(effortKey).max(32)).default({}),
+    /** Permission mode keys hidden for this executor (agent-level, not per-model). */
+    hiddenPermissionModes: z.array(policyKey).max(32).default([]),
 }).strict();
 export const dotDispatchModelsPolicySchema = z.object({
     version: z.literal(1),
     agents: z.array(dotDispatchModelsAgentSchema).max(8).default([]),
 }).strict();
-export type DotDispatchModelsPolicy = z.infer<typeof dotDispatchModelsPolicySchema>;
-export type DotDispatchModelsAgent = z.infer<typeof dotDispatchModelsAgentSchema>;
+export type DotDispatchModelsAgent = {
+    agent: string;
+    hiddenModels: string[];
+    /** Model key -> effort levels hidden for that model. */
+    hiddenEfforts: Record<string, string[]>;
+    /**
+     * Permission mode keys hidden for this executor. Optional in the TypeScript
+     * shape so callers written before this field existed keep compiling; the
+     * schema fills [] when a record is decoded.
+     */
+    hiddenPermissionModes?: string[];
+};
+export type DotDispatchModelsPolicy = { version: 1; agents: DotDispatchModelsAgent[] };
 
 export const emptyDotDispatchModelsPolicy: DotDispatchModelsPolicy = Object.freeze({ version: 1 as const, agents: [] });
 
@@ -48,9 +61,15 @@ export function hiddenDotDispatchEfforts(policy: DotDispatchModelsPolicy | undef
     return new Set(dotDispatchModelsAgent(policy, agent)?.hiddenEfforts[model] ?? []);
 }
 
-/** True when this policy removes at least one model or effort level. */
+/** Permission modes the owner hid for one executor. */
+export function hiddenDotDispatchPermissionModes(policy: DotDispatchModelsPolicy | undefined, agent: string): ReadonlySet<string> {
+    return new Set(dotDispatchModelsAgent(policy, agent)?.hiddenPermissionModes ?? []);
+}
+
+/** True when this policy removes at least one model, effort level or permission mode. */
 export function dotDispatchModelsHasHiding(policy: DotDispatchModelsPolicy | undefined): boolean {
     return !!policy?.agents.some(row => row.hiddenModels.length > 0
+        || (row.hiddenPermissionModes?.length ?? 0) > 0
         || Object.values(row.hiddenEfforts).some(efforts => efforts.length > 0));
 }
 
