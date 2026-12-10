@@ -144,8 +144,10 @@ function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPol
                 if (list.length) hiddenEfforts[model] = list;
             }
             const hiddenPermissionModes = [...new Set(row.hiddenPermissionModes ?? [])];
-            return hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length
-                ? [{ agent: row.agent, hiddenModels, hiddenEfforts, hiddenPermissionModes }] : [];
+            const defaultPermissionMode = row.defaultPermissionMode;
+            return hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length || defaultPermissionMode
+                ? [{ agent: row.agent, hiddenModels, hiddenEfforts, hiddenPermissionModes,
+                    ...(defaultPermissionMode ? { defaultPermissionMode } : {}) }] : [];
         }),
     };
 }
@@ -168,6 +170,7 @@ export function withDispatchModelVisible(
     return normalizedPolicy({ version: 1, agents: [...agents, {
         agent, hiddenModels: [...hiddenModels], hiddenEfforts,
         hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])],
+        ...(row?.defaultPermissionMode ? { defaultPermissionMode: row.defaultPermissionMode } : {}),
     }] });
 }
 
@@ -190,7 +193,8 @@ export function withDispatchEffortVisible(
     const agents = policy.agents.filter(item => item.agent !== agent);
     return normalizedPolicy({ version: 1, agents: [...agents,
         { agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])], hiddenEfforts,
-            hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])] }] });
+            hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])],
+            ...(row?.defaultPermissionMode ? { defaultPermissionMode: row.defaultPermissionMode } : {}) }] });
 }
 
 /** One executor-wide permission mode's visibility. */
@@ -203,12 +207,39 @@ export function withDispatchPermissionModeVisible(
     const row = dotDispatchModelsAgent(policy, agent);
     const hidden = new Set(row?.hiddenPermissionModes ?? []);
     if (visible) hidden.delete(mode); else hidden.add(mode);
+    // Hiding the selected default removes the override, so dispatch falls back
+    // to the system rule instead of keeping a preference that is not selectable.
+    const defaultPermissionMode = row?.defaultPermissionMode === mode && !visible
+        ? undefined : row?.defaultPermissionMode;
     const agents = policy.agents.filter(item => item.agent !== agent);
     return normalizedPolicy({ version: 1, agents: [...agents, {
         agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])],
         hiddenEfforts: { ...(row?.hiddenEfforts ?? {}) },
         hiddenPermissionModes: [...hidden],
+        ...(defaultPermissionMode ? { defaultPermissionMode } : {}),
     }] });
+}
+
+/** The owner's preferred default permission; undefined means follow system. */
+export function withDispatchDefaultPermissionMode(
+    policy: DotDispatchModelsPolicy,
+    agent: string,
+    mode: string | undefined,
+): DotDispatchModelsPolicy {
+    const row = dotDispatchModelsAgent(policy, agent);
+    // A hidden mode cannot become the default; callers only offer visible rows.
+    if (mode && row?.hiddenPermissionModes?.includes(mode)) return policy;
+    const agents = policy.agents.filter(item => item.agent !== agent);
+    return normalizedPolicy({ version: 1, agents: [...agents, {
+        agent, hiddenModels: [...new Set(row?.hiddenModels ?? [])],
+        hiddenEfforts: { ...(row?.hiddenEfforts ?? {}) },
+        hiddenPermissionModes: [...new Set(row?.hiddenPermissionModes ?? [])],
+        ...(mode ? { defaultPermissionMode: mode } : {}),
+    }] });
+}
+
+export function countDispatchDefaults(policy: DotDispatchModelsPolicy): number {
+    return policy.agents.filter(row => !!row.defaultPermissionMode).length;
 }
 
 export function emptyDispatchPolicy(): DotDispatchModelsPolicy {

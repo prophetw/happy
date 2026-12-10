@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     decodeDotDispatchModels,
     DOT_DISPATCH_MODELS_KEY,
+    dotDispatchDefaultPermissionMode,
     dotDispatchModelsHasHiding,
     dotDispatchModelsPolicySchema,
     emptyDotDispatchModelsPolicy,
@@ -23,7 +24,7 @@ describe('dot dispatch models policy', () => {
         const policy: DotDispatchModelsPolicy = {
             version: 1 as const,
             agents: [
-                { agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: { 'gpt-6-sol': ['ultra', 'max'] }, hiddenPermissionModes: ['yolo'] },
+                { agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: { 'gpt-6-sol': ['ultra', 'max'] }, hiddenPermissionModes: ['yolo'], defaultPermissionMode: 'read-only' },
                 { agent: 'claude', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] },
             ],
         };
@@ -34,6 +35,9 @@ describe('dot dispatch models policy', () => {
         expect(hiddenDotDispatchPermissionModes(policy, 'codex')).toEqual(new Set(['yolo']));
         expect(hiddenDotDispatchPermissionModes(policy, 'claude')).toEqual(new Set());
         expect(hiddenDotDispatchPermissionModes(policy, 'agy')).toEqual(new Set());
+        expect(dotDispatchDefaultPermissionMode(policy, 'codex')).toBe('read-only');
+        expect(dotDispatchDefaultPermissionMode(policy, 'claude')).toBeUndefined();
+        expect(dotDispatchDefaultPermissionMode(undefined, 'codex')).toBeUndefined();
         expect(dotDispatchModelsHasHiding(policy)).toBe(true);
         expect(dotDispatchModelsHasHiding(emptyDotDispatchModelsPolicy)).toBe(false);
         expect(dotDispatchModelsHasHiding(undefined)).toBe(false);
@@ -44,6 +48,9 @@ describe('dot dispatch models policy', () => {
         // Records written before permission modes existed still decode as "all visible".
         expect(decodeDotDispatchModels(encode({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {} }] })))
             .toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] }] });
+        // A row may carry only the default permission override.
+        expect(decodeDotDispatchModels(encode({ version: 1, agents: [{ agent: 'codex', defaultPermissionMode: 'auto' }] })))
+            .toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'auto' }] });
     });
 
     it('treats a missing record as "offer everything" and rejects malformed or foreign records', async () => {

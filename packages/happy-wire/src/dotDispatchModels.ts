@@ -26,6 +26,12 @@ export const dotDispatchModelsAgentSchema = z.object({
     hiddenEfforts: z.record(policyKey, z.array(effortKey).max(32)).default({}),
     /** Permission mode keys hidden for this executor (agent-level, not per-model). */
     hiddenPermissionModes: z.array(policyKey).max(32).default([]),
+    /**
+     * Owner-selected default permission mode for new dispatches. Absent means
+     * "follow the system default"; it only applies when the mode is still
+     * visible and allowed by the worker and connection.
+     */
+    defaultPermissionMode: policyKey.optional(),
 }).strict();
 export const dotDispatchModelsPolicySchema = z.object({
     version: z.literal(1),
@@ -42,6 +48,8 @@ export type DotDispatchModelsAgent = {
      * schema fills [] when a record is decoded.
      */
     hiddenPermissionModes?: string[];
+    /** Owner-selected default for new dispatches; absent = follow system. */
+    defaultPermissionMode?: string;
 };
 export type DotDispatchModelsPolicy = { version: 1; agents: DotDispatchModelsAgent[] };
 
@@ -64,6 +72,12 @@ export function hiddenDotDispatchEfforts(policy: DotDispatchModelsPolicy | undef
 /** Permission modes the owner hid for one executor. */
 export function hiddenDotDispatchPermissionModes(policy: DotDispatchModelsPolicy | undefined, agent: string): ReadonlySet<string> {
     return new Set(dotDispatchModelsAgent(policy, agent)?.hiddenPermissionModes ?? []);
+}
+
+/** Owner-selected default permission mode; undefined means follow system. */
+export function dotDispatchDefaultPermissionMode(policy: DotDispatchModelsPolicy | undefined, agent: string): string | undefined {
+    const value = dotDispatchModelsAgent(policy, agent)?.defaultPermissionMode;
+    return value && value.length ? value : undefined;
 }
 
 /** True when this policy removes at least one model, effort level or permission mode. */

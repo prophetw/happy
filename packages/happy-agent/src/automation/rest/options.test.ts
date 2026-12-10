@@ -285,6 +285,57 @@ describe('owner account dispatch visibility policy', () => {
         expect(resolveTaskOptions({}, readWorker, grantReadOnly, 'codex', [readCodex], hideDefaultOnly).permissionMode).toBe('read-only');
     });
 
+    it('uses the owner default permission only while it stays visible and allowed', () => {
+        const readCodex = { ...codex, permissionModes: ['default', 'auto', 'read-only', 'yolo'] } as OptionCatalogEntry;
+        const readWorker: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: readCodex.permissionModes }] };
+        const view = (policy: DotDispatchModelsPolicy, worker = readWorker) =>
+            filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codex', agents: [readCodex] }, worker, undefined), policy);
+        const preferred = (mode: string, hidden: string[] = []): DotDispatchModelsPolicy => ({ version: 1, agents: [
+            { agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: hidden, defaultPermissionMode: mode }] });
+
+        const readOnly = preferred('read-only');
+        expect(view(readOnly).agents[0].defaultPermissionMode).toBe('read-only');
+        expect(resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex], readOnly).permissionMode).toBe('read-only');
+        // An explicit current-message choice wins over the saved default.
+        expect(resolveTaskOptions({ permissionMode: 'auto' }, readWorker, undefined, 'codex', [readCodex], readOnly).permissionMode).toBe('auto');
+
+        // A hidden preferred mode falls back to the system rule, not to a higher mode.
+        const hiddenPreference = preferred('yolo', ['yolo']);
+        expect(view(hiddenPreference).agents[0].defaultPermissionMode).toBe('default');
+        expect(resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex], hiddenPreference).permissionMode).toBe('default');
+        expect(() => resolveTaskOptions({ permissionMode: 'yolo' }, readWorker, undefined, 'codex', [readCodex], hiddenPreference)).toThrow(OptionsDenied);
+
+        // A preferred mode outside the worker/grant allowlist also falls back.
+        const noAutoWorker: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'read-only', 'yolo'] }] };
+        expect(view(preferred('auto'), noAutoWorker).agents[0].defaultPermissionMode).toBe('default');
+        expect(resolveTaskOptions({}, noAutoWorker, undefined, 'codex', [readCodex], preferred('auto')).permissionMode).toBe('default');
+        const narrowGrant = { agents: [{ agent: 'codex' as const, models: [], permissionModes: ['default', 'auto'] }] };
+        expect(resolveTaskOptions({}, readWorker, narrowGrant, 'codex', [readCodex], preferred('yolo')).permissionMode).toBe('default');
+
+        // A valid saved default can keep the preferred executor dispatchable even
+        // when its system default has no safe replacement.
+        const rescued = preferred('auto', ['default', 'read-only']);
+        expect(resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex, claude], rescued).agent).toBe('codex');
+        expect(resolveTaskOptions({}, readWorker, undefined, 'codex', [readCodex, claude], rescued).permissionMode).toBe('auto');
+    });
+
+    it('allows fullAccess as a saved default only when it is visible and fully authorized', () => {
+        const cb = { ...codebuddy, permissionModes: ['default', 'bypassPermissions', 'fullAccess'] } as OptionCatalogEntry;
+        const withFull: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: cb.permissionModes }] };
+        const withoutFull: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] }] };
+        const policy: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {},
+            hiddenPermissionModes: [], defaultPermissionMode: 'fullAccess' }] };
+        const filtered = filterCatalogForDispatchPolicy(filterCatalogForGrant({ version: 1, defaultAgent: 'codebuddy', agents: [cb] }, withFull, undefined), policy);
+        expect(filtered.agents[0].defaultPermissionMode).toBe('fullAccess');
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, withFull, undefined, 'codebuddy', [cb], policy).permissionMode).toBe('fullAccess');
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, withoutFull, undefined, 'codebuddy', [cb], policy).permissionMode).toBe('default');
+        const grantWithoutFull = { agents: [{ agent: 'codebuddy' as const, models: [], permissionModes: ['default', 'bypassPermissions'] }] };
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, withFull, grantWithoutFull, 'codebuddy', [cb], policy).permissionMode).toBe('default');
+        // Without an explicit owner choice, fullAccess never becomes the default.
+        const noPreference: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] }] };
+        expect(resolveTaskOptions({ agent: 'codebuddy' }, withFull, undefined, 'codebuddy', [cb], noPreference).permissionMode).toBe('default');
+    });
+
     it('keeps CodeBuddy bypass and fullAccess independent in both catalog copies', () => {
         const cb = { ...codebuddy, permissionModes: ['default', 'bypassPermissions', 'fullAccess'],
             codebuddy: { ...codebuddy.codebuddy!, currentPermissionMode: 'bypassPermissions',

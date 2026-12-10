@@ -3,8 +3,10 @@ import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import type { Machine, MachineMetadata } from './storageTypes';
 import {
     collectDotDispatchCatalog,
+    countDispatchDefaults,
     countHiddenDispatchChoices,
     emptyDispatchPolicy,
+    withDispatchDefaultPermissionMode,
     withDispatchEffortVisible,
     withDispatchModelVisible,
     withDispatchPermissionModeVisible,
@@ -112,5 +114,27 @@ describe('Dot dispatch settings catalog', () => {
         expect(policy.agents.find(row => row.agent === 'codex')?.hiddenPermissionModes).toEqual([]);
         policy = withDispatchPermissionModeVisible(policy, 'codebuddy', 'fullAccess', true);
         expect(policy).toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6.1-sol'], hiddenEfforts: {}, hiddenPermissionModes: [] }] });
+    });
+
+    it('keeps a default permission override with hides and clears it when that mode is hidden', () => {
+        let policy = withDispatchDefaultPermissionMode(emptyDispatchPolicy(), 'codebuddy', 'bypassPermissions');
+        expect(policy.agents[0]).toEqual({ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {},
+            hiddenPermissionModes: [], defaultPermissionMode: 'bypassPermissions' });
+        expect(countDispatchDefaults(policy)).toBe(1);
+        policy = withDispatchModelVisible(policy, 'codex', 'gpt-6.1-sol', false);
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBe('bypassPermissions');
+        policy = withDispatchEffortVisible(policy, 'codebuddy', 'deepseek-v4.1-flash', 'max', false);
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBe('bypassPermissions');
+        // Hiding the selected default clears the override.
+        policy = withDispatchPermissionModeVisible(policy, 'codebuddy', 'bypassPermissions', false);
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBeUndefined();
+        expect(countDispatchDefaults(policy)).toBe(0);
+        // A hidden mode cannot be selected; follow-system clears the field.
+        policy = withDispatchDefaultPermissionMode(policy, 'codebuddy', 'bypassPermissions');
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.hiddenPermissionModes).toContain('bypassPermissions');
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBeUndefined();
+        policy = withDispatchDefaultPermissionMode(policy, 'codebuddy', 'fullAccess');
+        policy = withDispatchDefaultPermissionMode(policy, 'codebuddy', undefined);
+        expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBeUndefined();
     });
 });

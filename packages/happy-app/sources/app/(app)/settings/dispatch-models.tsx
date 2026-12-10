@@ -5,13 +5,16 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { useAuth } from '@/auth/AuthContext';
 import { ItemList } from '@/components/ItemList';
+import { NativeOptionsPicker } from '@/components/NativeOptionsPicker';
 import { Modal } from '@/modal';
 import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
-import { collectDotDispatchCatalog, countHiddenDispatchChoices, emptyDispatchPolicy,
-    withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
+import { collectDotDispatchCatalog, countDispatchDefaults, countHiddenDispatchChoices, emptyDispatchPolicy,
+    withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
+
+const FOLLOW_SYSTEM = '__system__';
 
 function Check({ checked }: { checked: boolean }) {
     const { theme } = useUnistyles();
@@ -37,9 +40,17 @@ function Editor({ server, token }: { server: string; token: string }) {
     const policy = draft?.policy ?? base?.policy ?? emptyDispatchPolicy();
     const catalog = React.useMemo(() => collectDotDispatchCatalog(machines, policy, t), [machines, policy]);
     const hidden = countHiddenDispatchChoices(policy);
+    const defaults = countDispatchDefaults(policy);
     const savedHidden = countHiddenDispatchChoices(base?.policy ?? emptyDispatchPolicy());
+    const savedDefaults = countDispatchDefaults(base?.policy ?? emptyDispatchPolicy());
     const changed = !!draft && JSON.stringify(draft.policy) !== JSON.stringify(draft.base.policy);
     const latest = draft && value && value.version > (conflict?.version ?? draft.base.version) ? value : conflict;
+    const summary = [
+        hidden.models || hidden.efforts || hidden.permissionModes
+            ? `当前隐藏 ${hidden.models} 个模型、${hidden.efforts} 个推理档位、${hidden.permissionModes} 个权限模式`
+            : '',
+        defaults ? `${defaults} 个执行器使用自定义默认权限` : '',
+    ].filter(Boolean).join('；') || '当前没有隐藏任何选项，Dot 使用连接授权的完整目录';
 
     const update = (next: DotDispatchModelsPolicy) => {
         if (!base) return;
@@ -71,7 +82,7 @@ function Editor({ server, token }: { server: string; token: string }) {
     };
     const restore = async () => {
         if (!base || pending.current || latest) return;
-        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '将清除所有隐藏设置，Dot 可以使用各连接已授权的全部模型、推理档位和权限模式。已保存的设置会立即被替换。',
+        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '将清除所有隐藏设置和自定义默认权限，Dot 可以使用各连接已授权的全部模型、推理档位和权限模式，并按系统规则选择权限。已保存的设置会立即被替换。',
             { cancelText: '取消', confirmText: '恢复默认' });
         if (confirmed) await save(emptyDispatchPolicy());
     };
@@ -88,12 +99,11 @@ function Editor({ server, token }: { server: string; token: string }) {
         <Card>
             <Text style={[styles.title, { color: theme.colors.text }]}>可供 Dot 派发的模型</Text>
             <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
-                这里只影响 Dot 通过助手连接派发新任务时可看到的模型和推理档位，不改变手动会话的模型目录，也不扩大任何授权。未做任何设置时，Dot 可以使用连接本来已授权的全部选项；取消勾选即对后续派发隐藏该模型，或该模型下的某个推理档位。
+                这里只影响 Dot 通过助手连接派发新任务时可看到的模型、推理档位和权限模式，不改变手动会话的模型目录，也不扩大任何授权。未做任何设置时，Dot 可以使用连接本来已授权的全部选项；取消勾选即对后续派发隐藏该模型、推理档位或权限模式。默认权限只在没有当次明确选择时生效。
             </Text>
             <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
-                {hidden.models || hidden.efforts || hidden.permissionModes
-                    ? `当前隐藏 ${hidden.models} 个模型、${hidden.efforts} 个推理档位、${hidden.permissionModes} 个权限模式。被隐藏的选项仍会列在这里，可随时重新勾选。`
-                    : '当前没有隐藏任何选项，Dot 使用连接授权的完整目录。'}
+                {summary}。{hidden.models || hidden.efforts || hidden.permissionModes
+                    ? '被隐藏的选项仍会列在这里，可随时重新勾选。' : ''}
             </Text>
             {!!latest && <View style={styles.notice}>
                 <Text style={[styles.body, { color: theme.colors.text }]}>设置已在别处修改（当前版本 v{latest.version}）。请核对后以最新版本为基准保留草稿，或放弃本地修改。</Text>
@@ -114,8 +124,8 @@ function Editor({ server, token }: { server: string; token: string }) {
                     style={[styles.button, { backgroundColor: theme.colors.button.primary.background }, (!changed || saving || latest) && styles.dimmed]}>
                     <Text style={[styles.buttonText, { color: theme.colors.button.primary.tint }]}>{saving ? '保存中…' : '保存设置'}</Text>
                 </Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel="恢复 Dot 派发模型默认值" accessibilityState={{ disabled: saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !changed) }}
-                    disabled={saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !changed)} onPress={() => void restore()}
+                <Pressable accessibilityRole="button" accessibilityLabel="恢复 Dot 派发模型默认值" accessibilityState={{ disabled: saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !savedDefaults && !changed) }}
+                    disabled={saving || Boolean(latest) || (!savedHidden.models && !savedHidden.efforts && !savedHidden.permissionModes && !savedDefaults && !changed)} onPress={() => void restore()}
                     style={[styles.button, { borderWidth: 1, borderColor: theme.colors.divider }, (saving || latest) && styles.dimmed]}>
                     <Text style={[styles.buttonText, { color: theme.colors.text }]}>恢复默认</Text>
                 </Pressable>
@@ -129,6 +139,14 @@ function Editor({ server, token }: { server: string; token: string }) {
             const agentRow = policy.agents.find(row => row.agent === agent.agent);
             const agentHidden = countHiddenDispatchChoices({ version: 1, agents: agentRow ? [agentRow] : [] });
             const everyModelHidden = agent.models.every(model => agentRow?.hiddenModels.includes(model.model));
+            const visiblePermissionModes = agent.permissionModes.filter(mode => !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key));
+            const savedDefaultMode = agentRow?.defaultPermissionMode;
+            const defaultModeAvailable = !!savedDefaultMode && visiblePermissionModes.some(mode => mode.key === savedDefaultMode);
+            const selectedDefaultKey = defaultModeAvailable ? savedDefaultMode! : FOLLOW_SYSTEM;
+            const selectedDefaultLabel = selectedDefaultKey === FOLLOW_SYSTEM
+                ? '跟随系统'
+                : visiblePermissionModes.find(mode => mode.key === selectedDefaultKey)?.label ?? selectedDefaultKey;
+            const savedDefaultLabel = agent.permissionModes.find(mode => mode.key === savedDefaultMode)?.label ?? savedDefaultMode;
             return <Card key={agent.agent}>
                 <View style={styles.agentHeader}>
                     <Text accessibilityRole="header" style={[styles.agentTitle, { color: theme.colors.text }]}>{agent.label}</Text>
@@ -169,7 +187,7 @@ function Editor({ server, token }: { server: string; token: string }) {
                         该执行器的权限模式已全部隐藏，Dot 不能派发到 {agent.label}。
                     </Text>}
                     <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
-                        默认档位被隐藏时，Dot 只会自动选择不高于原默认权限的可见档位；没有安全档位时不会向该执行器派发。
+                        跟随系统时，系统默认档位被隐藏后只会自动选择不高于原默认权限的可见档位；没有安全档位时不会向该执行器派发。
                     </Text>
                     {agent.permissionModes.map(mode => {
                         const visible = !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key);
@@ -187,6 +205,36 @@ function Editor({ server, token }: { server: string; token: string }) {
                             </View>
                         </Pressable>;
                     })}
+                    {visiblePermissionModes.length > 0 && <View style={styles.defaultMode}>
+                        <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>默认权限</Text>
+                        <View style={styles.defaultModeRow}>
+                            <View style={styles.defaultModeTrigger}>
+                                <NativeOptionsPicker
+                                    title={`${agent.label} 默认权限`}
+                                    triggerLabel={selectedDefaultLabel}
+                                    selectedKey={selectedDefaultKey}
+                                    onSelect={key => update(withDispatchDefaultPermissionMode(policy, agent.agent,
+                                        key === FOLLOW_SYSTEM ? undefined : key))}
+                                    sections={[{
+                                        key: 'default-permission',
+                                        options: [
+                                            { key: FOLLOW_SYSTEM, label: '跟随系统' },
+                                            ...visiblePermissionModes.map(mode => ({ key: mode.key, label: mode.label })),
+                                        ],
+                                    }]}
+                                >
+                                    <Text style={[styles.defaultModeValue, { color: theme.colors.text }]} numberOfLines={1}>{selectedDefaultLabel}</Text>
+                                </NativeOptionsPicker>
+                            </View>
+                            <Ionicons name="chevron-down" size={18} color={theme.colors.textSecondary} />
+                        </View>
+                        <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
+                            未指定权限时使用该默认；当次明确指定的权限优先。实际生效还需同时通过连接与 Worker 授权，不可用时跟随系统安全默认。
+                        </Text>
+                        {!!savedDefaultMode && !defaultModeAvailable && <Text style={[styles.caption, { color: theme.colors.textDestructive }]}>
+                            已保存的默认权限「{savedDefaultLabel}」当前不可用，Dot 会按系统默认处理。
+                        </Text>}
+                    </View>}
                 </View>}
             </Card>;
         })}
@@ -226,6 +274,10 @@ const styles = StyleSheet.create(theme => ({
     permissionText: { flex: 1, minWidth: 0, gap: 2 },
     permissionTitle: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
     permissionDescription: { fontSize: 11, lineHeight: 16 },
+    defaultMode: { gap: 6, paddingTop: 4 },
+    defaultModeRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40 },
+    defaultModeTrigger: { flex: 1, minWidth: 0 },
+    defaultModeValue: { fontSize: 15, lineHeight: 21 },
     caption: { fontSize: 12 },
     chip: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6 },
     chipText: { fontSize: 12 },
