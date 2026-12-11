@@ -2,7 +2,7 @@ import { disabledTaskFeatures } from './restrictedTaskFeatures';
 import { checkpointHostedTaskInputs, checkpointHostedUserInputs, hostedInputCheckpointDue, hostedUnboundRecoveryTurns } from './hostedInputCheckpoint';
 import { createHostedAuthorityPublisher } from './hostedDotAuthorityPublisher';
 import { createHostedAdmission } from './hostedDotAdmission';
-import { hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
+import { hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 import { HostedTaskInbox } from './hostedTaskInbox';
 import { HostedOutputDelivery } from './hostedOutputDelivery';
 import { hostedRetryTraceFilter, readHostedModelTrace, type HostedModelRetryReason } from './hostedModelRetry';
@@ -503,6 +503,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     if (spawnSync('flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd] }).status !== 0) {
         closeSync(fd); throw new Error('hosted_already_running');
     }
+    const controlFile = join(dir, 'control.json');
+    try {
+        if (existsSync(controlFile) && isHostedDotUserStop(readPrivate(controlFile))) {
+            closeSync(fd);
+            return;
+        }
+    } catch (error) { closeSync(fd); throw error; }
     let backend: HostedDotBackend | undefined, session: ApiSessionClient | undefined;
     let stop = false, active: Promise<void> | undefined, eventError = false, transportLost = false;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -1107,6 +1114,22 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (rotated.metadataDirty) pendingThreadMetadata = true;
         };
         while (!stop && !signal?.aborted) {
+            if (existsSync(controlFile)) {
+                const control = readPrivate(controlFile);
+                if (!state.controls.includes(control.id)) {
+                    if (!['stop', 'delete'].includes(control.action) || typeof control.id !== 'string') throw new Error('hosted_control_invalid');
+                    const restart = isHostedDotRestart(control);
+                    if (!restart || !active && state.status === 'ready') {
+                        if (active) { await backend.abortTurn({ gracePeriodMs: 3000, forceRestartOnTimeout: true }); await active; }
+                        stop = true;
+                        if (restart) state.status = 'stopped';
+                        // Leave the user hold pending until Restart replaces it.
+                        if (!isHostedDotUserStop(control)) state.controls.push(control.id);
+                        persist();
+                        break;
+                    }
+                }
+            }
             admission.permits(Boolean(active));
             if (!active && state.status !== 'blocked') {
                 const next = taskGateway();
@@ -1133,20 +1156,6 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 if (state.error !== 'hosted_input_journal_full') { state.status = 'ready'; state.error = null; }
                 await backend.reconcileNativeThread(true);
                 await backend.ensureMemoryPolicy();
-            }
-            const controlFile = join(dir, 'control.json');
-            if (existsSync(controlFile)) {
-                const control = readPrivate(controlFile);
-                if (!state.controls.includes(control.id)) {
-                    if (!['stop', 'delete'].includes(control.action) || typeof control.id !== 'string') throw new Error('hosted_control_invalid');
-                    const restart = isHostedDotRestart(control);
-                    if (!restart || !active && state.status === 'ready') {
-                        if (active) { await backend.abortTurn({ gracePeriodMs: 3000, forceRestartOnTimeout: true }); await active; }
-                        stop = true;
-                        if (restart) state.status = 'stopped';
-                        state.controls.push(control.id); persist();
-                    }
-                }
             }
             if (stop) break;
             if (!active && existsSync(settingsFile)) {
@@ -1341,7 +1350,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         await delivery?.close();
         clearTimeout(ackTimer);
         if (observe) console.error('[HostedDotStreamStats]', JSON.stringify({ ...stats, delivery: delivery?.stats }));
-        try { session?.sendSessionDeath(); await session?.close(); await backend?.disconnect(); } finally {
+        try {
+            try { session?.sendSessionDeath(); await session?.close(); }
+            finally { await backend?.disconnect(); }
+        } finally {
             try { admission.stopped(); } finally {
                 closeSync(fd); process.off('SIGTERM', onStop); process.off('SIGINT', onStop); signal?.removeEventListener('abort', onStop);
             }

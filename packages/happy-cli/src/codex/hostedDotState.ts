@@ -169,6 +169,9 @@ export function hostedThreadHasDispatchedInput(state: HostedState): boolean {
 export function isHostedDotRestart(control: { id?: unknown; action?: unknown }): boolean {
     return control.action === 'stop' && typeof control.id === 'string' && /^restart-[0-9a-f-]{36}$/.test(control.id);
 }
+export function isHostedDotUserStop(control: { id?: unknown; action?: unknown }): boolean {
+    return control.action === 'stop' && typeof control.id === 'string' && /^user-stop-[0-9a-f-]{36}$/.test(control.id);
+}
 /** Dispatch snapshots are recovery evidence only while an input is unresolved.
  * Keep an empty array for settled inputs: its presence is the v1-compatible
  * durable "was dispatched" marker used to avoid replacing a nonempty thread.

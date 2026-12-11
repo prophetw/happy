@@ -14,6 +14,11 @@ const messages: Record<string, string> = {
     hosted_restart_thread_unavailable: '这条线程还没有可恢复的聊天记录。完成一次对话后即可重启。',
     hosted_restart_runtime_unavailable: '这个 Dot 尚未就绪，请稍后核对。',
     hosted_restart_runtime_blocked: 'Dot 的运行状态待核对，请在活动页查看原因。',
+    hosted_stop_unsupported: '这台宿主尚未支持单独停止 Dot。',
+    hosted_stop_runtime_unavailable: '这个 Dot 尚未启动，请稍后核对。',
+    hosted_lifecycle_user_stopped: '此 Dot 已请求停止。请在工作台用「重启此 Dot」恢复。',
+    hosted_lifecycle_stop_unconfirmed: '托管进程尚未确认退出，请稍后核对。',
+    hosted_lifecycle_request_conflict: 'Dot 已执行其他操作，请刷新后核对当前状态。',
     hosted_lifecycle_control_pending: '这个 Dot 已有待处理的生命周期操作。',
     hosted_lifecycle_clear_pending: '这条会话正在清空或切换，请返回工作台刷新。',
     hosted_lifecycle_deleted: '这个 Dot 已停用，请返回工作台刷新。',
@@ -21,9 +26,10 @@ const messages: Record<string, string> = {
 
 type Binding = { workspaceId: string; dotId: string; sessionId: string };
 type RestartStatus = 'waiting' | 'restarting' | 'ready';
+type StopStatus = 'stopping' | 'stopped';
 
 /** Uses the selected Relay's authenticated host endpoint, never an executable or path from session metadata. */
-async function postRecovery(input: Binding | (Binding & { action: 'restart'; requestId: string }), signal?: AbortSignal) {
+async function postRecovery(input: Binding | (Binding & { action: 'status' }) | (Binding & { action: 'stop' | 'restart'; requestId: string }), signal?: AbortSignal) {
     const credentials = await TokenStorage.getCredentials();
     if (!credentials) throw new Error(messages.dot_recovery_auth_required);
     let response: Response;
@@ -41,7 +47,7 @@ async function postRecovery(input: Binding | (Binding & { action: 'restart'; req
     finally { clearTimeout(timeout); signal?.removeEventListener('abort', abort); }
     const result = await response.json().catch(() => ({}));
     if (response.status === 404) throw new Error('这台宿主尚未配置一键恢复服务。');
-    if (!response.ok) throw new Error(messages[result.error] ?? '宿主未能启动，请稍后重试。');
+    if (!response.ok) throw new Error(messages[result.error] ?? '宿主未能完成操作，请稍后重试。');
     return { response, result };
 }
 
@@ -56,5 +62,21 @@ export async function restartDot(input: Binding & { requestId: string }, signal:
     if (response.status !== 202 || result.sessionId !== input.sessionId || result.requestId !== input.requestId
         || !['waiting', 'restarting', 'ready'].includes(result.status))
         throw new Error('宿主未返回匹配的重启状态，请核对原请求。');
+    return result.status;
+}
+
+export async function stopDot(input: Binding & { requestId: string }, signal: AbortSignal): Promise<StopStatus> {
+    const { response, result } = await postRecovery({ ...input, action: 'stop' }, signal);
+    if (response.status !== 202 || result.sessionId !== input.sessionId || result.requestId !== input.requestId
+        || !['stopping', 'stopped'].includes(result.status))
+        throw new Error('宿主未返回匹配的停止状态，请核对原请求。');
+    return result.status;
+}
+
+export async function readDotStopStatus(input: Binding, signal: AbortSignal): Promise<StopStatus | 'available' | 'unsupported'> {
+    const { response, result } = await postRecovery({ ...input, action: 'status' }, signal);
+    if (response.status !== 200 || result.sessionId !== input.sessionId
+        || !['stopping', 'stopped', 'available', 'unsupported'].includes(result.status))
+        throw new Error('宿主未返回匹配的 Dot 状态。');
     return result.status;
 }

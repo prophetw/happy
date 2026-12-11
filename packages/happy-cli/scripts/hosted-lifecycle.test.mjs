@@ -21,6 +21,11 @@ const publisher=require(${JSON.stringify(join(built, 'hostedDotAuthorityPublishe
 const config=JSON.parse(fs.readFileSync(process.argv[2],'utf8')), dir=config.directory;
 const fd=fs.openSync(path.join(dir,'runtime.lock'),'a',0o600);
 if(cp.spawnSync('flock',['--exclusive','--nonblock','3'],{stdio:['ignore','pipe','pipe',fd]}).status!==0)process.exit(7);
+const native=path.join(dir,'native-pid');
+if(fs.existsSync(path.join(dir,'simulate-native-linger'))) {
+  const child=cp.spawn(process.execPath,['-e','setInterval(()=>{}, 1000)'],{stdio:'ignore'});
+  fs.writeFileSync(native,String(child.pid));child.unref();
+}
 const file=path.join(dir,'state.json'), state=stateApi.loadHostedState(file,config);
 const publish=publisher.createHostedAuthorityPublisher(file,state,stateApi.hostedProducerIdentity());
 state.status='ready';publish();
@@ -47,6 +52,34 @@ test('actual exported producer start, repeated start, status, stop and restart',
   const requestId=randomUUID();await api.stopHostedDot({...f.b,requestId});assert.equal(f.status().running,false);assert.ok(f.status().controls.includes(requestId));
   await api.stopHostedDot({...f.b,requestId});const third=f.start();assert.notEqual(third.owner.pid,first.owner.pid);
   await waitFor(()=>f.status().status==='ready');await api.stopHostedDot({...f.b,requestId:randomUUID()});
+});
+test('explicit stop fences launch and recovery until the native child exits and Restart releases the hold', async t => {
+  const f=fixture(t), flag=join(f.directory,'simulate-native-linger'), nativeFile=join(f.directory,'native-pid');
+  writeFileSync(flag,'');
+  const first=f.start();
+  await waitFor(()=>existsSync(nativeFile) && f.status().status==='ready');
+  const child=Number(readFileSync(nativeFile,'utf8'));
+  t.after(()=>{ try { process.kill(child,'SIGKILL'); } catch {} });
+  rmSync(flag);
+  const stop={...f.b,requestId:randomUUID()}, restart={...f.b,requestId:randomUUID()};
+  assert.equal(api.requestHostedDotStop(stop),'stopping');
+  assert.equal(api.requestHostedDotStop(stop),'stopping');
+  await waitFor(()=>!f.status().running);
+  assert.equal(f.status().userStop,'stopping');
+  assert.equal(f.start().owner.pid,first.owner.pid);
+  assert.throws(()=>api.restartHostedDot(restart),/stop_unconfirmed/);
+  process.kill(child,'SIGKILL');
+  await waitFor(()=>f.status().userStop==='stopped');
+  assert.equal(await api.stopHostedDot({...f.b,requestId:randomUUID()}),undefined);
+  assert.deepEqual(api.recoverHostedDot(f.b),{recovered:false,reason:'user_stopped'});
+  assert.equal(f.start().running,false);
+  await assert.rejects(api.prepareHostedDotClear(f.clear()),/user_stopped/);
+  assert.equal(api.restartHostedDot(restart),'restarting');
+  assert.equal(api.restartHostedDot(restart),'restarting');
+  assert.notEqual(f.start().owner.pid,first.owner.pid);
+  await waitFor(()=>api.restartHostedDot(restart)==='ready');
+  assert.throws(()=>api.requestHostedDotStop(stop),/request_conflict/);
+  await api.stopHostedDot({...f.b,requestId:randomUUID()});
 });
 test('stop preserves a conflicting unacknowledged command and rejects request reuse', async t => {
   const f=fixture(t);f.initialize();const file=join(f.directory,'control.json'), value={id:'one',action:'delete'};writeFileSync(file,JSON.stringify(value));

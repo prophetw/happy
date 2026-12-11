@@ -1,12 +1,12 @@
 /** Versioned local lifecycle boundary. The private on-disk protocol belongs to Happy. */
-import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
+import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { z } from 'zod';
 import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
 import { withLockedHostedAdmission } from './hostedDotAdmission';
-import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart } from './hostedDotState';
+import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -105,6 +105,26 @@ function identity(pid: number) {
     } catch (error) { if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return null; throw error; }
 }
 function alive(owner: z.infer<typeof Identity> | null) { return owner !== null && hash(identity(owner.pid)) === hash(owner); }
+function producerSessionExited(owner: z.infer<typeof Identity> | null) {
+    if (!owner || readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() !== owner.boot) return true;
+    // The detached producer is the session leader. Check for native children
+    // left behind even if the producer already exited.
+    for (const pid of readdirSync('/proc')) {
+        if (!/^\d+$/.test(pid)) continue;
+        try {
+            const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+            const [state, , , session] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+            if (Number(session) === owner.pid && !['Z', 'X'].includes(state)) return false;
+        } catch (error) {
+            if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        }
+    }
+    return true;
+}
+function controlFor(b: HostedDotBinding) {
+    const file = join(b.directory, 'control.json');
+    return present(file) ? z.strictObject({ id: z.string(), action: z.enum(['stop', 'delete']) }).parse(read(file)) : undefined;
+}
 function binding(raw: HostedDotBinding) { const b = Binding.parse(raw); safePath(b.directory); return b; }
 function configFor(b: HostedDotBinding) {
     const file = join(b.directory, 'config.json');
@@ -137,7 +157,11 @@ export function statusHostedDot(raw: HostedDotBinding) {
     if (running && !config) throw Error('hosted_lifecycle_binding_missing');
     // A new owner cannot inherit its predecessor's running authority.
     const staleProducer = running && state?.authority && hash(state.authority.producer) !== hash(owner);
+    const control = controlFor(b);
+    const userStop = control && isHostedDotUserStop(control)
+        ? (!running && producerSessionExited(owner) ? 'stopped' as const : 'stopping' as const) : undefined;
     return { version: 1 as const, dotId: b.dotId, sessionId: b.sessionId, running, owner,
+        ...(userStop ? { userStop } : {}),
         status: staleProducer || running && !state ? 'starting' as const : state?.status ?? 'not_started' as const,
         threadId: state?.threadId ?? null, epoch: state?.epoch ?? floor(b.directory), error: state?.error ?? null,
         clearPending: present(join(b.directory, 'lifecycle-clear.json')),
@@ -164,6 +188,7 @@ export function supportsHostedDotInstruction(raw: HostedDotBinding): boolean {
 export function assertHostedDotStopped(raw: HostedDotBinding) {
     const b = binding(raw), status = statusHostedDot(b);
     if (status.running) throw Error('dot_runtime_stop_hosted_first');
+    if (status.userStop === 'stopping') throw Error('hosted_lifecycle_stop_unconfirmed');
     if (status.clearPending) throw Error('dot_runtime_clear_pending');
     const release = lock(join(b.directory, 'runtime.lock'), 0); release();
 }
@@ -184,6 +209,7 @@ function beginRecovery(b: HostedDotBinding, state: NonNullable<ReturnType<typeof
 function recoverLocked(b: HostedDotBinding) {
     unfenced(b);
     const status = statusHostedDot(b);
+    if (status.userStop) return { recovered: false, reason: 'user_stopped' };
     if (status.running) return { recovered: false, reason: 'running' };
     const release = lock(join(b.directory, 'runtime.lock'), 0);
     try {
@@ -219,7 +245,7 @@ export function recoverHeldHostedDot(raw: z.infer<typeof HeldRecovery>) {
                     || new Set(state.outputs.map(o => o.localId)).size !== state.outputs.length) return refuse;
                 if (present(controlFile)) {
                     const control = read(controlFile);
-                    if (control.action !== 'stop' || !state.controls.includes(control.id)) return refuse;
+                    if (control.action !== 'stop' || isHostedDotUserStop(control) || !state.controls.includes(control.id)) return refuse;
                 }
                 // Preserve historical fields and receipts that a schema projection could omit.
                 return beginRecovery(b, stored);
@@ -244,9 +270,9 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
         // The launch config remains the journal's immutable identity. The scanner
         // projects the ledger's latest instruction separately, as it does model settings.
         const config = old ?? desired;
-        let status = statusHostedDot(b);
-        const controlFile = join(b.directory, 'control.json');
-        const control = present(controlFile) ? read(controlFile) : undefined;
+        const status = statusHostedDot(b);
+        if (status.userStop) return status;
+        const control = controlFor(b);
         const pending = control && !status.controls.includes(control.id);
         if (pending && !isHostedDotRestart(control)) throw Error('hosted_lifecycle_control_pending');
         if (status.status === 'blocked' && !recoverLocked(b).recovered) throw Error('hosted_lifecycle_recovery_blocked');
@@ -268,15 +294,6 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
         if (journalFor(b, configFor(b))?.bootstrap?.stage === 'injecting') throw Error('hosted_bootstrap_unconfirmed');
         const runtimeRelease = lock(join(b.directory, 'runtime.lock'), 0);
         try {
-            if (pending) {
-                // A producer can exit before acknowledging the request. Under the
-                // runtime lock, acknowledge that exit and resume the same thread.
-                const state = journalFor(b, old, true);
-                if (!state?.threadId || !hostedThreadHasDispatchedInput(state)) throw Error('hosted_restart_thread_unavailable');
-                state.controls.push(control.id);
-                state.status = 'stopped';
-                saveHostedStorage(join(b.directory, 'state.json'), state);
-            }
             const runtimeHome = hostedDotRuntimeHome(config);
             safePath(runtimeHome); mkdirSync(runtimeHome, { recursive: true, mode: 0o700 });
             if ('agyHome' in config) checkHostedAgyHome(runtimeHome, config.dotId, config.directory, true);
@@ -288,7 +305,14 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             prepareHostedStorage(b.directory);
             write(join(b.directory, 'config.json'), config);
             const journal = join(b.directory, 'state.json');
-            if (!journalFor(b, config)) saveHostedStorage(journal, loadHostedState(journal, config));
+            const stored = pending ? readHostedStorage(journal) : null;
+            if (pending || !journalFor(b, config)) {
+                // A producer may exit before it can acknowledge the restart.
+                // Preserve its native thread and input journal under the lock.
+                const state = stored ?? loadHostedState(journal, config);
+                if (pending) state.controls = [...(state.controls ?? []), control.id];
+                saveHostedStorage(journal, state);
+            }
         } finally { runtimeRelease(); }
         const logPath = join(b.directory, 'runtime.log'); safePath(logPath);
         const log = openSync(logPath, constants.O_CREAT | constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
@@ -315,9 +339,23 @@ export function restartHostedDot(raw: HostedDotBinding & { requestId: string }) 
             const status = statusHostedDot(b), file = join(b.directory, 'control.json');
             if (status.status === 'blocked') throw Error('hosted_restart_runtime_blocked');
             const ready = status.running && ['ready', 'running'].includes(status.status);
-            if (status.controls.includes(id)) return ready ? 'ready' as const : 'restarting' as const;
-            const current = present(file) ? read(file) : undefined;
+            if (status.controls.includes(id)) {
+                if (status.userStop) throw Error('hosted_lifecycle_request_conflict');
+                return ready ? 'ready' as const : 'restarting' as const;
+            }
+            const current = controlFor(b);
             if (current?.id === id) return status.status === 'running' ? 'waiting' as const : 'restarting' as const;
+            if (status.userStop) {
+                if (status.userStop !== 'stopped') throw Error('hosted_lifecycle_stop_unconfirmed');
+                const releaseRuntime = lock(join(b.directory, 'runtime.lock'), 0);
+                try {
+                    const state = readHostedStorage(join(b.directory, 'state.json'));
+                    if (state && current && !status.controls.includes(current.id))
+                        saveHostedStorage(join(b.directory, 'state.json'), { ...state, controls: [...status.controls, current.id] });
+                    write(file, { id, action: 'stop' });
+                    return 'restarting' as const;
+                } finally { releaseRuntime(); }
+            }
             if (current && !status.controls.includes(current.id)) throw Error('hosted_lifecycle_control_pending');
             if (!ready || !status.owner) throw Error('hosted_restart_runtime_unavailable');
             const state = journalFor(b, configFor(b));
@@ -330,9 +368,32 @@ export function restartHostedDot(raw: HostedDotBinding & { requestId: string }) 
     } finally { release(); }
 }
 
+/** Keep the user's stop in the existing control file until an explicit restart. */
+export function requestHostedDotStop(raw: HostedDotBinding & { requestId: string }) {
+    const b = binding({ directory: raw.directory, dotId: raw.dotId, sessionId: raw.sessionId });
+    const id = 'user-stop-' + z.uuid().parse(raw.requestId).toLowerCase();
+    mkdirSync(b.directory, { recursive: true, mode: 0o700 });
+    const release = lock(join(b.directory, 'control.lock'), 500);
+    try {
+        const releaseLaunch = lock(join(b.directory, 'launch.lock'), 500);
+        try {
+            unfenced(b);
+            const status = statusHostedDot(b), current = controlFor(b);
+            if (current?.id === id) return status.userStop!;
+            if (status.controls.includes(id)) throw Error('hosted_lifecycle_request_conflict');
+            if (status.userStop === 'stopped') return status.userStop;
+            if (status.userStop || current && !status.controls.includes(current.id)) throw Error('hosted_lifecycle_control_pending');
+            if (status.status === 'not_started') throw Error('hosted_stop_runtime_unavailable');
+            write(join(b.directory, 'control.json'), { id, action: 'stop' });
+            return status.running || !producerSessionExited(status.owner) ? 'stopping' as const : 'stopped' as const;
+        } finally { releaseLaunch(); }
+    } finally { release(); }
+}
+
 export async function stopHostedDot(raw: HostedDotBinding & { requestId: string; action?: 'stop' | 'delete'; timeoutMs?: number }) {
     const b = binding({ directory: raw.directory, dotId: raw.dotId, sessionId: raw.sessionId });
-    const requestId = z.string().min(1).max(200).parse(raw.requestId), action = z.enum(['stop', 'delete']).parse(raw.action ?? 'stop');
+    let requestId = z.string().min(1).max(200).parse(raw.requestId);
+    const action = z.enum(['stop', 'delete']).parse(raw.action ?? 'stop');
     const timeoutMs = z.number().int().min(1).max(60_000).parse(raw.timeoutMs ?? 15000);
     mkdirSync(b.directory, { recursive: true, mode: 0o700 });
     const release = lock(join(b.directory, 'control.lock'));
@@ -340,16 +401,19 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
         const releaseLaunch = lock(join(b.directory, 'launch.lock'));
         try {
             const status = statusHostedDot(b), file = join(b.directory, 'control.json');
+            if (status.userStop && action === 'stop') requestId = controlFor(b)!.id;
+            if (status.userStop === 'stopping' && action === 'delete') throw Error('hosted_lifecycle_stop_unconfirmed');
             if (present(file)) {
                 const prior = z.strictObject({ id: z.string(), action: z.enum(['stop', 'delete']) }).parse(read(file));
                 if (prior.id === requestId && prior.action !== action) throw Error('hosted_lifecycle_request_conflict');
-                if (prior.id !== requestId && !status.controls.includes(prior.id)) throw Error('hosted_lifecycle_control_pending');
+                if (prior.id !== requestId && !status.controls.includes(prior.id) && status.userStop !== 'stopped') throw Error('hosted_lifecycle_control_pending');
             }
-            if (!status.running) {
+            if (!status.running && status.userStop !== 'stopping') {
                 const runtimeRelease = lock(join(b.directory, 'runtime.lock'), 0);
                 try {
+                    if (status.userStop === 'stopped' && action === 'stop') return;
                     const state = journalFor(b, configFor(b), true);
-                    if (!state && action === 'stop') {
+                    if (!state && action === 'stop' && !status.userStop) {
                         // No producer ever needs to consume a stop for an absent journal.
                         // Only this exact request (checked above) may remove its pending stop.
                         if (present(file)) { rmSync(file); syncDirectory(b.directory); }
@@ -369,7 +433,7 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
         const deadline = Date.now() + timeoutMs;
         for (;;) {
             const status = statusHostedDot(b);
-            if (!status.running) {
+            if (!status.running && status.userStop !== 'stopping') {
                 // A producer may exit before consuming the control (including an
                 // already-stopped producer). Complete only this stop while both
                 // launch and runtime are fenced; do not manufacture input/turn
@@ -382,7 +446,7 @@ export async function stopHostedDot(raw: HostedDotBinding & { requestId: string;
                             const file = join(b.directory, 'control.json');
                             const control = z.strictObject({ id: z.string(), action: z.enum(['stop', 'delete']) }).parse(read(file));
                             if (control.id !== requestId || control.action !== action) throw Error('hosted_lifecycle_request_conflict');
-                            if (action === 'stop') {
+                            if (action === 'stop' && !isHostedDotUserStop(control)) {
                                 const state = journalFor(b, configFor(b));
                                 if (state && !state.controls.includes(requestId)) {
                                     const stored = readHostedStorage(join(b.directory, 'state.json'))!;
@@ -432,6 +496,7 @@ export async function prepareHostedDotClear(raw: ClearRequest) {
         if (present(file)) matching(file, c);
         else {
             const config = configFor(b), status = statusHostedDot(b);
+            if (status.userStop) throw Error('hosted_lifecycle_user_stopped');
             assertMatchingClearHome(config, c);
             if (c.epoch !== status.epoch + 1) throw Error('hosted_lifecycle_epoch_changed');
             write(file, c);
