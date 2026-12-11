@@ -16,7 +16,9 @@ export type QueueExecutor = {
     stopped?: (task: QueueTask) => Promise<boolean>;
 };
 const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
-const revoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code);
+const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(e.code);
+const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code) ? e.code : undefined;
+const observeRevoked = (e: unknown) => grantRevoked(e) || Boolean(preDispatchDenied(e));
 export const candidateError = (e: unknown) => e instanceof ApiError && ['CANDIDATE_CHANGED', 'CANDIDATE_UNAVAILABLE', 'INSPECTION_SOURCE_UNAVAILABLE'].includes(e.code) ? e.code : undefined;
 
 /** Scheduler death never makes an uncertain mutation eligible for replay. */
@@ -100,7 +102,7 @@ export class TaskScheduler {
             // The local process owner may still attest exit after grant revocation; it
             // does not disclose content or regain dispatch authority.
             let stopped = false; try { stopped = await this.executor.stopped?.(task) ?? false; } catch { /* Unknown keeps the lease. */ }
-            this.queue.update(task.id, t => { if (terminalTask(t)) return; if (stopped) { t.state = t.state === 'canceling' ? 'cancelled' : 'failed'; t.finishedAt = Date.now(); t.reason = 'execution_stopped'; } else t.reason = revoked(e) ? 'authorization_revoked_execution_unconfirmed' : 'observation_unavailable'; });
+            this.queue.update(task.id, t => { if (terminalTask(t)) return; if (stopped) { t.state = t.state === 'canceling' ? 'cancelled' : 'failed'; t.finishedAt = Date.now(); t.reason = 'execution_stopped'; } else t.reason = observeRevoked(e) ? 'authorization_revoked_execution_unconfirmed' : 'observation_unavailable'; });
             if (e instanceof QueueLedgerError) throw e;
         }
     }
@@ -151,10 +153,12 @@ export class TaskScheduler {
             this.queue.update(task.id, t => { t.seq = sent.seq; t.messageID = sent.id; if (t.state === 'preparing') t.state = 'running'; });
         } catch (e) {
             const invalidCandidate = candidateError(e);
+            const denied = preDispatchDenied(e);
             this.queue.update(task.id, t => {
                 if (terminalTask(t) || t.state === 'canceling') return;
                 if (!t.dispatched && invalidCandidate) { t.state = 'failed'; t.reason = invalidCandidate; t.finishedAt = Date.now(); }
-                else if (!t.dispatched && revoked(e)) { t.state = 'failed'; t.reason = 'authorization_revoked'; t.finishedAt = Date.now(); }
+                else if (!t.dispatched && grantRevoked(e)) { t.state = 'failed'; t.reason = 'authorization_revoked'; t.finishedAt = Date.now(); }
+                else if (!t.dispatched && denied) { t.state = 'failed'; t.reason = denied; t.finishedAt = Date.now(); }
                 else if (!t.dispatched) { t.state = 'queued'; t.reason = e instanceof ApiError && /^[A-Z][A-Z0-9_]{0,95}$/.test(e.code) ? `execution_unavailable:${e.code}` : 'execution_unavailable'; t.notBefore=Date.now()+3000; }
                 else { t.state = 'blocked'; t.reason = 'dispatch_receipt_unknown'; }
             });

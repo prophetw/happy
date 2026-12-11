@@ -8,6 +8,7 @@ const cliSource = new URL('../../../../happy-cli/src/daemon/automationControl.ts
 const { createAutomationControl, observeOwnedProcess, observePersistedProcess } = await import(/* @vite-ignore */ cliSource);
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { ScopedWorker } from './worker';
+import { ApiError } from './schema';
 import { SessionProcessProofs, readLinuxProcess } from './sessionProcessProofs';
 import { requestWorkspaceIdleClose } from './workspaceIdleProof';
 import { saveReclaimRequest } from './workspaceReclaimRequests';
@@ -496,3 +497,185 @@ it('confirms idle sleep for integration and worktree tasks, respects reclaim fen
         .rejects.toMatchObject({ code: 'WORKSPACE_RETIRED', status: 409 });
     expect(await restarted.confirmTaskIdle(wt.sessionID, wt.workspaceID, wt.pid, wt.completed.seq!, wt.identity)).toBe(false);
 }, 20000);
+
+it('resumes a parked session whose permissionMode came from account dispatch defaults, blocks real narrowing/revocation with concrete reasons, and keeps duplicate requestID idempotent', async () => {
+    const f = fixture();
+    const origRpc = f.transport.rpc;
+    const origResume = f.transport.resumeSession!;
+    const catalog = {
+        version: 1 as const,
+        defaultAgent: 'codex',
+        agents: [
+            {
+                agent: 'codex',
+                models: ['gpt-6.2-sol'],
+                permissionModes: ['default', 'yolo'],
+                efforts: ['high', 'xhigh'],
+                defaultModel: 'gpt-6.2-sol',
+                defaultPermissionMode: 'default',
+                defaultEffort: 'xhigh',
+            },
+            {
+                agent: 'agy',
+                models: ['default', 'Gemini 4 Neon (High)', 'Orchestrator (Neon)'],
+                permissionModes: ['default', 'bypassPermissions'],
+                efforts: ['high', 'xhigh'],
+                defaultModel: 'default',
+                defaultPermissionMode: 'default',
+                defaultEffort: '',
+            },
+        ],
+    };
+    let liveGrant = {
+        ...f.grant('grant-a'),
+        options: {
+            agents: [
+                { agent: 'codex' as const, models: ['gpt-6.2-sol'], permissionModes: ['default', 'yolo'] },
+                { agent: 'agy' as const, models: ['default', 'Gemini 4 Neon (High)', 'Orchestrator (Neon)'], permissionModes: ['default', 'bypassPermissions'] },
+            ],
+        },
+    };
+    let grantRevoked = false;
+    const workerRegistration = {
+        ...JSON.parse(readFileSync(join(f.root, 'config.json'), 'utf8')).registration,
+        launchOptions: {
+            version: 1,
+            agents: [
+                { agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'yolo'] },
+                { agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] },
+            ],
+        },
+    };
+    const authorize = async () => {
+        if (grantRevoked) throw new ApiError('GRANT_REVOKED', 403);
+        return liveGrant;
+    };
+    const worker = new ScopedWorker(
+        workerRegistration, f.transport, join(f.root, 'worker'),
+        authorize, Date.now, undefined, authorize, join(f.root, 'queue'),
+    );
+    f.transport.dispatchModels = async () => ({
+        version: 1 as const,
+        agents: [
+            { agent: 'agy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [], defaultModel: 'Orchestrator (Neon)', defaultPermissionMode: 'bypassPermissions' },
+        ],
+    });
+    const resolvedByCreate = new Map<string, Record<string, string>>();
+    f.transport.rpc = async (machine, input) => {
+        if (input.operation === 'capabilities') {
+            return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options'] };
+        }
+        if (input.operation === 'options') return catalog;
+        if (input.operation === 'status') return { version: 1, process: f.state(String(input.sessionID)) };
+        const reply = await origRpc(machine, input);
+        if (input.operation === 'create' && typeof reply.sessionID === 'string') {
+            const opts = (input.options as Record<string, unknown> | undefined) ?? {};
+            const resolved = resolvedByCreate.get(String(opts.model ?? '')) ?? {
+                agent: String(opts.agent ?? 'agy'),
+                model: String(opts.model ?? 'Orchestrator (Neon)'),
+                permissionMode: 'bypassPermissions',
+                effort: opts.effort !== undefined ? String(opts.effort) : '',
+            };
+            return { ...reply, options: resolved };
+        }
+        return reply;
+    };
+    let parkedResumeCount = 0;
+    f.transport.resumeSession = async (session, context) => {
+        parkedResumeCount++;
+        // Exercise the exact parked idle-sleep beforeLaunch check.
+        await context.beforeLaunch(true);
+        return origResume(session, { ...context, beforeLaunch: async () => {} });
+    };
+
+    // 1. Exact reported scenario: agy with omitted permissionMode, resolved to bypassPermissions via account default.
+    const created = await f.call(worker, 'tasks.create', {
+        requestID: 'create-agy-sleep', machineID: 'machine', projectID: 'project',
+        execution: { mode: 'legacy' },
+        options: { agent: 'agy', model: 'Gemini 4 Neon (High)', effort: 'high' },
+    });
+    expect(created.ok, JSON.stringify(created)).toBe(true);
+    const sessionID = created.data.sessionID as string;
+    expect(created.data.options).toEqual({
+        agent: 'agy', model: 'Gemini 4 Neon (High)', permissionMode: 'bypassPermissions', effort: 'high',
+    });
+
+    // Simulate idle sleep: kill runner so status reports stopped.
+    const killSession = async (sid: string) => {
+        const pid = f.session(sid).metadata.hostPid as number;
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* already stopped */ }
+        await until(() => f.state(sid) === 'stopped');
+        f.saved.delete(sid);
+    };
+    await killSession(sessionID);
+
+    // Follow-up send must resume cleanly via parked beforeLaunch and submit once.
+    const firstFollowUp = await f.send(worker, sessionID, 'agy-resume-followup');
+    expect(firstFollowUp.state).toBe('queued');
+    const dupFollowUp = await f.send(worker, sessionID, 'agy-resume-followup');
+    expect(dupFollowUp.queueID).toBe(firstFollowUp.queueID);
+    writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.tasks().find(t => t.requestID === 'agy-resume-followup')?.state === 'completed';
+    });
+    const completed = worker.queue.tasks().find(t => t.requestID === 'agy-resume-followup')!;
+    expect(completed).toMatchObject({ state: 'completed', dispatched: true });
+    expect(completed.reason).toBeUndefined();
+    expect(parkedResumeCount).toBe(1);
+    const dupAfterComplete = await f.send(worker, sessionID, 'agy-resume-followup');
+    expect(dupAfterComplete).toMatchObject({ queueID: completed.id, executionState: 'completed', executionDispatched: true });
+
+    // 2. Omitted agent + omitted permissionMode + empty effort (resolved to agy while daemon defaultAgent is codex).
+    resolvedByCreate.set('', {
+        agent: 'agy', model: 'Orchestrator (Neon)', permissionMode: 'bypassPermissions', effort: '',
+    });
+    const omittedAgentCreated = await f.call(worker, 'tasks.create', {
+        requestID: 'create-agy-omitted-agent', machineID: 'machine', projectID: 'project',
+        execution: { mode: 'legacy' },
+    });
+    expect(omittedAgentCreated.ok, JSON.stringify(omittedAgentCreated)).toBe(true);
+    const omittedSessionID = omittedAgentCreated.data.sessionID as string;
+    await killSession(omittedSessionID);
+    await f.send(worker, omittedSessionID, 'agy-omitted-agent-resume');
+    writeFileSync(join(f.root, 'sessions', omittedSessionID, 'release-1'), '');
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.tasks().find(t => t.requestID === 'agy-omitted-agent-resume')?.state === 'completed';
+    });
+    expect(worker.queue.tasks().find(t => t.requestID === 'agy-omitted-agent-resume')).toMatchObject({
+        state: 'completed', dispatched: true,
+    });
+
+    // 3. Real option narrowing (owner removes bypassPermissions from grant) must fail with OPTION_DENIED, NOT authorization_revoked.
+    await killSession(sessionID);
+    liveGrant = {
+        ...liveGrant,
+        options: {
+            agents: [
+                { agent: 'codex' as const, models: ['gpt-6.2-sol'], permissionModes: ['default'] },
+                { agent: 'agy' as const, models: ['default', 'Gemini 4 Neon (High)', 'Orchestrator (Neon)'], permissionModes: ['default'] },
+            ],
+        },
+    };
+    await f.send(worker, sessionID, 'agy-narrowed-denied');
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.tasks().find(t => t.requestID === 'agy-narrowed-denied')?.state === 'failed';
+    });
+    const narrowed = worker.queue.tasks().find(t => t.requestID === 'agy-narrowed-denied')!;
+    expect(narrowed).toMatchObject({ state: 'failed', reason: 'OPTION_DENIED', dispatched: false });
+    expect(worker.queue.receipt(narrowed)).toMatchObject({
+        executionState: 'failed', executionDispatched: false, queueReason: 'OPTION_DENIED',
+    });
+
+    // 4. Real grant revocation must still block pre-dispatch with authorization_revoked.
+    await f.send(worker, sessionID, 'agy-real-revoke');
+    grantRevoked = true;
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.tasks().find(t => t.requestID === 'agy-real-revoke')?.state === 'failed';
+    });
+    const revokedTask = worker.queue.tasks().find(t => t.requestID === 'agy-real-revoke')!;
+    expect(revokedTask).toMatchObject({ state: 'failed', reason: 'authorization_revoked', dispatched: false });
+}, 25000);

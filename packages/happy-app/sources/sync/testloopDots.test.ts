@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
-    TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkStatus } from './testloopDots';
+    TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkQueueReason, testloopWorkStatus } from './testloopDots';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const otherWorkspace = '22222222-2222-4222-8222-222222222222';
@@ -362,4 +362,14 @@ it('supports selectable claude chat agent and agentModelOptions while keeping co
         workbench: { schemaVersion: 1, revision: 1, asOf: '2026-11-05T00:00:00Z', dots: manyDots },
     }))], workspaceId);
     expect(manyDotsResult.snapshot?.workbench?.dots).toHaveLength(12);
+});
+
+it('maps pre-dispatch denial reasons concretely without misattributing them to authorization revocation', () => {
+    expect(testloopWorkQueueReason('OPTION_DENIED')).toContain('启动选项');
+    expect(testloopWorkQueueReason('OPTION_DENIED')).not.toContain('执行授权已失效');
+    expect(testloopWorkQueueReason('SCOPE_DENIED')).toContain('授权范围');
+    expect(testloopWorkQueueReason('PROJECT_BINDING_CHANGED')).toContain('项目授权绑定');
+    expect(testloopWorkQueueReason('PROJECT_PATH_CHANGED')).toContain('项目目录路径');
+    expect(testloopWorkQueueReason('WORKTREE_BINDING_CHANGED')).toContain('工作目录绑定');
+    expect(testloopWorkQueueReason('authorization_revoked')).toContain('执行授权已失效');
 });

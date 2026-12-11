@@ -944,12 +944,15 @@ export class ScopedWorker {
                         const available = await catalog();
                         try {
                             const requested = taskOptionsSchema.parse(w.options ?? {});
-                            const ambient = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
+                            const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
+                                ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
+                                : requested;
+                            const ambient = resolveTaskOptions(agentRequest, launchPolicy, live.options, available.defaultAgent, available.agents);
                             const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
                             const selected = resolveTaskOptions({
-                                ...requested,
-                                ...(options.agent !== ambient.agent ? { agent: options.agent as NonNullable<typeof requested.agent> } : {}),
+                                ...agentRequest,
                                 ...(options.model !== ambient.model ? { model: options.model } : {}),
+                                ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
                                 ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
                             }, launchPolicy, live.options, available.defaultAgent, available.agents);
                             if (settledCodeBuddyEffort) selected.effort = options.effort;
@@ -958,7 +961,7 @@ export class ScopedWorker {
                                 const entry = available.agents.find(row => row.agent === 'codebuddy');
                                 const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
                                 resolveTaskOptions({
-                                    ...requested,
+                                    ...agentRequest,
                                     ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
                                     effort: codeBuddySelection.effort,
                                 }, launchPolicy, live.options, available.defaultAgent, available.agents);

@@ -390,6 +390,11 @@ export function testloopWorkQueueReason(reason: string): string {
         CONTROL_READ_UNAVAILABLE: '状态查询暂时失败，系统正在自动重试。',
         CONTROL_DISPATCH_REJECTED: '派发条件或用户指令已经变化，需要重新确认；这次交办未发送。',
         NOT_FOUND: '尚未查到原请求回执，正在继续核对，不能据此重复派发。',
+        OPTION_DENIED: '执行器或启动选项未通过当前允许范围校验，本次未发出。',
+        SCOPE_DENIED: '目标项目、机器或操作超出当前连接授权范围，本次未发出。',
+        PROJECT_BINDING_CHANGED: '项目授权绑定已变化，本次未发出。',
+        PROJECT_PATH_CHANGED: '项目目录路径已变化，本次未发出。',
+        WORKTREE_BINDING_CHANGED: '会话工作目录绑定已变化，本次未发出。',
         authorization_revoked: '执行授权已失效，需要更新授权后继续。',
         authorization_revoked_execution_unconfirmed: '执行授权已失效，原任务是否停止仍待确认。',
     };

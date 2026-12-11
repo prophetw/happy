@@ -162,3 +162,40 @@ it('keeps waiting for archive completion and Relay reconnect for a non-confirmed
     expect(resume).toHaveBeenCalledOnce();
     expect(f.counts().sends).toBe(1);
 });
+
+it.each([
+    ['GRANT_REVOKED', 'authorization_revoked', '项目连接授权已撤销或失效，本次未送达。'],
+    ['GRANT_EXPIRED', 'authorization_revoked', '项目连接授权已撤销或失效，本次未送达。'],
+    ['GRANT_NOT_APPROVED', 'authorization_revoked', '项目连接授权已撤销或失效，本次未送达。'],
+    ['OPTION_DENIED', 'OPTION_DENIED', '执行器或启动选项未通过当前允许范围校验（OPTION_DENIED），本次未送达。'],
+    ['SCOPE_DENIED', 'SCOPE_DENIED', '目标项目、机器或操作超出当前连接授权范围（SCOPE_DENIED），本次未送达。'],
+    ['PROJECT_BINDING_CHANGED', 'PROJECT_BINDING_CHANGED', '项目目录绑定或路径已变化，本次未送达。'],
+    ['PROJECT_PATH_CHANGED', 'PROJECT_PATH_CHANGED', '项目目录绑定或路径已变化，本次未送达。'],
+    ['WORKTREE_BINDING_CHANGED', 'WORKTREE_BINDING_CHANGED', '会话工作目录绑定已变化，本次未送达。'],
+] as const)('preserves concrete pre-dispatch denial reason for %s without misreporting authorization_revoked', async (code, expectedReason, expectedRecovery) => {
+    const f = fixture(async () => { throw new ApiError(code, 403); });
+    f.observe({ process: 'stopped', cursor: 3 });
+    await f.scheduler.tick();
+    const task = f.queue.tasks()[0]!;
+    expect(task).toMatchObject({ state: 'failed', reason: expectedReason, dispatched: false });
+    expect(f.queue.receipt(task)).toMatchObject({
+        state: 'failed', executionState: 'failed', executionDispatched: false,
+        queueReason: expectedReason, recovery: expectedRecovery,
+    });
+    expect(f.counts().sends).toBe(0);
+});
+
+it('keeps an uncertain send receipt blocked without re-dispatching on later ticks', async () => {
+    const f = fixture();
+    let attempts = 0;
+    f.executor.send = async () => {
+        attempts++;
+        throw new ApiError('DISPATCH_UNKNOWN', 503);
+    };
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'blocked', reason: 'dispatch_receipt_unknown', dispatched: true });
+    expect(attempts).toBe(1);
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'blocked', reason: 'dispatch_receipt_unknown', dispatched: true });
+    expect(attempts).toBe(1);
+});
