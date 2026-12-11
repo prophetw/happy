@@ -80,7 +80,15 @@ async function readOrdinaryPreview(preview: Preview) {
         const parsed = FileReply.safeParse(reply);
         if (parsed.success && (parsed.data.ok || parsed.data.status === 'missing')) return parsed.data;
     } catch { /* A registered execution can outlive its session RPC. */ }
-    for (const workspace of Object.values(storage.getState().sessions)) {
+    const workspaceSessions = () => Object.values(storage.getState().sessions)
+        .filter(session => session.metadata?.testloopDots?.kind === 'workspace');
+    let workspaces = workspaceSessions();
+    if (!workspaces.length || workspaces.some(ws => !preview.account.getSessionEncryption(ws.id))) {
+        try { await sync.refreshDotsSessions(); } catch { /* Best-effort directory refresh. */ }
+        if (!current(preview)) return reply;
+        workspaces = workspaceSessions();
+    }
+    for (const workspace of workspaces) {
         const binding = workspace.metadata?.testloopDots;
         if (binding?.kind !== 'workspace') continue;
         if (!current(preview)) return reply;

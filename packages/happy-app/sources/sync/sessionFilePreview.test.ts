@@ -72,3 +72,16 @@ it('loads an older execution from the account directory when reopening its previ
     expect(mocks.refreshDirectory).toHaveBeenCalledOnce();
     expect(await loadSessionFilePreview('other', id)).toEqual({ ok: false, status: 'expired' });
 });
+
+it('refreshes Dots workspaces when falling back from an offline execution session', async () => {
+    mocks.sessions = { execution: { id: 'execution', metadata: {} } };
+    mocks.refreshDirectory.mockImplementationOnce(async () => {
+        mocks.sessions = { execution: { id: 'execution', metadata: {} }, original: origin };
+    });
+    const { storeSessionFilePreview, loadSessionFilePreview } = await import('./sessionFilePreview');
+    const id = await storeSessionFilePreview('execution', reference);
+    expect(await loadSessionFilePreview('execution', id)).toEqual({ ...content, line: null });
+    expect(mocks.refreshDirectory).toHaveBeenCalledOnce();
+    expect(mocks.readExecution).toHaveBeenCalledWith(origin.id,
+        origin.metadata.testloopDots.workspaceId, 'execution', expect.any(String), reference.path);
+});
