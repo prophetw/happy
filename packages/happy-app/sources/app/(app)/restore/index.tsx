@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Platform, View, Text, ScrollView, ActivityIndicator } from 'react-native';
-import * as Clipboard from 'expo-clipboard';
 import { useRouter } from 'expo-router';
 import { useAuth } from '@/auth/AuthContext';
 import { RoundButton } from '@/components/RoundButton';
@@ -12,7 +11,6 @@ import { Modal } from '@/modal';
 import { t } from '@/text';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { QRCode } from '@/components/qr/QRCode';
-import { getPublicRelayUrl, getServerUrl } from '@/sync/serverConfig';
 
 const QR_SIZE = 260;
 
@@ -74,26 +72,10 @@ export default function Restore() {
     const auth = useAuth();
     const router = useRouter();
     const [authReady, setAuthReady] = useState(false);
-    const [copiedLink, setCopiedLink] = useState(false);
     const isCancelledRef = useRef(false);
 
     // Memoize keypair generation to prevent re-creating on re-renders
     const keypair = React.useMemo(() => generateAuthKeyPair(), []);
-    const pairingLink = React.useMemo(
-        () => 'happy:///account?' + encodeBase64(keypair.publicKey, 'base64url'),
-        [keypair]
-    );
-    const displayRelayUrl = getPublicRelayUrl() ?? getServerUrl();
-
-    const handleCopyPairingLink = async () => {
-        try {
-            await Clipboard.setStringAsync(pairingLink);
-            setCopiedLink(true);
-            setTimeout(() => setCopiedLink(false), 2000);
-        } catch {
-            Modal.alert(t('common.error'), t('errors.operationFailed'));
-        }
-    };
 
     // Start QR authentication when component mounts
     useEffect(() => {
@@ -156,7 +138,7 @@ export default function Restore() {
             {authReady ? (
                 <View style={styles.qrFrame}>
                     <QRCode
-                        data={pairingLink}
+                        data={'happy:///account?' + encodeBase64(keypair.publicKey, 'base64url')}
                         size={QR_SIZE}
                         foregroundColor={'black'}
                         backgroundColor={'white'}
@@ -167,18 +149,7 @@ export default function Restore() {
                     <ActivityIndicator size="small" color={theme.colors.text} />
                 </View>
             )}
-            <Text style={[styles.path, { marginTop: 14, marginBottom: 0 }]}>
-                当前服务：{displayRelayUrl}
-            </Text>
-            <View style={[styles.buttonContainer, { gap: 12 }]}>
-                {authReady && (
-                    <RoundButton
-                        size="normal"
-                        display="inverted"
-                        title={copiedLink ? '已复制一次性配对链接' : '复制一次性配对链接'}
-                        onPress={() => { void handleCopyPairingLink(); }}
-                    />
-                )}
+            <View style={styles.buttonContainer}>
                 <RoundButton
                     size="normal"
                     display="inverted"

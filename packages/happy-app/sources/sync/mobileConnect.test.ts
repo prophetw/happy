@@ -12,10 +12,10 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 import {
     OFFICIAL_ANDROID_STORE_URL,
     OFFICIAL_IOS_STORE_URL,
-    buildServerConnectDeepLink,
+    SERVER_SETTINGS_DEEP_LINK,
     getMobileDownloadConfig,
+    normalizeMobileRelayUrl,
     parseAccountPairingLink,
-    parseServerConnectInput,
     sanitizeExternalHttpsUrl,
 } from './mobileConnect';
 
@@ -31,45 +31,20 @@ afterEach(() => {
     vi.unstubAllGlobals();
 });
 
-describe('mobileConnect protocol helpers', () => {
-    it('builds and parses server deep links with HTTPS, port 7100, path prefix, and trailing slash', () => {
-        const deepLink = buildServerConnectDeepLink('https://szsp.suitbim.com.cn:7100/home-relay/');
-        expect(deepLink).toBe('happy://server?url=https%3A%2F%2Fszsp.suitbim.com.cn%3A7100%2Fhome-relay');
-
-        expect(parseServerConnectInput(deepLink)).toEqual({
-            ok: true,
-            relayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay',
-            isLoopback: false,
-        });
-
-        expect(parseServerConnectInput('happy:///server?url=https%3A%2F%2Fszsp.suitbim.com.cn%3A7100%2Fhome-relay%2F')).toEqual({
-            ok: true,
-            relayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay',
-            isLoopback: false,
-        });
-
-        expect(parseServerConnectInput('https://szsp.suitbim.com.cn:7100/home-relay///')).toEqual({
-            ok: true,
-            relayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay',
-            isLoopback: false,
-        });
+describe('mobileConnect helpers (existing mobile build compatible)', () => {
+    it('normalizes mobile-reachable Relay URLs with HTTPS, port 7100, /home-relay/ prefix and trailing slashes', () => {
+        expect(normalizeMobileRelayUrl('https://szsp.suitbim.com.cn:7100/home-relay/'))
+            .toBe('https://szsp.suitbim.com.cn:7100/home-relay');
+        expect(normalizeMobileRelayUrl(' https://szsp.suitbim.com.cn:7100/home-relay/// '))
+            .toBe('https://szsp.suitbim.com.cn:7100/home-relay');
+        expect(SERVER_SETTINGS_DEEP_LINK).toBe('happy://server');
     });
 
-    it('rejects loopback relays when generating mobile server deep links', () => {
-        expect(() => buildServerConnectDeepLink('http://127.0.0.1:18765/home-relay')).toThrow('LOOPBACK_RELAY_NOT_REACHABLE');
-        expect(() => buildServerConnectDeepLink('http://localhost:3005/home-relay/')).toThrow('LOOPBACK_RELAY_NOT_REACHABLE');
-        expect(parseServerConnectInput('happy://server?url=http%3A%2F%2F127.0.0.1%3A18765%2Fhome-relay')).toEqual({
-            ok: true,
-            relayUrl: 'http://127.0.0.1:18765/home-relay',
-            isLoopback: true,
-        });
-    });
-
-    it('rejects credentials, query, fragment, and wrong schemes in server connect links', () => {
-        expect(parseServerConnectInput('happy://server?url=https%3A%2F%2Fuser%3Apass%40szsp.suitbim.com.cn%3A7100%2Fhome-relay').ok).toBe(false);
-        expect(parseServerConnectInput('happy://server?url=https%3A%2F%2Fszsp.suitbim.com.cn%3A7100%2Fhome-relay%3Ftoken%3Dabc').ok).toBe(false);
-        expect(parseServerConnectInput('happy://terminal?abc').ok).toBe(false);
-        expect(parseServerConnectInput('javascript:alert(1)').ok).toBe(false);
+    it('rejects loopback relays and URLs with credentials/query/hash for mobile clients', () => {
+        expect(() => normalizeMobileRelayUrl('http://127.0.0.1:18765/home-relay')).toThrow('LOOPBACK_RELAY_NOT_REACHABLE');
+        expect(() => normalizeMobileRelayUrl('http://localhost:3005/home-relay/')).toThrow('LOOPBACK_RELAY_NOT_REACHABLE');
+        expect(() => normalizeMobileRelayUrl('https://user:pass@szsp.suitbim.com.cn:7100/home-relay')).toThrow();
+        expect(() => normalizeMobileRelayUrl('https://szsp.suitbim.com.cn:7100/home-relay?token=abc')).toThrow();
     });
 
     it('parses valid 32-byte ephemeral account pairing links and rejects malformed ones', () => {

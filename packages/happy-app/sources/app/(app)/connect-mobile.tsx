@@ -2,7 +2,7 @@ import * as React from 'react';
 import { ActivityIndicator, Platform, Pressable, TextInput, View } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
-import { Stack, useRouter } from 'expo-router';
+import { Redirect, Stack, useRouter } from 'expo-router';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Text } from '@/components/StyledText';
 import { Typography } from '@/constants/Typography';
@@ -22,8 +22,9 @@ import { encryptBox } from '@/encryption/libsodium';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { getPublicRelayUrl, getServerUrl, isLoopbackServerUrl } from '@/sync/serverConfig';
 import {
-    buildServerConnectDeepLink,
+    SERVER_SETTINGS_DEEP_LINK,
     getMobileDownloadConfig,
+    normalizeMobileRelayUrl,
     parseAccountPairingLink,
 } from '@/sync/mobileConnect';
 
@@ -49,6 +50,14 @@ const stylesheet = StyleSheet.create((theme) => ({
         fontSize: 14,
         lineHeight: 20,
         color: theme.colors.textSecondary,
+    },
+    tipBox: {
+        borderRadius: 10,
+        padding: 12,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.divider,
+        backgroundColor: Platform.select({ web: theme.colors.groupped.background, default: theme.colors.surfaceHigh }),
+        gap: 6,
     },
     monoBox: {
         backgroundColor: Platform.select({ web: theme.colors.input.background, default: theme.colors.surfaceHigh }),
@@ -170,34 +179,46 @@ const stylesheet = StyleSheet.create((theme) => ({
     },
 }));
 
+/**
+ * Web-only "Connect Mobile" hub for the Windows trial package.
+ * Designed strictly around capabilities already present in existing released
+ * Android & iOS packages — no mobile rebuild or OTA update required.
+ */
 export default function ConnectMobileScreen() {
+    if (Platform.OS !== 'web') {
+        return <Redirect href="/" />;
+    }
+    return <ConnectMobileWeb />;
+}
+
+function ConnectMobileWeb() {
     const { theme } = useUnistyles();
     const styles = stylesheet;
     const router = useRouter();
     const auth = useAuth();
 
     const downloads = React.useMemo(() => getMobileDownloadConfig(), []);
-    const publicRelayUrl = getPublicRelayUrl();
-    const desktopServerUrl = getServerUrl();
-    const serverDeepLink = React.useMemo(() => {
-        if (!publicRelayUrl) return null;
+    const rawPublicRelayUrl = getPublicRelayUrl();
+    const publicRelayUrl = React.useMemo(() => {
+        if (!rawPublicRelayUrl) return null;
         try {
-            return buildServerConnectDeepLink(publicRelayUrl);
+            return normalizeMobileRelayUrl(rawPublicRelayUrl);
         } catch {
             return null;
         }
-    }, [publicRelayUrl]);
+    }, [rawPublicRelayUrl]);
+    const desktopServerUrl = getServerUrl();
 
     const [activeDownloadQr, setActiveDownloadQr] = React.useState<DownloadQrKey>(null);
     const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
-    // Signed-out flow: let an already-signed-in mobile phone sign this Web browser in.
+    // Signed-out flow: existing mobile app scans this standard `happy:///account?<pubkey>` QR to sign Web in.
     const [qrAttempt, setQrAttempt] = React.useState(0);
     const [webLoginReady, setWebLoginReady] = React.useState(false);
     const [webLoginError, setWebLoginError] = React.useState<string | null>(null);
     const [webLoginLink, setWebLoginLink] = React.useState<string | null>(null);
 
-    // Signed-in flow: approve a mobile phone's ephemeral `happy:///account?<pubkey>` request.
+    // Signed-in flow: optional end-to-end approval of an existing mobile app's `/restore` QR payload.
     const [pairInput, setPairInput] = React.useState('');
     const [pairStatus, setPairStatus] = React.useState<{ kind: 'idle' | 'success' | 'error'; text: string }>({
         kind: 'idle',
@@ -207,7 +228,7 @@ export default function ConnectMobileScreen() {
     const [canDetectQrImage, setCanDetectQrImage] = React.useState(false);
 
     React.useEffect(() => {
-        if (Platform.OS === 'web' && typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
             setCanDetectQrImage(true);
         }
     }, []);
@@ -281,7 +302,7 @@ export default function ConnectMobileScreen() {
         if (!auth.credentials || approvingMobile) return;
         const parsed = parseAccountPairingLink(pairInput);
         if (!parsed.ok) {
-            setPairStatus({ kind: 'error', text: '请输入手机「恢复已有账号」页面生成的有效 happy:///account?... 一次性配对链接。' });
+            setPairStatus({ kind: 'error', text: '请输入手机「恢复已有账号」二维码对应的有效 happy:///account?... 一次性配对链接。' });
             return;
         }
 
@@ -314,10 +335,10 @@ export default function ConnectMobileScreen() {
     };
 
     const handlePickQrImageOnWeb = () => {
-        if (Platform.OS !== 'web' || typeof document === 'undefined' || typeof window === 'undefined') return;
+        if (typeof document === 'undefined' || typeof window === 'undefined') return;
         const BarcodeDetectorCtor = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => { detect: (source: ImageBitmap) => Promise<Array<{ rawValue?: string }>> } }).BarcodeDetector;
         if (!BarcodeDetectorCtor) {
-            setPairStatus({ kind: 'error', text: '当前浏览器不支持本地二维码图片识别，请直接粘贴手机端复制的配对链接。' });
+            setPairStatus({ kind: 'error', text: '当前浏览器不支持本地二维码图片识别，请粘贴识别后的 happy:///account?... 链接，或改用下方的官方恢复密钥路径。' });
             return;
         }
         const input = document.createElement('input');
@@ -342,7 +363,7 @@ export default function ConnectMobileScreen() {
                     bitmap.close();
                 }
             } catch {
-                setPairStatus({ kind: 'error', text: '读取二维码图片失败，请直接粘贴手机端复制的配对链接。' });
+                setPairStatus({ kind: 'error', text: '读取二维码图片失败，请改用粘贴链接或恢复密钥路径。' });
             }
         };
         input.click();
@@ -364,17 +385,24 @@ export default function ConnectMobileScreen() {
             />
             <ItemList>
                 <ItemGroup
-                    title="1. 安装手机端 Happy"
-                    footer="Android 与 iOS 客户端继续沿用各自原有官方商店或 TestFlight / EAS 更新渠道；Windows 试验包仅负责桌面客户端与本地 Worker。"
+                    title="1. 使用现有手机 App 或前往分发渠道"
+                    footer="移动端继续沿用原有官方商店或 TestFlight / EAS 更新渠道，无需重新打包或更新即可按下方路径连接。"
                 >
                     <View style={styles.card}>
+                        <View style={styles.tipBox} testID="connect-mobile-existing-app-banner">
+                            <Text style={styles.sectionTitle}>已有 Happy 手机端？直接跳到第 2 步连接</Text>
+                            <Text style={styles.bodyText}>
+                                已安装的个人预览版（iOS TestFlight `com.prophetwayen.happy.preview` / Android Preview，version 1.8.0 / runtime 21）已原生支持带路径前缀的 Relay（如 `/home-relay/`）与 Dots 工作台，无需更新移动端即可直接使用。
+                            </Text>
+                        </View>
+
                         <View style={styles.platformCard} testID="connect-mobile-android-card">
                             <View style={styles.platformHeader}>
                                 <Ionicons name="logo-android" size={22} color="#3DDC84" />
                                 <Text style={styles.platformTitle}>Android</Text>
                             </View>
                             <Text style={styles.bodyText}>
-                                官方商店：Google Play（包名 com.ex3ndr.happy）。
+                                官方商店入口：Google Play（包名 com.ex3ndr.happy）。注意：上游官方商店版目前 WebSocket 固定连根路径 `/v1/updates/`（不支持 `/home-relay/` 路径前缀与个人 Dots 工作台）；如需连接 `/home-relay/` 并查看同一个 Dot，请使用现有个人 Preview Android 包或已获准签名 APK。
                             </Text>
                             <View style={styles.row}>
                                 <Pressable
@@ -394,7 +422,7 @@ export default function ConnectMobileScreen() {
                                 >
                                     <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
                                     <Text style={styles.linkButtonSecondaryText}>
-                                        {activeDownloadQr === 'androidStore' ? '收起下载码' : '扫码下载'}
+                                        {activeDownloadQr === 'androidStore' ? '收起下载码' : '扫码打开商店'}
                                     </Text>
                                 </Pressable>
                             </View>
@@ -441,7 +469,7 @@ export default function ConnectMobileScreen() {
                                 </>
                             ) : (
                                 <Text style={styles.bodyText}>
-                                    签名 APK：当前未配置额外获准的签名 APK 链接，请优先通过 Google Play 官方入口安装，或在安装配置中填入已核验的 HTTPS 签名 APK 地址。
+                                    获准签名 APK：当前安装包未内置额外 APK 链接；如有已核验的个人 Preview 签名 APK，可在 `/client-setup` 中填入 HTTPS 下载地址。
                                 </Text>
                             )}
                         </View>
@@ -452,7 +480,7 @@ export default function ConnectMobileScreen() {
                                 <Text style={styles.platformTitle}>iOS</Text>
                             </View>
                             <Text style={styles.bodyText}>
-                                官方商店：App Store（Happy - Claude Code Client）。
+                                官方商店入口：App Store（Happy - Claude Code Client）。注意：上游官方商店版同样不支持 `/home-relay/` 路径前缀与个人 Dots 工作台；连接 `/home-relay/` 并查看同一个 Dot 请直接使用现有的个人 TestFlight 预览版（`Happy (preview)`，`com.prophetwayen.happy.preview`，runtime 21）。
                             </Text>
                             <View style={styles.row}>
                                 <Pressable
@@ -472,7 +500,7 @@ export default function ConnectMobileScreen() {
                                 >
                                     <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
                                     <Text style={styles.linkButtonSecondaryText}>
-                                        {activeDownloadQr === 'iosStore' ? '收起下载码' : '扫码下载'}
+                                        {activeDownloadQr === 'iosStore' ? '收起下载码' : '扫码打开商店'}
                                     </Text>
                                 </Pressable>
                             </View>
@@ -519,7 +547,7 @@ export default function ConnectMobileScreen() {
                                 </>
                             ) : (
                                 <Text style={styles.bodyText}>
-                                    TestFlight：个人预览渠道（com.prophetwayen.happy.preview / preview）已受邀用户可直接在 iOS TestFlight App 中安装并继续接收原有 OTA 更新；若已配置公开邀请链接，可在安装配置中填入显示。
+                                    TestFlight：已受邀的 iOS 设备直接打开现有 `Happy (preview)`（`com.prophetwayen.happy.preview`）即可使用；如需展示公开 TestFlight 邀请二维码，可在 `/client-setup` 中填入已获批的 HTTPS 邀请链接。
                                 </Text>
                             )}
                         </View>
@@ -527,26 +555,20 @@ export default function ConnectMobileScreen() {
                 </ItemGroup>
 
                 <ItemGroup
-                    title="2. 手机连接同一 Happy 服务"
-                    footer="本二维码仅包含公开 Relay 地址，不含任何账号密钥或令牌，也不依赖电脑本机回环地址。"
+                    title="2. 手机连接同一 Happy 服务（现有包最短路径）"
+                    footer="本区块仅包含公开 Relay 地址与现有安装包原生支持的 happy://server 跳转深链，不含任何账号密钥或令牌，不依赖电脑 127.0.0.1 回环。"
                 >
                     <View style={styles.card}>
-                        {publicRelayUrl && serverDeepLink ? (
+                        {publicRelayUrl ? (
                             <>
                                 <Text style={styles.bodyText}>
-                                    手机扫码即可打开 Happy 服务器配置并自动填入下方地址，无需手写。确认地址无误后在手机点击「保存」完成切换：
+                                    ① 点击下方按钮复制手机可达的公网 Relay 地址（已自动规范化端口与路径前缀）：{'\n'}
+                                    ② 手机相机扫描下方 `happy://server` 二维码直达「服务器配置」页（或在 Happy App 内打开「设置 → 服务器配置」）；{'\n'}
+                                    ③ 粘贴地址并点击「保存」（一次设置后持久生效，支持 HTTPS、7100 端口及 `/home-relay/` 尾斜杠）。
                                 </Text>
                                 <View style={styles.monoBox}>
                                     <Text selectable testID="connect-mobile-relay-url" style={styles.monoText}>
                                         {publicRelayUrl}
-                                    </Text>
-                                </View>
-                                <View style={styles.qrWrap} testID="connect-mobile-server-qr">
-                                    <View style={styles.qrFrame}>
-                                        <QRCode data={serverDeepLink} size={204} />
-                                    </View>
-                                    <Text selectable testID="connect-mobile-server-deeplink" style={styles.qrCaption}>
-                                        {serverDeepLink}
                                     </Text>
                                 </View>
                                 <View style={styles.row}>
@@ -564,17 +586,25 @@ export default function ConnectMobileScreen() {
                                     <Pressable
                                         accessibilityRole="button"
                                         testID="connect-mobile-copy-deeplink-btn"
-                                        onPress={() => { void copyText('deeplink', serverDeepLink); }}
+                                        onPress={() => { void copyText('deeplink', SERVER_SETTINGS_DEEP_LINK); }}
                                         style={styles.linkButtonSecondary}
                                     >
                                         <Ionicons name="link-outline" size={15} color={theme.colors.text} />
                                         <Text style={styles.linkButtonSecondaryText}>
-                                            {copiedKey === 'deeplink' ? '已复制深链' : '复制深链'}
+                                            {copiedKey === 'deeplink' ? '已复制 happy://server' : '复制打开配置页深链'}
                                         </Text>
                                     </Pressable>
                                 </View>
+                                <View style={styles.qrWrap} testID="connect-mobile-server-qr">
+                                    <View style={styles.qrFrame}>
+                                        <QRCode data={SERVER_SETTINGS_DEEP_LINK} size={188} />
+                                    </View>
+                                    <Text selectable testID="connect-mobile-server-deeplink" style={styles.qrCaption}>
+                                        {SERVER_SETTINGS_DEEP_LINK}（扫码直达手机「服务器配置」页）
+                                    </Text>
+                                </View>
                                 <Text style={styles.bodyText}>
-                                    兼容提示：新版 Happy 支持手机系统相机直接扫上方二维码，或在手机「设置 → 服务器配置 → 扫码填入服务地址」中扫码；若使用旧版商店客户端，复制服务地址粘贴到「设置 → 服务器配置」保存即可。
+                                    版本说明：当前已发行的手机包原生支持 `happy://server` 打开服务器配置页，但暂不支持从二维码参数自动填入 URL；粘贴一次上方地址保存即可。
                                 </Text>
                             </>
                         ) : (
@@ -583,7 +613,7 @@ export default function ConnectMobileScreen() {
                                 <Text style={styles.bodyText}>
                                     当前桌面端服务地址为 {desktopServerUrl}
                                     {isLoopbackServerUrl(desktopServerUrl) ? '（本机回环，手机无法访问）' : ''}。
-                                    请先配置公网或局域网 HTTPS Relay 地址，再使用手机扫码连接。
+                                    请先在「服务器配置」或 Windows 启动器控制台配置手机可达的 HTTPS Relay 地址。
                                 </Text>
                                 <RoundButton
                                     size="normal"
@@ -596,15 +626,15 @@ export default function ConnectMobileScreen() {
                 </ItemGroup>
 
                 <ItemGroup
-                    title="3. 登录同一 Happy 账号"
-                    footer="配对全程复用现有端到端加密协议（/v1/auth/account/request 与 response）；二维码与日志绝不嵌入长效凭证。"
+                    title="3. 登录同一 Happy 账号（复用现有配对协议）"
+                    footer="配对全程复用现有端到端加密协议（/v1/auth/account/request 与 response）；二维码、安装包与日志绝不嵌入长效凭证。"
                 >
                     <View style={styles.card}>
                         {!auth.isAuthenticated ? (
                             <>
-                                <Text style={styles.sectionTitle}>手机已登录 → 扫码登录此电脑</Text>
+                                <Text style={styles.sectionTitle}>推荐最短路径：已登录手机扫码登录本电脑（零手写）</Text>
                                 <Text style={styles.bodyText}>
-                                    请先确认手机已完成第 2 步并连接到同一 Happy 服务，再在手机打开「设置 → 账号 → 关联新设备」，扫描下方一次性二维码批准本电脑登录：
+                                    确认手机已完成第 2 步并连接到同一 Happy 服务后，在手机打开「设置 → 账号 → 关联新设备」，直接扫描下方一次性配对二维码批准本电脑登录：
                                 </Text>
                                 <View style={styles.qrWrap} testID="connect-mobile-account-qr">
                                     {webLoginReady && webLoginLink ? (
@@ -613,7 +643,7 @@ export default function ConnectMobileScreen() {
                                                 <QRCode data={webLoginLink} size={204} />
                                             </View>
                                             <Text style={styles.qrCaption}>
-                                                一次性临时公钥配对码（不含长效凭证）
+                                                标准 happy:///account? 一次性临时公钥配对码（现有手机包直接可扫，不含长效凭证）
                                             </Text>
                                         </>
                                     ) : webLoginError ? (
@@ -643,10 +673,25 @@ export default function ConnectMobileScreen() {
                             </>
                         ) : (
                             <>
-                                <Text style={styles.sectionTitle}>电脑已登录 → 批准新手机登录同一账号</Text>
+                                <Text style={styles.sectionTitle}>电脑已登录 → 让手机登录同一账号</Text>
+                                <View style={styles.tipBox}>
+                                    <Text style={styles.bodyText}>
+                                        方式 A（现有手机包原生内置最短路径）：手机完成第 2 步切到同一服务后，在手机登录页选择「恢复已有账号 → 使用密钥恢复」，打开下方「账号设置」查看恢复密钥完成恢复（本页与二维码不嵌入账号密钥）。
+                                    </Text>
+                                    <View style={styles.row}>
+                                        <Pressable
+                                            accessibilityRole="button"
+                                            testID="connect-mobile-open-account-btn"
+                                            onPress={() => router.push('/settings/account')}
+                                            style={styles.linkButtonSecondary}
+                                        >
+                                            <Ionicons name="person-circle-outline" size={15} color={theme.colors.text} />
+                                            <Text style={styles.linkButtonSecondaryText}>打开账号设置</Text>
+                                        </Pressable>
+                                    </View>
+                                </View>
                                 <Text style={styles.bodyText}>
-                                    1. 在新手机完成第 2 步切到同一 Happy 服务后，于手机登录页点击「恢复已有账号（扫码登录）」，生成一次性配对二维码/链接（happy:///account?...）。{'\n'}
-                                    2. 在下方粘贴该链接{canDetectQrImage ? '或上传手机二维码截图' : ''}，核对一次性公钥后点击批准，手机即可免密登录并看到相同的 Dot。
+                                    方式 B（端到端加密免密钥审批）：在手机点击「恢复已有账号」生成 `happy:///account?...` 二维码后，将识别出的链接粘贴到下方{canDetectQrImage ? '（或上传手机二维码截图）' : ''}，核对一次性公钥并批准，手机 1–2 秒内自动登录并看到相同的 Dot。
                                 </Text>
                                 <TextInput
                                     testID="connect-mobile-pair-input"

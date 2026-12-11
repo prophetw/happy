@@ -4,7 +4,11 @@ import { getInjectedHappyConfig, isLoopbackServerUrl } from './serverConfig';
 
 export const OFFICIAL_ANDROID_STORE_URL = 'https://play.google.com/store/apps/details?id=com.ex3ndr.happy';
 export const OFFICIAL_IOS_STORE_URL = 'https://apps.apple.com/us/app/happy-claude-code-client/id6748571505';
-export const SERVER_DEEP_LINK_PREFIX = 'happy://server?url=';
+/**
+ * Natively supported by existing released Happy iOS & Android packages to open the
+ * Server Configuration screen directly without requiring a mobile app update.
+ */
+export const SERVER_SETTINGS_DEEP_LINK = 'happy://server';
 export const ACCOUNT_PAIR_LINK_PREFIX = 'happy:///account?';
 
 export interface MobileDownloadConfig {
@@ -13,10 +17,6 @@ export interface MobileDownloadConfig {
     iosStoreUrl: string;
     iosTestFlightUrl: string | null;
 }
-
-export type ServerConnectParseResult =
-    | { ok: true; relayUrl: string; isLoopback: boolean }
-    | { ok: false; error: string };
 
 export type AccountPairingParseResult =
     | { ok: true; publicKeyBase64Url: string; publicKey: Uint8Array }
@@ -51,75 +51,22 @@ export function getMobileDownloadConfig(): MobileDownloadConfig {
 }
 
 /**
- * Builds a credential-free deep link for switching a mobile client to the same Happy Relay.
- * Rejects loopback addresses because a phone cannot reach the desktop's 127.0.0.1/localhost.
+ * Validates and normalizes a mobile-reachable Relay URL (preserving HTTPS, non-default ports
+ * such as :7100, and path prefixes such as /home-relay while trimming trailing slashes).
+ * Rejects loopback hosts because a mobile device cannot reach desktop 127.0.0.1/localhost.
  */
-export function buildServerConnectDeepLink(relayUrl: string): string {
+export function normalizeMobileRelayUrl(relayUrl: string): string {
     const normalized = normalizeServerUrl(relayUrl);
     if (isLoopbackServerUrl(normalized)) {
         throw new Error('LOOPBACK_RELAY_NOT_REACHABLE');
     }
-    return `${SERVER_DEEP_LINK_PREFIX}${encodeURIComponent(normalized)}`;
-}
-
-/**
- * Parses either a `happy://server?url=...` deep link or a direct HTTP(S) Relay URL
- * (supporting non-default ports like :7100, path prefixes like /home-relay, and trailing slashes).
- */
-export function parseServerConnectInput(raw: string): ServerConnectParseResult {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-        return { ok: false, error: 'Server URL cannot be empty' };
-    }
-
-    let candidate = trimmed;
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith('happy://')) {
-        try {
-            const parsed = new URL(trimmed);
-            const pathPart = `${parsed.hostname}${parsed.pathname}`.replace(/^\/+|\/+$/g, '').toLowerCase();
-            if (pathPart !== 'server') {
-                return { ok: false, error: 'Not a Happy server configuration link' };
-            }
-            const param = parsed.searchParams.get('url') ?? parsed.searchParams.get('server');
-            if (!param || !param.trim()) {
-                return { ok: false, error: 'Missing server URL parameter' };
-            }
-            candidate = param.trim();
-        } catch {
-            return { ok: false, error: 'Invalid Happy server link' };
-        }
-    } else if (lower.startsWith('https://app.happy.engineering/server')) {
-        try {
-            const parsed = new URL(trimmed);
-            const param = parsed.searchParams.get('url') ?? parsed.searchParams.get('server');
-            if (!param || !param.trim()) {
-                return { ok: false, error: 'Missing server URL parameter' };
-            }
-            candidate = param.trim();
-        } catch {
-            return { ok: false, error: 'Invalid Happy server link' };
-        }
-    }
-
-    try {
-        const normalized = normalizeServerUrl(candidate);
-        return {
-            ok: true,
-            relayUrl: normalized,
-            isLoopback: isLoopbackServerUrl(normalized),
-        };
-    } catch (error) {
-        return {
-            ok: false,
-            error: error instanceof TypeError ? 'Invalid URL format' : (error as Error).message,
-        };
-    }
+    return normalized;
 }
 
 /**
  * Parses an ephemeral `happy:///account?<base64url-32-byte-pubkey>` pairing link.
- * Strict 32-byte X25519 public key check preserves protocol compatibility across Web/iOS/Android.
+ * Strict 32-byte X25519 public key check preserves protocol compatibility with existing
+ * released Web/iOS/Android packages without embedding any long-lived credentials.
  */
 export function parseAccountPairingLink(raw: string): AccountPairingParseResult {
     const trimmed = raw.trim();
