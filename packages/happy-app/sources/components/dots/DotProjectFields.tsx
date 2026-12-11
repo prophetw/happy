@@ -121,6 +121,7 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length
             ? saved.map(project => project.machineID + ' / ' + project.projectID).join('、') : '仅聊天'}</Text>}
+        {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目可以取消后保存。若授权已过期，移除后可重新选择可用项目并保存。旧 REST 授权可在宿主用 mcp-import-legacy 迁移后刷新。</Text>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
         {Array.from(machines.values()).map(machine => {
             const machineProjects = projects.filter(p => p.machineID === machine.machineID);

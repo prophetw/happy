@@ -65,6 +65,7 @@ const projectErrors: Record<string, string> = {
     dot_project_selection_changed: '项目绑定或授权范围已变化。请刷新项目并核对最新选择。',
     dot_project_binding_pending: '项目绑定尚待确认。请核对原请求回执，再刷新查看实际绑定。',
     dot_project_limit: '每个 Dot 最多绑定 16 个项目。请先取消其他项目。',
+    dot_project_legacy_migration_required: '此项目使用旧 REST 授权。请在宿主用 mcp-import-legacy 迁移原授权后刷新，或在这里取消该项目并保存。',
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
