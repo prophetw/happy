@@ -358,13 +358,13 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             setClearConfirming(false);
         }
     };
-    const openExecution = async (sessionId: string) => {
+    const openExecution = async (sessionId: string, context?: { dotTaskId?: string; dotSendRequestId?: string }) => {
         const operation = navigation.begin(); if (!operation) return;
         setError(null);
         try { await operation.afterReady(() => sync.ensureSessionReady(sessionId), () => {
             if (!storage.getState().sessions[sessionId]) throw new Error('execution_session_unavailable');
             closeWorkTask();
-            navigate(sessionId, { dotExecution: true });
+            navigate(sessionId, { dotExecution: true, ...context });
         }); } catch { if (operation.isCurrent()) setError('当前账号或服务器无法打开这条执行会话，请在 Dot 对话中核对执行端。'); }
     };
     const sheet = (title: string, onClose: () => void, content: React.ReactNode, taskModal?: {
@@ -848,7 +848,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {selectedTask.continuation.execution?.directory && <Text selectable style={muted}>{t('dots.continuationExecution', { directory: selectedTask.continuation.execution.directory })}</Text>}
                 {selectedTask.continuation.sessionId && <>
                     <Text selectable style={muted}>{t('workspaces.session')} · {selectedTask.continuation.sessionId}</Text>
-                    {action(t('dots.openContinuation'), () => void openExecution(selectedTask.continuation!.sessionId!))}
+                    {action(t('dots.openContinuation'), () => void openExecution(selectedTask.continuation!.sessionId!, {
+                        dotTaskId: selectedTask.continuation!.taskId,
+                        dotSendRequestId: selectedTask.continuation!.sendRequestID,
+                    }))}
                 </>}
             </View>}
             {!narrowIos && selectedWorkActions}
@@ -864,7 +867,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     dotSessionId={session.id} taskId={selectedTask.id} finished={finishedWork.has(selectedTask.status)}
                     scope={memoryBinding} heading={heading} muted={muted} onOpenFilePreview={openTaskRoute} />
                 : selectedTask.result && <><Text style={heading}>实际回报{selectedTask.resultTruncated ? '（已截断）' : ''}</Text><Text selectable style={body}>{selectedTask.result}</Text></>}
-            {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!))}
+            {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!, {
+                dotTaskId: selectedTask.id,
+                dotSendRequestId: selectedTask.sendRequestID,
+            }))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
         </> : <>

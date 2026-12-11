@@ -37,9 +37,20 @@ export function prefetchSession(router: Router, sessionId: string) {
     }
 }
 
-export function navigateToSession(router: Router, sessionId: string, options?: { dotExecution?: boolean }) {
+export type SessionNavigateOptions = {
+    dotExecution?: boolean;
+    dotTaskId?: string;
+    dotSendRequestId?: string;
+};
+
+export function navigateToSession(router: Router, sessionId: string, options?: SessionNavigateOptions) {
     perfMark(`session-open:${sessionId}`);
-    const href = options?.dotExecution ? `${sessionHref(sessionId)}?dotExecution=1` as const : sessionHref(sessionId);
+    const query = new URLSearchParams();
+    if (options?.dotExecution) query.set('dotExecution', '1');
+    if (options?.dotTaskId) query.set('dotTaskId', options.dotTaskId);
+    if (options?.dotSendRequestId) query.set('dotSendRequestId', options.dotSendRequestId);
+    const search = query.toString();
+    const href = (search ? `${sessionHref(sessionId)}?${search}` : sessionHref(sessionId)) as `/session/${string}`;
     const session = storage.getState().sessions[sessionId];
     if (session) {
         trackSessionSwitched(session);
@@ -73,7 +84,7 @@ export function replaceToSession(router: Router, sessionId: string) {
 
 export function useNavigateToSession() {
     const router = useRouter();
-    return useCallback((sessionId: string, options?: { dotExecution?: boolean }) => {
+    return useCallback((sessionId: string, options?: SessionNavigateOptions) => {
         navigateToSession(router, sessionId, options);
     }, [router]);
 }

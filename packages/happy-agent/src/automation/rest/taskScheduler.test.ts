@@ -199,3 +199,67 @@ it('keeps an uncertain send receipt blocked without re-dispatching on later tick
     expect(f.queue.tasks()[0]).toMatchObject({ state: 'blocked', reason: 'dispatch_receipt_unknown', dispatched: true });
     expect(attempts).toBe(1);
 });
+
+it('holds an interrupted live turn as non-terminal awaiting user and rebinds when a continued turn runs and completes', async () => {
+    const f = fixture();
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'running', dispatched: true });
+
+    f.observe({ process: 'running', cursor: 3, seq: 1, turnID: 'turn-1', outcome: 'cancelled', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({
+        state: 'blocked',
+        reason: 'turn_interrupted_awaiting_user',
+        turnID: 'turn-1',
+        dispatched: true,
+    });
+    expect(f.queue.tasks()[0]!.finishedAt).toBeUndefined();
+    expect(f.queue.receipt(f.queue.tasks()[0]!)).toMatchObject({
+        executionState: 'blocked',
+        queueReason: 'turn_interrupted_awaiting_user',
+        turnID: 'turn-1',
+        canCancel: true,
+    });
+
+    // Continuation turn starts on the same session and rebinds the same task.
+    f.observe({ process: 'running', cursor: 5, seq: 1, turnID: 'turn-2', turnContinued: true, outcome: 'running', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({
+        state: 'running',
+        turnID: 'turn-2',
+        dispatched: true,
+    });
+    expect(f.queue.tasks()[0]!.reason).toBeUndefined();
+
+    // Continuation turn completes and settles the original task.
+    f.observe({ process: 'running', cursor: 7, seq: 1, turnID: 'turn-2', outcome: 'completed', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({
+        state: 'completed',
+        turnID: 'turn-2',
+        dispatched: true,
+    });
+    expect(f.queue.tasks()[0]!.finishedAt).toEqual(expect.any(Number));
+    expect(f.counts()).toEqual({ sends: 1, stops: 0 });
+});
+
+it('explicitly cancels an interrupted task once the session process stops', async () => {
+    const f = fixture();
+    await f.scheduler.tick();
+    f.observe({ process: 'running', cursor: 3, seq: 1, turnID: 'turn-1', outcome: 'cancelled', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'blocked', reason: 'turn_interrupted_awaiting_user' });
+
+    await f.scheduler.cancel('grant', 'session', 'explicit-cancel', 'send');
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'canceling' });
+    expect(f.counts().stops).toBe(1);
+
+    // A continued turn while explicitly canceling cannot reopen the task.
+    f.observe({ process: 'running', cursor: 5, seq: 1, turnID: 'turn-2', turnContinued: true, outcome: 'running', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'canceling' });
+
+    f.observe({ process: 'stopped', cursor: 5, seq: 1, turnID: 'turn-1', outcome: 'cancelled', externalRunning: false });
+    await f.scheduler.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'cancelled' });
+});

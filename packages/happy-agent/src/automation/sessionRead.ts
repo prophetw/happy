@@ -97,8 +97,22 @@ const serviceError = (event: Record<string, unknown>, includeServiceErrors: bool
     includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
 
 // Deliberate projection, not recursive serialization of decrypted records.
-export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false, schedulingCodexThread?: string) {
-    if (schedulingCodexThread && obj(row.content).role === 'user') return { ...position(row), kind: 'input' as const };
+export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false, schedulingCodexThread?: string, includeUserInputs = false) {
+    if ((schedulingCodexThread || includeUserInputs) && obj(row.content).role === 'user') {
+        const meta = obj(obj(row.content).meta);
+        const manual = meta.sentFrom !== 'happy-automation';
+        const dotSendRequestId = typeof meta.dotSendRequestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(meta.dotSendRequestId)
+            ? meta.dotSendRequestId : undefined;
+        const dotTaskId = typeof meta.dotTaskId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(meta.dotTaskId)
+            ? meta.dotTaskId : undefined;
+        return {
+            ...position(row),
+            kind: 'input' as const,
+            ...(manual ? { manual: true as const } : {}),
+            ...(dotSendRequestId ? { dotSendRequestId } : {}),
+            ...(dotTaskId ? { dotTaskId } : {}),
+        };
+    }
     const entry = sessionEvent(row.content);
     if (entry) {
         const turn = turnMessage(row, entry);

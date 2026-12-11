@@ -202,4 +202,25 @@ describe('useComposerModes', () => {
         expect(modes.running).toEqual({ model: null, effort: null });
         expect(modes.modelMode?.key).toBe('stored-model');
     });
+
+    it('shows the actual running permission mode on a Dot execution session instead of masking it with account defaults', () => {
+        mocks.agentDefaultOverrides = { codex: { permissionMode: 'yolo' } };
+        const session = agySession({
+            permissionMode: null,
+            metadata: {
+                ...BASE_METADATA,
+                flavor: 'codex',
+                automationTask: true,
+                currentOperatingModeCode: 'default',
+            },
+        });
+        const modes = useComposerModes(session, { established: true, dotExecution: true });
+        expect(modes.permissionMode?.key).toBe('default');
+
+        const switched = useComposerModes(agySession({
+            ...session,
+            permissionMode: 'safe-yolo',
+        }), { established: true, dotExecution: true });
+        expect(switched.permissionMode?.key).toBe('safe-yolo');
+    });
 });

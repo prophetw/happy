@@ -5,6 +5,8 @@ export const MessageMetaSchema = z.object({
     deliveryMode: z.enum(['queue', 'steer']).optional(),
     sentFrom: z.string().optional(), // Source identifier
     humanInterventionId: z.string().min(1).optional(),
+    dotTaskId: z.string().min(1).max(128).optional(),
+    dotSendRequestId: z.string().min(1).max(128).optional(),
     // Capability at send time, inside the encrypted payload. New history can
     // resume waiting after reconnect without holding pre-receipt-era messages.
     expectsAcceptance: z.boolean().optional(),

@@ -380,6 +380,8 @@ export function testloopWorkQueueReason(reason: string): string {
         external_turn_running: '执行会话还有其他轮次在运行，正在核对其结果。',
         process_stopped_without_result: '进程已退出，未取得本轮结果',
         turn_ended_process_unconfirmed: '已看到轮次结束，进程状态待确认',
+        turn_interrupted_awaiting_user: '当前轮次已暂停，等待你在执行会话修正权限或补充说明后继续。',
+        hosted_task_turn_interrupted: '当前轮次已暂停，等待你在执行会话修正权限或补充说明后继续。',
         observation_unavailable: '暂时无法读取执行状态，系统正在自动重试；原任务没有被停止。',
         hosted_task_unavailable: '最新执行状态暂时无法读取，系统正在自动核对原请求。',
         QUEUE_CAPACITY_EXCEEDED: '执行机的持久队列已满，本次未获入队回执。',

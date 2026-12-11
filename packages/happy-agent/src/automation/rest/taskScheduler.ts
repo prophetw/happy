@@ -5,7 +5,7 @@ import type { TestEvidence } from './execution';
 export type Observation = { reportDigest?: string; resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
-    agyContinuedAfterCancel?: boolean;
+    turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
@@ -63,7 +63,14 @@ export class TaskScheduler {
                 if (observation.reportDigest) current.reportDigest = observation.reportDigest;
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;
-                current.seq ??= observation.seq; current.messageID ??= observation.messageID; current.turnID ??= observation.turnID;
+                current.seq ??= observation.seq; current.messageID ??= observation.messageID;
+                if (observation.turnID && (current.turnID === undefined || observation.turnContinued)) {
+                    current.turnID = observation.turnID;
+                    if (current.workspaceID && observation.turnContinued) {
+                        current.startedAt = observation.startedAt;
+                        current.endedAt = observation.endedAt;
+                    }
+                }
                 if (current.workspaceID) {
                     current.startedAt ??= observation.startedAt;
                     current.endedAt ??= observation.endedAt;
@@ -81,8 +88,9 @@ export class TaskScheduler {
                         && other.sessionID === current.sessionID && other.order > current.order && !other.dispatched
                         && (other.state === 'queued' || other.state === 'waiting-resource'));
                     const recoveredFailure = observation.outcome === 'failed' && sessionCanContinue && (observation.laterTurnCompleted || queuedContinuation);
-                    const continuedAfterCancel = observation.outcome === 'cancelled' && sessionCanContinue && observation.agyContinuedAfterCancel;
-                    if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure && !continuedAfterCancel) {
+                    if (observation.outcome === 'cancelled' && sessionCanContinue) {
+                        current.state = 'blocked'; current.reason = 'turn_interrupted_awaiting_user';
+                    } else if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
                         current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed';
                     } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;

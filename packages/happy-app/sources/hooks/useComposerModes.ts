@@ -56,6 +56,17 @@ export function useComposerModes(
     );
     const reportedModel = showExecution && metadata?.currentModelCode !== 'default' ? metadata?.currentModelCode : undefined;
     const reportedEffort = showExecution && metadata?.currentThoughtLevelCode !== 'default' ? metadata?.currentThoughtLevelCode : undefined;
+    const reportedPermissionMode: string | undefined = showExecution
+        ? (flavor === 'agy' && typeof metadata?.agyAcpPermissionMode === 'string' && metadata.agyAcpPermissionMode
+            ? metadata.agyAcpPermissionMode
+            : flavor === 'agy' && metadata?.dangerouslySkipPermissions
+                ? 'bypassPermissions'
+                : (typeof metadata?.currentOperatingModeCode === 'string' ? metadata.currentOperatingModeCode : undefined)
+                    ?? (metadata?.happyTaskRestriction ? 'read-only' : undefined)
+                    ?? (metadata?.dangerouslySkipPermissions
+                        ? (flavor === 'codex' ? 'yolo' : 'bypassPermissions')
+                        : undefined))
+        : undefined;
     const agentDefaultOverrides = useSetting('agentDefaultOverrides');
     const effectiveAgentDefaults = React.useMemo(() => (
         resolveAgentDefaultConfig(agentDefaultOverrides, flavor, cliVersion)
@@ -84,11 +95,17 @@ export function useComposerModes(
         )
     ), [flavor, metadata, sessionModelMode, reportedModel, showExecution, establishedAgyModel, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
     const availableModes = React.useMemo(() => (
-        getAvailablePermissionModes(flavor, metadata, t, session?.permissionMode)
-    ), [flavor, metadata, session?.permissionMode]);
+        getAvailablePermissionModes(flavor, metadata, t, session?.permissionMode ?? reportedPermissionMode)
+    ), [flavor, metadata, session?.permissionMode, reportedPermissionMode]);
 
-    const permissionMode = React.useMemo<PermissionMode | null>(() => (
-        resolveCurrentOption(availableModes, [
+    const permissionMode = React.useMemo<PermissionMode | null>(() => {
+        if (showExecution) {
+            return resolveCurrentOption(availableModes, [
+                session?.permissionMode,
+                reportedPermissionMode,
+            ]);
+        }
+        return resolveCurrentOption(availableModes, [
             session?.permissionMode,
             ...(isRig ? [
                 metadata?.currentOperatingModeCode,
@@ -100,8 +117,8 @@ export function useComposerModes(
                 effectiveAgentDefaults.permissionMode,
                 metadata?.currentOperatingModeCode,
             ]),
-        ])
-    ), [availableModes, session?.permissionMode, effectiveAgentDefaults.permissionMode, metadata?.currentOperatingModeCode, metadata?.permissionMode, metadata?.session?.permissionMode,
+        ]);
+    }, [availableModes, showExecution, session?.permissionMode, reportedPermissionMode, effectiveAgentDefaults.permissionMode, metadata?.currentOperatingModeCode, metadata?.permissionMode, metadata?.session?.permissionMode,
         metadata?.dangerouslySkipPermissions, flavor, options?.established, isRig]);
 
     // Agents whose sessions can be launched outside this app report the model

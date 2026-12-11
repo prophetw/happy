@@ -32,6 +32,8 @@ export interface SessionActionItem {
 
 interface UseSessionQuickActionsOptions {
     dotExecution?: boolean;
+    dotTaskId?: string;
+    dotSendRequestId?: string;
     /**
      * Called on the press, before anything is asked of the machine.
      *
@@ -252,7 +254,11 @@ export function useSessionQuickActions(
                 // Model / effort picks survive resume on their own — they live
                 // in the session's synced metadata (#1492).
 
-                navigateToSession(result.sessionId);
+                navigateToSession(result.sessionId, options?.dotExecution ? {
+                    dotExecution: true,
+                    dotTaskId: options.dotTaskId,
+                    dotSendRequestId: options.dotSendRequestId,
+                } : undefined);
                 return;
             }
             case 'requestToApproveDirectoryCreation':

@@ -904,6 +904,7 @@ export class TaskQueue {
         else if ((t.reason === 'PROJECT_BINDING_CHANGED' || t.reason === 'PROJECT_PATH_CHANGED') && t.state === 'failed' && !t.dispatched) recovery = '项目目录绑定或路径已变化，本次未送达。';
         else if (t.reason === 'WORKTREE_BINDING_CHANGED' && t.state === 'failed' && !t.dispatched) recovery = '会话工作目录绑定已变化，本次未送达。';
         else if (t.reason === 'authorization_revoked' && t.state === 'failed' && !t.dispatched) recovery = '项目连接授权已撤销或失效，本次未送达。';
+        else if (t.reason === 'turn_interrupted_awaiting_user') recovery = '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';
         else if (t.reason?.startsWith('execution_unavailable:')) recovery = t.reason.endsWith(':UNSUPPORTED_VERSION')

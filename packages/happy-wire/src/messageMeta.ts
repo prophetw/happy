@@ -4,6 +4,9 @@ export const MessageMetaSchema = z.object({
   sentFrom: z.string().optional(),
   /** The local-action reminder explicitly answered by this user message. */
   humanInterventionId: z.string().min(1).optional(),
+  /** Source Dot work-item identity when continuing an interrupted task from its execution session. */
+  dotTaskId: z.string().min(1).max(128).optional(),
+  dotSendRequestId: z.string().min(1).max(128).optional(),
   /** The sending client expects an agent acceptance or rejection receipt. */
   expectsAcceptance: z.boolean().optional(),
   /** The sending client observed an existing turn blocking this message. */

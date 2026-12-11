@@ -993,3 +993,127 @@ it('reports structured blockers for same_grant_session, other_grant, reserved_wa
         expect(projectResponse({ version: 1, ok: true, data: obsReceipt }).data).toMatchObject({ blockers: obsReceipt.blockers });
     } finally { releaseRead(); await tickRound; }
 }, 30000);
+
+it('rebinds an interrupted task only to a matching source work-item continuation and ignores unrelated or foreign-task turns', async () => {
+    const f = setup(2);
+    const session = await f.create('interrupt-session');
+    await f.send(session.sessionID, 'work-a', 'work-a.txt');
+    const queuedSuccessor = await f.send(session.sessionID, 'work-b', 'work-b.txt');
+    await f.tick();
+    await until(() => f.messages(session.sessionID).some(m => m.content?.content?.ev?.t === 'turn-start'));
+    const liveTask = f.worker.queue.tasks().find(t => t.requestID === 'work-a')!;
+    const msgFile = join(f.root, 'sessions', session.sessionID, 'events');
+    const appendMsg = (localId: string | null, content: unknown) => {
+        const current = f.messages(session.sessionID);
+        const seq = (current.at(-1)?.seq ?? 0) + 1;
+        appendFileSync(msgFile, JSON.stringify({ id: `m${seq}`, seq, localId, content }) + '\n');
+        return seq;
+    };
+
+    // Simulate user clicking Stop: active turn ends with cancelled while process remains alive.
+    const firstTurn = f.messages(session.sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn;
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: firstTurn, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } });
+    await f.tick();
+    expect(f.state('work-a')).toBe('blocked');
+    expect((await f.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
+        executionState: 'blocked',
+        queueReason: 'turn_interrupted_awaiting_user',
+        turnID: firstTurn,
+    });
+    // Successor on the same session stays blocked behind work-a while paused.
+    expect((await f.call('requests.get', { requestID: 'work-b' })).data).toMatchObject({
+        queueID: queuedSuccessor.queueID,
+        executionDispatched: false,
+        queueReason: 'session_turn',
+    });
+
+    // Unrelated manual turn (no dotSendRequestId) must NOT be treated as work-a's delivery.
+    appendMsg('manual-unrelated', { role: 'user', content: { type: 'text', text: 'side question' }, meta: { sentFrom: 'web' } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-unrelated', time: Date.now(), ev: { t: 'turn-start' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-unrelated', time: Date.now(), ev: { t: 'text', text: 'unrelated answer' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-unrelated', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    await f.tick();
+    expect((await f.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
+        executionState: 'blocked',
+        queueReason: 'turn_interrupted_awaiting_user',
+        turnID: firstTurn,
+    });
+
+    // Foreign work-item attribution in the same shared session must NOT hijack work-a.
+    appendMsg('manual-foreign', { role: 'user', content: { type: 'text', text: 'for another task' }, meta: { sentFrom: 'web', dotSendRequestId: 'work-other' } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-foreign', time: Date.now(), ev: { t: 'turn-start' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-foreign', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    await f.tick();
+    expect((await f.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
+        executionState: 'blocked',
+        queueReason: 'turn_interrupted_awaiting_user',
+        turnID: firstTurn,
+    });
+
+    // Matching continuation message from work-a's execution session rebinds work-a to turn-continued.
+    appendMsg('manual-continue-1', {
+        role: 'user',
+        content: { type: 'text', text: 'Please focus on section 2 instead.' },
+        meta: { sentFrom: 'web', dotSendRequestId: liveTask.requestID, dotTaskId: 'dot-task-a' },
+    });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-continued', time: Date.now(), ev: { t: 'turn-start' } } });
+    await f.tick();
+    expect((await f.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
+        executionState: 'running',
+        turnID: 'turn-continued',
+    });
+
+    // Restart worker while turn-continued is active, then complete turn-continued -> settles work-a and releases work-b!
+    const restarted = fixtureWorker(f.root);
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-continued', time: Date.now(), ev: { t: 'text', text: 'Corrected result for A' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-continued', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    await restarted.worker.scheduler.tick();
+    expect((await restarted.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
+        executionState: 'completed',
+        turnID: 'turn-continued',
+    });
+    await restarted.worker.scheduler.tick();
+    expect((await restarted.call('requests.get', { requestID: 'work-b' })).data).toMatchObject({
+        executionState: 'running',
+        executionDispatched: true,
+    });
+}, 30000);
+
+it('rebinds an interrupted task even when the matching continuation message arrives before turn-end(cancelled) flushes', async () => {
+    const f = setup(2);
+    const session = await f.create('fast-continue-session');
+    await f.send(session.sessionID, 'work-fast', 'work-fast.txt');
+    await f.tick();
+    await until(() => f.messages(session.sessionID).some(m => m.content?.content?.ev?.t === 'turn-start'));
+    const liveTask = f.worker.queue.tasks().find(t => t.requestID === 'work-fast')!;
+    const msgFile = join(f.root, 'sessions', session.sessionID, 'events');
+    const appendMsg = (localId: string | null, content: unknown) => {
+        const current = f.messages(session.sessionID);
+        const seq = (current.at(-1)?.seq ?? 0) + 1;
+        appendFileSync(msgFile, JSON.stringify({ id: `m${seq}`, seq, localId, content }) + '\n');
+        return seq;
+    };
+    const firstTurn = f.messages(session.sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn;
+
+    // Fast-send race: user sends matching continuation BEFORE old turn-end(cancelled) is written, then turn-fast-2 starts & finishes.
+    appendMsg('manual-fast-1', {
+        role: 'user',
+        content: { type: 'text', text: 'Updated requirement right after Stop.' },
+        meta: { sentFrom: 'web', dotSendRequestId: liveTask.requestID, dotTaskId: 'dot-task-fast' },
+    });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: firstTurn, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'turn-start' } } });
+    await f.tick();
+    expect((await f.call('requests.get', { requestID: 'work-fast' })).data).toMatchObject({
+        executionState: 'running',
+        turnID: 'turn-fast-2',
+    });
+
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'text', text: 'Fast continued answer' } } });
+    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    await f.tick();
+    expect((await f.call('requests.get', { requestID: 'work-fast' })).data).toMatchObject({
+        executionState: 'completed',
+        turnID: 'turn-fast-2',
+    });
+}, 30000);

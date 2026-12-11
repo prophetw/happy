@@ -90,7 +90,7 @@ import { isSleepingSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
 import { HostedRetryBanner } from '@/components/HostedRetryBanner';
 
-export const SessionView = React.memo((props: { id: string; dotExecution?: boolean }) => {
+export const SessionView = React.memo((props: { id: string; dotExecution?: boolean; dotTaskId?: string; dotSendRequestId?: string }) => {
     const routeId = props.id;
     const router = useRouter();
     const isFocused = useIsFocused();
@@ -535,6 +535,8 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             session={session}
                             pending={pendingChat}
                             dotExecution={props.dotExecution}
+                            dotTaskId={props.dotTaskId}
+                            dotSendRequestId={props.dotSendRequestId}
                             active={isFocused}
                             headerAccessoryHeight={tabStripHeight}
                             onHeaderBackdropVisibilityChange={contentRunsUnderHeader
@@ -797,6 +799,8 @@ export function SessionViewLoaded({
     session,
     pending = null,
     dotExecution,
+    dotTaskId,
+    dotSendRequestId,
     active = true,
     embedded = false,
     parentHandlesInsets = false,
@@ -814,6 +818,8 @@ export function SessionViewLoaded({
      */
     pending?: PendingChat | null;
     dotExecution?: boolean;
+    dotTaskId?: string;
+    dotSendRequestId?: string;
     active?: boolean;
     embedded?: boolean;
     /** The Dots shell supplies top spacing without changing chat capabilities. */
@@ -931,7 +937,7 @@ export function SessionViewLoaded({
     const sessionUsage = useSessionUsage(sessionId ?? '');
     const alwaysShowContextSize = useSetting('alwaysShowContextSize');
     const experiments = useSetting('experiments');
-    const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing, { dotExecution });
+    const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing, { dotExecution, dotTaskId, dotSendRequestId });
     const isDisconnected = !sessionStatus.isConnected;
     // A quota popup may ask an AGY session to re-read its account quota. Never
     // wake or wait on a chat that is offline or asleep; the popup says so and
@@ -1070,6 +1076,8 @@ export function SessionViewLoaded({
                         deliveryMode,
                         source: 'chat',
                         dotExecution,
+                        dotTaskId,
+                        dotSendRequestId,
                         attachments,
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
@@ -1100,12 +1108,12 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution, dotTaskId, dotSendRequestId]);
 
     const handleAbort = React.useCallback(() => {
         // Stop cancels only the active turn. Permission, model, and effort are
         // session choices and must remain sticky for the next message.
-        if (sessionId) sessionAbort(sessionId);
+        if (sessionId) return sessionAbort(sessionId);
     }, [sessionId]);
 
     const handleFileViewerPress = React.useCallback(() => {

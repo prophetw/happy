@@ -178,7 +178,7 @@ export class AutomationControl {
         let cursor = selectCursor(session);
         for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
             const page = await this.transport.messages(session, cursor, 100);
-            const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread));
+            const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, true));
             const next = page.messages.at(-1)?.seq ?? cursor;
             onPage(projected, next, page.hasMore);
             if (!page.hasMore) return { session, ...await this.sessionStatus(session, true), nextCursor: next };

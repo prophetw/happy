@@ -173,6 +173,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         } : {}),
         sandbox: sandboxConfig?.enabled ? sandboxConfig : null,
         dangerouslySkipPermissions,
+        ...(initialPermissionMode ? { currentOperatingModeCode: initialPermissionMode } : {}),
         ...(happyTask ? { happyTask } : {}),
         ...(isAutomationExecution() && {
             automationTask: true,
@@ -752,6 +753,20 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
                 logger.debug(`[loop] Ignoring permission mode downgrade from ${previousPermissionMode} to default`);
             } else {
                 logger.debug(`[loop] Permission mode updated from user message to: ${currentPermissionMode}`);
+                if (currentPermissionMode && currentPermissionMode !== previousPermissionMode) {
+                    const effectiveMode = currentPermissionMode;
+                    const skip = effectiveMode === 'bypassPermissions' || effectiveMode === 'yolo';
+                    session.updateMetadata((currentMetadata) => (
+                        currentMetadata.currentOperatingModeCode === effectiveMode
+                            && currentMetadata.dangerouslySkipPermissions === skip
+                            ? currentMetadata
+                            : {
+                                ...currentMetadata,
+                                currentOperatingModeCode: effectiveMode,
+                                dangerouslySkipPermissions: skip,
+                            }
+                    ));
+                }
             }
         } else {
             logger.debug(`[loop] User message received with no permission mode override, using current: ${currentPermissionMode}`);

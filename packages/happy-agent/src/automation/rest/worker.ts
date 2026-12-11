@@ -47,6 +47,8 @@ type TaskObservationCache = {
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
     latestQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
+    lastInputSeq: number; lastInputManual: boolean; lastInputDotSendRequestId?: string;
+    boundInputSeq: number; boundTurnEndSeq: number;
 };
 type TaskObserveContext = {
     selectCursor: (session: TransportSession) => number;
@@ -525,16 +527,20 @@ export class ScopedWorker {
         const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
         let latestQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
+        let lastInputSeq = 0, lastInputManual = false, lastInputDotSendRequestId: string | undefined;
+        let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
         let cursor = after, cacheBinding = '', sessionSeq = 0;
         // Reduce only unread pages from the validated cursor; a turn-end beyond page one
         // is authoritative and a historical running event is never treated as a live lease.
         const reply = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 100 }, 'observe', {
             selectCursor: session => {
                 const metadata = session.metadata as { machineId?: unknown; hostPid?: unknown; path?: unknown; flavor?: unknown; codexThreadId?: unknown } | null;
+                isCodexThread = metadata?.flavor === 'codex' && typeof metadata?.codexThreadId === 'string';
                 cacheBinding = hash(canonicalBody({
                     taskID: t.id, sessionID: t.sessionID, dispatched: t.dispatched, after, sentSeq: sentSeq ?? null,
+                    turnID: t.turnID ?? null, canceling: t.state === 'canceling',
                     machineID: metadata?.machineId, pid: metadata?.hostPid, path: metadata?.path,
-                    codexThreadId: metadata?.flavor === 'codex' ? metadata?.codexThreadId : undefined,
+                    codexThreadId: isCodexThread ? metadata?.codexThreadId : undefined,
                     encryption: session.encryption ? { variant: session.encryption.variant, key: Buffer.from(session.encryption.key).toString('base64') } : undefined,
                 }));
                 sessionSeq = session.seq;
@@ -551,12 +557,24 @@ export class ScopedWorker {
                 lastInput = cached?.lastInput ?? 0;
                 lastStart = cached?.lastStart ?? 0;
                 boundStart = cached?.boundStart ?? 0;
+                lastInputSeq = cached?.lastInputSeq ?? 0;
+                lastInputManual = cached?.lastInputManual ?? false;
+                lastInputDotSendRequestId = cached?.lastInputDotSendRequestId;
+                boundInputSeq = cached?.boundInputSeq ?? (sentSeq ?? 0);
+                boundTurnEndSeq = cached?.boundTurnEndSeq ?? 0;
+                turnContinued = false;
                 cursor = cached ? cached.cursor : after;
                 return cursor;
             },
             onPage: (messages, nextCursor) => {
                 for (const message of messages) {
-                    if (message.kind === 'input') lastInput = message.seq;
+                    if (message.kind === 'input') {
+                        if (isCodexThread) lastInput = message.seq;
+                        lastInputSeq = message.seq;
+                        lastInputManual = message.manual === true;
+                        lastInputDotSendRequestId = message.dotSendRequestId;
+                        continue;
+                    }
                     if (message.kind !== 'turn') continue;
                     if (message.state === 'running') lastStart = message.seq;
                     // An interrupted turn from the old process cannot occupy the resumed one.
@@ -565,11 +583,34 @@ export class ScopedWorker {
                         latestQuotaFailure = message.nativeQuotaFailure === true;
                     }
                     if (sentSeq !== undefined && message.seq > sentSeq) {
-                        turnID ??= message.turnID;
+                        if (!turnID) {
+                            turnID = message.turnID;
+                        } else if (t.state !== 'canceling' && outcome === 'cancelled' && message.state === 'running'
+                            && message.turnID && message.turnID !== turnID
+                            && message.seq > boundTurnEndSeq
+                            && lastInputSeq > boundInputSeq && lastInputSeq < message.seq
+                            && lastInputManual && lastInputDotSendRequestId === t.requestID) {
+                            // Confirmed continuation from the same Dot work item after an interrupted turn.
+                            turnID = message.turnID;
+                            boundInputSeq = lastInputSeq;
+                            outcome = 'running';
+                            startedAt = message.time;
+                            endedAt = undefined;
+                            boundStart = message.seq;
+                            boundTurnEndSeq = 0;
+                            turnContinued = true;
+                            continue;
+                        }
                         if (turnID && message.turnID === turnID) {
                             outcome = message.state;
-                            if (message.state === 'running') { startedAt ??= message.time; boundStart = message.seq; }
-                            else if (['completed','partial','failed','cancelled'].includes(message.state)) endedAt ??= message.time;
+                            if (message.state === 'running') {
+                                startedAt ??= message.time;
+                                boundStart = message.seq;
+                                if (lastInputSeq > boundInputSeq) boundInputSeq = lastInputSeq;
+                            } else if (['completed','partial','failed','cancelled'].includes(message.state)) {
+                                endedAt ??= message.time;
+                                boundTurnEndSeq = message.seq;
+                            }
                         }
                     }
                 }
@@ -587,6 +628,7 @@ export class ScopedWorker {
             this.taskObservations.set(t.id, {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 latest, latestTurn, latestQuotaFailure, lastInput, lastStart, boundStart,
+                lastInputSeq, lastInputManual, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
             });
             if (this.taskObservations.size > 1000) this.taskObservations.delete(this.taskObservations.keys().next().value!);
         }
@@ -599,9 +641,7 @@ export class ScopedWorker {
         const laterTurnCompleted = turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput;
         const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
             laterTurnCompleted,
-            agyContinuedAfterCancel: !!workspace && obj(workspace.resolvedOptions).agent === 'agy' && outcome === 'cancelled'
-                && laterTurnCompleted && !awaitingInput && !!messageID && sentSeq !== undefined && boundStart > sentSeq
-                && !!endedAt && !!processID && t.processID === processID,
+            turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
             idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
             // A confirmed process exit ends its ownership of all turns seen through this cursor.
             externalRunning: process !== 'stopped'

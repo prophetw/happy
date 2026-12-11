@@ -146,7 +146,11 @@ export function resolveMessageModeMeta(
         // ordinary agent default must not become the child dispatch's
         // authenticated permission.
         const mode = session.permissionMode ?? (nativeAgySession || dotSession ? undefined : defaults.permissionMode);
-        if (mode !== undefined) meta.permissionMode = supported(retirePermissionMode(mode));
+        if (mode !== undefined) {
+            const retired = retirePermissionMode(mode);
+            const normalized = flavor === 'codex' && retired === 'bypassPermissions' ? 'yolo' : retired;
+            meta.permissionMode = supported(normalized);
+        }
 
         if (flavor === 'agy') {
             // An Agy session can be launched by the daemon, the terminal or an

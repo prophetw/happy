@@ -612,4 +612,15 @@ describe('resolveMessageModeMeta', () => {
 
         expect(meta.effort).toBe('high');
     });
+
+    it('normalizes bypassPermissions to yolo for codex sessions so Codex CLI honors it', () => {
+        const meta = resolveMessageModeMeta({
+            permissionMode: 'bypassPermissions',
+            modelMode: null,
+            effortLevel: null,
+            metadata: { flavor: 'codex' },
+        } as any, undefined, { dotExecution: true });
+
+        expect(meta.permissionMode).toBe('yolo');
+    });
 });
