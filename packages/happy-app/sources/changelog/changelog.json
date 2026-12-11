@@ -1,6 +1,11 @@
 {
   "entries": [
     {
+      "title": "December 11 - Choose projects for your Dot",
+      "summary": "Requires the updated TestLoop host and Happy Control.",
+      "markdown": "- **Choose where a Dot can work** when you create it, or leave the project list empty to chat.\n- **Change its projects** from the same edit screen. Existing project selections are already filled in."
+    },
+    {
       "title": "November 22 - Clearer CodeBuddy tools",
       "summary": "Requires the updated Happy CLI.",
       "markdown": "- **See what each tool used** — file targets, search terms, MCP names, and unknown tool names appear directly in the conversation.\n- **Inspect work in one place** — open a tool to review its inputs, output, errors, status, or diff, including after a refresh.\n- **Keep partial results honest** — completed text stays visible while failed tools and partial turn details remain clearly identified.\n- Community Credits: [@prophetw](https://github.com/prophetw)."
@@ -191,5 +196,5 @@
       "markdown": "- E2E encrypted sessions.\n- Voice assistant.\n- File manager with syntax highlighting.\n- Real-time sync across devices."
     }
   ],
-  "latestTitle": "November 22 - Clearer CodeBuddy tools"
+  "latestTitle": "December 11 - Choose projects for your Dot"
 }

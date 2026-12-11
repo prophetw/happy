@@ -1,3 +1,10 @@
+# December 11 - Choose projects for your Dot
+
+Requires the updated TestLoop host and Happy Control.
+
+- **Choose where a Dot can work** when you create it, or leave the project list empty to chat.
+- **Change its projects** from the same edit screen. Existing project selections are already filled in.
+
 # November 22 - Clearer CodeBuddy tools
 
 Requires the updated Happy CLI.

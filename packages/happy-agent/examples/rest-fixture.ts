@@ -28,7 +28,7 @@ import type { DecryptedSession, DecryptedMachine } from '../src/api';
 /** Isolated real loopback HTTP + real receipts + synthetic encrypted relay. Never reads Happy home. */
 export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: number; clock?: () => number; externalIdentity?: import('../src/automation/rest/schema').ExternalIdentity;
     origin?: string; additionalBrowserOrigins?: string[]; workerIntervalMs?: number; multipleProjects?: boolean; directorySelection?: boolean; serviceTokens?: import('../src/automation/rest/schema').ServiceTokensConfig;
-    projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[];
+    serviceTokenMcp?: boolean; projectConcurrency?: number; managedWorkspaceLaunch?: boolean; executeText?: (text: string, directory: string) => string; launchOptions?: LaunchOptionsPolicy; catalog?: () => OptionCatalogEntry[];
     dispatchModels?: () => Promise<import('@slopus/happy-wire').DotDispatchModelsPolicy | undefined> } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'happy-rest-fixture-')), project = join(dir, 'project'); mkdirSync(project);
     const projectB = join(dir, 'project-b'), projectC = join(dir, 'project-c'); mkdirSync(projectB); mkdirSync(projectC);
@@ -44,7 +44,8 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
     const audit: unknown[] = [];
     const gatewayOptions = { directory: join(dir, 'gateway'), origin: options.origin ?? 'http://127.0.0.1', additionalBrowserOrigins: options.additionalBrowserOrigins, clients: [clientRegistration,
         { id: otherIdentity.id, userID: 'userB', name: 'Other user', publicKey: otherIdentity.publicKey }], workers: [registration],
-        now, timeoutMs: options.timeoutMs ?? 5000, offerRetryMs: options.offerRetryMs, serviceTokens: options.serviceTokens, audit: (e: unknown) => { audit.push(e); },
+        now, timeoutMs: options.timeoutMs ?? 5000, offerRetryMs: options.offerRetryMs, serviceTokens: options.serviceTokens,
+        serviceTokenMcp: options.serviceTokenMcp, audit: (e: unknown) => { audit.push(e); },
         verifyOwner: async (authorization: string | undefined) => {
             if (authorization === 'Bearer fixture-owner-A') return 'userA';
             if (authorization === 'Bearer fixture-owner-B') return 'userB';

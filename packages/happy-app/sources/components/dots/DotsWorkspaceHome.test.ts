@@ -46,6 +46,7 @@ vi.mock('./DotRestartControl', () => ({ DotRestartControl: () => null }));
 vi.mock('@/components/NativeOptionsPicker', () => ({
     NativeOptionsPicker: (props: any) => React.createElement('NativeOptionsPicker', props, props.children),
 }));
+vi.mock('@/components/DirectoryPicker', () => ({ DirectoryPicker: 'DirectoryPicker' }));
 vi.mock('@/components/PickerSheet', () => ({ PickerSheet: () => null, PickerSheetOption: () => null }));
 vi.mock('@/text', () => ({ t: (key:string) => key==='workspaces.title'?'工作区':key }));
 vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({
@@ -575,5 +576,27 @@ it('selects claude on new Dot creation when agentModelOptions.claude is availabl
     await press(button(renderer, '新建 Dot'));
     expect(renderer.root.findAllByProps({ testID: 'dots-form-agy-hosted-block' })).toHaveLength(0);
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((n: any) => n.props.title === '对话后端')).toBe(false);
+    await act(async () => renderer.unmount());
+});
+
+it('preserves the edit selection across read failure and scopes a retried removal to the returned revision', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    const revision = 'sha256:' + 'b'.repeat(64);
+    const project = { machineID: 'm', projectID: 'p', directory: '/work/p', available: false, selected: true };
+    const read = vi.fn().mockRejectedValueOnce(Error('dot_project_catalog_unavailable')).mockResolvedValue({ revision, machines: [], projects: [project] });
+    mocks.data = { loadProjectOptions: read, resolveProject: vi.fn(), projection: { receipts: {}, snapshot: {
+        ok: true, schemaVersion: 1, workspaceId: props.workspaceId, dots: [dot], revision: 2, projectSelectionEditor: 1 } } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '管理 写作助理'));
+    expect(read).toHaveBeenCalledWith(dot.id);
+    expect(texts(renderer)).toContain('项目绑定尚未读取，仍可保存其他设置。');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    await press(button(renderer, '刷新项目'));
+    const box = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityRole === 'checkbox');
+    expect(box.props.accessibilityState).toEqual({ checked: true, disabled: false });
+    await press(box);
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ dotId: dot.id, projectSelection: { revision, projects: [] } }));
     await act(async () => renderer.unmount());
 });

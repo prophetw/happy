@@ -60,3 +60,25 @@ it('accepts durable deletion proofs only for the local session IDs requested for
     mocks.rpc.mockResolvedValue({ ...snapshot, deletedDots: [{ ...deletion, revision: 2 }] });
     await expect(readDotsWorkspace('workspace-session', scoped)).rejects.toThrow('dots_read_unconfirmed');
 });
+
+it('validates a project catalog against the workspace, Dot and request, and rejects ambiguous or preselected create options', async () => {
+    const { readDotProjectOptions, resolveDotProject } = await import('./dotsWorkspaceRead');
+    const dotId = '33333333-3333-4333-8333-333333333333';
+    const project = { machineID: 'machine', projectID: 'example', directory: '/projects/example', selected: true, available: true };
+    const catalog = { revision: 'sha256:' + 'a'.repeat(64), projects: [project], machines: [{ machineID: 'machine', name: 'Laptop', directoryRoots: ['/projects'] }] };
+    const reply = { schemaVersion: 1, workspaceId, requestId, dotId, ok: true, ...catalog };
+    const read = () => readDotProjectOptions('workspace-session', workspaceId, requestId, dotId);
+    mocks.rpc.mockResolvedValue(reply);
+    await expect(read()).resolves.toEqual(catalog);
+    for (const patch of [{ requestId: workspaceId }, { dotId: undefined }, { workspaceId: dotId }, { projects: [project, project] }]) {
+        mocks.rpc.mockResolvedValue({ ...reply, ...patch });
+        await expect(read()).rejects.toThrow('dot_project_response_unconfirmed');
+    }
+    mocks.rpc.mockResolvedValue({ ...reply, dotId: undefined });
+    await expect(readDotProjectOptions('workspace-session', workspaceId, requestId)).rejects.toThrow('dot_project_response_unconfirmed');
+    mocks.rpc.mockResolvedValue({ schemaVersion: 1, workspaceId, requestId, dotId, ok: false, error: 'dot_project_scope_denied' });
+    await expect(read()).rejects.toThrow('dot_project_scope_denied');
+    mocks.rpc.mockResolvedValue({ schemaVersion: 1, workspaceId, requestId, dotId, ok: true, project: { ...project, selected: false } });
+    await expect(resolveDotProject('workspace-session', workspaceId, requestId, dotId, 'different-machine', project.directory))
+        .rejects.toThrow('dot_project_response_unconfirmed');
+});

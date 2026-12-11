@@ -6,6 +6,16 @@ import { policyForCodeBuddyApproval, validateGrantOptions } from './options';
 import { MetadataStore } from './store';
 
 export type GrantScopeEdit = { projectID: string } | { scopeVersion: 2; projectIDs: string[] } | { scopeVersion: 3; projectIDs: string[]; projects: { id: string; directory: string }[] };
+
+export function dotClient(userID: string, binding: NonNullable<Connection['dotBinding']>): ServiceClientRegistration {
+    return { userID, id: 'dot_' + hash(canonicalBody([userID, binding.workspaceId, binding.dotId])),
+        name: 'Dot', generation: 'managed_v1' };
+}
+
+export function withoutCredential(c: Connection) {
+    const { dotCredentialDigest: _digest, ...grant } = c;
+    return grant;
+}
 export type GrantEdit = {
     name?: string; expiresAt?: number; methods?: Scope['methods']; sessionIDs?: string[];
     options?: Connection['options']; scope?: GrantScopeEdit;
@@ -21,7 +31,14 @@ export class Grants {
     createService(client: ServiceClientRegistration, input: unknown, name?: string): Connection {
         return this.createBound(client, input, serviceClientFingerprint(client), this.maxServiceGrantMs, 'service-token-v1', name);
     }
-    private createBound(client: Registration | ServiceClientRegistration, input: unknown, clientFingerprint: string, maxGrantMs: number, credentialMode?: 'service-token-v1', name?: string): Connection {
+    createDot(userID: string, binding: NonNullable<Connection['dotBinding']>, id: string, credentialDigest: string, input: unknown) {
+        const client = dotClient(userID, binding);
+        return this.createBound(client, input, serviceClientFingerprint(client), this.maxServiceGrantMs, 'service-token-v1',
+            undefined, { id, binding, credentialDigest });
+    }
+    private createBound(client: Registration | ServiceClientRegistration, input: unknown, clientFingerprint: string, maxGrantMs: number,
+        credentialMode?: 'service-token-v1', name?: string,
+        dot?: { id: string; binding: NonNullable<Connection['dotBinding']>; credentialDigest: string }): Connection {
         const parsed = (credentialMode ? serviceScopeSchema : scopeSchema).parse(input), now = this.now();
         const scope = 'projectIDs' in parsed ? { ...parsed, projectIDs: [...parsed.projectIDs].sort(), ...('projects' in parsed ? { projects: [...parsed.projects].sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) } : {}) } : parsed;
         const worker = this.workers.find(w => w.id === scope.workerID && w.userID === client.userID);
@@ -38,27 +55,45 @@ export class Grants {
             ...(externalIdentity ? { externalIdentity } : {}), ...(credentialMode ? { credentialMode } : {}),
             clientName: client.name, clientFingerprint, state: 'pending', createdAt: now, pendingUntil: Math.min(now + 300000, scope.expiresAt),
             challenge: randomUUID(), digest: hash(canonicalBody({ scope, clientID: client.id, userID: client.userID, clientFingerprint, workerFingerprint, ...binding, externalIdentity, ...(credentialMode ? { credentialMode } : {}) })) };
-        if (!this.store.claim(`connection:${connection.id}`, connection)) throw new ApiError('STORE_UNAVAILABLE', 503);
+        if (dot) {
+            connection.id = dot.id;
+            connection.dotBinding = dot.binding;
+            connection.dotCredentialDigest = dot.credentialDigest;
+            connection.state = 'approved';
+            // The gateway owns an exclusive store lock. There is no await between the
+            // absence check and atomic replacement, including the credential digest.
+            if (this.find(dot.id)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            this.persist(connection);
+        } else if (!this.store.claim(`connection:${connection.id}`, connection)) throw new ApiError('STORE_UNAVAILABLE', 503);
         return connection;
     }
+    find(id: string) {
+        return this.store.get<Connection>(`connection:${id}`) ?? this.store.get<Connection>(`dot-grant:${id}`);
+    }
+    private persist(c: Connection) {
+        // Older gateways own only connection: records. They must never reconcile
+        // an unknown managed Dot identity as a revoked external registration.
+        this.store.set(c.dotBinding ? `dot-grant:${c.id}` : `connection:${c.id}`, c);
+    }
     get(id: string): Connection {
-        const c = this.store.get<Connection>(`connection:${id}`);
+        const c = this.find(id);
         if (!c) throw new ApiError('NOT_FOUND', 404);
         this.expire(c);
         return c;
     }
     private expire(c: Connection) {
         if (c.state !== 'revoked' && c.state !== 'expired' && (this.now() >= c.expiresAt || (c.state === 'pending' && this.now() >= c.pendingUntil))) {
-            c.state = 'expired'; this.store.set(`connection:${c.id}`, c);
+            c.state = 'expired'; this.persist(c);
         }
     }
     private invalidate(c: Connection, code: string): never {
-        c.state = 'revoked'; this.store.set(`connection:${c.id}`, c); throw new ApiError(code, 403);
+        c.state = 'revoked'; this.persist(c); throw new ApiError(code, 403);
     }
     private checkClient(c: Connection) {
         if (c.credentialMode === 'service-token-v1') {
-            const client = this.serviceClients.find(client => client.id === c.clientID && client.userID === c.userID);
-            if (!client || serviceClientFingerprint(client) !== c.clientFingerprint) this.invalidate(c, 'CLIENT_IDENTITY_CHANGED');
+            const client = c.dotBinding ? dotClient(c.userID, c.dotBinding)
+                : this.serviceClients.find(client => client.id === c.clientID && client.userID === c.userID);
+            if (!client || client.id !== c.clientID || serviceClientFingerprint(client) !== c.clientFingerprint) this.invalidate(c, 'CLIENT_IDENTITY_CHANGED');
         } else {
             const client = this.clients?.find(client => client.id === c.clientID && client.userID === c.userID);
             if (this.clients && (!client || hash(client.publicKey) !== c.clientFingerprint || canonicalBody(client.externalIdentity) !== canonicalBody(c.externalIdentity))) this.invalidate(c, 'CLIENT_IDENTITY_CHANGED');
@@ -79,16 +114,16 @@ export class Grants {
         const worker = this.workers.find(w => w.id === c.workerID && w.userID === userID);
         if (!worker || hash(worker.publicKey) !== c.workerFingerprint) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
         checkBoundProjects(c, worker, now);
-        c.state = 'approved'; this.store.set(`connection:${id}`, c); return this.view(c);
+        c.state = 'approved'; this.persist(c); return this.view(c);
     }
     revoke(id: string, userID: string) {
-        const c = this.owner(id, userID); c.state = 'revoked'; this.store.set(`connection:${id}`, c); return this.view(c);
+        const c = this.owner(id, userID); c.state = 'revoked'; this.persist(c); return this.view(c);
     }
     /** Display-only label; editing it must not touch the approval digest or granted scope. */
     rename(id: string, userID: string, name: string) {
         const c = this.owner(id, userID), label = name.trim();
         if (label) c.name = label; else delete c.name;
-        this.store.set(`connection:${id}`, c); return this.view(c);
+        this.persist(c); return this.view(c);
     }
     /**
      * Owner in-place renewal and scope edit of an approved service grant on the
@@ -97,6 +132,7 @@ export class Grants {
      */
     edit(id: string, userID: string, update: GrantEdit) {
         const c = this.owner(id, userID), now = this.now();
+        if (c.dotBinding) throw new ApiError('DOT_PROJECT_MANAGED', 409);
         if (c.credentialMode !== 'service-token-v1') throw new ApiError('SERVICE_TOKEN_MODE_REQUIRED', 403);
         if (c.state !== 'approved') throw new ApiError('CONNECTION_NOT_APPROVED', 409);
         const worker = this.workers.find(w => w.id === c.workerID && w.userID === userID);
@@ -152,10 +188,11 @@ export class Grants {
             if (projects.length !== c.projectIDs!.length || projects.some((p, i) => p.id !== c.projectIDs![i])) throw new ApiError('SCOPE_DENIED', 403);
             c.projects = projects.map(p => ({ id: p.id, directory: p.directory }));
         } else c.projectDirectory = projects[0].directory;
-        this.store.set(`connection:${id}`, c); return this.view(c);
+        this.persist(c); return this.view(c);
     }
     delete(id: string, userID: string) {
         const c = this.owner(id, userID);
+        if (c.dotBinding) throw new ApiError('DOT_PROJECT_MANAGED', 409);
         if (c.state !== 'revoked') throw new ApiError('CONNECTION_NOT_REVOKED', 409);
         this.store.delete(`connection:${id}`);
     }
@@ -176,19 +213,19 @@ export class Grants {
     }
     checkMethod(c: Pick<Scope, 'methods'>, method: string) { if (!c.methods.includes(method as Scope['methods'][number])) throw new ApiError('SCOPE_DENIED', 403); }
     reconcileRegistrations() {
-        for (const c of this.store.list<Connection>('connection:')) if (c.state === 'approved') {
+        for (const c of [...this.store.list<Connection>('connection:'), ...this.store.list<Connection>('dot-grant:')]) if (c.state === 'approved') {
             try { this.active(c.id); }
             catch (error) {
                 if (!(error instanceof ApiError)) throw error;
                 if (error.code === 'GRANT_EXPIRED') continue;
                 if (!['CLIENT_IDENTITY_CHANGED', 'WORKER_IDENTITY_CHANGED', 'PROJECT_BINDING_CHANGED', 'INVALID_PROJECT_SCOPE', 'SCOPE_DENIED'].includes(error.code)) throw error;
-                c.state = 'revoked'; this.store.set(`connection:${c.id}`, c);
+                c.state = 'revoked'; this.persist(c);
             }
         }
     }
     view(c: Connection) {
         this.expire(c);
-        const { challenge: _challenge, ...view } = c;
+        const { challenge: _challenge, ...view } = withoutCredential(c);
         const projects = c.projects ?? (c.projectID !== undefined && c.projectDirectory !== undefined ? [{ id: c.projectID, directory: c.projectDirectory }] : undefined);
         return { ...view, ...(projects ? { projects } : {}), state: c.state === 'revoked' ? 'revoked' : this.now() >= c.expiresAt || (c.state === 'pending' && this.now() >= c.pendingUntil) ? 'expired' : c.state };
     }

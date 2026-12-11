@@ -52,17 +52,43 @@ const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: 
 const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
+export const dotMachineProject = z.object({
+    machineID: dispatchTargetID,
+    projectID: dispatchTargetID,
+    directory: z.string().startsWith('/').max(4096).optional(),
+}).strict();
+export type DotMachineProject = z.infer<typeof dotMachineProject>;
+export const dotProjectKey = (project: DotMachineProject) => JSON.stringify([project.machineID, project.projectID]);
+const projectErrors: Record<string, string> = {
+    dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
+    dot_project_scope_denied: '当前账号没有该项目的管理权限，或目录超出机器允许的范围。请重新选择。',
+    dot_project_selection_changed: '项目绑定或授权范围已变化。请刷新项目并核对最新选择。',
+    dot_project_binding_pending: '项目绑定尚待确认。请核对原请求回执，再刷新查看实际绑定。',
+    dot_project_limit: '每个 Dot 最多绑定 16 个项目。请先取消其他项目。',
+    dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
+};
+export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
+
+export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const dotProjectSelection = z.object({
+    revision: dotProjectRevision,
+    projects: z.array(dotMachineProject).max(16)
+        .refine(projects => new Set(projects.map(dotProjectKey)).size === projects.length),
+}).strict();
+export type DotProjectSelection = z.infer<typeof dotProjectSelection>;
 export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('list') }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('create'),
         name: z.string().trim().min(1).max(80), instruction: dotWorkspaceInstruction,
-        workerInstruction: dotWorkspaceWorkerInstruction.optional(), settings: modelSettings.optional() }).strict(),
+        workerInstruction: dotWorkspaceWorkerInstruction.optional(), settings: modelSettings.optional(),
+        projectSelection: z.union([dotProjectSelection, z.object({ projects: z.tuple([]) }).strict()]).optional() }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid,
         name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction.optional(),
         workerInstruction: dotWorkspaceWorkerInstruction.nullable().optional(), settings: modelSettings.optional(),
         dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
         expectedWorkerInstruction: z.string().max(2000).optional(),
-        dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional() }).strict()
+        dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional(),
+        projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
             if (value.name !== undefined) {
                 return value.instruction !== undefined && value.dotSessionId === undefined
@@ -71,12 +97,12 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
             if (value.expectedInstruction !== undefined) {
                 return !!value.dotSessionId && value.instruction !== undefined
                     && value.expectedWorkerInstruction === undefined && value.workerInstruction === undefined
-                    && !value.settings && value.dispatchDefaults === undefined && value.dispatchTarget === undefined;
+                    && !value.settings && value.dispatchDefaults === undefined && value.dispatchTarget === undefined && !value.projectSelection;
             }
             if (value.expectedWorkerInstruction !== undefined) {
                 return !!value.dotSessionId && typeof value.workerInstruction === 'string'
                     && value.instruction === undefined && !value.settings
-                    && value.dispatchDefaults === undefined && value.dispatchTarget === undefined;
+                    && value.dispatchDefaults === undefined && value.dispatchTarget === undefined && !value.projectSelection;
             }
             return false;
         }),
@@ -178,6 +204,8 @@ export const TestloopDotsSnapshotSchema = z.object({
     schemaVersion: z.literal(1), workspaceId: uuid, revision: z.number().int().nonnegative(), requestId: uuid,
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     workerInstructionEditor: z.literal(true).optional(),
+    projectSelectionEditor: z.literal(1).optional(),
+    projectBindings: z.record(uuid, z.array(dotMachineProject)).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
         workerInstruction: z.string().max(2000).optional(), workerInstructionVersion: z.number().int().positive().optional(),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),

@@ -6,11 +6,12 @@ import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
-import { readDotDispatchOptions, readDotsWorkspace, type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
+import { readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
+    type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
 import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction, type DotWorkAction,
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
-import { dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
+import { dotProjectError, dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
     isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
 type ReceiptCheck = { checking: boolean; message: string };
@@ -145,6 +146,18 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         if (!ready || !active || !validBinding()) throw new Error('dots_dispatch_read_unconfirmed');
         const result = await readDotDispatchOptions(sessionId, workspaceId, randomUUID(), dotId, target);
         if (!validBinding()) throw new Error('dots_dispatch_read_unconfirmed');
+        return result;
+    }, [sessionId, workspaceId, active, ready, validBinding]);
+    const loadProjectOptions = React.useCallback<ReadDotProjectOptions>(async dotId => {
+        if (!ready || !active || !validBinding()) throw new Error('dot_project_scope_denied');
+        const result = await readDotProjectOptions(sessionId, workspaceId, randomUUID(), dotId);
+        if (!validBinding()) throw new Error('dot_project_scope_denied');
+        return result;
+    }, [sessionId, workspaceId, active, ready, validBinding]);
+    const resolveProject = React.useCallback<ResolveDotProject>(async (dotId, machineID, directory) => {
+        if (!ready || !active || !validBinding()) throw new Error('dot_project_scope_denied');
+        const result = await resolveDotProject(sessionId, workspaceId, randomUUID(), dotId, machineID, directory);
+        if (!validBinding()) throw new Error('dot_project_scope_denied');
         return result;
     }, [sessionId, workspaceId, active, ready, validBinding]);
     const realtime = useRealtimeStatus();
@@ -481,7 +494,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const feedback = ready ? states.flatMap<CommandFeedback>(({ command, result }) => {
         if (!result || !visible(command) || !observed.has(command.requestId) || command.action === 'update' && command.dotSessionId) return [];
         const target = dotsWorkspaceCommandTarget(command);
-        if (result.status === 'rejected') return [{ target, error: `后台未接受本次操作（${result.error}）。` }];
+        if (result.status === 'rejected') return [{ target, error: dotProjectError(result.error ?? '') ?? `后台未接受本次操作（${result.error}）。` }];
         if (command.action === 'delete') {
             return confirmedDeletions.some(deletion => deletion.requestId === command.requestId)
                 ? [{ target, notice: '已删除 Dot，历史对话与记录已保留。' }]
@@ -512,6 +525,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
         archivePending: ready && archivePendingIds.length > 0,
         resultFor: (requestId: string) => ready ? states.find(state => state.command.requestId === requestId && visible(state.command))?.result : undefined,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
+        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, loadProjectOptions, resolveProject,
+        actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
     };
 }

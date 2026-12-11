@@ -84,7 +84,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
             <ActivityIndicator size="small" /><Text accessibilityLiveRegion="polite" style={text}>正在读取派活选项…</Text>
         </View>}
         {failed && <Text accessibilityRole="alert" style={text}>无法读取派活选项，已保存的默认值仍可查看或清除。</Text>}
-        {targets?.length === 0 && <Text style={text}>没有可读取派活选项的授权目标。请在「连接与授权」为此 Dot 绑定项目。</Text>}
+        {targets?.length === 0 && <Text style={text}>此 Dot 尚无可读取派活选项的目标。绑定并保存执行项目后，可在此设置派活默认值。</Text>}
         {catalog?.agents.length === 0 && <Text style={text}>此目标没有授权执行器。</Text>}
         {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
             <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>

@@ -5,7 +5,8 @@ import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
-import { Grants, type GrantScopeEdit } from './grants';
+import { Grants, withoutCredential, type GrantScopeEdit } from './grants';
+import { DotProjects, bindDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
 import { openapi } from './openapi';
@@ -26,10 +27,11 @@ export type GatewayOptions = {
      * the Worker but only its bound durable queue (or legacy submission) receipt settles it. */
     offerRetryMs?: number;
     // Mandatory sink. Only a fixed, non-content projection is passed.
-    ipRateLimit?: number; serviceClientRateLimit?: number; httpMcp?: boolean;
+    ipRateLimit?: number; serviceClientRateLimit?: number; httpMcp?: boolean; serviceTokenMcp?: boolean;
     serviceTokens?: ServiceTokensConfig;
     audit: (event: { method: string; principalID?: string; status: number;
-        requestDigest?: string; claimWaitMs?: number; workerReportMs?: number }) => void;
+        requestDigest?: string; claimWaitMs?: number; workerReportMs?: number;
+        workspaceId?: string; dotId?: string; grantID?: string }) => void;
 };
 const base = '/happy-control/v1';
 const failure = (code: string) => ({ version: 1, ok: false, error: { code, retryable: false } });
@@ -61,7 +63,7 @@ export function createGateway(options: GatewayOptions) {
     const clientIDs = [...options.clients, ...(serviceConfig?.clients ?? [])].map(c => c.id);
     if (new Set(clientIDs).size !== clientIDs.length || new Set(options.workers.map(w => w.id)).size !== options.workers.length) throw new ApiError('DUPLICATE_REGISTRATION');
     const now = options.now ?? Date.now, offerRetryMs = Math.max(0, options.offerRetryMs ?? 2000), offerRecoveryMs = 120000;
-    const store = new MetadataStore(`${options.directory}/state`, undefined, true, { 'intent:': `${options.directory}/intents` }), proofs = new MetadataStore(`${options.directory}/proofs`);
+    const store = new MetadataStore(`${options.directory}/state`, undefined, true, { 'intent:': `${options.directory}/intents`, 'dot-': `${options.directory}/dot-projects` }), proofs = new MetadataStore(`${options.directory}/proofs`);
     const unlock = lockGateway(options.directory);
     const grants = new Grants(store, options.workers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
     const serviceTokens = serviceConfig ? new ServiceTokens(store, grants, serviceConfig.clients, now) : undefined;
@@ -73,6 +75,8 @@ export function createGateway(options: GatewayOptions) {
         return seenAt !== undefined && seenAt >= now() - 5000;
     }
     const directories = new DirectorySelections(proofs, now);
+    const dotProjects = new DotProjects(grants, directories, now, serviceConfig?.maxGrantMs ?? 0, directoryWorker);
+    const dotAudits = new WeakMap<FastifyRequest, { workspaceId: string; dotId: string; grantID: string }>();
     const principals = new WeakMap<FastifyRequest, string>();
     const timings = new WeakMap<FastifyRequest, DispatchTiming>();
     const counters = new Map<string, { count: number; until: number }>();
@@ -99,7 +103,7 @@ export function createGateway(options: GatewayOptions) {
     app.addHook('onResponse', async (req, reply) => {
         const timing = timings.get(req);
         try {
-            options.audit({ method: req.routeOptions.url ?? '<unmatched>', principalID: principals.get(req), status: reply.statusCode,
+            options.audit({ method: req.routeOptions.url ?? '<unmatched>', principalID: principals.get(req), status: reply.statusCode, ...dotAudits.get(req),
                 ...(timing && { requestDigest: timing.requestDigest }),
                 ...(timing?.claimedAt !== undefined && { claimWaitMs: Math.round(timing.claimedAt - timing.receivedAt) }),
                 ...(timing?.reportedAt !== undefined && timing.claimedAt !== undefined
@@ -144,7 +148,7 @@ export function createGateway(options: GatewayOptions) {
     function activeConnection(req: FastifyRequest) {
         const p = clientAuth(req);
         const c = grants.active(p.grantID, p.registration.id);
-        if (c.userID !== p.registration.userID) throw new ApiError('SCOPE_DENIED', 403);
+        if (c.userID !== p.registration.userID || (c.dotBinding && !isServiceAuthorization(req.headers.authorization))) throw new ApiError('SCOPE_DENIED', 403);
         return c;
     }
     function active(req: FastifyRequest, method: string) {
@@ -315,7 +319,8 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id`, async req => {
         const p = clientAuth(req), c = grants.get(identifier.parse(req.params.id));
-        if (p.registration.id !== c.clientID || p.registration.userID !== c.userID || (isServiceAuthorization(req.headers.authorization) && p.grantID !== c.id)) throw new ApiError('NOT_FOUND', 404);
+        if (p.registration.id !== c.clientID || p.registration.userID !== c.userID || (isServiceAuthorization(req.headers.authorization) && p.grantID !== c.id)
+            || (c.dotBinding && !isServiceAuthorization(req.headers.authorization))) throw new ApiError('NOT_FOUND', 404);
         return ok(grants.view(c));
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/consent`, async req => {
@@ -377,6 +382,7 @@ export function createGateway(options: GatewayOptions) {
     });
     app.delete<{ Params: { id: string } }>(`${base}/connections/:id/record`, async req => {
         const id = identifier.parse(req.params.id), userID = await owner(req);
+        if (grants.owner(id, userID).dotBinding) throw new ApiError('DOT_PROJECT_MANAGED', 409);
         grants.revoke(id, userID);
         revokeJobs(id);
         ServiceTokens.delete(store, id);
@@ -402,6 +408,39 @@ export function createGateway(options: GatewayOptions) {
         if (!directoryScopeWorkers.has(id)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
         return worker;
     }
+    function requireDotProjects() {
+        if (!serviceConfig || !options.serviceTokenMcp) throw new ApiError('DOT_PROJECT_SERVICE_UNAVAILABLE', 503);
+    }
+    app.get(`${base}/dot-projects/options`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        return ok(dotProjects.options(userID, workerOnline));
+    });
+    app.post(`${base}/dot-projects/resolve`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        limit(`directory-select:${userID}`, 30);
+        const input = resolveDirectoriesSchema.parse(req.body);
+        const projects = await directories.resolve(directoryWorker(input.workerID, userID), userID, input);
+        return ok({ projects });
+    });
+    app.post(`${base}/dot-projects/bind`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        limit(`dot-project-bind:${userID}`, 120);
+        const input = bindDotProjectSchema.parse(req.body);
+        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
+        return ok(await dotProjects.bind(userID, input));
+    });
+    app.post(`${base}/dot-projects/revoke`, async req => {
+        const userID = await owner(req);
+        limit(`dot-project-revoke:${userID}`, 120);
+        const input = revokeDotProjectSchema.parse(req.body);
+        dotAudits.set(req, input);
+        const result = dotProjects.revoke(userID, input);
+        revokeJobs(input.grantID);
+        return ok(result);
+    });
     app.post(`${base}/service-connections/resolve-directories`, async req => {
         const userID = await owner(req);
         if (!serviceConfig) throw new ApiError('SERVICE_TOKENS_DISABLED', 404);
@@ -565,7 +604,7 @@ export function createGateway(options: GatewayOptions) {
         if (!body || Object.keys(body).some(k => k !== 'grantID')) throw new ApiError('INVALID_REQUEST');
         const c = grants.active(identifier.parse(body.grantID));
         if (c.workerID !== p.registration.id || c.userID !== p.registration.userID) throw new ApiError('SCOPE_DENIED', 403);
-        return ok(c);
+        return ok(withoutCredential(c));
     });
     app.post(`${base}/worker/check`, async req => {
         const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID, job = jobs.get(id);
@@ -573,7 +612,7 @@ export function createGateway(options: GatewayOptions) {
         const c = grants.active(job.grantID);
         if (c.userID !== p.registration.userID || c.workerID !== p.registration.id) throw new ApiError('SCOPE_DENIED', 403);
         if (job.command.method !== 'sessions.send') job.acked = true;
-        return ok(c);
+        return ok(withoutCredential(c));
     });
     app.post(`${base}/worker/result`, { bodyLimit: 32 * 1024 * 1024 }, async req => {
         const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);

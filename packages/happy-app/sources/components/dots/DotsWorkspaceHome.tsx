@@ -17,10 +17,11 @@ import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent } from '@/sync/testloopDots';
+import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -31,8 +32,8 @@ function DotsErrorBanner({ message, children }: { message: string; children?: Re
     </View>;
 }
 
-function DotRow({ dot, onOpen, onEdit, disabled }: {
-    dot: TestloopDot; onOpen: () => void; onEdit: () => void; disabled: boolean;
+function DotRow({ dot, projects, onOpen, onEdit, disabled }: {
+    dot: TestloopDot; projects?: DotMachineProject[]; onOpen: () => void; onEdit: () => void; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
     const session = useSession(dot.sessionId);
@@ -44,6 +45,9 @@ function DotRow({ dot, onOpen, onEdit, disabled }: {
             <DotAvatar name={dot.name} />
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
+                {projects && <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                    {projects.length ? projects.map(project => project.machineID + ' / ' + project.projectID).join('、') : '仅聊天'}
+                </Text>}
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
         </Pressable>
@@ -133,6 +137,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const managementRequest = typeof manageDot === 'string' ? manageDot : undefined;
     const openedManagement = React.useRef<string | null>(null);
     const snapshot = data.projection?.snapshot;
+    const supportsProjectSelection = snapshot?.projectSelectionEditor === 1;
+    const projects = useDotProjectEditor(Boolean(active && data.ready && supportsProjectSelection && (creating || editing)),
+        editing?.id, data.loadProjectOptions, data.resolveProject);
     React.useEffect(() => {
         if (!managementRequest) { openedManagement.current = null; return; }
         if (!active || !data.ready || !snapshot?.ok || snapshot.workspaceId !== workspaceId) return;
@@ -170,11 +177,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     name: editName.trim(), instruction: editInstruction.trim(),
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
                     ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
+                    ...(projects.selection ? { projectSelection: projects.selection } : {}),
                     ...(launchChanged ? { dispatchDefaults: dispatch, ...(dispatch ? { dispatchTarget: dispatchOptions.target } : {}) } : {}) });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
                     ...(supportsWorkerInstruction && workerInstruction.trim() ? { workerInstruction } : {}),
+                    ...(supportsProjectSelection ? { projectSelection: projects.selection ?? { projects: [] } } : {}),
                     settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } });
             }
         } finally { formSubmitting.current.delete(target); }
@@ -197,7 +206,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             setDeleteConfirming(false);
         }
     };
-    const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged;
+    const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged && !projects.changed;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
     const archiveError = data.archiveError;
@@ -222,9 +231,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const effortChoices = (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: level }));
     const modelLabel = selectedModel?.value ?? model;
     const effortLabel = effort || '无可选推理强度';
-    const createNotice = isDotSetupWeb()
-        ? '新 Dot 会自动使用首次配置时授权的项目。'
-        : '创建不消耗模型额度。新 Dot 默认未授权项目，创建后请在「连接与授权」中选择可执行项目。';
+    const legacyCreateNotice = isDotSetupWeb()
+        ? '当前宿主会使用首次配置时授权的项目。升级宿主后可在此选择执行项目或仅聊天。'
+        : '当前宿主尚未支持在此选择执行项目。新建 Dot 后可以聊天。';
     const selectAgent = (nextAgent: DotConversationAgent) => {
         setAgent(nextAgent);
         const options = agentOptionsFor(nextAgent);
@@ -253,7 +262,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         setWorkerInstruction('');
         setCreating(true);
     };
-    const canSubmit = data.ready && !formPending && !workerInstructionTooLong && (editing
+    const canSubmit = active && data.ready && !formPending && !workerInstructionTooLong && !projects.unfinished && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
         : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
     const attention = snapshot?.workbench?.dots.flatMap(dot => dot.tasks
@@ -306,7 +315,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             <View style={{ flexDirection: compact ? 'column' : 'row', gap: 30, alignItems: 'flex-start' }}>
                 <View style={{ flex: 1, width: '100%', minWidth: 0, gap: 8 }}><Text style={s.heading}>助理目录{snapshot ? ` · ${snapshot.dots.length}` : ''}</Text>
                     {!snapshot ? <Text style={s.muted}>正在读取 Dots 列表…</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
-                        : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} disabled={opening !== null} onOpen={() => void openDot(dot)}
+                        : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} projects={snapshot.projectBindings?.[dot.id]}
+                            disabled={opening !== null} onOpen={() => void openDot(dot)}
                             onEdit={() => openEdit(dot)} />)}
                 </View>
                 <View style={[s.attention, { width: compact ? '100%' : 280 }]}><Text style={s.heading}>需要你处理</Text>
@@ -348,6 +358,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
                     {!modelOptions.length && <Text style={s.muted}>宿主尚未提供模型目录，请等待宿主启动后刷新。不会静默回退模型或强度。</Text>}
                     </>}
+                    {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing}
+                        saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
+                        disabled={!active || !data.ready || Boolean(formPending)} />}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
                      <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
@@ -362,9 +375,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                             style={[s.input, { minHeight: 96, textAlignVertical: 'top' }]} />
                         <Text style={s.muted}>仅作执行指导在首次派发时附入接单正文；不改变原生配置、权限、项目或机器边界。编辑已有 Dot 时留空保存可清空补充。</Text>
                     </>}
-                    <Text style={s.muted}>{editing
-                        ? '保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。'
-                        : createNotice}</Text>
+                    {editing ? <Text style={s.muted}>保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。</Text>
+                        : !supportsProjectSelection && <Text style={s.muted}>{legacyCreateNotice}</Text>}
                     {editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
                         disabled={!data.ready || Boolean(formPending) || deleteConfirming} />}
                     {editing && <View style={{ gap: 10, paddingTop: 16, borderTopWidth: 1, borderTopColor: theme.colors.divider }}>

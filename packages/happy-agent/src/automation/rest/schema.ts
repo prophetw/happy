@@ -77,6 +77,9 @@ export type WorkerRegistration = Registration & {
     projectConcurrencyOverrides?: Record<string, number>;
 };
 export type Connection = Omit<Scope, 'projectID'> & {
+    /** A managed service grant belongs to exactly one workspace and Dot. */
+    dotBinding?: { workspaceId: string; dotId: string };
+    dotCredentialDigest?: string;
     /** Explicit owner edit of an approved service grant. Never accepted from a pairing request. */
     codebuddyLaunch?: CodeBuddyLaunchApproval;
     projectID?: string; projectDirectory?: string;
