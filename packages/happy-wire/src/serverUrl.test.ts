@@ -10,6 +10,8 @@ describe('server URLs', () => {
 
     it.each([
         [' https://example.com:8193/relay/// ', 'https://example.com:8193/relay', '/relay/v1/updates'],
+        ['https://szsp.suitbim.com.cn:7100/home-relay/', 'https://szsp.suitbim.com.cn:7100/home-relay', '/home-relay/v1/updates'],
+        ['https://szsp.suitbim.com.cn:7100/home-relay', 'https://szsp.suitbim.com.cn:7100/home-relay', '/home-relay/v1/updates'],
         ['http://127.0.0.1:8193/', 'http://127.0.0.1:8193', '/v1/updates'],
         ['https://example.com/team/relay/', 'https://example.com/team/relay', '/team/relay/v1/updates'],
         ['http://[::1]:8193/relay/', 'http://[::1]:8193/relay', '/relay/v1/updates'],

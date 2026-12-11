@@ -9,13 +9,71 @@ const LOG_SERVER_KEY = 'log-server-url';
 const USE_CUSTOM_SERVER_FOR_VOICE_KEY = 'use-custom-server-for-voice';
 const DEFAULT_SERVER_URL = 'https://api.cluster-fluster.com';
 
+export interface HappyInjectedConfig {
+    serverUrl?: string;
+    publicRelayUrl?: string;
+    mobileDownloads?: {
+        androidStoreUrl?: string;
+        androidApkUrl?: string;
+        iosStoreUrl?: string;
+        iosTestFlightUrl?: string;
+    };
+}
+
+export function getInjectedHappyConfig(): HappyInjectedConfig | undefined {
+    const cfg = (globalThis as { __HAPPY_CONFIG__?: unknown }).__HAPPY_CONFIG__;
+    return cfg && typeof cfg === 'object' ? (cfg as HappyInjectedConfig) : undefined;
+}
+
+export function isLoopbackServerUrl(url: string): boolean {
+    try {
+        const host = new URL(url.trim()).hostname.toLowerCase();
+        return (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host === '::1' ||
+            host === '[::1]' ||
+            host === '0.0.0.0' ||
+            /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+            host.endsWith('.localhost')
+        );
+    } catch {
+        return false;
+    }
+}
+
 export function isDotSetupWeb(): boolean {
     return process.env.EXPO_PUBLIC_DOT_SETUP === '1' && typeof window !== 'undefined';
 }
 
 export function getDefaultServerUrl(): string {
     if (isDotSetupWeb()) return `${window.location.origin}/home-relay`;
-    return normalizeServerUrl((globalThis as any).__HAPPY_CONFIG__?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL || DEFAULT_SERVER_URL);
+    return normalizeServerUrl(getInjectedHappyConfig()?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL || DEFAULT_SERVER_URL);
+}
+
+/**
+ * Returns a mobile-reachable Relay URL (never loopback).
+ * Local Windows web launchers proxy via 127.0.0.1 for the desktop browser while
+ * injecting the external Relay URL in `publicRelayUrl` so phones can connect.
+ */
+export function getPublicRelayUrl(): string | null {
+    const candidates = [
+        getInjectedHappyConfig()?.publicRelayUrl,
+        getServerUrl(),
+        process.env.EXPO_PUBLIC_HAPPY_PUBLIC_RELAY_URL,
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate !== 'string' || !candidate.trim()) continue;
+        try {
+            const normalized = normalizeServerUrl(candidate);
+            if (!isLoopbackServerUrl(normalized)) {
+                return normalized;
+            }
+        } catch {
+            continue;
+        }
+    }
+    return null;
 }
 
 export function getServerUrl(): string {

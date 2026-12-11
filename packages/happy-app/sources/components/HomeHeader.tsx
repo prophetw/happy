@@ -1,11 +1,12 @@
 import * as React from 'react';
 import { Header } from './navigation/Header';
-import { Platform, Pressable, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter, useSegments } from 'expo-router';
+import { useRouter, useSegments, type Href } from 'expo-router';
 import { getServerInfo } from '@/sync/serverConfig';
 import { Image } from 'expo-image';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { Typography } from '@/constants/Typography';
 import { t } from '@/text';
 import { ShortcutHintBadge, useShortcutHints } from './ShortcutHints';
 import { HomeHeaderTitle } from './HomeHeaderTitle';
@@ -109,15 +110,42 @@ function HeaderRightNotAuth() {
     // Same gear the signed-in home uses: this is a settings action, and the
     // server-rack glyph named an object most people have never seen.
     return (
-        <Pressable
-            onPress={() => router.push('/server')}
-            hitSlop={15}
-            accessibilityRole="button"
-            accessibilityLabel={t('server.title')}
-            style={styles.headerButton}
-        >
-            <Ionicons name="settings-outline" size={22} color={theme.colors.header.tint} />
-        </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            {Platform.OS === 'web' && (
+                <Pressable
+                    onPress={() => router.push('/connect-mobile' as Href)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel="连接手机"
+                    testID="home-not-auth-connect-mobile-btn"
+                    style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: theme.colors.divider,
+                        backgroundColor: theme.colors.surface,
+                    }}
+                >
+                    <Ionicons name="phone-portrait-outline" size={16} color={theme.colors.header.tint} />
+                    <Text style={{ fontSize: 13, color: theme.colors.header.tint, ...Typography.default('semiBold') }}>
+                        连接手机
+                    </Text>
+                </Pressable>
+            )}
+            <Pressable
+                onPress={() => router.push('/server')}
+                hitSlop={15}
+                accessibilityRole="button"
+                accessibilityLabel={t('server.title')}
+                style={styles.headerButton}
+            >
+                <Ionicons name="settings-outline" size={22} color={theme.colors.header.tint} />
+            </Pressable>
+        </View>
     );
 }
 

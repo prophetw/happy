@@ -1,7 +1,7 @@
 import * as React from 'react';
-import { Text, View, Pressable } from 'react-native';
+import { Platform, Text, View, Pressable } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useRouter, type Href } from 'expo-router';
 import { useHeaderHeight } from '@/utils/responsive';
 import { VoiceAssistantStatusBar } from './VoiceAssistantStatusBar';
 import { useRealtimeStatus, useSettingMutable } from '@/sync/storage';
@@ -160,6 +160,18 @@ export const SidebarView = React.memo(() => {
                 <Ionicons name="grid-outline" size={18} color={stylesheet.settingsText.color} />
                 <Text style={styles.settingsText}>Dots 工作台</Text>
             </Pressable>
+            {Platform.OS === 'web' && (
+                <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="连接手机"
+                    testID="sidebar-connect-mobile-entry"
+                    onPress={() => router.push('/connect-mobile' as Href)}
+                    style={styles.settingsRow}
+                >
+                    <Ionicons name="phone-portrait-outline" size={18} color={stylesheet.settingsText.color} />
+                    <Text style={styles.settingsText}>连接手机</Text>
+                </Pressable>
+            )}
             <Pressable
                 onPress={() => router.push('/settings')}
                 style={[

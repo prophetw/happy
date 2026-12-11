@@ -8,11 +8,12 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
     delete(key: string) { values.delete(key); }
 } }));
 
-import { getDefaultServerUrl, getServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
+import { getDefaultServerUrl, getPublicRelayUrl, getServerUrl, isLoopbackServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
 
 beforeEach(() => {
     values.clear();
     vi.stubEnv('EXPO_PUBLIC_HAPPY_SERVER_URL', '');
+    vi.stubEnv('EXPO_PUBLIC_HAPPY_PUBLIC_RELAY_URL', '');
     vi.stubEnv('EXPO_PUBLIC_DOT_SETUP', '');
     vi.stubGlobal('__HAPPY_CONFIG__', undefined);
 });
@@ -64,5 +65,23 @@ describe('custom server configuration', () => {
             .toBe('https://example.com:8193/relay/files/avatar');
         const external = 'https://storage.example/blob?signature=x';
         expect(rewriteLoopbackHost(external)).toBe(external);
+    });
+
+    it('resolves non-loopback publicRelayUrl for mobile clients even when desktop Web uses local loopback proxy', () => {
+        vi.stubGlobal('__HAPPY_CONFIG__', {
+            serverUrl: 'http://127.0.0.1:18765/home-relay',
+            publicRelayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay/',
+        });
+        expect(getServerUrl()).toBe('http://127.0.0.1:18765/home-relay');
+        expect(isLoopbackServerUrl(getServerUrl())).toBe(true);
+        expect(getPublicRelayUrl()).toBe('https://szsp.suitbim.com.cn:7100/home-relay');
+    });
+
+    it('never returns a loopback address from getPublicRelayUrl', () => {
+        vi.stubGlobal('__HAPPY_CONFIG__', {
+            serverUrl: 'http://127.0.0.1:18765/home-relay',
+            publicRelayUrl: 'http://localhost:18765/home-relay',
+        });
+        expect(getPublicRelayUrl()).toBeNull();
     });
 });

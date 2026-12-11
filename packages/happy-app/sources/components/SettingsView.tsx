@@ -235,6 +235,14 @@ export const SettingsView = React.memo(function SettingsView({
                     icon={<Ionicons name="server-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/server')}
                 />
+                {Platform.OS === 'web' && (
+                    <Item
+                        title="连接手机"
+                        subtitle="安装 Android / iOS 端并扫码连接同一 Happy 服务与账号"
+                        icon={<Ionicons name="phone-portrait-outline" size={29} color="#34C759" />}
+                        onPress={() => router.push('/connect-mobile' as Href)}
+                    />
+                )}
                 <Item
                     title={t('workspaces.title')}
                     icon={<Ionicons name="git-branch-outline" size={29} color="#007AFF" />}

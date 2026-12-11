@@ -110,6 +110,15 @@ export default function RootLayout() {
                 }}
             />
             <Stack.Screen
+                name="connect-mobile"
+                options={{
+                    headerShown: true,
+                    headerTitle: '连接手机',
+                    headerTitleAlign: 'center',
+                    headerBackTitle: t('common.back'),
+                }}
+            />
+            <Stack.Screen
                 name="session/[id]/message/[messageId]"
                 options={{
                     headerShown: true,
