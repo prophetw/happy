@@ -13,9 +13,8 @@ export function useDotDispatchOptions(dotId: string | undefined, read: ReadDotDi
     const [selected, setSelected] = React.useState<{ scope: object; target: DotDispatchTarget }>();
     const targets = directory?.request === directoryRequest ? directory.value : undefined;
     const preferred = selected?.scope === scope ? selected.target : undefined;
-    const connection = preferred
-        ? targets?.find(item => item.connectionID === preferred.connectionID && item.machineID === preferred.machineID)
-        : targets?.length === 1 ? targets[0] : undefined;
+    const connection = targets?.length === 1 ? targets[0]
+        : targets?.find(item => item.connectionID === preferred?.connectionID && item.machineID === preferred.machineID);
 
     React.useEffect(() => {
         if (!dotId) return;

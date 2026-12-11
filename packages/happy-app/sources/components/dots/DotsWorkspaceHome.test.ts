@@ -35,6 +35,7 @@ vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/sync/storage', () => ({
     useMachine: () => null,
+    useAllMachines: () => [{ id: 'machine-a', metadata: { displayName: '开发机' } }],
     storage: { getState: () => ({ sessions: {} }) },
     useSession: () => ({ presence: 'online', thinking: false }),
 }));
@@ -389,6 +390,8 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
     })); });
     await press(button(renderer, '管理 写作助理'));
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('dispatch-model');
+    expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '选项来源')).toBe(false);
+    expect(texts(renderer)).toContain('开发机');
     await pick(renderer, '派活推理强度', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -408,6 +411,53 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchDefaults: null });
+    await act(async () => renderer.unmount());
+});
+
+it('switches independent option sources and refreshes to one or zero sources without losing saved defaults', async () => {
+    const configuredDot = { ...dot, dispatchDefaults: { agent: 'codex', model: 'saved-model' } };
+    const targets = [
+        { connectionID: 'local-managed', machineID: 'machine-a', name: '项目授权' },
+        { connectionID: 'local-external', machineID: 'machine-a', name: '外部连接' },
+        { connectionID: 'remote', machineID: 'machine-b', name: '远程连接' },
+    ];
+    let directory = targets;
+    mocks.loadDispatchOptions.mockImplementation(async (_dotId, selection) => selection
+        ? { catalog: { defaultAgent: 'codex', agents: [{ agent: 'codex',
+            models: [selection.connectionID === 'local-external' ? 'saved-model' : 'other-model'],
+            efforts: [], defaultEffort: '' }] } }
+        : { targets: directory });
+    mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', revision: 1, ok: true, dots: [configuredDot] },
+        receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, {
+        session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+    })); });
+    await press(button(renderer, '管理 写作助理'));
+    const sourcePicker = () => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '选项来源');
+    expect(sourcePicker()!.props.sections[0].options.map((choice: any) => choice.label)).toEqual([
+        '选择机器或连接', '开发机 · 项目授权', '开发机 · 外部连接', '机器 machine-b · 远程连接',
+    ]);
+    await pick(renderer, '选项来源', 'local-external');
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
+    await pick(renderer, '选项来源', 'remote');
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('已失效 · saved-model');
+    const refresh = async () => {
+        const control = renderer.root.findAllByType('Pressable').find((node: any) =>
+            node.findAllByType('Text').some((child: any) => child.props.children === '刷新派活选项'))!;
+        await press(control);
+    };
+    directory = [targets[1]];
+    await refresh();
+    expect(sourcePicker()).toBeUndefined();
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
+    directory = [];
+    await refresh();
+    expect(sourcePicker()).toBeUndefined();
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
+    await press(button(renderer, '恢复派活默认值'));
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith(expect.objectContaining({ dispatchDefaults: null }));
     await act(async () => renderer.unmount());
 });
 

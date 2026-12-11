@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useUnistyles } from 'react-native-unistyles';
 import { NativeOptionsPicker, type NativeOptionsPickerOption } from '@/components/NativeOptionsPicker';
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
+import { useAllMachines } from '@/sync/storage';
 import { dispatchModelEfforts, type TestloopDot } from '@/sync/testloopDots';
 import type { useDotDispatchOptions } from './useDotDispatchOptions';
 
@@ -12,6 +13,7 @@ type Choice = NativeOptionsPickerOption;
 type Options = ReturnType<typeof useDotDispatchOptions>;
 const toChoices = (values: string[]): Choice[] => [...new Set(values)].map(key => ({ key, label: key }));
 const systemDefault = (value?: string) => value ? `系统默认 · ${value}` : '系统默认';
+const shortId = (id: string) => id.length > 12 ? id.slice(0, 12) : id;
 
 function optionState(value: string | undefined, options: Choice[], fallback: string, verified: boolean) {
     if (value === undefined) return { label: fallback, invalid: false };
@@ -40,13 +42,36 @@ export function DotChoicePicker({ title, value, label, choices, disabled, invali
     </NativeOptionsPicker>;
 }
 
-export function DotDispatchDefaultsFields({ value, onChange, options, disabled }: {
+export function DotDispatchDefaultsFields({ value, onChange, options, disabled, projectMachines, projectsChanged, discardChange }: {
     value: DispatchDefaults | null; onChange: (value: DispatchDefaults | null) => void; options: Options; disabled: boolean;
+    projectMachines?: readonly { machineID: string; name: string }[]; projectsChanged: boolean; discardChange?: () => void;
 }) {
     const { theme } = useUnistyles();
     const [modelOpen, setModelOpen] = React.useState(false);
     const [search, setSearch] = React.useState('');
-    const { catalog, targets, connection, loading, failed, selectTarget, retry } = options;
+    const { targets, connection, loading, failed, selectTarget, retry } = options;
+    const catalog = projectsChanged ? undefined : options.catalog;
+    const machines = useAllMachines({ includeOffline: true });
+    const machineNames = new Map(projectMachines?.map(machine => [machine.machineID, machine.name]));
+    for (const machine of machines) {
+        const name = machine.metadata?.displayName || machine.metadata?.host;
+        if (name) machineNames.set(machine.id, name);
+    }
+    const directory = targets ?? [];
+    const sources = directory.map(item => {
+        const name = machineNames.get(item.machineID);
+        const machine = name || `机器 ${shortId(item.machineID)}`;
+        const shared = directory.some(other => other.machineID === item.machineID && other.connectionID !== item.connectionID);
+        return { ...item, label: shared || !name ? `${machine} · ${item.name}` : machine };
+    });
+    const choices = sources.map(item => {
+        const duplicates = sources.filter(other => other.label === item.label);
+        const id = shortId(item.connectionID);
+        const suffix = duplicates.some(other => other.connectionID !== item.connectionID && shortId(other.connectionID) === id)
+            ? item.connectionID : id;
+        return { key: item.connectionID, label: duplicates.length > 1 ? `${item.label} · ${suffix}` : item.label };
+    });
+    const sourceLabel = choices.find(choice => choice.key === connection?.connectionID)?.label;
     const agent = catalog?.agents.find(option => option.agent === (value?.agent ?? catalog.defaultAgent));
     const agentChoices = toChoices(catalog?.agents.map(option => option.agent) ?? []);
     const models = toChoices(agent?.models ?? []);
@@ -72,22 +97,30 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
 
     return <View style={{ gap: 10 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.text, fontSize: 18, fontWeight: '600' }}>派活默认值</Text>
-        <Text style={text}>按目标读取选项，默认值用于此 Dot 的新任务。交办消息首行可用 /dispatch 单次覆盖。</Text>
-        <Text style={text}>目标连接与机器</Text>
-        <View style={field}>
-            <DotChoicePicker title="派活目标" value={connection?.connectionID ?? ''}
-                label={connection ? `${connection.name} · ${connection.machineID}` : '选择授权目标'}
-                choices={targets?.map(item => ({ key: item.connectionID, label: `${item.name} · ${item.machineID}` })) ?? []}
-                disabled={disabled || !targets?.length} onSelect={selectTarget} />
-        </View>
-        {loading && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <ActivityIndicator size="small" /><Text accessibilityLiveRegion="polite" style={text}>正在读取派活选项…</Text>
-        </View>}
-        {failed && <Text accessibilityRole="alert" style={text}>无法读取派活选项，已保存的默认值仍可查看或清除。</Text>}
-        {targets?.length === 0 && <Text style={text}>此 Dot 尚无可读取派活选项的目标。绑定并保存执行项目后，可在此设置派活默认值。</Text>}
-        {catalog?.agents.length === 0 && <Text style={text}>此目标没有授权执行器。</Text>}
-        {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
-            <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
+        <Text style={text}>默认值用于此 Dot 的新任务。交办消息首行可用 /dispatch 单次覆盖。</Text>
+        {projectsChanged ? <Text accessibilityRole="alert" style={text}>请先保存执行项目，再打开设置读取最新选项并修改派活默认值。</Text> : <>
+            {choices.length > 1 && <>
+                <Text style={text}>选项来源</Text>
+                <View style={field}>
+                    <DotChoicePicker title="选项来源" value={connection?.connectionID ?? ''}
+                        label={sourceLabel ?? '选择机器或连接'} choices={choices} disabled={disabled} onSelect={selectTarget} />
+                </View>
+                <Text style={text}>选项来源仅用于读取和校验执行器、模型及推理强度。</Text>
+            </>}
+            {choices.length === 1 && <Text style={text}>读取选项 · {sourceLabel}</Text>}
+            {loading && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <ActivityIndicator size="small" /><Text accessibilityLiveRegion="polite" style={text}>正在读取派活选项…</Text>
+            </View>}
+            {failed && <Text accessibilityRole="alert" style={text}>无法读取派活选项，已保存的默认值仍可查看或清除。</Text>}
+            {targets?.length === 0 && <Text style={text}>此 Dot 暂无选项来源。保存执行项目后，可重新读取派活选项。</Text>}
+            {catalog?.agents.length === 0 && <Text style={text}>此来源没有授权执行器。</Text>}
+            {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
+                <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
+            </Pressable>}
+        </>}
+        {discardChange && <Pressable accessibilityRole="button" accessibilityLabel="撤销派活默认值修改" disabled={disabled}
+            onPress={() => { closeModel(); discardChange(); }} style={styles.link}>
+            <Text style={{ color: theme.colors.textLink }}>撤销派活默认值修改</Text>
         </Pressable>}
         <Text style={text}>派发专属工作区时，可在指令首行写 /dispatch workspace=keep 创建并保留，workspace=reclaim 在报告可读后安全回收，或 workspace=deliver 按项目策略交付后回收。</Text>
         <Text style={text}>执行器</Text>
@@ -120,7 +153,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled }
         </View>
         {!value && agentChoices.length > 0 && <Text style={text}>选择执行器后，可单独覆盖模型或推理强度。</Text>}
         {(agentState.invalid || modelState.invalid || effortState.invalid) && <Text accessibilityRole="alert" style={text}>
-            有覆盖值在当前目标或执行器上不可用。请重选或清除后保存派活设置。
+            有覆盖值在当前来源或执行器上不可用。请重选或清除后保存派活设置。
         </Text>}
         {value && <Pressable accessibilityRole="button" accessibilityLabel="恢复派活默认值" disabled={disabled} onPress={reset} style={styles.link}>
             <Text style={{ color: theme.colors.textLink }}>恢复系统默认</Text>

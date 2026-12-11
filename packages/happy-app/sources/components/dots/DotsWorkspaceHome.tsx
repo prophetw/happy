@@ -159,7 +159,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const savedDispatch = editing?.dispatchDefaults;
     const launchChanged = dispatch?.agent !== savedDispatch?.agent || dispatch?.model !== savedDispatch?.model || dispatch?.effort !== savedDispatch?.effort;
     const selectedAgent = dispatchOptions.catalog?.agents.find(option => option.agent === dispatch?.agent);
-    const launchValid = !launchChanged || dispatch === null || Boolean(dispatchOptions.target && selectedAgent
+    const launchValid = !launchChanged || dispatch === null || Boolean(!projects.changed && dispatchOptions.target && selectedAgent
         && (dispatch.model === undefined || selectedAgent.models.includes(dispatch.model))
         && (dispatch.effort === undefined || dispatchModelEfforts(dispatchOptions.catalog, selectedAgent, dispatch.model).values.includes(dispatch.effort)));
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
@@ -366,6 +366,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
+                        projectMachines={projects.draft?.catalog.machines} projectsChanged={projects.changed}
+                        discardChange={projects.changed && launchChanged && dispatch ? () => setDispatch(savedDispatch ?? null) : undefined}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
                      <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
