@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { dotDispatchCatalog, dotDispatchTarget, dotMachineProject, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { dotDispatchCatalog, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
@@ -69,7 +69,7 @@ const projectReadBinding = z.object({
     schemaVersion: z.literal(1), workspaceId: z.string().uuid(), requestId: z.string().uuid(), dotId: z.string().uuid().optional(),
 });
 const directoryPath = z.string().min(1).max(4096);
-const projectOption = dotMachineProject.extend({ directory: directoryPath, selected: z.boolean(), available: z.boolean() });
+const projectOption = dotProjectSummary.extend({ directory: directoryPath, selected: z.boolean(), available: z.boolean() });
 const projectOptions = z.object({
     revision: dotProjectRevision,
     projects: z.array(projectOption).refine(items => new Set(items.map(dotProjectKey)).size === items.length),
@@ -94,7 +94,7 @@ async function requestDotProjects(sessionId: string, workspaceId: string, reques
 export async function readDotProjectOptions(sessionId: string, workspaceId: string, requestId: string, dotId?: string) {
     const reply = await requestDotProjects(sessionId, workspaceId, requestId, dotId, { action: 'project-options' });
     const catalog = projectOptions.safeParse(reply);
-    if (!catalog.success || (!dotId && catalog.data.projects.some(project => project.selected))) {
+    if (!catalog.success || catalog.data.projects.some(project => (!dotId && project.selected) || (project.legacyBinding && !project.selected))) {
         throw new Error('dot_project_response_unconfirmed');
     }
     return catalog.data;
@@ -103,7 +103,7 @@ export async function resolveDotProject(sessionId: string, workspaceId: string, 
     machineID: string, directory: string) {
     const reply = await requestDotProjects(sessionId, workspaceId, requestId, dotId, { action: 'resolve-project', machineID, directory });
     const parsed = z.object({ project: projectOption }).safeParse(reply);
-    if (!parsed.success || parsed.data.project.machineID !== machineID || !parsed.data.project.available || parsed.data.project.selected) {
+    if (!parsed.success || parsed.data.project.machineID !== machineID || !parsed.data.project.available || parsed.data.project.selected || parsed.data.project.legacyBinding) {
         throw new Error('dot_project_response_unconfirmed');
     }
     return parsed.data.project;

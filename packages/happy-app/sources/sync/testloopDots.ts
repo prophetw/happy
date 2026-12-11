@@ -52,13 +52,21 @@ const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: 
 const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
+export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 export const dotMachineProject = z.object({
     machineID: dispatchTargetID,
     projectID: dispatchTargetID,
     directory: z.string().startsWith('/').max(4096).optional(),
+    legacyBinding: dotProjectRevision.optional(),
 }).strict();
-export type DotMachineProject = z.infer<typeof dotMachineProject>;
-export const dotProjectKey = (project: DotMachineProject) => JSON.stringify([project.machineID, project.projectID]);
+export const dotProjectSummary = dotMachineProject.extend({ sourceLabel: z.string().max(200).optional() });
+export type DotMachineProject = z.infer<typeof dotProjectSummary>;
+export const dotProjectKey = (project: DotMachineProject) => JSON.stringify([project.machineID, project.projectID, project.legacyBinding ?? null]);
+export function formatDotProjectSummary(project: DotMachineProject) {
+    const name = project.directory?.split('/').filter(Boolean).at(-1) ?? project.projectID;
+    const machine = /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(project.machineID) ? project.machineID.slice(0, 8) : project.machineID;
+    return [name, machine, project.sourceLabel].filter(Boolean).join(' · ');
+}
 const projectErrors: Record<string, string> = {
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
     dot_project_scope_denied: '当前账号没有该项目的管理权限，或目录超出机器允许的范围。请重新选择。',
@@ -70,10 +78,10 @@ const projectErrors: Record<string, string> = {
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
 
-export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const dotProjectSelection = z.object({
     revision: dotProjectRevision,
-    projects: z.array(dotMachineProject).max(16)
+    projects: z.array(dotMachineProject).max(64)
+        .refine(projects => projects.filter(project => !project.legacyBinding).length <= 16)
         .refine(projects => new Set(projects.map(dotProjectKey)).size === projects.length),
 }).strict();
 export type DotProjectSelection = z.infer<typeof dotProjectSelection>;
@@ -206,7 +214,7 @@ export const TestloopDotsSnapshotSchema = z.object({
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
-    projectBindings: z.record(uuid, z.array(dotMachineProject)).optional(),
+    projectBindings: z.record(uuid, z.array(dotProjectSummary)).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
         workerInstruction: z.string().max(2000).optional(), workerInstructionVersion: z.number().int().positive().optional(),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),

@@ -2,7 +2,7 @@ import * as React from 'react';
 import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { DirectoryPicker } from '@/components/DirectoryPicker';
-import { dotProjectError, dotProjectKey, type DotMachineProject, type DotProjectSelection } from '@/sync/testloopDots';
+import { dotProjectError, dotProjectKey, formatDotProjectSummary, type DotMachineProject, type DotProjectSelection } from '@/sync/testloopDots';
 import type { DotProjectOptions, DotProjectOption, ReadDotProjectOptions, ResolveDotProject } from '@/sync/dotsWorkspaceRead';
 
 type Draft = {
@@ -38,18 +38,24 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
     const error = failure?.scope === scope ? failure.text : undefined;
     const projects = draft ? [...draft.catalog.projects, ...draft.additional] : [];
     const selected = projects.filter(project => draft?.selected.has(dotProjectKey(project)));
+    const ownerSelected = selected.filter(project => !project.legacyBinding).length;
     const changed = Boolean(draft && projects.some(project => draft.selected.has(dotProjectKey(project)) !== project.selected));
     const selection: DotProjectSelection | undefined = draft && changed ? {
         revision: draft.catalog.revision,
-        projects: selected.map(({ machineID, projectID, directory }) => draft.additional.some(p => p.machineID === machineID && p.projectID === projectID)
-            ? { machineID, projectID, directory } : { machineID, projectID }),
+        projects: selected.map(project => ({
+            machineID: project.machineID, projectID: project.projectID,
+            ...(project.legacyBinding ? { legacyBinding: project.legacyBinding } : {}),
+            ...(draft.additional.includes(project) ? { directory: project.directory } : {}),
+        })),
     } : undefined;
 
+    const canSelect = (project: DotProjectOption) => (project.selected || project.available && !project.legacyBinding)
+        && (Boolean(project.legacyBinding) || ownerSelected < 16) && selected.length < 64;
     const toggle = (project: DotProjectOption) => setDraft(previous => {
         if (!previous || previous.scope !== scope) return previous;
         const key = dotProjectKey(project), next = new Set(previous.selected);
         if (next.has(key)) next.delete(key);
-        else if (project.available && next.size < 16) next.add(key);
+        else if (canSelect(project)) next.add(key);
         return { ...previous, selected: next };
     });
     const editPath = (machineID: string, path: string) => {
@@ -74,8 +80,8 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
             if (known && (!known.available || known.directory !== project.directory)) {
                 setFailure({ scope, text: '机器上的项目已变化，请刷新项目后重新核实。' }); return;
             }
-            if (!draft.selected.has(key) && draft.selected.size >= 16) {
-                setFailure({ scope, text: '已选 16 个项目。请先移除一个项目再添加目录。' }); return;
+            if (!draft.selected.has(key) && (ownerSelected >= 16 || selected.length >= 64)) {
+                setFailure({ scope, text: '项目选择已达上限。请先移除一个项目再添加目录。' }); return;
             }
             setDraft(previous => previous?.scope === scope ? { ...previous,
                 additional: known ? previous.additional : [...previous.additional, project],
@@ -88,7 +94,7 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
             if (inFlight.current === request) { inFlight.current = null; setChecking(undefined); }
         }
     };
-    return { draft, projects, selected, selection, changed, error, toggle, reload, input, editPath, verify,
+    return { draft, projects, selected, ownerSelected, selection, changed, error, canSelect, toggle, reload, input, editPath, verify,
         checking: checking === scope, unfinished: checking === scope || Boolean(input?.path.trim()),
         discardPath: () => { setDirectory(undefined); setFailure(undefined); },
     };
@@ -115,12 +121,12 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
     }
     return <View style={{ gap: 8 }}>
         <Text accessibilityRole="header" style={{ ...text, fontSize: 18, fontWeight: '600' }}>执行项目</Text>
-        {draft ? <Text style={muted}>{selected.length ? `已选 ${selected.length} 个项目。保存后，此 Dot 可向所选项目派发任务。`
+        {draft ? <Text style={muted}>{selected.length ? `已选 ${selected.length} 项，其中 ${selected.filter(project => project.available).length} 项可派发任务。`
             : '仅聊天。选择项目后，此 Dot 可向对应机器派发任务。'}</Text>
             : error ? <Text style={muted}>{editing ? '项目绑定尚未读取，仍可保存其他设置。' : '可以先创建仅聊天的 Dot。'}</Text>
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length
-            ? saved.map(project => project.machineID + ' / ' + project.projectID).join('、') : '仅聊天'}</Text>}
+            ? saved.map(formatDotProjectSummary).join('、') : '仅聊天'}</Text>}
         {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目可以取消后保存。若授权已过期，移除后可重新选择可用项目并保存。旧 REST 授权可在宿主用 mcp-import-legacy 迁移后刷新。</Text>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
         {Array.from(machines.values()).map(machine => {
@@ -132,14 +138,15 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
                 {machine.name && machine.name !== machine.machineID && <Text style={muted}>{machine.machineID}</Text>}
                 {machineProjects.map(project => {
                     const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
-                    const inactive = locked || (!checked && (!project.available || selected.length >= 16));
-                    const label = `${project.projectID} · ${project.directory}`;
+                    const inactive = locked || (!checked && !editor.canSelect(project));
+                    const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
                     return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
                         accessibilityLabel={`${machine.name} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
                         onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
                         <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
                         <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
-                            <Text numberOfLines={2} style={muted}>{project.directory}{!project.available ? ' · 当前不可用' : ''}</Text></View>
+                            <Text numberOfLines={2} style={muted}>{project.directory}</Text>
+                            {(project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
                     </Pressable>;
                 })}
                 {machine.directoryRoots.length > 0 && (!editingDirectory

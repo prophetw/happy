@@ -70,7 +70,11 @@ it('validates a project catalog against the workspace, Dot and request, and reje
     const read = () => readDotProjectOptions('workspace-session', workspaceId, requestId, dotId);
     mocks.rpc.mockResolvedValue(reply);
     await expect(read()).resolves.toEqual(catalog);
-    for (const patch of [{ requestId: workspaceId }, { dotId: undefined }, { workspaceId: dotId }, { projects: [project, project] }]) {
+    const legacy = { ...project, legacyBinding: 'sha256:' + 'c'.repeat(64), sourceLabel: '旧 REST 绑定' };
+    mocks.rpc.mockResolvedValue({ ...reply, projects: [project, legacy] });
+    await expect(read()).resolves.toMatchObject({ projects: [project, legacy] });
+    for (const patch of [{ requestId: workspaceId }, { dotId: undefined }, { workspaceId: dotId }, { projects: [project, project] },
+        { projects: [{ ...legacy, selected: false }] }]) {
         mocks.rpc.mockResolvedValue({ ...reply, ...patch });
         await expect(read()).rejects.toThrow('dot_project_response_unconfirmed');
     }

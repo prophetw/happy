@@ -600,3 +600,29 @@ it('preserves the edit selection across read failure and scopes a retried remova
     expect(mocks.submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ dotId: dot.id, projectSelection: { revision, projects: [] } }));
     await act(async () => renderer.unmount());
 });
+
+it('can bind an owner project without changing a legacy entry with the same machine and project ID', async () => {
+    const revision = 'sha256:' + 'b'.repeat(64), legacyBinding = 'sha256:' + 'c'.repeat(64);
+    const identity = { machineID: 'm', projectID: 'p' };
+    const read = vi.fn().mockResolvedValue({ revision, machines: [], projects: [
+        { ...identity, directory: '/projects/p', available: true, selected: false },
+        { ...identity, directory: '/older/p', available: false, selected: true, sourceLabel: '旧 REST 绑定', legacyBinding },
+    ] });
+    mocks.data = { loadProjectOptions: read, resolveProject: vi.fn(), projection: { receipts: {}, snapshot: {
+        ok: true, schemaVersion: 1, workspaceId: 'workspace-id', dots: [dot], revision: 1, projectSelectionEditor: 1 } } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, {
+        session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+    })); });
+    await press(button(renderer, '管理 写作助理'));
+    const boxes = renderer.root.findAllByType('Pressable').filter((node: any) => node.props.accessibilityRole === 'checkbox');
+    expect(boxes.map((box: any) => box.props.accessibilityState.checked)).toEqual([false, true]);
+    expect(boxes[1].props.accessibilityLabel).toContain('旧 REST 绑定');
+    await press(boxes[0]);
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [identity, { ...identity, legacyBinding }] });
+    await press(boxes[1]);
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [identity] });
+    await act(async () => renderer.unmount());
+});

@@ -21,7 +21,7 @@ import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { dispatchModelEfforts, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
+import { dispatchModelEfforts, formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -46,7 +46,7 @@ function DotRow({ dot, projects, onOpen, onEdit, disabled }: {
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
                 {projects && <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                    {projects.length ? projects.map(project => project.machineID + ' / ' + project.projectID).join('、') : '仅聊天'}
+                    {projects.length ? projects.map(formatDotProjectSummary).join('、') : '仅聊天'}
                 </Text>}
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
