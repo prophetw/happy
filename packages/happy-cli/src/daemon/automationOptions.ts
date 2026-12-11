@@ -2,6 +2,7 @@ import type { MachineMetadata } from '@/api/types';
 import { taskOptionsSchema, type CodeBuddyOptionsDetails } from 'happy-agent/automation';
 import { AGY_EFFORTS } from '../agyStream/constants';
 import { agyDispatchModelEfforts, DOT_CODEX_DEFAULT_MODEL } from '@slopus/happy-wire';
+import type { ProviderCatalogOverrides } from './providerRuntimeEnv';
 
 /**
  * Launch option catalog for delegated (automation REST) sessions.
@@ -66,30 +67,47 @@ const CLAUDE_PERMISSION_MODES: AutomationOption[] = [
 const CODEX_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh', CODEX_AUTOMATION_DEFAULTS.effort];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-export function buildAutomationCatalog(metadata: MachineMetadata | null | undefined, codexDefaultModel?: string): AutomationAgentCatalog[] {
+export function buildAutomationCatalog(
+    metadata: MachineMetadata | null | undefined,
+    codexDefaultModel?: string,
+    providerOverrides?: ProviderCatalogOverrides,
+): AutomationAgentCatalog[] {
+    const effectiveCodexDefault = providerOverrides?.codex?.defaultModel ?? codexDefaultModel;
     const codexModels: AutomationOption[] = (metadata?.codexModels?.options ?? [])
         .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
     // Keep the current and previous automation defaults available during catalog refresh.
     if (!codexModels.some(m => m.key === 'gpt-6.1-sol')) codexModels.unshift({ key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' });
     if (!codexModels.some(m => m.key === CODEX_AUTOMATION_DEFAULTS.model))
         codexModels.unshift({ key: CODEX_AUTOMATION_DEFAULTS.model, name: 'GPT-6.2 Sol' });
-    if (codexDefaultModel && !codexModels.some(m => m.key === codexDefaultModel))
-        codexModels.unshift({ key: codexDefaultModel, name: codexDefaultModel });
+    for (const modelKey of [...(providerOverrides?.codex?.models ?? [])].reverse()) {
+        if (!codexModels.some(m => m.key === modelKey)) {
+            codexModels.unshift({ key: modelKey, name: modelKey, description: 'Configured provider model' });
+        }
+    }
+    if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
+        codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
     const codexEfforts = new Set<string>(CODEX_EFFORTS_FALLBACK);
     for (const m of metadata?.codexModels?.options ?? []) for (const level of m.thinkingLevels) codexEfforts.add(level);
     const claudeModels: AutomationOption[] = [
-        { key: 'default', name: metadata?.claudeModels?.currentCode ?? 'Default model', description: 'Claude Code default' },
+        { key: 'default', name: providerOverrides?.claude?.defaultModel ?? metadata?.claudeModels?.currentCode ?? 'Default model', description: 'Claude Code default' },
         ...(metadata?.claudeModels?.options ?? []).filter(m => m.code !== 'default')
             .map(m => ({ key: m.code, name: m.value, description: m.description ?? null })),
     ];
+    for (const modelKey of [...(providerOverrides?.claude?.models ?? [])].reverse()) {
+        if (modelKey !== 'default' && !claudeModels.some(m => m.key === modelKey)) {
+            claudeModels.splice(1, 0, { key: modelKey, name: modelKey, description: 'Configured provider model' });
+        }
+    }
+    const effectiveClaudeDefault = providerOverrides?.claude?.defaultModel ?? CLAUDE_AUTOMATION_DEFAULTS.model;
+    const effectiveClaudeCurrent = providerOverrides?.claude?.defaultModel ?? metadata?.claudeModels?.currentCode;
     const agents: AutomationAgentCatalog[] = [
         { agent: 'codex', models: codexModels, permissionModes: CODEX_PERMISSION_MODES, efforts: [...codexEfforts],
             modelEfforts: Object.fromEntries((metadata?.codexModels?.options ?? []).map(model => [model.code, model.thinkingLevels])),
-            defaultModel: codexDefaultModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
-            defaultEffort: codexDefaultModel ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
+            defaultModel: effectiveCodexDefault ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
+            defaultEffort: effectiveCodexDefault ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
-            ...(metadata?.claudeModels?.currentCode ? { currentModel: metadata.claudeModels.currentCode } : {}),
-            defaultModel: CLAUDE_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
+            ...(effectiveClaudeCurrent ? { currentModel: effectiveClaudeCurrent } : {}),
+            defaultModel: effectiveClaudeDefault, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
             defaultEffort: CLAUDE_AUTOMATION_DEFAULTS.effort },
     ];
     if (metadata?.agyModels) {

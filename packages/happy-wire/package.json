@@ -31,6 +31,16 @@
         "types": "./dist/serverUrl.d.mts",
         "default": "./dist/serverUrl.mjs"
       }
+    },
+    "./modelProviders": {
+      "require": {
+        "types": "./dist/modelProviders.d.cts",
+        "default": "./dist/modelProviders.cjs"
+      },
+      "import": {
+        "types": "./dist/modelProviders.d.mts",
+        "default": "./dist/modelProviders.mjs"
+      }
     }
   },
   "files": [

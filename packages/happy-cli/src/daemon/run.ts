@@ -49,6 +49,7 @@ import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, resolveClaudeResumeEffort, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
 import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
 import { createDotDispatchModelsReader } from './dotDispatchModels';
+import { applyDynamicProviderRuntimeEnv, readDynamicProviderCatalogOverrides } from './providerRuntimeEnv';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
@@ -553,10 +554,16 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         }
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
 
+        // Apply latest private provider runtime env per harness so newly saved
+        // provider credentials take effect on new sessions without interrupting
+        // already-running sessions.
+        const dynamicProviderEnv = applyDynamicProviderRuntimeEnv(agent, ambientEnvironment);
+        const sessionAmbientEnvironment = dynamicProviderEnv.env;
+
         // Expand ${VAR} references from the sanitized daemon environment.
         // This ensures variable substitution works in both tmux and non-tmux modes
         // Example: ANTHROPIC_AUTH_TOKEN="${Z_AI_AUTH_TOKEN}" → ANTHROPIC_AUTH_TOKEN="sk-real-key"
-        extraEnv = expandEnvironmentVariables(extraEnv, ambientEnvironment);
+        extraEnv = expandEnvironmentVariables(extraEnv, sessionAmbientEnvironment);
         logger.debug(`[DAEMON RUN] After variable expansion: ${Object.keys(extraEnv).join(', ')}`);
 
         // Fail fast if any passed-through environment variable still contains an
@@ -630,7 +637,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           appendDaemonSpawnModeArgs(launchArgs, options, agent);
           const modeFragment = launchArgs.map(shellescape).join(' ');
           const fullCommand = `node --no-warnings --no-deprecation ${shellescape(cliPath)} ${modeFragment}${resumeFragment}`;
-          const sanitizedTmuxCommand = wrapTmuxCommandWithSessionEnvironmentSanitizer(fullCommand, extraEnv);
+          const baseTmuxCommand = wrapTmuxCommandWithSessionEnvironmentSanitizer(fullCommand, extraEnv);
+          const providerUnsetKeys = dynamicProviderEnv.unsetKeys.filter((key) => extraEnv[key] === undefined);
+          const sanitizedTmuxCommand = providerUnsetKeys.length > 0
+            ? `unset ${providerUnsetKeys.join(' ')}; ${baseTmuxCommand}`
+            : baseTmuxCommand;
 
           // Spawn in tmux with environment variables.
           // IMPORTANT: Pass the complete safe environment (ambient + extraEnv) because:
@@ -642,7 +653,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           const tmuxEnv: Record<string, string> = {};
 
           // Add all safe daemon environment variables (filtering out undefined)
-          for (const [key, value] of Object.entries(buildSessionChildEnvironment(ambientEnvironment, extraEnv))) {
+          for (const [key, value] of Object.entries(buildSessionChildEnvironment(sessionAmbientEnvironment, extraEnv))) {
             if (value !== undefined) {
               tmuxEnv[key] = value;
             }
@@ -743,7 +754,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           return spawnTrackedHappyProcess({
             args,
             cwd: directory,
-            env: buildSessionChildEnvironment(ambientEnvironment, {
+            env: buildSessionChildEnvironment(sessionAmbientEnvironment, {
               ...extraEnv,
               ...(!automationCreate && (options.token || Object.keys(extraEnv).some(key => key !== 'TMUX_SESSION_NAME'))
                 && { HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH: '1' }),
@@ -1787,7 +1798,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
         options: async () => {
             const dispatchPolicy = await dispatchModels?.get();
-            const entries = buildAutomationCatalog(apiMachine.machineMetadata, options.automation?.codexDefaultModel);
+            const entries = buildAutomationCatalog(
+                apiMachine.machineMetadata,
+                options.automation?.codexDefaultModel,
+                readDynamicProviderCatalogOverrides(),
+            );
             const catalog = entries.map(entry => ({
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
                 efforts: entry.efforts, defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode,
