@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { ActivityIndicator, Pressable, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { DirectoryPicker } from '@/components/DirectoryPicker';
 import { dotProjectError, dotProjectKey, formatDotProjectSummary, type DotMachineProject, type DotProjectSelection } from '@/sync/testloopDots';
@@ -104,8 +104,11 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
     editor: ReturnType<typeof useDotProjectEditor>; editing: boolean; saved?: DotMachineProject[]; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
+    const window = useWindowDimensions();
     const { draft, projects, selected, error, input, checking } = editor;
     const pathInput = React.useRef<TextInput>(null);
+    // Keep a long machine/project list from stretching the whole create/edit form.
+    const listMaxHeight = Math.max(220, Math.min(420, Math.round(window.height * 0.4)));
     const text = { color: theme.colors.text, lineHeight: 21 };
     const muted = { color: theme.colors.textSecondary, fontSize: 13, lineHeight: 20 };
     const locked = disabled || checking;
@@ -129,43 +132,47 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
             ? saved.map(formatDotProjectSummary).join('、') : '仅聊天'}</Text>}
         {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目可以取消后保存。若授权已过期，移除后可重新选择可用项目并保存。旧 REST 授权可在宿主用 mcp-import-legacy 迁移后刷新。</Text>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
-        {Array.from(machines.values()).map(machine => {
-            const machineProjects = projects.filter(p => p.machineID === machine.machineID);
-            const path = input?.machineID === machine.machineID ? input.path : '';
-            const editingDirectory = input?.machineID === machine.machineID;
-            return <View key={machine.machineID} style={{ gap: 4, borderTopWidth: 1, borderColor: theme.colors.divider, paddingTop: 10 }}>
-                <Text style={{ ...text, fontWeight: '600' }}>{machine.name || machine.machineID}</Text>
-                {machine.name && machine.name !== machine.machineID && <Text style={muted}>{machine.machineID}</Text>}
-                {machineProjects.map(project => {
-                    const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
-                    const inactive = locked || (!checked && !editor.canSelect(project));
-                    const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
-                    return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
-                        accessibilityLabel={`${machine.name} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
-                        onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
-                        <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
-                        <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
-                            <Text numberOfLines={2} style={muted}>{project.directory}</Text>
-                            {(project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
-                    </Pressable>;
-                })}
-                {machine.directoryRoots.length > 0 && (!editingDirectory
-                    ? button('选择其他目录', () => editor.editPath(machine.machineID, ''), locked || Boolean(input?.path.trim()))
-                    : <View style={{ gap: 6 }}>
-                        <Text style={muted}>可选根目录 · {machine.directoryRoots.join('、')}</Text>
-                        {!locked && <DirectoryPicker machineId={machine.machineID} machineKey={machine.machineID}
-                            machineName={machine.name} homeDir={machine.directoryRoots[0]} initialPath={machine.directoryRoots[0]}
-                            recentPaths={[]} onSelectDirectory={path => void editor.verify(machine.machineID, path)}
-                            onSelectRecent={path => void editor.verify(machine.machineID, path)} onRequestCustomPath={() => pathInput.current?.focus()} />}
-                        <TextInput ref={pathInput} accessibilityLabel="项目绝对目录" placeholder="输入项目的绝对目录" placeholderTextColor={theme.colors.textSecondary}
-                            value={path} onChangeText={value => editor.editPath(machine.machineID, value)} editable={!locked}
-                            autoCapitalize="none" autoCorrect={false} maxLength={4096}
-                            style={{ ...text, minHeight: 44, borderWidth: 1, borderColor: theme.colors.divider, borderRadius: 8, paddingHorizontal: 10 }} />
-                        {button(checking ? '正在核实项目目录…' : '核实并选择目录', () => void editor.verify(machine.machineID, path), locked || !path.trim())}
-                        {button('取消添加目录', editor.discardPath, locked)}
-                    </View>)}
-            </View>;
-        })}
+        {machines.size > 0 && <ScrollView testID="dots-project-list"
+            style={{ flexGrow: 0, flexShrink: 1, maxHeight: listMaxHeight }}
+            contentContainerStyle={{ gap: 8 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+            {Array.from(machines.values()).map(machine => {
+                const machineProjects = projects.filter(p => p.machineID === machine.machineID);
+                const path = input?.machineID === machine.machineID ? input.path : '';
+                const editingDirectory = input?.machineID === machine.machineID;
+                return <View key={machine.machineID} style={{ gap: 4, borderTopWidth: 1, borderColor: theme.colors.divider, paddingTop: 10 }}>
+                    <Text style={{ ...text, fontWeight: '600' }}>{machine.name || machine.machineID}</Text>
+                    {machine.name && machine.name !== machine.machineID && <Text style={muted}>{machine.machineID}</Text>}
+                    {machineProjects.map(project => {
+                        const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
+                        const inactive = locked || (!checked && !editor.canSelect(project));
+                        const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
+                        return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
+                            accessibilityLabel={`${machine.name} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
+                            onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
+                            <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
+                            <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
+                                <Text numberOfLines={2} style={muted}>{project.directory}</Text>
+                                {(project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
+                        </Pressable>;
+                    })}
+                    {machine.directoryRoots.length > 0 && (!editingDirectory
+                        ? button('选择其他目录', () => editor.editPath(machine.machineID, ''), locked || Boolean(input?.path.trim()))
+                        : <View style={{ gap: 6 }}>
+                            <Text style={muted}>可选根目录 · {machine.directoryRoots.join('、')}</Text>
+                            {!locked && <DirectoryPicker machineId={machine.machineID} machineKey={machine.machineID}
+                                machineName={machine.name} homeDir={machine.directoryRoots[0]} initialPath={machine.directoryRoots[0]}
+                                recentPaths={[]} onSelectDirectory={path => void editor.verify(machine.machineID, path)}
+                                onSelectRecent={path => void editor.verify(machine.machineID, path)} onRequestCustomPath={() => pathInput.current?.focus()} />}
+                            <TextInput ref={pathInput} accessibilityLabel="项目绝对目录" placeholder="输入项目的绝对目录" placeholderTextColor={theme.colors.textSecondary}
+                                value={path} onChangeText={value => editor.editPath(machine.machineID, value)} editable={!locked}
+                                autoCapitalize="none" autoCorrect={false} maxLength={4096}
+                                style={{ ...text, minHeight: 44, borderWidth: 1, borderColor: theme.colors.divider, borderRadius: 8, paddingHorizontal: 10 }} />
+                            {button(checking ? '正在核实项目目录…' : '核实并选择目录', () => void editor.verify(machine.machineID, path), locked || !path.trim())}
+                            {button('取消添加目录', editor.discardPath, locked)}
+                        </View>)}
+                </View>;
+            })}
+        </ScrollView>}
         {!!error && <Text accessibilityRole="alert" style={{ color: theme.colors.box.error.text }}>{error}</Text>}
         {(draft || error) && button(editor.changed || input?.path.trim() ? '放弃项目草稿并刷新' : '刷新项目', editor.reload, locked)}
     </View>;

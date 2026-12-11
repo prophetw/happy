@@ -14,7 +14,7 @@ vi.mock('react-native', async () => {
     const module = await import('react');
     const host = (name: string) => (props: any) => module.createElement(name, props, props.children);
     return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'Modal', 'TextInput'].map(name => [name, host(name)])),
-        StyleSheet: { create: (value: unknown) => value } };
+        StyleSheet: { create: (value: unknown) => value }, useWindowDimensions: () => ({ width: 390, height: 844 }) };
 });
 vi.mock('react-native-unistyles', () => ({ useUnistyles: () => ({ theme: { colors: {
     text: '#000', textSecondary: '#666', textLink: '#00c', surface: '#fff', surfaceHigh: '#eee', divider: '#ccc',
