@@ -8,7 +8,7 @@ import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalT
 import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
-import { restrictedExecution, type TestEvidence } from './execution';
+import { retiredTextError, restrictedExecution, type TestEvidence } from './execution';
 import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { AutomationControl, projectMessage, type Policy } from '../control';
@@ -822,6 +822,9 @@ export class ScopedWorker {
             return { version: 1, ok: true, data: filterCatalogForDispatchPolicy(filterCatalogForGrant(reply, launchPolicy, live.options), dispatchPolicy, reply.agents) };
         }
         if (command.method === 'tasks.create') {
+            if ((command.execution as { mode?: unknown } | undefined)?.mode === 'text'
+                && !workspaces.some(w => w.id === hash(live.id+'\n'+String(command.requestID))))
+                throw new ApiError(retiredTextError, 409);
             const requested = taskOptionsSchema.parse(command.options ?? {});
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
@@ -1031,6 +1034,7 @@ export class ScopedWorker {
                 return readCore({ version: 1, method: 'requests.get', requestID: command.requestID });
             }
             const w = workspaces.find(w => w.sessionID === command.sessionID);
+            if (!accepted && w?.execution.mode === 'text') throw new ApiError(retiredTextError, 409);
             // A new turn on an authorized pre-queue session is ordinary project work.
             // Importing its already-live old turn still retains global exclusion in tick().
             const session = !w && !accepted ? await this.localSession(String(command.sessionID)) : undefined;

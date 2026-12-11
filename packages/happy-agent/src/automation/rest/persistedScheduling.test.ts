@@ -282,7 +282,7 @@ it('confirms previous-owner idle sleep for legacy claude tasks when launch proof
     ).rejects.toMatchObject({ code: 'TASK_SLEEP_PREVIOUS_RUNNER_PROOF' });
 }, 20000);
 
-it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration, worktree and read-only codex text/inspect tasks', async () => {
+it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration, worktree and read-only Codex inspections', async () => {
     const f = fixture();
     const origRpc = f.transport.rpc;
     const origResume = f.transport.resumeSession!;
@@ -343,7 +343,6 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
         { key: 'legacy', execution: { mode: 'legacy' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
         { key: 'integration', execution: { mode: 'integration', resources: ['service:fixture'] }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
         { key: 'worktree', execution: { mode: 'worktree' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
-        { key: 'text', execution: { mode: 'text' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
         { key: 'inspect', execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
         { key: 'handoff', execution: { mode: 'legacy', handoff: true }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: undefined },
     ] as const;

@@ -12,13 +12,13 @@ const roots: string[] = [];
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trim();
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}); });
 
-it('isolates text without Git and captures committed and checkout sources without a worktree', async () => {
+it('rejects retired text creation and captures committed and checkout sources without a worktree', async () => {
     const root = mkdtempSync(join(tmpdir(),'happy-restricted-')); roots.push(root);
     const repo = join(root,'repo'); mkdirSync(repo);
     const queue = new TaskQueue(join(root,'machine'),{}, { machineID:'machine' });
     const create = (requestID: string, execution: unknown) => prepareWorkspace(queue,{requestID,grantID:'grant',projectID:'project',root:repo,execution});
-    const text = await create('text', {mode:'text'});
-    expect(workspaceResources(text,'text')).toEqual([{key:'machine',mode:'shared'},{key:'session:text',mode:'exclusive'}]);
+    await expect(create('text', {mode:'text'})).rejects.toMatchObject({code:'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH'});
+    expect(queue.workspaces('grant')).toHaveLength(0);
     git(repo,'init','-q','-b','main'); git(repo,'config','user.name','fixture');git(repo,'config','user.email','test@example.invalid');
     writeFileSync(join(repo,'file.txt'),'committed');writeFileSync(join(repo,'.gitignore'),'ignored\n');
     git(repo,'add','.');git(repo,'commit','-qm','baseline');
@@ -98,7 +98,7 @@ it('refuses inspection follow-ups after the snapshot or original directory chang
     }
 }, 10_000);
 
-it('dispatches every text or baseline inspection even while the configured project write quota is full',async()=>{
+it('dispatches every baseline inspection even while the configured project write quota is full',async()=>{
     const root=mkdtempSync(join(tmpdir(),'happy-read-slots-'));roots.push(root);
     git(root,'init','-q','-b','main');git(root,'config','user.name','fixture');git(root,'config','user.email','test@example.invalid');
     git(root,'commit','--allow-empty','-qm','initial');const before=git(root,'worktree','list','--porcelain');
@@ -112,12 +112,11 @@ it('dispatches every text or baseline inspection even while the configured proje
     const first=await add('first',{mode:'legacy'});await add('second',{mode:'legacy'});
     for(let i=0;i<6;i++) {
         await add('inspect-'+i,{mode:'inspect',source:'baseline'});
-        await add('text-'+i,{mode:'text'});
     }
     expect(queue.claim('worker')?.id).toBe(first.id);
     const claimed=[];
     for(let task=queue.claim('worker');task;task=queue.claim('worker'))claimed.push(task);
-    expect(claimed).toHaveLength(12);
+    expect(claimed).toHaveLength(6);
     expect(claimed.every(task=>queue.receipt(task).execution?.workspaceState===undefined)).toBe(true);
     expect(queue.tasks().find(t=>t.requestID==='second')?.reason).toBe('project-limit');
     expect(git(root,'worktree','list','--porcelain')).toBe(before);

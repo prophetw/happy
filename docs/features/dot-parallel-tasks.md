@@ -63,11 +63,11 @@ Worker 使用系统 Git worktree 和 Linux flock，复用既有 MetadataStore、
 
 需要在固定提交独立跑测试时，使用 `{ "kind": "test", "commit": "<完整提交 ID>", "command": "<实际测试命令>" }`。脱离分支的测试目录随执行进程组停止、Git 检出干净且工作区为空闲后清理。存在未提交、未跟踪或被忽略的产物时保留目录，并在回执中给出清理结果。只有绑定轮次中、在候选目录执行的指定 Codex 命令有实际退出码时，回执才提供 `testResult`。
 
-每个 worktree 拥有独立索引和目录；不复制/链接 node_modules 或共享可写 dist。Worker 给创建会话提供独立 TMPDIR/TMP/TEMP、HAPPY_TASK_ID、HAPPY_TASK_PORT。任务需要自行显式使用端口变量，其他固定端口需声明资源；端口号是任务间互异的建议值，不保证不会被外部程序占用。包管理器可复用下载缓存，但应在本 worktree 安装/构建，包源遵循仓库 npmmirror 规则。
+每个 worktree 拥有独立索引和目录；不复制/链接 node_modules 或共享可写 dist。Worker 给 worktree 会话提供独立 TMPDIR/TMP/TEMP、HAPPY_TASK_ID、HAPPY_TASK_PORT。任务需要自行显式使用端口变量，其他固定端口需声明资源；端口号是任务间互异的建议值，不保证不会被外部程序占用。包管理器可复用下载缓存，但应在本 worktree 安装/构建，包源遵循仓库 npmmirror 规则。
 
 ## 项目额度、可选机器上限与恢复
 
-Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留1000条任务、40MiB解密状态，不自动删除去重历史；到容量上限是存储故障，不能称已安排。注册配置 `registration.projectConcurrency` 默认 5（项目写队列）；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额。纯文本、`inspect` 和固定只读评审不占写额度，执行实际测试命令的独立 checkout 仍占额度。显式机器硬上限、共享资源和会话顺序仍有效。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
+Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留1000条任务、40MiB解密状态，不自动删除去重历史；到容量上限是存储故障，不能称已安排。注册配置 `registration.projectConcurrency` 默认 5（项目写队列）；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额。`inspect` 和固定只读评审不占写额度，执行实际测试命令的独立 checkout 仍占额度。显式机器硬上限、共享资源和会话顺序仍有效。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
 
 配置示例（Worker 与 host 的对应 registration 保持一致）：
 
@@ -191,13 +191,15 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 
 ## 受限执行和候选收尾
 
-`text` 和 `inspect` 由 Worker、daemon 和执行 CLI 共同约束。两种模式使用同一持久队列和现有并发配置，不创建 Git worktree。Codex 启动为只读、禁止审批，使用独立配置目录；调查只挂载固定的封存来源读取工具。纯文本不挂文件、命令或外部 MCP。当前 checkout 调查从原目录捕获工作文件快照；已提交调查固定创建时的 HEAD。快照只包含普通文本文件，最多 50,000 个文件与 128 MiB，超限时拒绝执行。首 8 KiB 含 NUL 的文件只校验摘要，不复制到调查快照。独立写入、固定提交测试及 main checkout 单独使用已有工作区与调度资源。每个共享服务、端口、数据库需使用与其它作业一致的资源名。
+普通文本问题由当前 Dot 回复。明确授权的异步交办使用普通项目会话，在首条消息中要求仅输出文本。新建原目录会话沿用普通队列和工作区元数据，临时文件使用系统临时目录。
+
+`inspect` 由 Worker、daemon 和执行 CLI 共同约束，使用同一持久队列和现有并发配置，不创建 Git worktree。Codex 启动为只读、禁止审批，使用独立配置目录；调查只挂载固定的封存来源读取工具。当前 checkout 调查从原目录捕获工作文件快照；已提交调查固定创建时的 HEAD。快照只包含普通文本文件，最多 50,000 个文件与 128 MiB，超限时拒绝执行。首 8 KiB 含 NUL 的文件只校验摘要，不复制到调查快照。独立写入、固定提交测试及 main checkout 单独使用已有工作区与调度资源。每个共享服务、端口、数据库需使用与其它作业一致的资源名。
 
 专属 worktree 可声明 `retireAfterIntegration: true`，要求 Workspace Owner 显式提交业务验收。新工作区在项目启用 `allowApply` 且验证 Git 集成、原任务及占用后永久回收。旧登记仍按原归档策略处理。[工作区管理与回执](dots-workspace-management.md)
 
 ### 派发会话休眠与续办
 
-Linux Worker 派发的原目录（`legacy`）、集成（`integration`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。Codex 的 `inspect`、`text` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
+Linux Worker 派发的原目录（`legacy`）、集成（`integration`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。Codex 的 `inspect` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
 
 同一 grant 通过 `happy_send` 续办时，Worker 重新核对账号、项目、执行器、原启动选项和目录身份。调查任务还会核验首次封存的快照。Daemon 使用持久检查点恢复同一个 Happy 会话以及 Codex 线程、Claude JSONL 会话、AGY conversation 或 CodeBuddy ACP session。原生会话通过各 CLI 现有的本机认证上下文打开。恢复确认后，Worker 按原 requestID 发送。结果或交接回执不确定时，队列保留原记录，等待可验证的结果。历史、回执和结果查询沿用原授权，休眠期间不会占用项目写名额。本节自动恢复只适用于未确证归档的休眠会话；显式归档按上述受理契约在原请求终态，并由用户从原工作卡显式新建继续。
 

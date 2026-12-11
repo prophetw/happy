@@ -248,6 +248,7 @@ export function createAutomationControl(deps: Dependencies) {
                 return previous.fingerprint === fingerprint && (!attempt || !previous.createAttempt || attempt.digest === previous.createAttempt.digest)
                     ? view(previous) : { version: 1, errorCode: 'REQUEST_ID_CONFLICT' };
             } else if (attempt?.previous) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
+            if (restriction === 'text') return { version: 1, errorCode: 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' };
             const receipt: Receipt = { version: 1, requestID, fingerprint, operation, state: 'pending', sessionID, createAttempt: attempt,
                 ...(operation === 'create' ? { options: launch, launchID: randomUUID() } : {}) };
             // Only an exactly matched withdrawal may be replaced by a fresh pending receipt.

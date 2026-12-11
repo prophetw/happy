@@ -12,6 +12,7 @@ import { projectResponse } from './projection';
 import { openapi } from './openapi';
 import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
+import { retiredTextError, storedExecutionSchema } from './execution';
 import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
 export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
@@ -507,7 +508,12 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get(`${base}/sessions`, async req => invoke(active(req, 'sessions.list'), { method: 'sessions.list', ...querySchema.parse(req.query) }));
     app.post(`${base}/tasks`, async (req, reply) => {
-        const c = active(req, 'tasks.create'), body = createTaskSchema.parse(req.body);
+        const c = active(req, 'tasks.create');
+        const raw = req.body as { execution?: { mode?: unknown }; requestID?: unknown } | null;
+        const historical = raw?.execution?.mode === 'text';
+        if (historical && !store.get<Intent>(intentKey(c, identifier.parse(raw.requestID))))
+            throw new ApiError(retiredTextError, 409);
+        const body = (historical ? createTaskSchema.extend({ execution: storedExecutionSchema }) : createTaskSchema).parse(raw);
         if (body.machineID !== c.machineID || !scopeProjectIDs(c).includes(body.projectID)) throw new ApiError('SCOPE_DENIED', 403);
         const result = await invoke(c, { method: 'tasks.create', requestID: body.requestID, machineID: c.machineID, projectID: body.projectID,
             ...(body.title ? { title: body.title } : {}), ...(body.options ? { options: body.options } : {}), ...(body.execution ? { execution: body.execution } : {}) }, true, reply);

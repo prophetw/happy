@@ -7,7 +7,9 @@ const candidate = z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('checkout'), requestID: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), digest: checkoutDigest }).strict(),
     z.object({ kind: z.literal('test'), commit: objectID, command: z.string().trim().min(1).max(300).regex(/^[^\x00-\x1f\x7f]+$/) }).strict(),
 ]);
-export const executionSchema = z.object({ mode: z.enum(['legacy', 'worktree', 'integration', 'read-only', 'text', 'inspect']).default('legacy'),
+const storedModes = z.enum(['legacy', 'worktree', 'integration', 'read-only', 'text', 'inspect']);
+export const retiredTextError = 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH';
+export const storedExecutionSchema = z.object({ mode: storedModes.default('legacy'),
     resources: z.array(z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/)).max(32).default([]),
     handoff: z.literal(true).optional(), candidate: candidate.optional(),
     closeout: z.enum(['keep','reclaim','deliver']).optional(),
@@ -18,7 +20,10 @@ export const executionSchema = z.object({ mode: z.enum(['legacy', 'worktree', 'i
     && (!value.retireAfterIntegration || value.mode === 'worktree')
     && (value.mode === 'inspect') === (value.source !== undefined)
     && (!restrictedExecution(value.mode) || value.resources.length === 0), 'invalid_execution_candidate');
-export type Execution = z.infer<typeof executionSchema>;
+export const executionSchema = storedExecutionSchema.safeExtend({
+    mode: storedModes.exclude(['text'], { error: issue => issue.input === 'text' ? retiredTextError : undefined }).default('legacy'),
+});
+export type Execution = z.infer<typeof storedExecutionSchema>;
 export type TestEvidence = z.infer<typeof testEvidenceSchema>;
 
 export function restrictedExecution(mode: string | undefined): mode is 'text' | 'inspect' {

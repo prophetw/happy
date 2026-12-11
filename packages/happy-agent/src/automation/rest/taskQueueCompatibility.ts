@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { checkoutDigest, executionSchema, objectID, testEvidenceSchema } from './execution';
+import { checkoutDigest, storedExecutionSchema, objectID, testEvidenceSchema } from './execution';
 import { ApiError, QueueLedgerError } from './schema';
 import type { QueueTask, Workspace } from './taskQueue';
 
@@ -8,7 +8,7 @@ const key = 'happyCandidateV1';
 const deferred = Number.MAX_SAFE_INTEGER;
 const reviewHold = 'candidate_review';
 const record = z.strictObject({
-    execution: executionSchema,
+    execution: storedExecutionSchema,
     candidateTree: objectID.optional(),
     testCleanup: z.enum(['removed', 'retained']).optional(),
     hadOptions: z.boolean(),

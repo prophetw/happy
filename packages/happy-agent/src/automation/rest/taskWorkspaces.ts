@@ -9,12 +9,12 @@ import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { ApiError } from './schema';
 import { privateDirectory } from './privateFs';
-import { cooperativeCheckoutResource, TaskQueue, executionSchema, type Workspace, type Resource } from './taskQueue';
+import { cooperativeCheckoutResource, TaskQueue, type Workspace, type Resource } from './taskQueue';
 import { rememberWorkspaceIdentity } from './workspaceIdentity';
 import { reclaimRecord, rememberReclaimCreation } from './workspaceReclaimState';
 import { readReclaimRequest, reclaimRequestFenced } from './workspaceReclaimRequests';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
-import { checkoutDigest, objectID, restrictedExecution } from './execution';
+import { checkoutDigest, objectID, executionSchema, storedExecutionSchema, retiredTextError, restrictedExecution } from './execution';
 
 const gitEnvironment = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' });
@@ -223,9 +223,12 @@ export function candidateInstruction(w: Workspace) {
 /** Worktrees are reserved for write isolation or explicitly requested detached tests. */
 export async function prepareWorkspace(queue: TaskQueue, input: { requestID: string; grantID: string; projectID: string; root: string; title?: string; execution?: unknown; options?: unknown }, authorize: () => Promise<void> = async()=>{},
     admit?: (choice: WorkspaceAdmission['choice']) => Promise<WorkspaceAdmission>): Promise<Workspace> {
-    const execution = executionSchema.parse(input.execution ?? {}), id = hash(`${input.grantID}\n${input.requestID}`);
-    const fingerprint = hash(canonicalBody({ ...input, execution }));
+    const id = hash(`${input.grantID}\n${input.requestID}`);
     let workspace = queue.workspaces(input.grantID).find(w=>w.id===id);
+    if (!workspace && (input.execution as { mode?: unknown } | undefined)?.mode === 'text')
+        throw new ApiError(retiredTextError, 409);
+    const execution = (workspace ? storedExecutionSchema : executionSchema).parse(input.execution ?? {});
+    const fingerprint = hash(canonicalBody({ ...input, execution }));
     if (workspace?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
     if (workspace && workspace.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT',409);
     const explicitAdmission = execution.closeout && execution.closeout !== 'keep' ? execution.closeout
@@ -238,7 +241,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         const candidate = execution.candidate;
         if (execution.mode === 'read-only' && !candidate) throw new ApiError('CANDIDATE_REQUIRED', 409);
         let repository: string = input.root, baseCommit: string | undefined, candidateTree: string | undefined;
-        if (execution.mode !== 'text') try { repository = realpathSync(resolve(input.root,await gitAsync(input.root,['rev-parse','--git-common-dir']))); }
+        try { repository = realpathSync(resolve(input.root,await gitAsync(input.root,['rev-parse','--git-common-dir']))); }
         catch { if (!['legacy','integration'].includes(execution.mode)) throw new ApiError('WORKTREE_REQUIRES_GIT'); repository = input.root; }
         if (['worktree','read-only','inspect'].includes(execution.mode)) {
             if (realpathSync(await gitAsync(input.root,['rev-parse','--show-toplevel'])) !== input.root) throw new ApiError('WORKTREE_REQUIRES_REPOSITORY_ROOT',403);
@@ -254,7 +257,9 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             const prior=s.workspaces.find(w=>w.id===id);
             if(prior){if(prior.fingerprint!==fingerprint)throw new ApiError('REQUEST_ID_CONFLICT',409);return prior;}
             const port=20000+s.workspaces.length;if(port>60000)throw new ApiError('TASK_PORT_RANGE_EXHAUSTED');
-            const temporaryDirectory = join(queue.directory, 'temporary', id);
+            // Ordinary checkout sessions use the Linux system temp directory. Preserve the
+            // recorded path for retries and for older Worker/daemon readers.
+            const temporaryDirectory = execution.mode === 'legacy' && !execution.handoff ? '/tmp' : join(queue.directory, 'temporary', id);
             let cwd = input.root;
             if (execution.mode === 'worktree' || candidate?.kind === 'test') cwd = join(queue.directory, 'worktrees', id);
             if (candidate?.kind === 'commit' || restrictedExecution(execution.mode)) cwd = temporaryDirectory;
@@ -325,7 +330,8 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                     && row.split('\n').includes('HEAD '+workspace!.baseCommit) && row.split('\n').includes('branch refs/heads/'+workspace!.branch)))
                     throw new ApiError('WORKTREE_BINDING_CHANGED',409);
             }
-            privateDirectory(workspace.temporaryDirectory,true);
+            if (workspace.execution.mode !== 'legacy' || workspace.temporaryDirectory !== '/tmp')
+                privateDirectory(workspace.temporaryDirectory,true);
             // A partially checked out/conflicting directory is retained. Never reset/force it.
             await verifyReviewCandidate(workspace);
             if(isolated && git(workspace.cwd,['status','--porcelain=v1','--untracked-files=all'])) throw new ApiError('WORKTREE_RECOVERY_REQUIRED',409);

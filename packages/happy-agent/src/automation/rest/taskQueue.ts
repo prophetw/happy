@@ -10,7 +10,7 @@ import { ApiError, QueueLedgerError } from './schema';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { z } from 'zod';
-import { checkoutDigest, executionSchema, objectID, testEvidenceSchema, restrictedExecution, usesProjectWriteSlot, type TestEvidence } from './execution';
+import { checkoutDigest, storedExecutionSchema, objectID, testEvidenceSchema, restrictedExecution, usesProjectWriteSlot, type TestEvidence } from './execution';
 import { concurrencyPolicySchema, normalizeConcurrency, DEFAULT_PROJECT_WRITE_CONCURRENCY, type ConcurrencyPolicy } from './concurrency';
 import { decodeDispatch, encodeDispatch } from './taskQueueDispatchCompatibility';
 import { reclaimRecord } from './workspaceReclaimState';
@@ -18,7 +18,6 @@ import { readReclaimRequest, reclaimRequestFenced, wakeWorkspaceReclaim } from '
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { decodeCandidates, encodeCandidates, holdsReviewCheckout } from './taskQueueCompatibility';
 
-export { executionSchema } from './execution';
 export { holdsReviewCheckout } from './taskQueueCompatibility';
 import type { Execution } from './execution';
 export type Resource = { key: string; mode: 'shared' | 'exclusive' };
@@ -58,7 +57,7 @@ const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: i
     permanentReclaim: z.literal(true).optional(), createRequestID: identifier.optional(), closeoutOperations:z.array(z.strictObject({id:identifier,fingerprint:digest})).max(64).optional(), admission: workspaceAdmissionSchema.optional(), closeoutHeld: z.boolean().optional(),
     managedBy: z.object({ machineID: identifier, uid: z.number().int().nonnegative() }).strict().optional(),
     retirement: z.object({ operationID: identifier, phase: z.enum(['retiring','retired']), retainedRef: z.string().max(256), retainedCommit: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict().optional(),
-    stage: z.enum(['preparing','ready']).optional(), preparationPID: z.number().int().positive().optional(), preparationError: z.string().optional(), branch: z.string().optional(), baseCommit: z.string().optional(), execution: executionSchema, fingerprint: digest, sessionID: identifier.optional(),
+    stage: z.enum(['preparing','ready']).optional(), preparationPID: z.number().int().positive().optional(), preparationError: z.string().optional(), branch: z.string().optional(), baseCommit: z.string().optional(), execution: storedExecutionSchema, fingerprint: digest, sessionID: identifier.optional(),
     options: z.record(z.string(),z.json()).optional(), resolvedOptions: z.json().optional(), temporaryDirectory: z.string().startsWith('/'), port: z.number().int().min(20000).max(60000),
     candidateTree: objectID.optional(), testCleanup: z.enum(['removed', 'retained']).optional() }).strict();
 const cancellationSchema = z.object({ requestID: identifier, grantID: identifier, sessionID: identifier, sendRequestID: identifier.optional(), fingerprint: digest, taskIDs: z.array(digest).max(1000) }).strict();

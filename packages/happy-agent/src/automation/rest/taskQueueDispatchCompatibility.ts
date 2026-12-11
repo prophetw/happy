@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { executionSchema, restrictedExecution } from './execution';
+import { storedExecutionSchema, restrictedExecution } from './execution';
 import { QueueLedgerError } from './schema';
 import type { QueueTask, Workspace } from './taskQueue';
 
@@ -12,7 +12,7 @@ const evidence = z.strictObject({
     postponed: z.literal(true).optional(), notBefore: z.number().nonnegative().optional(),
 });
 const extension = z.strictObject({
-    execution: executionSchema.optional(), hadOptions: z.boolean(), defaultResolvedOptions: z.boolean(),
+    execution: storedExecutionSchema.optional(), hadOptions: z.boolean(), defaultResolvedOptions: z.boolean(),
     tasks: z.record(z.string().regex(/^[a-f0-9]{64}$/), evidence),
 });
 

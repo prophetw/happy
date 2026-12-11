@@ -240,6 +240,8 @@ export async function runCodex(opts: {
     const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
     const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
     const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
+    if (restriction === 'text' && !reconnecting)
+        throw Error('TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH');
     const rawWakeAfterSeq = process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     const wakeAfterSeq = rawWakeAfterSeq === undefined ? undefined : Number(rawWakeAfterSeq);
