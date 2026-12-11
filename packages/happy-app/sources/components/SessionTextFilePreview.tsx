@@ -30,13 +30,13 @@ export function SessionTextFilePreview({ sessionId, previewId }: { sessionId: st
         (longest, line) => Math.max(longest, line.length + 3 * (line.match(/\t/g)?.length ?? 0)), 0)), [width, lines]);
 
     if (!result) return <ActivityIndicator style={{ flex: 1 }} />;
-    if (!result.ok) return <Text accessibilityLiveRegion="polite" style={{ padding: 16 }}>{messages[result.status]}</Text>;
+    if (!result.ok) return <Text accessibilityLiveRegion="polite" style={{ padding: 16, color: theme.colors.text }}>{messages[result.status]}</Text>;
     const target = result.line !== null && result.line > 0 && result.line <= lines.length ? result.line : null;
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, backgroundColor: theme.colors.surface }}>
         <Text style={{ padding: 12, color: theme.colors.textSecondary, ...Typography.mono() }}>
             {result.name}{target !== null ? ` · 第 ${target} 行` : ''}
         </Text>
-        {result.line !== null && target === null && <Text accessibilityLiveRegion="polite" style={{ paddingHorizontal: 12 }}>
+        {result.line !== null && target === null && <Text accessibilityLiveRegion="polite" style={{ paddingHorizontal: 12, color: theme.colors.text }}>
             {`第 ${result.line} 行超出文件范围（共 ${lines.length} 行）`}
         </Text>}
         <ScrollView horizontal style={{ flex: 1 }} contentContainerStyle={{ width: contentWidth }}>
@@ -51,7 +51,7 @@ export function SessionTextFilePreview({ sessionId, previewId }: { sessionId: st
                         style={{ height: lineHeight, flexDirection: 'row', paddingHorizontal: 12,
                             backgroundColor: index + 1 === target ? theme.colors.surfaceHigh : undefined }}>
                         <Text style={{ minWidth: 58, lineHeight, color: theme.colors.textSecondary, ...Typography.mono() }}>{index + 1}</Text>
-                        <Text selectable numberOfLines={1} style={{ lineHeight, fontSize: 14, ...Typography.mono(),
+                        <Text selectable numberOfLines={1} style={{ lineHeight, fontSize: 14, color: theme.colors.text, ...Typography.mono(),
                             ...(Platform.OS === 'web' ? { whiteSpace: 'pre', tabSize: 4 } as const : undefined) }}>{item}</Text>
                     </View>
                 )}
