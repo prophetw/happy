@@ -2513,6 +2513,68 @@ describe('CodexAppServerClient sandbox integration', () => {
         await client.disconnect();
     });
 
+    it('emits turn_aborted instead of task_complete when thread/status/changed idle arrives before turn/completed during interruptTurn', async () => {
+        const events: Array<Record<string, unknown>> = [];
+        const proc = createMockProcess({
+            pid: 3008,
+            onRequest: (msg, stdout) => {
+                if (msg.method === 'thread/start' && msg.id != null) {
+                    setTimeout(() => {
+                        pushJsonLine(stdout, {
+                            id: msg.id,
+                            result: {
+                                thread: { id: 'thread-raw-interrupt', path: '/tmp/thread-raw-interrupt' },
+                                model: 'gpt-test',
+                                modelProvider: 'openai',
+                                cwd: '/tmp/project',
+                                approvalPolicy: 'never',
+                                sandbox: { type: 'dangerFullAccess' },
+                                reasoningEffort: null,
+                            },
+                        });
+                    }, 0);
+                } else if (msg.method === 'turn/start' && msg.id != null) {
+                    setTimeout(() => {
+                        pushJsonLine(stdout, { id: msg.id, result: { turn: { id: 'turn-raw-interrupt-1', status: 'inProgress' } } });
+                        pushJsonLine(stdout, { method: 'turn/started', params: { threadId: 'thread-raw-interrupt', turn: { id: 'turn-raw-interrupt-1', status: 'inProgress' } } });
+                    }, 0);
+                } else if (msg.method === 'turn/interrupt' && msg.id != null) {
+                    setTimeout(() => {
+                        // Real Codex app-server ordering: thread/status/changed (idle) arrives BEFORE turn/completed (interrupted)!
+                        pushJsonLine(stdout, { method: 'thread/status/changed', params: { threadId: 'thread-raw-interrupt', status: { type: 'idle' } } });
+                        pushJsonLine(stdout, { method: 'turn/completed', params: { threadId: 'thread-raw-interrupt', turn: { id: 'turn-raw-interrupt-1', status: 'interrupted' } } });
+                        pushJsonLine(stdout, { id: msg.id, result: {} });
+                    }, 0);
+                }
+            },
+        });
+        mockSpawn.mockImplementation(() => proc);
+
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        client.setEventHandler((msg) => {
+            events.push(msg as Record<string, unknown>);
+        });
+        await client.connect();
+        await client.startThread({
+            model: 'gpt-test',
+            cwd: '/tmp/project',
+            approvalPolicy: 'never',
+            sandbox: 'danger-full-access',
+        });
+
+        const turn = client.sendTurnAndWait('long audit');
+        await waitFor(() => events.some((event) => event.type === 'task_started'));
+        await client.interruptTurn();
+        await expect(turn).resolves.toEqual({ aborted: true });
+        expect(events).toEqual(expect.arrayContaining([
+            expect.objectContaining({ type: 'turn_aborted', turn_id: 'turn-raw-interrupt-1', status: 'interrupted' }),
+        ]));
+        expect(events.some((event) => event.type === 'task_complete')).toBe(false);
+
+        await client.disconnect();
+    });
+
     it('responds to MCP elicitation requests with an action payload', async () => {
         const approvals: Array<Record<string, unknown>> = [];
         const requests: MockRpcMessage[] = [];

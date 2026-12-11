@@ -257,6 +257,7 @@ export class CodexAppServerClient {
     // Tracks in-flight interruptTurn() RPCs so sendTurnAndWait can wait for them
     // before starting a new turn (prevents stale turn/interrupt from aborting the next turn).
     private pendingInterrupt: Promise<void> | null = null;
+    private interruptRequestedTurnId: string | null = null;
     private notificationProtocol: 'unknown' | 'legacy' | 'raw' = 'unknown';
     private completedTurnIds = new Set<string>();
     private rawFileChangesByItemId = new Map<string, LegacyPatchChanges>();
@@ -391,6 +392,9 @@ export class CodexAppServerClient {
 
         this.tryResolvePendingTurn(aborted, turnId, source);
         this._turnId = null;
+        if (!turnId || this.interruptRequestedTurnId === turnId) {
+            this.interruptRequestedTurnId = null;
+        }
 
         if (turnId && this.completedTurnIds.has(turnId)) {
             return;
@@ -428,6 +432,9 @@ export class CodexAppServerClient {
             const turnId = this.extractTurnId(params);
             if (turnId) {
                 this._turnId = turnId;
+                if (this.interruptRequestedTurnId && this.interruptRequestedTurnId !== turnId) {
+                    this.interruptRequestedTurnId = null;
+                }
             }
             this.markPendingTurnStarted(turnId);
             this.eventHandler?.({
@@ -451,7 +458,11 @@ export class CodexAppServerClient {
         if (method === 'thread/status/changed') {
             const statusType = params?.status?.type;
             if (statusType === 'idle' && this.pendingTurnCompletion) {
-                this.emitRawTurnCompletion(this._turnId, 'completed', null, method);
+                const interrupted = Boolean(
+                    this.pendingInterrupt
+                    || (this._turnId && this.interruptRequestedTurnId === this._turnId),
+                );
+                this.emitRawTurnCompletion(this._turnId, interrupted ? 'interrupted' : 'completed', null, method);
             }
             return true;
         }
@@ -1445,6 +1456,7 @@ export class CodexAppServerClient {
             threadId: this._threadId,
             turnId: this._turnId,
         };
+        this.interruptRequestedTurnId = this._turnId;
         const doInterrupt = async () => {
             try {
                 await this.request('turn/interrupt', params, opts?.timeoutMs);
@@ -1472,6 +1484,7 @@ export class CodexAppServerClient {
         this.resolvePendingTurn(true);
         this._threadId = null;
         this._turnId = null;
+        this.interruptRequestedTurnId = null;
         this.threadDefaults = null;
         this.completedTurnIds.clear();
         this.rawFileChangesByItemId.clear();
