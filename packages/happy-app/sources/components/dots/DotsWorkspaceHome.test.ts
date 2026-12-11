@@ -10,6 +10,8 @@ const dot = { id: '55555555-5555-4555-8555-555555555555', name: '写作助理', 
 const deleteRequest = { schemaVersion: 1 as const, requestId: '33333333-3333-4333-8333-333333333333',
     action: 'delete' as const, dotId: dot.id };
 
+vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: { token: 'test' } }) }));
+vi.mock('@/sync/dotDispatchModels', () => ({ useDotDispatchModelsPolicy: () => ({ value: { policy: { agents: [] } } }) }));
 vi.mock('react-native', async () => {
     const module = await import('react');
     const host = (name: string) => (props: any) => module.createElement(name, props, props.children);
@@ -32,11 +34,12 @@ vi.mock('expo-crypto', () => ({ randomUUID: mocks.uuid }));
 vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/sync/storage', () => ({
+    useMachine: () => null,
     storage: { getState: () => ({ sessions: {} }) },
     useSession: () => ({ presence: 'online', thinking: false }),
 }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: vi.fn() } }));
-vi.mock('@/sync/serverConfig', () => ({ isDotSetupWeb: () => false }));
+vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'http://test', isDotSetupWeb: () => false }));
 vi.mock('@/sync/testloopDotsNavigation', () => ({ createTestloopDotsNavigationGuard: () => ({
     update: vi.fn(), invalidate: vi.fn(), begin: vi.fn(),
 }) }));
@@ -347,11 +350,8 @@ it('shows collapsed chat pickers and follows the selected model effort rules', a
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await pick(renderer, '对话推理强度', 'low');
     expect(texts(renderer)).toContain('low');
-    await pick(renderer, '对话模型', 'gpt-6.2-flat');
-    expect(texts(renderer)).toContain('GPT 6.2 Flat');
-    expect(texts(renderer)).toContain('low');
-    expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '对话推理强度')).toBe(false);
-    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    const modelPicker = renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '对话模型');
+    expect(modelPicker?.props.sections[0].options.map((option: any) => option.key)).not.toContain('gpt-6.2-flat');
     await pick(renderer, '对话模型', 'gpt-6.2-astra');
     expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await press(button(renderer, '保存 Dot'));

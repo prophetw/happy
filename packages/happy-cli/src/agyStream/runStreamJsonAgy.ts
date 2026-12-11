@@ -48,7 +48,7 @@ import { createAgyBackend, shouldUseSdkEngine } from './createAgyBackend';
 import { AgyAcpBackend } from './AgyAcpBackend';
 import { agyStreamJsonPermissionError, bypassesAgyApprovals, unsupportedAgyPermission } from './permissionModes';
 import { mergeAcpSessionConfigIntoMetadata } from '@/agent/acp/sessionConfigMetadata';
-import { DEFAULT_AGY_MODEL } from './constants';
+import { DEFAULT_AGY_MODEL, defaultAgyStreamModel } from './constants';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
 import { extractSessionTitle } from './title';
 import {
@@ -123,9 +123,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const native = acp || !shouldUseSdkEngine({ cwd: process.cwd(), permissionMode: initialPermissionMode,
     forceEngine: opts.forceEngine === 'sdk' ? 'sdk' : opts.forceEngine === 'cli' ? 'cli' : undefined });
   const discoveredModels = acp ? [] : await discoverAgyModels({ log });
-  const catalogDefault = native && !discoveredModels.some(model => model.code === DEFAULT_AGY_MODEL)
-    ? discoveredModels[0]?.code
-    : DEFAULT_AGY_MODEL;
+  const catalogDefault = native ? defaultAgyStreamModel(discoveredModels) : DEFAULT_AGY_MODEL;
   const initialModel = resolveAgyModelSelection(opts.model, opts.effort, discoveredModels) ?? catalogDefault ?? DEFAULT_AGY_MODEL;
 
   const initialConversationId = opts.resumeConversationId;

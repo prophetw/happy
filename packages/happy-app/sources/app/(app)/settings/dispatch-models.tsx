@@ -6,12 +6,13 @@ import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { useAuth } from '@/auth/AuthContext';
 import { ItemList } from '@/components/ItemList';
 import { NativeOptionsPicker } from '@/components/NativeOptionsPicker';
+import { DotChoicePicker } from '@/components/dots/DotDispatchDefaultsFields';
 import { Modal } from '@/modal';
 import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
-import { collectDotDispatchCatalog, countDispatchDefaults, countHiddenDispatchChoices, emptyDispatchPolicy,
+import { collectDotDispatchCatalog, countDispatchDefaults, countHiddenDispatchChoices, emptyDispatchPolicy, withDispatchModelDefaults,
     withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 const FOLLOW_SYSTEM = '__system__';
@@ -49,7 +50,7 @@ function Editor({ server, token }: { server: string; token: string }) {
         hidden.models || hidden.efforts || hidden.permissionModes
             ? `当前隐藏 ${hidden.models} 个模型、${hidden.efforts} 个推理档位、${hidden.permissionModes} 个权限模式`
             : '',
-        defaults ? `${defaults} 个执行器使用自定义默认权限` : '',
+        defaults ? `已设置 ${defaults} 项自定义默认值` : '',
     ].filter(Boolean).join('；') || '当前没有隐藏任何选项，Dot 使用连接授权的完整目录';
 
     const update = (next: DotDispatchModelsPolicy) => {
@@ -63,12 +64,12 @@ function Editor({ server, token }: { server: string; token: string }) {
         setSaving(true);
         setStatus('');
         try {
-            const result = await saveDotDispatchModelsPolicy(server, token, base.version, next);
+            const result = await saveDotDispatchModelsPolicy(server, token, base.version, next, base.defaultsVersion);
             if (result.saved) {
                 acceptSaved(result.current);
                 setDraft(undefined);
                 setConflict(undefined);
-                setStatus('已保存，对账号下各 Dot 后续新派发生效；已在运行的任务保持原启动选项。');
+                setStatus('已保存。设置用于后续派发和 Dot 对话模型选择。');
             } else {
                 setConflict(result.current);
                 setStatus('设置已在别处修改，你的草稿已保留。');
@@ -82,7 +83,7 @@ function Editor({ server, token }: { server: string; token: string }) {
     };
     const restore = async () => {
         if (!base || pending.current || latest) return;
-        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '将清除所有隐藏设置和自定义默认权限，Dot 可以使用各连接已授权的全部模型、推理档位和权限模式，并按系统规则选择权限。已保存的设置会立即被替换。',
+        const confirmed = await Modal.confirm('恢复 Dot 派发模型默认值', '清除账号的隐藏选项以及默认模型、推理强度和权限，恢复各执行器的系统默认值。保存后立即生效。',
             { cancelText: '取消', confirmText: '恢复默认' });
         if (confirmed) await save(emptyDispatchPolicy());
     };
@@ -99,7 +100,7 @@ function Editor({ server, token }: { server: string; token: string }) {
         <Card>
             <Text style={[styles.title, { color: theme.colors.text }]}>可供 Dot 派发的模型</Text>
             <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
-                这里只影响 Dot 通过助手连接派发新任务时可看到的模型、推理档位和权限模式，不改变手动会话的模型目录，也不扩大任何授权。未做任何设置时，Dot 可以使用连接本来已授权的全部选项；取消勾选即对后续派发隐藏该模型、推理档位或权限模式。默认权限只在没有当次明确选择时生效。
+                勾选的模型和推理档位可用于后续派发。创建或编辑 Dot 主对话时，只显示对应宿主也支持的选项。当次派发明确指定的选项和 Dot 专属设置优先于账号默认值。
             </Text>
             <Text style={[styles.body, { color: theme.colors.textSecondary }]}>
                 {summary}。{hidden.models || hidden.efforts || hidden.permissionModes
@@ -147,10 +148,42 @@ function Editor({ server, token }: { server: string; token: string }) {
                 ? '跟随系统'
                 : visiblePermissionModes.find(mode => mode.key === selectedDefaultKey)?.label ?? selectedDefaultKey;
             const savedDefaultLabel = agent.permissionModes.find(mode => mode.key === savedDefaultMode)?.label ?? savedDefaultMode;
+            const models = agent.availableModels;
+            const systemModel = agent.systemModels.length === 1 ? models.find(m => m.model === agent.systemModels[0]) : undefined;
+            const savedModel = models.find(m => m.model === agentRow?.defaultModel);
+            const effectiveModel = savedModel ?? systemModel;
+            const efforts = effectiveModel?.efforts ?? [];
+            const savedEffort = efforts.find(e => e.key === agentRow?.defaultEffort && (!agentRow.defaultModel || savedModel));
+            const systemLabel = systemModel ? `跟随系统 · ${systemModel.label}` : '跟随系统';
             return <Card key={agent.agent}>
                 <View style={styles.agentHeader}>
                     <Text accessibilityRole="header" style={[styles.agentTitle, { color: theme.colors.text }]}>{agent.label}</Text>
                     <Text style={[styles.badge, { color: theme.colors.textSecondary }]}>{agent.models.length - agentHidden.models}/{agent.models.length} 个模型</Text>
+                </View>
+                <View style={styles.defaultMode}>
+                    <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>默认模型</Text>
+                    <DotChoicePicker title={`${agent.label} 默认模型`} value={savedModel?.model ?? FOLLOW_SYSTEM}
+                        label={savedModel?.label ?? systemLabel} disabled={false}
+                        choices={[{ key: FOLLOW_SYSTEM, label: systemLabel }, ...models.map(m => ({ key: m.model, label: m.label }))]}
+                        onSelect={key => {
+                            const next = key === FOLLOW_SYSTEM ? systemModel : models.find(m => m.model === key);
+                            update(withDispatchModelDefaults(policy, agent.agent, key === FOLLOW_SYSTEM ? undefined : key,
+                                next?.efforts.some(e => e.key === agentRow?.defaultEffort) ? agentRow?.defaultEffort : undefined));
+                        }} />
+                    <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>默认推理强度</Text>
+                    <DotChoicePicker title={`${agent.label} 默认推理强度`} value={savedEffort?.key ?? FOLLOW_SYSTEM}
+                        label={savedEffort?.label ?? '跟随系统'} disabled={false}
+                        choices={[{ key: FOLLOW_SYSTEM, label: '跟随系统' }, ...efforts]}
+                        onSelect={key => update(withDispatchModelDefaults(policy, agent.agent, savedModel?.model,
+                            key === FOLLOW_SYSTEM ? undefined : key))} />
+                    {!efforts.length && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>当前默认模型没有已确认的可选推理档位。可选择一个已上报档位的模型。</Text>}
+                    {((agentRow?.defaultModel && !savedModel) || (agentRow?.defaultEffort && !savedEffort)) &&
+                        <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>已保存的默认选项当前不可用，派发时会使用可用的默认值。</Text>}
+                    {(agentRow?.defaultModel || agentRow?.defaultEffort) && <Pressable accessibilityRole="button"
+                        accessibilityLabel={`恢复 ${agent.label} 默认模型和推理强度`} style={styles.action}
+                        onPress={() => update(withDispatchModelDefaults(policy, agent.agent))}>
+                        <Text style={[styles.actionText, { color: theme.colors.textLink }]}>恢复此执行器的系统模型和推理强度</Text>
+                    </Pressable>}
                 </View>
                 {everyModelHidden && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
                     该执行器的模型已全部隐藏，Dot 不能派发到 {agent.label}。

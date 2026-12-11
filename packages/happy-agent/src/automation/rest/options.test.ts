@@ -178,6 +178,19 @@ describe('owner account dispatch visibility policy', () => {
             .toMatchObject({ model: 'gpt-6.1-sol', effort: 'any-level' });
     });
 
+    it('resolves omitted reasoning on the chosen account default and its native alias, retaining explicit and system precedence', () => {
+        const row = { agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, defaultModel: 'default', defaultEffort: 'low' };
+        const policy = { version: 1 as const, agents: [row] };
+        expect(resolve({ agent: 'codebuddy' }, policy)).toMatchObject({ model: 'default', effort: 'low' });
+        expect(resolve({ agent: 'codebuddy', model: 'machine-default' }, policy).effort).toBe('low');
+        expect(resolve({ agent: 'codebuddy', effort: 'high' }, policy).effort).toBe('high');
+        expect(resolve({ agent: 'codebuddy', model: 'allowed-model' }, policy).effort).toBe('max');
+        expect(resolve({ agent: 'codebuddy' }, { ...policy, agents: [{ ...row, defaultModel: 'allowed-model', defaultEffort: 'low' }] }))
+            .toMatchObject({ model: 'allowed-model', effort: 'max' });
+        expect(resolve({ agent: 'codebuddy' }, { version: 1, agents: [] }).effort).toBe('');
+        expect(filterCatalogForDispatchPolicy(view(entries), policy, entries).agents.find(entry => entry.agent === 'codebuddy')?.defaultEffort).toBe('low');
+    });
+
     it('removes hidden models from the reply and from every CodeBuddy/effort duplicate', () => {
         const filtered = filterCatalogForDispatchPolicy(view(entries), policy);
         const filteredCodex = filtered.agents.find(entry => entry.agent === 'codex')!;

@@ -1749,7 +1749,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     // Create realtime machine session
     const apiMachine = api.machineSyncClient(machine, automationUserID ? ({ serverUrl, token }) =>
-      verifyAutomationWorkerOwner(serverUrl, token, automationUserID) : undefined);
+      verifyAutomationWorkerOwner(serverUrl, token, automationUserID) : undefined, options.automation?.codexDefaultModel);
     updateSleepMetadata = apiMachine.updateSessionMetadata.bind(apiMachine);
     connectionReady = () => apiMachine.isReady();
 
@@ -1792,6 +1792,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
                 efforts: entry.efforts, defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode,
                 defaultEffort: entry.defaultEffort,
+                ...(entry.modelEfforts ? { modelEfforts: entry.modelEfforts } : {}),
+                ...(entry.currentModel ? { currentModel: entry.currentModel } : {}),
                 ...(entry.codebuddy ? { codebuddy: entry.codebuddy } : {}),
             }));
             return { defaultAgent: automationDefaultAgent(entries), catalog, policy: options.automation?.registration.launchOptions,

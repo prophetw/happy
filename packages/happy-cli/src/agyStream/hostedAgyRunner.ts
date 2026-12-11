@@ -11,8 +11,8 @@ import { openHostedAgyTransport } from './hostedAgyTransport';
 
 type Transport = Awaited<ReturnType<typeof openHostedAgyTransport>>;
 type Servers = Record<string, unknown>;
-const supportedModel = 'claude-sonnet-5-5';
 const nativeNotFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+const nativeQuota = /^⚠ Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in [\dhms .]+\.$/;
 
 // The installed SDK leaves a request pending if its peer exits. Every RPC is also fenced by its transport.
 function rpc<T>(operation: Promise<T>, signal: AbortSignal, timeoutMs?: number): Promise<T> {
@@ -76,20 +76,53 @@ class AgySession {
         if (this.selector(name)?.currentValue !== code) throw Error('hosted_model_effort_unsupported');
     }
 
-    async modelOption(): Promise<HostedModelOption> {
-        await this.select('model', supportedModel);
-        const model = flattenConfigSelectOptions(this.selector('model')!.options).find(option => option.code === supportedModel)!;
+    private modelChoices() {
+        return flattenConfigSelectOptions(this.selector('model')?.options ?? []);
+    }
+
+    private currentOption(): HostedModelOption {
+        const model = this.modelChoices().find(option => option.code === this.selector('model')?.currentValue);
+        if (!model) throw Error('hosted_model_effort_unsupported');
         const thought = this.selector('thought_level');
         const normalize = (value: string) => value === 'extra' ? 'xhigh' : value;
         const levels = thought ? flattenConfigSelectOptions(thought.options).map(option => normalize(option.code))
             .filter(level => hostedDotEffortSchema.safeParse(level).success) : ['none'];
         const preferred = thought ? normalize(thought.currentValue) : 'none';
         if (!levels.includes(preferred)) throw Error('hosted_model_effort_unsupported');
-        return { code: model.code, value: model.value, thinkingLevels: [...new Set(levels)], defaultThinkingLevel: preferred, isDefault: true };
+        return { code: model.code, value: model.value, thinkingLevels: [...new Set(levels)], defaultThinkingLevel: preferred };
+    }
+
+    /** Only the disposable discovery session visits every model. */
+    async discover(defaults: HostedDotSettings): Promise<HostedModelOption[]> {
+        const initialModel = this.selector('model')?.currentValue;
+        const models: HostedModelOption[] = [];
+        for (const choice of this.modelChoices()) {
+            try {
+                await this.select('model', choice.code);
+                models.push(this.currentOption());
+            } catch (error) {
+                if (!(error instanceof Error && error.message === 'hosted_model_effort_unsupported')
+                    && !(error && typeof error === 'object' && 'code' in error && error.code === -32602)) throw error;
+            }
+        }
+        if (!models.length) throw Error('hosted_model_effort_unsupported');
+        const configured = models.find(option => option.code === defaults.model);
+        const preferred = configured
+            ?? models.find(option => option.code === initialModel) ?? models[0];
+        preferred.isDefault = true;
+        if (configured?.thinkingLevels.includes(defaults.effort)) configured.defaultThinkingLevel = defaults.effort;
+        return models;
+    }
+
+    assertSettings(settings: HostedDotSettings) {
+        const active = this.currentOption();
+        if (active.code !== settings.model || active.defaultThinkingLevel !== settings.effort)
+            throw Error('hosted_model_effort_unsupported');
     }
 
     async apply(settings: HostedDotSettings) {
-        const option = await this.modelOption();
+        await this.select('model', settings.model);
+        const option = this.currentOption();
         if (settings.model !== option.code || !option.thinkingLevels.includes(settings.effort)) throw Error('hosted_model_effort_unsupported');
         const thought = this.selector('thought_level');
         if (thought) {
@@ -99,19 +132,24 @@ class AgySession {
             if (!native) throw Error('hosted_model_effort_unsupported');
             await this.select('thought_level', native.code);
         }
+        this.assertSettings(settings);
     }
 }
 
 export async function probeAgyHostedModels(raw: unknown): Promise<HostedModelOption[]> {
     const launch = AgyHostedLaunch.strict().parse(raw);
+    return discoverHostedModels(launch.executable, launch);
+}
+
+async function discoverHostedModels(executable: string, defaults: HostedDotSettings): Promise<HostedModelOption[]> {
     const directory = await mkdtemp(join(tmpdir(), 'happy-agy-models-'));
     let transport: Transport | undefined;
     try {
-        transport = await openHostedAgyTransport({ executable: launch.executable, agyHome: directory,
+        transport = await openHostedAgyTransport({ executable, agyHome: directory,
             instructions: 'Return the available model configuration.', servers: {}, currentServers: () => ({}) });
         const native = new AgySession(transport, () => {});
         await native.start();
-        return [await native.modelOption()];
+        return await native.discover(defaults);
     } finally {
         try { await transport?.close(); } finally { await rm(directory, { recursive: true, force: true }); }
     }
@@ -207,7 +245,7 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
     return {
         runner: 'agy', supportsSteering: false, supportsBootstrap: false,
         async connect(initial) { await open(initial, await instructionsNow()); },
-        async readModels() { return [await session!.modelOption()]; },
+        async readModels() { return discoverHostedModels(config.executable, config); },
         recoverNativeThread: reconcile, reconcileNativeThread: reconcile,
         async applyTaskServers(next) { await open(next, currentInstructions); return true; },
         async ensureProjectGateways(next) {
@@ -235,7 +273,7 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             if (!content.length) throw Error('hosted_agy_empty_input');
             if (hash(currentServers()) !== hash(servers) ||
                 !host.admissionPermits(false) || host.isStopping() || session !== native) return;
-            if (settings.model !== supportedModel) throw Error('hosted_model_effort_unsupported');
+            native.assertSettings(settings);
             let settled!: () => void;
             const closed = new Promise<void>(resolve => { settled = resolve; });
             const turn: LiveTurn = { id: 'agy-' + hash([state.epoch, row.id]), row, started: false, number: 0, text: '',
@@ -244,10 +282,14 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
             live = turn;
             const finish = (status: 'completed' | 'failed' | 'interrupted') => host.notificationTransaction(() => {
+                const quota = status === 'completed' && nativeQuota.test(turn.text.trim());
+                if (quota) status = 'failed';
                 started(turn); visible(turn);
                 add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status },
                     { id: 'turn-end:' + turn.id, turn: turn.id }));
-                host.finishInput(row, { status, ...(status === 'failed' ? { failure: { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
+                host.finishInput(row, { status, ...(status === 'failed' ? { failure: quota
+                    ? { code: 'hosted_model_usage_limit', reason: 'AGY 账号配额已用尽。' }
+                    : { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
                 host.persist();
             });
             try {

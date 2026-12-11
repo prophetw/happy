@@ -4,7 +4,7 @@ import { createDotDispatchModelsReader } from './dotDispatchModels';
 
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value), 'utf8').toString('base64');
 const record = (policy: DotDispatchModelsPolicy, version = 1) =>
-    Response.json({ key: 'dots:dispatch-models', version, value: encode(policy) });
+    Response.json({ values: [{ key: 'dots:dispatch-models', version, value: encode(policy) }] });
 const policyFor = (agent: string, model: string): DotDispatchModelsPolicy => ({
     version: 1, agents: [{ agent, hiddenModels: [model], hiddenEfforts: {}, hiddenPermissionModes: [] }],
 });
@@ -25,13 +25,13 @@ describe('account Dot dispatch policy reader', () => {
         });
         await expect(reader.get()).resolves.toEqual(policy);
         expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(fetchMock.mock.calls[0]![0]).toBe('https://relay.example/v1/kv/dots%3Adispatch-models');
+        expect(fetchMock.mock.calls[0]![0]).toBe('https://relay.example/v1/kv/bulk');
         expect((fetchMock.mock.calls[0]![1] as { headers: Record<string, string> }).headers.Authorization).toBe('Bearer token-a');
         now = 50;
         await expect(reader.get()).resolves.toEqual(policy);
         expect(fetchMock).toHaveBeenCalledTimes(1);
         now = 150;
-        fetchMock.mockResolvedValueOnce(Response.json({ error: 'Key not found' }, { status: 404 }));
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [] }));
         await expect(reader.get()).resolves.toEqual(emptyDotDispatchModelsPolicy);
         expect(fetchMock).toHaveBeenCalledTimes(2);
     });

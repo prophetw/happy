@@ -62,7 +62,7 @@ export const AgyHostedLaunch = z.object({
     environment: z.tuple([]).default([]),
     provider: z.literal('antigravity').default('antigravity'),
     providerConfig: z.strictObject({}).default({}),
-    model: z.literal('claude-sonnet-5-5'),
+    model: z.string().min(1).max(256),
     effort: hostedDotEffortSchema,
 });
 export const AgyHostedDotConfig = z.strictObject({

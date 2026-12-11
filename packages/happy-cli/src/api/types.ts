@@ -180,6 +180,7 @@ export const MachineMetadataSchema = z.object({
   }).optional(),
   // Installed Codex's catalog, refreshed periodically without starting a thread.
   codexModels: z.object({
+    dispatchDefaultModel: z.string().optional(),
     options: z.array(z.object({
       code: z.string(),
       value: z.string(),

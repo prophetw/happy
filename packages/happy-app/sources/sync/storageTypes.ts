@@ -654,6 +654,7 @@ export const MachineMetadataSchema = z.object({
     }).passthrough().optional().catch(undefined),
     // Installed Codex's model/list catalog, refreshed by the daemon.
     codexModels: z.object({
+        dispatchDefaultModel: z.string().optional(),
         options: z.array(z.object({
             code: z.string(),
             value: z.string(),

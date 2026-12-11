@@ -10,9 +10,12 @@ import { t } from '@/text';
 import { useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
-import { storage, useSession } from '@/sync/storage';
+import { storage, useSession, useMachine } from '@/sync/storage';
 import { sync } from '@/sync/sync';
-import { isDotSetupWeb } from '@/sync/serverConfig';
+import { getServerUrl, isDotSetupWeb } from '@/sync/serverConfig';
+import { useAuth } from '@/auth/AuthContext';
+import { useDotDispatchModelsPolicy } from '@/sync/dotDispatchModels';
+import { dotConversationModels } from '@/sync/dotConversationModels';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
@@ -63,6 +66,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
 }) {
     const { theme } = useUnistyles();
     const data = useDotsWorkspace(session.id, workspaceId, active);
+    const { credentials } = useAuth();
+    const preferences = useDotDispatchModelsPolicy(getServerUrl(), active ? credentials?.token : undefined);
+    const machine = useMachine(session.metadata?.machineId ?? '');
     const currentData = React.useRef(data);
     currentData.current = data;
     const { connections, workspaces, manageDot } = useLocalSearchParams<{ connections?: string; workspaces?: string; manageDot?: string }>();
@@ -211,10 +217,12 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const formError = data.errorFor(editing?.id) || openError;
     const archiveError = data.archiveError;
     const workspaceError = data.error || openError;
-    const agentOptionsFor = (targetAgent: DotConversationAgent) => (
+    const nativeOptionsFor = (targetAgent: DotConversationAgent) => (
         snapshot?.agentModelOptions?.[targetAgent]
         ?? (targetAgent === 'codex' ? (snapshot?.modelOptions ?? []) : [])
     );
+    const chatCatalog = (targetAgent: DotConversationAgent) => dotConversationModels(targetAgent,
+        preferences.value ? nativeOptionsFor(targetAgent) : [], preferences.value?.policy.agents.find(row => row.agent === targetAgent), machine?.metadata);
     const activeAgent = editing ? (editing.settings?.agent ?? 'codex') : agent;
     const claudeAvailable = Boolean(snapshot?.agentModelOptions?.claude?.length);
     const agyAvailable = Boolean(snapshot?.agentModelOptions?.agy?.length);
@@ -224,7 +232,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         ...(agyAvailable ? [{ key: 'agy', label: 'AGY' }] : []),
     ];
     const agentLabel = { codex: 'Codex', claude: 'Claude Code', agy: 'AGY' }[activeAgent];
-    const modelOptions = agentOptionsFor(activeAgent);
+    const modelOptions = chatCatalog(activeAgent).options;
     const chatSettingsValid = (editing && !chatSettingsChanged) || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
     const modelChoices = modelOptions.map(option => ({ key: option.code, label: option.value }));
     const selectedModel = modelOptions.find(option => option.code === model);
@@ -236,15 +244,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         : '当前宿主尚未支持在此选择执行项目。新建 Dot 后可以聊天。';
     const selectAgent = (nextAgent: DotConversationAgent) => {
         setAgent(nextAgent);
-        const options = agentOptionsFor(nextAgent);
-        const preferred = nextAgent === 'codex'
-            ? (options.find(option => option.code === 'gpt-6.1-sol') ?? options.find(option => option.isDefault))
-            : (options.find(option => option.isDefault) ?? options.find(option => option.code === 'default'));
-        const option = preferred ?? options[0];
-        setModel(option?.code ?? '');
-        setEffort(nextAgent === 'codex' && preferred?.thinkingLevels.includes('xhigh')
-            ? 'xhigh'
-            : (option?.defaultThinkingLevel ?? option?.thinkingLevels[0] ?? ''));
+        const choice = chatCatalog(nextAgent);
+        setModel(choice.model);
+        setEffort(choice.effort);
     };
     const selectModel = (code: string) => {
         const option = modelOptions.find(candidate => candidate.code === code);
@@ -253,12 +255,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
     const openCreate = () => {
-        setAgent('codex');
-        const codexOptions = agentOptionsFor('codex');
-        const preferred = codexOptions.find(option => option.code === 'gpt-6.1-sol');
-        const option = preferred ?? codexOptions[0];
-        setModel(option?.code ?? '');
-        setEffort(preferred?.thinkingLevels.includes('xhigh') ? 'xhigh' : option?.defaultThinkingLevel ?? '');
+        selectAgent('codex');
         setWorkerInstruction('');
         setCreating(true);
     };
@@ -285,14 +282,17 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
             <View style={[s.row, { justifyContent: 'space-between' }]}><View style={{ gap: 7, flex: 1, minWidth: 160 }}>
                 <Text accessibilityRole="header" style={s.title}>Dots</Text><Text style={s.muted}>你的长期助理与正在推进的工作。</Text>
-            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready} onPress={openCreate}
-                style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
+            </View><Pressable accessibilityRole="button" accessibilityLabel="新建 Dot" disabled={!data.ready || !preferences.value} onPress={openCreate}
+                style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready && preferences.value ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel={t('workspaces.title')} disabled={!active} onPress={() => setManagingWorkspaces(true)} style={s.button}>
                     <Text style={s.muted}>{t('workspaces.title')}</Text></Pressable>
             </View>
             {limits && <Text style={s.muted}>{limits}</Text>}
+            {preferences.value === null && <DotsErrorBanner message="无法读取账号的 Dot 模型设置。">
+                <Pressable accessibilityRole="button" onPress={preferences.reload}><Text style={s.muted}>重试读取设置</Text></Pressable>
+            </DotsErrorBanner>}
             {workspaceError && <DotsErrorBanner message={workspaceError} />}
             {archiveError && <DotsErrorBanner message={archiveError}>
                 <Pressable accessibilityRole="button" accessibilityLabel="重试本地归档" disabled={data.archivePending} onPress={() => data.retryArchive()}
@@ -356,7 +356,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text style={s.muted}>推理强度</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
-                    {!modelOptions.length && <Text style={s.muted}>宿主尚未提供模型目录，请等待宿主启动后刷新。不会静默回退模型或强度。</Text>}
+                    {!modelOptions.length && <Text style={s.muted}>{!preferences.value ? '正在等待账号模型设置。'
+                        : nativeOptionsFor(activeAgent).length ? '账号可见选项与此宿主的模型、推理档位没有交集。请调整模型设置或选择其他后端。'
+                        : '宿主尚未提供模型目录，请等待宿主启动后刷新。'}</Text>}
+                    {editing?.settings && preferences.value && !modelOptions.some(option => option.code === editing.settings?.model
+                        && option.thinkingLevels.includes(editing.settings.effort)) && <Text style={s.muted}>已保存的对话选择当前不可选。修改其他设置会保留原选择。</Text>}
                     </>}
                     {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}

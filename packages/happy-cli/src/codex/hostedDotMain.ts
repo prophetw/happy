@@ -982,6 +982,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             });
         }
         const startupSettings = { ...settings };
+        const settingsFile = join(dir, 'settings.json');
+        const settingsSchema = hostedDotSettingsSchema.strict();
+        if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
         await backend.connect(taskServers);
         models = await backend.readModels();
         const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort));
@@ -989,11 +992,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (!supports(value))
                 throw new Error('hosted_model_effort_unsupported');
         };
-        const settingsFile = join(dir, 'settings.json');
-        const settingsSchema = hostedDotSettingsSchema.strict();
-        if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
         validateSettings(settings);
-        if (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort) {
+        if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort)) {
             await backend.applySettings(settings);
         }
         let deferredNativeRecovery = state.error === 'hosted_pending_delivery_queue_full';

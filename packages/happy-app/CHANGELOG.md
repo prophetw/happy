@@ -1,3 +1,8 @@
+# December 11 - Dot models and reasoning
+
+- Choose a main conversation model and reasoning level from the options your Dot host supports. Existing Dots keep their saved choices.
+- Set a default model and reasoning level for each task executor in Dot dispatch settings, or choose Follow System to restore its defaults.
+
 # December 11 - Choose projects for your Dot
 
 Requires the updated TestLoop host and Happy Control.

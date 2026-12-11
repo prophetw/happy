@@ -18,7 +18,7 @@ function metadata(overrides: Partial<MachineMetadata> = {}): MachineMetadata {
         cliAvailability: { claude: true, codex: true, gemini: false, openclaw: false, agy: true, codebuddy: true, detectedAt: 0 },
         codexModels: { options: [{ code: 'gpt-6.1-sol', value: 'GPT-6.1 Sol', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }], currentCode: 'gpt-6.1-sol' },
         claudeModels: { options: [{ code: 'claude-opus-5', value: 'Opus 5' }], currentCode: 'claude-opus-5' },
-        agyModels: { options: [{ code: 'Gemini 3.8 Flash', value: 'Gemini 3.8 Flash' }], currentCode: 'Gemini 3.8 Flash' },
+        agyModels: { options: [{ code: 'Gemini 4 Neon (High)', value: 'Gemini 4 Neon (High)' }], currentCode: 'Gemini 4 Neon (High)' },
         codebuddyOptions: {
             models: [{ code: 'default', value: 'Default' }, { code: 'deepseek-v4.1-flash', value: 'DeepSeek Flash' }],
             currentModelCode: 'deepseek-v4.1-flash', permissionModes: [
@@ -47,12 +47,12 @@ describe('Dot dispatch settings catalog', () => {
         expect(claude.models.map(model => model.model)).toEqual(['default', 'claude-opus-5']);
         expect(claude.models[0].efforts.map(effort => effort.key)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
         const agy = catalog.find(agent => agent.agent === 'agy')!;
-        expect(agy.models.map(model => model.model)).toEqual(['default', 'Gemini 3.8 Flash']);
-        expect(agy.models[1].efforts.map(effort => effort.key)).toEqual(['low', 'medium', 'high']);
+        expect(agy.models.map(model => model.model)).toEqual(['default', 'Gemini 4 Neon (High)']);
+        expect(agy.models[1].efforts.map(effort => effort.key)).toEqual(['high']);
         const codebuddy = catalog.find(agent => agent.agent === 'codebuddy')!;
         expect(codebuddy.models.map(model => model.model)).toEqual(['default', 'deepseek-v4.1-flash']);
         expect(codebuddy.models[1].efforts.map(effort => effort.key)).toEqual(['low', 'max']);
-        expect(codebuddy.models[0].efforts).toEqual([]);
+        expect(codebuddy.models[0].efforts.map(effort => effort.key)).toEqual(['low', 'max']);
         expect(codebuddy.permissionModes.map(mode => mode.key)).toEqual(['fullAccess', 'bypassPermissions', 'default']);
         expect(codebuddy.permissionModes.find(mode => mode.key === 'fullAccess')?.description).toContain('Skips all permission checks');
         expect(codex.permissionModes.map(mode => mode.key)).toEqual(['auto', 'safe-yolo', 'read-only', 'yolo', 'default']);
@@ -73,7 +73,7 @@ describe('Dot dispatch settings catalog', () => {
         // An agent with no live machine data but a saved hidden entry stays reachable.
         const legacy = collectDotDispatchCatalog([], { version: 1, agents: [{ agent: 'agy', hiddenModels: ['retired-agy'], hiddenEfforts: {}, hiddenPermissionModes: ['bypassPermissions'] }] });
         expect(legacy).toEqual([{ agent: 'agy', label: 'Antigravity', models: [{ model: 'retired-agy', label: 'retired-agy', efforts: [] }],
-            permissionModes: [{ key: 'bypassPermissions', label: 'bypassPermissions', description: null }] }]);
+            availableModels: [], systemModels: [], permissionModes: [{ key: 'bypassPermissions', label: 'bypassPermissions', description: null }] }]);
     });
 
     it('toggles models and per-model efforts without disturbing other choices', () => {

@@ -20,6 +20,15 @@ export type AgyEngine = 'legacy' | 'stream-json' | 'sdk' | 'acp';
 
 export const DEFAULT_AGY_ENGINE: AgyEngine = 'stream-json';
 
+/** The protocol that owns the model default of a new ordinary AGY session. */
+export async function defaultAgyLaunchEngine(cwd: string, configured: AgyEngine | null, permissionMode: import('@/api/types').PermissionMode): Promise<AgyEngine> {
+  if (configured) return configured;
+  const { shouldUseSdkEngine } = await import('./createAgyBackend');
+  if (shouldUseSdkEngine({ cwd, permissionMode })) return 'sdk';
+  const { supportsDefaultAgyAcp } = await import('./AgyAcpBackend');
+  return await supportsDefaultAgyAcp(cwd) ? 'acp' : 'stream-json';
+}
+
 export function parseAgyEngine(value: string | undefined | null): AgyEngine | null {
   if (!value) {
     return null;

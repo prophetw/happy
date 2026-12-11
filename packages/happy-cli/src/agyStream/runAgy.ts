@@ -15,8 +15,7 @@
 import { logger } from '@/ui/logger';
 import { readSettings } from '@/persistence';
 import { runAgy as runLegacyAgy } from '@/agy/runAgy';
-import { parseAgyEngine, resolveAgyEngine } from './engine';
-import { supportsDefaultAgyAcp } from './AgyAcpBackend';
+import { defaultAgyLaunchEngine, parseAgyEngine, resolveAgyEngine } from './engine';
 import { shouldUseSdkEngine } from './createAgyBackend';
 import { agyStreamJsonPermissionError, bypassesAgyApprovals, unsupportedAgyPermission } from './permissionModes';
 import { runStreamJsonAgy, type RunStreamJsonAgyOptions } from './runStreamJsonAgy';
@@ -38,9 +37,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   const cwd = process.cwd();
   const isFresh = !opts.resumeConversationId && !process.env.HAPPY_RECONNECT_SESSION_ID;
   if (isFresh && !configuredEngine && !opts.forceEngine
-      && !shouldUseSdkEngine({ cwd, permissionMode }) && await supportsDefaultAgyAcp(cwd)) {
-    engine = 'acp';
-  }
+      && await defaultAgyLaunchEngine(cwd, configuredEngine, permissionMode) === 'acp') engine = 'acp';
   if (engine === 'acp') {
     if (process.env.HAPPY_RECONNECT_SESSION_ID && !opts.resumeConversationId) {
       throw new Error('The saved AGY ACP session has no native session ID.');

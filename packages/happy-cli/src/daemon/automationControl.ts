@@ -177,7 +177,11 @@ export function createAutomationControl(deps: Dependencies) {
                 // Older workers validate the keys-only shape strictly. The
                 // account policy is filtered by the worker per grant so hidden
                 // items do not leak through the raw catalog here.
-                const agents = req.includeCodeBuddyDetails === true ? catalog : catalog.map(({ codebuddy, ...entry }) => entry);
+                const agents = catalog.map(({ codebuddy, modelEfforts, currentModel, ...entry }) => ({
+                    ...entry, ...(req.includeCodeBuddyDetails === true && codebuddy ? { codebuddy } : {}),
+                    ...(req.includeModelEfforts === true && modelEfforts ? { modelEfforts } : {}),
+                    ...(req.includeModelEfforts === true && currentModel ? { currentModel } : {}),
+                }));
                 return { version: 1, defaultAgent, agents };
             }
             if (req.operation === 'status') return { version: 1, sessionID: identifier(req.sessionID), process: deps.observe(identifier(req.sessionID)) };

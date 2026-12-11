@@ -336,8 +336,8 @@ export class ApiClient {
     return new ApiSessionClient(this.credential.token, session, this.credential, options);
   }
 
-  machineSyncClient(machine: Machine, verifyRelayTarget?: (target: RelayTarget) => Promise<void>): ApiMachineClient {
-    return new ApiMachineClient(this.credential.token, machine, this.credential, verifyRelayTarget);
+  machineSyncClient(machine: Machine, verifyRelayTarget?: (target: RelayTarget) => Promise<void>, codexDispatchDefault?: string): ApiMachineClient {
+    return new ApiMachineClient(this.credential.token, machine, this.credential, verifyRelayTarget, codexDispatchDefault);
   }
 
   push(): PushNotificationClient {

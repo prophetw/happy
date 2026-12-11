@@ -1,6 +1,11 @@
 {
   "entries": [
     {
+      "title": "December 11 - Dot models and reasoning",
+      "summary": "",
+      "markdown": "- Choose a main conversation model and reasoning level from the options your Dot host supports. Existing Dots keep their saved choices.\n- Set a default model and reasoning level for each task executor in Dot dispatch settings, or choose Follow System to restore its defaults."
+    },
+    {
       "title": "December 11 - Choose projects for your Dot",
       "summary": "Requires the updated TestLoop host and Happy Control.",
       "markdown": "- **Choose where a Dot can work** when you create it, or leave the project list empty to chat.\n- **Change its projects** from the same edit screen. Existing project selections are already filled in."
@@ -196,5 +201,5 @@
       "markdown": "- E2E encrypted sessions.\n- Voice assistant.\n- File manager with syntax highlighting.\n- Real-time sync across devices."
     }
   ],
-  "latestTitle": "December 11 - Choose projects for your Dot"
+  "latestTitle": "December 11 - Dot models and reasoning"
 }

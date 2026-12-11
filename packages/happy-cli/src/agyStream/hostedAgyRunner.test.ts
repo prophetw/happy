@@ -24,24 +24,27 @@ function setup() {
         markUnconfirmed: (row: HostedDotInputRow) => { row.status = 'unknown'; state.status = 'blocked'; },
         onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => true,
         readPreparedImages: () => [], rejectInput: vi.fn() } as unknown as HostedDotBackendHost;
-    mocks.open.mockImplementation(async () => {
+    mocks.open.mockImplementation(async ({ agyHome }) => {
+        let emit!: (value: object) => void, close!: () => void;
         let selected = 'other', effort = 'low', closed = false;
         const options = () => [
             { id: 'model', type: 'select', name: 'Model', currentValue: selected,
                 options: [{ value: 'other', name: 'Other' }, ...(modelVisible ? [{ value: model, name: 'Claude Sonnet 5.5' }] : [])] },
-            { id: 'thought_level', type: 'select', name: 'Thought level', currentValue: effort,
-                options: ['low', 'high'].map(value => ({ name: value, value })) },
+            ...(selected === model ? [{ id: 'thought_level', type: 'select', name: 'Thought level', currentValue: effort,
+                options: ['low', 'high'].map(value => ({ name: value, value })) }] : []),
         ];
-        const readable = new ReadableStream({ start(c) { send = v => c.enqueue({ jsonrpc: '2.0', ...v });
-            cut = () => { if (!closed) { closed = true; c.close(); } }; } });
+        const readable = new ReadableStream({ start(c) { emit = v => c.enqueue({ jsonrpc: '2.0', ...v });
+            close = () => { if (!closed) { closed = true; c.close(); } };
+            if (agyHome === config.agyHome) { send = emit; cut = close; }
+        } });
         const writable = new WritableStream({ write(msg) {
-            const reply = (result: object) => send({ id: msg.id, result });
+            const reply = (result: object) => emit({ id: msg.id, result });
             if (msg.method === 'initialize') reply({ protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.27' },
                 agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } });
             if (msg.method === 'session/new') reply({ sessionId: originalId, configOptions: options() });
             if (msg.method === 'session/load') {
                 loads.push(msg.params.sessionId);
-                send({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
+                emit({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
                     content: { type: 'text', text: 'Old transcript' } } } });
                 reply({ sessionId: echoLoad ? originalId : 'foreign-session', configOptions: options() });
             }
@@ -52,14 +55,14 @@ function setup() {
             if (msg.method === 'session/prompt') {
                 promptId = msg.id; prompts.push({ ...msg.params, persisted: saved.at(-1) });
                 if (respond) {
-                    send({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
+                    emit({ method: 'session/update', params: { sessionId: originalId, update: { sessionUpdate: 'agent_message_chunk',
                         content: { type: 'text', text: 'Hello' } } } });
                     reply({ stopReason: terminal });
                 }
             }
-            if (msg.method === 'session/cancel') send({ id: promptId, result: { stopReason: 'cancelled' } });
+            if (msg.method === 'session/cancel') emit({ id: promptId, result: { stopReason: 'cancelled' } });
         } });
-        return { stream: { readable, writable }, mcpServers: [], close: async () => cut() };
+        return { stream: { readable, writable }, mcpServers: [], close: async () => close() };
     });
     let servers: Record<string, unknown> = {};
     const backend = createAgyHostedBackend(host, config, () => servers);
@@ -67,16 +70,18 @@ function setup() {
     state.inputs.push(row);
     const start = () => backend.startTurn({ row, promptText: row.text, inputItems: [], settings: host.getSettings() });
     return { backend, state, row, host, events, prompts, loads, start, saved, cut: () => cut(),
+        end: () => send({ id: promptId, result: { stopReason: 'end_turn' } }),
         wait: () => { respond = false; }, mismatch: () => { echoLoad = false; }, hideModel: () => { modelVisible = false; },
         gateway: (next: Record<string, unknown>) => { servers = next; }, stopWith: (reason: string) => { terminal = reason; },
         update: (update: object) => send({ method: 'session/update', params: { sessionId: originalId, update } }) };
 }
-beforeEach(() => mocks.open.mockReset());
+beforeEach(() => { mocks.open.mockReset(); });
 
 it('persists handoff, streams only live output, reloads policy in the same native session, and retains legacy metadata', async () => {
     const f = setup();
     await f.backend.connect({});
-    expect(await f.backend.readModels()).toEqual([{ code: model, value: 'Claude Sonnet 5.5', thinkingLevels: ['low', 'high'],
+    expect(await f.backend.readModels()).toEqual([{ code: 'other', value: 'Other', thinkingLevels: ['none'], defaultThinkingLevel: 'none' },
+        { code: model, value: 'Claude Sonnet 5.5', thinkingLevels: ['low', 'high'],
         defaultThinkingLevel: 'high', isDefault: true }]);
     await f.start();
     expect(f.prompts[0]).toMatchObject({ sessionId: originalId, persisted: { input: 'dispatching', status: 'running' } });
@@ -104,6 +109,17 @@ it('blocks a dropped in-flight prompt without replay, including when native load
     await f.backend.disconnect();
 });
 
+it('records the terminal native quota notice as a failed reply', async () => {
+    const f = setup(); await f.backend.connect({}); f.wait();
+    const active = f.start(); await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
+    const warning = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 78h38m57s.';
+    f.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: warning } });
+    f.end(); await active;
+    expect(f.row.status).toBe('failed');
+    expect(f.events.some(event => event.ev.text === warning)).toBe(true);
+    await f.backend.disconnect();
+});
+
 it('accepts a tool turn only when the native packet arrives and confirms cancel from the prompt response', async () => {
     const f = setup(); await f.backend.connect({}); f.wait();
     const active = f.start(); await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
@@ -118,9 +134,11 @@ it('accepts a tool turn only when the native packet arrives and confirms cancel 
 it('probes without prompting, rejects a missing native model and never accepts a mismatched loaded ID', async () => {
     const f = setup();
     const request = { runner: 'agy', executable: config.executable, agyHome: config.agyHome, model, effort: 'high' };
-    expect((await probeAgyHostedModels(request))[0].code).toBe(model);
+    expect((await probeAgyHostedModels(request)).find(option => option.isDefault)?.code).toBe(model);
     expect(f.prompts).toHaveLength(0);
     await f.backend.connect({}); f.mismatch();
     await expect(f.backend.reconnectAndResume({})).rejects.toThrow('hosted_native_thread_mismatch');
-    f.hideModel(); await expect(probeAgyHostedModels(request)).rejects.toThrow('hosted_model_effort_unsupported');
+    f.hideModel(); expect((await probeAgyHostedModels(request)).map(option => option.code)).toEqual(['other']);
+    const missing = setup(); missing.hideModel();
+    await expect(missing.backend.connect({})).rejects.toThrow('hosted_model_effort_unsupported');
 });

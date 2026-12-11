@@ -805,7 +805,7 @@ export class ScopedWorker {
         // a daemon without it cannot honour overrides or discovery.
         const catalog = async (): Promise<OptionCatalog> => {
             if (!(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true });
+            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             return parsed.data;
@@ -819,7 +819,7 @@ export class ScopedWorker {
             // CodeBuddy model/effort evidence are filtered so hidden choices do
             // not keep costing tokens in the MCP reply.
             await check(true);
-            return { version: 1, ok: true, data: filterCatalogForDispatchPolicy(filterCatalogForGrant(reply, launchPolicy, live.options), dispatchPolicy) };
+            return { version: 1, ok: true, data: filterCatalogForDispatchPolicy(filterCatalogForGrant(reply, launchPolicy, live.options), dispatchPolicy, reply.agents) };
         }
         if (command.method === 'tasks.create') {
             const requested = taskOptionsSchema.parse(command.options ?? {});

@@ -112,6 +112,9 @@ export type AgyEffort = typeof AGY_EFFORTS[number];
  * for when Claude Code is rate-limited, so we should not default onto a Claude model.
  */
 export const DEFAULT_AGY_MODEL = 'Gemini 3.8 Flash (High)';
+export function defaultAgyStreamModel(options: readonly { code: string }[]): string | undefined {
+  return options.find(model => model.code === DEFAULT_AGY_MODEL)?.code ?? options[0]?.code;
+}
 export const DEFAULT_AGY_EFFORT: AgyEffort = 'high';
 
 /**

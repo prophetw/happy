@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     decodeDotDispatchModels,
     DOT_DISPATCH_MODELS_KEY,
+    DOT_DISPATCH_DEFAULTS_KEY,
     dotDispatchDefaultPermissionMode,
     dotDispatchModelsHasHiding,
     dotDispatchModelsPolicySchema,
@@ -57,11 +58,11 @@ describe('dot dispatch models policy', () => {
         const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal('fetch', fetchMock);
 
-        fetchMock.mockResolvedValueOnce(Response.json({ error: 'Key not found' }, { status: 404 }));
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [] }));
         await expect(readDotDispatchModels('https://relay.example/', 'tok-1', undefined))
             .resolves.toEqual({ policy: emptyDotDispatchModelsPolicy, version: -1 });
         expect(fetchMock).toHaveBeenLastCalledWith(
-            `https://relay.example/v1/kv/${encodeURIComponent(DOT_DISPATCH_MODELS_KEY)}`,
+            'https://relay.example/v1/kv/bulk',
             expect.objectContaining({
                 headers: expect.objectContaining({ Authorization: 'Bearer tok-1', 'Cache-Control': 'no-cache' }),
                 cache: 'no-store',
@@ -70,9 +71,15 @@ describe('dot dispatch models policy', () => {
         );
 
         const policy = { version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6-luna'], hiddenEfforts: {}, hiddenPermissionModes: [] }] };
-        fetchMock.mockResolvedValueOnce(Response.json({ key: DOT_DISPATCH_MODELS_KEY, version: 4, value: encode(policy) }));
+        const legacy = { key: DOT_DISPATCH_MODELS_KEY, version: 4, value: encode(policy) };
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [legacy] }));
         await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined))
             .resolves.toEqual({ policy, version: 4 });
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [legacy, { key: DOT_DISPATCH_DEFAULTS_KEY, version: 1,
+            value: encode({ version: 1, agents: [{ agent: 'codex', defaultEffort: 'high' }] }) }] }));
+        await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined)).resolves.toMatchObject({
+            version: 4, defaultsVersion: 1, policy: { agents: [{ hiddenModels: ['gpt-6-luna'], defaultEffort: 'high' }] },
+        });
 
         fetchMock.mockResolvedValueOnce(Response.json({ error: 'Route not found' }, { status: 404 }));
         await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined)).rejects.toThrow('dot_dispatch_models_read_failed');
@@ -80,7 +87,7 @@ describe('dot dispatch models policy', () => {
         fetchMock.mockResolvedValueOnce(Response.json({ error: 'Unauthorized' }, { status: 401 }));
         await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined)).rejects.toThrow('dot_dispatch_models_read_failed');
 
-        fetchMock.mockResolvedValueOnce(Response.json({ key: 'dots:other', version: 0, value: encode(policy) }));
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [{ key: 'dots:other', version: 0, value: encode(policy) }] }));
         await expect(readDotDispatchModels('https://relay.example', 'tok-2', undefined)).rejects.toThrow();
     });
 });

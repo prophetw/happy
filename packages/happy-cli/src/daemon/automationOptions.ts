@@ -1,6 +1,7 @@
 import type { MachineMetadata } from '@/api/types';
 import { taskOptionsSchema, type CodeBuddyOptionsDetails } from 'happy-agent/automation';
 import { AGY_EFFORTS } from '../agyStream/constants';
+import { agyDispatchModelEfforts, DOT_CODEX_DEFAULT_MODEL } from '@slopus/happy-wire';
 
 /**
  * Launch option catalog for delegated (automation REST) sessions.
@@ -20,13 +21,15 @@ export type AutomationAgentCatalog = {
     defaultPermissionMode: string;
     /** Empty string = no effort flag passed to the CLI. */
     defaultEffort: string;
+    modelEfforts?: Record<string, string[]>;
+    currentModel?: string;
     codebuddy?: CodeBuddyOptionsDetails;
 };
 
 export const AUTOMATION_DEFAULT_AGENT = 'codex' as const;
 export const CODEX_AUTOMATION_DEFAULTS = {
     agent: AUTOMATION_DEFAULT_AGENT,
-    model: 'gpt-6.2-sol',
+    model: DOT_CODEX_DEFAULT_MODEL,
     permissionMode: 'default',
     effort: 'max',
 } as const;
@@ -81,19 +84,26 @@ export function buildAutomationCatalog(metadata: MachineMetadata | null | undefi
     ];
     const agents: AutomationAgentCatalog[] = [
         { agent: 'codex', models: codexModels, permissionModes: CODEX_PERMISSION_MODES, efforts: [...codexEfforts],
+            modelEfforts: Object.fromEntries((metadata?.codexModels?.options ?? []).map(model => [model.code, model.thinkingLevels])),
             defaultModel: codexDefaultModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
             defaultEffort: codexDefaultModel ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
+            ...(metadata?.claudeModels?.currentCode ? { currentModel: metadata.claudeModels.currentCode } : {}),
             defaultModel: CLAUDE_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
             defaultEffort: CLAUDE_AUTOMATION_DEFAULTS.effort },
     ];
-    if (metadata?.agyModels) agents.push({ agent: 'agy',
+    if (metadata?.agyModels) {
+        const keys = metadata.agyModels.options.map(option => option.code);
+        const current = metadata.agyModels.currentCode;
+        const modelEfforts = Object.fromEntries(['default', ...keys].map(key => [key, agyDispatchModelEfforts(key, keys, current)]));
+        agents.push({ agent: 'agy', modelEfforts, ...(current ? { currentModel: current } : {}),
         models: [{ key: 'default', name: metadata.agyModels.currentCode ?? 'Default model' },
             ...metadata.agyModels.options.filter(m => m.code !== 'default')
                 .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }))],
         permissionModes: [{ key: 'default', name: 'Default' }, { key: 'bypassPermissions', name: 'Yolo' }],
-        efforts: [...AGY_EFFORTS], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
-    });
+        efforts: [...new Set([...AGY_EFFORTS, ...Object.values(modelEfforts).flat()])], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+        });
+    }
     if (metadata?.cliAvailability?.codebuddy === true) {
         const catalog = metadata.codebuddyOptions;
         const models = (catalog?.models ?? [])

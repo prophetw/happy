@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { logger } from '@/ui/logger';
 import { configuration } from '@/configuration';
 import { AsyncLock } from '@/utils/lock';
-import type { Credentials } from '@/persistence';
+import { readSettings, type Credentials } from '@/persistence';
 import { RelaySwitchController, type RelayTarget } from '@/relay/relaySwitch';
 import { relayRequest, probeRelay, prepareRelayPersistence, waitRelaySocket, wrapRelayKey, publishRelaySnapshot, withRelayLock } from '@/relay/relayConnection';
 import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody } from './types';
@@ -24,6 +24,8 @@ import { detectResumeSupport, type ResumeSupport } from '@/resume/localHappyAgen
 import { discoverClaudeModels } from '@/claude/utils/discoverModels';
 import { discoverCodexModels } from '@/codex/discoverModels';
 import { discoverAgyModels } from '@/agyStream/discoverModels';
+import { defaultAgyStreamModel, DEFAULT_AGY_MODEL } from '@/agyStream/constants';
+import { defaultAgyLaunchEngine, parseAgyEngine } from '@/agyStream/engine';
 import {
     releaseReconnectCapabilityMonitor,
     retainReconnectCapabilityMonitor,
@@ -204,6 +206,7 @@ export class ApiMachineClient {
         private machine: Machine,
         relayCredential?: Credentials,
         private readonly verifyRelayTarget?: (target: RelayTarget) => Promise<void>,
+        private readonly codexDispatchDefault?: string,
     ) {
         // Initialize RPC handler manager
         this.rpcHandlerManager = new RpcHandlerManager({
@@ -866,10 +869,10 @@ export class ApiMachineClient {
             if (this.shutdownRequested) return;
             const previous = this.machine.metadata?.codexModels;
             if (JSON.stringify(previous?.options) !== JSON.stringify(catalog.options)
-                || previous?.currentCode !== catalog.currentCode) {
+                || previous?.currentCode !== catalog.currentCode || previous?.dispatchDefaultModel !== this.codexDispatchDefault) {
                 await this.updateMachineMetadata(metadata => ({
                     ...(metadata ?? this.machine.metadata),
-                    codexModels: { ...catalog, detectedAt: Date.now() },
+                    codexModels: { ...catalog, ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}), detectedAt: Date.now() },
                 }));
             }
             this.codexModelsNextRefresh = Date.now() + 5 * 60_000;
@@ -892,9 +895,14 @@ export class ApiMachineClient {
             if (options.length === 0 && this.machine.metadata?.agyModels?.options?.length) {
                 return;
             }
-            if (JSON.stringify(this.machine.metadata?.agyModels?.options) !== JSON.stringify(options)) {
+            const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
+                parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default')).catch(() => null);
+            const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
+                : engine === 'sdk' && options.some(option => option.code === DEFAULT_AGY_MODEL) ? DEFAULT_AGY_MODEL : null;
+            if (this.shutdownRequested) return;
+            if (JSON.stringify(this.machine.metadata?.agyModels?.options) !== JSON.stringify(options) || this.machine.metadata?.agyModels?.currentCode !== currentCode) {
                 await this.updateMachineMetadata(metadata => ({ ...(metadata ?? this.machine.metadata),
-                    agyModels: { options, currentCode: null, detectedAt: Date.now() },
+                    agyModels: { options, currentCode, detectedAt: Date.now() },
                 }));
             }
             if (options.length) this.agyModelsNextRefresh = Date.now() + 5 * 60_000;
