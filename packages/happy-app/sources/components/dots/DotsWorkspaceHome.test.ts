@@ -35,7 +35,11 @@ vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/sync/storage', () => ({
     useMachine: () => null,
-    useAllMachines: () => [{ id: 'machine-a', metadata: { displayName: '开发机' } }],
+    useAllMachines: () => [
+        { id: 'machine-a', metadata: { displayName: '开发机' } },
+        { id: 'daeef0e8-9e80-4c74-a39f-a44262e75789', metadata: { displayName: 'MiniNeo', host: 'local' } },
+        { id: '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386', metadata: { host: '4090Wsl2' } },
+    ],
     storage: { getState: () => ({ sessions: {} }) },
     useSession: () => ({ presence: 'online', thinking: false }),
 }));
@@ -391,7 +395,7 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
     await press(button(renderer, '管理 写作助理'));
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('dispatch-model');
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '选项来源')).toBe(false);
-    expect(texts(renderer)).toContain('开发机');
+    expect(texts(renderer)).toContain('开发机 · machine-a');
     await pick(renderer, '派活推理强度', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -436,7 +440,7 @@ it('switches independent option sources and refreshes to one or zero sources wit
     await press(button(renderer, '管理 写作助理'));
     const sourcePicker = () => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '选项来源');
     expect(sourcePicker()!.props.sections[0].options.map((choice: any) => choice.label)).toEqual([
-        '选择机器或连接', '开发机 · 项目授权', '开发机 · 外部连接', '机器 machine-b · 远程连接',
+        '选择机器或连接', '开发机 · machine-a · 项目授权', '开发机 · machine-a · 外部连接', 'machine-b · 远程连接',
     ]);
     await pick(renderer, '选项来源', 'local-external');
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
@@ -674,5 +678,27 @@ it('can bind an owner project without changing a legacy entry with the same mach
     await press(boxes[1]);
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [identity] });
+    await act(async () => renderer.unmount());
+});
+
+it('keeps identical happy projects separate by machine when showing names and saving', async () => {
+    const revision = 'sha256:' + 'a'.repeat(64);
+    const machineIDs = ['daeef0e8-9e80-4c74-a39f-a44262e75789', '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386'];
+    const projects = machineIDs.map(machineID => ({ machineID, projectID: 'happy', directory: '/home/dev/code/happy' }));
+    const loadProjectOptions = async () => ({ revision, machines: machineIDs.map(machineID => ({ machineID, name: 'Worker', directoryRoots: [] })),
+        projects: projects.map(p => ({ ...p, available: true, selected: true })) });
+    mocks.data = { loadProjectOptions, resolveProject: vi.fn(), projection: { receipts: {}, snapshot: {
+        ok: true, schemaVersion: 1, workspaceId: 'workspace-id', dots: [dot], revision: 1, projectSelectionEditor: 1,
+        projectBindings: { [dot.id]: projects } } } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, {
+        session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+    })); });
+    expect(texts(renderer)).toContain('happy · MiniNeo · daeef0e8\nhappy · 4090Wsl2 · 9c2c1c7e');
+    await press(button(renderer, '管理 写作助理'));
+    expect(texts(renderer)).toEqual(expect.arrayContaining(['MiniNeo · daeef0e8', '4090Wsl2 · 9c2c1c7e']));
+    await press(button(renderer, 'MiniNeo · daeef0e8 · happy · /home/dev/code/happy'));
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [{ machineID: machineIDs[1], projectID: 'happy' }] });
     await act(async () => renderer.unmount());
 });

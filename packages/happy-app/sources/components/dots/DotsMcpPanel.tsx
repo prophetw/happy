@@ -3,6 +3,8 @@ import { AccessibilityInfo, ActivityIndicator, AppState, Platform, Pressable, Te
 import { randomUUID } from 'expo-crypto';
 import { useUnistyles } from 'react-native-unistyles';
 import { sync } from '@/sync/sync';
+import { useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 import { dotsMcpError, requestDotsMcp, type DotsMcpMutation, type DotsMcpView } from '@/sync/dotsMcpConnections';
 
 const httpExample = JSON.stringify({ url: 'https://example.com/mcp' }, null, 2);
@@ -30,6 +32,7 @@ function nextSelectionMutation(view: DotsMcpView, drafts: SelectionDraft): Selec
 }
 
 export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string; dotId?: string; current: () => boolean }) {
+    const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
     const { theme } = useUnistyles();
     const [view, setView] = React.useState<DotsMcpView | null>(null), [busy, setBusy] = React.useState(false);
     const [error, setError] = React.useState<string | null>(null), [notice, setNotice] = React.useState<string | null>(null);
@@ -170,6 +173,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
         if (connection.id === expanded || !terms.length) return true;
         const { config, control } = connection;
         const fields = [connection.name, config.url, config.command, control?.machineID, control?.grantID,
+            control && machineLabel(control.machineID),
             ...(control?.projects.flatMap(project => [project.id, project.directory]) ?? [])].join(' ').toLowerCase();
         return terms.every(term => fields.includes(term));
     });
@@ -230,8 +234,9 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                     style={{ paddingHorizontal: 12, paddingVertical: 6, minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <View style={{ flex: 1, minWidth: 0 }}>
                         <Text numberOfLines={1} style={{ ...text, fontWeight: '600' }}>{connection.name}</Text>
+                        {connection.control && <Text style={muted}>{machineLabel(connection.control.machineID)}</Text>}
                         <Text numberOfLines={1} style={muted}>{currentDotView ? dotAccess : connection.control
-                            ? `${bound} 个 Dot · ${connection.control.projects.length} 个可用项目 · ${connection.control.machineID}` : `${bound} 个 Dot · ${endpoint}`}</Text>
+                            ? `${bound} 个 Dot · ${connection.control.projects.length} 个可用项目` : `${bound} 个 Dot · ${endpoint}`}</Text>
                     </View>
                     <Text numberOfLines={1} style={muted}>{!connection.enabled ? '已停用' : connection.error ? '连接失败' : '检查通过'}</Text>
                     <Text accessible={false} style={muted}>{open ? '⌃' : '⌄'}</Text>
@@ -239,6 +244,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                 {open && <View style={{ padding: 12, gap: 10, borderTopWidth: 1, borderColor: theme.colors.divider }}>
                     {form && editing === connection.id && editor}
                     {saveNotice(connection.id)}
+                    {connection.control && <Text selectable style={muted}>机器 ID · {connection.control.machineID}</Text>}
                     {(!form || editing !== connection.id) && <>
                         {connection.error && <Text style={{ ...text, color: '#b04b36' }}>{dotsMcpError(new Error(connection.error))}</Text>}
                         {(!currentDotView || showSharedDetails) && <>

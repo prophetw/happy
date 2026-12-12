@@ -8,6 +8,7 @@ import { ItemGroup } from '@/components/ItemGroup';
 import { ServiceConnectionForm } from '@/components/automation/ServiceAccess';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 export default function ServiceAuthorization() {
     const auth = useAuth(), router = useRouter(), params = useLocalSearchParams<{ from?: string }>();
     const machines = useAllMachines({ includeOffline: true });
@@ -16,5 +17,5 @@ export default function ServiceAuthorization() {
         if (!auth.credentials?.token) throw new Error('OWNER_AUTH_REQUIRED');
         return `Bearer ${auth.credentials.token}`;
     }), [auth.credentials?.token]);
-    return <><Stack.Screen options={{ title: '服务授权' }} /><ItemList><ItemGroup><ServiceConnectionForm api={api} onlineMachines={onlineMachines} sourceID={params.from} onCreated={id => router.push(`/settings/automation?connection=${id}`)} /></ItemGroup></ItemList></>;
+    return <><Stack.Screen options={{ title: '服务授权' }} /><ItemList><ItemGroup><ServiceConnectionForm api={api} machineLabel={machineLabels(machines)} onlineMachines={onlineMachines} sourceID={params.from} onCreated={id => router.push(`/settings/automation?connection=${id}`)} /></ItemGroup></ItemList></>;
 }

@@ -5,6 +5,7 @@ import { useUnistyles } from 'react-native-unistyles';
 import { NativeOptionsPicker, type NativeOptionsPickerOption } from '@/components/NativeOptionsPicker';
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
 import { useAllMachines } from '@/sync/storage';
+import { machineLabels, machineShortID } from '@/sync/machineLabel';
 import { dispatchModelEfforts, type TestloopDot } from '@/sync/testloopDots';
 import type { useDotDispatchOptions } from './useDotDispatchOptions';
 
@@ -52,17 +53,14 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const { targets, connection, loading, failed, selectTarget, retry } = options;
     const catalog = projectsChanged ? undefined : options.catalog;
     const machines = useAllMachines({ includeOffline: true });
-    const machineNames = new Map(projectMachines?.map(machine => [machine.machineID, machine.name]));
-    for (const machine of machines) {
-        const name = machine.metadata?.displayName || machine.metadata?.host;
-        if (name) machineNames.set(machine.id, name);
-    }
+    const machineLabel = machineLabels(machines);
     const directory = targets ?? [];
     const sources = directory.map(item => {
-        const name = machineNames.get(item.machineID);
-        const machine = name || `机器 ${shortId(item.machineID)}`;
+        const worker = projectMachines?.find(m => m.machineID === item.machineID);
+        const machine = machineLabel(item.machineID, worker?.name);
         const shared = directory.some(other => other.machineID === item.machineID && other.connectionID !== item.connectionID);
-        return { ...item, label: shared || !name ? `${machine} · ${item.name}` : machine };
+        const showConnection = shared || machine === machineShortID(item.machineID);
+        return { ...item, label: showConnection && item.name !== machine && item.name !== item.machineID ? `${machine} · ${item.name}` : machine };
     });
     const choices = sources.map(item => {
         const duplicates = sources.filter(other => other.label === item.label);

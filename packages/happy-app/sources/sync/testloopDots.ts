@@ -62,10 +62,9 @@ export const dotMachineProject = z.object({
 export const dotProjectSummary = dotMachineProject.extend({ sourceLabel: z.string().max(200).optional() });
 export type DotMachineProject = z.infer<typeof dotProjectSummary>;
 export const dotProjectKey = (project: DotMachineProject) => JSON.stringify([project.machineID, project.projectID, project.legacyBinding ?? null]);
-export function formatDotProjectSummary(project: DotMachineProject) {
+export function formatDotProjectSummary(project: DotMachineProject, machineLabel: string) {
     const name = project.directory?.split('/').filter(Boolean).at(-1) ?? project.projectID;
-    const machine = /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(project.machineID) ? project.machineID.slice(0, 8) : project.machineID;
-    return [name, machine, project.sourceLabel].filter(Boolean).join(' · ');
+    return [name, machineLabel, project.sourceLabel].filter(Boolean).join(' · ');
 }
 const projectErrors: Record<string, string> = {
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',

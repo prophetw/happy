@@ -32,7 +32,9 @@ vi.mock('@react-navigation/native', async () => {
 });
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
-vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
+vi.mock('react-native-mmkv', () => ({ MMKV: class { getString() { return undefined; } } }));
+vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-host' ? { id, metadata: {displayName: '工作站'} } : null,
+    storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : null }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
@@ -769,7 +771,9 @@ it.each(['web', 'ios'])('continues a proven archived work item once and keeps it
     expect(mocks.modalUnmounts).toBe(0);
     await pressControl(renderer, 'dots.openContinuation');
     expect(mocks.ready).toHaveBeenCalledWith('session_b');
-    expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('session_b', { dotExecution: true });
+    expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith('session_b', {
+        dotExecution: true, dotTaskId: task.continuation.taskId, dotSendRequestId: task.continuation.sendRequestID,
+    });
     expect(mocks.modalMounts).toBe(1);
     await act(async () => renderer.unmount());
 });
@@ -962,12 +966,13 @@ it('dismisses the iOS task sheet before opening its original workspaces', async 
         node.props.accessibilityLabel === label || (node.props.accessibilityRole === 'tab' && node.findByType('Text').props.children === label))!;
     await act(async () => press('工作').props.onPress());
     const row=press('查看工作项：任务');
-    expect(row.findAllByType('Text').map((node:any)=>node.props.children)).toContain('待合并 · 核实合入后自动收尾');
+    expect(row.findAllByType('Text').map((node:any)=>node.props.children)).toContain('已提交到本地分支（未合入主干）');
     task.execution.workspaceState='retired';
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
     expect(press('查看工作项：任务')).toBeUndefined();
     await pressControl(renderer, '展开历史工作');
     await pressControl(renderer, '查看工作项：任务');
+    expect(renderer.root.findAllByType('Text').some((node: any) => node.props.children?.includes('工作站 · paired-host'))).toBe(true);
     await act(async () => press('workspaces.guidance.open').props.onPress());
     expect(renderer.root.findByType('Modal').props.visible).toBe(false);
     expect(mocks.push).not.toHaveBeenCalled();

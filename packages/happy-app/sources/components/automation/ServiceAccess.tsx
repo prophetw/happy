@@ -7,6 +7,7 @@ import { automationApprovalApi, type AutomationConsent, type ServiceConnectionOp
 
 import { DirectoryPicker } from '@/components/DirectoryPicker';
 import type { MachineChoice } from '@/sync/machineChoices';
+import { machineLabels } from '@/sync/machineLabel';
 import { t } from '@/text';
 
 type API = ReturnType<typeof automationApprovalApi>;
@@ -64,7 +65,8 @@ export function ServiceTokenDelivery({ consent, api, disabled = false }: { conse
 }
 
 /** Uses only operator-registered service identities and worker scopes; existing sessions default denied. */
-export function ServiceConnectionForm({ api, onCreated, sourceID, onlineMachines = [] }: {
+export function ServiceConnectionForm({ api, onCreated, sourceID, onlineMachines = [], machineLabel = machineLabels([]) }: {
+    machineLabel?: ReturnType<typeof machineLabels>;
     api: API;
     onCreated: (id: string) => void;
     sourceID?: string;
@@ -247,9 +249,9 @@ export function ServiceConnectionForm({ api, onCreated, sourceID, onlineMachines
             <Text style={styles.title}>服务身份</Text>
             {options.clients.map(c => <Choice key={c.id} label={c.name} selected={clientID === c.id} disabled={submitted || inPlace} onPress={() => { setClient(c.id); invalidateSelection(); }} />)}
             <Text style={styles.title}>机器 / Worker</Text>
-            {options.workers.map(w => <Choice key={w.id} label={`${w.name} · ${w.machineID}${w.online === false ? '（Worker 离线）' : ''}`}
+            {options.workers.map(w => <Choice key={w.id} label={`${machineLabel(w.machineID, w.name)}${w.online === false ? '（Worker 离线）' : ''}`}
                 selected={workerID === w.id} disabled={submitted || inPlace || w.online === false} onPress={() => selectWorker(w)} />)}
-            {!inPlace && machinesWithoutWorker.map(machine => <Choice key={`machine:${machine.id}`} label={`${machine.name}（在线，待接入 Worker）`} selected={false} disabled />)}
+            {!inPlace && machinesWithoutWorker.map(machine => <Choice key={`machine:${machine.id}`} label={`${machineLabel(machine.id, machine.name)}（在线，待接入 Worker）`} selected={false} disabled />)}
             {!inPlace && !options.workers.some(w => w.online !== false) && <Text style={styles.secondary}>暂无可选机器。请在目标机器接入并启动服务授权 Worker。</Text>}
             <Text style={styles.title}>项目目录（可多选）</Text>
             <Text style={styles.secondary}>已选 {pickedPaths.length} 个项目。同一令牌仅可访问勾选的目录；创建每个任务时仍需明确指定项目。</Text>
@@ -257,7 +259,7 @@ export function ServiceConnectionForm({ api, onCreated, sourceID, onlineMachines
             {directorySupported && worker && <View style={styles.section}>
                 <Text style={styles.title}>添加机器上的目录</Text>
                 <Text style={styles.secondary}>可选根目录：{worker.directorySelection!.roots.join('、')}。只授权选中的具体目录，不会自动包含以后新增的项目。</Text>
-                {!submitted && <DirectoryPicker key={worker.id} machineId={worker.machineID} machineKey={worker.id} machineName={worker.name} homeDir={worker.directorySelection!.roots[0]} initialPath={worker.directorySelection!.roots[0]} recentPaths={[]} onSelectDirectory={addDirectory} onSelectRecent={addDirectory} onRequestCustomPath={() => setError('可在下方输入机器上的绝对目录。')} />}
+                {!submitted && <DirectoryPicker key={worker.id} machineId={worker.machineID} machineKey={worker.id} machineName={machineLabel(worker.machineID, worker.name)} homeDir={worker.directorySelection!.roots[0]} initialPath={worker.directorySelection!.roots[0]} recentPaths={[]} onSelectDirectory={addDirectory} onSelectRecent={addDirectory} onRequestCustomPath={() => setError('可在下方输入机器上的绝对目录。')} />}
                 <TextInput accessibilityLabel="要添加的项目绝对目录" value={customPath} onChangeText={setCustomPath} editable={!submitted} autoCapitalize="none" autoCorrect={false} style={styles.input} />
                 <Button label="添加目录到本次选择" disabled={submitted || !customPath.trim()} onPress={() => addDirectory(customPath)} />
                 {customDirectories.map(path => <Choice key={path} label={`移除已选目录 · ${path}`} selected disabled={submitted} onPress={() => { setScopeDirty(true); invalidateSelection(); setCustomDirectories(paths => paths.filter(p => p !== path)); }} />)}

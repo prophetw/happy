@@ -7,6 +7,8 @@ import { CameraView } from 'expo-camera';
 import { useAuth } from '@/auth/AuthContext';
 import { automationApprovalApi, automationConnectionQR, consentProjects, parseAutomationQR, type AutomationConsent, type WorkerRegistrationItem } from '@/auth/automationApproval';
 import { getServerUrl } from '@/sync/serverConfig';
+import { useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 import { ItemList } from '@/components/ItemList';
 import { ItemGroup } from '@/components/ItemGroup';
 import { Item } from '@/components/Item';
@@ -69,6 +71,7 @@ function Detail({ label, value }: { label: string; value: string }) {
 
 /** Dedicated consent UI. Account login and explicit automation approval remain separate. */
 export default function AutomationConnections() {
+    const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
     const auth = useAuth(), params = useLocalSearchParams<{ connection?: string }>(), router = useRouter();
     const { theme } = useUnistyles();
     const [id, setID] = React.useState(params.connection ?? ''), [consent, setConsent] = React.useState<AutomationConsent | null>(null);
@@ -296,7 +299,7 @@ export default function AutomationConnections() {
                         {state === 'revoked' && <Text style={styles.description}>这项连接的访问权限已撤销。如需继续使用，请让助手重新申请。</Text>}
                         <Text accessibilityRole="header" style={styles.sectionTitle}>授权范围</Text>
                         <View style={styles.scope}>
-                            <Detail label="运行机器 / Worker" value={consent.workerName} />
+                            <Detail label="运行机器 / Worker" value={machineLabel(consent.machineID, consent.workerName)} />
                             {consentProjects(consent).map((project, index) => <View key={project.id}>
                                 <Detail label={consent.scopeVersion !== undefined ? `项目 ${index + 1}` : '项目'} value={project.id} />
                                 <Detail label={consent.scopeVersion !== undefined ? `工作目录 ${index + 1}` : '工作目录'} value={project.directory} />
@@ -349,7 +352,7 @@ export default function AutomationConnections() {
                         <View style={styles.identityRow}>
                             <View style={styles.grow}>
                                 <Text style={styles.label}>执行机登记申请</Text>
-                                <Text selectable style={styles.assistant}>{item.registration.name}</Text>
+                                <Text selectable style={styles.assistant}>{machineLabel(item.registration.machineID, item.registration.name)}</Text>
                             </View>
                             <View style={[styles.badge, effectiveState === 'approved' && styles.approvedBadge]}>
                                 <Text style={styles.badgeText}>{stateLabels[effectiveState] ?? effectiveState}</Text>
@@ -381,7 +384,7 @@ export default function AutomationConnections() {
                 {connections.map(c => {
                     const used = c.credentialMode === 'service-token-v1' && c.serviceToken?.issued
                         ? ` · ${c.serviceToken.lastUsedAt !== undefined ? `最近 ${lastUsedLabel(c.serviceToken.lastUsedAt, now)}` : '未使用'}` : '';
-                    return <Item key={c.id} disabled={busy} title={c.name || c.clientName} subtitle={`${c.name ? `${c.clientName} · ` : ''}${c.scopeVersion !== undefined ? (c.projectIDs ?? []).join('、') : c.projectID} · ${stateLabels[displayState(c, now)] ?? '状态未知'}${used}`} onPress={() => void load(c.id)} />;
+                    return <Item key={c.id} disabled={busy} title={c.name || c.clientName} subtitle={`${machineLabel(c.machineID, c.workerName)} · ${c.name ? `${c.clientName} · ` : ''}${c.scopeVersion !== undefined ? (c.projectIDs ?? []).join('、') : c.projectID} · ${stateLabels[displayState(c, now)] ?? '状态未知'}${used}`} onPress={() => void load(c.id)} />;
                 })}
                 {!!listError && <View style={styles.card}><Text accessibilityRole="alert" style={styles.error}>{listError}</Text></View>}
             </ItemGroup>

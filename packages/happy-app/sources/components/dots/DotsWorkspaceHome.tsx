@@ -10,7 +10,8 @@ import { t } from '@/text';
 import { useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
-import { storage, useSession, useMachine } from '@/sync/storage';
+import { storage, useSession, useMachine, useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 import { sync } from '@/sync/sync';
 import { getServerUrl, isDotSetupWeb } from '@/sync/serverConfig';
 import { useAuth } from '@/auth/AuthContext';
@@ -35,7 +36,8 @@ function DotsErrorBanner({ message, children }: { message: string; children?: Re
     </View>;
 }
 
-function DotRow({ dot, projects, onOpen, onEdit, disabled }: {
+function DotRow({ dot, projects, machineLabel, onOpen, onEdit, disabled }: {
+    machineLabel: ReturnType<typeof machineLabels>;
     dot: TestloopDot; projects?: DotMachineProject[]; onOpen: () => void; onEdit: () => void; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
@@ -48,8 +50,8 @@ function DotRow({ dot, projects, onOpen, onEdit, disabled }: {
             <DotAvatar name={dot.name} />
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
-                {projects && <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                    {projects.length ? projects.map(formatDotProjectSummary).join('、') : '仅聊天'}
+                {projects && <Text numberOfLines={3} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
+                    {projects.length ? projects.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('\n') : '仅聊天'}
                 </Text>}
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
@@ -69,6 +71,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const { credentials } = useAuth();
     const preferences = useDotDispatchModelsPolicy(getServerUrl(), active ? credentials?.token : undefined);
     const machine = useMachine(session.metadata?.machineId ?? '');
+    const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
     const currentData = React.useRef(data);
     currentData.current = data;
     const { connections, workspaces, manageDot } = useLocalSearchParams<{ connections?: string; workspaces?: string; manageDot?: string }>();
@@ -315,7 +318,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             <View style={{ flexDirection: compact ? 'column' : 'row', gap: 30, alignItems: 'flex-start' }}>
                 <View style={{ flex: 1, width: '100%', minWidth: 0, gap: 8 }}><Text style={s.heading}>助理目录{snapshot ? ` · ${snapshot.dots.length}` : ''}</Text>
                     {!snapshot ? <Text style={s.muted}>正在读取 Dots 列表…</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
-                        : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} projects={snapshot.projectBindings?.[dot.id]}
+                        : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} machineLabel={machineLabel} projects={snapshot.projectBindings?.[dot.id]}
                             disabled={opening !== null} onOpen={() => void openDot(dot)}
                             onEdit={() => openEdit(dot)} />)}
                 </View>
@@ -362,7 +365,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {editing?.settings && preferences.value && !modelOptions.some(option => option.code === editing.settings?.model
                         && option.thinkingLevels.includes(editing.settings.effort)) && <Text style={s.muted}>已保存的对话选择当前不可选。修改其他设置会保留原选择。</Text>}
                     </>}
-                    {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing}
+                    {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing} machineLabel={machineLabel}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}

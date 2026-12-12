@@ -32,7 +32,8 @@ function status(item: WorkspaceItem) {
 
 /** Actual product view. Transport is injected so the same UI can exercise a
  * complete isolated Git-backed owner API without a live account or model. */
-export function WorkspaceManagerPanel({ client, current, contextKey, onClose, openSession, initialProjectID, originalRequestID, machinePicker }: {
+export function WorkspaceManagerPanel({ client, current, contextKey, onClose, openSession, initialProjectID, originalRequestID, machinePicker, machineLabel }: {
+    machineLabel?: (id: string, workerName?: string) => string;
     client: WorkspaceManagerClient; current: () => boolean; contextKey: string; onClose: () => void; openSession?: (id:string) => void; initialProjectID?:string; originalRequestID?:string;
     machinePicker?: React.ReactNode;
 }) {
@@ -307,7 +308,7 @@ export function WorkspaceManagerPanel({ client, current, contextKey, onClose, op
         <ScrollView ref={scroll} contentInsetAdjustmentBehavior="never" contentContainerStyle={{padding:18,gap:18,width:'100%',maxWidth:1080,alignSelf:'center',paddingBottom:40}} keyboardShouldPersistTaps="handled">
             <View style={{...row,justifyContent:'space-between'}}><View style={{flex:1,minWidth:160}}><Text accessibilityRole="header" style={{...text,fontSize:26,fontWeight:'600'}}>{t('workspaces.title')}</Text><Text style={muted}>{t('workspaces.subtitle')}</Text></View>{button(t('workspaces.close'),onClose,false)}</View>
             {machinePicker}
-            {catalog&&<><Text style={muted}>{t('workspaces.machine')} · {catalog.machineName} · {catalog.machineID}</Text>
+            {catalog&&<><Text style={muted}>{t('workspaces.machine')} · {machineLabel?.(catalog.machineID, catalog.machineName) ?? catalog.machineName}</Text>
                 <View style={row}>{catalog.projects.map(p=><View key={p.id}>{button(p.name,()=>{if(p.id!==projectID){epoch.current++;setFocused(false);setPendingRestored(false);setSelected(null);setDeliveryApproval(null);setDetail(null);setTicket(null);setDiscard(null);setReview(null);setItems([]);setPending(null);pendingRef.current=null;setView('pending');setProjectID(p.id);}},busy)}</View>)}</View>
                 <Text style={muted}>{project?`${project.name} · ${project.allowApply?t('workspaces.reclaimProject'):t('workspaces.disabled')}`:t('workspaces.noProjects')}</Text>
                 {project&&catalog.ownerDiscard&&!project.allowApply&&<Text style={muted}>{t('workspaces.discardDisabled')}</Text>}</>}

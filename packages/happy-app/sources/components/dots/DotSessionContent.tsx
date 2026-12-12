@@ -11,7 +11,8 @@ import { useFocusEffect } from '@react-navigation/native';
 import { useUnistyles } from 'react-native-unistyles';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
-import { storage, useRealtimeStatus, useSession } from '@/sync/storage';
+import { storage, useRealtimeStatus, useSession, useMachine } from '@/sync/storage';
+import { formatMachineLabel } from '@/sync/machineLabel';
 import { sync } from '@/sync/sync';
 import type { Session } from '@/sync/storageTypes';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
@@ -171,6 +172,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     selectedWorkId.current = selectedTask?.id;
     const sessionMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
     const taskMachineID = selectedTask?.workspaceCreation?.machineID ?? sessionMachineID;
+    const taskMachine = useMachine(taskMachineID ?? '');
     React.useEffect(() => {
         if (taskRouteAfterDismiss && !selectedTask) setTaskRouteAfterDismiss(null);
     }, [selectedTask, taskRouteAfterDismiss]);
@@ -825,6 +827,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </>)}
         {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            {taskMachineID && <Text selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}</Text>}
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}

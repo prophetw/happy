@@ -117,10 +117,10 @@ describe('multi-project form selection (no real registration/credentials)', () =
    renderer = create(React.createElement(ServiceConnectionForm, { api: a, onlineMachines, onCreated: vi.fn() }));
   });
   expect(button('Fixture worker · machine（Worker 离线）').props.disabled).toBe(true);
-  expect(button('Online laptop（在线，待接入 Worker）').props.disabled).toBe(true);
-  expect(button('Other computer（在线，待接入 Worker）')).toBeUndefined();
-  expect(button('Other worker · other_machine').props.accessibilityState.checked).toBe(true);
-  await act(async () => { button('Third worker · third_machine').props.onPress(); });
+  expect(button('Online laptop · laptop（在线，待接入 Worker）').props.disabled).toBe(true);
+  expect(button('Other computer · other_ma（在线，待接入 Worker）')).toBeUndefined();
+  expect(button('Other worker · other_ma').props.accessibilityState.checked).toBe(true);
+  await act(async () => { button('Third worker · third_ma').props.onPress(); });
   expect(button('projectX · /fixture/x')).toBeUndefined();
   expect(button('projectY · /fixture/y').props.accessibilityState.checked).toBe(true);
   await act(async () => { button('创建申请并审查权限').props.onPress(); });
@@ -139,7 +139,7 @@ describe('multi-project form selection (no real registration/credentials)', () =
  it('blocks an oversized selection and resets directories and methods when the machine/worker changes',async()=>{
   const a=multiApi();await act(async()=>{renderer=create(React.createElement(ServiceConnectionForm,{api:a,onCreated:vi.fn()}));});
   await act(async()=>{button('projectB · /fixture/b').props.onPress();button('projectC · /fixture/c').props.onPress();});expect(button('创建申请并审查权限').props.disabled).toBe(true);
-  await act(async()=>{button('Other worker · other_machine').props.onPress();});
+  await act(async()=>{button('Other worker · other_ma').props.onPress();});
   expect(button('projectA · /fixture/a')).toBeUndefined();expect(button('projectX · /fixture/x').props.accessibilityState.checked).toBe(true);
   await act(async()=>{button('创建申请并审查权限').props.onPress();});
   expect((a.createService as any).mock.calls[0][0]).toMatchObject({workerID:'other_worker',machineID:'other_machine',projectID:'projectX',methods:['machines.list']});
@@ -212,7 +212,7 @@ describe('service authorization edit mode',()=>{
    renderer = create(React.createElement(ServiceConnectionForm, { api: a, sourceID: previous.id, onCreated: vi.fn() }));
   });
   expect(button('Fixture worker · machine（Worker 离线）').props.accessibilityState.checked).toBe(true);
-  expect(button('Other worker · other_machine').props.disabled).toBe(true);
+  expect(button('Other worker · other_ma').props.disabled).toBe(true);
   await act(async () => { button('保存修改（保持令牌不变）').props.onPress(); });
   expect(a.edit).toHaveBeenCalledWith(previous.id, expect.objectContaining({ methods: previous.methods }));
   expect(a.createService).not.toHaveBeenCalled();

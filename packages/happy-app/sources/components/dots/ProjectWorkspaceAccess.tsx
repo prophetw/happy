@@ -4,6 +4,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { useUnistyles } from 'react-native-unistyles';
 import { apiSocket } from '@/sync/apiSocket';
 import { storage, useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 import { workspaceManagerClient, workspaceManagerRpcClient } from '@/sync/workspaceManagement';
 import { t } from '@/text';
 import { WorkspaceManagerPanel } from './WorkspaceManagerPanel';
@@ -24,6 +25,7 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
     const { theme } = useUnistyles();
     const native = Platform.OS !== 'web';
     const paired = useAllMachines({ includeOffline: true });
+    const machineLabel = machineLabels(paired);
     const candidates = paired.filter(machine => originalMachineID ? machine.id === originalMachineID
         : machine.metadata?.workspaceOwnerVersion === 1);
     const [selectedID, select] = React.useState('');
@@ -52,7 +54,7 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
         <Text style={{ color: theme.colors.textSecondary }}>{t('workspaces.chooseMachine')}</Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {candidates.map(candidate => <React.Fragment key={candidate.id}>
-                {button(candidate.metadata?.displayName || candidate.metadata?.host || candidate.id,
+                {button(machineLabel(candidate.id),
                     () => select(candidate.id), machineID === candidate.id)}
             </React.Fragment>)}
         </View>
@@ -62,7 +64,7 @@ export function ProjectWorkspaceAccess({ token, current, contextKey, onClose, op
     // is the only native inset consumer; scroll content stays inside that view.
     return <SafeAreaProvider><SafeAreaView style={{ flex: 1, backgroundColor: theme.colors.surface }}>
         {client
-            ? <WorkspaceManagerPanel key={machineID ?? 'web'} client={client} current={scope} contextKey={contextKey}
+            ? <WorkspaceManagerPanel machineLabel={machineLabel} key={machineID ?? 'web'} client={client} current={scope} contextKey={contextKey}
                 onClose={onClose} openSession={openSession} initialProjectID={initialProjectID}
                 originalRequestID={originalRequestID} machinePicker={picker}/>
             : <ScrollView contentInsetAdjustmentBehavior="never" contentContainerStyle={{ padding: 18, gap: 16 }}>

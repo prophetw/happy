@@ -3,6 +3,7 @@ import * as React from 'react';
 import { act, create } from 'react-test-renderer';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ rpc: vi.fn(), ready: vi.fn(async () => {}), uuid: 0, background: null as null | ((state: string) => void) }));
+vi.mock('@/sync/storage', () => ({ useAllMachines: () => [{ id: 'machine', metadata: { displayName: 'MiniNeo' } }] }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready } }));
 vi.mock('expo-crypto', () => ({ randomUUID: () => `33333333-3333-4333-8333-${String(++mocks.uuid).padStart(12, '0')}` }));
@@ -85,6 +86,7 @@ it('preserves other selected projects when changing a Happy project checkbox', a
         expiresAt: Date.now() + 60000, methods: [], projects: [{ id: 'a', directory: '/fixture/a' }, { id: 'b', directory: '/fixture/b' }] } }],
         dots: [{ ...base.dots[0], connectionIDs: ['facts'], projectBindings: { facts: ['a', 'b'] } }] };
     mockView(data); const f = await render(dotId);
+    expect(JSON.stringify(f.renderer.toJSON())).toContain('MiniNeo · machine');
     await f.click('为 Dot A 启用项目 a');
     expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'bind-projects', dotId, projectIDs: ['b'] });
 });

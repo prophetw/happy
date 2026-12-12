@@ -100,7 +100,8 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
     };
 }
 
-export function DotProjectFields({ editor, editing, saved, disabled }: {
+export function DotProjectFields({ editor, editing, saved, disabled, machineLabel }: {
+    machineLabel: (id: string, workerName?: string) => string;
     editor: ReturnType<typeof useDotProjectEditor>; editing: boolean; saved?: DotMachineProject[]; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
@@ -129,25 +130,26 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
             : error ? <Text style={muted}>{editing ? '项目绑定尚未读取，仍可保存其他设置。' : '可以先创建仅聊天的 Dot。'}</Text>
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length
-            ? saved.map(formatDotProjectSummary).join('、') : '仅聊天'}</Text>}
+            ? saved.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('、') : '仅聊天'}</Text>}
         {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目可以取消后保存。若授权已过期，移除后可重新选择可用项目并保存。旧 REST 授权可在宿主用 mcp-import-legacy 迁移后刷新。</Text>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
         {machines.size > 0 && <ScrollView testID="dots-project-list"
             style={{ flexGrow: 0, flexShrink: 1, maxHeight: listMaxHeight }}
             contentContainerStyle={{ gap: 8 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
             {Array.from(machines.values()).map(machine => {
+                const title = machineLabel(machine.machineID, machine.name);
                 const machineProjects = projects.filter(p => p.machineID === machine.machineID);
                 const path = input?.machineID === machine.machineID ? input.path : '';
                 const editingDirectory = input?.machineID === machine.machineID;
                 return <View key={machine.machineID} style={{ gap: 4, borderTopWidth: 1, borderColor: theme.colors.divider, paddingTop: 10 }}>
-                    <Text style={{ ...text, fontWeight: '600' }}>{machine.name || machine.machineID}</Text>
-                    {machine.name && machine.name !== machine.machineID && <Text style={muted}>{machine.machineID}</Text>}
+                    <Text style={{ ...text, fontWeight: '600' }}>{title}</Text>
+                    {machine.machineID.length > 12 && <Text selectable style={muted}>{machine.machineID}</Text>}
                     {machineProjects.map(project => {
                         const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
                         const inactive = locked || (!checked && !editor.canSelect(project));
                         const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
                         return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
-                            accessibilityLabel={`${machine.name} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
+                            accessibilityLabel={`${title} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
                             onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
                             <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
                             <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
@@ -160,7 +162,7 @@ export function DotProjectFields({ editor, editing, saved, disabled }: {
                         : <View style={{ gap: 6 }}>
                             <Text style={muted}>可选根目录 · {machine.directoryRoots.join('、')}</Text>
                             {!locked && <DirectoryPicker machineId={machine.machineID} machineKey={machine.machineID}
-                                machineName={machine.name} homeDir={machine.directoryRoots[0]} initialPath={machine.directoryRoots[0]}
+                                machineName={title} homeDir={machine.directoryRoots[0]} initialPath={machine.directoryRoots[0]}
                                 recentPaths={[]} onSelectDirectory={path => void editor.verify(machine.machineID, path)}
                                 onSelectRecent={path => void editor.verify(machine.machineID, path)} onRequestCustomPath={() => pathInput.current?.focus()} />}
                             <TextInput ref={pathInput} accessibilityLabel="项目绝对目录" placeholder="输入项目的绝对目录" placeholderTextColor={theme.colors.textSecondary}

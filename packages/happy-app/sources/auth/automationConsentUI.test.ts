@@ -26,6 +26,7 @@ vi.mock('@/hooks/useCheckCameraPermissions', () => ({ useCheckScannerPermissions
 vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/text', () => ({ t: (key: string) => key }));
 
+vi.mock('@/sync/storage', () => ({ useAllMachines: () => [{ id: 'machineA', metadata: { displayName: 'MiniNeo' } }] }));
 import AutomationConnections from '@/app/(app)/settings/automation';
 const view = { id: 'connection_1', userID: 'userA', clientID: 'assistant', clientName: 'Fixture assistant', clientFingerprint: 'client_fingerprint',
     workerID: 'worker', workerName: 'Fixture worker', workerFingerprint: 'worker_fingerprint', machineID: 'machineA', projectID: 'projectA', projectDirectory: '/approved/project',
@@ -59,7 +60,7 @@ describe('automation consent screen (mock native UI, no browser or actual camera
         expect(renderer.root.findAllByType('QRCode')).toHaveLength(0);
         await act(async () => { button(renderer, '查看身份与安全详情').props.onPress(); });
         const text = JSON.stringify(renderer.toJSON());
-        for (const value of ['Fixture assistant','client_fingerprint','worker_fingerprint','machineA','projectA','/approved/project','tasks.create','sessions.cancel','明文范围声明']) expect(text).toContain(value);
+        for (const value of ['MiniNeo · machineA','Fixture assistant','client_fingerprint','worker_fingerprint','machineA','projectA','/approved/project','tasks.create','sessions.cancel','明文范围声明']) expect(text).toContain(value);
         expect(mocks.approve).not.toHaveBeenCalled();
         await act(async () => { button(renderer, '显示连接二维码').props.onPress(); });
         expect(renderer.root.findByType('QRCode').props.data).toBe('happy:///automation?connection=connection_1');
