@@ -306,30 +306,42 @@ function createCodexHostedBackend(
         await client!.injectItems({ threadId: state.threadId, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: MEMORY_POLICY }] }] });
         policyThreads.add(state.threadId);
     };
-    const replaceNativeThread = async (next: Record<string, unknown>, instructions?: string, continuation?: InjectedContinuationItem[]) => {
+    const swapNativeClient = async (next: Record<string, unknown>, mode: 'start' | 'resume',
+        prepare: (candidate: CodexAppServerClient) => Promise<string>) => {
         if (state.creating) throw new Error('hosted_thread_creation_unconfirmed');
-        const old = client!;
+        const retire = async () => {
+            try { await client?.disconnect({ waitForExit: true }); }
+            catch (error) { callbacks.onEventError(true); throw error; }
+            client = undefined;
+        };
         let replacementExited = false;
         const replacement = createNativeClient(next, () => { replacementExited = true; });
         let threadId: string;
         try {
             await replacement.connect();
-            ({ threadId } = await startThread(replacement, next, instructions));
-            if (continuation) await replacement.injectItems({ threadId, items: continuation });
-            if (replacementExited) callbacks.onTransportLost();
+            // Codex holds an exclusive writer on a persisted rollout. Release it before resume.
+            if (mode === 'resume') {
+                if (replacementExited || !host.canRotate(true)) throw new Error('hosted_mcp_resume_unavailable');
+                await retire();
+            }
+            threadId = await prepare(replacement);
+            if (replacementExited) throw new Error('hosted_mcp_candidate_exited');
+            if (mode === 'start') await retire();
         } catch (error) {
             try { await replacement.disconnect({ waitForExit: true }); }
             catch (stopError) { callbacks.onEventError(true); throw stopError; }
             throw error;
         }
-        try { await old.disconnect({ waitForExit: true }); }
-        catch (error) {
-            callbacks.onEventError(true);
-            await replacement.disconnect({ waitForExit: true });
-            throw error;
-        }
         client = replacement;
         if (replacementExited) callbacks.onTransportLost();
+        return threadId;
+    };
+    const replaceNativeThread = async (next: Record<string, unknown>, instructions?: string, continuation?: InjectedContinuationItem[]) => {
+        const threadId = await swapNativeClient(next, 'start', async candidate => {
+            const { threadId } = await startThread(candidate, next, instructions);
+            if (continuation) await candidate.injectItems({ threadId, items: continuation });
+            return threadId;
+        });
         if (state.threadId) policyThreads.delete(state.threadId);
         rememberThread(threadId, instructions);
         if (continuation) state.bootstrap = { stage: 'applied', threadId };
@@ -386,14 +398,21 @@ function createCodexHostedBackend(
             await importHistory();
         },
         async applyTaskServers(next) {
-            lastTaskServers = next;
-            if (hostedThreadHasDispatchedInput(state)) {
-                await client!.resumeThread({ threadId: state.threadId!, cwd: join(dir, 'workspace'), model: host.getSettings().model,
-                    approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next });
-                return false;
+            const resume = hostedThreadHasDispatchedInput(state);
+            if (resume) {
+                // A loaded thread can acknowledge thread/resume while keeping its old MCP processes.
+                const threadId = state.threadId!;
+                await swapNativeClient(next, 'resume', async candidate => {
+                    const resumed = await candidate.resumeThread({ threadId, cwd: join(dir, 'workspace'), model: host.getSettings().model,
+                        approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next });
+                    if (resumed.threadId !== threadId) throw new Error('hosted_mcp_thread_mismatch');
+                    return threadId;
+                });
+            } else {
+                await replaceNativeThread(next, await host.initialInstructions());
             }
-            await replaceNativeThread(next, await host.initialInstructions());
-            return true;
+            lastTaskServers = next;
+            return !resume;
         },
         async rotateNativeThreadIfNeeded(taskServers, instructions) {
             lastTaskServers = taskServers;
@@ -605,7 +624,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         return settings.instruction;
     };
     let settings: HostedDotSettings = { model: config.model, effort: config.effort };
-    let taskServers: Record<string, unknown> = {}, taskServersDigest = hash(taskServers);
+    let taskServers: Record<string, unknown> = {}, taskServersDigest: string | undefined = hash(taskServers);
     const blockageNotices = new Set<string>();
     const noticeSeen = (key: string | undefined) => key === 'background' || key !== undefined && blockageNotices.has(key);
     const inbox = new HostedTaskInbox(config);
@@ -1080,10 +1099,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             mirroredInstruction = written;
         };
         const refreshTaskServers = async (next: Record<string, unknown>, digest = hash(next)) => {
-            if (Date.now() < refreshRetryAt && (runner === 'codex' || digest === failedGatewayDigest)) return false;
+            if (Date.now() < refreshRetryAt && digest === failedGatewayDigest) return false;
+            if (runner === 'codex' && !canRotate(true)) return false;
             try {
                 // A changed policy (including revocation) supersedes an earlier failed attach.
                 if (digest !== taskServersDigest || runner !== 'codex' && failedGatewayDigest !== undefined && digest !== failedGatewayDigest) {
+                    // A failed resume can leave no writer, even if the policy then reverts.
+                    if (runner === 'codex') taskServersDigest = undefined;
                     if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
                 }
                 await backend!.ensureProjectGateways?.(next);
@@ -1134,15 +1156,15 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (!active && state.status !== 'blocked') {
                 const next = taskGateway();
                 const nextDigest = hash(next);
-                if (nextDigest !== taskServersDigest || pendingThreadMetadata || failedGatewayDigest !== undefined) {
+                if (!deferredNativeRecovery && (nextDigest !== taskServersDigest || pendingThreadMetadata || failedGatewayDigest !== undefined)) {
                     await refreshTaskServers(next, nextDigest);
                 }
-                if (Date.now() >= nextHistoryMaintenance && !retentionPaused()) {
+                if (taskServersDigest !== undefined && Date.now() >= nextHistoryMaintenance && !retentionPaused()) {
                     nextHistoryMaintenance = Date.now() + 60_000;
                     if (sqlite && (process.env.HAPPY_HOSTED_INPUT_CHECKPOINT !== '0' && hostedInputCheckpointDue(state.inputs.length, logicalBytes)
                         || process.env.HAPPY_HOSTED_COLD_HISTORY !== '0' && state.outputReceipts.length >= HOSTED_RECEIPT_CHECKPOINT)) persist();
                     await rotateNativeThreadIfNeeded();
-                } else if (!retentionPaused() && (state.threadTurns ?? 0) >= threadRotateThresholds().maxTurns) {
+                } else if (taskServersDigest !== undefined && !retentionPaused() && (state.threadTurns ?? 0) >= threadRotateThresholds().maxTurns) {
                     await rotateNativeThreadIfNeeded();
                 }
                 queueTaskEvents();
@@ -1158,7 +1180,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 await backend.ensureMemoryPolicy();
             }
             if (stop) break;
-            if (!active && existsSync(settingsFile)) {
+            if (!active && taskServersDigest !== undefined && existsSync(settingsFile)) {
                 const next = settingsSchema.parse(readPrivate(settingsFile));
                 if (next.model !== settings.model || next.effort !== settings.effort) {
                     if (!supports(next)) {
@@ -1202,6 +1224,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         persist();
                         refreshInputStatus();
                     } else if (row && running?.turnId && backend.steerTurn) {
+                        // Never interrupt an accepted turn. Defer steering until its tools are current.
+                        if (hash(taskGateway()) !== taskServersDigest) {
+                            session.keepAlive(true, 'remote');
+                            await waitLoop(150);
+                            continue;
+                        }
                         const prepared = await prepareInput(row);
                         if (!prepared) continue;
                         if (stop || signal?.aborted || transportLost || !active || (state.status as HostedState['status']) === 'blocked' || !admission.permits(true)) {
@@ -1209,7 +1237,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                             continue;
                         }
                         const currentRunning = state.inputs.find(r => r.status === 'accepted');
-                        if (!currentRunning?.turnId || row.status !== 'queued') {
+                        if (!currentRunning?.turnId || row.status !== 'queued' || hash(taskGateway()) !== taskServersDigest) {
                             persist();
                             continue;
                         }
@@ -1234,14 +1262,16 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // Refresh again at dispatch, then recheck after the async resume.
                         const latest = taskGateway();
                         const latestDigest = hash(latest);
-                        if (runner !== 'codex' || latestDigest !== taskServersDigest) {
+                        if (runner !== 'codex' || latestDigest !== taskServersDigest || failedGatewayDigest !== undefined) {
                             const refreshed = await refreshTaskServers(latest, latestDigest);
-                            if (!refreshed && runner !== 'codex') {
-                                if (row.origin !== 'task-result' && hostedProjectGatewayNames(latest).length && addOutput(state, failureNotice(
+                            if (!refreshed) {
+                                if (stop || signal?.aborted || transportLost) continue;
+                                if (row.origin !== 'task-result' && (hostedProjectGatewayNames(latest).length || hostedProjectGatewayNames(taskServers).length) && addOutput(state, failureNotice(
                                     'project-mcp-wait:' + row.id,
                                     '项目工具正在连接。这条消息已排队，连接恢复后会自动继续。',
                                     row.id,
                                 ))) persist();
+                                session.keepAlive(false, 'remote');
                                 await waitLoop(150);
                                 continue;
                             }
@@ -1252,8 +1282,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         // A stop, admission pause, or transport exit can arrive during the read.
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
-                        if (runner !== 'codex' ? hash(taskGateway()) !== latestDigest
-                            : Date.now() >= refreshRetryAt && hash(taskGateway()) !== taskServersDigest) continue;
+                        if (hash(taskGateway()) !== taskServersDigest) continue;
                         if (existsSync(settingsFile)) {
                             let changed = false;
                             try {
@@ -1275,7 +1304,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
                             || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)
                             || currentInstructions(global) !== instructions
-                            || runner !== 'codex' && hash(taskGateway()) !== latestDigest) {
+                            || hash(taskGateway()) !== taskServersDigest) {
                             persist();
                             continue;
                         }

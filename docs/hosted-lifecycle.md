@@ -159,6 +159,18 @@ Hosted Dot 默认对已确定且有 native thread 锚点的用户输入做检查
 
 需要暂停进一步输入检查点可设置 `HAPPY_HOSTED_INPUT_CHECKPOINT=0`。暂停新增历史搬迁可设置 `HAPPY_HOSTED_COLD_HISTORY=0`，它仍识别旧的历史库和精确回执。出现历史读写标记之后，维护和回退必须使用支持此标记的版本，并且把 `state-history.sqlite` 连同主库、标记和原生会话一起冷备。数据卷空间有限，停止运行后应先保全未确认数据。队列拥塞不授权清理历史或重派。
 
+## Codex Dot 项目 MCP 刷新
+
+Codex App Server 对已加载的线程可能确认 `thread/resume`，同时继续使用旧的 MCP 子进程。项目网关配置变化后，producer 等已接收的轮次结束，再连接使用新配置的 App Server。已有历史的线程需要先确认旧进程退出、释放写锁，再按原线程 ID 恢复。没有历史的空线程沿用新建流程。整个过程保留 Dot 会话、输入队列和历史，网关每次调用仍按当前授权校验。
+
+刷新期间新输入和插话排队。恢复失败后同一配置退避 30 秒，配置再次变化时立即重试，包括改回原配置。若旧进程退出未确认，禁止接手写入。派发前再次检查配置，覆盖准备附件期间的变更。
+
+使用本地 Codex 验证实际工具目录、调用回执和撤权（回环模型和模拟 Relay），在 Happy 仓库根目录执行
+
+```sh
+HAPPY_TEST_CODEX_APP_SERVER="$(command -v codex)" pnpm exec vitest run --config vitest.hosted-authority.config.ts packages/happy-cli/src/codex/hostedDotMcpRefresh.test.ts
+```
+
 ## Claude Dot 项目 MCP 刷新
 
 TestLoop 将项目授权的工具名称随 gateway 启动参数发布到 `task-gateway.json`。目录包括宿主提供的工具和当前白名单允许的 Control 工具。部分 Control 版本提供的 `happy_remote_ref` 在有权限时标为可选。只变更项目选择但工具目录相同的更新仍由网关的逐次调用鉴权处理。

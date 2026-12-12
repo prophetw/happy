@@ -778,6 +778,10 @@ it('mounts scoped MCP servers at start, refreshes on the same thread and retains
         expect(h.options.config.mcp_servers).toEqual(f.servers);
         h.rows.push(row(1, 'dispatch')); await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
         f.policy({}); await vi.waitFor(() => expect(h.resume).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', mcpServers: {} })));
+        expect(h.clients).toHaveLength(2);
+        expect(h.resume.mock.contexts[0]).toBe(h.clients[1]);
+        expect(h.options.config.mcp_servers).toEqual({});
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[0], { waitForExit: true });
         await f.restart(); await vi.waitFor(() => expect(h.resume).toHaveBeenCalledTimes(2));
         expect(f.state().threadId).toBe('native-thread'); expect(h.start).toHaveBeenCalledTimes(1); expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
@@ -941,17 +945,75 @@ it('retries Relay metadata on the installed native binding without mounting anot
     } finally { clock.mockRestore(); await f.stop(); }
 });
 
-it('keeps a working conversation alive when a binding refresh fails', async () => {
+it.each(['reject', 'wrong thread', 'early exit'])('keeps input queued after candidate %s, then uses the latest binding once', async failure => {
     h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'keep-' + h.send.mock.calls.length } }); emit('turn/completed', { turn: { id: 'keep-' + h.send.mock.calls.length, status: 'completed' } }); });
     const f = fixture(true);
     try {
         await vi.waitFor(() => expect(f.state().status).toBe('ready'));
         h.rows.push(row(1, 'first')); await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
-        h.resume.mockRejectedValueOnce(new Error('temporary app-server failure'));
+        h.resume.mockImplementationOnce(async () => {
+            if (failure === 'reject') throw new Error('temporary app-server failure');
+            if (failure === 'early exit') h.options.onExit();
+            return { threadId: failure === 'wrong thread' ? 'unrelated-thread' : 'native-thread' };
+        });
         f.policy({});
         await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
         expect(f.state().status).toBe('ready'); expect(f.state().threadId).toBe('native-thread');
-        h.rows.push(row(2, 'second')); await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        h.rows.push(row(2, 'second'));
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('queued'));
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.disconnect.mock.calls).toEqual([[h.clients[0], { waitForExit: true }], [h.clients[1], { waitForExit: true }]]);
+        expect(h.disconnect.mock.invocationCallOrder[0]).toBeLessThan(h.resume.mock.invocationCallOrder[0]);
+        // The old policy may be restored after its writer has already exited.
+        const changed = failure === 'reject' ? f.servers : { happy_fixture: { ...f.servers.happy_fixture, args: ['/fixture/new.mjs'] } };
+        f.policy(changed);
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        expect(h.resume).toHaveBeenCalledTimes(2);
+        expect(h.resume.mock.contexts[1]).toBe(h.clients[2]);
+        expect(h.options.config.mcp_servers).toEqual(changed);
+        expect(h.disconnect).toHaveBeenCalledTimes(2);
+        expect(h.send).toHaveBeenCalledTimes(2);
+        expect(h.send.mock.contexts[1]).toBe(h.clients[2]);
+        expect(f.state().error).toBeNull();
+    } finally { await f.stop(); }
+});
+
+it('does not resume or send if the old writer cannot confirm exit', async () => {
+    const f = fixture(true);
+    h.send.mockImplementationOnce(async () => {
+        emit('turn/started', { turn: { id: 'first' } });
+        emit('turn/completed', { turn: { id: 'first', status: 'completed' } });
+    });
+    try {
+        h.rows.push(row(1, 'first'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+        const failed = expect(f.running).rejects.toThrow('hosted_event_persistence_failed');
+        h.disconnect.mockRejectedValueOnce(Error('hosted_native_stop_unconfirmed'));
+        f.policy({});
+        await failed;
+        expect(f.state().status).toBe('blocked');
+        expect(h.resume).not.toHaveBeenCalled();
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.disconnect.mock.calls[1][0]).toBe(h.clients[1]);
+    } finally { await expect(f.stop()).rejects.toThrow('hosted_event_persistence_failed'); }
+});
+
+it('rechecks the gateway after attachment preparation and sends once on the replacement', async () => {
+    const f = fixture(true);
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    try {
+        h.rows.push(row(1, 'first'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+        h.downloadAttachment.mockImplementationOnce(async () => { f.policy({}); return pngBytes(); });
+        h.rows.push(fileRow(2, 'sessions/session/attachments/new.enc'), row(3, 'second'));
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        expect(h.downloadAttachment).toHaveBeenCalledTimes(1);
+        expect(h.send).toHaveBeenCalledTimes(2);
+        expect(h.send.mock.contexts[1]).toBe(h.clients[1]);
+        expect(h.options.config.mcp_servers).toEqual({});
     } finally { await f.stop(); }
 });
 
@@ -967,17 +1029,25 @@ it('waits for an accepted turn to settle before applying a changed MCP binding',
         h.rows.push(row(1, 'in flight'));
         await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('accepted'));
         f.policy({});
-        await new Promise(resolve => setTimeout(resolve, 300));
+        h.rows.push(row(2, 'deferred', 'steer'));
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('queued'));
         expect(f.state().inputs[0]?.status).toBe('accepted');
+        expect(h.steer).not.toHaveBeenCalled();
         expect(h.resume).not.toHaveBeenCalled();
         expect(h.disconnect).not.toHaveBeenCalled();
+        h.send.mockImplementationOnce(async () => {
+            emit('turn/started', { turn: { id: 'deferred' } });
+            emit('turn/completed', { turn: { id: 'deferred', status: 'completed' } });
+        });
         emit('turn/completed', { turn: { id: 'busy', status: 'completed' } });
         finish({ aborted: false });
         await vi.waitFor(() => expect(h.resume).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'native-thread', mcpServers: {} })));
         expect(f.state().inputs[0]?.status).toBe('completed');
         expect(h.start).toHaveBeenCalledTimes(1);
-        expect(h.send).toHaveBeenCalledTimes(1);
-        expect(h.disconnect).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        expect(h.send).toHaveBeenCalledTimes(2);
+        expect(h.send.mock.contexts[1]).toBe(h.clients[1]);
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[0], { waitForExit: true });
     } finally { finish?.({ aborted: false }); await f.stop(); }
 });
 
