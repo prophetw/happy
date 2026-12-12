@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    MODEL_PROVIDERS_MACHINE_RPC,
     MODEL_PROVIDER_PRESETS,
     describeProtocolCompatibility,
     describeProviderTestError,
@@ -7,6 +8,7 @@ import {
     getModelProviderPreset,
     isProtocolCompatibleWithHarness,
     maskApiKeyHint,
+    modelProvidersRpcRequestSchema,
     projectHostedDotProviderConfig,
     sanitizeProviderErrorText,
     validateProviderBaseUrl,
@@ -157,5 +159,27 @@ describe('modelProviders', () => {
     it('returns actionable Chinese messages for common provider test errors', () => {
         expect(describeProviderTestError('INSUFFICIENT_BALANCE_402')).toContain('402');
         expect(describeProviderTestError('ORIGIN_CHANGED_REQUIRES_API_KEY')).toContain('重新输入');
+    });
+
+    it('validates strict E2E machine RPC request shapes', () => {
+        expect(MODEL_PROVIDERS_MACHINE_RPC).toBe('model-providers');
+        expect(modelProvidersRpcRequestSchema.safeParse({ version: 1, action: 'list' }).success).toBe(true);
+        expect(modelProvidersRpcRequestSchema.safeParse({
+            version: 1,
+            action: 'bind',
+            harness: 'codex',
+            profileId: 'deepseek-codex',
+        }).success).toBe(true);
+        expect(modelProvidersRpcRequestSchema.safeParse({
+            version: 1,
+            action: 'bind',
+            harness: 'codex',
+            profileId: null,
+        }).success).toBe(true);
+        expect(modelProvidersRpcRequestSchema.safeParse({
+            version: 1,
+            action: 'list',
+            extra: 1,
+        }).success).toBe(false);
     });
 });

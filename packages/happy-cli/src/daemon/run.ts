@@ -49,7 +49,14 @@ import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, resolveClaudeResumeEffort, shouldForwardDaemonPermissionMode, spawnWebhookTimeoutMs } from './spawnModeArgs';
 import { automationDefaultAgent, buildAutomationCatalog } from './automationOptions';
 import { createDotDispatchModelsReader } from './dotDispatchModels';
-import { applyDynamicProviderRuntimeEnv, readDynamicProviderCatalogOverrides } from './providerRuntimeEnv';
+import { createModelProvidersRpcHandler } from './modelProvidersHandler';
+import {
+  applyDynamicProviderRuntimeEnv,
+  readDynamicProviderCatalogOverrides,
+  readProviderRuntimeEnvFile,
+  resolveProviderRuntimeEnvPath,
+  resolveProviderStateDir,
+} from './providerRuntimeEnv';
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
@@ -557,7 +564,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         // Apply latest private provider runtime env per harness so newly saved
         // provider credentials take effect on new sessions without interrupting
         // already-running sessions.
-        const dynamicProviderEnv = applyDynamicProviderRuntimeEnv(agent, ambientEnvironment);
+        const dynamicProviderEnv = applyDynamicProviderRuntimeEnv(
+          agent,
+          ambientEnvironment,
+          readProviderRuntimeEnvFile(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)),
+        );
         const sessionAmbientEnvironment = dynamicProviderEnv.env;
 
         // Expand ${VAR} references from the sanitized daemon environment.
@@ -1801,7 +1812,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             const entries = buildAutomationCatalog(
                 apiMachine.machineMetadata,
                 options.automation?.codexDefaultModel,
-                readDynamicProviderCatalogOverrides(),
+                readDynamicProviderCatalogOverrides(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)),
             );
             const catalog = entries.map(entry => ({
                 agent: entry.agent, models: entry.models.map(m => m.key), permissionModes: entry.permissionModes.map(m => m.key),
@@ -1818,8 +1829,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         observe: observeAutomationSession,
       });
     automationControl = localAutomationControl;
+    const providerStateDir = resolveProviderStateDir(configuration.happyHomeDir)!;
+    const modelProvidersHandler = createModelProvidersRpcHandler({
+      stateDir: providerStateDir,
+      codexDefaultModel: options.automation?.codexDefaultModel,
+      getRunningSessionCount: () => getCurrentChildren().length,
+    });
     const machineHandlers = {
       automationControl: (input: unknown) => localAutomationControl(input),
+      modelProviders: (input: unknown) => modelProvidersHandler(input),
       spawnSession,
       resumeSession,
       wakeSleepingCodex: requestWakeCheck,

@@ -5,7 +5,7 @@
 
 import { io, Socket } from 'socket.io-client';
 import { getServerSocketEndpoint } from '@slopus/happy-wire/serverUrl';
-import { WORKSPACE_KEEP_CREATE_RPC, WORKSPACE_OWNER_MACHINE_RPC } from '@slopus/happy-wire';
+import { MODEL_PROVIDERS_MACHINE_RPC, WORKSPACE_KEEP_CREATE_RPC, WORKSPACE_OWNER_MACHINE_RPC } from '@slopus/happy-wire';
 import { createWorkspaceOwnerRpc } from './workspaceOwnerRpc';
 import { z } from 'zod';
 import { logger } from '@/ui/logger';
@@ -139,6 +139,7 @@ export type ResumeSessionOptions = { model?: string; permissionMode?: string; fa
 
 type MachineRpcHandlers = {
     automationControl?: (input: unknown) => Promise<unknown>;
+    modelProviders?: (input: unknown) => Promise<unknown>;
     wakeSleepingCodex?: (sessionId: string) => void;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: ResumeSessionOptions) => Promise<SpawnSessionResult>;
@@ -239,6 +240,7 @@ export class ApiMachineClient {
 
     setRPCHandlers({
         automationControl,
+        modelProviders,
         wakeSleepingCodex,
         spawnSession,
         resumeSession,
@@ -246,6 +248,7 @@ export class ApiMachineClient {
         requestShutdown
     }: MachineRpcHandlers) {
         if (automationControl) this.rpcHandlerManager.registerHandler('automation-control', automationControl);
+        if (modelProviders) this.rpcHandlerManager.registerHandler(MODEL_PROVIDERS_MACHINE_RPC, modelProviders);
         if (wakeSleepingCodex) this.rpcHandlerManager.registerHandler('wake-sleeping-codex', params => {
             wakeSleepingCodex(requireNonEmptyString(params?.sessionId, 'sessionId'));
             return { received: true };

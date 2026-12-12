@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const machineRPCMock = vi.fn();
 
 vi.mock('react-native-mmkv', () => ({
     MMKV: class {
@@ -9,14 +11,34 @@ vi.mock('react-native-mmkv', () => ({
     },
 }));
 
+vi.mock('./apiSocket', () => ({
+    apiSocket: {
+        machineRPC: (...args: unknown[]) => machineRPCMock(...args),
+    },
+}));
+
 import {
     MODEL_PROVIDER_PRESETS,
+    MODEL_PROVIDERS_MACHINE_RPC,
+    bindProviderForTarget,
+    canUseLocalProvidersApi,
+    deleteProviderForTarget,
     describeProtocolCompatibility,
+    fetchProvidersForTarget,
     parseModelListInput,
+    saveProviderForTarget,
+    testProviderForTarget,
     validateProviderBaseUrl,
 } from './modelProviders';
 
 describe('happy-app sync/modelProviders', () => {
+    afterEach(() => {
+        machineRPCMock.mockReset();
+        delete (globalThis as any).window;
+        delete (globalThis as any).document;
+        delete (globalThis as any).__HAPPY_CONFIG__;
+    });
+
     it('parses comma/newline separated model IDs and rejects slash-delimited IDs', () => {
         expect(parseModelListInput('deepseek-flash, deepseek-v4-pro\ndeepseek-flash')).toEqual({
             ok: true,
@@ -32,5 +54,99 @@ describe('happy-app sync/modelProviders', () => {
         expect(dsCodex?.defaultBaseUrl).toBe('https://api.deepseek.com');
         expect(validateProviderBaseUrl(dsCodex!.defaultBaseUrl, dsCodex!.protocol).ok).toBe(true);
         expect(describeProtocolCompatibility('openai-chat').compatibleHarnesses).toEqual([]);
+    });
+
+    it('only enables local launcher API when window.__HAPPY_CONFIG__.localProvidersApi === true', () => {
+        (globalThis as any).window = { location: { origin: 'http://127.0.0.1:8081' } };
+        (globalThis as any).document = {};
+        // Plain local web dev server must NOT assume /api/local/providers exists
+        expect(canUseLocalProvidersApi()).toBe(false);
+
+        (globalThis as any).__HAPPY_CONFIG__ = { serverUrl: 'https://relay.example.com' };
+        expect(canUseLocalProvidersApi()).toBe(false);
+
+        (globalThis as any).__HAPPY_CONFIG__ = { localProvidersApi: true };
+        expect(canUseLocalProvidersApi()).toBe(true);
+    });
+
+    it('routes machine target CRUD and connection test through E2E-encrypted apiSocket.machineRPC', async () => {
+        const target = { kind: 'machine' as const, machineId: 'machine-worker-1' };
+        machineRPCMock.mockResolvedValueOnce({
+            ok: true,
+            state: { version: 1, profiles: [], bindings: { codex: null, claude: null } },
+            executors: {},
+            effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'ok' },
+        });
+        const listRes = await fetchProvidersForTarget(target);
+        expect(listRes.ok).toBe(true);
+        expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, { version: 1, action: 'list' });
+
+        machineRPCMock.mockResolvedValueOnce({
+            ok: true,
+            profile: { id: 'deepseek-codex', name: 'DeepSeek', preset: 'deepseek-codex', protocol: 'openai-responses', baseUrl: 'https://api.deepseek.com', defaultModel: 'deepseek-flash', models: ['deepseek-flash'], hasApiKey: true, apiKeyHint: 'sk-****1234' },
+            state: { version: 1, profiles: [], bindings: { codex: 'deepseek-codex', claude: null } },
+            executors: {},
+            effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'saved' },
+        });
+        await saveProviderForTarget(target, {
+            id: 'deepseek-codex',
+            name: 'DeepSeek',
+            preset: 'deepseek-codex',
+            protocol: 'openai-responses',
+            baseUrl: 'https://api.deepseek.com',
+            defaultModel: 'deepseek-flash',
+            models: ['deepseek-flash'],
+            apiKey: 'sk-test-secret-1234',
+            bindToHarness: 'codex',
+        });
+        expect(machineRPCMock).toHaveBeenLastCalledWith(
+            'machine-worker-1',
+            MODEL_PROVIDERS_MACHINE_RPC,
+            expect.objectContaining({ version: 1, action: 'save' }),
+        );
+
+        machineRPCMock.mockResolvedValueOnce({
+            ok: false,
+            code: 'AUTH_FAILED_401',
+            httpStatus: 401,
+            message: 'HTTP 401',
+        });
+        const testRes = await testProviderForTarget(target, {
+            protocol: 'openai-responses',
+            baseUrl: 'https://api.deepseek.com',
+            defaultModel: 'deepseek-flash',
+            apiKey: 'sk-bad',
+        });
+        expect(testRes.ok).toBe(false);
+        expect(testRes.code).toBe('AUTH_FAILED_401');
+
+        machineRPCMock.mockResolvedValueOnce({ ok: true, state: { version: 1, profiles: [], bindings: { codex: null, claude: null } }, executors: {}, effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'bound' } });
+        await bindProviderForTarget(target, 'codex', null);
+        expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, {
+            version: 1,
+            action: 'bind',
+            harness: 'codex',
+            profileId: null,
+        });
+
+        machineRPCMock.mockResolvedValueOnce({ ok: true, state: { version: 1, profiles: [], bindings: { codex: null, claude: null } }, executors: {}, effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'deleted' } });
+        await deleteProviderForTarget(target, 'deepseek-codex');
+        expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, {
+            version: 1,
+            action: 'delete',
+            id: 'deepseek-codex',
+        });
+    });
+
+    it('maps daemon method-not-found, offline, and missing-encryption RPC errors to actionable Chinese messages', async () => {
+        const target = { kind: 'machine' as const, machineId: 'machine-old' };
+        machineRPCMock.mockRejectedValueOnce(new Error('Method not found'));
+        await expect(fetchProvidersForTarget(target)).rejects.toThrow(/尚未支持「大模型供应商」加密配置接口/);
+
+        machineRPCMock.mockRejectedValueOnce(new Error('The computer did not respond'));
+        await expect(fetchProvidersForTarget(target)).rejects.toThrow(/未响应加密配置请求/);
+
+        machineRPCMock.mockRejectedValueOnce(new Error('Machine encryption not found for machine-old'));
+        await expect(fetchProvidersForTarget(target)).rejects.toThrow(/端到端加密密钥/);
     });
 });

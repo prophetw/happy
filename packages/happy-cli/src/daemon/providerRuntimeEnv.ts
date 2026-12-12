@@ -1,7 +1,27 @@
 import { constants, lstatSync, openSync, closeSync, readFileSync, fstatSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 
 export const PROVIDER_RUNTIME_ENV_FILE_ENV = 'HAPPY_PROVIDER_RUNTIME_ENV_FILE';
+export const PROVIDER_STATE_DIR_ENV = 'HAPPY_PROVIDER_STATE_DIR';
+
+export function resolveProviderStateDir(happyHomeDir?: string): string | undefined {
+    const explicitDir = process.env[PROVIDER_STATE_DIR_ENV]?.trim();
+    if (explicitDir) return explicitDir;
+    const runtimeFile = process.env[PROVIDER_RUNTIME_ENV_FILE_ENV]?.trim();
+    if (runtimeFile) return dirname(runtimeFile);
+    if (happyHomeDir && happyHomeDir.trim()) {
+        return join(happyHomeDir.trim(), 'model-providers');
+    }
+    return undefined;
+}
+
+export function resolveProviderRuntimeEnvPath(happyHomeDir?: string): string | undefined {
+    const explicitFile = process.env[PROVIDER_RUNTIME_ENV_FILE_ENV]?.trim();
+    if (explicitFile) return explicitFile;
+    const stateDir = resolveProviderStateDir(happyHomeDir);
+    return stateDir ? join(stateDir, 'runtime-env.json') : undefined;
+}
 
 const ALLOWED_PROVIDER_ENV_KEYS = new Set([
     'CODEX_HOME',

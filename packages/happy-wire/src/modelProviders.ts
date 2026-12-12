@@ -356,6 +356,36 @@ export const modelProviderSaveInputSchema = z.object({
 }).strict();
 export type ModelProviderSaveInput = z.infer<typeof modelProviderSaveInputSchema>;
 
+export const MODEL_PROVIDERS_MACHINE_RPC = 'model-providers';
+
+export const modelProviderTestInputSchema = z.object({
+    profileId: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional(),
+    protocol: modelProviderProtocolSchema,
+    baseUrl: z.string().max(512),
+    headerStyle: modelProviderHeaderStyleSchema.optional(),
+    defaultModel: z.string().min(1).max(256),
+    apiKey: z.string().max(4096).optional(),
+}).strict();
+export type ModelProviderTestInput = z.infer<typeof modelProviderTestInputSchema>;
+
+export const modelProvidersRpcRequestSchema = z.discriminatedUnion('action', [
+    z.object({ version: z.literal(1), action: z.literal('list') }).strict(),
+    z.object({ version: z.literal(1), action: z.literal('save'), payload: modelProviderSaveInputSchema }).strict(),
+    z.object({
+        version: z.literal(1),
+        action: z.literal('bind'),
+        harness: z.enum(PROVIDER_MANAGED_HARNESSES),
+        profileId: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).nullable(),
+    }).strict(),
+    z.object({
+        version: z.literal(1),
+        action: z.literal('delete'),
+        id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+    }).strict(),
+    z.object({ version: z.literal(1), action: z.literal('test'), payload: modelProviderTestInputSchema }).strict(),
+]);
+export type ModelProvidersRpcRequest = z.infer<typeof modelProvidersRpcRequestSchema>;
+
 export const modelProviderTestResultSchema = z.object({
     ok: z.boolean(),
     code: z.string(),

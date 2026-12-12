@@ -202,6 +202,10 @@ export default function RootLayout() {
                 options={{ headerTitle: 'Dot 派发模型' }}
             />
             <Stack.Screen
+                name="settings/providers"
+                options={{ headerTitle: '大模型供应商' }}
+            />
+            <Stack.Screen
                 name="settings/appearance"
                 options={{
                     headerTitle: t('settings.appearance'),

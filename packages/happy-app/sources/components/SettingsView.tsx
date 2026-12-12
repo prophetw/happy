@@ -362,6 +362,9 @@ export const SettingsView = React.memo(function SettingsView({
                 {auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="选择 Dot 可派发的模型与推理档位，可随时恢复默认"
                     icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/dispatch-models' as Href)} />}
+                <Item title="大模型供应商" subtitle="配置 DeepSeek / OpenAI / Anthropic / 自定义 API Key、协议与连接测试"
+                    icon={<Ionicons name="cloud-outline" size={29} color="#007AFF" />}
+                    onPress={() => router.push('/settings/providers' as Href)} />
                 <Item title="助手连接" subtitle="审查扫码授权、有限范围和有效期，或撤销访问"
                     icon={<Ionicons name="shield-checkmark-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/automation')} />

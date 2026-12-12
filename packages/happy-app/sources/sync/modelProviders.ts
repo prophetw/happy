@@ -1,12 +1,13 @@
 import {
     MODEL_PROVIDER_PRESETS,
     MODEL_PROVIDER_PROTOCOLS,
+    MODEL_PROVIDERS_MACHINE_RPC,
     describeProtocolCompatibility,
     describeProviderTestError,
     getCompatibleHarnessesForProtocol,
     getModelProviderPreset,
-    isLoopbackHostname,
     isProtocolCompatibleWithHarness,
+    sanitizeProviderErrorText,
     validateProviderBaseUrl,
     validateProviderModelId,
     type ModelProviderBindings,
@@ -15,14 +16,17 @@ import {
     type ModelProviderPresetId,
     type ModelProviderProfile,
     type ModelProviderProtocol,
+    type ModelProvidersRpcRequest,
     type ModelProvidersState,
     type ModelProviderTestResult,
     type ProviderManagedHarness,
 } from '@slopus/happy-wire/modelProviders';
+import { apiSocket } from './apiSocket';
 
 export {
     MODEL_PROVIDER_PRESETS,
     MODEL_PROVIDER_PROTOCOLS,
+    MODEL_PROVIDERS_MACHINE_RPC,
     describeProtocolCompatibility,
     describeProviderTestError,
     getCompatibleHarnessesForProtocol,
@@ -39,6 +43,7 @@ export type {
     ModelProviderPresetId,
     ModelProviderProfile,
     ModelProviderProtocol,
+    ModelProvidersRpcRequest,
     ModelProvidersState,
     ModelProviderTestResult,
     ProviderManagedHarness,
@@ -62,6 +67,7 @@ export interface ProviderEffectStatus {
     mode: 'worker_stopped' | 'immediate_for_new_sessions' | 'restart_recommended';
     workerRunning: boolean;
     pid?: number | null;
+    runningSessionCount?: number;
     message: string;
     claudeInstalled?: boolean;
 }
@@ -78,7 +84,14 @@ export interface LocalProvidersResponse {
     };
     effectStatus: ProviderEffectStatus;
     error?: string;
+    message?: string;
 }
+
+export type ModelProvidersResponse = LocalProvidersResponse;
+
+export type ProviderTarget =
+    | { kind: 'machine'; machineId: string }
+    | { kind: 'local-launcher' };
 
 export interface SaveLocalProviderPayload {
     id?: string;
@@ -104,17 +117,20 @@ export interface TestLocalProviderPayload {
     apiKey?: string;
 }
 
+/**
+ * Only return true when explicitly served by the Windows local launcher
+ * (`window.__HAPPY_CONFIG__.localProvidersApi === true`).
+ * Regular Happy Web (including local dev servers and remote deployments)
+ * must use the E2E-encrypted `machineRPC` channel instead of browser localhost.
+ */
 export function canUseLocalProvidersApi(): boolean {
     if (typeof window === 'undefined' || typeof document === 'undefined') return false;
     const cfg = (globalThis as { __HAPPY_CONFIG__?: unknown }).__HAPPY_CONFIG__;
-    if (cfg && typeof cfg === 'object' && (cfg as { localProvidersApi?: unknown }).localProvidersApi === true) {
-        return true;
-    }
-    try {
-        return isLoopbackHostname(new URL(window.location.origin).hostname);
-    } catch {
-        return false;
-    }
+    return Boolean(
+        cfg
+        && typeof cfg === 'object'
+        && (cfg as { localProvidersApi?: unknown }).localProvidersApi === true,
+    );
 }
 
 export function parseModelListInput(raw: string): { ok: true; models: string[]; defaultModel: string } | { ok: false; error: string } {
@@ -132,6 +148,102 @@ export function parseModelListInput(raw: string): { ok: true; models: string[]; 
         if (!deduped.includes(checked.model)) deduped.push(checked.model);
     }
     return { ok: true, models: deduped.slice(0, 64), defaultModel: deduped[0] };
+}
+
+function formatMachineRpcError(err: unknown): Error {
+    const raw = err instanceof Error ? err.message : String(err ?? 'RPC call failed');
+    const clean = sanitizeProviderErrorText(raw);
+    if (/method not found|rpc method not available/i.test(clean)) {
+        return new Error('目标执行机运行的 Happy Daemon 尚未支持「大模型供应商」加密配置接口（model-providers），请升级该执行机的 Happy CLI / Worker 并重启守护进程。');
+    }
+    if (/did not respond|not connected|socket is not connected|timeout/i.test(clean)) {
+        return new Error('目标执行机未响应加密配置请求，请确认该机器在线且 Happy Daemon / Worker 正在运行。');
+    }
+    if (/machine encryption not found|unauthorized|forbidden|decrypt/i.test(clean)) {
+        return new Error('当前登录态未持有目标执行机的端到端加密密钥或无权访问该执行机，请刷新页面或重新登录后重试。');
+    }
+    return new Error(clean || '执行机端到端加密配置调用失败。');
+}
+
+async function callMachineProvidersRpc<T>(
+    machineId: string,
+    request: ModelProvidersRpcRequest,
+    opts?: { allowStructuredTestFailure?: boolean },
+): Promise<T> {
+    let result: any;
+    try {
+        result = await apiSocket.machineRPC<any, ModelProvidersRpcRequest>(
+            machineId,
+            MODEL_PROVIDERS_MACHINE_RPC,
+            request,
+        );
+    } catch (err) {
+        throw formatMachineRpcError(err);
+    }
+    if (!result || typeof result !== 'object') {
+        throw new Error('执行机返回了无效的配置响应格式。');
+    }
+    if (opts?.allowStructuredTestFailure && typeof result.code === 'string') {
+        return result as T;
+    }
+    if (result.ok === false) {
+        const errCode = typeof result.error === 'string' ? result.error : 'RPC_ERROR';
+        const errMsg = typeof result.message === 'string' && result.message.trim()
+            ? sanitizeProviderErrorText(result.message)
+            : describeProviderTestError(errCode);
+        throw new Error(errMsg);
+    }
+    return result as T;
+}
+
+export async function fetchMachineProviders(machineId: string): Promise<ModelProvidersResponse> {
+    return callMachineProvidersRpc<ModelProvidersResponse>(machineId, { version: 1, action: 'list' });
+}
+
+export async function saveMachineProvider(
+    machineId: string,
+    payload: SaveLocalProviderPayload,
+): Promise<ModelProvidersResponse & { profile: ModelProviderProfile }> {
+    return callMachineProvidersRpc<ModelProvidersResponse & { profile: ModelProviderProfile }>(machineId, {
+        version: 1,
+        action: 'save',
+        payload,
+    });
+}
+
+export async function bindMachineProvider(
+    machineId: string,
+    harness: ProviderManagedHarness,
+    profileId: string | null,
+): Promise<ModelProvidersResponse> {
+    return callMachineProvidersRpc<ModelProvidersResponse>(machineId, {
+        version: 1,
+        action: 'bind',
+        harness,
+        profileId,
+    });
+}
+
+export async function deleteMachineProvider(
+    machineId: string,
+    id: string,
+): Promise<ModelProvidersResponse> {
+    return callMachineProvidersRpc<ModelProvidersResponse>(machineId, {
+        version: 1,
+        action: 'delete',
+        id,
+    });
+}
+
+export async function testMachineProvider(
+    machineId: string,
+    payload: TestLocalProviderPayload,
+): Promise<ModelProviderTestResult> {
+    return callMachineProvidersRpc<ModelProviderTestResult>(
+        machineId,
+        { version: 1, action: 'test', payload },
+        { allowStructuredTestFailure: true },
+    );
 }
 
 async function localJsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -191,4 +303,47 @@ export async function testLocalProvider(payload: TestLocalProviderPayload): Prom
         method: 'POST',
         body: JSON.stringify(payload),
     });
+}
+
+export async function fetchProvidersForTarget(target: ProviderTarget): Promise<ModelProvidersResponse> {
+    return target.kind === 'machine'
+        ? fetchMachineProviders(target.machineId)
+        : fetchLocalProviders();
+}
+
+export async function saveProviderForTarget(
+    target: ProviderTarget,
+    payload: SaveLocalProviderPayload,
+): Promise<ModelProvidersResponse & { profile: ModelProviderProfile }> {
+    return target.kind === 'machine'
+        ? saveMachineProvider(target.machineId, payload)
+        : saveLocalProvider(payload);
+}
+
+export async function bindProviderForTarget(
+    target: ProviderTarget,
+    harness: ProviderManagedHarness,
+    profileId: string | null,
+): Promise<ModelProvidersResponse> {
+    return target.kind === 'machine'
+        ? bindMachineProvider(target.machineId, harness, profileId)
+        : bindLocalProvider(harness, profileId);
+}
+
+export async function deleteProviderForTarget(
+    target: ProviderTarget,
+    id: string,
+): Promise<ModelProvidersResponse> {
+    return target.kind === 'machine'
+        ? deleteMachineProvider(target.machineId, id)
+        : deleteLocalProvider(id);
+}
+
+export async function testProviderForTarget(
+    target: ProviderTarget,
+    payload: TestLocalProviderPayload,
+): Promise<ModelProviderTestResult> {
+    return target.kind === 'machine'
+        ? testMachineProvider(target.machineId, payload)
+        : testLocalProvider(payload);
 }
