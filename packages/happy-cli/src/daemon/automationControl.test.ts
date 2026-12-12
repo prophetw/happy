@@ -193,7 +193,8 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
     ] };
     function optionSetup(p: LaunchOptionsPolicy | undefined) {
         const s = setup();
-        const metadata = { codexModels: { options: [
+        const metadata = { cliAvailability: { codex: true, claude: true, gemini: false, openclaw: false, detectedAt: 0 },
+        codexModels: { options: [
             { code: 'gpt-6.1-sol', value: 'GPT-6.1 Sol', thinkingLevels: ['low', 'medium', 'high'], defaultThinkingLevel: 'high' },
             { code: 'gpt-6-sol', value: 'GPT-6 Sol', thinkingLevels: ['low', 'medium', 'high'], defaultThinkingLevel: 'high' },
         ], currentCode: 'gpt-6.1-sol', detectedAt: 0 },

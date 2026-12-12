@@ -1080,6 +1080,7 @@ describe('Hosted Claude Code Dot Runner', () => {
                 homeDir: dir,
                 happyHomeDir: dir,
                 happyLibDir: dir,
+                cliAvailability: { claude: true, codex: false, gemini: false, openclaw: false, detectedAt: Date.now() },
                 claudeModels: { ...dispatchBase, detectedAt: Date.now() },
             })
                 .find(a => a.agent === 'claude')!;

@@ -360,38 +360,14 @@ function isWorkerRunning(stateDir) {
   }
 }
 
-function buildRegistration(cfg, identity, projectInfo, executors, providersState = null) {
-  const boundCodex = providersState?.bindings?.codex
-    ? providersState.profiles.find((p) => p.id === providersState.bindings.codex)
-    : null;
-  const codexModels = boundCodex?.models?.length ? boundCodex.models : [cfg.model || 'gpt-6.1-sol'];
-  const boundClaude = providersState?.bindings?.claude
-    ? providersState.profiles.find((p) => p.id === providersState.bindings.claude)
-    : null;
-  const agents = [
-    {
-      agent: 'codex',
-      modelSource: 'machine',
-      models: codexModels,
-      permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'],
-    },
-  ];
-  if (executors?.claude?.installed) {
-    agents.push({
-      agent: 'claude',
-      modelSource: 'machine',
-      models: boundClaude?.models?.length ? boundClaude.models : [],
-      permissionModes: ['default', 'acceptEdits', 'bypassPermissions'],
-    });
-  }
-  if (executors?.agy?.installed) {
-    agents.push({
-      agent: 'agy',
-      modelSource: 'machine',
-      models: [],
-      permissionModes: ['default', 'bypassPermissions'],
-    });
-  }
+async function buildRegistration(cfg, identity, projectInfo, stateDir) {
+  // Preserve the signed launch policy across restarts, including older explicit allowlists.
+  // The service probes executors independently. A provider refresh must not change approval.
+  const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  const previous = enrollment?.registration ?? await readPrivateJson(join(stateDir, 'registration.json'));
+  const sameMachine = previous?.id === cfg.workerID && previous.machineID === identity.machineID
+    && previous.publicKey === identity.publicKey;
+  const launchOptions = sameMachine ? previous.launchOptions : { version: 1, agentSource: 'machine', agents: [] };
   return {
     id: cfg.workerID,
     userID: cfg.userID || 'UNSET_USER_ID',
@@ -407,7 +383,7 @@ function buildRegistration(cfg, identity, projectInfo, executors, providersState
     ],
     methods: DEFAULT_METHODS,
     protocol: 1,
-    launchOptions: { version: 1, agents },
+    ...(launchOptions ? { launchOptions } : {}),
     machineConcurrency: 1,
   };
 }
@@ -435,7 +411,7 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
   const proc = isWorkerRunning(stateDir);
   const paired = existsSync(join(stateDir, 'happy', 'access.key')) && Boolean(owner?.userID);
   const userID = owner?.userID || cfg.userID || 'UNSET_USER_ID';
-  const registration = buildRegistration({ ...cfg, userID }, identity, projectInfo, executors, providersState);
+  const registration = await buildRegistration({ ...cfg, userID }, identity, projectInfo, stateDir);
   const statusObj = {
     phase: proc.running ? 'running' : phase || (paired ? 'paired' : 'initialized'),
     updatedAt: new Date().toISOString(),
@@ -725,8 +701,7 @@ async function cmdEnroll(cfg) {
   if (!owner?.userID || !access?.token) {
     throw new Error('WORKER_NOT_PAIRED_BEFORE_ENROLL');
   }
-  const executors = await probeExecutors(stateDir);
-  const registration = buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, executors);
+  const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const origin = new URL(endpoint).origin;
 
@@ -828,8 +803,7 @@ async function cmdRun(cfg) {
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const providersState = await loadProvidersState(stateDir, cfg);
   const runtimeEnv = await applyProviderRuntimeToState(stateDir, cfg, providersState);
-  const executors = await probeExecutors(stateDir, cfg);
-  const registration = buildRegistration({ ...cfg, userID }, identity, projectInfo, executors, providersState);
+  const registration = await buildRegistration({ ...cfg, userID }, identity, projectInfo, stateDir);
 
   process.env.HAPPY_HOME_DIR = happyHomeDirectory;
   process.env.HAPPY_SERVER_URL = relayURL;

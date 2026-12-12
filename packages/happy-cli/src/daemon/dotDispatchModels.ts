@@ -7,8 +7,8 @@ import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/hap
  * daemon's own access token, so connections cannot read another account's
  * policy. Reads are short-lived and single-flight; a failed refresh keeps the
  * last known policy (a transient relay error must not silently re-expose a
- * model the owner hid). Missing records and failed first reads mean "offer
- * everything", matching accounts that never saved a policy.
+ * model the owner hid). Missing records yield an empty policy. An unavailable
+ * first read returns undefined so the daemon withholds its launch catalog.
  */
 export type DotDispatchModelsReader = {
     /** Latest policy, refreshed when older than the TTL. Never throws. */

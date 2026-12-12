@@ -11,6 +11,7 @@ const {
     mockDiscoverClaudeModels,
     mockDiscoverCodexModels,
     mockDiscoverAgyModels,
+    mockDiscoverCodeBuddyOptions,
 } = vi.hoisted(() => ({
     mockIo: vi.fn(),
     mockShouldReconnect: vi.fn(() => true),
@@ -31,6 +32,7 @@ const {
     mockDiscoverDshModels: vi.fn(),
     mockDiscoverClaudeModels: vi.fn().mockResolvedValue(null),
     mockDiscoverCodexModels: vi.fn(),
+    mockDiscoverCodeBuddyOptions: vi.fn(),
     mockDiscoverAgyModels: vi.fn().mockResolvedValue([]),
 }));
 
@@ -77,6 +79,7 @@ vi.mock('@/dsh/discoverModels', () => ({
 
 vi.mock('@/claude/utils/discoverModels', () => ({ discoverClaudeModels: mockDiscoverClaudeModels }));
 vi.mock('@/codex/discoverModels', () => ({ discoverCodexModels: mockDiscoverCodexModels }));
+vi.mock('@/codebuddy/runCodeBuddy', () => ({ discoverCodeBuddyOptions: mockDiscoverCodeBuddyOptions }));
 vi.mock('@/agyStream/discoverModels', () => ({ discoverAgyModels: mockDiscoverAgyModels }));
 vi.mock('@/persistence', async importOriginal => ({
     ...await importOriginal<typeof import('@/persistence')>(),
@@ -340,6 +343,62 @@ describe('ApiMachineClient keepalive availability republish', () => {
         vi.restoreAllMocks();
     });
 
+    it('shares live CodeBuddy discovery and drops stale data on failure or uninstall', async () => {
+        vi.useFakeTimers();
+        const machine = makeMachine();
+        const buddy = (code: string) => ({ currentModelCode: code, models: [{ code, value: code }], permissionModes: [] });
+        machine.metadata.codebuddyOptions = buddy('stale');
+        const client = new ApiMachineClient('fake-token', machine);
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ codebuddy: true }));
+        mockDiscoverCodeBuddyOptions.mockRejectedValueOnce(new Error('ACP offline'));
+        const [first, second] = await Promise.all([client.getAutomationMetadata(), client.getAutomationMetadata()]);
+        expect(first?.cliAvailability?.codebuddy).toBe(false);
+        expect(second?.codebuddyOptions).toBeUndefined();
+        expect(mockDiscoverCodeBuddyOptions).toHaveBeenCalledOnce();
+        mockDiscoverCodeBuddyOptions.mockResolvedValue(buddy('live'));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect((await client.getAutomationMetadata())?.codebuddyOptions).toEqual(buddy('live'));
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({}));
+        expect((await client.getAutomationMetadata())?.codebuddyOptions).toBeUndefined();
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ codebuddy: true }));
+        mockDiscoverCodeBuddyOptions.mockResolvedValue(buddy('reinstalled'));
+        expect((await client.getAutomationMetadata())?.codebuddyOptions).toEqual(buddy('reinstalled'));
+        mockDiscoverCodeBuddyOptions.mockResolvedValue(undefined);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect((await client.getAutomationMetadata())?.cliAvailability?.codebuddy).toBe(false);
+        expect(mockDiscoverCodeBuddyOptions).toHaveBeenCalledTimes(4);
+    });
+
+    it('keeps a verified executor during routine refresh, bounded even if discovery hangs', async () => {
+        vi.useFakeTimers();
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ codex: true }));
+        mockDiscoverCodexModels.mockResolvedValueOnce({ options: [{ code: 'verified' }] });
+        expect((await client.getAutomationMetadata())?.cliAvailability?.codex).toBe(true);
+        await vi.advanceTimersByTimeAsync(300_000);
+        mockDiscoverCodexModels.mockReturnValueOnce(new Promise(() => {}));
+        const refreshing = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect((await refreshing)?.cliAvailability?.codex).toBe(true);
+        await vi.advanceTimersByTimeAsync(40_000);
+        const expired = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect((await expired)?.cliAvailability?.codex).toBe(false);
+        expect(mockDiscoverCodexModels).toHaveBeenCalledTimes(2);
+    });
+
+    it('cannot revive an executor when an old probe completes after removal', async () => {
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ codex: true }));
+        let finish!: (result: unknown) => void;
+        mockDiscoverCodexModels.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+        const discovery = client.getAutomationMetadata();
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({}));
+        expect((await client.getAutomationMetadata())?.cliAvailability?.codex).toBe(false);
+        finish({ options: [{ code: 'retired' }] });
+        expect((await discovery)?.cliAvailability?.codex).toBe(false);
+    });
+
     it('publishes the dynamic Agy directory and refreshes model additions and removals', async () => {
         vi.useFakeTimers();
         mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
@@ -357,6 +416,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         mockDiscoverAgyModels.mockResolvedValue([]);
         await vi.advanceTimersByTimeAsync(300_000);
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Fresh model']);
+        expect((await client.getAutomationMetadata())?.cliAvailability?.agy).toBe(false);
         client.shutdown();
     });
 
@@ -384,6 +444,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         await vi.advanceTimersByTimeAsync(20_000);
         expect(mockDiscoverCodexModels).toHaveBeenCalledTimes(2);
         expect(machine.metadata.codexModels).toMatchObject(catalog);
+        expect((await client.getAutomationMetadata())?.cliAvailability?.codex).toBe(false);
         const updated = { ...catalog, currentCode: 'new-model' };
         mockDiscoverCodexModels.mockResolvedValue(updated);
         await vi.advanceTimersByTimeAsync(60_000);

@@ -59,6 +59,14 @@ describe('account Dot dispatch policy reader', () => {
         expect((fetchMock.mock.calls.at(-1)![1] as { headers: Record<string, string> }).headers.Authorization).toBe('Bearer token-b');
     });
 
+    it('distinguishes failed policy initialization from an account without saved choices', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(Response.json({ values: [] })));
+        const reader = createDotDispatchModelsReader({ machineId: 'mini', serverUrl: () => 'https://relay.example', token: () => 'token-a' });
+        await expect(reader.get()).resolves.toBeUndefined();
+        await reader.refresh();
+        await expect(reader.get()).resolves.toEqual(emptyDotDispatchModelsPolicy);
+    });
+
     it('isolates two workers on one account, including a refresh with a foreign machine record', async () => {
         const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal('fetch', fetchMock);

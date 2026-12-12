@@ -56,6 +56,24 @@ function setupGateway(dir: string, staticWorkers: WorkerRegistration[] = [], clo
 }
 
 describe('dynamic worker registrations', () => {
+    it('binds discovery to explicit owner consent and rejects an older blind approval', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'happy-discovery-'));
+        tempDirs.push(dir);
+        const keys = keypair(), now = Date.now(), gw = setupGateway(dir, [], { now });
+        const registration = makeWorker('worker-auto', 'machine-auto', 'owner-1', keys.publicKey);
+        registration.launchOptions = { version: 1, agentSource: 'machine', agents: [] };
+        const headers = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+        const url = '/happy-control/v1/workers/registrations';
+        try {
+            const proof = signWorkerRegistrationProof('owner-1', registration, keys.privateKey, now);
+            const { id, digest, challenge } = (await gw.app.inject({ method: 'POST', headers, url, payload: { registration, proof } })).json().data;
+            const approve = (agentSource?: 'machine') => gw.app.inject({ method: 'POST', headers, url: url + '/' + id + '/approve',
+                payload: { digest, challenge, agentSource } });
+            expect((await approve()).statusCode).toBe(409);
+            expect((await approve('machine')).statusCode).toBe(200);
+        } finally { await gw.app.close(); }
+    });
+
     it('keeps static host.json workers working while approving a dynamic worker live without restart', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'happy-worker-reg-'));
         tempDirs.push(dir);

@@ -1,48 +1,57 @@
-import { execSync } from 'child_process';
-import { existsSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import os from 'os';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { findAgyBin } from '@/agy/constants';
 import { findDshBin } from '@/dsh/constants';
 import { detectCLIAvailability } from './detectCLI';
 
-vi.mock('child_process', () => ({ execSync: vi.fn() }));
-vi.mock('fs', () => ({ existsSync: vi.fn() }));
-vi.mock('os', () => ({
-  default: {
-    homedir: vi.fn(() => '/home/person'),
-    platform: vi.fn(() => 'darwin'),
-  },
-}));
 vi.mock('@/agy/constants', () => ({ findAgyBin: vi.fn() }));
 vi.mock('@/dsh/constants', () => ({ findDshBin: vi.fn() }));
 
-const mockedExecSync = vi.mocked(execSync);
-const mockedExistsSync = vi.mocked(existsSync);
 const mockedFindAgyBin = vi.mocked(findAgyBin);
 const mockedFindDshBin = vi.mocked(findDshBin);
-const mockedPlatform = vi.mocked(os.platform);
 
-describe('CLI availability detection', () => {
+describe.skipIf(process.platform === 'win32')('POSIX CLI availability detection', () => {
+  let dir: string;
   beforeEach(() => {
-    mockedExecSync.mockReset();
-    mockedExecSync.mockImplementation(() => {
-      throw new Error('not installed');
-    });
-    mockedExistsSync.mockReset();
-    mockedExistsSync.mockReturnValue(false);
+    dir = mkdtempSync(join(os.tmpdir(), 'happy-detect-'));
+    vi.stubEnv('PATH', dir);
     mockedFindAgyBin.mockReset();
     mockedFindAgyBin.mockReturnValue(undefined);
     mockedFindDshBin.mockReset();
     mockedFindDshBin.mockReturnValue(undefined);
-    mockedPlatform.mockReturnValue('darwin');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('uses only executable files in the live service PATH, including CodeBuddy', () => {
+    const other = join(dir, 'login-bin');
+    mkdirSync(other);
+    const binary = join(other, 'codebuddy');
+    writeFileSync(binary, '#!/bin/sh\nexit 0', { mode: 0o755 });
+    expect(detectCLIAvailability().codebuddy).toBe(false);
+    mkdirSync(join(dir, 'codebuddy'));
+    vi.stubEnv('PATH', dir + ':' + other);
+    const identities = {};
+    expect(detectCLIAvailability(identities).codebuddy).toBe(true);
+    expect(identities).toHaveProperty('codebuddy');
+    chmodSync(binary, 0o644);
+    expect(detectCLIAvailability().codebuddy).toBe(false);
+    chmodSync(binary, 0o755);
+    expect(detectCLIAvailability().codebuddy).toBe(true);
+    unlinkSync(binary);
+    expect(detectCLIAvailability().codebuddy).toBe(false);
   });
 
   it('reports Antigravity only when its executable resolver finds an installation', () => {
     expect(detectCLIAvailability().agy).toBe(false);
 
-    mockedFindAgyBin.mockReturnValue('/home/person/.local/bin/agy');
+    mockedFindAgyBin.mockReturnValue(process.execPath);
 
     expect(detectCLIAvailability().agy).toBe(true);
   });

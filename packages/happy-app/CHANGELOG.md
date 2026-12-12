@@ -1,3 +1,8 @@
+# December 12 - Dispatch settings by machine
+
+- Choose which models, reasoning levels and permissions to use on each machine, or keep your account defaults.
+- Review automatic executor discovery when approving a new Worker. Newly detected tools use default permissions unless you explicitly approve more.
+
 # December 12 - Dot projects and editing across devices
 
 Requires the updated TestLoop host and Happy Control.

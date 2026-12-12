@@ -19,7 +19,7 @@ import { registerCommonHandlers, SpawnSessionOptions, SpawnSessionResult } from 
 import { encodeBase64, decodeBase64, encrypt, decrypt } from './encryption';
 import { backoff } from '@/utils/time';
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
-import { detectCLIAvailability, CLIAvailability } from '@/utils/detectCLI';
+import { detectCLIAvailability, CLIAvailability, type DispatchExecutables } from '@/utils/detectCLI';
 import { detectResumeSupport, type ResumeSupport } from '@/resume/localHappyAgentAuth';
 import { discoverClaudeModels } from '@/claude/utils/discoverModels';
 import { discoverCodexModels } from '@/codex/discoverModels';
@@ -187,13 +187,14 @@ export class ApiMachineClient {
      * not) and will not retry until dsh availability drops and comes back.
      */
     private dshModelsProbe: 'pending' | 'in-flight' | 'done' = 'pending';
-    private claudeModelsRefreshing = false;
-    private codexModelsRefreshing = false;
-    private codexModelsNextRefresh = 0;
-    private agyModelsRefreshing = false;
-    private agyModelsNextRefresh = 0;
-    private codeBuddyOptionsRefreshing = false;
-    private codeBuddyOptionsNextRefresh = 0;
+    // Relay metadata can be stale across restarts. Keep only this process's
+    // successful probes for dispatch, independently of Relay publication.
+    private readonly dispatchProbes = new Map<keyof DispatchExecutables, {
+        binary?: string;
+        next: number;
+        pending?: Promise<void>;
+        catalog?: Partial<MachineMetadata>;
+    }>();
     private rpcHandlerManager: RpcHandlerManager;
     private workspaceOwnerVersion: 1 | undefined;
     private resumeSessionHandler: ((sessionId: string, options?: ResumeSessionOptions) => Promise<SpawnSessionResult>) | null = null;
@@ -803,14 +804,9 @@ export class ApiMachineClient {
         this.socket.emit('machine-alive', payload);
 
         // Re-detect CLI availability and push metadata update if changed
-        const newAvailability = detectCLIAvailability();
-        if (newAvailability.claude) void this.refreshClaudeModels();
-        if (newAvailability.codex) void this.refreshCodexModels();
-        else this.codexModelsNextRefresh = 0;
-        if (newAvailability.agy) void this.refreshAgyModels();
-        else this.agyModelsNextRefresh = 0;
-        if (newAvailability.codebuddy) void this.refreshCodeBuddyOptions();
-        else this.codeBuddyOptionsNextRefresh = 0;
+        const binaries: DispatchExecutables = {};
+        const newAvailability = detectCLIAvailability(binaries);
+        void this.refreshCatalogs(newAvailability, binaries);
         const prev = this.lastKnownCLIAvailability;
         const newResumeSupport = detectResumeSupport();
         const prevResume = this.lastKnownResumeSupport;
@@ -862,104 +858,95 @@ export class ApiMachineClient {
         }
     }
 
-    private async refreshCodexModels(): Promise<void> {
-        if (this.codexModelsRefreshing || Date.now() < this.codexModelsNextRefresh) return;
-        this.codexModelsRefreshing = true;
-        // Retry failures after one minute; a successful catalog lasts five minutes.
-        this.codexModelsNextRefresh = Date.now() + 60_000;
+    /** Used by both options and create. Recheck PATH even between heartbeats. */
+    async getAutomationMetadata(): Promise<MachineMetadata | null> {
+        if (this.shutdownRequested || !this.machine.metadata) return null;
+        const binaries: DispatchExecutables = {};
+        const available = detectCLIAvailability(binaries, 'dispatch');
+        const refresh = this.refreshCatalogs(available, binaries);
+        // A slow ACP startup must not block other executors or time out Control.
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            const catalog = await discoverCodexModels();
-            if (this.shutdownRequested) return;
-            const previous = this.machine.metadata?.codexModels;
-            if (JSON.stringify(previous?.options) !== JSON.stringify(catalog.options)
-                || previous?.currentCode !== catalog.currentCode || previous?.dispatchDefaultModel !== this.codexDispatchDefault) {
-                await this.updateMachineMetadata(metadata => ({
-                    ...(metadata ?? this.machine.metadata),
-                    codexModels: { ...catalog, ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}), detectedAt: Date.now() },
-                }));
-            }
-            this.codexModelsNextRefresh = Date.now() + 5 * 60_000;
-        } catch (error) {
-            this.codexModelsNextRefresh = Date.now() + 60_000;
-            logger.debug('[API MACHINE] Failed to refresh Codex model catalog:', error);
+            await Promise.race([refresh, new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
         } finally {
-            this.codexModelsRefreshing = false;
+            clearTimeout(timer);
         }
+        if (this.shutdownRequested) return null;
+        const ready = { ...available, claude: false, codex: false, agy: false, codebuddy: false };
+        const metadata: MachineMetadata = { ...this.machine.metadata, cliAvailability: ready,
+            claudeModels: undefined, codexModels: undefined, agyModels: undefined, codebuddyOptions: undefined };
+        for (const [agent, probe] of this.dispatchProbes) {
+            if (!available[agent] || probe.binary !== binaries[agent] || !probe.catalog) continue;
+            // Only bridge a routine refresh of the same executable. Bound the
+            // grace period even if its native discovery never resolves.
+            if (probe.pending && Date.now() > probe.next + 40_000) continue;
+            ready[agent] = true;
+            Object.assign(metadata, probe.catalog);
+        }
+        return metadata;
     }
 
-    private async refreshAgyModels(): Promise<void> {
-        if (this.agyModelsRefreshing || Date.now() < this.agyModelsNextRefresh) return;
-        this.agyModelsRefreshing = true;
-        this.agyModelsNextRefresh = Date.now() + 60_000;
-        try {
-            const models = await discoverAgyModels({ fallback: 'none' });
-            if (this.shutdownRequested) return;
-            const options = models.map(m => ({ code: m.code, value: m.value, description: m.description ?? null }));
-            if (options.length === 0 && this.machine.metadata?.agyModels?.options?.length) {
+    private async refreshCatalogs(available: CLIAvailability, binaries: DispatchExecutables) {
+        const refresh = async (agent: keyof DispatchExecutables, read: () => Promise<Partial<MachineMetadata> | undefined>) => {
+            if (!available[agent]) {
+                this.dispatchProbes.delete(agent);
                 return;
             }
-            const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
-                parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default')).catch(() => null);
-            const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
-                : engine === 'sdk' && options.some(option => option.code === DEFAULT_AGY_MODEL) ? DEFAULT_AGY_MODEL : null;
-            if (this.shutdownRequested) return;
-            if (JSON.stringify(this.machine.metadata?.agyModels?.options) !== JSON.stringify(options) || this.machine.metadata?.agyModels?.currentCode !== currentCode) {
-                await this.updateMachineMetadata(metadata => ({ ...(metadata ?? this.machine.metadata),
-                    agyModels: { options, currentCode, detectedAt: Date.now() },
-                }));
-            }
-            if (options.length) this.agyModelsNextRefresh = Date.now() + 5 * 60_000;
-        } catch (error) {
-            this.agyModelsNextRefresh = Date.now() + 60_000;
-            logger.debug('[API MACHINE] Failed to refresh Agy model catalog:', error);
-        } finally {
-            this.agyModelsRefreshing = false;
-        }
-    }
-
-    private async refreshCodeBuddyOptions(): Promise<void> {
-        if (this.codeBuddyOptionsRefreshing || Date.now() < this.codeBuddyOptionsNextRefresh) return;
-        this.codeBuddyOptionsRefreshing = true;
-        this.codeBuddyOptionsNextRefresh = Date.now() + 60_000;
-        try {
-            const { discoverCodeBuddyOptions } = await import('@/codebuddy/runCodeBuddy');
-            const catalog = await discoverCodeBuddyOptions().catch(error => {
-                logger.debug('[API MACHINE] Failed to discover CodeBuddy options:', error);
+            const previous = this.dispatchProbes.get(agent);
+            const binary = binaries[agent];
+            if (previous && previous.binary === binary && (previous.pending || Date.now() < previous.next)) return previous.pending;
+            // Replacing the record fences an in-flight probe if the CLI is
+            // removed or replaced. A failed refresh never reuses old options.
+            const probe: NonNullable<typeof previous> = { binary, next: previous?.next ?? 0,
+                catalog: previous?.binary === binary ? previous?.catalog : undefined };
+            this.dispatchProbes.set(agent, probe);
+            probe.pending = read().catch(error => {
+                logger.debug(`[API MACHINE] Failed to discover ${agent} models:`, error);
                 return undefined;
+            }).then(catalog => {
+                if (this.shutdownRequested || this.dispatchProbes.get(agent) !== probe) return;
+                probe.catalog = catalog;
+                probe.next = Date.now() + (agent === 'claude' ? 20_000 : catalog ? 300_000 : 60_000);
+                probe.pending = undefined;
+                // Ordinary app pickers retain their previous catalog on a
+                // transient failure. CodeBuddy already clears failed ACP data.
+                if (!this.socket || (!catalog && agent !== 'codebuddy')) return;
+                const patch = catalog ?? { codebuddyOptions: undefined };
+                const key = Object.keys(patch)[0] as keyof MachineMetadata;
+                const compare = (value: unknown) => JSON.stringify(value, (k, v) => k === 'detectedAt' ? undefined : v);
+                if (compare(this.machine.metadata?.[key]) === compare(patch[key])) return;
+                void this.updateMachineMetadata(metadata => ({
+                    ...(metadata ?? this.machine.metadata), ...patch,
+                })).catch(error => logger.debug(`[API MACHINE] Failed to publish ${agent} models:`, error));
             });
-            if (this.shutdownRequested || !this.lastKnownCLIAvailability?.codebuddy) return;
-            if (JSON.stringify(this.machine.metadata?.codebuddyOptions) !== JSON.stringify(catalog)) {
-                await this.updateMachineMetadata(metadata => ({
-                    ...(metadata ?? this.machine.metadata),
-                    codebuddyOptions: catalog,
-                }));
-            }
-            if (catalog) this.codeBuddyOptionsNextRefresh = Date.now() + 5 * 60_000;
-        } catch (error) {
-            logger.debug('[API MACHINE] Failed to refresh CodeBuddy options:', error);
-        } finally {
-            this.codeBuddyOptionsRefreshing = false;
-        }
-    }
-
-    private async refreshClaudeModels(): Promise<void> {
-        if (this.claudeModelsRefreshing) return;
-        this.claudeModelsRefreshing = true;
-        try {
-            const catalog = await discoverClaudeModels();
-            if (!catalog) return;
-            const previous = this.machine.metadata?.claudeModels;
-            if (JSON.stringify(previous?.options) === JSON.stringify(catalog.options)
-                && previous?.currentCode === catalog.currentCode) return;
-            await this.updateMachineMetadata(metadata => ({
-                ...(metadata ?? this.machine.metadata),
-                claudeModels: { ...catalog, detectedAt: Date.now() },
-            }));
-        } catch {
-            logger.debug('[API MACHINE] Failed to publish Claude model configuration');
-        } finally {
-            this.claudeModelsRefreshing = false;
-        }
+            await probe.pending;
+        };
+        await Promise.all([
+            refresh('claude', async () => {
+                const catalog = await discoverClaudeModels();
+                return catalog ? { claudeModels: { ...catalog, detectedAt: Date.now() } } : undefined;
+            }),
+            refresh('codex', async () => {
+                const catalog = await discoverCodexModels();
+                return catalog.options.length ? { codexModels: { ...catalog,
+                    ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}), detectedAt: Date.now() } } : undefined;
+            }),
+            refresh('agy', async () => {
+                const models = await discoverAgyModels({ fallback: 'none' });
+                if (!models.length) return undefined;
+                const options = models.map(m => ({ code: m.code, value: m.value, description: m.description ?? null }));
+                const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
+                    parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default')).catch(() => null);
+                const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
+                    : engine === 'sdk' && options.some(option => option.code === DEFAULT_AGY_MODEL) ? DEFAULT_AGY_MODEL : null;
+                return { agyModels: { options, currentCode, detectedAt: Date.now() } };
+            }),
+            refresh('codebuddy', async () => {
+                const { discoverCodeBuddyOptions } = await import('@/codebuddy/runCodeBuddy');
+                const codebuddyOptions = await discoverCodeBuddyOptions();
+                return codebuddyOptions ? { codebuddyOptions } : undefined;
+            }),
+        ]);
     }
 
     /**

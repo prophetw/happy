@@ -72,6 +72,9 @@ export function buildAutomationCatalog(
     codexDefaultModel?: string,
     providerOverrides?: ProviderCatalogOverrides,
 ): AutomationAgentCatalog[] {
+    // Stored Relay metadata may predate discovery, or belong to a previous
+    // daemon. Only a positive local availability result can enable dispatch.
+    if (!metadata?.cliAvailability) return [];
     const effectiveCodexDefault = providerOverrides?.codex?.defaultModel ?? codexDefaultModel;
     const codexModels: AutomationOption[] = (metadata?.codexModels?.options ?? [])
         .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
@@ -141,7 +144,7 @@ export function buildAutomationCatalog(
             ...(catalog?.details ? { codebuddy: catalog.details } : {}),
         });
     }
-    return agents.filter(entry => metadata?.cliAvailability?.[entry.agent] !== false);
+    return agents.filter(entry => metadata.cliAvailability?.[entry.agent] === true);
 }
 
 export function automationDefaultAgent(catalog: AutomationAgentCatalog[]): AutomationAgentCatalog['agent'] {

@@ -1,6 +1,6 @@
 import { execSync } from 'child_process';
 import os from 'os';
-import { existsSync } from 'fs';
+import { accessSync, constants, existsSync, statSync } from 'fs';
 import { join } from 'path';
 import { findAgyBin } from '@/agy/constants';
 import { findDshBin } from '@/dsh/constants';
@@ -16,35 +16,40 @@ export interface CLIAvailability {
   detectedAt: number;
 }
 
-/**
- * Detects which CLI tools are available on this machine.
- * Cross-platform: uses `command -v` on POSIX, `Get-Command` on Windows.
- */
-export function detectCLIAvailability(): CLIAvailability {
-  const isWindows = os.platform() === 'win32';
+// Kept local to the running daemon. Never publish filesystem identities in machine metadata.
+export type DispatchExecutables = Partial<Record<'claude' | 'codex' | 'agy' | 'codebuddy', string>>;
 
-  if (isWindows) {
-    return detectWindows();
-  }
-  return detectPosix();
+export function detectCLIAvailability(executables?: DispatchExecutables, scope: 'all' | 'dispatch' = 'all'): CLIAvailability {
+  if (os.platform() === 'win32') return detectWindows();
+  return detectPosix(executables, scope === 'dispatch');
 }
 
-function commandExists(command: string): boolean {
-  try {
-    execSync(`command -v ${command} >/dev/null 2>&1`, { stdio: 'ignore' });
-    return true;
-  } catch {
+function detectPosix(executables: DispatchExecutables | undefined, dispatchOnly: boolean): CLIAvailability {
+  // Check what spawn can execute from this service's environment, not a login
+  // shell. A directory or non-executable shadowing a later binary is not a CLI.
+  const path = (process.env.PATH ?? '/usr/bin:/bin').split(':');
+  const commandExists = (command: string, agent?: keyof DispatchExecutables): boolean => {
+    const candidates = command.includes('/') ? [command] : path.map(dir => join(dir, command));
+    for (const file of candidates) {
+      try {
+        const stat = statSync(file, { throwIfNoEntry: false });
+        if (!stat?.isFile()) continue;
+        accessSync(file, constants.X_OK);
+        if (agent && executables) executables[agent] = JSON.stringify([file, stat.dev, stat.ino, stat.mtimeMs]);
+        return true;
+      } catch { /* inaccessible to the service user */ }
+    }
     return false;
-  }
-}
-
-function detectPosix(): CLIAvailability {
-  const claude = commandExists('claude');
-  const codex = commandExists('codex');
+  };
+  const claude = commandExists('claude', 'claude');
+  const codex = commandExists('codex', 'codex');
+  const agyBin = findAgyBin();
+  const agy = !!agyBin && commandExists(agyBin, 'agy');
+  const codebuddy = commandExists('codebuddy', 'codebuddy');
+  // Do not search the full WSL/Windows PATH for unrelated tools on every RPC.
+  if (dispatchOnly) return { claude, codex, agy, codebuddy, gemini: false, openclaw: false, dsh: false, detectedAt: Date.now() };
   const gemini = commandExists('gemini');
-  const agy = findAgyBin() !== undefined;
   const dsh = findDshBin() !== undefined;
-  const codebuddy = commandExists('codebuddy');
 
   // OpenClaw: check command, config file, or env var
   const openclawCommand = commandExists('openclaw');

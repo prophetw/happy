@@ -1,6 +1,11 @@
 {
   "entries": [
     {
+      "title": "December 12 - Dispatch settings by machine",
+      "summary": "",
+      "markdown": "- Choose which models, reasoning levels and permissions to use on each machine, or keep your account defaults.\n- Review automatic executor discovery when approving a new Worker. Newly detected tools use default permissions unless you explicitly approve more."
+    },
+    {
       "title": "December 12 - Dot projects and editing across devices",
       "summary": "Requires the updated TestLoop host and Happy Control.",
       "markdown": "- Check when a project authorization expires and renew it for the same machine, directory and permissions.\n- If you edit a Dot on two devices, you'll see a conflict before an older draft can overwrite newer settings."
@@ -206,5 +211,5 @@
       "markdown": "- E2E encrypted sessions.\n- Voice assistant.\n- File manager with syntax highlighting.\n- Real-time sync across devices."
     }
   ],
-  "latestTitle": "December 12 - Dot projects and editing across devices"
+  "latestTitle": "December 12 - Dispatch settings by machine"
 }

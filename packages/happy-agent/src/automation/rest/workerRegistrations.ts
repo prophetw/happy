@@ -43,6 +43,7 @@ export const createWorkerRegistrationSchema = z.object({
 export const approveWorkerRegistrationSchema = z.object({
     digest: z.string().regex(/^[a-f0-9]{64}$/),
     challenge: identifier,
+    agentSource: z.literal('machine').optional(),
 }).strict();
 
 export type WorkerEnrollmentState = 'pending' | 'approved' | 'rejected' | 'expired' | 'revoked';
@@ -222,11 +223,11 @@ export class WorkerRegistry {
     }
 
     approve(id: string, userID: string, input: unknown): WorkerEnrollment {
-        const { digest, challenge } = approveWorkerRegistrationSchema.parse(input);
+        const { digest, challenge, agentSource } = approveWorkerRegistrationSchema.parse(input);
         const record = this.get(id, userID);
         if (record.state === 'expired') throw new ApiError('WORKER_REGISTRATION_EXPIRED', 403);
         if (record.state !== 'pending') throw new ApiError('APPROVAL_REPLAY', 409);
-        if (record.digest !== digest || record.challenge !== challenge) {
+        if (record.digest !== digest || record.challenge !== challenge || record.registration.launchOptions?.agentSource !== agentSource) {
             throw new ApiError('APPROVAL_BINDING_MISMATCH', 409);
         }
         if (this.hasActiveConflict(record.registration.id, record.registration.machineID)) {

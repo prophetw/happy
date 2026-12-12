@@ -428,6 +428,81 @@ const create = (r: any, grant: string, requestID: string, options?: unknown) =>
     r.client.request('POST', '/tasks', { requestID, machineID: 'machineA', projectID: 'projectA', ...(options ? { options } : {}) }, grant);
 
 describe('REST option discovery and allowlisted task creation', () => {
+    const automatic: LaunchOptionsPolicy = { version: 1, agentSource: 'machine', agents: [] };
+    const buddy: OptionCatalogEntry = { agent: 'codebuddy', models: ['default', 'native'], efforts: [],
+        defaultEffort: '', defaultModel: 'default', defaultPermissionMode: 'default', permissionModes: ['default', 'fullAccess', 'bypassPermissions'] };
+
+    it('discovers and withdraws supported executors on a signed connection without editing registrations', async () => {
+        let installed = catalog;
+        let hidden = false;
+        const r = await setup({ launchOptions: automatic, catalog: () => installed,
+            dispatchModels: async () => hidden ? { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [],
+                hiddenEfforts: {}, hiddenPermissionModes: ['default'], defaultPermissionMode: 'fullAccess' }] } : undefined });
+        const grant = await r.connect();
+        const limited = await r.connect({ options: { agents: [{ agent: 'claude', models: [], permissionModes: [] }] } });
+        const list = async (id = grant) => (await r.client.request('GET', '/options?machineID=machineA', undefined, id)).data.agents;
+        const run = (id: string, permissionMode = 'default') => create(r, grant, id, { agent: 'codebuddy', model: 'native', permissionMode });
+        await r.startWorker();
+        expect(await list()).toHaveLength(2);
+        installed = [...catalog, buddy];
+        expect((await list()).at(-1)).toMatchObject({ agent: 'codebuddy', models: buddy.models, permissionModes: ['default'] });
+        expect(await list(limited)).toMatchObject([{ agent: 'claude' }]);
+        expect((await create(r, limited, 'denied-agent', { agent: 'codebuddy' })).error.code).toBe('OPTION_DENIED');
+        for (const mode of ['fullAccess', 'bypassPermissions']) expect((await run(mode, mode)).error.code).toBe('OPTION_DENIED');
+        hidden = true;
+        expect(await list()).toHaveLength(2);
+        expect((await run('denied-account')).error.code).toBe('OPTION_DENIED');
+        hidden = false;
+        const launched = await run('installed');
+        expect(launched.data.options).toMatchObject({ agent: 'codebuddy', model: 'native', permissionMode: 'default' });
+        expect(r.launches[0].options).toEqual(launched.data.options);
+        installed = catalog;
+        expect(await list()).toHaveLength(2);
+        expect((await run('removed')).error.code).toBe('OPTION_DENIED');
+        expect(r.launches).toHaveLength(1);
+    });
+
+    it('keeps a narrower Control policy even for an inherited grant and a broader local registration', async () => {
+        const r = await setup({ launchOptions: { ...automatic, agents: [{ agent: 'claude', models: [], permissionModes: ['bypassPermissions'] }] },
+            catalog: () => [...catalog, buddy] });
+        r.gatewayOptions.workers = [{ ...r.registration, launchOptions: { version: 1,
+            agents: [{ agent: 'claude', modelSource: 'machine', models: [], permissionModes: [] }] } }];
+        await r.restartGateway();
+        const grant = await r.connect();
+        await r.startWorker();
+        const view = (await r.client.request('GET', '/options?machineID=machineA', undefined, grant)).data;
+        expect(view.agents).toMatchObject([{ agent: 'claude', permissionModes: ['default'] }]);
+        expect((await create(r, grant, 'forbidden', { agent: 'codebuddy' })).error.code).toBe('OPTION_DENIED');
+        expect((await create(r, grant, 'forbidden-mode', { agent: 'claude', permissionMode: 'bypassPermissions' })).error.code).toBe('OPTION_DENIED');
+        expect((await create(r, grant, 'allowed', { agent: 'claude' })).data.options.permissionMode).toBe('default');
+    });
+
+    it('requires a compatible Control to authorize discovery, preserving legacy static connections', async () => {
+        for (const launchOptions of [automatic, policy]) {
+            const r = await setup({ launchOptions });
+            const request = r.workerClient.request.bind(r.workerClient);
+            r.workerClient.request = async (...args: unknown[]) => {
+                const response = await request(...args);
+                delete response.launchOptions;
+                return response;
+            };
+            const grant = await r.connect();
+            await r.startWorker();
+            const view = await r.client.request('GET', '/options?machineID=machineA', undefined, grant);
+            if (launchOptions === automatic) expect(view.error.code).toBe('UNSUPPORTED_VERSION');
+            else expect(view.data.agents).toHaveLength(2);
+        }
+    });
+
+    it('preserves explicit exceptions and denies unknown executors or elevated defaults', () => {
+        const restricted = { ...automatic, agents: [policy.agents[0]] };
+        expect(validateGrantOptions({ agents: [{ agent: 'codebuddy', models: ['native'], permissionModes: ['fullAccess'] }] }, restricted)).toBe(false);
+        expect(() => resolveTaskOptions({ model: 'gpt-6.1-sol' }, restricted, undefined, 'codex', catalog)).toThrow(OptionsDenied);
+        const unsafe = [{ ...buddy, defaultPermissionMode: 'fullAccess' }, { ...buddy, agent: 'unknown' }];
+        expect(filterCatalogForGrant({ version: 1, defaultAgent: 'codebuddy', agents: unsafe }, automatic, undefined).agents).toEqual([]);
+        expect(() => resolveTaskOptions({}, automatic, undefined, 'codebuddy', unsafe)).toThrow(OptionsDenied);
+    });
+
     it('lists only owned dispatch grants and exposes hidden choices only to their owner on the bound machine', async () => {
         const dispatchModels = async () => ({ version: 1, agents: [
             { agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: {} },

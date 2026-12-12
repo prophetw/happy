@@ -18,7 +18,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { dispatchOptionCatalog, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
@@ -1200,14 +1200,29 @@ export class HTTPWorkerRunner {
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
         private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup, admitWorkspace?: AdmitWorkspace) {
+        const checked = (response: { ok: boolean; error?: { code: string }; data: Connection; launchOptions?: unknown }) => {
+            if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
+            const local = registration.launchOptions;
+            const grant = response.data;
+            if (response.launchOptions === undefined) {
+                // An old Control cannot confirm discovery consent. Legacy fixed/explicit registrations keep working.
+                if (local?.agentSource) throw new ApiError('UNSUPPORTED_VERSION', 426);
+                return grant;
+            }
+            if (!local) return grant; // Fixed launch, never accepts overrides.
+            if (response.launchOptions === null) throw new ApiError('SCOPE_DENIED', 403);
+            const host = launchOptionsPolicySchema.parse(response.launchOptions);
+            // Explicit grant options have already been checked against the host. Otherwise pass the
+            // inherited ceiling through the same intersection to both discovery and final daemon launch.
+            if (grant.options || isDeepStrictEqual(host, local)) return grant;
+            return { ...grant, options: inheritedLaunchScope(policyForCodeBuddyApproval(host, grant.codebuddyLaunch)!) };
+        };
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
-            if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
-            return response.data as Connection;
+            return checked(response);
         }, now, canonicalDirectory, async grantID => {
             const response = await client.request('POST', '/worker/authorize', { grantID });
-            if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_AUTHORIZATION_FAILED', 403);
-            return response.data as Connection;
+            return checked(response);
         }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy, admitWorkspace);
     }
     private async poll(busy = false): Promise<Job | null> {

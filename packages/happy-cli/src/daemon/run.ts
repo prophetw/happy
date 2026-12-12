@@ -1856,8 +1856,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
         options: async () => {
             const dispatchPolicy = await dispatchModels?.get();
-            const entries = buildAutomationCatalog(
-                apiMachine.machineMetadata,
+            // A successful empty KV read returns a policy. Until the first verified read,
+            // no freshly installed executor can fall through an unknown account restriction.
+            const entries = dispatchModels && !dispatchPolicy ? [] : buildAutomationCatalog(
+                options.automation ? await apiMachine.getAutomationMetadata() : apiMachine.machineMetadata,
                 options.automation?.codexDefaultModel,
                 readDynamicProviderCatalogOverrides(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)),
             );

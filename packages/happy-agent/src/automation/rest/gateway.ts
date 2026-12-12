@@ -701,13 +701,17 @@ export function createGateway(options: GatewayOptions) {
     app.post(`${base}/worker/directory-result`, async req => {
         const p = proof(req, 'worker'); directories.result(p.registration as WorkerRegistration, req.body); return ok({ accepted: true });
     });
+    // Only authenticated Workers see the host ceiling. Keep the grant wire shape for older Workers.
+    const workerGrant = (c: Connection, registration: Registration) => ({
+        ...ok(withoutCredential(c)), launchOptions: (registration as WorkerRegistration).launchOptions ?? null,
+    });
     // Queue authorization outlives the short-lived transport job, never the grant.
     app.post(`${base}/worker/authorize`, async req => {
         const p = proof(req, 'worker'), body = req.body as Record<string, unknown>;
         if (!body || Object.keys(body).some(k => k !== 'grantID')) throw new ApiError('INVALID_REQUEST');
         const c = grants.active(identifier.parse(body.grantID));
         if (c.workerID !== p.registration.id || c.userID !== p.registration.userID) throw new ApiError('SCOPE_DENIED', 403);
-        return ok(withoutCredential(c));
+        return workerGrant(c, p.registration);
     });
     app.post(`${base}/worker/check`, async req => {
         const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID, job = jobs.get(id);
@@ -715,7 +719,7 @@ export function createGateway(options: GatewayOptions) {
         const c = grants.active(job.grantID);
         if (c.userID !== p.registration.userID || c.workerID !== p.registration.id) throw new ApiError('SCOPE_DENIED', 403);
         if (job.command.method !== 'sessions.send') job.acked = true;
-        return ok(withoutCredential(c));
+        return workerGrant(c, p.registration);
     });
     app.post(`${base}/worker/result`, { bodyLimit: 32 * 1024 * 1024 }, async req => {
         const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);

@@ -262,7 +262,6 @@
                     "const": 1
                   },
                   "agents": {
-                    "minItems": 1,
                     "maxItems": 4,
                     "type": "array",
                     "items": {
@@ -307,13 +306,31 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "agentSource": {
+                    "type": "string",
+                    "const": "machine"
                   }
                 },
                 "required": [
                   "version",
                   "agents"
                 ],
-                "additionalProperties": false
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "required": [
+                      "agentSource"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "agents": {
+                        "minItems": 1
+                      }
+                    }
+                  }
+                ]
               }
             },
             "required": [
@@ -870,7 +887,6 @@
                   "const": 1
                 },
                 "agents": {
-                  "minItems": 1,
                   "maxItems": 4,
                   "type": "array",
                   "items": {
@@ -915,13 +931,31 @@
                     ],
                     "additionalProperties": false
                   }
+                },
+                "agentSource": {
+                  "type": "string",
+                  "const": "machine"
                 }
               },
               "required": [
                 "version",
                 "agents"
               ],
-              "additionalProperties": false
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": [
+                    "agentSource"
+                  ]
+                },
+                {
+                  "properties": {
+                    "agents": {
+                      "minItems": 1
+                    }
+                  }
+                }
+              ]
             }
           },
           "required": [

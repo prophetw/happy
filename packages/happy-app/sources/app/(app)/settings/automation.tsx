@@ -362,6 +362,10 @@ export default function AutomationConnections() {
                             <Detail label="Worker ID" value={item.registration.id} />
                             <Detail label="机器 ID" value={item.registration.machineID} />
                             <Detail label="Ed25519 公钥指纹" value={item.workerFingerprint} />
+                            {item.registration.launchOptions?.agentSource === 'machine' &&
+                                <Detail label="执行器" value="自动发现本机当前及以后安装的受支持执行器和模型。未单独列出的执行器仅用默认权限。" />}
+                            {item.registration.launchOptions?.agents.map(row =>
+                                <Detail key={row.agent} label={row.agent} value={row.permissionModes.join('、') || '仅默认权限'} />)}
                             {item.registration.projects.map((p, idx) => <Detail key={p.id} label={`授权目录 ${idx + 1} (${p.id})`} value={p.directory} />)}
                         </View>
                         {effectiveState === 'pending' && <>

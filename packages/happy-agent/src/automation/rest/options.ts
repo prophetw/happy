@@ -33,10 +33,30 @@ export const launchOptionsPolicySchema = z.object({
     version: z.literal(1),
     /** Enables owner edits on individual CodeBuddy service grants. Has no effect on inherited launch options. */
     allowCodeBuddyApproval: z.literal(true).optional(),
-    agents: z.array(launchAgentPolicySchema).min(1).max(launchAgents.length)
+    /** Owner consent for this machine's current and future supported CLIs. Rows override, never union. */
+    agentSource: z.literal('machine').optional(),
+    agents: z.array(launchAgentPolicySchema).max(launchAgents.length)
         .refine(a => new Set(a.map(p => p.agent)).size === a.length),
-}).strict();
+}).strict().refine(p => p.agents.length > 0 || p.agentSource === 'machine');
 export type LaunchOptionsPolicy = z.infer<typeof launchOptionsPolicySchema>;
+
+/** A discovered executor has only the ordinary default mode. Installation never grants a mode override. */
+function agentPolicy(policy: LaunchOptionsPolicy, agent: string) {
+    const explicit = policy.agents.find(row => row.agent === agent);
+    if (explicit || policy.agentSource !== 'machine') return explicit;
+    const supported = launchAgents.find(name => name === agent);
+    return supported ? { agent: supported, modelSource: 'machine' as const, models: [] as string[], permissionModes: ['default'] } : undefined;
+}
+
+function safeAmbientMode(policy: LaunchOptionsPolicy, entry: OptionCatalogEntry) {
+    return entry.defaultPermissionMode === 'default' || policy.agentSource !== 'machine'
+        || policy.agents.some(row => row.agent === entry.agent);
+}
+
+/** The authenticated host ceiling is a restriction even when a grant inherits it. */
+export function inheritedLaunchScope(policy: LaunchOptionsPolicy): ConnectionOptions {
+    return { agents: launchAgents.flatMap(agent => agentPolicy(policy, agent) ?? []) };
+}
 
 export const codeBuddyLaunchApprovalSchema = z.object({
     machineModels: z.boolean(),
@@ -148,8 +168,8 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
     const agents: OptionCatalogEntry[] = [];
     let codebuddy: CodeBuddyOptionsDetails | undefined;
     for (const entry of catalog.agents) {
-        const workerAgent = workerPolicy.agents.find(a => a.agent === entry.agent);
-        if (!workerAgent) continue;
+        const workerAgent = agentPolicy(workerPolicy, entry.agent);
+        if (!workerAgent || !safeAmbientMode(workerPolicy, entry)) continue;
         const grantAgent = grantOptions?.agents.find(a => a.agent === entry.agent);
         if (grantOptions && !grantAgent) continue;
         const narrow = (values: string[], workerList: string[], grantList: string[] | undefined, fallback: string) => {
@@ -374,12 +394,12 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         if (anyOverride) throw new OptionsDenied();
         return defaultsOf(agent);
     }
-    const workerAgent = workerPolicy.agents.find(a => a.agent === agent);
+    const workerAgent = agentPolicy(workerPolicy, agent);
     if (!workerAgent) throw new OptionsDenied();
     const grantAgent = grantOptions?.agents.find(a => a.agent === agent);
     if (grantOptions && !grantAgent) throw new OptionsDenied();
     const c = entry(agent);
-    if (!dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied();
+    if (!safeAmbientMode(workerPolicy, c) || !dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied();
     // Automatic permission resolution uses the owner's saved default when it
     // remains visible and inside both allowlists, otherwise the old ambient
     // rule. An explicit request below still wins. A replacement forced by the
@@ -440,7 +460,7 @@ export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOpti
     const defaultAgent = dispatchDefaultAgent(policy, catalog.defaultAgent, catalog.agents);
     const modelOptions = view.agents.flatMap(entry => {
         const source = catalog.agents.find(row => row.agent === entry.agent)!;
-        const allowed = worker.agents.find(row => row.agent === entry.agent)!;
+        const allowed = agentPolicy(worker, entry.agent)!;
         const scope = grant?.agents.find(row => row.agent === entry.agent);
         return [...new Set([...entry.models, entry.defaultModel])].flatMap(model => {
             const selectable = (allowed.modelSource === 'machine' || allowed.models.includes(model))
@@ -467,7 +487,7 @@ export function validateGrantOptions(requested: ConnectionOptions | undefined, w
     if (!requested) return true;
     if (!workerPolicy) return false;
     return requested.agents.every(grantAgent => {
-        const workerAgent = workerPolicy.agents.find(a => a.agent === grantAgent.agent);
+        const workerAgent = agentPolicy(workerPolicy, grantAgent.agent);
         return !!workerAgent
             && (!grantAgent.modelSource || workerAgent.modelSource === 'machine')
             && (workerAgent.modelSource === 'machine' || grantAgent.models.every(m => workerAgent.models.includes(m)))

@@ -35,6 +35,7 @@ export interface WorkerRegistrationItem {
         name: string;
         publicKey: string;
         machineID: string;
+        launchOptions?: { agentSource?: 'machine'; agents: { agent: string; permissionModes: string[] }[] };
         projects: { id: string; directory: string; sessionIDs: string[] }[];
         methods: string[];
         protocol: 1;
@@ -130,7 +131,8 @@ export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: (
         listWorkerRegistrations: () => call('/workers/registrations') as Promise<WorkerRegistrationItem[]>,
         approveWorkerRegistration: (item: WorkerRegistrationItem) => {
             automationConnectionQR(item.id);
-            return call(`/workers/registrations/${item.id}/approve`, 'POST', { digest: item.digest, challenge: item.challenge }) as Promise<WorkerRegistrationItem>;
+            return call(`/workers/registrations/${item.id}/approve`, 'POST', { digest: item.digest, challenge: item.challenge,
+                agentSource: item.registration.launchOptions?.agentSource }) as Promise<WorkerRegistrationItem>;
         },
         rejectWorkerRegistration: (id: string) => {
             automationConnectionQR(id);

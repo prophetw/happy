@@ -41,11 +41,17 @@ REST 控制组件和 connector 会看见批准范围内的任务明文。Happy r
 
 ### 跟随 Happy 动态模型目录（v1.8.0）
 
+新 Windows/WSL Worker 登记默认提交 `launchOptions: { "version": 1, "agentSource": "machine", "agents": [] }`，由 Owner 审批当前和以后发现的执行器。注册证明和审批摘要绑定该策略，审批请求也须确认 `agentSource`。旧客户端不能静默批准新策略。启动、安装和移除执行器不会改写已批准的策略。旧静态注册仍按明确名单执行，未配置策略的旧 Worker 仍只能固定启动。历史注册需要 Owner 明确批准迁移，不能从名称、当前安装项或其他机器推断。
+
+自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，只准普通 `default` 权限。单列项完整保留其模型和权限限制。CodeBuddy 的额外授权仍需原有显式设置。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
+
+派活查询和实际启动都会复查服务进程可见的可执行文件，共享心跳的本地模型探测。卸载、替换、探测失败后停止提供旧目录，恢复成功后重新列出。同一文件正常刷新中最多沿用 40 秒已验证结果。服务进程的 PATH 与登录终端可能不同，持久变更环境变量后需按维护流程让服务加载新环境。
+
 worker 的 `launchOptions.agents[]` 可显式配置 `modelSource: "machine"`，让该执行端使用当前机器目录里的全部模型，无需枚举型号或随模型新增/移除改配置。`models` 可保持空数组；未设置该字段的历史 worker 仍使用原静态白名单，不隐式升级。配置片段见 `deploy/automation/site-99-55/dynamic-model-catalog.fragment.json.example`。
 
-Claude Code 和 Codex 使用 Happy 选择器读取的 `machine.claudeModels/codexModels`；Agy 复用已安装 CLI 的 `agy models` 动态发现，发布为 `machine.agyModels`，Happy 的新建与现有会话选择器、REST 都读取同一元数据。机器目录发现失败时不拿内置型号冒充实际目录；旧 CLI/旧元数据的 App 兼容回退保留。Agy 的完整模型名可含空格、括号，查询、投影、创建和后续会话控制均保留准确名称。REST 的 agent 值为 `claude`、`codex`、`agy`，不是模型提供方名称。
+Claude Code 和 Codex 与 Happy 选择器共用本机模型探测；Agy 复用已安装 CLI 的 `agy models` 动态发现，发布为 `machine.agyModels`，Happy 的新建与现有会话选择器、REST 共用本机探测结果。机器目录发现失败时不拿内置型号冒充实际目录；旧 CLI/旧元数据的 App 兼容回退保留。Agy 的完整模型名可含空格、括号，查询、投影、创建和后续会话控制均保留准确名称。REST 的 agent 值为 `claude`、`codex`、`agy`、`codebuddy`。
 
-目录更新后，动态策略的下一次查询和派单校验读取更新的机器目录；旧调用和持久回执不改写。显式 grant 模型子集继续收窄动态目录，权限模式仍独立由原白名单控制。动态模型策略不会增加目录、方法、凭据权限，也不会自动批准新 grant。启用三执行端需要同步 host/worker 的注册配置和实际运行包；只改调用方枚举或展示名称不会让旧 worker 支持 Agy。
+目录更新后，动态策略的下一次查询和派单校验读取更新的机器目录；旧调用和持久回执不改写。显式 grant 模型子集继续收窄动态目录，权限模式仍独立由原白名单控制。动态模型策略不会增加目录、方法、凭据权限，也不会自动批准新 grant。自动发现无需为新安装的执行器重复写入 host 和 Worker 名单。
 
 > 部署状态（2026-11-05）：55 REST、57 Web、4090 worker 均已上线本节能力，白名单为 Codex 已安装 8 模型 + `auto/safe-yolo/read-only/yolo`，现网未开放 Claude。真实 owner 批准的 options 任务与 `/options` 实测仍待本人验收，证据见 `deploy/automation/site-99-55/validation.launch-options-live-2026-11-05.json`。
 
@@ -86,9 +92,9 @@ Claude Code 和 Codex 使用 Happy 选择器读取的 `machine.claudeModels/code
 - Control 的账号接口 `GET /dispatch-targets` 返回已获批且具备 `options.list` 和 `tasks.create` 的连接，包含 Dot 托管连接。`GET /connections/{id}/dispatch-catalog?machineID=…` 通过原连接查询在线 Worker。Worker 按自己的注册和该连接授权过滤，在应用可见性策略前返回编辑目录。普通服务令牌不能调用该接口。机器离线、授权失效、目标不符或旧 Worker 未确认支持机器策略时，页面不提供编辑目录。
 - 原账号 KV `dots:dispatch-models` 和 `dots:dispatch-model-defaults` 保持不变。未单独保存的机器继续继承账号设置。“仅这台机器”从当前有效策略开始编辑，保存整份 v1 策略到 `dots:dispatch-machine:<完整机器 ID>`，独立校验版本。空策略表示使用该机原始授权目录与系统默认值。“恢复账号继承”写入编码的 JSON `null`，保留键版本，重新跟随账号后续修改。
 - 在 Worker 和连接允许且选项可见的前提下，当次明确选择优先。“管理 Dot”按目标机器填充兼容的缺省项。没有对应机器记录时使用旧 Dot 默认值，明确清空该机器的 Dot 默认值会跳过旧值。剩余缺省项由 Worker 使用本机专属策略或继承的账号策略解析，最后使用执行器默认值。隐藏项不能由 Dot 默认值或显式选择重新开放。
-- CodeBuddy 的安装、机器探测、注册和连接授权分开核对。在机器服务用户的 PATH 中探测到 CLI 并获取 ACP 目录后，还要核对该机和 Control 上对应 Worker 的 `launchOptions.agents`，再看连接的 `options` 和适用的 `codebuddyLaunch`。即使 CLI 已发现，缺少注册、连接不允许、所有模型被隐藏或无安全默认权限时，派活目录都可能不含 CodeBuddy。账号隐藏了 `default` 而本机只准用 `default` 时，可在本机专属设置中恢复该模式。无需为此授权 Bypass 或 Full Access。
+- CodeBuddy 的安装、机器探测、注册和连接授权分开核对。在机器服务用户的 PATH 中探测到 CLI 并获取 ACP 目录后，还要核对该机和 Control 上对应 Worker 的执行器来源和显式限制，再看连接的 `options` 和适用的 `codebuddyLaunch`。即使 CLI 已发现，缺少注册、连接不允许、所有模型被隐藏或无安全默认权限时，派活目录都可能不含 CodeBuddy。账号隐藏了 `default` 而本机只准用 `default` 时，可在本机专属设置中恢复该模式。无需为此授权 Bypass 或 Full Access。
 
-daemon 使用自身凭据及启动时核验的机器 ID 读取策略。缓存有效期为 10 秒，刷新失败保留上次结果，首次读取失败按未配置处理。
+daemon 使用自身凭据及启动时核验的机器 ID 读取策略。缓存有效期为 10 秒，刷新失败保留上次结果，首次读取失败时暂不提供派活目录。
 
 - `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；隐藏的权限模式同时从 `agents[].permissionModes` 和顶层 `codebuddy.permissionModes` 移除，顶层 `codebuddy.currentPermissionMode` 命中隐藏时省略。某执行器没有可见模型时从 `agents` 中移除；被隐藏的原默认模型/档位会改写为可见替换值。权限模式不使用“第一个可见值”：只有不高于原默认安全等级的已知档位才能作为替换，避免自动提升权限；没有安全替换（包括模式全部隐藏、未知档位或无法由 worker/grant 允许）时该执行器不从 `happy_options` 暴露，也不能自动派发。`agents[].defaultPermissionMode` 返回实际生效的默认：保存的默认仍在可见目录且由 worker/grant 允许时使用它，否则回退到上述系统解析规则。
 - `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、档位或权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务继续使用创建时冻结的 `resolvedOptions`，之后修改策略不影响 send/resume。
