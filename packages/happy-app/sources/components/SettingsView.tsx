@@ -350,7 +350,7 @@ export const SettingsView = React.memo(function SettingsView({
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={theme.colors.textSecondary} />
                 </Pressable>
-                <Item title="Dots 连接与授权" subtitle="管理 REST 服务与每个助理可用的项目"
+                <Item title="Dots 连接与授权" subtitle="管理 MCP 服务和各个 Dot 可用的工具"
                     icon={<Ionicons name="key-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />
                 {auth.isAuthenticated && <Item title="全局指令" subtitle="仅给本账号所有 Dot 自己使用（不自动传给接单方）"

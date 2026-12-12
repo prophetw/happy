@@ -50,6 +50,7 @@ type TaskObservationCache = {
     lastInputSeq: number; lastInputManual: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
 };
+type QueueObservation = { requestID: string; sessionID: string; deadline: number };
 type TaskLaunch = 'check' | 'resume' | 'observe' | { dispatch: Dispatch };
 type TaskObserveContext = {
     selectCursor: (session: TransportSession) => number;
@@ -79,7 +80,7 @@ export class ScopedWorker {
     constructor(private registration: WorkerRegistration, private transport: Transport, private directory: string,
         private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
         private canonicalDirectory: (path: string) => string = realpathSync,
-        private authorizeGrant?: (grantID: string) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
+        private authorizeGrant?: (grantID: string, observe?: QueueObservation) => Promise<Connection>, queueDirectory?: string, processProofs?: SessionProcessProofs,
         private remoteRefPins?: RemoteRefPins, private lookupReclaimPolicy?: ReclaimPolicyLookup, private admitWorkspace?: AdmitWorkspace) {
         // This path is independent of Dot, grant, checkout and HAPPY_HOME. All workers
         // for one OS user/machine use one durable machine ledger and kernel lock.
@@ -97,8 +98,15 @@ export class ScopedWorker {
         }, { machineID: registration.machineID, upgradeImplicitProjectDefault: registration.projectConcurrency === undefined });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
         const run = (t: QueueTask, command: Record<string, unknown>, launch?: TaskLaunch,
-            observeContext?: TaskObserveContext) => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
-            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch, observeContext, t);
+            observeContext?: TaskObserveContext) => {
+            const deadline = this.now() + 60000;
+            // A revoked bearer cannot start or resume work. A previously dispatched
+            // send can still be observed by its signed queue owner, by original ID.
+            const observe = t.dispatched && (launch === 'observe' || command.method === 'requests.get')
+                ? { requestID: t.requestID, sessionID: t.sessionID, deadline } : undefined;
+            return this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
+                command, deadline }, () => this.currentGrant(t, observe), true, launch, observeContext, t);
+        };
         this.scheduler = new TaskScheduler(this.queue, {
             stopped: async t => {
                 // The owner can attest exit after session keys expire. Requiring a
@@ -398,9 +406,9 @@ export class ScopedWorker {
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return; }
         await finishTestCheckout(this.queue, workspace);
     }
-    private async currentGrant(t: QueueTask) {
+    private async currentGrant(t: QueueTask, observe?: QueueObservation) {
         if (!this.authorizeGrant) throw new ApiError('QUEUE_AUTHORITY_UNAVAILABLE', 503);
-        const live = await this.authorizeGrant(t.grantID);
+        const live = await this.authorizeGrant(t.grantID, observe);
         // Accept the pre-edit full-body lease for tasks enqueued before identity leases.
         if (t.authorization !== leaseFingerprint(live) && t.authorization !== hash(canonicalBody(live))) throw new ApiError('GRANT_REVOKED', 403);
         if (!t.workspaceID && t.resources.some(r=>r.key.startsWith('repo:'))) {
@@ -1220,8 +1228,14 @@ export class HTTPWorkerRunner {
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
             return checked(response);
-        }, now, canonicalDirectory, async grantID => {
+        }, now, canonicalDirectory, async (grantID, observe) => {
             const response = await client.request('POST', '/worker/authorize', { grantID });
+            if (observe && !response.ok && response.error?.code === 'GRANT_REVOKED') {
+                const read = checked(await client.request('POST', '/worker/authorize', { grantID, observe }));
+                if (read.expiresAt !== observe.deadline || !read.dotBinding
+                    || read.methods.some(m => m !== 'requests.get' && m !== 'sessions.status')) throw new ApiError('SCOPE_DENIED', 403);
+                return read;
+            }
             return checked(response);
         }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy, admitWorkspace);
     }

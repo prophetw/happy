@@ -5,8 +5,8 @@ import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
-import { Grants, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, bindDotProjectSchema, renewDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
+import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
+import { DotProjects, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
@@ -14,14 +14,14 @@ import { openapi } from './openapi';
 import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
 import { retiredTextError, storedExecutionSchema } from './execution';
-import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
+import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
 export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
 export type SendAttempt = { id: string; digest: string; previous: string | null; sessionID: string };
 export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; sendAttempt?: SendAttempt; deadline: number };
 const fencedSend = 'send-v1:';
 type DispatchTiming = { requestDigest: string; receivedAt: number; claimedAt?: number; reportedAt?: number };
-type PendingJob = Job & { intent?: Intent; resolve: (value: any) => void; timer?: ReturnType<typeof setTimeout>; delivered: boolean;
+type PendingJob = Job & { history?: true; intent?: Intent; resolve: (value: any) => void; timer?: ReturnType<typeof setTimeout>; delivered: boolean;
     offeredAt?: number; acked?: boolean; reoffered?: boolean; timing?: DispatchTiming };
 export type GatewayOptions = {
     directory: string; origin: string; additionalBrowserOrigins?: string[]; clients: Registration[]; workers: WorkerRegistration[];
@@ -85,7 +85,7 @@ export function createGateway(options: GatewayOptions) {
         return seenAt !== undefined && seenAt >= now() - 5000;
     }
     const directories = new DirectorySelections(proofs, now);
-    const dotProjects = new DotProjects(grants, directories, now, serviceConfig?.maxGrantMs ?? 0, directoryWorker);
+    const dotProjects = new DotProjects(grants, directories, now, serviceConfig?.maxGrantMs ?? 0, directoryWorker, serviceTokens);
     const dotAudits = new WeakMap<FastifyRequest, { workspaceId: string; dotId: string; grantID: string }>();
     const principals = new WeakMap<FastifyRequest, string>();
     const timings = new WeakMap<FastifyRequest, DispatchTiming>();
@@ -192,8 +192,11 @@ export function createGateway(options: GatewayOptions) {
         data: pendingReceipt(intent), error: { code: 'WORKER_UNAVAILABLE', retryable: true } });
     const unknown = () => failure('UNAVAILABLE_OR_UNKNOWN');
     const verifiedWithdrawal = Symbol('verified create withdrawal');
-    async function dispatch(c: Connection, command: Record<string, unknown>, intent?: Intent, lookupIntent?: Intent, timing?: DispatchTiming): Promise<any> {
-        grants.active(c.id, c.clientID);
+    function jobGrant(job: PendingJob) {
+        return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.active(job.grantID);
+    }
+    async function dispatch(c: Connection, command: Record<string, unknown>, intent?: Intent, lookupIntent?: Intent, timing?: DispatchTiming, history?: true): Promise<any> {
+        if (!history) grants.active(c.id, c.clientID);
         if (!workerOnline(c.workerID)) {
             if (intent) return unsent(intent);
             throw new ApiError('WORKER_UNAVAILABLE', 503);
@@ -217,7 +220,7 @@ export function createGateway(options: GatewayOptions) {
             : undefined;
         return new Promise(resolve => {
             const timeout = Math.min(options.timeoutMs ?? 15000, Math.max(1, c.expiresAt - now()));
-            const job: PendingJob = { id: jobID, workerID: c.workerID, grantID: c.id, command, intent, createAttempt, sendAttempt, timing, deadline: now() + timeout, delivered: false,
+            const job: PendingJob = { id: jobID, workerID: c.workerID, grantID: c.id, command, intent, createAttempt, sendAttempt, timing, history, deadline: history ? c.expiresAt : now() + timeout, delivered: false,
                 resolve, timer: setTimeout(() => {
                     job.timer = undefined;
                     // Leave a bounded re-offer window for incomplete handoff.
@@ -343,7 +346,7 @@ export function createGateway(options: GatewayOptions) {
         emptyQuerySchema.parse(req.query);
         // Include managed Dot grants without exposing credentials, scopes or project paths.
         const targets = grants.ownerConnections(userID).flatMap(c => {
-            if (c.state !== 'approved' || c.expiresAt <= now() || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) return [];
+            if (c.state !== 'approved' || (!persistentDot(c) && c.expiresAt <= now()) || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) return [];
             const worker = activeWorkers.find(w => w.userID === userID && w.id === c.workerID && w.machineID === c.machineID);
             return worker ? [{ connectionID: c.id, machineID: c.machineID, name: c.name || c.clientName,
                 workerName: worker.name, online: workerOnline(worker.id) }] : [];
@@ -351,7 +354,8 @@ export function createGateway(options: GatewayOptions) {
         return ok({ targets });
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async req => {
-        const c = grants.owner(identifier.parse(req.params.id), await owner(req));
+        const owned = grants.owner(identifier.parse(req.params.id), await owner(req));
+        const c = persistentDot(owned) ? grants.active(owned.id) : owned;
         const { machineID } = taskOptionsQuerySchema.parse(req.query);
         if (machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
         grants.checkMethod(c, 'options.list');
@@ -478,19 +482,33 @@ export function createGateway(options: GatewayOptions) {
         dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
         return ok(await dotProjects.bind(userID, input));
     });
-    app.post(`${base}/dot-projects/renew`, async req => {
+    // Unbinding disables the bearer. Only the account owner may consult a
+    // recorded request, without any mutation attempt, withdrawal or re-offer.
+    app.post(`${base}/dot-projects/receipt`, async req => {
         const userID = await owner(req);
         requireDotProjects();
-        limit(`dot-project-renew:${userID}`, 120);
-        const input = renewDotProjectSchema.parse(req.body);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
-        return ok(await dotProjects.renew(userID, input));
+        limit(`dot-project-receipt:${userID}`, 240);
+        const input = dotReceiptSchema.parse(req.body);
+        const { grantID, dotId, workspaceId, requestID, method } = input;
+        dotAudits.set(req, { workspaceId, dotId, grantID });
+        const c = grants.dotHistory(grantID, now() + Math.min(options.timeoutMs ?? 15000, 60000));
+        if (c.userID !== userID || c.dotBinding?.dotId !== dotId || c.dotBinding.workspaceId !== workspaceId) throw new ApiError('NOT_FOUND', 404);
+        grants.checkMethod(c, method);
+        const intent = store.get<Intent>(intentKey(c, requestID));
+        if (!intent || intent.requestID !== requestID || intent.grantID !== grantID || intent.claimID === null) throw new ApiError('NOT_FOUND', 404);
+        if (method !== 'requests.get' && input.params.sessionID !== intent.sessionID) throw new ApiError('SCOPE_DENIED', 403);
+        const command = method === 'requests.get' ? { version: 1, method, requestID } : { version: 1, method, ...input.params };
+        const result = await dispatch(c, command, undefined, undefined, undefined, true);
+        grants.dotHistory(grantID, c.expiresAt);
+        if (result?.data?.sessionID && intent.sessionID && result.data.sessionID !== intent.sessionID) throw new ApiError('SCOPE_DENIED', 403);
+        if (result?.data?.requestID && result.data.requestID !== requestID) throw new ApiError('SCOPE_DENIED', 403);
+        return result;
     });
     app.post(`${base}/dot-projects/revoke`, async req => {
         const userID = await owner(req);
         limit(`dot-project-revoke:${userID}`, 120);
         const input = revokeDotProjectSchema.parse(req.body);
-        dotAudits.set(req, input);
+        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
         const result = dotProjects.revoke(userID, input);
         revokeJobs(input.grantID);
         return ok(result);
@@ -648,7 +666,7 @@ export function createGateway(options: GatewayOptions) {
             && (body.sendFence === 1 || !j.intent?.fingerprint.startsWith(fencedSend))
             && (!j.delivered || (!j.acked && (j.offeredAt ?? 0) + offerRetryMs <= now())));
         if (!job) return ok(null);
-        try { grants.active(job.grantID); } catch (error) {
+        try { jobGrant(job); } catch (error) {
             if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(error.code)) throw error;
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure(error.code)); return ok(null);
         }
@@ -707,16 +725,21 @@ export function createGateway(options: GatewayOptions) {
     });
     // Queue authorization outlives the short-lived transport job, never the grant.
     app.post(`${base}/worker/authorize`, async req => {
-        const p = proof(req, 'worker'), body = req.body as Record<string, unknown>;
-        if (!body || Object.keys(body).some(k => k !== 'grantID')) throw new ApiError('INVALID_REQUEST');
-        const c = grants.active(identifier.parse(body.grantID));
+        const p = proof(req, 'worker'), { grantID, observe } = workerAuthorizeSchema.parse(req.body);
+        const c = observe ? grants.dotHistory(grantID, observe.deadline, true) : grants.active(grantID);
+        if (observe) {
+            const intent = store.get<Intent>(intentKey(c, observe.requestID));
+            if (observe.deadline > now() + 120000 || !intent || intent.grantID !== grantID || intent.requestID !== observe.requestID
+                || intent.method !== 'sessions.send' || intent.sessionID !== observe.sessionID || intent.claimID === null)
+                throw new ApiError('SCOPE_DENIED', 403);
+        }
         if (c.workerID !== p.registration.id || c.userID !== p.registration.userID) throw new ApiError('SCOPE_DENIED', 403);
         return workerGrant(c, p.registration);
     });
     app.post(`${base}/worker/check`, async req => {
         const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID, job = jobs.get(id);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
-        const c = grants.active(job.grantID);
+        const c = jobGrant(job);
         if (c.userID !== p.registration.userID || c.workerID !== p.registration.id) throw new ApiError('SCOPE_DENIED', 403);
         if (job.command.method !== 'sessions.send') job.acked = true;
         return workerGrant(c, p.registration);
@@ -724,7 +747,7 @@ export function createGateway(options: GatewayOptions) {
     app.post(`${base}/worker/result`, { bodyLimit: 32 * 1024 * 1024 }, async req => {
         const p = proof(req, 'worker'), body = workerResultSchema.parse(req.body), job = jobs.get(body.jobID);
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
-        grants.active(job.grantID);
+        jobGrant(job);
         const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
         if (job.command.method === 'sessions.send' && !boundSendReceipt(job, result)) {
             // Check or result transport can fail on either side of enqueue. A fault

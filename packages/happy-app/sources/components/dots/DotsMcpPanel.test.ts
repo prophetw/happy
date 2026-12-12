@@ -59,7 +59,7 @@ async function render(dot?: string) {
     if (disclosure) await act(async () => disclosure.props.onPress());
     return { renderer, button, click, fill, revoke: () => { authorized = false; } };
 }
-it('requires explicit project selection for Happy background execution', async () => {
+it('does not create project bindings from an existing connection without selected projects', async () => {
     const base = view();
     const data = { ...base, capabilities: { storedToken: 1, happyDelegation: 1 },
         connections: [{ ...base.connections[0], control: { grantID: 'fixture-grant', machineID: 'machine', expiresAt: Date.now() + 60000,
@@ -67,10 +67,13 @@ it('requires explicit project selection for Happy background execution', async (
         dots: [{ ...base.dots[0], connectionIDs: ['facts'], projectBindings: {} }] };
     mockView(data);
     const f = await render(dotId);
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(false);
-    expect(f.button('为 Dot A 启用项目 b').props.accessibilityState.checked).toBe(false);
-    await f.click('为 Dot A 启用项目 a');
-    expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'bind-projects', dotId, connectionID: 'facts', projectIDs: ['a'], revision: 2 });
+    expect(f.button('为 Dot A 启用项目 a')).toBeUndefined();
+    expect(f.button('为 Dot A 启用项目 b')).toBeUndefined();
+    expect(f.button('为 Dot A 启用 MCP 事实工具')).toBeUndefined();
+    await f.click('管理共享连接');
+    expect(f.button('编辑 MCP：事实工具')).toBeUndefined();
+    expect(JSON.stringify(f.renderer.toJSON())).not.toMatch(/到期|续期|时长|有效期/);
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
 });
 it('rechecks authorization after preparing the encrypted session and sends no stale mutation', async () => {
     const f = await render(); await f.click('添加 MCP 服务'); await f.fill('MCP 名称', 'Fixture');
@@ -87,7 +90,7 @@ it('preserves other selected projects when changing a Happy project checkbox', a
         dots: [{ ...base.dots[0], connectionIDs: ['facts'], projectBindings: { facts: ['a', 'b'] } }] };
     mockView(data); const f = await render(dotId);
     expect(JSON.stringify(f.renderer.toJSON())).toContain('MiniNeo · machine');
-    await f.click('为 Dot A 启用项目 a');
+    await f.click('移除 Dot A 的项目 a');
     expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'bind-projects', dotId, projectIDs: ['b'] });
 });
 it('checks and saves HTTP config with environment references through MCP RPC', async () => {
@@ -97,13 +100,25 @@ it('checks and saves HTTP config with environment references through MCP RPC', a
     expect(mocks.rpc.mock.calls.at(-1)).toEqual(['workspace', 'testloop-mcp-connections', expect.objectContaining({ action: 'save', revision: 2, name: 'Docs',
         config: { url: 'https://mcp.example/mcp', bearer_token_env_var: 'MY_TOKEN', enabled_tools: ['lookup'] } })]);
 });
-it('fills and saves the Happy Control preset without embedding a credential', async () => {
-    const f = await render(); await f.click('添加 MCP 服务'); await f.click('Happy Control 配置示例'); await f.click('检查并保存 MCP');
-    const call = mocks.rpc.mock.calls.at(-1);
-    expect(call).toEqual(['workspace', 'testloop-mcp-connections', expect.objectContaining({ action: 'save', revision: 2, name: 'Happy Control',
-        config: { url: 'https://example.com/happy-control/mcp' } })]);
-    expect(call?.[2].config).not.toHaveProperty('token');
-    expect(JSON.stringify(call)).not.toContain('hsvc1');
+it('blocks manual Control configuration and directs users to the folder picker', async () => {
+    const f = await render(); await f.click('添加 MCP 服务');
+    expect(f.button('Happy Control 配置示例')).toBeUndefined();
+    await f.fill('MCP 名称', 'Control');
+    await f.fill('MCP JSON 配置', JSON.stringify({ url: 'https://example.com/happy-control/mcp' }));
+    await f.click('检查并保存 MCP');
+    expect(JSON.stringify(f.renderer.toJSON())).toContain('管理 Dot → 执行项目');
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
+});
+it('cannot enable an unverified Control endpoint even when a legacy host omitted metadata', async () => {
+    const data = view();
+    data.connections[0].config.url = 'https://example.com/happy-control/mcp?legacy=1';
+    data.connections[0].enabled = false;
+    mockView(data);
+    const f = await render();
+    expect(f.button('启用 MCP：事实工具')).toBeUndefined();
+    expect(f.button('编辑 MCP：事实工具')).toBeUndefined();
+    expect(f.button('为 Dot A 启用 MCP 事实工具')).toBeUndefined();
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
 });
 it('keeps the stdio preset on the existing MCP save path', async () => {
     const f = await render(); await f.click('添加 MCP 服务'); await f.click('stdio 配置示例'); await f.fill('MCP 名称', 'Local'); await f.click('检查并保存 MCP');
@@ -188,8 +203,8 @@ it('clears unsaved tokens on failure and when the app enters the background', as
     mocks.rpc.mockRejectedValueOnce(new Error('offline')); await f.click('检查并保存 MCP'); expect(field().props.value).toBe('');
 });
 
-// Stateful RPC fixture applies the existing two-step backend contract, not UI logic.
-function projectFixture() {
+// Start with an independent tool or a legacy Control connection already scoped to two projects.
+function projectFixture(control = false) {
     const base = view();
     const connection = (id: string) => ({ ...base.connections[0], id, name: id, control: {
         grantID: 'fixture-grant', machineID: 'fixture-machine', expiresAt: Date.now() + 60000,
@@ -198,6 +213,10 @@ function projectFixture() {
     let data = { ...base, connections: [connection('first'), connection('second')], dots: [
         { ...base.dots[0], connectionIDs: ['second'], projectBindings: { second: ['a'] } as Record<string, string[]> },
     ] };
+    if (control) {
+        data.dots[0].connectionIDs.push('first');
+        data.dots[0].projectBindings.first = ['a', 'b'];
+    } else Reflect.deleteProperty(data.connections[0], 'control');
     mocks.rpc.mockImplementation(async (_session, _method, request) => {
         if (request.action !== 'list') {
             expect(request.revision).toBe(data.revision);
@@ -215,36 +234,38 @@ function projectFixture() {
     });
     return { data };
 }
-it('selects all current children on explicit parent enable, saves individual changes and clears only that group', async () => {
-    const { data } = projectFixture(); const f = await render(dotId);
-    await f.click('为 Dot A 启用 MCP first');
-    expect(data.dots[0].projectBindings.first).toEqual(['a', 'b']);
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(true);
-    await f.click('为 Dot A 启用项目 a');
+it('only removes existing scopes, preserving another connection and preventing re-enabling here', async () => {
+    const { data } = projectFixture(true); const f = await render(dotId);
+    expect(JSON.stringify(f.renderer.toJSON())).toContain('/fixture/a');
+    expect(f.button('为 Dot A 启用 MCP first')).toBeUndefined();
+    await f.click('移除 Dot A 的项目 a');
     expect(mocks.rpc.mock.calls.at(-1)?.[2]).toMatchObject({ action: 'bind-projects', connectionID: 'first', projectIDs: ['b'] });
     expect(data.dots[0].projectBindings.second).toEqual(['a']);
-    await f.click('为 Dot A 启用 MCP first');
+    expect(f.button('为 Dot A 启用项目 a')).toBeUndefined();
+    await f.click('移除 Dot A 的 MCP 绑定');
+    expect(f.button('为 Dot A 启用 MCP first')).toBeUndefined();
+    expect(f.button('移除 Dot A 的 MCP 绑定')).toBeUndefined();
     expect(data.dots[0].projectBindings).toEqual({ second: ['a'] });
     expect(data.dots[0].connectionIDs).toEqual(['second']);
 });
 it('never expands restored partial grants on refresh, discovery or reopening', async () => {
-    const { data } = projectFixture(); data.dots[0].connectionIDs.push('first'); data.dots[0].projectBindings.first = ['a'];
+    const { data } = projectFixture(true); data.dots[0].projectBindings.first = ['a'];
     const f = await render(dotId);
     data.connections[0].control.projects.push({ id: 'future', directory: '/fixture/future' });
     await f.click('刷新 MCP 连接');
-    expect(f.button('为 Dot A 启用项目 b').props.accessibilityState.checked).toBe(false);
-    expect(f.button('为 Dot A 启用项目 future').props.accessibilityState.checked).toBe(false);
+    expect(f.button('为 Dot A 启用项目 b')).toBeUndefined();
+    expect(f.button('为 Dot A 启用项目 future')).toBeUndefined();
+    expect(JSON.stringify(f.renderer.toJSON())).not.toContain('/fixture/future');
     await render(dotId);
     expect(data.dots[0].projectBindings.first).toEqual(['a']);
     expect(mocks.rpc.mock.calls.every(call => call[2].action === 'list')).toBe(true);
 });
-it('keeps truthful connection-only state when project saving fails and never retries it on refresh', async () => {
-    projectFixture(); const f = await render(dotId);
+it('keeps the original project when removal fails and never retries on refresh', async () => {
+    projectFixture(true); const f = await render(dotId);
     const backend = mocks.rpc.getMockImplementation()!;
     mocks.rpc.mockImplementation(async (...args) => args[2].action === 'bind-projects' ? { ok: false, error: 'mcp_project_limit' } : backend(...args));
-    await f.click('为 Dot A 启用 MCP first');
-    expect(f.button('为 Dot A 启用 MCP first').props.accessibilityState.checked).toBe(true);
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(false);
+    await f.click('移除 Dot A 的项目 a');
+    expect(f.button('移除 Dot A 的项目 a')).toBeDefined();
     expect(JSON.stringify(f.renderer.toJSON())).toContain('最多启用 16');
     await f.click('刷新 MCP 连接');
     expect(mocks.rpc.mock.calls.filter(call => call[2].action === 'bind-projects')).toHaveLength(1);
@@ -257,21 +278,22 @@ it('retries a definitively rejected selection only when explicitly requested', a
     await f.click('为 Dot A 启用 MCP first');
     expect(data.dots[0].connectionIDs).toEqual(['second']);
     await f.click('重试保存选择');
-    expect(data.dots[0].projectBindings.first).toEqual(['a', 'b']);
+    expect(data.dots[0].connectionIDs).toContain('first');
+    expect(data.dots[0].projectBindings).toEqual({ second: ['a'] });
     expect(f.button('重试保存选择')).toBeUndefined();
 });
 
-it('shows a pending selection while binding and selects only the click snapshot after the response', async () => {
-    const { data } = projectFixture(); const f = await render(dotId);
+it('never adds projects discovered during an in-flight removal', async () => {
+    const { data } = projectFixture(true); const f = await render(dotId);
     const backend = mocks.rpc.getMockImplementation()!;
     let finish!: () => void;
     mocks.rpc.mockImplementationOnce(async (...args) => { await new Promise<void>(resolve => { finish = resolve; }); return backend(...args); });
-    await act(async () => f.button('为 Dot A 启用 MCP first').props.onPress());
-    expect(f.button('为 Dot A 启用 MCP first').props.disabled).toBe(false);
+    await f.click('移除 Dot A 的项目 a');
+    expect(f.button('移除 Dot A 的项目 b').props.disabled).toBe(false);
     data.connections[0].control.projects.push({ id: 'future', directory: '/fixture/future' });
     await act(async () => finish());
-    expect(data.dots[0].projectBindings.first).toEqual(['a', 'b']);
-    expect(f.button('为 Dot A 启用项目 future').props.accessibilityState.checked).toBe(false);
+    expect(data.dots[0].projectBindings.first).toEqual(['b']);
+    expect(f.button('为 Dot A 启用项目 future')).toBeUndefined();
 });
 it('does not save project selections after losing scope during the parent RPC', async () => {
     projectFixture(); const f = await render(dotId); const backend = mocks.rpc.getMockImplementation()!;
@@ -280,14 +302,14 @@ it('does not save project selections after losing scope during the parent RPC', 
     expect(mocks.rpc.mock.calls.filter(call => call[2].action === 'bind-projects')).toHaveLength(0);
 });
 
-it('shows pending parent and children before a slow RPC, and coalesces cancellation before project grant', async () => {
+it('shows a pending ordinary MCP binding during a slow RPC and applies cancellation', async () => {
     const { data } = projectFixture(); const f = await render(dotId);
     const backend = mocks.rpc.getMockImplementation()!;
     let finish!: () => void;
     mocks.rpc.mockImplementationOnce(async (...args) => { await new Promise<void>(resolve => { finish = resolve; }); return backend(...args); });
     await act(async () => f.button('为 Dot A 启用 MCP first').props.onPress());
     expect(f.button('为 Dot A 启用 MCP first').props.accessibilityState.checked).toBe(true);
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(true);
+    expect(f.button('为 Dot A 启用项目 a')).toBeUndefined();
     expect(JSON.stringify(f.renderer.toJSON())).toContain('正在保存选择');
     expect(JSON.stringify(f.renderer.toJSON())).not.toContain('已保存。');
     await f.click('为 Dot A 启用 MCP first');
@@ -296,29 +318,28 @@ it('shows pending parent and children before a slow RPC, and coalesces cancellat
     expect(data.dots[0].connectionIDs).toEqual(['second']);
     expect(mocks.rpc.mock.calls.filter(call => call[2].action === 'bind-projects')).toHaveLength(0);
 });
-it('uses the latest individual selection after a slow parent acknowledgement', async () => {
-    const { data } = projectFixture(); const f = await render(dotId); const backend = mocks.rpc.getMockImplementation()!;
+it('honors full removal while a narrower scope is being saved', async () => {
+    const { data } = projectFixture(true); const f = await render(dotId); const backend = mocks.rpc.getMockImplementation()!;
     let finish!: () => void;
     mocks.rpc.mockImplementationOnce(async (...args) => { await new Promise<void>(resolve => { finish = resolve; }); return backend(...args); });
-    await act(async () => f.button('为 Dot A 启用 MCP first').props.onPress());
-    await f.click('为 Dot A 启用项目 a');
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(false);
+    await f.click('移除 Dot A 的项目 a');
+    await f.click('移除 Dot A 的 MCP 绑定');
+    expect(f.button('移除 Dot A 的项目 a')).toBeUndefined();
     await act(async () => finish());
-    expect(data.dots[0].projectBindings).toEqual({ second: ['a'], first: ['b'] });
+    expect(data.dots[0].projectBindings).toEqual({ second: ['a'] });
     expect(mocks.rpc.mock.calls.filter(call => call[2].action === 'bind-projects').map(call => call[2].projectIDs)).toEqual([['b']]);
 });
 
 it('serializes slow project writes and keeps a later cancellation and another group isolated', async () => {
-    const { data } = projectFixture(); const f = await render(dotId);
-    await f.click('为 Dot A 启用 MCP first');
+    const { data } = projectFixture(true); const f = await render(dotId);
     const backend = mocks.rpc.getMockImplementation()!; let finish!: () => void;
     mocks.rpc.mockImplementationOnce(async (...args) => { await new Promise<void>(resolve => { finish = resolve; }); return backend(...args); });
-    await act(async () => f.button('为 Dot A 启用项目 a').props.onPress());
+    await f.click('移除 Dot A 的项目 a');
     const sent = mocks.rpc.mock.calls.length;
-    await f.click('为 Dot A 启用项目 b');
+    await f.click('移除 Dot A 的项目 b');
     // Only one write may be in flight, so responses cannot overtake each other.
     expect(mocks.rpc).toHaveBeenCalledTimes(sent);
-    expect(f.button('为 Dot A 启用项目 b').props.accessibilityState.checked).toBe(false);
+    expect(f.button('移除 Dot A 的项目 b')).toBeUndefined();
     await act(async () => finish());
     expect(data.dots[0].projectBindings).toEqual({ first: [], second: ['a'] });
     expect(data.dots[0].connectionIDs).toContain('first');
@@ -330,8 +351,9 @@ it('coalesces rapid parent on/off/on into the final selection', async () => {
     await act(async () => f.button('为 Dot A 启用 MCP first').props.onPress());
     await f.click('为 Dot A 启用 MCP first'); await f.click('为 Dot A 启用 MCP first');
     await act(async () => finish());
-    expect(data.dots[0].projectBindings.first).toEqual(['a', 'b']);
-    expect(mocks.rpc.mock.calls.filter(call => call[2].action !== 'list').map(call => call[2].action)).toEqual(['bind', 'bind-projects']);
+    expect(data.dots[0].connectionIDs).toContain('first');
+    expect(data.dots[0].projectBindings).toEqual({ second: ['a'] });
+    expect(mocks.rpc.mock.calls.filter(call => call[2].action !== 'list').map(call => call[2].action)).toEqual(['bind']);
 });
 it('rolls back a rejected parent draft and never displays saved success', async () => {
     projectFixture(); const f = await render(dotId);
@@ -353,7 +375,7 @@ it('reconciles an unknown committed write by reading, never by replaying or cont
     expect(mocks.rpc).toHaveBeenCalledTimes(sent);
     await f.click('刷新 MCP 连接');
     expect(f.button('为 Dot A 启用 MCP first').props.accessibilityState.checked).toBe(true);
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(false);
+    expect(f.button('为 Dot A 启用项目 a')).toBeUndefined();
     expect(mocks.rpc.mock.calls.filter(call => call[2].action !== 'list')).toHaveLength(1);
 });
 it('renders the pending selection even while session preparation has not resolved', async () => {
@@ -361,7 +383,7 @@ it('renders the pending selection even while session preparation has not resolve
     mocks.ready.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
     const sent = mocks.rpc.mock.calls.length;
     await act(async () => f.button('为 Dot A 启用 MCP first').props.onPress());
-    expect(f.button('为 Dot A 启用项目 a').props.accessibilityState.checked).toBe(true);
+    expect(f.button('为 Dot A 启用 MCP first').props.accessibilityState.checked).toBe(true);
     expect(mocks.rpc).toHaveBeenCalledTimes(sent);
     await act(async () => finish());
 });
@@ -378,7 +400,8 @@ it('ignores an old selection response after changing session scope', async () =>
 });
 
 it.each(['bind', 'bind-projects'])('stops after a duplicate-ID %s acknowledgement instead of confirming a missing selection', async action => {
-    projectFixture(); const f = await render(dotId); const backend = mocks.rpc.getMockImplementation()!;
+    projectFixture(action === 'bind-projects'); const f = await render(dotId); const backend = mocks.rpc.getMockImplementation()!;
+    const label = action === 'bind' ? '为 Dot A 启用 MCP first' : '移除 Dot A 的项目 a';
     let corrupted = false;
     mocks.rpc.mockImplementation(async (...args) => {
         const result = await backend(...args);
@@ -389,12 +412,12 @@ it.each(['bind', 'bind-projects'])('stops after a duplicate-ID %s acknowledgemen
         }
         return result;
     });
-    await f.click('为 Dot A 启用 MCP first');
+    await f.click(label);
     const writes = mocks.rpc.mock.calls.filter(call => call[2].action !== 'list');
-    expect(writes).toHaveLength(action === 'bind' ? 1 : 2);
-    expect(f.button('为 Dot A 启用 MCP first').props.disabled).toBe(true);
+    expect(writes).toHaveLength(1);
+    expect(f.button(label).props.disabled).toBe(true);
     expect(JSON.stringify(f.renderer.toJSON())).toContain('保存结果待核对');
     expect(JSON.stringify(f.renderer.toJSON())).not.toContain('已保存。');
-    await f.click('为 Dot A 启用 MCP first');
+    await f.click(label);
     expect(mocks.rpc.mock.calls.filter(call => call[2].action !== 'list')).toHaveLength(writes.length);
 });

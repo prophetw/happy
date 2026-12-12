@@ -76,15 +76,13 @@ export function formatDotProjectSummary(project: DotMachineProject, machineLabel
 }
 const projectErrors: Record<string, string> = {
     dot_edit_version_conflict: '其他设备已更新这个 Dot。请刷新并重新打开编辑，核对后再保存。',
-    dot_project_renewal_unverified: '暂时无法核实续期结果。请核对原请求回执，切勿移除原授权。',
-    dot_project_renewal_denied: '原授权已撤销，或机器、目录、权限发生变化。未扩大授权，请核对原项目。',
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
     dot_project_scope_denied: '当前账号没有该项目的管理权限，或目录超出机器允许的范围。请重新选择。',
     dot_project_selection_changed: '项目绑定或授权范围已变化。请刷新项目并核对最新选择。',
     dot_project_binding_pending: '项目绑定尚待确认。请核对原请求回执，再刷新查看实际绑定。',
     dot_project_dispatch_source_removed: '本次项目变更会移除所选的选项来源。请先保存项目，再刷新派活选项。',
     dot_project_limit: '每个 Dot 最多绑定 16 个项目。请先取消其他项目。',
-    dot_project_legacy_migration_required: '此项目使用旧 REST 授权。请在宿主用 mcp-import-legacy 迁移原授权后刷新，或在这里取消该项目并保存。',
+    dot_project_legacy_migration_required: '原项目绑定暂不可用。请刷新项目，核对机器及目录后再保存。',
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
@@ -106,15 +104,12 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
         name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction.optional(),
         workerInstruction: dotWorkspaceWorkerInstruction.nullable().optional(), settings: modelSettings.optional(),
         expectedEditVersion: dotProjectRevision.optional(),
-        renewProject: z.object({ machineID: dispatchTargetID, projectID: dispatchTargetID, lease: dotProjectRevision }).strict().optional(),
         dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
         expectedWorkerInstruction: z.string().max(2000).optional(),
         dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional(),
         dispatchChanges: z.array(dispatchChange).min(1).max(32).refine(uniqueMachines).optional(),
         projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
-            if (value.renewProject) return !!value.dotSessionId && Object.keys(value).every(key =>
-                ['schemaVersion', 'requestId', 'action', 'dotId', 'dotSessionId', 'renewProject'].includes(key));
             if (value.dispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection)) return false;
             if (value.expectedEditVersion) return !!value.dotSessionId && value.expectedInstruction === undefined
                 && value.expectedWorkerInstruction === undefined && (!value.dispatchTarget || value.dispatchDefaults !== undefined)
@@ -140,6 +135,11 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('clear'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('delete'), dotId: uuid }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('inspect'), dotId: uuid }).strict(),
+]);
+// A pending request from an older app may only be used to reconcile its receipt.
+export const storedDotsRequestSchema = z.union([TestloopDotsRequestSchema,
+    z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid, dotSessionId: sessionId,
+        renewProject: z.object({ machineID: dispatchTargetID, projectID: dispatchTargetID, lease: dotProjectRevision }).strict() }).strict(),
 ]);
 export type TestloopDotsRequest = z.infer<typeof TestloopDotsRequestSchema>;
 export type DotsWorkspaceCommand = Exclude<TestloopDotsRequest, { action: 'list' | 'inspect' }>;

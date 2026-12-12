@@ -1,9 +1,9 @@
 import { resolveDirectoriesSchema, directoryResultSchema } from './directories';
-import { bindDotProjectSchema, renewDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
+import { bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { identifier } from './schema';
 import { z } from 'zod';
 import { remoteRefQuerySchema } from './remoteRefSchema';
-import { approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, cancelSchema, mutationSchema, scopeSchema, serviceConnectionSchema, sendSchema, workerPollSchema, workerCheckSchema, workerResultSchema } from './schema';
+import { approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, cancelSchema, mutationSchema, scopeSchema, serviceConnectionSchema, sendSchema, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema } from './schema';
 
 const response = { type: 'object', required: ['version','ok'], properties: { version: { const: 1 }, ok: { type: 'boolean' }, data: { oneOf: [{ type: 'object' }, { type: 'array' }, { type: 'null' }] }, error: { type: 'object', properties: { code: { type: 'string' }, retryable: { const: false } } } } };
 const idParameter = { name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' } };
@@ -18,12 +18,12 @@ function operation(path: string, verb: string, operationId: string, security: st
         responses: Object.fromEntries([200,202,400,401,403,404,409,413,426,429,503].map(status => [String(status), { description: status === 202 ? 'Mutation outcome uncertain: query the SAME requestID; no automatic redispatch.' : String(status), content: { 'application/json': { schema: { $ref: '#/components/schemas/Envelope' } } } }])) };
 }
 operation('/connections','post','requestConnection','ClientProof','Create pending consent only; no access until explicit approval.',scopeSchema);
-operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List workers and projects. Supply all three optional fields to check the exact managed grants of one Dot.', undefined,
+operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List workers and projects. Supply all three optional fields for approved managed grants of one Dot and valid delivered service grants owned by the account. persistentGrantIDs identifies durable selections.', undefined,
     ['workspaceId','dotId','grantIDs'].map(name => ({ name, in:'query', schema: {type:'string'}, description: name === 'grantIDs' ? 'Up to 16 comma-separated grant UUIDs.' : 'UUID' })));
 operation('/dot-projects/resolve','post','resolveDotProjects','OwnerBearer','Resolve directories through the signed worker within owner-approved roots. Does not create a grant.',resolveDirectoriesSchema);
-operation('/dot-projects/bind','post','bindDotProject','OwnerBearer','Grant one explicitly selected project to the identified workspace and Dot. Retry with the original grant ID and SHA-256 of the complete host-held service bearer.',bindDotProjectSchema);
-operation('/dot-projects/renew','post','renewDotProject','OwnerBearer','Extend only the original managed grant expiry. Confirm the frozen owner, method set, directory, machine, credential digest and previous expiry. Retry an uncertain result with the identical request.',renewDotProjectSchema);
-operation('/dot-projects/revoke','post','revokeDotProject','OwnerBearer','Revoke the exact managed grant, including a binding still in transit. Existing running sessions retain their native lifecycle.',revokeDotProjectSchema);
+operation('/dot-projects/bind','post','bindDotProject','OwnerBearer','Grant one explicitly selected project to the identified workspace and Dot. Set persistent=true to retain consent until removed. Replay a valid managed grant with its exact directory, methods and credential digest, or supply fromGrantID/fromCredentialDigest/fromMethods for a single-project copy of an existing service scope.',bindDotProjectSchema);
+operation('/dot-projects/receipt','post','dotProjectReceipt','OwnerBearer','Read only a recorded request of a detached managed grant. Match the original workspace, Dot, grant and session. Explicit revocation disables this route.',dotReceiptSchema);
+operation('/dot-projects/revoke','post','revokeDotProject','OwnerBearer','Revoke the exact managed grant, including a binding still in transit. Existing running sessions retain their native lifecycle. detach=true permits the account owner to consult prior receipts only.',revokeDotProjectSchema);
 operation('/connections','get','listConnections','OwnerBearer','Same-origin owner approval UI only; never an automation API credential. Service grants include serviceToken metadata (issued/issuedAt/expiresAt and lastUsedAt, the last successful bearer authentication persisted at most once per minute).');
 operation('/connections/{id}','get','connectionStatus','ClientProof','Only the registered client that requested the connection. Includes the approved projects as projects[] with id/directory for every scope version.');
 operation('/connections/{id}/consent','get','consent','OwnerBearer','Owner-only immutable scope and key fingerprints, plus approval binding challenge.');
@@ -58,7 +58,7 @@ operation('/sessions/{id}/events','get','events','ClientProof','sessions.logs; f
 operation('/sessions/{id}/result','get','result','ClientProof','sessions.result; view=compact assembles the requested turn from snapshots or offsets. ready requires a terminal event. truncated marks incomplete coverage or text.',undefined,[...events,compactView,{ name: 'turnID', in: 'query', required: true, schema: { type: 'string' } }]);
 operation('/requests/{id}','get','requestStatus','ClientProof','requests.get; durable receipt lookup without replay; ID namespace stable per client/grant.');
 for (const [route, body] of [['poll', workerPollSchema], ['check', workerCheckSchema], ['result', workerResultSchema]] as const) operation(`/worker/${route}`,'post',`worker_${route}`,'WorkerProof','Internal fixed worker channel; pinned identity, live grant checks. Never exposed as an MCP tool.', body);
-operation('/worker/authorize','post','worker_authorize','WorkerProof','Internal queue reauthorization by live grantID after the transport job expires. Worker/user/machine ownership is checked.',z.object({grantID:identifier}).strict());
+operation('/worker/authorize','post','worker_authorize','WorkerProof','Internal queue reauthorization by live grantID after the transport job expires. Worker/user/machine ownership is checked.',workerAuthorizeSchema);
 operation('/worker/directory-check','post','worker_directory_check','WorkerProof','Internal owner-only read request authorization, never an automation tool.',workerCheckSchema);
 operation('/worker/directory-result','post','worker_directory_result','WorkerProof','Signed worker canonical directory result; exact allowlist schema, no task content.',directoryResultSchema);
 export const openapi = {

@@ -100,9 +100,7 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
     };
 }
 
-export function DotProjectFields({ editor, editing, saved, disabled, machineLabel, onRenew, renewalBlocked }: {
-    onRenew?: (project: DotProjectOption) => void;
-    renewalBlocked?: boolean;
+export function DotProjectFields({ editor, editing, saved, disabled, machineLabel }: {
     machineLabel: (id: string, workerName?: string) => string;
     editor: ReturnType<typeof useDotProjectEditor>; editing: boolean; saved?: DotMachineProject[]; disabled: boolean;
 }) {
@@ -133,7 +131,8 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length
             ? saved.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('、') : '仅聊天'}</Text>}
-        {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目可以取消后保存。托管项目过期时请优先按原范围续期，移除后重绑将无法沿用原任务授权。旧 REST 授权可在宿主用 mcp-import-legacy 迁移后刷新。</Text>}
+        {draft?.catalog.projectAccess === 'persistent' && <Text style={muted}>勾选并保存后，此 Dot 可长期使用所选机器上的对应目录。取消勾选并保存、移除绑定或撤销授权后，该目录将停止接收新任务。</Text>}
+        {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目无法派发新任务。可刷新项目或取消勾选后保存。</Text>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
         {machines.size > 0 && <ScrollView testID="dots-project-list"
             style={{ flexGrow: 0, flexShrink: 1, maxHeight: listMaxHeight }}
@@ -150,23 +149,14 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
                         const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
                         const inactive = locked || (!checked && !editor.canSelect(project));
                         const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
-                        const expired = !!project.expiresAt && project.expiresAt <= Date.now();
-                        const soon = !!project.expiresAt && project.expiresAt - Date.now() <= 7 * 86400000;
-                        return <View key={key}><Pressable accessibilityRole="checkbox" aria-checked={checked}
+                        return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
                             accessibilityLabel={`${title} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
                             onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
                             <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
                             <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
                                 <Text numberOfLines={2} style={muted}>{project.directory}</Text>
                                 {(project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
-                        </Pressable>
-                            {project.expiresAt && <Text style={muted}>{expired ? '授权已过期' : soon ? '授权即将到期' : '授权有效期至'} · {new Date(project.expiresAt).toLocaleString()}
-                                {' · '}{project.verification === 'verified' ? '原授权范围已核对' : project.verification === 'changed' ? '原授权或机器已变化，请核对' : '授权待核实，请刷新项目'}</Text>}
-                            {onRenew && checked && project.selected && project.lease && project.verification === 'verified' && <>
-                                {renewalBlocked && <Text style={muted}>请先保存或放弃编辑，再单独续期。</Text>}
-                                {button('按原范围续期', () => onRenew(project), locked || renewalBlocked)}
-                            </>}
-                        </View>;
+                        </Pressable>;
                     })}
                     {machine.directoryRoots.length > 0 && (!editingDirectory
                         ? button('选择其他目录', () => editor.editPath(machine.machineID, ''), locked || Boolean(input?.path.trim()))

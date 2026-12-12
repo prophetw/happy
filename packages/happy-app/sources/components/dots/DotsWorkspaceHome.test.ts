@@ -117,23 +117,23 @@ it('submits a name-only patch with the version captured before another device ch
     await act(async () => renderer.unmount());
 });
 
-it('offers explicit same-scope renewal for a verified expired project without submitting ordinary edits', async () => {
+it.each([undefined, 'persistent'])('keeps the original directory and removes stale authorization controls on %s hosts', async projectAccess => {
     const lease = 'sha256:' + 'a'.repeat(64);
     const project = { machineID: 'machine-a', projectID: 'alpha', lease };
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
     mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', ok: true, dots: [dot], projectSelectionEditor: 1 }, receipts: {} },
-        loadProjectOptions: vi.fn().mockResolvedValue({ machines:[{machineID: project.machineID,name:'开发机',directoryRoots:[]}],
+        loadProjectOptions: vi.fn().mockResolvedValue({ projectAccess, machines:[{machineID: project.machineID,name:'开发机',directoryRoots:[]}],
             projects:[{...project,directory:'/src/alpha',available:false,selected:true,verification:'verified',expiresAt:1}] }) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '管理 写作助理'));
-    expect(texts(renderer)).toContain('授权已过期');
-    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    await press(button(renderer, '按原范围续期'));
+    const content = texts(renderer).join(' ');
+    expect(content).toContain('/src/alpha');
+    expect(content).toContain('当前不可用');
+    expect(content.includes('长期使用所选机器')).toBe(projectAccess === 'persistent');
+    expect(content).not.toMatch(/已过期|到期|续期|有效期|原授权范围已核对|创建授权|授权时长/);
+    expect(button(renderer, '按原范围续期')).toBeUndefined();
     expect(mocks.submit).not.toHaveBeenCalled();
-    await press(button(renderer, '按原范围续期'));
-    expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
-        dotId: dot.id, dotSessionId: dot.sessionId, renewProject: project });
     await act(async () => renderer.unmount());
 });
 

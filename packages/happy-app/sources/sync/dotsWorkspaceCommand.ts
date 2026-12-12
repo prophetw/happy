@@ -4,7 +4,7 @@ import { MMKV } from 'react-native-mmkv';
 import { AsyncLock } from '@/utils/lock';
 import { apiSocket } from './apiSocket';
 import type { Encryption } from './encryption/encryption';
-import { dotsWorkspaceCommandTarget, isDotsWorkspaceCommand, TestloopDotsRequestSchema, TestloopDotsSnapshotSchema,
+import { dotsWorkspaceCommandTarget, isDotsWorkspaceCommand, storedDotsRequestSchema, TestloopDotsRequestSchema, TestloopDotsSnapshotSchema,
     type DotsWorkspaceCommand, type TestloopDotsRequest } from './testloopDots';
 
 const resultSchema = z.object({ schemaVersion: z.literal(1), workspaceId: z.string().uuid(), requestId: z.string().uuid(),
@@ -26,11 +26,11 @@ const scopeKey = (scope: DotsWorkspaceCommandScope) => JSON.stringify([
 // Old clients abort workspace loading on any unrecognised command in their key range.
 const editPrefix = 'dot-edit:';
 const targetKey = (scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand) => {
-    const prefix = command.action === 'update' && (command.expectedEditVersion || command.renewProject) ? editPrefix : '';
+    const prefix = command.action === 'update' && (command.expectedEditVersion || 'renewProject' in command) ? editPrefix : '';
     return `${prefix}${scopeKey(scope)}:${dotsWorkspaceCommandTarget(command) ?? 'create'}`;
 };
 const bindingSchema = z.object({ serverUrl: z.string(), sessionId: z.string(), workspaceId: z.string().uuid() });
-const stateSchema = z.object({ command: TestloopDotsRequestSchema, result: resultSchema.optional() });
+const stateSchema = z.object({ command: storedDotsRequestSchema, result: resultSchema.optional() });
 const storedSchema = z.discriminatedUnion('schemaVersion', [
     bindingSchema.merge(stateSchema).extend({ schemaVersion: z.literal(1) }),
     bindingSchema.merge(stateSchema).extend({ schemaVersion: z.literal(2), accountId: z.string() }),
@@ -43,8 +43,8 @@ function locked<T>(scope: DotsWorkspaceCommandScope, action: () => Promise<T>): 
     return lock.inLock(action);
 }
 
-function checkedCommand(command: TestloopDotsRequest): DotsWorkspaceCommand {
-    const checked = TestloopDotsRequestSchema.safeParse(command);
+function checkedCommand(command: TestloopDotsRequest, stored = false): DotsWorkspaceCommand {
+    const checked = (stored ? storedDotsRequestSchema : TestloopDotsRequestSchema).safeParse(command);
     if (!checked.success || !isDotsWorkspaceCommand(checked.data))
         throw new Error('dots_command_invalid_request');
     return checked.data;
@@ -70,7 +70,7 @@ async function loadState(scope: DotsWorkspaceCommandScope, key: string): Promise
         const raw = pending.getString(key);
         if (!raw) return null;
         const stored = storedSchema.parse(await scope.encryption.decryptRaw(raw));
-        const command = checkedCommand(stored.command);
+        const command = checkedCommand(stored.command, true);
         if (stored.workspaceId !== scope.workspaceId || stored.sessionId !== scope.sessionId || stored.serverUrl !== scope.serverUrl
             || (stored.schemaVersion === 1 ? key !== scopeKey(scope)
                 : stored.accountId !== scope.encryption.anonID || key !== targetKey(scope, command)))
@@ -122,7 +122,7 @@ export async function settleDotsWorkspaceCommand(scope: DotsWorkspaceCommandScop
     return locked(scope, async () => {
         const previous = await loadState(scope, targetKey(scope, command)) ?? await loadState(scope, scopeKey(scope));
         if (!previous || previous.result || previous.command.requestId !== command.requestId) return;
-        if (JSON.stringify(previous.command) !== JSON.stringify(checkedCommand(command))) throw new Error('dots_command_request_conflict');
+        if (JSON.stringify(previous.command) !== JSON.stringify(checkedCommand(command, true))) throw new Error('dots_command_request_conflict');
         await saveState(scope, { command: previous.command, result });
     });
 }
@@ -192,7 +192,7 @@ export async function dotsCommandRequest(send: () => Promise<unknown>) {
 }
 
 async function commandRPC(sessionId: string, workspaceId: string, command: DotsWorkspaceCommand, receiptOnly: boolean) {
-    const payload = { schemaVersion: 1, workspaceId, command: checkedCommand(command) };
+    const payload = { schemaVersion: 1, workspaceId, command: checkedCommand(command, receiptOnly) };
     const reply = await dotsCommandRequest(() => receiptOnly ? apiSocket.sessionRPC(sessionId, 'testloop-dots-read', { ...payload, action: 'receipt' })
         : apiSocket.sessionRPC(sessionId, 'testloop-dots-command', payload));
     const envelope = resultEnvelope.safeParse(reply);

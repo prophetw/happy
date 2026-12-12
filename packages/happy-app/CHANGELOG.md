@@ -7,7 +7,7 @@
 
 Requires the updated TestLoop host and Happy Control.
 
-- Check when a project authorization expires and renew it for the same machine, directory and permissions.
+- Select a folder on a specific machine and save your Dot to grant ongoing access. Uncheck it and save to stop new tasks there. Removing the binding or revoking access also stops new tasks.
 - If you edit a Dot on two devices, you'll see a conflict before an older draft can overwrite newer settings.
 
 # December 11 - Dot models and reasoning

@@ -7,7 +7,7 @@ export const DotsMcpViewSchema = z.object({ gatewayRefreshPending: z.boolean().o
         tokenConfigured: z.boolean().optional(), credentialSource: z.enum(['stored', 'environment', 'none']).optional(),
         checkedAt: z.string().nullable(), error: z.string().nullable(),
         control: z.object({ grantID: z.string(), machineID: z.string(), projects: z.array(z.object({ id: z.string(), directory: z.string() })),
-            methods: z.array(z.string()), expiresAt: z.number() }).optional(),
+            methods: z.array(z.string()) }).optional(),
         tools: z.array(z.object({ name: z.string(), description: z.string() })) })),
     dots: z.array(z.object({ id: z.string(), name: z.string(), connectionIDs: z.array(z.string()), projectBindings: z.record(z.string(), z.array(z.string())).optional() })),
 });
@@ -38,9 +38,9 @@ export function dotsMcpError(error: unknown) {
         mcp_credential_unavailable: '已保存的 Token 无法读取，请重新填写并保存。',
         mcp_token_endpoint_changed: '服务地址已变化，请重新填写 Token，或勾选清除已保存 Token。',
         mcp_token_http_only: 'Token 输入框用于 HTTP 服务；stdio 服务请使用高级配置。',
-        mcp_control_scope_unavailable: '无法通过 MCP 核验 Happy 授权。请检查 Token、授权有效期及 Happy 服务版本。',
-        mcp_control_credential_required: 'Happy 项目执行需要有效的服务 Token。',
-        mcp_legacy_connection_unavailable: '旧连接不可迁移，请刷新状态；已过期的授权请在 MCP 中添加新 Token。',
+        mcp_control_scope_unavailable: '无法核验原项目权限，请在「管理 Dot → 执行项目」刷新并核对目录。',
+        mcp_control_credential_required: '请在「管理 Dot → 执行项目」选择机器上的目录并保存。',
+        mcp_legacy_connection_unavailable: '旧连接暂不可用，请在「管理 Dot → 执行项目」刷新并核对目录。',
         mcp_scope_denied: '项目选择超出当前连接授权范围，请刷新后重试。',
         mcp_project_limit: '每个 Dot 最多启用 16 个后台执行项目，请先取消其他项目。',
     } as Record<string, string>)[code] ?? 'MCP 操作未完成，请刷新核对后重试。';

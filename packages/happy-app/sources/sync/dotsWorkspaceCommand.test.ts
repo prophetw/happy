@@ -11,7 +11,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 } }));
 
 import { loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand,
-    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, requestDotWorkAction } from './dotsWorkspaceCommand';
+    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, requestDotWorkAction } from './dotsWorkspaceCommand';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const requestId = '22222222-2222-4222-8222-222222222222';
@@ -131,14 +131,28 @@ it('keeps new profile commands outside the old reader key range while blocking c
     await saveDotsWorkspaceCommand(bound, clear);
     const oldPending = [...mocks.values.entries()];
     await expect(saveDotsWorkspaceCommand(bound, patch)).rejects.toThrow('dots_command_pending');
-    await expect(saveDotsWorkspaceCommand(bound, renewal)).rejects.toThrow('dots_command_pending');
+    await expect(saveDotsWorkspaceCommand(bound, renewal)).rejects.toThrow('dots_command_invalid_request');
+    await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, renewal)).rejects.toThrow('dots_command_invalid_request');
+    expect(mocks.rpc).not.toHaveBeenCalled();
     expect([...mocks.values.entries()]).toEqual(oldPending);
     await settleDotsWorkspaceCommand(bound, clear, applied);
     const oldKeys = () => [...mocks.values.entries()].filter(([key]) => key === scopeKey || key.startsWith(scopeKey + ':'));
     const oldReceipt = oldKeys();
     expect(oldReceipt).toHaveLength(1);
     for (const edit of [patch, renewal]) {
-        await expect(saveDotsWorkspaceCommand(bound, edit)).resolves.toBe(true);
+        if ('renewProject' in edit) {
+            // Simulate the encrypted record from the last app version, never produce a new one.
+            mocks.values.set(`dot-edit:${scopeKey}:${dotId}`, await bound.encryption.encryptRaw({
+                schemaVersion: 2, accountId: bound.encryption.anonID, serverUrl: bound.serverUrl, sessionId: bound.sessionId,
+                workspaceId, command: edit,
+            }));
+            const data = { ...applied, requestId: edit.requestId, snapshot: { ...snapshot, requestId: edit.requestId } };
+            mocks.rpc.mockResolvedValue({ ok: true, data });
+            await expect(readDotsWorkspaceCommandReceipt(bound.sessionId, workspaceId, edit)).resolves.toEqual(data);
+            expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith(bound.sessionId, 'testloop-dots-read', {
+                schemaVersion: 1, workspaceId, action: 'receipt', command: edit,
+            });
+        } else await expect(saveDotsWorkspaceCommand(bound, edit)).resolves.toBe(true);
         expect(oldKeys()).toEqual(oldReceipt);
         await expect(saveDotsWorkspaceCommand(bound, { ...clear, requestId:dotId })).rejects.toThrow('dots_command_pending');
         await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toContainEqual({command:edit});

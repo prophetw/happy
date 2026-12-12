@@ -71,18 +71,15 @@ const projectReadBinding = z.object({
 });
 const directoryPath = z.string().min(1).max(4096);
 const projectOption = dotProjectSummary.extend({ directory: directoryPath, selected: z.boolean(), available: z.boolean() });
-const authorization = dotMachineProject.extend({ directory: directoryPath, expiresAt: z.number().int().positive(),
-    verification: z.enum(['verified', 'unknown', 'changed']), lease: dotProjectRevision.optional(),
-}).refine(row => (row.verification === 'verified') === !!row.lease && (!row.legacyBinding || !row.lease));
 const projectOptions = z.object({
     revision: dotProjectRevision,
-    authorizations: z.array(authorization).max(16).refine(rows => new Set(rows.map(dotProjectKey)).size === rows.length).optional(),
+    projectAccess: z.literal('persistent').optional(),
     projects: z.array(projectOption).refine(items => new Set(items.map(dotProjectKey)).size === items.length),
     machines: z.array(z.object({ machineID: dotMachineProject.shape.machineID, name: z.string(), directoryRoots: z.array(directoryPath) }))
         .refine(items => new Set(items.map(item => item.machineID)).size === items.length),
 });
-export type DotProjectOption = z.infer<typeof projectOption> & Partial<z.infer<typeof authorization>>;
-export type DotProjectOptions = Omit<z.infer<typeof projectOptions>, 'authorizations' | 'projects'> & { projects: DotProjectOption[] };
+export type DotProjectOption = z.infer<typeof projectOption>;
+export type DotProjectOptions = z.infer<typeof projectOptions>;
 export type ReadDotProjectOptions = (dotId?: string) => Promise<DotProjectOptions>;
 export type ResolveDotProject = (dotId: string | undefined, machineID: string, directory: string) => Promise<DotProjectOption>;
 
@@ -102,13 +99,8 @@ export async function readDotProjectOptions(sessionId: string, workspaceId: stri
     if (!catalog.success || catalog.data.projects.some(project => (!dotId && project.selected) || (project.legacyBinding && !project.selected))) {
         throw new Error('dot_project_response_unconfirmed');
     }
-    const { authorizations, ...result } = catalog.data;
-    for (const row of authorizations ?? []) {
-        const project = result.projects.find(p => dotProjectKey(p) === dotProjectKey(row));
-        if (!project?.selected || project.directory !== row.directory) throw new Error('dot_project_response_unconfirmed');
-        Object.assign(project, row);
-    }
-    return result as DotProjectOptions;
+    // Legacy hosts may include an unrelated, short-lived credential overview.
+    return catalog.data;
 }
 export async function resolveDotProject(sessionId: string, workspaceId: string, requestId: string, dotId: string | undefined,
     machineID: string, directory: string) {

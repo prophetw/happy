@@ -58,6 +58,18 @@ export class ServiceTokens {
         if (!record || record.expiresAt === expiresAt) return;
         this.store.set(`service-token:${id}`, { ...record, expiresAt });
     }
+    /** Owner options check delivery. Adoption additionally proves the original token digest. */
+    sourceForDot(id: string, userID: string, credentialDigest?: string) {
+        const record = this.record(id);
+        if (!record || record.userID !== userID || this.now() >= record.expiresAt
+            || credentialDigest !== undefined && !timingSafeEqual(Buffer.from(credentialDigest, 'hex'), Buffer.from(record.digest, 'hex')))
+            throw new ApiError('SCOPE_DENIED', 403);
+        const c = this.grants.active(id, record.clientID);
+        if (c.dotBinding || c.credentialMode !== 'service-token-v1' || c.userID !== userID
+            || c.clientFingerprint !== record.clientFingerprint || c.expiresAt !== record.expiresAt)
+            throw new ApiError('SCOPE_DENIED', 403);
+        return c;
+    }
     authenticate(header: unknown) {
         if (typeof header !== 'string' || header.length > 256) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
         const match = /^Bearer (hsvc1\.([A-Za-z0-9_-]{1,128})\.[A-Za-z0-9_-]{43})$/.exec(header);
