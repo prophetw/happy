@@ -237,12 +237,6 @@ const styles = StyleSheet.create((theme) => ({
         borderRadius: 999,
         backgroundColor: theme.colors.surfaceHighest,
     },
-    badgeOnline: {
-        backgroundColor: 'rgba(22, 163, 74, 0.16)',
-    },
-    badgeOffline: {
-        backgroundColor: 'rgba(217, 119, 6, 0.16)',
-    },
     badgeText: {
         ...Typography.default('semiBold'),
         fontSize: 11,
@@ -302,7 +296,95 @@ const styles = StyleSheet.create((theme) => ({
     dimmed: {
         opacity: 0.5,
     },
+    statusBadge: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        borderRadius: 999,
+        borderWidth: 1,
+        flexShrink: 0,
+    },
+    statusDot: {
+        width: 6,
+        height: 6,
+        borderRadius: 3,
+    },
+    statusLabel: {
+        ...Typography.default('semiBold'),
+        fontSize: 11,
+        lineHeight: 14,
+    },
+    titleWrap: {
+        flexShrink: 1,
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: 6,
+        minWidth: 0,
+    },
 }));
+
+type ProviderStatusTone = 'success' | 'warning' | 'danger' | 'neutral';
+
+function ProviderStatusBadge({ tone, label, testID }: { tone: ProviderStatusTone; label: string; testID?: string }) {
+    const { theme } = useUnistyles();
+    const toneColor = tone === 'success' ? theme.colors.success
+        : tone === 'warning' ? theme.colors.box.warning.border
+            : tone === 'danger' ? theme.colors.box.error.border
+                : theme.colors.status.default;
+    const textColor = theme.dark
+        ? (tone === 'warning' ? theme.colors.box.warning.text
+            : tone === 'danger' ? theme.colors.box.error.text
+                : tone === 'success' ? theme.colors.success
+                    : theme.colors.textSecondary)
+        : (tone === 'success' ? '#187A33'
+            : tone === 'warning' ? '#995700'
+                : tone === 'danger' ? '#B42318'
+                    : theme.colors.textSecondary);
+    return (
+        <View
+            testID={testID}
+            accessibilityRole="text"
+            accessibilityLabel={label}
+            style={[styles.statusBadge, { backgroundColor: `${toneColor}18`, borderColor: `${toneColor}55` }]}
+        >
+            <View style={[styles.statusDot, { backgroundColor: toneColor }]} />
+            <Text style={[styles.statusLabel, { color: textColor }]} numberOfLines={1}>
+                {label}
+            </Text>
+        </View>
+    );
+}
+
+function describeExecutorStatus(
+    exec: ModelProvidersResponse['executors']['codex'] | undefined,
+    boundProfileId: string | null,
+): { tone: ProviderStatusTone; label: string } {
+    if (!exec) return { tone: 'neutral', label: '状态未知' };
+    if (!exec.installed) return { tone: 'warning', label: '未安装' };
+    if (boundProfileId) return { tone: 'success', label: '已绑定' };
+    if (exec.authenticated) {
+        if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
+        if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 官方账号' };
+        return { tone: 'success', label: '已认证' };
+    }
+    return { tone: 'warning', label: '未认证' };
+}
+
+function describeSavedProfileStatus(
+    profile: ModelProviderProfile,
+    bindings: { codex: string | null; claude: string | null },
+): { tone: ProviderStatusTone; label: string } {
+    const boundHarnesses = [
+        bindings.codex === profile.id ? 'Codex' : null,
+        bindings.claude === profile.id ? 'Claude' : null,
+    ].filter(Boolean) as string[];
+    if (!profile.hasApiKey) return { tone: 'warning', label: '缺 Key' };
+    if (boundHarnesses.length > 0) return { tone: 'success', label: `已绑定 ${boundHarnesses.join(' / ')}` };
+    return { tone: 'warning', label: '待绑定' };
+}
 
 export default function ModelProvidersSettingsScreen() {
     const { theme } = useUnistyles();
@@ -635,13 +717,12 @@ export default function ModelProvidersSettingsScreen() {
                                             <Text style={styles.subTitle}>
                                                 当前目标：{selectedOption.label}
                                             </Text>
-                                            <View style={[styles.badge, selectedOption.online ? styles.badgeOnline : styles.badgeOffline]}>
-                                                <Text style={styles.badgeText}>
-                                                    {selectedOption.online
-                                                        ? (selectedOption.target.kind === 'machine' ? '在线 · 端到端加密 RPC' : '本机启动器 127.0.0.1')
-                                                        : '执行机离线'}
-                                                </Text>
-                                            </View>
+                                            <ProviderStatusBadge
+                                                tone={selectedOption.online ? 'success' : 'neutral'}
+                                                label={selectedOption.online
+                                                    ? (selectedOption.target.kind === 'machine' ? '在线 · 端到端加密 RPC' : '本机启动器 127.0.0.1')
+                                                    : '执行机离线'}
+                                            />
                                         </View>
                                         <Text style={styles.monoText}>
                                             主机：{selectedOption.host} · 平台：{selectedOption.platform} · 版本：{selectedOption.version}
@@ -667,10 +748,16 @@ export default function ModelProvidersSettingsScreen() {
                         <ItemGroup title="执行器当前认证与绑定（新派活立即生效）">
                             <View style={styles.card}>
                                 {!payload && !loadError ? (
-                                    <ActivityIndicator color={theme.colors.textSecondary} />
+                                    <View style={styles.row}>
+                                        <ActivityIndicator color={theme.colors.textSecondary} />
+                                        <ProviderStatusBadge tone="neutral" label="读取中" />
+                                    </View>
                                 ) : loadError ? (
                                     <View style={styles.errorBox} testID="provider-load-error">
-                                        <Text style={styles.subTitle}>读取目标执行机供应商配置失败</Text>
+                                        <View style={styles.row}>
+                                            <ProviderStatusBadge tone="danger" label="读取失败" />
+                                            <Text style={styles.subTitle}>读取目标执行机供应商配置失败</Text>
+                                        </View>
                                         <Text style={styles.bodyText}>{loadError}</Text>
                                         <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
                                             <Text style={styles.secondaryBtnText}>重试连接</Text>
@@ -701,27 +788,38 @@ export default function ModelProvidersSettingsScreen() {
                                             const exec = harness === 'codex' ? codexExec : claudeExec;
                                             const boundId = bindings[harness];
                                             const boundProfile = profiles.find((p) => p.id === boundId) ?? null;
+                                            const executorStatus = describeExecutorStatus(exec, boundId);
                                             const compatibleProfiles = profiles.filter(
                                                 (p) => p.hasApiKey && isProtocolCompatibleWithHarness(p.protocol, harness),
                                             );
                                             return (
                                                 <View key={harness} style={styles.box}>
                                                     <View style={styles.rowBetween}>
-                                                        <Text style={styles.subTitle}>
-                                                            {HARNESS_LABELS[harness]}
-                                                            {harness === 'codex' ? ' · 仅支持 OpenAI Responses' : ' · 仅支持 Anthropic Messages'}
-                                                        </Text>
-                                                        <View style={styles.badge}>
-                                                            <Text style={styles.badgeText}>
-                                                                {exec?.installed ? (exec.bundled ? '已内置' : `已安装 ${exec.version ?? ''}`) : '未安装'}
+                                                        <View style={styles.titleWrap}>
+                                                            <Text style={styles.subTitle}>
+                                                                {HARNESS_LABELS[harness]}
+                                                                {harness === 'codex' ? ' · 仅支持 OpenAI Responses' : ' · 仅支持 Anthropic Messages'}
                                                             </Text>
+                                                        </View>
+                                                        <View style={styles.row}>
+                                                            {exec?.installed && (
+                                                                <ProviderStatusBadge
+                                                                    tone="neutral"
+                                                                    label={exec.bundled ? '已内置' : `已安装 ${exec.version ?? ''}`.trim()}
+                                                                />
+                                                            )}
+                                                            <ProviderStatusBadge
+                                                                tone={executorStatus.tone}
+                                                                label={executorStatus.label}
+                                                                testID={`provider-executor-status-${harness}`}
+                                                            />
                                                         </View>
                                                     </View>
                                                     <Text style={styles.bodyText}>
                                                         当前方式：
                                                         {boundProfile
                                                             ? `自带 API Key → ${boundProfile.name}（模型 ${boundProfile.defaultModel}，密钥 ${boundProfile.apiKeyHint ?? '已配置'}）`
-                                                            : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未登录'}）`}
+                                                            : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未登录'}）${exec?.authenticated ? '，无需自带 Key' : '，可在目标机登录或绑定下方 API Key 配置'}`}
                                                     </Text>
                                                     {!exec?.installed && harness === 'claude' && (
                                                         <View style={styles.warningBox}>
@@ -782,26 +880,29 @@ export default function ModelProvidersSettingsScreen() {
                                             profiles.map((p) => {
                                                 const isBoundCodex = bindings.codex === p.id;
                                                 const isBoundClaude = bindings.claude === p.id;
+                                                const savedStatus = describeSavedProfileStatus(p, bindings);
                                                 return (
                                                     <View key={p.id} style={styles.box} testID={`provider-saved-${p.id}`}>
                                                         <View style={styles.rowBetween}>
-                                                            <Text style={styles.subTitle}>{p.name}</Text>
+                                                            <View style={styles.titleWrap}>
+                                                                <Text style={styles.subTitle}>{p.name}</Text>
+                                                            </View>
                                                             <View style={styles.row}>
                                                                 <View style={styles.badge}>
                                                                     <Text style={styles.badgeText}>{p.protocol}</Text>
                                                                 </View>
-                                                                {isBoundCodex && (
-                                                                    <View style={styles.badge}>
-                                                                        <Text style={styles.badgeText}>Codex 当前使用</Text>
-                                                                    </View>
-                                                                )}
-                                                                {isBoundClaude && (
-                                                                    <View style={styles.badge}>
-                                                                        <Text style={styles.badgeText}>Claude 当前使用</Text>
-                                                                    </View>
-                                                                )}
+                                                                <ProviderStatusBadge
+                                                                    tone={savedStatus.tone}
+                                                                    label={savedStatus.label}
+                                                                    testID={`provider-saved-status-${p.id}`}
+                                                                />
                                                             </View>
                                                         </View>
+                                                        {p.hasApiKey && !isBoundCodex && !isBoundClaude && (
+                                                            <Text style={styles.bodyText} testID={`provider-unbound-${p.id}`}>
+                                                                已保存但尚未绑定到 Codex / Claude，新派活不会使用此配置；需要时在上方执行器卡片中绑定。
+                                                            </Text>
+                                                        )}
                                                         <Text style={styles.monoText}>
                                                             Base URL: {p.baseUrl}{'\n'}
                                                             模型: {p.models.join(', ')}（默认 {p.defaultModel}）{'\n'}

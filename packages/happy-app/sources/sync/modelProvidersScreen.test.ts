@@ -15,7 +15,21 @@ vi.mock('react-native', () => ({
 }));
 vi.mock('expo-router', () => ({ Stack: { Screen: 'Screen' } }));
 vi.mock('react-native-unistyles', () => ({
-    StyleSheet: { create: () => ({}) }, useUnistyles: () => ({ theme: { colors: {} } }),
+    StyleSheet: { create: () => ({}) },
+    useUnistyles: () => ({
+        theme: {
+            dark: false,
+            colors: {
+                success: '#34C759',
+                textSecondary: '#49454F',
+                status: { default: '#8E8E93', connected: '#34C759' },
+                box: {
+                    warning: { text: '#FF9500', border: '#FF9500' },
+                    error: { text: '#FF3B30', border: '#FF3B30' },
+                },
+            },
+        },
+    }),
 }));
 vi.mock('@/components/ItemList', () => ({ ItemList: 'List' }));
 vi.mock('@/components/ItemGroup', () => ({ ItemGroup: 'Group' }));
@@ -59,6 +73,7 @@ it('keeps one request across staggered heartbeats, preserves upgrade errors and 
     }
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(text()).toContain('Spinner');
+    expect(text()).toContain('读取中');
     expect(text()).not.toContain('尚未保存');
     await act(async () => { reject(new Error('RPC method not available')); });
     await refresh();
@@ -93,4 +108,32 @@ it('shows a retryable error when list fields are missing instead of synthesizing
     await mount();
     expect(text()).toContain('重试连接');
     expect(text()).not.toContain('尚未保存');
+});
+
+it('labels bound, unbound, keyless and officially authenticated states in text', async () => {
+    const profile = (id: string, name: string, hasApiKey: boolean) => ({
+        id, name, preset: 'deepseek-codex' as const, authMode: 'api_key' as const,
+        protocol: 'openai-responses' as const, baseUrl: 'https://api.deepseek.com', headerStyle: 'bearer' as const,
+        defaultModel: 'deepseek-flash', models: ['deepseek-flash'], hasApiKey, apiKeyHint: 'sk-…abcd', updatedAt: 'now',
+    });
+    rpc.mockResolvedValueOnce({
+        ...ok,
+        state: {
+            version: 1,
+            profiles: [profile('deepseek-codex', 'DeepSeek Codex', true), profile('spare', 'Spare', true), profile('nokey', 'No key', false)],
+            bindings: { codex: 'deepseek-codex', claude: null },
+            updatedAt: 'now',
+        },
+        executors: {
+            codex: { installed: true, authenticated: true, authSource: 'provider:deepseek-codex' },
+            claude: { installed: true, authenticated: true, authSource: 'claude-home' },
+        },
+    });
+    await mount();
+    expect(text()).toContain('已绑定 Codex');
+    expect(text()).toContain('待绑定');
+    expect(text()).toContain('已保存但尚未绑定');
+    expect(text()).toContain('缺 Key');
+    expect(text()).toContain('已认证 · 官方账号');
+    expect(text()).toContain('无需自带 Key');
 });
