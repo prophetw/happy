@@ -87,6 +87,8 @@ Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产�
 
 账本持久记录任务/request/session/worktree/branch/baseCommit/resource、dispatcher PID、真实会话 PID和派发状态。短同步事务持有内核 flock，无计时过期锁；claim 在启动前持久化，发送前另写不可自动重派标记。慢 checkout 先持久化 workspace preparing/baseCommit/preparationPID，再以异步 Git 和独立 workspace flock 创建；Git 继承锁fd，宿主死亡而 Git 尚活时不能启动第二次 checkout。它不占机器全局事务锁。create 回执尚未有会话时返回 pending 和真实任务入口；收敛到 confirmed 前不能 send，准备中断可查原回执后使用原ID恢复。调度器死亡后先查原 core/daemon 回执与完整分页消息；活会话重接，未知派发保留槽位与资源，不因 PID/租约超时重复执行。旧活跃 turn 以只读方式接管为 legacy 排他占用，完整读取到最新页；旧空闲 PID 和已完成 turn 不算永久占用。此迁移不重派任何旧任务。
 
+Worker 在发送前登记原 requestID。此时 Journal 可以是 `unknown`，队列仍允许定向取消。完成最后一次授权、取得所需的工作区锁后，Worker 在队列锁内复核取消和资源冲突，持久化 `executionDispatched=true` 后立即调用 Relay 传输。提交前的临时故障沿用原请求退避重试，已撤销的授权按未发送失败处理。提交后若缺少回执，只按原请求和会话核对消息，即使游标为 0 也不自动重发。旧的已提交记录沿用同一规则。
+
 新受理和每次真正执行都检查用户/机器/项目/grant/目录绑定；排队记录冻结原授权摘要，撤权、账号变化或权限目录变化不能继续派发。运行中失去读取授权时保留锁；本机 daemon 仍可独立证明进程停止后释放，但不会恢复远端权限。用户需从自己的机器会话入口确认/停止未知执行，不能直接改账本解锁。
 
 回执 `executionDispatched=false` 明确证明交办尚未进入发送边界；不把“没有seq”单独当成未执行证据。completed 以所交办轮次结束且最新轮次没有正在执行为证据，允许保留空闲会话。Worker 确认原轮次失败，且同一会话的最新轮次是后续成功完成的轮次时，可以结算旧交办。会话须由当前 daemon 确认运行，或在 daemon 重启后通过已有的进程归属核验，才能将原交办记为 `failed` 并释放占用。已经排队的交办沿用原 requestID 继续。缺少这项恢复证据的失败轮次及取消轮次仍需确认进程停止。queued 取消没有进程副作用；`happy_cancel.sendRequestID` 可只取消一个未来交办。running 取消先持久化意图、请求原 daemon 停止，再经独立 status 证明停止才释放。取消回执也持久化，可用原 requestID 查询。

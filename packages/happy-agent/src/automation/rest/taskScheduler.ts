@@ -7,14 +7,17 @@ export type Observation = { reportDigest?: string; resultCommit?: string; worktr
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
+type Sent = { seq: number; id: string };
+export type Dispatch = (send: () => Promise<Sent>) => Promise<Sent>;
+class DispatchSkipped extends Error {}
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
     observe: (task: QueueTask) => Promise<Observation>;
     resume?: (task: QueueTask) => Promise<string | undefined>;
-    send: (task: QueueTask) => Promise<{ seq: number; id: string }>;
     stop: (task: QueueTask) => Promise<void>;
     stopped?: (task: QueueTask) => Promise<boolean>;
-};
+} & ({ send: (task: QueueTask) => Promise<Sent> }
+    | { prepareAndSend: (task: QueueTask, dispatch: Dispatch) => Promise<Sent> });
 const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
 const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(e.code);
 const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code) ? e.code : undefined;
@@ -155,11 +158,19 @@ export class TaskScheduler {
                 });
                 return;
             }
-            // Durable point of no automatic replay, before invoking the transport.
-            if (!this.queue.beginDispatch(task.id, checking())) return;
-            const sent = await this.executor.send({ ...task, dispatched: true });
+            // The worker still has to acquire its workspace and revalidate the grant.
+            // Keep cancellation and recovery possible until the actual transport call.
+            const dispatch: Dispatch = send => {
+                if (!this.queue.beginDispatch(task.id, checking())) throw new DispatchSkipped();
+                return send();
+            };
+            const executor = this.executor;
+            const sent = 'prepareAndSend' in executor
+                ? await executor.prepareAndSend(task, dispatch)
+                : await dispatch(() => executor.send({ ...task, dispatched: true }));
             this.queue.update(task.id, t => { t.seq = sent.seq; t.messageID = sent.id; if (t.state === 'preparing') t.state = 'running'; });
         } catch (e) {
+            if (e instanceof DispatchSkipped) return;
             const invalidCandidate = candidateError(e);
             const denied = preDispatchDenied(e);
             this.queue.update(task.id, t => {
