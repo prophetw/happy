@@ -45,6 +45,8 @@ REST 控制组件和 connector 会看见批准范围内的任务明文。Happy r
 
 自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，只准普通 `default` 权限。单列项完整保留其模型和权限限制。CodeBuddy 的额外授权仍需原有显式设置。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
 
+当 AGY 只能使用 stream-json 时，它无法处理普通审批。Worker 会移除该引擎不支持的 `default` 选项。只有原先已授权的 `bypassPermissions` 才能手选或按已保存的明确偏好使用。没有可用权限、未登录或模型探测失败时，AGY 不出现在派活目录。安装和升级不会自动切换到免审批模式。
+
 派活查询和实际启动都会复查服务进程可见的可执行文件，共享心跳的本地模型探测。卸载、替换、探测失败后停止提供旧目录，恢复成功后重新列出。同一文件正常刷新中最多沿用 40 秒已验证结果。服务进程的 PATH 与登录终端可能不同，持久变更环境变量后需按维护流程让服务加载新环境。
 
 worker 的 `launchOptions.agents[]` 可显式配置 `modelSource: "machine"`，让该执行端使用当前机器目录里的全部模型，无需枚举型号或随模型新增/移除改配置。`models` 可保持空数组；未设置该字段的历史 worker 仍使用原静态白名单，不隐式升级。配置片段见 `deploy/automation/site-99-55/dynamic-model-catalog.fragment.json.example`。

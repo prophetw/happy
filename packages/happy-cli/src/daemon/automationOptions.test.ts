@@ -11,6 +11,13 @@ describe('automation catalog parity with published Happy machine models', () => 
         claudeModels: { options: [{ code: 'host-claude', value: 'Host Claude' }] },
         agyModels: { options: [{ code: 'Gemini Future (High)', value: 'Gemini Future (High)' }], currentCode: null },
     } as any;
+    it('offers only supported AGY modes without changing the ambient permission', () => {
+        const stream = buildAutomationCatalog({ ...metadata, agyRequiresBypass: true }).find(a => a.agent === 'agy')!;
+        expect(stream.permissionModes.map(m => m.key)).toEqual(['bypassPermissions']);
+        expect(stream.defaultPermissionMode).toBe('default');
+        expect(buildAutomationCatalog({ ...metadata, agyRequiresBypass: false }).find(a => a.agent === 'agy')?.permissionModes.map(m => m.key))
+            .toEqual(['default', 'bypassPermissions']);
+    });
     it('uses current Agy discovery metadata and updates when that metadata changes', () => {
         expect(buildAutomationCatalog(metadata).find(a => a.agent === 'agy')?.models.map(m => m.key))
             .toEqual(['default', 'Gemini Future (High)']);

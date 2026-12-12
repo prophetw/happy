@@ -410,6 +410,8 @@ describe('ApiMachineClient keepalive availability republish', () => {
         expect(mockDiscoverAgyModels).toHaveBeenCalledWith({ fallback: 'none' });
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Gemini Future (High)']);
         expect(machine.metadata.agyModels?.currentCode).toBe('Gemini Future (High)');
+        expect(await client.getAutomationMetadata()).toMatchObject({ agyRequiresBypass: true });
+        expect(machine.metadata).not.toHaveProperty('agyRequiresBypass');
         mockDiscoverAgyModels.mockResolvedValue([{ code: 'Fresh model', value: 'Fresh model' }]);
         await vi.advanceTimersByTimeAsync(300_000);
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Fresh model']);

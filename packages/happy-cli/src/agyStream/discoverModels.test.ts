@@ -11,6 +11,10 @@ import { AGY_MODELS } from './constants';
 
 describe('discoverModels', () => {
   describe('parseAgyModelsOutput', () => {
+    it('rejects CLI login errors instead of treating them as model names', () => {
+      expect(parseAgyModelsOutput('Error: Please sign in to view available models')).toEqual([]);
+    });
+
     it('parses tab-separated agy models output', () => {
       const sample = `Fetching available models...
 gemini-3.8-flash-high\tGemini 3.8 Flash (High)

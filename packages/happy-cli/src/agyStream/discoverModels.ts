@@ -43,6 +43,8 @@ export function parseAgyModelsOutput(output: string): DiscoveredModel[] {
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
+    // Some CLI versions print a login failure instead of a model directory.
+    if (/^error:/i.test(line)) return [];
 
     // Skip spinner / loading / header / help lines
     if (

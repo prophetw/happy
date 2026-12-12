@@ -52,6 +52,26 @@ describe('machine-sourced dynamic model policy', () => {
         expect(() => resolveTaskOptions({ model: 'gpt-6.1-sol' }, dynamic, grant, 'codex', catalog)).toThrow(OptionsDenied);
         expect(resolveTaskOptions({ model: 'gpt-6-sol' }, dynamic, grant, 'codex', catalog).model).toBe('gpt-6-sol');
     });
+    it('withdraws stream-only AGY without joint permission and never silently promotes default', () => {
+        const live = { ...catalog[1], agent: 'agy', permissionModes: ['bypassPermissions'] };
+        const source = { version: 1 as const, defaultAgent: 'agy', agents: [live] };
+        const agent = { agent: 'agy' as const, modelSource: 'machine' as const, models: [], permissionModes: ['bypassPermissions'] };
+        const worker = { version: 1 as const, agents: [agent] };
+        const auto = { version: 1 as const, agentSource: 'machine' as const, agents: [] };
+        const narrow = { agents: [{ ...agent, permissionModes: [] }] };
+        for (const [local, grant] of [[auto, undefined], [worker, narrow], [undefined, undefined]] as const) {
+            expect(dispatchOptionCatalog(source, local, grant, undefined).agents).toEqual([]);
+            expect(() => resolveTaskOptions({}, local, grant, 'agy', [live])).toThrow(OptionsDenied);
+            expect(() => resolveTaskOptions({ permissionMode: 'bypassPermissions' }, local, grant, 'agy', [live])).toThrow(OptionsDenied);
+        }
+        expect(() => resolveTaskOptions({}, worker, undefined, 'agy', [live])).toThrow(OptionsDenied);
+        expect(resolveTaskOptions({ permissionMode: 'bypassPermissions' }, worker, undefined, 'agy', [live]).permissionMode).toBe('bypassPermissions');
+        const saved = { version: 1 as const, agents: [{ agent: 'agy', hiddenModels: [], hiddenEfforts: {}, defaultPermissionMode: 'bypassPermissions' }] };
+        expect(resolveTaskOptions({}, worker, undefined, 'agy', [live], saved).permissionMode).toBe('bypassPermissions');
+        expect(dispatchOptionCatalog(source, worker, undefined, saved).agents[0].permissionModes).toEqual(['bypassPermissions']);
+        expect(dispatchOptionCatalog(source, worker, undefined, { version: 1,
+            agents: [{ ...saved.agents[0], hiddenPermissionModes: ['bypassPermissions'] }] }).agents).toEqual([]);
+    });
     it('supports live Agy names and agents while keeping permission overrides denied', () => {
         const model = 'Gemini 3.8 Flash (High)';
         const live = { ...catalog[1], agent: 'agy', models: ['default', model], defaultModel: 'default', defaultEffort: '' };

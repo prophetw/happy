@@ -161,7 +161,8 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
         defaultAgent: string; agents: OptionCatalogEntry[]; codebuddy?: CodeBuddyOptionsDetails;
     } {
     if (!workerPolicy) {
-        return { defaultAgent: catalog.defaultAgent, agents: catalog.agents.filter(a => a.agent === catalog.defaultAgent)
+        return { defaultAgent: catalog.defaultAgent, agents: catalog.agents.filter(a => a.agent === catalog.defaultAgent
+            && (a.agent !== 'agy' || a.permissionModes.includes(a.defaultPermissionMode)))
             .map(a => ({ agent: a.agent, models: [], permissionModes: [], efforts: [],
                 defaultModel: a.defaultModel, defaultPermissionMode: a.defaultPermissionMode, defaultEffort: a.defaultEffort })) };
     }
@@ -180,6 +181,7 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
         const models = narrow(entry.models, workerAgent.modelSource === 'machine' ? entry.models : workerAgent.models,
             grantAgent?.modelSource === 'machine' ? undefined : grantAgent?.models, entry.defaultModel);
         const permissionModes = narrow(entry.permissionModes, workerAgent.permissionModes, grantAgent?.permissionModes, entry.defaultPermissionMode);
+        if (entry.agent === 'agy' && !permissionModes.length) continue;
         agents.push({ agent: entry.agent, models, permissionModes,
             efforts: entry.efforts,
             defaultModel: entry.defaultModel, defaultPermissionMode: entry.defaultPermissionMode, defaultEffort: entry.defaultEffort });
@@ -335,7 +337,7 @@ export function filterCatalogForDispatchPolicy(view: DispatchCatalogView, policy
         // rule. A hidden system default without a visible mode at or below its
         // safety rank still leaves no safe automatic permission; the executor is
         // not dispatchable until the owner re-opens one. Never auto-promote.
-        if (permissionMode === undefined) return [];
+        if (permissionMode === undefined || (entry.agent === 'agy' && !permissionModes.length)) return [];
         const models = exposableDispatchModels(policy, entry, currentModel);
         const efforts = entry.efforts.filter(effort => models.some(model => exposedDispatchEfforts(policy, capabilities, model)?.includes(effort)));
         const model = ambientDispatchModel(policy, entry, currentModel)!;
@@ -383,7 +385,8 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         const c = entry(agent);
         const model = ambientDispatchModel(dispatchPolicy, c, undefined, () => false);
         const permissionMode = ambientDispatchPermissionMode(dispatchPolicy, c);
-        if (model === undefined || permissionMode === undefined) throw new OptionsDenied();
+        if (model === undefined || permissionMode === undefined
+            || (agent === 'agy' && !c.permissionModes.includes(permissionMode))) throw new OptionsDenied();
         return { agent: c.agent, model, permissionMode, effort: ambientDispatchEffort(dispatchPolicy, c, model) };
     };
     const agent = requested.agent ?? dispatchDefaultAgent(dispatchPolicy, defaultAgent, catalog);
@@ -418,6 +421,9 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     const resolved: ResolvedTaskOptions = { agent, model,
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
+    // A stream-only AGY has no implicit approval mode. Only a permitted explicit
+    // choice or an owner-selected default can use its advertised mode.
+    if (agent === 'agy' && !c.permissionModes.includes(resolved.permissionMode)) throw new OptionsDenied();
     const check = (value: string, requestedValue: string | undefined, workerList: string[], grantList: string[] | undefined, catalogList: string[]) => {
         if (requestedValue === undefined) return; // Ambient default, see doc comment.
         if (!workerList.includes(value)) throw new OptionsDenied();

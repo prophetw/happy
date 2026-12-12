@@ -68,7 +68,7 @@ const CODEX_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh', CODEX_AUTOMATI
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export function buildAutomationCatalog(
-    metadata: MachineMetadata | null | undefined,
+    metadata: (MachineMetadata & { agyRequiresBypass?: boolean }) | null | undefined,
     codexDefaultModel?: string,
     providerOverrides?: ProviderCatalogOverrides,
 ): AutomationAgentCatalog[] {
@@ -121,7 +121,9 @@ export function buildAutomationCatalog(
         models: [{ key: 'default', name: metadata.agyModels.currentCode ?? 'Default model' },
             ...metadata.agyModels.options.filter(m => m.code !== 'default')
                 .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }))],
-        permissionModes: [{ key: 'default', name: 'Default' }, { key: 'bypassPermissions', name: 'Yolo' }],
+        // Stream JSON cannot enforce approvals. Never promote its ambient mode to bypass.
+        permissionModes: [...(metadata.agyRequiresBypass ? [] : [{ key: 'default', name: 'Default' }]),
+            { key: 'bypassPermissions', name: 'Yolo' }],
         efforts: [...new Set([...AGY_EFFORTS, ...Object.values(modelEfforts).flat()])], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
         });
     }
