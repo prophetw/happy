@@ -176,7 +176,7 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
 const resultEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: resultSchema }),
     z.object({ ok: z.literal(false), error: z.string().min(1).max(1000) })]);
 
-async function dotsCommandRequest(send: () => Promise<unknown>) {
+export async function dotsCommandRequest(send: () => Promise<unknown>) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         return await Promise.race([send(),

@@ -29,6 +29,7 @@ import { localMainStatus } from './workspaceLocalMainText';
 import { DotWorkspaceCloseout } from './DotWorkspaceCloseout';
 import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
+import { DotTodoPanel } from './DotTodoPanel';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 import { DotMemoryToolHint } from './DotMemoryToolHint';
@@ -37,9 +38,9 @@ import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/too
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 
 type DotMetadata = Extract<TestloopDotsMetadata, { kind: 'dot' }>;
-type SideTab = 'work' | 'memory' | 'activity' | 'about';
+type SideTab = 'work' | 'todo' | 'memory' | 'activity' | 'about';
 type Tab = 'chat' | SideTab;
-const tabLabels = { chat: '对话', work: '工作', memory: '记忆', activity: '活动', about: '本 Dot' };
+const tabLabels = { chat: '对话', work: '工作', todo: '待办', memory: '记忆', activity: '活动', about: '本 Dot' };
 const finishedWork = new Set(['completed', 'succeeded', 'failed', 'canceled', 'cancelled', 'unscheduled']);
 const workNeedingAttention = new Set(['blocked', 'paused', 'awaiting_user', 'awaiting_approval']);
 const workInProgress = new Set(['preparing', 'creating', 'running', 'executing', 'reviewing', 'repairing', 'canceling']);
@@ -394,7 +395,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = compactPanel ? ['work', 'memory', 'activity', 'about'] : ['work', 'memory', 'about'];
+    const sideTabs: SideTab[] = compactPanel ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -418,6 +419,35 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             }} />
     </>;
     const workSelected = panelTab === 'work';
+    const todoSelected = panelTab === 'todo';
+    const encryption = sync.encryption;
+    const todoScope = React.useMemo(() => encryption ? {
+        serverUrl: server, sessionId: metadata.workspaceSessionId, workspaceId: metadata.workspaceId,
+        dotId: metadata.dotId, dotSessionId: session.id, encryption,
+    } : null, [encryption, server, metadata.workspaceSessionId, metadata.workspaceId, metadata.dotId, session.id]);
+    const todoPanel = own && !retired && isAuthenticated && credentials?.token && todoScope
+        ? active && (!wide || expanded) && <DotTodoPanel
+            key={JSON.stringify([server, todoScope.encryption.anonID, metadata.workspaceSessionId, metadata.dotId, session.id])}
+            scope={todoScope}
+            openSource={id => {
+                if (id === session.id) {
+                    if (wide) setExpanded(false);
+                    else setTab('chat');
+                    return;
+                }
+                const operation = navigation.begin();
+                if (!operation) return;
+                void operation.afterReady(() => sync.ensureSessionReady(id), () => {
+                    if (!storage.getState().sessions[id]) throw new Error('todo_source_unavailable');
+                    navigate(id);
+                }).catch(() => { if (operation.isCurrent()) setNotice('当前账号或服务器无法打开这条待办的来源会话。'); });
+            }}
+            continueTodo={item => {
+                toConversation('请先读取本 Dot 的待办 ' + item.id + '，查找原会话或工作项的上下文，再继续做这条。');
+                if (wide) setExpanded(false);
+            }} />
+        : <Text accessibilityLiveRegion="polite" style={muted}>{data.error || retired
+            ? '暂时无法读取此 Dot 的待办。' : data.ready ? '当前会话无法查看此 Dot 的待办。' : '正在读取待办…'}</Text>;
     const aboutSelected = panelTab === 'about';
     const canEditDotInAbout = active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor
         && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
@@ -712,8 +742,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
         <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
-            : compactPanel || aboutSelected ? panelTab : 'panel'} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
-            {!aboutSelected && <>
+            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={todoSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            {!aboutSelected && !todoSelected && <>
                 {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
                 {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
@@ -721,7 +751,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
                 {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
             </>}
-            {aboutSelected ? aboutPanel : compactPanel && panelTab === 'activity' ? <>
+            {aboutSelected ? aboutPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
             </> : !workSelected ? (!compactPanel || own ? observationPanel('memory') : !workError && <Text style={muted}>正在读取此 Dot 的记忆…</Text>) : workView ? workHome : compactPanel || page ? <>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
