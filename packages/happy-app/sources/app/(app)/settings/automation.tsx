@@ -5,7 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { CameraView } from 'expo-camera';
 import { useAuth } from '@/auth/AuthContext';
-import { automationApprovalApi, automationConnectionQR, consentProjects, parseAutomationQR, type AutomationConsent } from '@/auth/automationApproval';
+import { automationApprovalApi, automationConnectionQR, consentProjects, parseAutomationQR, type AutomationConsent, type WorkerRegistrationItem } from '@/auth/automationApproval';
 import { getServerUrl } from '@/sync/serverConfig';
 import { ItemList } from '@/components/ItemList';
 import { ItemGroup } from '@/components/ItemGroup';
@@ -24,7 +24,7 @@ const methodLabels: Record<string, string> = {
     'sessions.logs': '读取增量日志', 'sessions.result': '读取任务结果', 'sessions.cancel': '请求停止任务',
     'options.list': '发现可选启动项',
 };
-const stateLabels: Record<string, string> = { pending: '待你确认', approved: '已授权', expired: '已过期', revoked: '已撤销' };
+const stateLabels: Record<string, string> = { pending: '待你确认', approved: '已授权', expired: '已过期', revoked: '已撤销', rejected: '已拒绝' };
 const errorLabels: Record<string, string> = {
     OWNER_AUTH_REQUIRED: '请先登录 Happy，再审查这项助手连接。',
     PROJECT_SCOPE_APPROVAL_UPGRADE_REQUIRED: '请刷新并使用支持多项目范围的新版批准页面，完整核对所有项目。',
@@ -72,7 +72,7 @@ export default function AutomationConnections() {
     const auth = useAuth(), params = useLocalSearchParams<{ connection?: string }>(), router = useRouter();
     const { theme } = useUnistyles();
     const [id, setID] = React.useState(params.connection ?? ''), [consent, setConsent] = React.useState<AutomationConsent | null>(null);
-    const [connections, setConnections] = React.useState<AutomationConsent[]>([]), [busy, setBusy] = React.useState(false), [error, setError] = React.useState('');
+    const [connections, setConnections] = React.useState<AutomationConsent[]>([]), [workerRegs, setWorkerRegs] = React.useState<WorkerRegistrationItem[]>([]), [busy, setBusy] = React.useState(false), [error, setError] = React.useState('');
     const [unknownMutation, setUnknownMutation] = React.useState(false), [deletionUnknown, setDeletionUnknown] = React.useState(false);
     const [listError, setListError] = React.useState(''), [details, setDetails] = React.useState(false), [showQR, setShowQR] = React.useState(false), [now, setNow] = React.useState(Date.now);
     const operation = React.useRef(0), listOperation = React.useRef(0);
@@ -83,7 +83,7 @@ export default function AutomationConnections() {
         return `Bearer ${auth.credentials.token}`;
     }), [auth.credentials?.token]);
     React.useLayoutEffect(() => {
-        setConsent(null); setConnections([]); setDetails(false); setShowQR(false); setUnknownMutation(false); setDeletionUnknown(false); setBusy(false);
+        setConsent(null); setConnections([]); setWorkerRegs([]); setDetails(false); setShowQR(false); setUnknownMutation(false); setDeletionUnknown(false); setBusy(false);
         return () => { operation.current++; listOperation.current++; };
     }, [api]);
     const load = React.useCallback(async (connectionID: string) => {
@@ -99,12 +99,32 @@ export default function AutomationConnections() {
     const refresh = React.useCallback(async () => {
         const version = ++listOperation.current;
         setListError('');
-        if (!signedIn) { setConnections([]); return; }
+        if (!signedIn) { setConnections([]); setWorkerRegs([]); return; }
         try {
-            await api.compatibility(); if (version !== listOperation.current) return;
+            const compat = await api.compatibility(); if (version !== listOperation.current) return;
             const next = await api.list(); if (version === listOperation.current) setConnections(next);
+            if (compat.workerRegistrations === 1) {
+                const regs = await api.listWorkerRegistrations();
+                if (version === listOperation.current) setWorkerRegs(regs);
+            } else if (version === listOperation.current) {
+                setWorkerRegs([]);
+            }
         } catch (e) { if (version === listOperation.current) setListError(friendlyError(e)); }
     }, [api, signedIn]);
+    const mutateWorkerReg = async (item: WorkerRegistrationItem, action: 'approve' | 'reject' | 'revoke') => {
+        if (busy) return;
+        setBusy(true); setError('');
+        try {
+            if (action === 'approve') await api.approveWorkerRegistration(item);
+            else if (action === 'reject') await api.rejectWorkerRegistration(item.id);
+            else await api.revokeWorkerRegistration(item.id);
+            await refresh();
+        } catch (e) {
+            setError(friendlyError(e));
+        } finally {
+            setBusy(false);
+        }
+    };
     React.useEffect(() => { void refresh(); if (params.connection) void load(params.connection); }, [refresh, load, params.connection]);
     React.useEffect(() => {
         if (!consent || !['pending', 'approved'].includes(consent.state)) return;
@@ -322,6 +342,33 @@ export default function AutomationConnections() {
                     </>}
                 </View>
             </ItemGroup>
+            {signedIn && workerRegs.length > 0 && <ItemGroup title="执行机（Worker）登记审批">
+                {workerRegs.map(item => {
+                    const effectiveState = item.state === 'pending' && item.pendingUntil <= now ? 'expired' : item.state;
+                    return <View key={item.id} style={styles.card}>
+                        <View style={styles.identityRow}>
+                            <View style={styles.grow}>
+                                <Text style={styles.label}>执行机登记申请</Text>
+                                <Text selectable style={styles.assistant}>{item.registration.name}</Text>
+                            </View>
+                            <View style={[styles.badge, effectiveState === 'approved' && styles.approvedBadge]}>
+                                <Text style={styles.badgeText}>{stateLabels[effectiveState] ?? effectiveState}</Text>
+                            </View>
+                        </View>
+                        <View style={styles.scope}>
+                            <Detail label="Worker ID" value={item.registration.id} />
+                            <Detail label="机器 ID" value={item.registration.machineID} />
+                            <Detail label="Ed25519 公钥指纹" value={item.workerFingerprint} />
+                            {item.registration.projects.map((p, idx) => <Detail key={p.id} label={`授权目录 ${idx + 1} (${p.id})`} value={p.directory} />)}
+                        </View>
+                        {effectiveState === 'pending' && <>
+                            <Action primary label="批准该执行机登记" disabled={busy} onPress={() => void mutateWorkerReg(item, 'approve')} />
+                            <Action destructive label="拒绝执行机登记" disabled={busy} onPress={() => void mutateWorkerReg(item, 'reject')} />
+                        </>}
+                        {effectiveState === 'approved' && <Action destructive label="撤销该执行机" disabled={busy} onPress={() => void mutateWorkerReg(item, 'revoke')} />}
+                    </View>;
+                })}
+            </ItemGroup>}
             <ItemGroup title="打开其他连接">
                 <View style={styles.card}>
                     <TextInput accessibilityLabel="助手连接 ID" placeholder="粘贴助手提供的连接 ID" placeholderTextColor={theme.colors.input.placeholder} value={id} onChangeText={setID} autoCapitalize="none" autoCorrect={false} editable={!busy} style={styles.input} />

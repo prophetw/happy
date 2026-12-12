@@ -1,0 +1,281 @@
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createGateway } from './gateway';
+import { signedHeaders } from './auth';
+import { signWorkerRegistrationProof } from './workerRegistrations';
+import { ApiError, type WorkerRegistration } from './schema';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+    while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function keypair() {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    return {
+        publicKey: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        privateKey,
+    };
+}
+
+function makeWorker(id: string, machineID: string, userID: string, publicKey: string, directory = '/mnt/d/win-test'): WorkerRegistration {
+    return {
+        id,
+        userID,
+        name: `Worker ${id}`,
+        publicKey,
+        machineID,
+        projects: [{ id: 'proj-1', directory, sessionIDs: [] }],
+        methods: ['machines.list', 'sessions.list', 'options.list', 'tasks.create', 'requests.get', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'sessions.cancel'],
+        protocol: 1,
+        launchOptions: { version: 1, agents: [{ agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'yolo'] }] },
+        machineConcurrency: 1,
+    };
+}
+
+function setupGateway(dir: string, staticWorkers: WorkerRegistration[] = [], clock = { now: 1_750_000_000_000 }) {
+    return createGateway({
+        directory: dir,
+        origin: 'https://control.example.test',
+        clients: [],
+        workers: staticWorkers,
+        serviceTokens: {
+            clients: [{ id: 'svc-1', userID: 'owner-1', name: 'Test Dispatcher', generation: '1' }],
+        },
+        now: () => clock.now,
+        verifyOwner: async auth => {
+            if (auth === 'Bearer owner-token-1') return 'owner-1';
+            if (auth === 'Bearer owner-token-2') return 'owner-2';
+            throw new ApiError('OWNER_AUTH_REQUIRED', 401);
+        },
+        audit: () => {},
+    });
+}
+
+describe('dynamic worker registrations', () => {
+    it('keeps static host.json workers working while approving a dynamic worker live without restart', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'happy-worker-reg-'));
+        tempDirs.push(dir);
+        const clock = { now: 1_750_000_000_000 };
+        const staticKey = keypair();
+        const dynKey = keypair();
+        const staticWorker = makeWorker('worker-static', 'machine-static', 'owner-1', staticKey.publicKey, '/home/dev/static');
+        const dynWorker = makeWorker('worker-win-1', 'machine-win-1', 'owner-1', dynKey.publicKey, '/mnt/d/win-project');
+
+        const gw = setupGateway(dir, [staticWorker], clock);
+        try {
+            const ownerHeaders = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+
+            // Compatibility advertises workerRegistrations: 1
+            const compat = await gw.app.inject({ method: 'GET', url: '/happy-control/v1/compatibility' });
+            expect(compat.statusCode).toBe(200);
+            expect(compat.json().data.workerRegistrations).toBe(1);
+
+            // Static worker can poll immediately
+            const staticPollBody = { protocol: 1, projectScopes: 1 };
+            const staticPoll = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: staticPollBody,
+                headers: signedHeaders({ id: staticWorker.id, privateKey: staticKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', staticPollBody, '', clock.now),
+            });
+            expect(staticPoll.statusCode).toBe(200);
+
+            // Unregistered dynamic worker is rejected on /worker/poll
+            const beforePollBody = { protocol: 1, projectScopes: 1 };
+            const beforePoll = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: beforePollBody,
+                headers: signedHeaders({ id: dynWorker.id, privateKey: dynKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', beforePollBody, '', clock.now),
+            });
+            expect(beforePoll.statusCode).toBe(401);
+
+            // Submit signed enrollment
+            const proof = signWorkerRegistrationProof('owner-1', dynWorker, dynKey.privateKey, clock.now);
+            const createRes = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: dynWorker, proof },
+            });
+            expect(createRes.statusCode).toBe(200);
+            const enrollment = createRes.json().data;
+            expect(enrollment.state).toBe('pending');
+
+            // Still rejected while pending (approval required)
+            const pendingPoll = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: beforePollBody,
+                headers: signedHeaders({ id: dynWorker.id, privateKey: dynKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', beforePollBody, '', clock.now + 1),
+            });
+            expect(pendingPoll.statusCode).toBe(401);
+
+            // Duplicate pending registration is rejected
+            const dupProof = signWorkerRegistrationProof('owner-1', dynWorker, dynKey.privateKey, clock.now + 2);
+            const dupPending = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: dynWorker, proof: dupProof },
+            });
+            expect(dupPending.statusCode).toBe(409);
+            expect(dupPending.json().error.code).toBe('WORKER_REGISTRATION_CONFLICT');
+
+            // Wrong owner cannot see or approve
+            const otherOwnerApprove = await gw.app.inject({
+                method: 'POST', url: `/happy-control/v1/workers/registrations/${enrollment.id}/approve`,
+                headers: { authorization: 'Bearer owner-token-2', origin: 'https://control.example.test' },
+                payload: { digest: enrollment.digest, challenge: enrollment.challenge },
+            });
+            expect(otherOwnerApprove.statusCode).toBe(404);
+
+            // Wrong digest/challenge is rejected
+            const badApprove = await gw.app.inject({
+                method: 'POST', url: `/happy-control/v1/workers/registrations/${enrollment.id}/approve`,
+                headers: ownerHeaders,
+                payload: { digest: enrollment.digest, challenge: 'wrong-challenge' },
+            });
+            expect(badApprove.statusCode).toBe(409);
+            expect(badApprove.json().error.code).toBe('APPROVAL_BINDING_MISMATCH');
+
+            // Owner approves -> dynamic worker goes live immediately WITHOUT restart
+            const approveRes = await gw.app.inject({
+                method: 'POST', url: `/happy-control/v1/workers/registrations/${enrollment.id}/approve`,
+                headers: ownerHeaders,
+                payload: { digest: enrollment.digest, challenge: enrollment.challenge },
+            });
+            expect(approveRes.statusCode).toBe(200);
+            expect(approveRes.json().data.state).toBe('approved');
+
+            // Approved worker polls immediately and shows online in service-connections/options
+            const livePoll = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: beforePollBody,
+                headers: signedHeaders({ id: dynWorker.id, privateKey: dynKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', beforePollBody, '', clock.now + 10),
+            });
+            expect(livePoll.statusCode).toBe(200);
+
+            const opts = await gw.app.inject({
+                method: 'GET', url: '/happy-control/v1/service-connections/options',
+                headers: ownerHeaders,
+            });
+            expect(opts.statusCode).toBe(200);
+            const workers = opts.json().data.workers;
+            expect(workers.find((w: any) => w.id === 'worker-static')?.online).toBe(true);
+            expect(workers.find((w: any) => w.id === 'worker-win-1')?.online).toBe(true);
+
+            // Duplicate against already-approved worker is rejected
+            const dupAfterProof = signWorkerRegistrationProof('owner-1', dynWorker, dynKey.privateKey, clock.now + 20);
+            const dupAfter = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: dynWorker, proof: dupAfterProof },
+            });
+            expect(dupAfter.statusCode).toBe(409);
+            expect(dupAfter.json().error.code).toBe('WORKER_ALREADY_REGISTERED');
+        } finally {
+            await gw.app.close();
+        }
+
+        // Restart gateway on the same state directory -> approved dynamic worker persists
+        const gw2 = setupGateway(dir, [staticWorker], clock);
+        try {
+            const ownerHeaders = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+            const pollBody = { protocol: 1, projectScopes: 1 };
+            const afterRestartPoll = await gw2.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: pollBody,
+                headers: signedHeaders({ id: dynWorker.id, privateKey: dynKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', pollBody, '', clock.now + 50),
+            });
+            expect(afterRestartPoll.statusCode).toBe(200);
+
+            // Revoke dynamic worker -> immediately blocked on poll
+            const listRes = await gw2.app.inject({ method: 'GET', url: '/happy-control/v1/workers/registrations', headers: ownerHeaders });
+            const approvedId = listRes.json().data[0].id;
+            const revokeRes = await gw2.app.inject({ method: 'DELETE', url: `/happy-control/v1/workers/registrations/${approvedId}`, headers: ownerHeaders });
+            expect(revokeRes.statusCode).toBe(200);
+            expect(revokeRes.json().data.state).toBe('revoked');
+
+            const revokedPoll = await gw2.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: pollBody,
+                headers: signedHeaders({ id: dynWorker.id, privateKey: dynKey.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', pollBody, '', clock.now + 60),
+            });
+            expect(revokedPoll.statusCode).toBe(401);
+        } finally {
+            await gw2.app.close();
+        }
+    });
+
+    it('rejects unauthorized requests, forged proofs, proof replay, duplicate static IDs, and rejected enrollments', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'happy-worker-reg-sec-'));
+        tempDirs.push(dir);
+        const clock = { now: 1_750_000_000_000 };
+        const staticKey = keypair();
+        const goodKey = keypair();
+        const wrongKey = keypair();
+        const staticWorker = makeWorker('worker-static', 'machine-static', 'owner-1', staticKey.publicKey);
+        const gw = setupGateway(dir, [staticWorker], clock);
+
+        try {
+            const ownerHeaders = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+            const candidate = makeWorker('worker-win-2', 'machine-win-2', 'owner-1', goodKey.publicKey);
+
+            // Unauthenticated request rejected
+            const unauth = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: { origin: 'https://control.example.test' },
+                payload: { registration: candidate, proof: signWorkerRegistrationProof('owner-1', candidate, goodKey.privateKey, clock.now) },
+            });
+            expect(unauth.statusCode).toBe(401);
+
+            // Forged proof signed with wrong private key rejected
+            const forged = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: candidate, proof: signWorkerRegistrationProof('owner-1', candidate, wrongKey.privateKey, clock.now) },
+            });
+            expect(forged.statusCode).toBe(401);
+            expect(forged.json().error.code).toBe('INVALID_PROOF');
+
+            // Duplicate against static worker ID rejected
+            const dupStatic = makeWorker('worker-static', 'machine-other', 'owner-1', goodKey.publicKey);
+            const dupStaticRes = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: dupStatic, proof: signWorkerRegistrationProof('owner-1', dupStatic, goodKey.privateKey, clock.now) },
+            });
+            expect(dupStaticRes.statusCode).toBe(409);
+            expect(dupStaticRes.json().error.code).toBe('WORKER_ALREADY_REGISTERED');
+
+            // Valid submission, replay of same proof rejected, then Owner rejects -> cannot approve afterwards
+            const validProof = signWorkerRegistrationProof('owner-1', candidate, goodKey.privateKey, clock.now);
+            const submitted = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: candidate, proof: validProof },
+            });
+            expect(submitted.statusCode).toBe(200);
+            const enrollment = submitted.json().data;
+
+            const replay = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/workers/registrations',
+                headers: ownerHeaders,
+                payload: { registration: candidate, proof: validProof },
+            });
+            expect(replay.statusCode).toBe(409);
+            expect(replay.json().error.code).toBe('PROOF_REPLAY');
+
+            const rejected = await gw.app.inject({
+                method: 'POST', url: `/happy-control/v1/workers/registrations/${enrollment.id}/reject`,
+                headers: ownerHeaders,
+            });
+            expect(rejected.statusCode).toBe(200);
+            expect(rejected.json().data.state).toBe('rejected');
+
+            const approveAfterReject = await gw.app.inject({
+                method: 'POST', url: `/happy-control/v1/workers/registrations/${enrollment.id}/approve`,
+                headers: ownerHeaders,
+                payload: { digest: enrollment.digest, challenge: enrollment.challenge },
+            });
+            expect(approveAfterReject.statusCode).toBe(409);
+            expect(approveAfterReject.json().error.code).toBe('APPROVAL_REPLAY');
+        } finally {
+            await gw.app.close();
+        }
+    });
+});

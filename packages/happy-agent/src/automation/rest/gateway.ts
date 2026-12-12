@@ -7,6 +7,7 @@ import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, withoutCredential, type GrantScopeEdit } from './grants';
 import { DotProjects, bindDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
+import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
 import { openapi } from './openapi';
@@ -64,11 +65,17 @@ export function createGateway(options: GatewayOptions) {
     const clientIDs = [...options.clients, ...(serviceConfig?.clients ?? [])].map(c => c.id);
     if (new Set(clientIDs).size !== clientIDs.length || new Set(options.workers.map(w => w.id)).size !== options.workers.length) throw new ApiError('DUPLICATE_REGISTRATION');
     const now = options.now ?? Date.now, offerRetryMs = Math.max(0, options.offerRetryMs ?? 2000), offerRecoveryMs = 120000;
-    const store = new MetadataStore(`${options.directory}/state`, undefined, true, { 'intent:': `${options.directory}/intents`, 'dot-': `${options.directory}/dot-projects` }), proofs = new MetadataStore(`${options.directory}/proofs`);
+    const store = new MetadataStore(`${options.directory}/state`, undefined, true, { 'intent:': `${options.directory}/intents`, 'dot-': `${options.directory}/dot-projects`, 'worker-reg:': `${options.directory}/worker-registrations` }), proofs = new MetadataStore(`${options.directory}/proofs`);
     const unlock = lockGateway(options.directory);
-    const grants = new Grants(store, options.workers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
+    const activeWorkers: WorkerRegistration[] = [...options.workers];
+    let workerRegistry: WorkerRegistry;
+    try {
+        store.migrateKeyDirectories();
+        workerRegistry = new WorkerRegistry(store, proofs, options.workers, activeWorkers, now);
+    } catch (error) { unlock(); throw error; }
+    const grants = new Grants(store, activeWorkers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
     const serviceTokens = serviceConfig ? new ServiceTokens(store, grants, serviceConfig.clients, now) : undefined;
-    try { store.migrateKeyDirectories(); serviceTokens?.validateStore(); grants.reconcileRegistrations(); } catch (error) { unlock(); throw error; }
+    try { serviceTokens?.validateStore(); grants.reconcileRegistrations(); } catch (error) { unlock(); throw error; }
     const app = Fastify({ logger: false, bodyLimit: 256 * 1024, requestTimeout: 10000 });
     const jobs = new Map<string, PendingJob>(), lastSeen = new Map<string, number>(), projectScopeWorkers = new Set<string>(), directoryScopeWorkers = new Set<string>();
     function workerOnline(id: string) {
@@ -121,7 +128,7 @@ export function createGateway(options: GatewayOptions) {
     const ok = (data: unknown) => ({ version: 1, ok: true, data });
     const proof = (req: FastifyRequest, kind: 'client' | 'worker') => {
         const auth = verifyProof(req.headers.authorization, kind, req.method, req.raw.url!, req.body,
-            kind === 'client' ? options.clients : options.workers, proofs, now());
+            kind === 'client' ? options.clients : activeWorkers, proofs, now());
         if (kind === 'worker' && auth.grantID) throw new ApiError('INVALID_PROOF', 401);
         principals.set(req, `${kind}:${auth.registration.id}`);
         limit(`${kind}:${auth.registration.id}`, kind === 'worker' ? 1200 : 240); return auth;
@@ -326,7 +333,7 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id/consent`, async req => {
         const c = grants.owner(identifier.parse(req.params.id), await owner(req));
-        const worker = options.workers.find(w => w.id === c.workerID && w.userID === c.userID);
+        const worker = activeWorkers.find(w => w.id === c.workerID && w.userID === c.userID);
         return ok({ ...grants.view(c), challenge: c.challenge,
             ...(c.credentialMode === 'service-token-v1' && worker?.launchOptions?.allowCodeBuddyApproval
                 && worker.launchOptions.agents.some(a => a.agent === 'codebuddy') && (!c.options || c.options.agents.some(a => a.agent === 'codebuddy'))
@@ -395,7 +402,7 @@ export function createGateway(options: GatewayOptions) {
         if (!serviceConfig) throw new ApiError('SERVICE_TOKENS_DISABLED', 404);
         return ok({ protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, projectScopes: 1, maxProjects: MAX_SCOPE_PROJECTS, directoryScopes: 1,
             clients: serviceConfig.clients.filter(c => c.userID === userID).map(c => ({ id: c.id, name: c.name, fingerprint: serviceClientFingerprint(c) })),
-            workers: options.workers.filter(w => w.userID === userID).map(w => {
+            workers: activeWorkers.filter(w => w.userID === userID).map(w => {
                 const online = workerOnline(w.id);
                 return { id: w.id, name: w.name, machineID: w.machineID, methods: w.methods, projects: w.projects, online,
                     directorySelection: w.directorySelection, directoryScopes: online && directoryScopeWorkers.has(w.id) ? 1 : undefined,
@@ -403,7 +410,7 @@ export function createGateway(options: GatewayOptions) {
             }) });
     });
     function directoryWorker(id: string, userID: string) {
-        const worker = options.workers.find(w => w.id === id && w.userID === userID);
+        const worker = activeWorkers.find(w => w.id === id && w.userID === userID);
         if (!worker?.directorySelection) throw new ApiError('SCOPE_DENIED', 403);
         if (!workerOnline(id)) throw new ApiError('WORKER_UNAVAILABLE', 503);
         if (!directoryScopeWorkers.has(id)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
@@ -481,12 +488,46 @@ export function createGateway(options: GatewayOptions) {
         limit(`service-issue:${userID}`, 10);
         return ok(serviceTokens.issue(identifier.parse(req.params.id), userID));
     });
+    app.post(`${base}/workers/registrations`, async req => {
+        const userID = await owner(req);
+        limit(`worker-reg:${userID}`, 20);
+        return ok(workerRegistry.create(userID, req.body));
+    });
+    app.get(`${base}/workers/registrations`, async req => {
+        const userID = await owner(req);
+        return ok(workerRegistry.list(userID));
+    });
+    app.get<{ Params: { id: string } }>(`${base}/workers/registrations/:id`, async req => {
+        const userID = await owner(req);
+        return ok(workerRegistry.get(req.params.id, userID));
+    });
+    app.post<{ Params: { id: string } }>(`${base}/workers/registrations/:id/approve`, async req => {
+        const userID = await owner(req);
+        return ok(workerRegistry.approve(req.params.id, userID, req.body));
+    });
+    app.post<{ Params: { id: string } }>(`${base}/workers/registrations/:id/reject`, async req => {
+        const userID = await owner(req);
+        return ok(workerRegistry.reject(req.params.id, userID));
+    });
+    app.delete<{ Params: { id: string } }>(`${base}/workers/registrations/:id`, async req => {
+        const userID = await owner(req);
+        const revoked = workerRegistry.revoke(req.params.id, userID);
+        const workerID = revoked.registration.id;
+        lastSeen.delete(workerID);
+        projectScopeWorkers.delete(workerID);
+        directoryScopeWorkers.delete(workerID);
+        for (const [jobID, job] of jobs) {
+            if (job.workerID === workerID) { clearTimeout(job.timer); jobs.delete(jobID); job.resolve(failure('WORKER_UNAVAILABLE')); }
+        }
+        grants.reconcileRegistrations();
+        return ok(revoked);
+    });
     app.get('/livez', async () => ok({ live: true }));
     app.get('/readyz', async (_req, reply) => {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });

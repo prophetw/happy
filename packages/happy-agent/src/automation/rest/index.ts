@@ -3,6 +3,8 @@ export { AutomationControl, createWorkspaceFailure, methods, redact, redactValue
 export { Journal } from '../journal';
 export { createGateway } from './gateway';
 export type { GatewayOptions } from './gateway';
+export { WorkerRegistry, signWorkerRegistrationProof, workerRegistrationProofMessage } from './workerRegistrations';
+export type { WorkerEnrollment, WorkerEnrollmentState } from './workerRegistrations';
 export { HTTPWorkerRunner, ScopedWorker } from './worker';
 export type { WorkerPresenceEvent } from './worker';
 export { ProofClient, ServiceTokenClient } from './client';

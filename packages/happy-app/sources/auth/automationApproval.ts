@@ -19,6 +19,27 @@ export interface ServiceConnectionOptions {
     protocol: 1; maxGrantMs: number; projectScopes?: 1; directoryScopes?: 1; maxProjects?: number; clients: { id: string; name: string; fingerprint: string }[];
     workers: { id: string; name: string; machineID: string; online?: boolean; projectScopes?: 1; directoryScopes?: 1; directorySelection?: { roots: string[] }; methods: string[]; projects: { id: string; directory: string; sessionIDs: string[] }[] }[];
 }
+export interface WorkerRegistrationItem {
+    id: string;
+    userID: string;
+    state: 'pending' | 'approved' | 'rejected' | 'expired' | 'revoked';
+    createdAt: number;
+    pendingUntil: number;
+    decidedAt?: number;
+    workerFingerprint: string;
+    challenge: string;
+    digest: string;
+    registration: {
+        id: string;
+        userID: string;
+        name: string;
+        publicKey: string;
+        machineID: string;
+        projects: { id: string; directory: string; sessionIDs: string[] }[];
+        methods: string[];
+        protocol: 1;
+    };
+}
 export type ServiceConnectionRequest = {
     clientID: string; workerID: string; machineID: string; methods: string[]; sessionIDs: string[];
     /** Owner-written display label; cosmetic only, never part of the granted scope. */
@@ -102,6 +123,19 @@ export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: (
             const value = await call(`${path(id)}/service-token`, 'POST');
             if (value.connectionID !== id || typeof value.token !== 'string' || !new RegExp(`^hsvc1\\.${id}\\.[A-Za-z0-9_-]{43}$`).test(value.token) || !Number.isSafeInteger(value.expiresAt)) throw new Error('SERVICE_TOKEN_DELIVERY_UNKNOWN');
             return value;
+        },
+        listWorkerRegistrations: () => call('/workers/registrations') as Promise<WorkerRegistrationItem[]>,
+        approveWorkerRegistration: (item: WorkerRegistrationItem) => {
+            automationConnectionQR(item.id);
+            return call(`/workers/registrations/${item.id}/approve`, 'POST', { digest: item.digest, challenge: item.challenge }) as Promise<WorkerRegistrationItem>;
+        },
+        rejectWorkerRegistration: (id: string) => {
+            automationConnectionQR(id);
+            return call(`/workers/registrations/${id}/reject`, 'POST') as Promise<WorkerRegistrationItem>;
+        },
+        revokeWorkerRegistration: (id: string) => {
+            automationConnectionQR(id);
+            return call(`/workers/registrations/${id}`, 'DELETE') as Promise<WorkerRegistrationItem>;
         },
     };
 }
