@@ -743,6 +743,7 @@ export class ScopedWorker {
             await check(true);
             return { version: 1, ok: true, data };
         }
+        const journal = new Journal(join(this.directory, hash(`${live.clientID}\n${live.id}`)));
         // An authorized durable queue receipt must remain readable even while the
         // native Agent is offline or its protocol is being repaired.
         if (!internal && job.command.version === 1 && job.command.method === 'requests.get'
@@ -772,6 +773,14 @@ export class ScopedWorker {
                 const { targeted: _, ...data } = cancellation;
                 await check(true);
                 return { version: 1, ok: true, data };
+            }
+            if (job.sendAttempt && live.methods.includes('sessions.send')) {
+                const requestID = job.command.requestID;
+                await check(true, true);
+                if (this.queue.closeSend(live.id, requestID, job.sendAttempt, journal)) {
+                    return { version: 1, ok: true, closedSend: job.sendAttempt,
+                        data: { requestID, sessionID: job.sendAttempt.sessionID, state: 'pending', safeToRetrySameRequestID: true } };
+                }
             }
         }
         const command = { ...job.command };
@@ -954,7 +963,6 @@ export class ScopedWorker {
                 } catch { throw new ApiError('OPTION_DENIED', 403); }
             }
         }
-        const journal = new Journal(join(this.directory, hash(`${live.clientID}\n${live.id}`)));
         const attempt = capabilities.operations.includes('withdraw-create') ? job.createAttempt : undefined;
         const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
@@ -1106,8 +1114,9 @@ export class ScopedWorker {
             const session = !w && !accepted ? await this.localSession(String(command.sessionID)) : undefined;
             const project = session ? projects.find(p=>p.directory===(session.metadata as any)?.path) : undefined;
             const binding = w ?? (project ? {repository:canonicalRepository(project.directory),root:project.directory,cwd:project.directory,execution:{mode:'legacy' as const,resources:[]}} : undefined);
+            if (job.sendAttempt && job.sendAttempt.id !== job.id) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             const task = this.queue.enqueue({ requestID: command.requestID, grantID: live.id, workerID: this.registration.id, sessionID: String(command.sessionID),
-                workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) });
+                workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) }, job.sendAttempt);
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
         let sessionCancelTarget: { sessionID: string; requestID: string } | undefined;
@@ -1180,6 +1189,7 @@ export class HTTPWorkerRunner {
     readonly worker: ScopedWorker;
     private projectScopes: boolean | undefined;
     private directoryScopes = false;
+    private sendFence = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
         private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup, admitWorkspace?: AdmitWorkspace) {
@@ -1199,9 +1209,11 @@ export class HTTPWorkerRunner {
             if (!compatibility.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
             this.projectScopes = compatibility.data?.projectScopes === 1;
             this.directoryScopes = compatibility.data?.directoryScopes === 1 && !!this.registration.directorySelection;
+            this.sendFence = compatibility.data?.sendFence === 1;
             this.compatibilityUntil = this.now() + 30000;
         }
-        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, busy, ...(this.projectScopes ? { projectScopes: 1 } : {}), ...(this.directoryScopes ? { directoryScopes: 1 } : {}) });
+        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, busy, ...(this.projectScopes ? { projectScopes: 1 } : {}),
+            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;
         if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);
@@ -1227,6 +1239,8 @@ export class HTTPWorkerRunner {
         const projected = projectResponse(result, job.command.method === 'projects.remote-ref');
         if (job.createAttempt && canonicalBody((result as {closedCreate?: unknown}).closedCreate) === canonicalBody(job.createAttempt))
             projected.closedCreate = job.createAttempt;
+        if (job.sendAttempt && canonicalBody((result as {closedSend?: unknown}).closedSend) === canonicalBody(job.sendAttempt))
+            projected.closedSend = job.sendAttempt;
         const ack = await this.client.request('POST', '/worker/result', { jobID: job.id, result: projected });
         if (!ack.ok) throw new ApiError(ack.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);
     }

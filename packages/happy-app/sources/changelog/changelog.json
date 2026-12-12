@@ -1,6 +1,11 @@
 {
   "entries": [
     {
+      "title": "December 12 - Dot projects and editing across devices",
+      "summary": "Requires the updated TestLoop host and Happy Control.",
+      "markdown": "- Check when a project authorization expires and renew it for the same machine, directory and permissions.\n- If you edit a Dot on two devices, you'll see a conflict before an older draft can overwrite newer settings."
+    },
+    {
       "title": "December 11 - Dot models and reasoning",
       "summary": "",
       "markdown": "- Choose a main conversation model and reasoning level from the options your Dot host supports. Existing Dots keep their saved choices.\n- Set a default model and reasoning level for each task executor in Dot dispatch settings, or choose Follow System to restore its defaults."
@@ -201,5 +206,5 @@
       "markdown": "- E2E encrypted sessions.\n- Voice assistant.\n- File manager with syntax highlighting.\n- Real-time sync across devices."
     }
   ],
-  "latestTitle": "December 11 - Dot models and reasoning"
+  "latestTitle": "December 12 - Dot projects and editing across devices"
 }

@@ -67,7 +67,7 @@ Worker 使用系统 Git worktree 和 Linux flock，复用既有 MetadataStore、
 
 ## 项目额度、可选机器上限与恢复
 
-Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留1000条任务、40MiB解密状态，不自动删除去重历史；到容量上限是存储故障，不能称已安排。注册配置 `registration.projectConcurrency` 默认 5（项目写队列）；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额。`inspect` 和固定只读评审不占写额度，执行实际测试命令的独立 checkout 仍占额度。显式机器硬上限、共享资源和会话顺序仍有效。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
+Worker 调度依赖 Linux/WSL 的内核 flock；其他平台未验证。生产机器账本固定在系统用户数据库所确定的 OS 用户目录 `~/.local/state/happy-control/machines/<sha256(machineID)>`，不依赖 Dot、grant、项目、工作目录、HOME 环境覆盖或 HAPPY_HOME。账本采用 AES-256-GCM；同目录 `.payload-key` 为本机0600密钥，需与密文一起协调备份。密钥丢失、密文认证失败或合法 JSON 结构损坏均拒绝启动，不能变成空队列。当前最多保留 1000 条非终态任务，热账本解密后上限 40 MiB。符合条件的终态和取消记录转入加密的 queue-archive，仍按原 ID 查询与去重。达到容量上限时拒绝受理。注册配置 `registration.projectConcurrency` 默认 5（项目写队列）；`registration.machineConcurrency` 默认 null（没有隐式全机上限），均接受正整数，不再限制最大 4。同机各进程共用账本和同一 flock，冲突配置启动失败。项目身份由可信路径的 realpath / Git common-dir 确定；同仓库的不同项目 ID、Dot、grant、Worker、授权 worktree 均共用项目额度。项目等待不占其他项目名额。`inspect` 和固定只读评审不占写额度，执行实际测试命令的独立 checkout 仍占额度。显式机器硬上限、共享资源和会话顺序仍有效。未执行任务的 owner 就绪心跳为10秒，仅用于跨 Worker 的 FIFO/资源预留；绝不用它释放 active 任务或重派未知写入。跨机器或不同 OS 用户不共享账本。本功能不统计绕过 Worker 的手工 shell/Agent。
 
 配置示例（Worker 与 host 的对应 registration 保持一致）：
 
@@ -171,6 +171,12 @@ Linux 任务会话在原登记中保存 Worker、工作区与启动进程指纹�
 ### 派发、崩溃与容量的隔离验收
 
 Control 按授权和 requestID 登记命令摘要。Worker 领取前，Control 先持久化领取编号。超时撤回与领取共用原有独占网关。撤回后才签发含原 requestID、`safeToRetrySameRequestID`、`worker_not_reached` 的回执。已领取、旧格式记录或存储结果不确定时，重复写入转为查询原回执。撤权、越权与有效载荷冲突继续拒绝。新登记的摘要带协议前缀，旧 Control 对这些 ID 的写入会报 `REQUEST_ID_CONFLICT`，仍可读取已有回执。
+
+Control 重启后按 grant 从已保存的创建记录恢复会话集合。即使最先收到新会话的创建结果，旧会话仍可按原授权查询、发送或定向取消。撤权、过期和其他 grant 的会话仍受原有检查约束。
+
+`sessions.send` 在首次领取时协商 `sendFence: 1`。Control 存活时优先在原窗口内重新交接同一领取编号。若重启丢失在途交接或原窗口已过，按原 requestID 查询。Worker 已受理则返回原队列回执。若尚无受理记录，Worker 在入队用的同一把机器锁内核对热账本、冷分片、取消记录、工作区和 Journal，持久化拒绝这次迟到交接的摘要。Control 核对签名回执中的领取编号、前序编号、会话和命令摘要，并复查授权，才可返回 `pending`、`worker_not_reached` 和 `safeToRetrySameRequestID=true`。重试必须沿用原 grant、会话、请求编号和正文。查无记录、超时或证据冲突均不足以自行重发。
+
+旧 Worker 已领取的请求只允许对账。新版领取使用 `send-v1:` 摘要前缀，旧 Control 拒绝对该 ID 重写，新版 Control 也不会把受保护的交办重新交给旧 Worker。退版期间保留现场，待支持该协议的版本恢复后继续核对。停写备份应覆盖同一代 Control 授权及 intents、Worker 机器目录（含冷分片、交接摘要及受控密钥）、Journal 和 daemon 回执。隔离恢复后按原 ID 对比 queueID、seq、messageID 和轮次，并核实创建与发送次数。
 
 现场 Control `d5e0adc87` 的服务凭据记录早于 `lastUsedAt` 字段。它会拒绝打开含该字段的新版账本。隔离验收同时检查原样回读的结果，并在单独副本中使用切换前的测试凭据记录核验旧写入者对原 ID 的保护。
 

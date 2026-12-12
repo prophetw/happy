@@ -80,6 +80,7 @@ export type Connection = Omit<Scope, 'projectID'> & {
     /** A managed service grant belongs to exactly one workspace and Dot. */
     dotBinding?: { workspaceId: string; dotId: string };
     dotCredentialDigest?: string;
+    dotRenewal?: { requestId: string; digest: string };
     /** Explicit owner edit of an approved service grant. Never accepted from a pairing request. */
     codebuddyLaunch?: CodeBuddyLaunchApproval;
     projectID?: string; projectDirectory?: string;
@@ -103,7 +104,7 @@ export const cancelSchema = mutationSchema.extend({
 }).strict().refine(value => !value.queuedOnly || value.sendRequestID !== undefined);
 export const sendSchema = mutationSchema.extend({ text: z.string().min(1).max(100000) }).strict();
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
-export const workerPollSchema = z.object({ protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional() }).strict();
+export const workerPollSchema = z.object({ protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional(), sendFence: z.literal(1).optional() }).strict();
 export const workerCheckSchema = z.object({ jobID: identifier }).strict();
 export const workerResultSchema = workerCheckSchema.extend({ result: z.unknown() }).strict();
 export const emptyQuerySchema = z.object({}).strict();

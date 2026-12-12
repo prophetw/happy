@@ -21,6 +21,7 @@ import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import type { DotProjectOption } from '@/sync/dotsWorkspaceRead';
 import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
@@ -137,7 +138,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         }); } catch { if (operation.isCurrent()) setOpenError('暂时无法打开这个 Dot，请刷新后重试。'); }
         finally { if (operation.isCurrent()) setOpening(null); }
     };
+    const [editVersion, setEditVersion] = React.useState<string>();
     const openEdit = React.useCallback((dot: TestloopDot) => {
+        setEditVersion(currentData.current.projection?.snapshot?.editVersions?.[dot.id]);
         setAgent(dot.settings?.agent ?? 'codex');
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
         setDispatchChanges([]);
@@ -204,7 +207,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 const lockedAgent = editing.settings?.agent ?? 'codex';
                 updateIds.current.set(editing.id, requestId);
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: editing.id,
-                    name: editName.trim(), instruction: editInstruction.trim(),
+                    ...(editVersion ? {
+                        dotSessionId: editing.sessionId, expectedEditVersion: editVersion,
+                        ...(editName.trim() !== editing.name ? { name: editName.trim() } : {}),
+                        ...(editInstruction !== editing.instruction ? { instruction: editInstruction.trim() } : {}),
+                    } : { name: editName.trim(), instruction: editInstruction.trim() }),
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
                     ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(projects.selection ? { projectSelection: projects.selection } : {}),
@@ -240,6 +247,21 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         }
     };
     const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged && !projects.changed;
+    const renewProject = async ({ machineID, projectID, directory, lease }: DotProjectOption) => {
+        if (!editing || !lease || !editUnchanged || formSubmitting.current.has(editing.id)) return;
+        formSubmitting.current.add(editing.id);
+        try {
+            const confirmed = await GlobalModal.confirm('按原范围续期？',
+                `仅延长「${editing.name}」在 ${machineID} 的 ${directory} 授权有效期，保留原任务查询权限。执行器会再次校验机器、目录和权限。`,
+                { confirmText: '确认续期' });
+            const current = currentData.current;
+            if (!confirmed || editingRef.current !== editing || !current.ready || current.pendingFor(editing.id)) return;
+            const requestId = randomUUID();
+            updateIds.current.set(editing.id, requestId);
+            await current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: editing.id, dotSessionId: editing.sessionId,
+                renewProject: { machineID, projectID, lease } });
+        } finally { formSubmitting.current.delete(editing.id); }
+    };
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
     const archiveError = data.archiveError;
@@ -390,6 +412,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         && option.thinkingLevels.includes(editing.settings.effort)) && <Text style={s.muted}>已保存的对话选择当前不可选。修改其他设置会保留原选择。</Text>}
                     </>}
                     {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing} machineLabel={machineLabel}
+                        onRenew={editing ? renewProject : undefined} renewalBlocked={!editUnchanged || projects.unfinished}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
@@ -410,6 +433,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                             style={[s.input, { minHeight: 96, textAlignVertical: 'top' }]} />
                         <Text style={s.muted}>仅作执行指导在首次派发时附入接单正文；不改变原生配置、权限、项目或机器边界。编辑已有 Dot 时留空保存可清空补充。</Text>
                     </>}
+                    {editing && !editVersion && <Text style={s.muted}>此宿主没有提供编辑版本。保存会同时提交名称和职责，请勿在多台设备同时修改。</Text>}
                     {editing ? <Text style={s.muted}>保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。</Text>
                         : !supportsProjectSelection && <Text style={s.muted}>{legacyCreateNotice}</Text>}
                     {editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
