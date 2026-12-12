@@ -341,7 +341,7 @@ pnpm exec vitest run sources/auth/automationApproval.test.ts sources/auth/automa
 
 MCP 固定工具：happy_machines、happy_projects、happy_sessions、happy_create_task、happy_options、happy_send、happy_status、happy_events、happy_result、happy_cancel、happy_request_status，以及签名客户端可用的 happy_request_connection。前十一项通过 grantProvider 选择当前批准连接；`happy_projects` 只列当前 grant 项目，`happy_options` 发现已批准启动项；连接申请只申请、不能批准。service-token MCP 不注册连接申请工具。SDK 工具发现/调用已有 InMemoryTransport 与真实 HTTP contract test。没有任意 fetch、shell、URL、RPC 或自动批准工具。
 
-现有 stdio factory 与 HTTP MCP transport 均可供平台适配。App 的 Dot「MCP 工具」面板提供通用 Streamable HTTP/stdio 配置及 Happy Control 预设，通过加密 `testloop-mcp-connections` RPC 交给 TestLoop 宿主；宿主声明 `capabilities.storedToken=1` 时首选掩码 Token 输入与 save RPC 的 `token` 字段，由宿主以 workspace 密钥加密保存，`bearer_token_env_var` 仅作可选兼容。真实宿主的服务注册、加密保存/secret 注入和工具调用仍需单独验收；代码与隔离 fixture 不等于真实 Dot 已接通，也不证明真实加密。
+现有 stdio factory 与 HTTP MCP transport 均可供平台适配。App 的 Dot「MCP 工具」面板提供普通 Streamable HTTP 和 stdio 配置，通过加密 `testloop-mcp-connections` RPC 交给 TestLoop 宿主。宿主声明 `capabilities.storedToken=1` 时可使用掩码输入，令牌由宿主加密保存。
 
 建议控制进程运行在用户控制的 HTTPS 入口后，通过新 /happy-control 路由与 /happy 静态页面、/home-relay 并存；worker 只需出站 HTTPS。反向代理、证书、7100 端口可达性和平台网络规则仍待实地核验。现有 daemon 的本地 control HTTP 不应公开。
 
@@ -388,7 +388,7 @@ App 在线切换到能验证同一登记账号的 HTTPS Relay 后，Worker 在�
 
 每个 MCP HTTP 请求都通过 gateway 内同一个 `ServiceTokens.authenticate` 验证 `Bearer hsvc1...`，然后创建独立 `ServiceTokenClient` 调回原 REST。工具调用仍执行 grant、方法、项目、会话和 worker 检查；撤销、到期、登记变化或令牌损坏会阻断后续请求。该分支不注册 `happy_request_connection`，不发布 OAuth protected-resource metadata，也不返回虚构的 OAuth challenge。
 
-Dot 的 App 面板可选择「Happy Control 配置示例」，保存的 JSON 只有 MCP URL。宿主声明 `capabilities.storedToken=1` 时，首选在掩码 `MCP Token` 字段填写 Token 本身（不含 `Bearer` 前缀），通过加密 `testloop-mcp-connections` RPC 的 save `token` 字符串交给 TestLoop 宿主，由宿主使用 workspace 密钥加密保存；编辑时留空保留旧 Token，明确清除则传 `token: null`。`bearer_token_env_var: "HAPPY_CONTROL_SERVICE_TOKEN"` 是可选兼容方式，由宿主环境/secret provider 注入。不同项目范围继续使用不同服务 grant；MCP 不扩大原授权。隔离 fixture 只验证 RPC 形状与脱敏，不证明真实加密或线上接通。
+Dot 通过「执行项目」保存具体目录，[选择、撤销及升级规则](dots-mcp.md#为-dot-选择执行项目)与外部助手的独立服务授权分开。Control 只对已核验的托管目录自动刷新内部凭证，独立服务令牌仍受各自的授权范围和期限约束。
 
 2026-11-05已完成真实专用联调：55控制镜像`sha256:7a8f1983655a7ca4fe93f3f60a19911aa1283f05a448f88e04441dbbe2d0fb42`成对部署，57持久`/etc/happy-control-proxy/route.conf`增加精确MCP路由并由TLS ensure保持；Relay和4090 worker未改。原生容器fixture84项通过，公网匿名MCP 401、metadata 404、异Origin 403。真实TestLoop storedToken、只读、create/send/status/events/result、取消stopped和撤权拒绝均通过；测试连接、Dot绑定和加密Token已清理。Dot多步回复超时已在TestLoop单独修复并部署回归，详见其`.e2e-artifacts/mcp-timeout-20261105T135744Z/`。Happy证据位于本仓库`.e2e-artifacts/mcp-live-20261105T111014Z/`。
 
