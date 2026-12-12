@@ -1,11 +1,12 @@
 import { savedAgyEngine } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
+import { recoverTaskOwner, stopBinding } from './automationHandoff';
 import { cleanupAutomationDaemon } from './automationShutdown';
 import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
 import { existingAutomationAuth, bundleReplacementAction, acquireAutomationDaemonLock, clearOwnedAutomationState, releaseOwnedAutomationLock, verifyManagedStartupMachine } from './automationBootstrap';
 import { startDaemonAutomation, type DaemonAutomationOptions } from './automationWorker';
-import { ApiError, managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch, type TaskResumeContext } from 'happy-agent/automation';
+import { ApiError, readLinuxProcess, managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch, type TaskResumeContext } from 'happy-agent/automation';
 import os from 'os';
 import * as tmp from 'tmp';
 import axios from 'axios';
@@ -348,6 +349,13 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return automationCreate ? false : undefined;
       }
 
+      if (existingSession?.handoff) {
+        // A duplicate webhook must not replace a handed-off launch timestamp or its authority.
+        return existingSession.handoff.valid() && existingSession.happySessionId === sessionId
+          && sessionMetadata.machineId === machineId && sessionMetadata.path === existingSession.handoff.identity.cwd
+          && !!encryption && !!existingSession.encryption && sameSessionKey(encryption.encryptionKey, existingSession.encryption.encryptionKey);
+      }
+
       const register = (): void | boolean => {
         // Persist encryption data to disk so it survives daemon restarts
         if (encryption) {
@@ -363,6 +371,13 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             ...(existingSession?.sleepGeneration && { sleepGeneration: existingSession.sleepGeneration }),
             ...(sleeping?.codexSleep.dispatchGeneration && { sleepGeneration: sleeping.codexSleep.dispatchGeneration }),
           };
+          if (options.automation && existingSession?.childProcess?.pid === pid && existingSession.taskWorkspaceID
+              && existingSession.startedBy === 'daemon' && sessionMetadata.machineId === machineId) {
+            const identity = readLinuxProcess(pid);
+            if (identity?.processGroup === pid && identity.cwd === sessionMetadata.path) {
+              record.taskOwner = { workerID: options.automation.registration.id, workspaceID: existingSession.taskWorkspaceID, identity };
+            }
+          }
           if (sleeping) {
             try {
               if (wakeAfterSeq === undefined) {
@@ -438,6 +453,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       let admitted = false;
       try {
         return await withManagedWorkspaceLaunch(options.directory, () => {
+          if (shutdownRequested) throw Error('DAEMON_STOPPING');
           admitted = true;
           return spawnWorkspaceSession(options, automationCreate);
         });
@@ -817,6 +833,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       const sleepGeneration = process.platform === 'linux' && !automationCreate && !env.HAPPY_TASK_ID
         && !env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH && ['claude', 'codex', 'codebuddy', 'agy'].includes(args[0])
         ? codexWake?.session.codexSleep.dispatchGeneration ?? randomBytes(16).toString('hex') : undefined;
+      if (shutdownRequested) {
+        report('SPAWN_NOT_STARTED');
+        return Promise.resolve({ type: 'error', errorMessage: 'DAEMON_STOPPING' });
+      }
       const happyProcess = spawnHappyCLI(args, {
         cwd,
         detached: true,
@@ -994,6 +1014,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           onChildExited(pid);
           continue;
         }
+        if (session.handoff && !session.handoff.valid()) {
+          return { type: 'error', errorMessage: 'The original task runner can no longer be verified.' };
+        }
         if (stoppingPids.has(pid)) {
           return { type: 'error', errorMessage: `Session ${happySessionId} is still stopping. Try again after its process exits.` };
         }
@@ -1140,16 +1163,20 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           directoryIdentity = `${directory.dev}:${directory.ino}`;
         }
         if (workspaceID) {
-          if (tracked && (local.flavor === 'codex' || local.flavor === 'agy')) {
+          if (tracked?.handoff) {
+            if (!tracked.handoff.valid()) return rejected;
+            ownerStartTicks = Number(tracked.handoff.identity.startTicks);
+          } else if (tracked && (local.flavor === 'codex' || local.flavor === 'agy')) {
             if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
             ownerStartTicks = await taskRunnerStartTicks(pid);
             if (ownerStartTicks === undefined) return rejected;
           }
-          idleTask = await confirmTaskIdle!(sessionId, workspaceID, pid, afterSeq, previousProcess?.identity);
+          idleTask = await confirmTaskIdle!(sessionId, workspaceID, pid, afterSeq, previousProcess?.identity ?? tracked?.handoff?.identity);
           if (!idleTask) return previous ? declinePrevious('previous-runner-task-not-idle-or-authorized') : rejected;
         }
         page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, encryption);
-        if (tracked && !ordinaryProcess && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
+        if (tracked?.handoff && !tracked.handoff.valid()) return rejected;
+        if (tracked && !tracked.handoff && !ordinaryProcess && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
         if (ordinaryProcess && !isDeepStrictEqual(readOrdinarySleepProcess(pid, local.path, generation), ordinaryProcess)) return rejected;
         if (previous && (!previousLaunchMatches(previous)
           || (previousProcess && !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor), previousProcess)))) {
@@ -1546,6 +1573,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const checkSleepingSession = async (id: string) => {
       const pending = sleepingSessions.get(id);
       if (shutdownRequested || !pending || pending.codexSleep.phase === 'confirmed'
+        || (pending.codexSleep.task && !pending.metadata.sleep)
         || pending.codexSleep.relayUrl !== sleepRelayUrl || configuration.serverUrl !== sleepRelayUrl
         || resumesInFlight.has(id) || pollingSleep.has(id)) return;
       const { phase, dispatchStartedAt } = pending.codexSleep;
@@ -1622,9 +1650,19 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (session.happySessionId === sessionId ||
           (sessionId.startsWith('PID-') && pid === parseInt(sessionId.replace('PID-', '')))) {
 
+          if (session.handoff) {
+            // Never fall through to the unowned PID fallback on an identity change.
+            if (!session.handoff.stop()) return false;
+            stoppingPids.add(pid);
+            return true;
+          }
           if (!isPidAlive(pid)) {
             onChildExited(pid);
             return true;
+          }
+          if (session.taskWorkspaceID && session.childProcess && session.happySessionId) {
+            const owner = readPersistedSession(session.happySessionId)?.taskOwner;
+            if (owner && !isDeepStrictEqual(owner.identity, readLinuxProcess(pid))) return false;
           }
           stoppingPids.add(pid);
           pidToSpawnFailure.get(pid)?.(`Session ${sessionId} was stopped before connecting.`);
@@ -1653,10 +1691,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             // Either way the parent is worth killing on its own.
             if (!signalled) {
               try {
-                session.childProcess.kill('SIGTERM');
+                if (!session.childProcess.kill('SIGTERM')) {
+                  stoppingPids.delete(pid);
+                  return false;
+                }
                 logger.debug(`[DAEMON RUN] Sent SIGTERM to daemon-spawned session ${sessionId}`);
               } catch (error) {
                 logger.debug(`[DAEMON RUN] Failed to kill session ${sessionId}:`, error);
+                stoppingPids.delete(pid);
+                return false;
               }
             }
           } else {
@@ -1720,6 +1763,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         cliVersion: configuration.currentCliVersion,
         serverUrl: new URL(configuration.serverUrl).toString().replace(/\/+$/, ''),
         connected: connectionReady(),
+        ...(options.existingOnly && options.automation && { fencesQueueOnShutdown: true }),
       }),
     });
 
@@ -1784,12 +1828,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (recordedOwnerStopped(parked, true)) return 'stopped';
       }
       const tracked = findTrackedSessionById(sessionID);
-      if (!tracked || tracked.startedBy === 'persisted')
-        return observePersistedProcess(readPersistedSessionProcess(sessionID), machineId, bootTimeMs);
+      if (!tracked || tracked.startedBy === 'persisted' || tracked.handoff && !tracked.handoff.valid()) {
+        const saved = readPersistedSessionProcess(sessionID);
+        if (tracked?.handoff && (!saved || stopBinding(saved, sessionID).target !== tracked.handoff.registration.target)) return 'unknown';
+        return observePersistedProcess(saved, machineId, bootTimeMs);
+      }
       if (registeringPids.has(tracked.pid)) return 'unknown';
       return observeOwnedProcess({
         pid: tracked.pid,
-        owned: tracked.startedBy === 'daemon' && !!tracked.childProcess,
+        owned: tracked.startedBy === 'daemon' && !!(tracked.childProcess || tracked.handoff),
         stopping: stoppingPids.has(tracked.pid),
       });
     };
@@ -1826,6 +1873,14 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 ...(dispatchPolicy ? { dispatchModels: dispatchPolicy } : {}) };
         },
         stop: stopSession,
+        stopBinding: sessionID => {
+          const current = findTrackedSessionById(sessionID);
+          if (current?.handoff?.valid()) return current.handoff.registration;
+          if (current?.pid && pidToTrackedSession.has(current.pid) && !current.childProcess && !current.handoff) return;
+          const saved = readPersistedSessionProcess(sessionID);
+          if (!saved || saved.metadata.machineId !== machineId || current?.pid && current.pid !== saved.metadata.hostPid) return;
+          return stopBinding(saved, sessionID);
+        },
         observe: observeAutomationSession,
       });
     automationControl = localAutomationControl;
@@ -1872,6 +1927,26 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return observeSavedProcessExit(readPersistedSession(sessionID), machineId, bootTimeMs) === 'stopped';
       },
       control: localAutomationControl,
+      restoreSessions: worker => {
+        // The machine/worker owner has been checked, the daemon lock is held and polling has not started.
+        const workspaces = worker.queue.transaction(s => {
+          const foreign = new Set(s.tasks.filter(t => t.workerID !== automation.registration.id).map(t => t.sessionID));
+          return s.workspaces.filter(w => w.sessionID && !w.retirement && !foreign.has(w.sessionID));
+        }, true);
+        for (const workspace of workspaces) {
+          const id = workspace.sessionID!, session = persisted[id], tracked = sessionIdToFinishedSession.get(id);
+          const pid = session?.metadata?.hostPid;
+          if (!session || !tracked || !pid || pidToTrackedSession.has(pid) || !isPidAlive(pid)) continue;
+          const handoff = recoverTaskOwner({
+            sessionID: id, session, machineID: machineId, workerID: automation.registration.id, workspace,
+            latest: () => readPersistedSessionProcess(id),
+            confirmLegacy: (binding, ownerPID) => localAutomationControl.confirmedLaunch(binding, ownerPID, id)
+              && worker.processProofs.verify({ id, metadata: session.metadata }, true),
+          });
+          if (!handoff) continue;
+          pidToTrackedSession.set(pid, { ...tracked, pid, startedBy: 'daemon', taskWorkspaceID: workspace.id, handoff });
+        }
+      },
       ...(dispatchModels ? { dispatchModels: () => dispatchModels.get() } : {}),
       reconcileStoppedSessions,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,

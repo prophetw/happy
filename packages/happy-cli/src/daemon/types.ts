@@ -46,4 +46,5 @@ export interface TrackedSession {
   tmuxSessionId?: string;
   /** Workspace supplied by the daemon's automation create or resume. */
   taskWorkspaceID?: string;
+  handoff?: ReturnType<typeof import('./automationHandoff').recoverTaskOwner>;
 }

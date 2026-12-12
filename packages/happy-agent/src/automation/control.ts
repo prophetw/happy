@@ -207,6 +207,9 @@ export class AutomationControl {
             const result = await this.execute(req, forScheduling);
             return { version: 1, ok: true, requestID, data: result };
         } catch (error) {
+            // Only the in-process scheduler handles these failures. It needs the
+            // original grant/ledger error to distinguish preparation from delivery.
+            if (forScheduling && obj(input).method === 'sessions.send') throw error;
             // Never serialize Axios/socket errors: they can include Authorization and plaintext.
             const code = error instanceof ControlError && /^[A-Z_]{1,64}$/.test(error.code) ? error.code : 'UNAVAILABLE_OR_UNKNOWN';
             return { version: 1, ok: false, requestID, error: { code, retryable: false, instruction: 'For mutations, query requests.get with the same requestID; never dispatch with a new ID to retry an uncertain result.' } };

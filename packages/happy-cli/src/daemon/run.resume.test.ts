@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AUTOMATION_CREATE_ENV } from './automationCreate';
-import { withManagedWorkspaceLaunch } from 'happy-agent/automation';
+import { readLinuxProcess, withManagedWorkspaceLaunch } from 'happy-agent/automation';
 
 const mocks = vi.hoisted(() => ({
   handlers: null as any,
@@ -49,7 +49,7 @@ vi.mock('os', async (importOriginal) => {
 });
 vi.mock('fs/promises', () => ({ default: { access: mocks.access, stat: mocks.stat } }));
 vi.mock('@/ui/logger', () => ({ logger: mocks.logger }));
-vi.mock('@/configuration', () => ({ configuration: { serverUrl: 'http://test.invalid', get happyHomeDir() { return mocks.happyHomeDir; } } }));
+vi.mock('@/configuration', () => ({ configuration: { setRelayServerUrl: vi.fn(), serverUrl: 'http://test.invalid', get happyHomeDir() { return mocks.happyHomeDir; } } }));
 vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ credentials: { token: 'test-token' }, machineId: 'machine-1' }) }));
 vi.mock('@/ui/doctor', () => ({ getEnvironmentInfo: () => ({}) }));
 vi.mock('@/utils/caffeinate', () => ({ startCaffeinate: () => false, stopCaffeinate: vi.fn() }));
@@ -65,6 +65,19 @@ vi.mock('./automationWorker', () => ({ startDaemonAutomation: mocks.startAutomat
 vi.mock('./codexSleep', async original => ({
   ...await original<typeof import('./codexSleep')>(),
   readPreviousCodexTaskProcess: mocks.previousTaskProcess,
+  readOrdinarySleepProcess: (pid: number, cwd: string, generation?: string) => {
+    if (pid === 12345 && cwd === '/project' && generation && /^[a-f0-9]{32}$/.test(generation))
+      return { pid, cwd, startTicks: '100', processGroup: pid };
+    return undefined;
+  },
+}));
+// Sleep owners here are event emitters. Simulate their group exit using the fixture PID table.
+vi.mock('@/codex/taskSleepProcesses', async original => ({
+  ...await original<typeof import('@/codex/taskSleepProcesses')>(),
+  taskBackendExited: async (pids: number[]) => pids.every(pid => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+  }),
 }));
 vi.mock('./automationBootstrap', async importOriginal => ({
   ...await importOriginal<typeof import('./automationBootstrap')>(),
@@ -73,7 +86,7 @@ vi.mock('./automationBootstrap', async importOriginal => ({
   releaseOwnedAutomationLock: mocks.releaseManagedLock,
 }));
 vi.mock('@/persistence', () => ({
-  readCredentials: async () => ({ token: 'fixture-token', encryption: { type: 'dataKey' } }),
+  readCredentialsWithRelay: async () => ({ credentials: { token: 'fixture-token', encryption: { type: 'dataKey' } }, serverUrl: 'https://test.invalid' }),
   readSettings: async () => ({ machineId: 'machine-1' }),
   readPersistedSessions: () => mocks.persisted,
   readPersistedSession: (id: string) => { mocks.lookupSession(id); return mocks.persisted[id]; },
@@ -109,6 +122,7 @@ vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
   getExistingAutomationMachine: async () => ({ id: 'machine-1' }),
   machineSyncClient: () => ({
     setRPCHandlers: (handlers: any) => { mocks.handlers = handlers; },
+    isReady: () => true, setWorkspaceKeepHandler: vi.fn(),
     connect: mocks.connect,
     updateDaemonState: async () => {},
     updateSessionMetadata: async () => true,
@@ -151,7 +165,7 @@ describe('daemon resume fallback', () => {
     mocks.previousTaskProcess.mockReset();
     mocks.persistCodexSleepSession.mockReset().mockImplementation((id, record) => { mocks.persisted[id] = record; });
     mocks.access.mockReset().mockResolvedValue(undefined);
-    mocks.stat.mockReset().mockResolvedValue({ isDirectory: () => true });
+    mocks.stat.mockReset().mockResolvedValue({ isDirectory: () => true, dev: 1n, ino: 2n });
     // Never register real process handlers, stop daemons, bind ports, or spawn providers.
     vi.spyOn(process, 'on').mockReturnValue(process);
     vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('test exit'); });
@@ -221,6 +235,50 @@ describe('daemon resume fallback', () => {
     } finally {
       mocks.happyHomeDir = testHome;
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('observes and stops a verified detached runner across daemon startup without a new child handle', async () => {
+    const id = 'a'.repeat(64), sessionID = 'old-session';
+    const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+      cwd: testHome, detached: true, stdio: 'ignore', env: { HAPPY_TASK_ID: id },
+    });
+    await once(child, 'spawn');
+    const pid = child.pid!;
+    try {
+      vi.mocked(process.kill).mockImplementation((target, signal) => {
+        if (Math.abs(target) !== pid || (signal !== 0 && (target !== -pid || signal !== 'SIGTERM'))) throw Error('unexpected signal');
+        return realKill(target, signal);
+      });
+      const savedAt = Date.now();
+      mocks.persisted[sessionID] = { ...fallback, savedAt, metadata: {
+        ...metadata, path: testHome, hostPid: pid, startedBy: 'daemon', startedFromDaemon: true,
+      }, taskOwner: { workerID: 'worker', workspaceID: id, identity: readLinuxProcess(pid) } };
+      await boot({ automation: {
+        endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+        identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+        registration: { id: 'worker', userID: 'owner', name: 'Worker', publicKey: 'fixture', machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+      } });
+      const { restoreSessions, control } = mocks.startAutomation.mock.calls[0][1];
+      const status = { version: 1, operation: 'status', sessionID, expectedPID: pid, registeredBy: savedAt };
+      expect(await control(status)).toMatchObject({ process: 'unknown' });
+      restoreSessions({ queue: { transaction: (fn: Function) => fn({ tasks: [], workspaces: [{ id, cwd: testHome, sessionID }] }) } });
+      expect(await control(status)).toMatchObject({ process: 'running' });
+      expect(mocks.children()).toHaveLength(1);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      const cancel = { ...status, operation: 'cancel', requestID: 'cancel' };
+      const exited = once(child, 'exit');
+      expect(await control(cancel)).toMatchObject({ state: 'cancel_requested' });
+      await exited;
+      expect(await control(status)).toMatchObject({ process: 'stopped' });
+      expect(await control(cancel)).toMatchObject({ state: 'cancel_requested' });
+      expect(vi.mocked(process.kill).mock.calls.filter(([, signal]) => signal === 'SIGTERM')).toEqual([[-pid, 'SIGTERM']]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+      }
     }
   });
 
@@ -679,7 +737,7 @@ describe('daemon resume fallback', () => {
   };
 
   async function spawnSleepOwner() {
-    const child = Object.assign(new EventEmitter(), { pid: 12345 });
+    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null, signalCode: null });
     mocks.spawn.mockImplementationOnce(() => {
       queueMicrotask(() => mocks.webhook('old-session', codexOwner, codexEncryption));
       return child;
@@ -970,7 +1028,7 @@ describe('daemon resume fallback', () => {
     expect(await acceptSleep()).toEqual({ status: 'accepted' });
     if (outcome === 'archived') mocks.get.mockResolvedValue(ownerPage(sleepingCodex, [userLine], 12));
     if (outcome === 'deleted') mocks.get.mockResolvedValue({ status: 404 });
-    if (outcome === 'inaccessible') mocks.access.mockRejectedValueOnce(new Error('EACCES'));
+    if (outcome === 'inaccessible') mocks.access.mockClear().mockRejectedValueOnce(new Error('EACCES'));
     mockOwnerExited();
     child.emit('exit', 0);
     await vi.waitFor(() => {

@@ -37,6 +37,24 @@ async function drive(rounds: { at: number; offline?: boolean; queueError?: Queue
     return events;
 }
 
+it('drains a job claimed concurrently with shutdown without starting a scheduler tick', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'happy-drain-'));
+    directories.push(directory);
+    const registration = { id: 'worker', machineID: 'machine', projects: [] } as unknown as WorkerRegistration;
+    const runner = new HTTPWorkerRunner({} as never, registration, {} as never, directory, Date.now, undefined, join(directory, 'queue'));
+    const controller = new AbortController();
+    const events: string[] = [];
+    Object.assign(runner, {
+        poll: async () => { controller.abort(); return { id: 'claimed' }; },
+        handleJob: async (job: { id: string }) => { events.push(job.id); },
+    });
+    runner.worker.scheduler.fenceDispatch = () => { events.push('fence'); };
+    runner.worker.tick = async () => { events.push('tick'); };
+    runner.worker.drain = async () => { events.push('drained'); };
+    await runner.run(controller.signal, 0, () => {});
+    expect(events).toEqual(['fence', 'claimed', 'drained']);
+});
+
 it('reports a steady connection once instead of on every poll', async () => {
     expect(await drive(Array.from({ length: 12 }, (_, i) => ({ at: 1000 + i * 250 }))))
         .toEqual([{ state: 'connected', at: 1000 }]);

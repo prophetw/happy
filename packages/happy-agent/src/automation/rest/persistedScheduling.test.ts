@@ -176,12 +176,44 @@ it('does not turn scheduling proof into lifecycle ownership or confirmed cancell
     await until(async () => { await restarted.tick(); return restarted.queue.tasks().find(task => task.requestID === 'cancel-after-dispatch')?.state === 'running'; });
     expect(await f.cliStatus(created.sessionID)).toBe('unknown');
     const cancelled = await f.call(restarted, 'sessions.cancel', { sessionID: created.sessionID, requestID: 'request-cancel', sendRequestID: 'cancel-after-dispatch' });
-    expect(cancelled.ok).toBe(true); await restarted.tick();
+    expect(cancelled.data).toMatchObject({ state: 'cancel_requested', executionState: 'canceling', queueReason: 'cancel_stop_unconfirmed' });
+    await restarted.tick();
     expect(restarted.queue.tasks().find(task => task.requestID === 'cancel-after-dispatch')!.state).toBe('canceling');
     expect(await f.cliStatus(created.sessionID)).toBe('unknown');
     expect(readLinuxProcess(f.session(created.sessionID).metadata.hostPid)).not.toBeNull();
     expect(f.noKillAuthorityCalls()).toBe(1);
     expect((await f.call(restarted, 'sessions.status', { sessionID: created.sessionID, cursor: 0, limit: 10 })).data.process).toBe('unknown');
+    f.transport.machines = async () => [];
+    const receipt = await f.call(f.restore(), 'requests.get', { requestID: 'request-cancel' });
+    expect(receipt.data).toMatchObject({ executionState: 'canceling', queueReason: 'cancel_stop_unconfirmed' });
+    expect(f.noKillAuthorityCalls()).toBe(1);
+}, 20000);
+
+it('freezes the local dispatch PID and reports an unverified replacement without retargeting', async () => {
+    const f = fixture(), { sessionID } = await f.create('original');
+    f.trustPreviousOwnedChild(f.worker, sessionID);
+    await f.send(f.worker, sessionID, 'send');
+    await f.worker.scheduler.tick();
+    const first = f.worker.queue.taskByRequest('grant-a', 'send')!;
+    expect(first.dispatched).toBe(true);
+    expect(first.processID).toBe(f.session(sessionID).metadata.hostPid);
+    const list = f.transport.sessions, rpc = f.transport.rpc;
+    f.transport.sessions = async (...args) => {
+        const page = await list(...args);
+        return { ...page, sessions: page.sessions.map(s => ({ ...s, daemonProcessID: 99999999 })) };
+    };
+    const targets: unknown[] = [];
+    f.transport.rpc = async (machine, input) => {
+        if (input.operation !== 'cancel') return rpc(machine, input);
+        targets.push(input.expectedPID);
+        return { version: 1, errorCode: 'CANCEL_TARGET_CHANGED' };
+    };
+    const next = f.restore();
+    await next.scheduler.tick();
+    const receipt = await f.call(next, 'sessions.cancel', { sessionID, requestID: 'cancel', sendRequestID: 'send' });
+    expect(receipt.data).toMatchObject({ executionState: 'canceling', queueReason: 'cancel_target_unverified' });
+    expect(targets).toEqual([first.processID]);
+    expect(f.noKillAuthorityCalls()).toBe(0);
 }, 20000);
 
 it('never replays an already dispatched unknown write merely because the persisted session has valid scheduling proof', async () => {

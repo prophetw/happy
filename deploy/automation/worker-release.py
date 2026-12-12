@@ -602,6 +602,45 @@ class ReleaseTransaction(m.Switch):
         self.queue_fn = queue_fn
         self.dropin_sync_fn = dropin_sync_fn
 
+    def stop(self, expected_entry):
+        if expected_entry != self.plan['oldEntry'] or self.plan.get('fencesQueueOnShutdown'):
+            return super().stop(expected_entry)
+        # The already running pre-upgrade binary cannot fence its last dispatch.
+        # Hold the ledger read lock through that owner's exit. A prior commit is
+        # still in flight and will be reconciled by ID from the cold snapshot.
+        with (Path(self.plan['queueDirectory']) / '.queue-lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return super().stop(expected_entry)
+
+    def changed_sessions(self):
+        changed = super().changed_sessions()
+        if not changed or not self.plan.get('activeTargets'):
+            return changed
+        # A confirmed cancellation can legitimately finish during the switch.
+        # Never excuse PID reuse, a surviving group or an unrelated disappearance.
+        groups = {p['pid']: p.get('processGroup') for p in self.baseline}
+        leaders = {p['pid']: p['startTicks'] for p in self.baseline if p['pid'] == p.get('processGroup')}
+        targets = [row for row in self.plan['activeTargets']
+                   if row['processID'] in changed and leaders.get(row['processID']) == row['startTicks']]
+        if not targets:
+            return changed
+        for attempt in range(4):
+            status = self.queue_fn('compatibility', self.plan['queueDirectory'], self.plan)
+            exited = set()
+            for row in targets:
+                if {k: v for k, v in row.items() if k != 'startTicks'} not in status['cancelled']:
+                    continue
+                try:
+                    os.kill(-row['processID'], 0)
+                except ProcessLookupError:
+                    exited.add(row['processID'])
+            remaining = [pid for pid in changed if groups[pid] not in exited or m.process(pid)]
+            if not remaining or attempt == 3:
+                if exited:
+                    self.record('confirmed-cancel-exits', cancelledProcessGroups=sorted(exited))
+                return remaining
+            time.sleep(0.5)
+
     def cold_snapshot(self, name):
         if not self.installed and self.report['phase'] == 'recovering-original-worker':
             return
@@ -760,7 +799,7 @@ class ReleaseController:
     def _queue_call(self, action, directory, plan, *extra, stdin_bytes=None):
         cmd = [self.env['nodeExecutable'], str(self.root / 'queue-check.mjs'), action, str(directory), json.dumps({
             key: plan[key]
-            for key in ('oldRestPath', 'candidateRestPath', 'queuePolicy', 'machineID', 'knownGlobalHolder', 'abandonedPreparations', 'sessionsProcessesDir')
+            for key in ('oldRestPath', 'candidateRestPath', 'queuePolicy', 'machineID', 'workerID', 'knownGlobalHolder', 'abandonedPreparations', 'sessionsProcessesDir')
         }), *extra]
         res = self.run_as_dev(cmd, stdin_bytes=stdin_bytes, timeout=40)
         if res.returncode != 0:
@@ -769,6 +808,13 @@ class ReleaseController:
                 raise RuntimeError('UNSAFE_PREPARATION_HANDOFF')
             raise RuntimeError('QUEUE_VERIFICATION_COMMAND_FAILED')
         return json.loads(res.stdout.decode())
+
+    def _verify_retention(self, plan, attempt_dir, stopped_pid, filename):
+        proof = read_json(attempt_dir / f'after-stop-{stopped_pid}' / 'queue-validation.json')
+        bindings = {k: proof[k] for k in ('taskBindings', 'workspaceBindings', 'cancelBindings')}
+        encoded = base64.b64encode(json.dumps(bindings, separators=(',', ':')).encode())
+        post = self._queue_call('retention', plan['queueDirectory'], plan, stdin_bytes=encoded)
+        _atomic_json(attempt_dir / filename, post, mode=0o600)
 
     def _baseline_processes(self, state):
         pids = {x['pid'] for x in m.local(state['httpPort'], '/list').get('children', [])}
@@ -791,7 +837,7 @@ class ReleaseController:
                 or any(arg.endswith(b'/packages/happy-cli/dist/index.mjs') for arg in proc['args'])
             ):
                 pids.add(proc['pid'])
-        return [{key: proc[key] for key in ('pid', 'startTicks', 'cgroup')} for pid in sorted(pids) if (proc := m.process(pid))]
+        return [{key: proc.get(key) for key in ('pid', 'startTicks', 'cgroup', 'processGroup')} for pid in sorted(pids) if (proc := m.process(pid))]
 
     def _make_plan(self, manifest, stage, attempt_dir, unit_name):
         machine_id = Path(self.env['machineIdFile']).read_text().strip()
@@ -882,9 +928,9 @@ class ReleaseController:
         live_sessions = {child.get('happySessionId') for child in m.local(state['httpPort'], '/list').get('children', [])}
 
         def abandoned_preparation(row):
-            if row['state'] != 'preparing' or row['dispatched'] or row['reason'] != 'session_resuming':
+            if row['state'] != 'preparing' or row['dispatched'] or row.get('reason') != 'session_resuming':
                 return False
-            pid = row['processID']
+            pid = row.get('processID')
             if not isinstance(pid, int) or pid <= 0:
                 return False
             try:
@@ -897,16 +943,10 @@ class ReleaseController:
 
         abandoned = [row for row in before['uncertain'] if abandoned_preparation(row)]
         policy = manifest.get('policy') or DEFAULT_POLICY
-        require(
-            before['policy'] == policy
-            and not before['counts'].get('canceling')
-            and not any(
-                (row['state'] not in ('running', 'blocked') or row['reason'] not in ('observation_unavailable', 'turn_ended_process_unconfirmed', 'candidate_review', 'external_turn_running') or not row['dispatched'] or row['seq'] is None)
-                for row in before['uncertain']
-                if row not in abandoned
-            ),
-            'QUEUE_TRANSITION_PENDING',
-        )
+        # The actual eligibility check is under the machine ledger lock in queue-check.
+        # A missing send ACK or a pending stop must survive the switch with its original ID.
+        require(before['policy'] == policy and before['workerID'] == reg['id']
+                and before['machineID'] == reg['machineID'], 'QUEUE_WORKER_BINDING_CHANGED')
 
         cfg_info = m.CONFIG.lstat()
         fragment = m.command(['systemctl', 'show', m.UNIT, '-p', 'FragmentPath', '--value'])
@@ -921,6 +961,7 @@ class ReleaseController:
             'dropin': str(new_dropin),
             'sourceSHA': sha,
             'oldPID': proc['pid'],
+            'fencesQueueOnShutdown': status.get('fencesQueueOnShutdown') is True,
             'oldStartTicks': proc['startTicks'],
             'oldInvocationID': unit_props['InvocationID'],
             'oldEntry': str(old_dir / WORKER),
@@ -929,6 +970,7 @@ class ReleaseController:
             'newCliEntry': str(new_dir / CLI),
             'nodeExecutable': self.env['nodeExecutable'],
             'machineID': reg['machineID'],
+            'workerID': reg['id'],
             'queuePolicy': policy,
             'knownGlobalHolder': None,
             'queueDirectory': str(queue_dir),
@@ -957,6 +999,7 @@ class ReleaseController:
         probe_switch.config_metadata()
         probe_switch.effective_entry(plan['oldEntry'])
         before['handoff'] = self._queue_call('handoff', plan['queueDirectory'], plan, str(proc['pid']))
+        plan['activeTargets'] = before['handoff'].get('active', [])
         before['memory'] = {
             line.split(':')[0]: line.split(':')[1].strip()
             for line in Path('/proc/meminfo').read_text().splitlines()
@@ -1061,12 +1104,7 @@ class ReleaseController:
                     switch.status_sink = lambda _rep: _sync_summary(self.root, pins, manifest)
                     switch.baseline = self._baseline_processes(state)
                     require(switch.run(), 'SESSION_IDENTITY_CHANGED')
-                    frozen = attempt_dir / f'after-stop-{plan["oldPID"]}'
-                    proof = read_json(frozen / 'queue-validation.json')
-                    bindings = {k: proof[k] for k in ('taskBindings', 'workspaceBindings')}
-                    encoded = base64.b64encode(json.dumps(bindings, separators=(',', ':')).encode()).decode()
-                    post = self._queue_call('retention', plan['queueDirectory'], plan, stdin_bytes=encoded.encode())
-                    _atomic_json(attempt_dir / 'queue-after.json', post, mode=0o600)
+                    self._verify_retention(plan, attempt_dir, plan['oldPID'], 'queue-after.json')
                     current = m.process(switch.report['worker']['pid'])
                     require(current and current['pid'] == int(m.LOCK.read_text()) and m.sha(m.CONFIG) == plan['oldConfigSHA256'], 'PROCESS_OR_CONFIG_CHANGED')
                     live_env = worker_env(current['pid'])
@@ -1127,6 +1165,9 @@ class ReleaseController:
             unit_props = m.unit()
             proc = m.process(state['pid'])
             require(proc and plan['newEntry'].encode() in proc['args'] and unit_props['MainPID'] == str(proc['pid']), 'ROLLBACK_WORKER_CHANGED')
+            # Rollback may be hours later. Start from the candidate's current jobs.
+            handoff = self._queue_call('handoff', plan['queueDirectory'], plan, str(proc['pid']))
+            plan['activeTargets'] = handoff.get('active', [])
             switch = ReleaseTransaction(plan, env=self.env, queue_fn=self._queue_call)
             switch.status_sink = lambda _rep: _sync_summary(self.root, pins, manifest)
             switch.owner = {'pid': proc['pid'], 'startTicks': proc['startTicks'], 'entry': plan['newEntry'], 'invocationID': unit_props['InvocationID']}
@@ -1139,6 +1180,12 @@ class ReleaseController:
             switch.recover()
             require(switch.report['phase'] == 'original-worker-restored', 'ROLLBACK_NOT_CONFIRMED')
             self._replace_cli_link(Path(plan['newCliEntry']), Path(plan['oldCliEntry']))
+            try:
+                self._verify_retention(plan, attempt_dir, proc['pid'], 'queue-after-rollback.json')
+                require(not switch.report.get('changedOriginalSessionPIDs'), 'SESSION_IDENTITY_CHANGED')
+            except Exception:
+                switch.record('recovery-unconfirmed', rollback='operator-required', globalCLI=plan['oldCliEntry'])
+                raise
             switch.record('rollback-complete', globalCLI=plan['oldCliEntry'])
             return _sync_summary(self.root, pins, manifest)
 

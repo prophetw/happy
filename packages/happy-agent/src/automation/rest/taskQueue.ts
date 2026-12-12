@@ -67,6 +67,13 @@ const activeTaskLimit = 1000;
 const defaultHotTerminalLimit = 128;
 const defaultHotCancellationLimit = 128;
 const defaultHotPayloadTargetBytes = 2 * 1024 * 1024;
+function cancelRecovery(reason?: string) {
+    if (reason === 'cancel_waiting_for_exit') return '已请求停止，等待原会话进程及进程组退出。';
+    if (reason === 'cancel_target_unverified') return '无法核实原执行实例，已禁止向当前进程发出停止信号。';
+    if (reason === 'authorization_revoked_execution_unconfirmed') return '授权已撤销，等待本机确认原进程组退出。';
+    if (reason === 'observation_unavailable') return '暂时无法核对原会话进程及进程组的退出状态。';
+    return '停止请求尚未确认，等待原实例的管理凭据或进程组退出证据。';
+}
 const schedulerRefreshMs = 5_000;
 const schedulerPresenceMs = 10_000;
 const coldTaskShardCount = 64;
@@ -169,6 +176,8 @@ export class TaskQueue {
     private store: MetadataStore;
     private verifiedCache?: { signature: string; state: State; canonicalJson: string };
     private cleanedOrphanTmp = false;
+    /** Late completions after a bounded worker drain must not write past ownership release. */
+    closeWriter() { this.access.readOnly = true; }
     readonly policy: ConcurrencyPolicy;
     /** Compatibility for explicit old callers; absent machine limit has no artificial ceiling. */
     get maxConcurrency() { return this.policy.machineConcurrency ?? Infinity; }
@@ -666,7 +675,11 @@ export class TaskQueue {
             const c = s.cancellations.find(c => c.grantID === grantID && c.requestID === requestID) ?? cold!.cancellation(grantID, requestID);
             if (!c) return null;
             const active = s.tasks.filter(t => c.taskIDs.includes(t.id) && !terminalTask(t));
-            return { requestID, sessionID: c.sessionID, targeted: !!c.sendRequestID, state: active.length || !c.sendRequestID ? 'cancel_requested' : 'cancelled', executionState: active.length || !c.sendRequestID ? 'canceling' : 'cancelled' };
+            return { requestID, sessionID: c.sessionID, targeted: !!c.sendRequestID,
+                ...(c.sendRequestID && active[0] ? {
+                    queueReason: active[0].reason ?? 'cancel_stop_unconfirmed', recovery: cancelRecovery(active[0].reason),
+                } : {}),
+                state: active.length || !c.sendRequestID ? 'cancel_requested' : 'cancelled', executionState: active.length || !c.sendRequestID ? 'canceling' : 'cancelled' };
         }, true);
     }
     cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
@@ -705,7 +718,9 @@ export class TaskQueue {
                     const source = releaseReview(s, t);
                     if (source) wake.add(source);
                     if (t.workspaceID) wake.add(t.workspaceID);
-                } else t.state = 'canceling';
+                } else if (t.state !== 'canceling') {
+                    t.state = 'canceling'; t.reason = 'cancel_stop_unconfirmed';
+                }
             }
             return tasks;
         });
@@ -791,6 +806,8 @@ export class TaskQueue {
             if (pending || reviewing || s.tasks.some(other => other.id !== id && occupiesSlot(other) && conflicts(task.resources, other.resources))) {
                 task.state = 'waiting-resource'; task.reason = pending ? 'legacy_observation' : reviewing ? 'candidate_review' : 'resource-wait'; return false;
             }
+            // A successful resume acquired the new runner after the original resource claim.
+            if (task.workspaceID && task.reason === 'session_resuming') task.resourceAt = Date.now();
             task.dispatched = true;
             task.reason = undefined;
             return true;
@@ -904,6 +921,7 @@ export class TaskQueue {
         else if ((t.reason === 'PROJECT_BINDING_CHANGED' || t.reason === 'PROJECT_PATH_CHANGED') && t.state === 'failed' && !t.dispatched) recovery = '项目目录绑定或路径已变化，本次未送达。';
         else if (t.reason === 'WORKTREE_BINDING_CHANGED' && t.state === 'failed' && !t.dispatched) recovery = '会话工作目录绑定已变化，本次未送达。';
         else if (t.reason === 'authorization_revoked' && t.state === 'failed' && !t.dispatched) recovery = '项目连接授权已撤销或失效，本次未送达。';
+        else if (t.state === 'canceling') recovery = cancelRecovery(t.reason);
         else if (t.reason === 'turn_interrupted_awaiting_user') recovery = '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';

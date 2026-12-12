@@ -484,6 +484,8 @@ export type PersistedSession = {
   /** Explicit owner handoff. Retained independently of the stopped-session cache. */
   codexSleep?: PersistedCodexSleep;
   sleepGeneration?: string;
+  /** Kernel identity captured by the daemon that spawned this specific task runner. */
+  taskOwner?: { workerID: string; workspaceID: string; identity: import('happy-agent/automation').LinuxProcessIdentity };
 };
 
 type SessionsFile = {

@@ -6,7 +6,9 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
-import { hash } from '../journal';
+import { hash, Journal } from '../journal';
+import { ApiError } from './schema';
+import { ScopedWorker } from './worker';
 import { canonicalBody } from './auth';
 import { methods } from '../control';
 import { TaskQueue } from './taskQueue';
@@ -245,10 +247,97 @@ it('keeps distinct Worker owners separate while sharing the machine ceiling',asy
     expect(f.state('two')).toBe('queued');await other.worker.scheduler.tick();expect(f.state('one')).toBe('running');expect(f.state('two')).toBe('running');
     const c=await f.create('c');await f.send(c.sessionID,'three');await Promise.all([f.tick(),other.worker.scheduler.tick()]);expect(f.state('three')).toBe('queued');
 });
-it('reconciles an actual persisted send after its ACK is lost without duplicate process input',async()=>{
-    const f=setup(),a=await f.create('a');await f.send(a.sessionID,'one');writeFileSync(join(f.root,'lose-ack'),'');await f.tick();expect(f.state('one')).toBe('blocked');
-    const restarted=fixtureWorker(f.root);await restarted.worker.scheduler.tick();expect(f.state('one')).toBe('running');expect(f.messages(a.sessionID).filter(m=>m.localId)).toHaveLength(1);
-    await until(()=>f.messages(a.sessionID).length>=2);f.release('one');await until(async()=>{await restarted.worker.scheduler.tick();return f.state('one')==='completed';});
+
+// Intercept the fresh grant check between the durable core claim and Relay.
+function atFinalAuthorization(f: ReturnType<typeof setup>, action: () => Promise<void>) {
+    const { registration } = JSON.parse(readFileSync(join(f.root, 'config.json'), 'utf8'));
+    const directory = join(f.root, 'worker');
+    const journal = new Journal(join(directory, hash('client-a\ngrant-a')));
+    const worker = new ScopedWorker(registration, f.transport, directory, async () => f.grant('grant-a'),
+        Date.now, undefined, async id => {
+            if (journal.get('first')?.state === 'unknown') await action();
+            return f.grant(id);
+        }, join(f.root, 'queue'));
+    return { worker, journal };
+}
+
+it.each(['INVALID_PROOF', 'CONTROL_UNAVAILABLE_OR_UNKNOWN', 'GRANT_REVOKED'])(
+    'keeps a final authorization failure (%s) before dispatch and recovers only an eligible original send', async code => {
+        const f = setup(), { sessionID } = await f.create('create', { mode: 'legacy' });
+        const { queueID } = await f.send(sessionID, 'first');
+        const send = vi.spyOn(f.transport, 'send');
+        const { worker, journal } = atFinalAuthorization(f, async () => { throw new ApiError(code, code === 'CONTROL_UNAVAILABLE_OR_UNKNOWN' ? 503 : 403); });
+        await worker.scheduler.tick();
+        expect(journal.get('first')).toMatchObject({ state: 'unknown', sessionID });
+        expect(send).not.toHaveBeenCalled();
+        const receipt = () => f.call('requests.get', { requestID: 'first' }).then(reply => reply.data);
+        const revoked = code === 'GRANT_REVOKED';
+        expect(await receipt()).toMatchObject({ queueID, executionDispatched: false, executionState: revoked ? 'failed' : 'queued',
+            queueReason: revoked ? 'authorization_revoked' : 'execution_unavailable:' + code });
+        const restarted = fixtureWorker(f.root);
+        restarted.transport.send = f.transport.send;
+        if (!revoked) restarted.worker.queue.update(queueID, task => { delete task.notBefore; });
+        await Promise.all([f.tick(), restarted.worker.scheduler.tick()]);
+        expect((await f.send(sessionID, 'first')).queueID).toBe(queueID);
+        expect(await receipt()).toMatchObject({ queueID, executionDispatched: !revoked, executionState: revoked ? 'failed' : 'running' });
+        expect(send).toHaveBeenCalledTimes(revoked ? 0 : 1);
+        expect(f.messages(sessionID).filter(row => row.localId)).toHaveLength(revoked ? 0 : 1);
+        if (!revoked) expect(journal.get('first')).toMatchObject({ state: 'submitted', seq: 1 });
+    });
+
+it('lets a targeted cancellation win during final authorization without sending or stopping a session', async () => {
+    const f = setup(), { sessionID } = await f.create('create', { mode: 'legacy' });
+    await f.send(sessionID, 'first');
+    const peer = fixtureWorker(f.root);
+    const { worker } = atFinalAuthorization(f, async () => {
+        await peer.call('sessions.cancel', { sessionID, requestID: 'cancel', sendRequestID: 'first', queuedOnly: true });
+    });
+    await worker.scheduler.tick();
+    await peer.worker.scheduler.tick();
+    expect((await f.call('requests.get', { requestID: 'first' })).data).toMatchObject({ executionDispatched: false, executionState: 'cancelled' });
+    expect(f.messages(sessionID)).toHaveLength(0);
+    expect(peer.state(sessionID)).toBe('running');
+});
+
+it('persists dispatch before transport and never retries a missing delivery on an empty session', async () => {
+    const f = setup(), { sessionID } = await f.create('create', { mode: 'legacy' });
+    const { queueID } = await f.send(sessionID, 'first');
+    const peer = fixtureWorker(f.root);
+    let committed: boolean | undefined;
+    const send = vi.spyOn(f.transport, 'send').mockImplementation(async () => {
+        committed = peer.worker.queue.taskByRequest('grant-a', 'first')?.dispatched;
+        throw new ApiError('CONTROL_UNAVAILABLE_OR_UNKNOWN', 503);
+    });
+    peer.transport.send = f.transport.send;
+    await f.tick();
+    expect(committed).toBe(true);
+    await peer.worker.scheduler.tick();
+    await Promise.all([peer.worker.scheduler.tick(), f.tick()]);
+    expect(await f.send(sessionID, 'first')).toMatchObject({ queueID, executionState: 'blocked',
+        executionDispatched: true, queueReason: 'dispatch_receipt_unknown' });
+    expect(f.messages(sessionID)).toHaveLength(0);
+    expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each(['ACK', 'journal update'])('reconciles an actual persisted send after its %s is lost without duplicate process input', async loss => {
+    const f = setup(), { sessionID } = await f.create('a');
+    await f.send(sessionID, 'one');
+    const send = vi.spyOn(f.transport, 'send');
+    if (loss === 'ACK') writeFileSync(join(f.root, 'lose-ack'), '');
+    const failingSave = loss === 'journal update' ? vi.spyOn(Journal.prototype, 'save').mockImplementationOnce(() => {
+        throw Error('fixture_receipt_write_failed');
+    }) : undefined;
+    try { await f.tick(); } finally { failingSave?.mockRestore(); }
+    expect(f.state('one')).toBe('blocked');
+    const restarted = fixtureWorker(f.root);
+    restarted.transport.send = f.transport.send;
+    await restarted.worker.scheduler.tick();
+    expect(f.state('one')).toBe('running');
+    expect(f.messages(sessionID).filter(m => m.localId)).toHaveLength(1);
+    await until(() => f.messages(sessionID).length >= 2);
+    f.release('one');
+    await until(async () => { await restarted.worker.scheduler.tick(); return f.state('one') === 'completed'; });
+    expect(send).toHaveBeenCalledTimes(1);
 });
 it('recovers a genuinely killed dispatcher before its send boundary and fails stopped task processes without replay',async()=>{
     const f=setup(),a=await f.create('a');await f.send(a.sessionID,'one');

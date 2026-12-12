@@ -30,6 +30,58 @@ function fixture(resume?: QueueExecutor['resume']) {
     };
 }
 
+it.each([true, false])('fences dispatch at the transport boundary during shutdown, cancelled = %s', async cancel => {
+    const f = fixture();
+    const send = vi.fn(async () => ({ seq: 1, id: 'never' }));
+    const old = new TaskScheduler(f.queue, {
+        ...f.executor,
+        prepareAndSend: async (_, dispatch) => {
+            old.fenceDispatch();
+            if (cancel) await old.cancel('grant', 'session', 'cancel', 'send');
+            return dispatch(send);
+        },
+    }, 'worker');
+    await old.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(old.dispatch()).toEqual([]);
+    expect(f.queue.tasks()[0]).toMatchObject({ dispatched: false, state: cancel ? 'cancelled' : 'queued' });
+    await f.scheduler.tick();
+    expect(f.counts()).toEqual({ sends: cancel ? 0 : 1, stops: 0 });
+});
+
+it('rejects late writes after the bounded handoff and leaves an unsent task for the new owner', async () => {
+    const f = fixture();
+    f.scheduler.fenceDispatch();
+    f.queue.closeWriter();
+    expect(() => f.queue.claim('worker')).toThrow();
+    const next = new TaskQueue(f.root, {}, { machineID: 'machine' });
+    await new TaskScheduler(next, f.executor, 'worker').tick();
+    expect(next.tasks()[0]).toMatchObject({ dispatched: true, state: 'running' });
+    expect(f.counts().sends).toBe(1);
+});
+
+it('keeps the original cancellation and lease across a late send receipt until group exit', async () => {
+    const f = fixture();
+    const stop = vi.fn(async (): Promise<void | 'unconfirmed'> => 'unconfirmed');
+    const send = vi.fn(async () => {
+        await old.cancel('grant', 'session', 'cancel', 'send');
+        old.fenceDispatch();
+        return { seq: 7, id: 'late' };
+    });
+    const old = new TaskScheduler(f.queue, { ...f.executor, send, stop }, 'worker');
+    await old.tick();
+    expect(f.queue.tasks()[0]).toMatchObject({ state: 'canceling', seq: 7, messageID: 'late', dispatched: true });
+    expect(f.queue.cancellation('grant', 'cancel')).toMatchObject({ queueReason: 'cancel_stop_unconfirmed' });
+    f.observe({ process: 'stopping', outcome: 'cancelled', cursor: 11 });
+    await f.scheduler.tick();
+    expect(f.queue.cancellation('grant', 'cancel')).toMatchObject({ state: 'cancel_requested', queueReason: 'cancel_waiting_for_exit' });
+    f.observe({ process: 'stopped', cursor: 11 });
+    await f.scheduler.tick();
+    expect(f.queue.cancellation('grant', 'cancel')).toMatchObject({ state: 'cancelled' });
+    expect(send).toHaveBeenCalledOnce();
+    expect(f.counts()).toEqual({ sends: 0, stops: 1 });
+});
+
 it('closes a partial turn without stopping or replaying the persistent CodeBuddy process', async () => {
     const f = fixture();
     await f.scheduler.tick();

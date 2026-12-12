@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -406,6 +407,44 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
             self.assertIn('CANDIDATE_CHANGED', res_tamper['issues'])
             cli_file.write_bytes(orig_bytes)
 
+    def test_pre_upgrade_worker_cannot_commit_dispatch_during_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger_lock = Path(td) / '.queue-lock'
+            ledger_lock.touch(mode=0o600)
+            plan = dict(directory=td, dropin='unused', oldPID=1, oldStartTicks='1', oldEntry='old',
+                        oldInvocationID='owner', queueDirectory=td)
+            switch = wr.ReleaseTransaction(plan, env={}, queue_fn=None)
+            def claim():
+                with ledger_lock.open('rb') as fd:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(sw.Switch, 'stop', side_effect=lambda _: claim()):
+                with self.assertRaises(BlockingIOError):
+                    switch.stop('old')
+                claim()
+                plan['fencesQueueOnShutdown'] = True
+                switch.stop('old')
+
+    def test_release_distinguishes_cancelled_group_from_unexplained_loss_or_pid_reuse(self):
+        target = dict(id='task', sessionID='s', processID=123, workerID='w', grantID='g')
+        plan = dict(directory='.', dropin='unused', oldPID=1, oldStartTicks='1', oldEntry='old',
+                    oldInvocationID='owner', queueDirectory='queue', activeTargets=[dict(target, startTicks='100')])
+        status = {'cancelled': []}
+        switch = wr.ReleaseTransaction(plan, env={}, queue_fn=lambda *_: status)
+        switch.baseline = [dict(pid=pid, processGroup=123, startTicks='100', cgroup='test') for pid in (123, 124)]
+        with patch.object(sw, 'process', return_value=None) as probe, patch.object(wr.time, 'sleep'), \
+                patch.object(wr.os, 'kill', side_effect=ProcessLookupError) as check, patch.object(switch, 'record'):
+            self.assertEqual(switch.changed_sessions(), [123, 124])
+            status['cancelled'] = [dict(target, grantID='other')]
+            self.assertEqual(switch.changed_sessions(), [123, 124])
+            status['cancelled'] = [target]
+            self.assertEqual(switch.changed_sessions(), [])
+            check.assert_called_once_with(-123, 0)
+            check.side_effect = None
+            self.assertEqual(switch.changed_sessions(), [123, 124])
+            check.side_effect = ProcessLookupError
+            probe.return_value = dict(startTicks='101', cgroup='test')
+            self.assertEqual(switch.changed_sessions(), [123, 124])
+
     def test_end_to_end_two_stage_interruption_rollback_and_same_id_retry(self):
         with tempfile.TemporaryDirectory() as td:
             f = self._build_fixture(Path(td))
@@ -528,13 +567,16 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                 if Path(c[1]).name == 'check-worker-queue.mjs':
                     return SimpleNamespace(
                         returncode=0,
-                        stdout=json.dumps({'policy': wr.DEFAULT_POLICY, 'globalHolders': [], 'uncertain': [], 'counts': {}}).encode(),
+                        stdout=json.dumps({'policy': wr.DEFAULT_POLICY, 'globalHolders': [], 'workerID': 'w1',
+                                           'machineID': '5b58110d57254c4ea4afecc4d0662e2e', 'uncertain': [
+                                               {'state': 'blocked', 'reason': 'dispatch_receipt_unknown', 'dispatched': True},
+                                               {'state': 'canceling', 'dispatched': True}], 'counts': {'canceling': 1}}).encode(),
                         stderr=b'',
                     )
                 if Path(c[1]).name == 'queue-check.mjs':
                     action = c[2]
                     if action == 'cold-baseline':
-                        return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True, 'taskBindings': [{'id': 't1'}], 'workspaceBindings': []}).encode(), stderr=b'')
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True, 'taskBindings': [{'id': 't1'}], 'workspaceBindings': [], 'cancelBindings': []}).encode(), stderr=b'')
                     if action in ('handoff', 'compatibility', 'retention'):
                         return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True}).encode(), stderr=b'')
                 raise AssertionError(f'Unexpected dev command: {c}')
@@ -657,6 +699,10 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                     (f.queue_dir / 'ledger.json').write_text('{"seq":3}\n')
                     rb_res = ctl_b.rollback('stage-b')
                     self.assertEqual(rb_res['verdict'], 'rolled_back')
+                    self.assertTrue((dest_b / 'attempts/attempt-2/queue-after-rollback.json').is_file())
+                    timing = json.loads((dest_b / 'attempts/attempt-2/status.json').read_text())
+                    self.assertGreaterEqual(timing['stopToReadyMs'], 0)
+                    self.assertGreaterEqual(timing['rollbackStopToReadyMs'], 0)
                     self.assertFalse(Path(chk_b2['dropin']).exists())
                     self.assertTrue(Path(chk_a['dropin']).exists())
                     self.assertEqual(sim['entry'], str(f.pkg_a / wr.WORKER))

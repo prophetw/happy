@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { createWorkspaceFailure, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
 import type { AutomationCreateBinding, AutomationCreateCode, AutomationCreateLaunch } from './automationCreate';
+import type { StopBinding } from './automationHandoff';
 
 type CreateAttempt = { id: string; digest: string; previous: string | null; titleDigest?: string };
 function createAttempt(value: unknown): CreateAttempt {
@@ -28,6 +29,8 @@ type Receipt = {
     workspaceFailure?: string;
     launchID?: string;
     launchPid?: number;
+    stopTarget?: string;
+    stopEvidence?: string;
     /** Fully-resolved launch selection; IDs only, never prompts or keys. */
     options?: ResolvedTaskOptions;
 };
@@ -37,6 +40,7 @@ type Dependencies = {
     spawn: (directory: string, options: ResolvedTaskOptions, environment: Record<string, string> | undefined,
         automationCreate: AutomationCreateLaunch) => Promise<{ type: string; sessionId?: string }>;
     stop: (sessionID: string) => boolean;
+    stopBinding?: (sessionID: string) => StopBinding | undefined;
     // A false value is not evidence of exit. Only the owner may attest stopped.
     observe: (sessionID: string) => 'running' | 'stopping' | 'stopped' | 'unknown';
     /**
@@ -125,7 +129,7 @@ export function createAutomationControl(deps: Dependencies) {
         const dir = openSync(deps.directory, 'r');
         try { fsyncSync(dir); } finally { closeSync(dir); }
     };
-    const view = ({ launchID, launchPid, ...receipt }: Receipt) => {
+    const view = ({ launchID, launchPid, stopTarget, stopEvidence, ...receipt }: Receipt) => {
         const interrupted = receipt.state === 'pending' && !inFlight.has(receipt.requestID);
         const trackingLost = receipt.errorCode === 'SPAWN_REGISTRATION_PENDING' && !awaitingRegistration.has(receipt.requestID);
         return { ...receipt,
@@ -166,6 +170,18 @@ export function createAutomationControl(deps: Dependencies) {
         });
     };
 
+    const issueStop = (receipt: Receipt) => {
+        try {
+            receipt.state = deps.stop(receipt.sessionID!) ? 'cancel_requested' : 'unknown';
+        } catch {
+            receipt.state = 'unknown';
+            receipt.errorCode = 'DISPATCH_NOT_CONFIRMED';
+        }
+        try { persist(receipt, false); }
+        finally { inFlight.delete(receipt.requestID); }
+        return view(receipt);
+    };
+
     const handle = async (input: unknown, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<unknown> => {
         try {
             const req = object(input);
@@ -184,6 +200,10 @@ export function createAutomationControl(deps: Dependencies) {
                 }));
                 return { version: 1, defaultAgent, agents };
             }
+            const changed = (owner?: StopBinding) => req.expectedPID !== undefined && deps.stopBinding
+                && (!owner || owner.pid !== req.expectedPID || typeof req.registeredBy === 'number' && owner.savedAt > req.registeredBy);
+            if (req.operation === 'status' && req.expectedPID !== undefined && changed(deps.stopBinding?.(identifier(req.sessionID))))
+                return { version: 1, sessionID: req.sessionID, process: 'unknown' };
             if (req.operation === 'status') return { version: 1, sessionID: identifier(req.sessionID), process: deps.observe(identifier(req.sessionID)) };
             const requestID = identifier(req.requestID);
             if (req.operation === 'request') {
@@ -241,16 +261,35 @@ export function createAutomationControl(deps: Dependencies) {
                 const closed: Receipt = {version:1,requestID,operation:'create',fingerprint:launchBinding,state:'withdrawn',createAttempt:attempt};
                 persist(closed, !previous); return view(closed);
             }
+            const owner = sessionID ? deps.stopBinding?.(sessionID) : undefined;
+            if (operation === 'cancel' && changed(owner))
+                return { version: 1, errorCode: 'CANCEL_TARGET_CHANGED' };
             if (previous?.state === 'withdrawn') {
                 if (operation !== 'create' || !attempt || previous.fingerprint !== launchBinding || previous.createAttempt?.id !== attempt.previous
                     || previous.createAttempt.digest !== attempt.digest) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
             } else if (previous) {
-                return previous.fingerprint === fingerprint && (!attempt || !previous.createAttempt || attempt.digest === previous.createAttempt.digest)
-                    ? view(previous) : { version: 1, errorCode: 'REQUEST_ID_CONFLICT' };
+                if (previous.fingerprint !== fingerprint || (attempt && previous.createAttempt && attempt.digest !== previous.createAttempt.digest))
+                    return { version: 1, errorCode: 'REQUEST_ID_CONFLICT' };
+                // Retry only once on newly authenticated management of the same generation.
+                // Old unbound receipts require the original confirmed launch predating the cancel.
+                if (operation === 'cancel' && previous.operation === 'cancel' && previous.requestID === requestID
+                    && previous.sessionID === sessionID && previous.state === 'unknown' && !previous.stopEvidence
+                    && owner?.evidence && (previous.stopTarget === owner.target || (!previous.stopTarget && owner.original
+                        && req.expectedPID === owner.pid && owner.savedAt <= statSync(path(requestID)).mtimeMs))) {
+                    previous.stopTarget = owner.target;
+                    previous.stopEvidence = owner.evidence;
+                    previous.state = 'pending';
+                    delete previous.errorCode;
+                    persist(previous, false);
+                    inFlight.add(requestID);
+                    return issueStop(previous);
+                }
+                return view(previous);
             } else if (attempt?.previous) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
             if (restriction === 'text') return { version: 1, errorCode: 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' };
             const receipt: Receipt = { version: 1, requestID, fingerprint, operation, state: 'pending', sessionID, createAttempt: attempt,
                 ...(operation === 'create' ? { options: launch, launchID: randomUUID() } : {}) };
+            if (owner) { receipt.stopTarget = owner.target; receipt.stopEvidence = owner.evidence; }
             // Only an exactly matched withdrawal may be replaced by a fresh pending receipt.
             persist(receipt, !previous);
             inFlight.add(requestID);
@@ -281,22 +320,20 @@ export function createAutomationControl(deps: Dependencies) {
                     inFlight.delete(requestID);
                 }
             }
-            try {
-                receipt.state = deps.stop(sessionID!) ? 'cancel_requested' : 'unknown';
-            } catch {
-                receipt.state = 'unknown';
-                receipt.errorCode = 'DISPATCH_NOT_CONFIRMED';
-            }
-            try { persist(receipt, false); }
-            finally { inFlight.delete(requestID); }
-            return view(receipt);
+            return issueStop(receipt);
         } catch {
             return { version: 1, errorCode: 'INVALID_REQUEST_OR_JOURNAL_UNAVAILABLE' };
         }
     };
-    return Object.assign(handle, { confirmCreate, matchesCreate: (binding: AutomationCreateBinding, pid: number, sessionID: string) => {
-        const receipt = currentCreate(binding);
-        return /^[a-zA-Z0-9_-]{1,128}$/.test(sessionID) && !!receipt && receipt.launchPid === pid && receipt.state !== 'failed'
-            && (!receipt.sessionID || receipt.sessionID === sessionID);
-    } });
+    return Object.assign(handle, { confirmCreate,
+        confirmedLaunch: (binding: AutomationCreateBinding, pid: number, sessionID: string) => {
+            const receipt = currentCreate(binding);
+            return receipt?.state === 'confirmed' && receipt.launchPid === pid && receipt.sessionID === sessionID;
+        },
+        matchesCreate: (binding: AutomationCreateBinding, pid: number, sessionID: string) => {
+            const receipt = currentCreate(binding);
+            return /^[a-zA-Z0-9_-]{1,128}$/.test(sessionID) && !!receipt && receipt.launchPid === pid && receipt.state !== 'failed'
+                && (!receipt.sessionID || receipt.sessionID === sessionID);
+        },
+    });
 }

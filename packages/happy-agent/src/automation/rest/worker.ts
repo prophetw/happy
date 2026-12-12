@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
-import { TaskScheduler, candidateError, type Observation } from './taskScheduler';
+import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { retiredTextError, restrictedExecution, type TestEvidence } from './execution';
@@ -50,6 +50,7 @@ type TaskObservationCache = {
     lastInputSeq: number; lastInputManual: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
 };
+type TaskLaunch = 'check' | 'resume' | 'observe' | { dispatch: Dispatch };
 type TaskObserveContext = {
     selectCursor: (session: TransportSession) => number;
     onPage: (messages: any[], nextCursor: number, hasMore: boolean) => void;
@@ -57,7 +58,10 @@ type TaskObserveContext = {
 type ReclaimPolicyLookup = (target: WorkspaceReclaimScope) => Promise<'automatic' | 'manual' | 'unknown'>;
 
 export type AdmitWorkspace = (request: WorkspaceCreationScope & { choice: WorkspaceAdmission['choice'] }) => Promise<WorkspaceAdmission>;
-/** Independent worker-side policy check, not a trusted copy of the caller's scope. */
+// Internal control only. A missing launch PID cannot identify a safe cancellation target.
+const stopTarget = (task: QueueTask) => ({ expectedPID: task.processID ?? 0, registeredBy: task.resourceAt });
+
+/** Check worker policy independently of the caller's asserted scope. */
 export class ScopedWorker {
     readonly queue: TaskQueue;
     readonly scheduler: TaskScheduler;
@@ -92,16 +96,17 @@ export class ScopedWorker {
             projectOverrides,
         }, { machineID: registration.machineID, upgradeImplicitProjectDefault: registration.projectConcurrency === undefined });
         this.processProofs = processProofs ?? new SessionProcessProofs(join(this.queue.directory, 'session-process-proofs'), registration.machineID);
-        const run = (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume' | 'observe',
+        const run = (t: QueueTask, command: Record<string, unknown>, launch?: TaskLaunch,
             observeContext?: TaskObserveContext) => this.run({ id: t.id, workerID: registration.id, grantID: t.grantID,
-            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch, observeContext);
+            command, deadline: this.now() + 60000 }, () => this.currentGrant(t), true, launch, observeContext, t);
         this.scheduler = new TaskScheduler(this.queue, {
             stopped: async t => {
                 // The owner can attest exit after session keys expire. Requiring a
                 // decryptable session first would leave the original lease stuck forever.
                 const machine = (await this.transport.machines()).find(m => m.id === registration.machineID);
                 if (!machine) return false;
-                return (await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: t.sessionID })).process === 'stopped';
+                return (await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: t.sessionID,
+                    ...(t.state === 'canceling' && stopTarget(t)) })).process === 'stopped';
             },
             authorize: async t => {
                 const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, 'check');
@@ -137,13 +142,16 @@ export class ScopedWorker {
                 if (!result.ok) throw new ApiError(result.error?.code ?? 'EXECUTION_UNAVAILABLE', 503);
                 return result.data.sessionID;
             }),
-            send: async t => {
-                const result: any = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID, requestID: t.requestID, text: t.text });
+            prepareAndSend: async (t, dispatch) => {
+                const result = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID, requestID: t.requestID, text: t.text }, { dispatch });
                 if (!result.ok || result.data?.state !== 'submitted' || typeof result.data.seq !== 'number') throw new ApiError(result.error?.code ?? 'DISPATCH_UNKNOWN', 503);
                 return { seq: result.data.seq, id: result.data.messageID };
             },
-            stop: async t => { const result: any = await run(t, { version: 1, method: 'sessions.cancel', sessionID: t.sessionID, requestID: hash('queue-cancel:' + t.id) });
-                if (!result.ok) throw new ApiError('STOP_UNCONFIRMED', 503); },
+            stop: async t => {
+                const result = await run(t, { version: 1, method: 'sessions.cancel', sessionID: t.sessionID, requestID: hash('queue-cancel:' + t.id) });
+                if (result.error?.code === 'CANCEL_TARGET_CHANGED') return 'target-unverified';
+                return result.ok && result.data?.state === 'cancel_requested' ? undefined : 'unconfirmed';
+            },
         }, registration.id);
     }
     private async localSession(sessionID: string) {
@@ -515,7 +523,7 @@ export class ScopedWorker {
     }
     private async observeTask(
         t: QueueTask,
-        run: (t: QueueTask, command: Record<string, unknown>, launch?: 'check' | 'resume' | 'observe', observeContext?: TaskObserveContext) => Promise<any>,
+        run: (t: QueueTask, command: Record<string, unknown>, launch?: TaskLaunch, observeContext?: TaskObserveContext) => Promise<any>,
     ): Promise<Observation> {
         let sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
         let startedAt = t.startedAt, endedAt = t.endedAt;
@@ -632,8 +640,11 @@ export class ScopedWorker {
             });
             if (this.taskObservations.size > 1000) this.taskObservations.delete(this.taskObservations.keys().next().value!);
         }
-        const processID = (local.metadata as any)?.hostPid;
-        if (t.processID !== processID) this.queue.update(t.id, current => { current.processID = processID; });
+        const processID = local.daemonProcessID ?? (local.metadata as any)?.hostPid;
+        // A resumed session can acquire a different PID. Never retarget an already committed send.
+        if (!t.dispatched && t.processID !== processID) this.queue.update(t.id, current => {
+            if (!current.dispatched && current.state !== 'canceling') current.processID = processID;
+        });
         const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
         const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
         const queuedInput = lastInput > Math.max(lastStart, after);
@@ -697,7 +708,7 @@ export class ScopedWorker {
     }
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
     private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
-        launch?: 'check' | 'resume' | 'observe', observeContext?: TaskObserveContext): Promise<any> {
+        launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask): Promise<any> {
         const asserted = await authorize();
         const remoteRef = job.command.method === 'projects.remote-ref';
         const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
@@ -756,6 +767,12 @@ export class ScopedWorker {
                 }
                 await check(true); return { version: 1, ok: true, data: this.queue.receipt(task, this.checking()) };
             }
+            const cancellation = this.queue.cancellation(live.id, job.command.requestID);
+            if (cancellation?.targeted) {
+                const { targeted: _, ...data } = cancellation;
+                await check(true);
+                return { version: 1, ok: true, data };
+            }
         }
         const command = { ...job.command };
         let workspaces = this.queue.workspaces(live.id);
@@ -798,6 +815,7 @@ export class ScopedWorker {
                 return messagesBefore(s, before, limit);
             }),
             send: async (s, id, text) => {
+                if (typeof launch !== 'object') throw new ApiError('TASK_NOT_PREPARING', 409);
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
                 const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
@@ -806,7 +824,9 @@ export class ScopedWorker {
                     : w?.execution.mode==='worktree' && !w.execution.candidate
                         ? '\n\n【主干交付】如果本单获授权提交并推送主干，须先在原仓实际检出的本地主干安全合入，再从该主干普通推送并回读。禁止从任务 HEAD 或临时克隆直推远端主干。主检出受阻时保留候选并报告。按原授权处理仅提交、仅推任务分支或 PR。若本单仅部署已提交或封存制品、不向主干合入新代码，请直接使用指定封存制品或独立发布检出，无需操作或合入原仓本地主干。'
                         : '';
-                const send = () => this.transport.send(s, remoteID(id), text + (w ? candidateInstruction(w) : '') + instruction + delivery + (w?.permanentReclaim ? workspaceReportInstruction : ''));
+                const localID = remoteID(id);
+                const body = text + (w ? candidateInstruction(w) : '') + instruction + delivery + (w?.permanentReclaim ? workspaceReportInstruction : '');
+                const send = () => launch.dispatch(() => this.transport.send(s, localID, body));
                 return w ? withWorkspaceAccess(this.queue,w.id,send) : send();
             },
             rpc: async (m, input) => {
@@ -814,7 +834,10 @@ export class ScopedWorker {
                 const workspace = ['create','withdraw-create'].includes(String(input.operation)) ? workspaces.find(w => w.id === hash(`${live.id}\n${input.requestID}`) && w.cwd === input.directory) : undefined;
                 const call = () => {
                     if (workspace && input.operation === 'create') pinTaskSleepDirectory(this.queue, workspace);
-                    return this.transport.rpc(m, { ...input, ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
+                    return this.transport.rpc(m, { ...input,
+                        ...(target && (input.operation === 'cancel' || input.operation === 'status' && target.state === 'canceling')
+                            ? stopTarget(target) : {}),
+                        ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
                     ...(restrictedExecution(workspace.execution.mode) ? { HAPPY_TASK_RESTRICTION: workspace.execution.mode } : {}),
                     ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
@@ -1102,8 +1125,10 @@ export class ScopedWorker {
             delete command.queuedOnly;
             await check(true);
             const tasks = await this.scheduler.cancel(live.id, String(command.sessionID), cancel.requestID, sendRequestID, queuedOnly);
-            if (tasks.length && sendRequestID) return reply({ requestID: command.requestID, sessionID: command.sessionID, state: tasks.some(t => t.state === 'canceling') ? 'cancel_requested' : 'cancelled',
-                executionState: tasks.some(t => t.state === 'canceling') ? 'canceling' : 'cancelled' });
+            if (tasks.length && sendRequestID) {
+                const { targeted: _targeted, ...receipt } = this.queue.cancellation(live.id, cancel.requestID)!;
+                return reply(receipt);
+            }
             if (sendRequestID) throw new ApiError('NOT_FOUND', 404);
             if (!tasks.length && typeof command.sessionID === 'string') {
                 sessionCancelTarget = { sessionID: command.sessionID, requestID: cancel.requestID };
@@ -1211,6 +1236,9 @@ export class HTTPWorkerRunner {
     }
 
     async run(signal: AbortSignal, intervalMs: number, report: (event: WorkerPresenceEvent) => void) {
+        const fence = () => this.worker.scheduler.fenceDispatch();
+        if (signal.aborted) fence();
+        signal.addEventListener('abort', fence, { once: true });
         const active = new Map<string, Promise<void>>();
         let schedulerWork: Promise<void> | undefined;
         let lastScheduled = -Infinity;
@@ -1234,13 +1262,13 @@ export class HTTPWorkerRunner {
                     const job = await this.poll(active.size >= 4);
                     channelObserved = true; channelFailure = undefined;
                     // Observation/preparation must not starve gateway presence or receipt RPCs.
-                    if (!schedulerWork && this.now() - lastScheduled >= 1000) {
+                    if (!signal.aborted && !schedulerWork && this.now() - lastScheduled >= 1000) {
                         lastScheduled = this.now();
                         schedulerWork = this.worker.tick({ signal, onError: schedulerUnavailable })
                             .then(() => { schedulerFailure = undefined; notify(); }, schedulerUnavailable)
                             .finally(() => { schedulerWork = undefined; });
                     }
-                    if (job && !signal.aborted && !active.has(job.id)) {
+                    if (job && !active.has(job.id)) {
                         const work = this.handleJob(job, schedulerUnavailable).catch(unavailable).finally(() => active.delete(job.id));
                         active.set(job.id, work);
                     }
@@ -1249,6 +1277,7 @@ export class HTTPWorkerRunner {
                 await new Promise<void>(resolve => { const timer = setTimeout(done, intervalMs); function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); } signal.addEventListener('abort', done, { once: true }); if (signal.aborted) done(); });
             }
         } finally {
+            signal.removeEventListener('abort', fence);
             await Promise.allSettled([...active.values(), ...(schedulerWork ? [schedulerWork] : [])]);
             await this.worker.drain();
         }

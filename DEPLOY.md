@@ -679,6 +679,14 @@ python3 -I -B deploy/automation/worker-release.py \
   1. 向 `/var/lib/happy-automation-maintenance/<stage-dir>` 安装、运行 `--check` / `--launch` / `--rollback-launch`（或通过已授权宿主机 WSL root 入口执行）。
   2. 修改 `/etc/happy-control/worker.json` 中的能力策略（例如新增 CodeBuddy `fullAccess` 等注册配置字段）。
 
+#### 运行中交接
+
+可以带着在途任务、排队任务、取消中的任务及待核对的发送回执切换。发布协调器核对 Worker、机器、并发策略、授权绑定和定向取消记录。无法解释的整机排他占用、尚未判明的会话恢复和身份冲突仍会阻止切换。
+
+新版本收到停机信号后立即封住派发。对于没有此能力的旧版本，协调器先对现有 `.queue-lock` 加共享锁，直到旧实例退出，阻止它再提交新派发。切换使用 `KillMode=process`，确认旧 PID 退出、原所有权释放且冷备通过后才启动新实例。两版读取器校验同一代队列。只有原任务的取消终态和进程组退出均可核实时，原进程消失才算预期取消。
+
+维护状态中的 `stopToReadyMs` 和 `rollbackStopToReadyMs` 分别记录正向切换和回退从开始停止到新实例就绪检查通过的耗时，包含冷备与检查。控制面在此期间可能短暂不可用。另行核对业务会话 PID、启动时钟、cgroup 和执行进度。回退到旧版本可能失去已恢复的管理能力，保留原账本，按原 ID 查询。
+
 #### 3.2 原请求目录安装、预检、启动、续办与回退命令
 
 以下命令由已授权的 WSL `root` 通道执行（示例以单个 `stage_id` 为例；两阶段时先完成 `stage-a` 再执行 `stage-b`）：

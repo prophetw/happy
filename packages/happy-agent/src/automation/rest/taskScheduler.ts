@@ -7,14 +7,17 @@ export type Observation = { reportDigest?: string; resultCommit?: string; worktr
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
+type Sent = { seq: number; id: string };
+export type Dispatch = (send: () => Promise<Sent>) => Promise<Sent>;
+class DispatchSkipped extends Error {}
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
     observe: (task: QueueTask) => Promise<Observation>;
     resume?: (task: QueueTask) => Promise<string | undefined>;
-    send: (task: QueueTask) => Promise<{ seq: number; id: string }>;
-    stop: (task: QueueTask) => Promise<void>;
+    stop: (task: QueueTask) => Promise<void | 'unconfirmed' | 'target-unverified'>;
     stopped?: (task: QueueTask) => Promise<boolean>;
-};
+} & ({ send: (task: QueueTask) => Promise<Sent> }
+    | { prepareAndSend: (task: QueueTask, dispatch: Dispatch) => Promise<Sent> });
 const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
 const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(e.code);
 const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code) ? e.code : undefined;
@@ -23,6 +26,9 @@ export const candidateError = (e: unknown) => e instanceof ApiError && ['CANDIDA
 
 /** Scheduler death never makes an uncertain mutation eligible for replay. */
 export class TaskScheduler {
+    private fenced = false;
+    /** Synchronous with shutdown. Never wait for the models to finish their turns. */
+    fenceDispatch() { this.fenced = true; }
     private readonly work = new Map<string, Promise<void>>();
     constructor(readonly queue: TaskQueue, private executor: QueueExecutor, private workerID?: string) {}
     private start(task: QueueTask, action: () => Promise<void>) {
@@ -77,7 +83,10 @@ export class TaskScheduler {
                 }
                 // Cancellation requires exit evidence, not an old turn-end event.
                 if (current.state === 'canceling') {
-                    if (observation.process === 'stopped') { current.state = 'cancelled'; current.finishedAt = Date.now(); }
+                    // The status query must itself have checked the frozen cancellation target.
+                    if (task.state === 'canceling' && observation.process === 'stopped') {
+                        current.state = 'cancelled'; current.finishedAt = Date.now(); current.reason = 'execution_stopped';
+                    }
                 } else if (observation.candidateError) {
                     current.state = 'failed'; current.reason = observation.candidateError; current.finishedAt = Date.now();
                 } else if (observation.outcome && observation.outcome !== 'running' && !observation.externalRunning) {
@@ -105,17 +114,25 @@ export class TaskScheduler {
                 } else if (current.seq !== undefined || current.legacy && (observation.outcome === 'running' || observation.pendingInput)) { current.state = 'running'; current.reason = undefined; }
                 else { current.state = 'blocked'; current.reason = 'dispatch_receipt_unknown'; }
             });
-            if (current.state === 'canceling' && observation.process !== 'stopped') await this.executor.stop(current);
+            if (current.state === 'canceling' && observation.process !== 'stopped') await this.requestStop(current);
         } catch (e) {
             // The local process owner may still attest exit after grant revocation; it
             // does not disclose content or regain dispatch authority.
             let stopped = false; try { stopped = await this.executor.stopped?.(task) ?? false; } catch { /* Unknown keeps the lease. */ }
-            this.queue.update(task.id, t => { if (terminalTask(t)) return; if (stopped) { t.state = t.state === 'canceling' ? 'cancelled' : 'failed'; t.finishedAt = Date.now(); t.reason = 'execution_stopped'; } else t.reason = observeRevoked(e) ? 'authorization_revoked_execution_unconfirmed' : 'observation_unavailable'; });
+            this.queue.update(task.id, t => {
+                if (terminalTask(t) || t.state === 'canceling' && task.state !== 'canceling') return;
+                if (stopped) {
+                    t.state = t.state === 'canceling' ? 'cancelled' : 'failed';
+                    t.finishedAt = Date.now();
+                    t.reason = 'execution_stopped';
+                } else t.reason = observeRevoked(e) ? 'authorization_revoked_execution_unconfirmed' : 'observation_unavailable';
+            });
             if (e instanceof QueueLedgerError) throw e;
         }
     }
     dispatch(checking: () => readonly LegacyCheck[] = () => []) {
         const work: Promise<void>[] = [];
+        if (this.fenced) return work;
         // Ledger capacity bounds a tick; an absent machine ceiling must not impose 2/4.
         for (let n = 0; n < 1000; n++) {
             const task = this.queue.claim(this.workerID, checking());
@@ -128,6 +145,7 @@ export class TaskScheduler {
         try {
             await this.executor.authorize(task);
             let before = await this.executor.observe(task);
+            if (this.fenced) throw new DispatchSkipped();
             if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
             if (before.process === 'stopped') {
                 if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
@@ -155,11 +173,26 @@ export class TaskScheduler {
                 });
                 return;
             }
-            // Durable point of no automatic replay, before invoking the transport.
-            if (!this.queue.beginDispatch(task.id, checking())) return;
-            const sent = await this.executor.send({ ...task, dispatched: true });
+            // The worker still has to acquire its workspace and revalidate the grant.
+            // Keep cancellation and recovery possible until the actual transport call.
+            const dispatch: Dispatch = send => {
+                if (this.fenced || !this.queue.beginDispatch(task.id, checking())) throw new DispatchSkipped();
+                return send();
+            };
+            const executor = this.executor;
+            const sent = 'prepareAndSend' in executor
+                ? await executor.prepareAndSend(task, dispatch)
+                : await dispatch(() => executor.send({ ...task, dispatched: true }));
             this.queue.update(task.id, t => { t.seq = sent.seq; t.messageID = sent.id; if (t.state === 'preparing') t.state = 'running'; });
         } catch (e) {
+            if (e instanceof DispatchSkipped) {
+                if (this.fenced) this.queue.update(task.id, current => {
+                    if (current.state === 'preparing' && !current.dispatched) {
+                        current.state = 'queued'; current.reason = 'dispatcher_recovered';
+                    }
+                });
+                return;
+            }
             const invalidCandidate = candidateError(e);
             const denied = preDispatchDenied(e);
             this.queue.update(task.id, t => {
@@ -187,10 +220,24 @@ export class TaskScheduler {
         if (observed.length) await Promise.all(this.dispatch());
     }
     async drain() { await Promise.allSettled(this.work.values()); }
+    private async requestStop(task: QueueTask) {
+        const result = await this.executor.stop(task);
+        const reason = result === 'target-unverified' ? 'cancel_target_unverified'
+            : result === 'unconfirmed' ? 'cancel_stop_unconfirmed' : 'cancel_waiting_for_exit';
+        if (task.reason !== reason) this.queue.update(task.id, current => {
+            if (current.state === 'canceling') current.reason = reason;
+        });
+    }
     async cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
         const tasks = this.queue.cancel(grantID, sessionID, mutationID, requestID, queuedOnly);
         if (queuedOnly) return tasks;
-        for (const task of tasks.filter(t => t.state === 'canceling')) { try { await this.executor.stop(task); } catch { /* Keep intent and locks until independent exit evidence. */ } }
+        for (const task of tasks) {
+            if (task.state !== 'canceling') continue;
+            try { await this.requestStop(task); } catch (error) {
+                if (error instanceof QueueLedgerError) throw error;
+                // The intent and lease survive an unavailable owner.
+            }
+        }
         return tasks;
     }
 }
