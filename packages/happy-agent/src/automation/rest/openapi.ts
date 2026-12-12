@@ -1,5 +1,5 @@
 import { resolveDirectoriesSchema, directoryResultSchema } from './directories';
-import { bindDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
+import { bindDotProjectSchema, renewDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
 import { identifier } from './schema';
 import { z } from 'zod';
 import { remoteRefQuerySchema } from './remoteRefSchema';
@@ -18,9 +18,11 @@ function operation(path: string, verb: string, operationId: string, security: st
         responses: Object.fromEntries([200,202,400,401,403,404,409,413,426,429,503].map(status => [String(status), { description: status === 202 ? 'Mutation outcome uncertain: query the SAME requestID; no automatic redispatch.' : String(status), content: { 'application/json': { schema: { $ref: '#/components/schemas/Envelope' } } } }])) };
 }
 operation('/connections','post','requestConnection','ClientProof','Create pending consent only; no access until explicit approval.',scopeSchema);
-operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List workers, registered projects and previously verified directories for the authenticated account.');
+operation('/dot-projects/options','get','dotProjectOptions','OwnerBearer','List workers and projects. Supply all three optional fields to check the exact managed grants of one Dot.', undefined,
+    ['workspaceId','dotId','grantIDs'].map(name => ({ name, in:'query', schema: {type:'string'}, description: name === 'grantIDs' ? 'Up to 16 comma-separated grant UUIDs.' : 'UUID' })));
 operation('/dot-projects/resolve','post','resolveDotProjects','OwnerBearer','Resolve directories through the signed worker within owner-approved roots. Does not create a grant.',resolveDirectoriesSchema);
 operation('/dot-projects/bind','post','bindDotProject','OwnerBearer','Grant one explicitly selected project to the identified workspace and Dot. Retry with the original grant ID and SHA-256 of the complete host-held service bearer.',bindDotProjectSchema);
+operation('/dot-projects/renew','post','renewDotProject','OwnerBearer','Extend only the original managed grant expiry. Confirm the frozen owner, method set, directory, machine, credential digest and previous expiry. Retry an uncertain result with the identical request.',renewDotProjectSchema);
 operation('/dot-projects/revoke','post','revokeDotProject','OwnerBearer','Revoke the exact managed grant, including a binding still in transit. Existing running sessions retain their native lifecycle.',revokeDotProjectSchema);
 operation('/connections','get','listConnections','OwnerBearer','Same-origin owner approval UI only; never an automation API credential. Service grants include serviceToken metadata (issued/issuedAt/expiresAt and lastUsedAt, the last successful bearer authentication persisted at most once per minute).');
 operation('/connections/{id}','get','connectionStatus','ClientProof','Only the registered client that requested the connection. Includes the approved projects as projects[] with id/directory for every scope version.');

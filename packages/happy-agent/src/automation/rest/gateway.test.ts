@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { signedHeaders, canonicalBody } from './auth';
@@ -7,7 +7,7 @@ import { ProofClient } from './client';
 import { ScopedWorker } from './worker';
 import { callControlTool, startTask, toolContracts } from './mcp';
 import { hash, Journal } from '../journal';
-import type { QueueTask } from './taskQueue';
+import { TaskQueue, type QueueTask } from './taskQueue';
 
 const fixturePath = new URL('../../../examples/rest-fixture.ts', import.meta.url).pathname;
 const rigs: any[] = [];
@@ -608,6 +608,179 @@ describe('durable dispatch evidence', () => {
         expect(await create(r,grant,'disk')).not.toHaveProperty('dispatch');
         expect(r.spawnCount).toBe(0);
     });
+});
+
+it('hydrates historical session grants before caching the first post-restart create', async () => {
+    const r = await setup(), grant = await r.connect(), other = await r.connect();
+    await r.startWorker();
+    const old = (await create(r, grant, 'historical')).data.sessionID;
+    await r.restartGateway(); await r.startWorker();
+    const fresh = (await create(r, grant, 'fresh')).data.sessionID;
+    expect(fresh).not.toBe(old);
+    for (const id of [old, fresh]) {
+        expect((await r.client.request('GET', `/sessions/${id}/status`, undefined, grant)).ok).toBe(true);
+        expect((await r.client.request('GET', `/sessions/${id}/status`, undefined, other)).error.code).toBe('SCOPE_DENIED');
+    }
+    expect((await r.client.request('POST', `/sessions/${old}/messages`, { requestID: 'old-send', text: 'resume' }, grant)).ok).toBe(true);
+});
+
+describe('send claim recovery across Control restart', () => {
+    const body = { requestID: 'send-before-crash', text: 'original input' };
+    const post = (r: any, grant: string, input = body) => r.client.request('POST', '/sessions/existing/messages', input, grant);
+    const lookup = (r: any, grant: string) => r.client.request('GET', '/requests/' + body.requestID, undefined, grant);
+    async function loseClaim(upgraded = true) {
+        const r = await setup({ timeoutMs: 300 }), grant = await r.connect({sessionIDs: ['existing']});
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1, ...(upgraded && { sendFence: 1 }) });
+        await poll();
+        const pending = post(r, grant);
+        let job;
+        await vi.waitFor(async () => {
+            job = (await poll()).data;
+            expect(job?.command.method).toBe('sessions.send');
+        }, { interval: 10 });
+        expect(await pending).toMatchObject({error: {code: 'UNAVAILABLE_OR_UNKNOWN'}});
+        r.gatewayOptions.timeoutMs = 3000;
+        await r.restartGateway();
+        return { r, grant, job: job! };
+    }
+    it('durably excludes a delayed send before permitting only the same request and payload', async () => {
+        const { r, grant, job } = await loseClaim();
+        await r.startWorker();
+        const pending = await lookup(r, grant);
+        expect(pending.data).toMatchObject({ state: 'pending', sessionID: 'existing', requestID: body.requestID,
+            safeToRetrySameRequestID: true, queueReason: 'worker_not_reached' });
+        expect(pending).not.toHaveProperty('closedSend');
+        expect(r.sendAttempts).toBe(0);
+        await r.restartGateway();
+        // Simulate a previously authorized offer resuming just before enqueue.
+        const delayed = new ScopedWorker(r.registration, r.transport, join(r.dir, 'worker'),
+            async () => r.gateway.grants.active(grant), Date.now, undefined, undefined, join(r.dir, 'queue'));
+        await expect(delayed.execute({ ...job, deadline: Date.now() + 5000 })).rejects.toMatchObject({ code: 'REQUEST_ID_CONFLICT' });
+        expect(delayed.queue.tasks()).toHaveLength(0);
+        await r.startWorker();
+        expect((await post(r, grant, { ...body, text: 'changed' })).error.code).toBe('REQUEST_ID_CONFLICT');
+        const replies = await Promise.all([post(r, grant), post(r, grant), post(r, grant)]);
+        expect(replies.some(reply => reply.data?.queueID)).toBe(true);
+        await r.waitForSubmitted(grant, body.requestID);
+        expect(r.queueTasks()).toHaveLength(1);
+        expect(r.sendAttempts).toBe(1);
+    });
+    it('never reopens a claim made by a worker without the fence capability', async () => {
+        const { r, grant } = await loseClaim(false);
+        await r.startWorker();
+        for (const reply of [await lookup(r, grant), await post(r, grant)]) {
+            expect(reply.data?.safeToRetrySameRequestID).not.toBe(true);
+        }
+        expect(r.sendOffers).toHaveLength(0);
+        expect(r.queueTasks()).toHaveLength(0);
+    });
+    it('preserves an uncertain send journal even if there is no queue row', async () => {
+        const { r, grant, job } = await loseClaim();
+        new Journal(join(r.dir, 'worker', hash(`${r.clientIdentity.id}\n${grant}`))).save({
+            requestID: body.requestID, sessionID: 'existing', method: 'sessions.send', machineID: 'machineA',
+            fingerprint: hash(JSON.stringify({ method: 'sessions.send', sessionID: 'existing', text: body.text })), state: 'unknown',
+        });
+        await r.startWorker();
+        for (const receipt of [await lookup(r, grant), await post(r, grant)]) {
+            expect(receipt.data?.safeToRetrySameRequestID).not.toBe(true);
+        }
+        expect(r.gateway.store.get(`intent:${grant}:${body.requestID}`).claimID).toBe(job.id);
+        expect(r.sendAttempts).toBe(0);
+    });
+    it('does not re-offer a protected claim to a downgraded worker', async () => {
+        const r = await setup({ timeoutMs: 400, offerRetryMs: 0 }), grant = await r.connect({sessionIDs: ['existing']});
+        const poll = async (upgraded: boolean) => (await r.workerClient.request('POST', '/worker/poll',
+            {protocol: 1, ...(upgraded && {sendFence: 1})})).data;
+        await poll(true);
+        const pending = post(r, grant);
+        let job;
+        await vi.waitFor(async () => {
+            job = await poll(true);
+            expect(job?.command.method).toBe('sessions.send');
+        }, { interval: 10 });
+        expect(await poll(false)).toBeNull();
+        expect((await poll(true)).id).toBe(job!.id);
+        expect(await pending).toMatchObject({error: {code: 'UNAVAILABLE_OR_UNKNOWN'}});
+    });
+    it('keeps the original claim if a signed retry response lacks matching withdrawal evidence', async () => {
+        const { r, grant, job } = await loseClaim();
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1, sendFence: 1 });
+        await poll();
+        const pending = lookup(r, grant);
+        await vi.waitFor(async () => {
+            const check = (await poll()).data;
+            expect(check?.sendAttempt.id).toBe(job.id);
+            await r.workerClient.request('POST', '/worker/result', {jobID: check.id, result: {
+                version: 1, ok: true, closedSend: { ...check.sendAttempt, digest: 'f'.repeat(64) },
+                data: { requestID: body.requestID, sessionID: 'existing', state: 'pending', safeToRetrySameRequestID: true },
+            }});
+        }, { interval: 10 });
+        expect(await pending).toMatchObject({ error: { code: 'UNAVAILABLE_OR_UNKNOWN' } });
+        expect(r.gateway.store.get(`intent:${grant}:${body.requestID}`).claimID).toBe(job.id);
+    });
+    it('finds the original queue row after admission, lost ACK and restart without resending', async () => {
+        const r = await setup({timeoutMs: 600, offerRetryMs: 10000}), grant = await r.connect({sessionIDs: ['existing']});
+        await r.startWorker(); r.loseSendHandoff('result');
+        expect(await post(r, grant)).toMatchObject({ error: {code: 'UNAVAILABLE_OR_UNKNOWN'} });
+        expect(r.sendHandoffDrops).toBe(1);
+        const [{id}] = r.queueTasks();
+        await r.restartGateway(); await r.startWorker();
+        for (const receipt of [await lookup(r, grant), await post(r, grant)]) {
+            expect(receipt.data).toMatchObject({ queueID: id, requestID: body.requestID });
+            expect(receipt.data.safeToRetrySameRequestID).not.toBe(true);
+        }
+        await r.waitForSubmitted(grant, body.requestID);
+        expect(r.queueTasks()).toHaveLength(1);
+        expect(r.sendAttempts).toBe(1);
+    });
+    it('restores stopped Control, Worker and daemon snapshots including a cold receipt and an unacknowledged send', async () => {
+        const r = await setup({timeoutMs: 1200, offerRetryMs: 10000}), grant = await r.connect({sessionIDs: ['existing']});
+        await r.startWorker();
+        const sessionID = (await create(r, grant)).data.sessionID;
+        const first = { requestID: 'cold-send', text: 'finished input' };
+        expect((await post(r, grant, first)).ok).toBe(true);
+        await r.waitForSubmitted(grant, first.requestID);
+        r.complete('existing', 'cold-turn');
+        await r.pump();
+        r.loseSendHandoff('result');
+        expect(await post(r, grant)).toMatchObject({error: {code: 'UNAVAILABLE_OR_UNKNOWN'}});
+        expect(r.sendHandoffDrops).toBe(1);
+        await r.pump();
+        await r.stopWorker();
+        const key = `intent:${grant}:${body.requestID}`;
+        const claim = r.gateway.store.get(key);
+        expect(claim).toMatchObject({ claimID: expect.any(String), state: 'unknown' });
+        await r.gateway.app.close();
+        // Force the normal offload path on the small synthetic queue before copying.
+        const queue = new TaskQueue(join(r.dir, 'queue'), {}, { hotTerminalLimit: 0, machineID: r.registration.machineID });
+        queue.noteScheduler('snapshot-check');
+        const [cold, hot] = queue.tasks();
+        expect(cold).toMatchObject({state: 'completed', turnID: 'cold-turn'});
+        expect(hot).toMatchObject({requestID: body.requestID, dispatched: true, seq: expect.any(Number)});
+        expect(queue.hotTasks().map(t => t.id)).toEqual([hot.id]);
+        const snapshot = mkdtempSync(join(r.dir, 'stopped-'));
+        for (const name of ['gateway', 'worker', 'queue', 'daemon']) {
+            const source = join(r.dir, name), backup = join(snapshot, name);
+            cpSync(source, backup, {recursive: true});
+            renameSync(source, source + '-offline');
+            cpSync(backup, source, {recursive: true});
+        }
+        const restored = new Journal(join(r.dir, 'worker', hash(`${r.clientIdentity.id}\n${grant}`)));
+        for (const row of [cold, hot]) expect(restored.get(row.requestID)).toMatchObject({
+            sessionID: row.sessionID, state: 'submitted', messageID: row.messageID, seq: row.seq,
+        });
+        await r.restartGateway(); await r.startWorker();
+        expect(r.gateway.store.get(key)).toEqual(claim);
+        expect((await create(r, grant)).data.sessionID).toBe(sessionID);
+        for (const [input, row] of [[first, cold], [body, hot]] as const) {
+            const receipt = (await post(r, grant, input)).data;
+            expect(receipt).toMatchObject({ queueID: row.id, requestID: row.requestID, messageID: row.messageID, seq: row.seq });
+            expect(receipt.safeToRetrySameRequestID).not.toBe(true);
+        }
+        expect(r.spawnCount).toBe(1);
+        expect(r.sendAttempts).toBe(2);
+        expect(r.ciphertext.get('existing').filter((m: any) => m.localId)).toHaveLength(2);
+    }, 10000);
 });
 
 it('closes a registered create at the execution endpoint before retrying the original ID after gateway restart', async () => {

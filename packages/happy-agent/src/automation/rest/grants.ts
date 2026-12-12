@@ -13,7 +13,7 @@ export function dotClient(userID: string, binding: NonNullable<Connection['dotBi
 }
 
 export function withoutCredential(c: Connection) {
-    const { dotCredentialDigest: _digest, ...grant } = c;
+    const { dotCredentialDigest: _digest, dotRenewal: _receipt, ...grant } = c;
     return grant;
 }
 export type GrantEdit = {
@@ -92,6 +92,19 @@ export class Grants {
     }
     private invalidate(c: Connection, code: string): never {
         c.state = 'revoked'; this.persist(c); throw new ApiError(code, 403);
+    }
+    /** The managed token and its expiry live in the same atomic grant record. */
+    renewDot(c: Connection, receipt: NonNullable<Connection['dotRenewal']>) {
+        const now = this.now(), expiresAt = now + this.maxServiceGrantMs;
+        if (!c.dotBinding || c.credentialMode !== 'service-token-v1' || !['approved', 'expired'].includes(c.state)
+            || expiresAt <= c.expiresAt || this.find(c.id)?.expiresAt !== c.expiresAt) throw new ApiError('GRANT_CHANGED', 409);
+        this.checkClient(c);
+        const worker = this.workers.find(w => w.id === c.workerID && w.userID === c.userID);
+        if (!worker || hash(worker.publicKey) !== c.workerFingerprint) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
+        const renewed: Connection = { ...c, expiresAt, state: 'approved', dotRenewal: receipt };
+        checkBoundProjects(renewed, worker, now);
+        this.persist(renewed);
+        return renewed;
     }
     private checkClient(c: Connection) {
         if (c.credentialMode === 'service-token-v1') {

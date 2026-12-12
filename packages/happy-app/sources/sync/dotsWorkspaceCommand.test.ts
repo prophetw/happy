@@ -121,6 +121,33 @@ it('keeps one immutable pending command when two workspace views submit concurre
     await expect(saveDotsWorkspaceCommand(scope(), command)).resolves.toBe(false);
 });
 
+it('keeps new profile commands outside the old reader key range while blocking conflicting requests in either direction', async () => {
+    const bound = scope(), scopeKey = JSON.stringify([bound.encryption.anonID, bound.serverUrl, bound.sessionId, workspaceId]);
+    const clear = { schemaVersion: 1 as const, requestId, action: 'clear' as const, dotId };
+    const patch = { schemaVersion: 1 as const, action: 'update' as const, dotId, dotSessionId:dot.sessionId,
+        requestId:otherRequest, expectedEditVersion:'sha256:' + '1'.repeat(64), name:'新名称' };
+    const renewal = { schemaVersion: 1 as const, action: 'update' as const, dotId, dotSessionId:dot.sessionId,
+        requestId:workspaceId, renewProject:{machineID:'one',projectID:'alpha',lease:'sha256:' + '2'.repeat(64)} };
+    await saveDotsWorkspaceCommand(bound, clear);
+    const oldPending = [...mocks.values.entries()];
+    await expect(saveDotsWorkspaceCommand(bound, patch)).rejects.toThrow('dots_command_pending');
+    await expect(saveDotsWorkspaceCommand(bound, renewal)).rejects.toThrow('dots_command_pending');
+    expect([...mocks.values.entries()]).toEqual(oldPending);
+    await settleDotsWorkspaceCommand(bound, clear, applied);
+    const oldKeys = () => [...mocks.values.entries()].filter(([key]) => key === scopeKey || key.startsWith(scopeKey + ':'));
+    const oldReceipt = oldKeys();
+    expect(oldReceipt).toHaveLength(1);
+    for (const edit of [patch, renewal]) {
+        await expect(saveDotsWorkspaceCommand(bound, edit)).resolves.toBe(true);
+        expect(oldKeys()).toEqual(oldReceipt);
+        await expect(saveDotsWorkspaceCommand(bound, { ...clear, requestId:dotId })).rejects.toThrow('dots_command_pending');
+        await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toContainEqual({command:edit});
+        await settleDotsWorkspaceCommand(bound, edit, {...applied,requestId:edit.requestId,snapshot:{...snapshot,requestId:edit.requestId}});
+        expect(oldKeys()).toEqual(oldReceipt);
+        expect((await loadDotsWorkspaceCommandStates(bound)).find(s=>s.command.requestId===edit.requestId)?.result?.status).toBe('applied');
+    }
+});
+
 it('recovers a legacy clear while persisting an independent Dot write and settling both in either order', async () => {
     const bound = scope();
     const clear = { schemaVersion: 1 as const, requestId, action: 'clear' as const, dotId };
@@ -129,6 +156,8 @@ it('recovers a legacy clear while persisting an independent Dot write and settli
         await bound.encryption.encryptRaw({ schemaVersion: 1, serverUrl: bound.serverUrl,
             sessionId: bound.sessionId, workspaceId, command: clear }));
     await expect(saveDotsWorkspaceCommand(bound, other)).resolves.toBe(true);
+    await expect(saveDotsWorkspaceCommand(bound, { schemaVersion:1, action:'update', dotId, dotSessionId:dot.sessionId,
+        requestId:otherRequest, expectedEditVersion:'sha256:'+'a'.repeat(64), name:'改名' })).rejects.toThrow('dots_command_pending');
     await expect(saveDotsWorkspaceCommand(bound, { ...clear, requestId: workspaceId })).rejects.toThrow('dots_command_pending');
     await settleDotsWorkspaceCommand(bound, clear, applied);
     await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toEqual(expect.arrayContaining([{ command: clear, result: applied }, { command: other }]));

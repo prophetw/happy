@@ -99,6 +99,44 @@ const texts = (renderer: ReturnType<typeof create>) => renderer.root.findAllByTy
     .filter((value: unknown): value is string => typeof value === 'string');
 const management = (renderer: ReturnType<typeof create>) => renderer.root.findByType('Modal');
 
+it('submits a name-only patch with the version captured before another device changed the instruction', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    const version = 'sha256:' + 'a'.repeat(64);
+    const snapshot = { workspaceId: 'workspace-id', ok: true, dots: [dot], editVersions: { [dot.id]: version } };
+    mocks.data = { projection: { snapshot, receipts: {} } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '管理 写作助理'));
+    await act(async () => renderer.root.findAllByType('TextInput').find((node: any) => node.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('新名称'));
+    mocks.data = { projection: { snapshot: { ...snapshot, dots: [{ ...dot, instruction: '其他职责' }],
+        editVersions: { [dot.id]: 'sha256:' + 'b'.repeat(64) } }, receipts: {} } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
+        dotId: dot.id, dotSessionId: dot.sessionId, expectedEditVersion: version, name: '新名称' });
+    await act(async () => renderer.unmount());
+});
+
+it('offers explicit same-scope renewal for a verified expired project without submitting ordinary edits', async () => {
+    const lease = 'sha256:' + 'a'.repeat(64);
+    const project = { machineID: 'machine-a', projectID: 'alpha', lease };
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', ok: true, dots: [dot], projectSelectionEditor: 1 }, receipts: {} },
+        loadProjectOptions: vi.fn().mockResolvedValue({ machines:[{machineID: project.machineID,name:'开发机',directoryRoots:[]}],
+            projects:[{...project,directory:'/src/alpha',available:false,selected:true,verification:'verified',expiresAt:1}] }) };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '管理 写作助理'));
+    expect(texts(renderer)).toContain('授权已过期');
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await press(button(renderer, '按原范围续期'));
+    expect(mocks.submit).not.toHaveBeenCalled();
+    await press(button(renderer, '按原范围续期'));
+    expect(mocks.submit).toHaveBeenCalledExactlyOnceWith({ schemaVersion: 1, requestId: deleteRequest.requestId, action: 'update',
+        dotId: dot.id, dotSessionId: dot.sessionId, renewProject: project });
+    await act(async () => renderer.unmount());
+});
+
 it('opens the existing edit form only for a Dot in the authorized directory', async () => {
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
     let renderer!: ReturnType<typeof create>;

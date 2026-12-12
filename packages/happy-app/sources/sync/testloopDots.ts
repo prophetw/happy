@@ -75,6 +75,9 @@ export function formatDotProjectSummary(project: DotMachineProject, machineLabel
     return [name, machineLabel, project.sourceLabel].filter(Boolean).join(' · ');
 }
 const projectErrors: Record<string, string> = {
+    dot_edit_version_conflict: '其他设备已更新这个 Dot。请刷新并重新打开编辑，核对后再保存。',
+    dot_project_renewal_unverified: '暂时无法核实续期结果。请核对原请求回执，切勿移除原授权。',
+    dot_project_renewal_denied: '原授权已撤销，或机器、目录、权限发生变化。未扩大授权，请核对原项目。',
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
     dot_project_scope_denied: '当前账号没有该项目的管理权限，或目录超出机器允许的范围。请重新选择。',
     dot_project_selection_changed: '项目绑定或授权范围已变化。请刷新项目并核对最新选择。',
@@ -102,13 +105,22 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid,
         name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction.optional(),
         workerInstruction: dotWorkspaceWorkerInstruction.nullable().optional(), settings: modelSettings.optional(),
+        expectedEditVersion: dotProjectRevision.optional(),
+        renewProject: z.object({ machineID: dispatchTargetID, projectID: dispatchTargetID, lease: dotProjectRevision }).strict().optional(),
         dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
         expectedWorkerInstruction: z.string().max(2000).optional(),
         dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional(),
         dispatchChanges: z.array(dispatchChange).min(1).max(32).refine(uniqueMachines).optional(),
         projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
-            if (value.dispatchChanges && (value.name === undefined || value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection)) return false;
+            if (value.renewProject) return !!value.dotSessionId && Object.keys(value).every(key =>
+                ['schemaVersion', 'requestId', 'action', 'dotId', 'dotSessionId', 'renewProject'].includes(key));
+            if (value.dispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection)) return false;
+            if (value.expectedEditVersion) return !!value.dotSessionId && value.expectedInstruction === undefined
+                && value.expectedWorkerInstruction === undefined && (!value.dispatchTarget || value.dispatchDefaults !== undefined)
+                && [value.name, value.instruction, value.workerInstruction, value.settings, value.dispatchChanges,
+                    value.dispatchDefaults, value.projectSelection].some(field => field !== undefined);
+            if (value.dispatchChanges && value.name === undefined) return false;
             if (value.name !== undefined) {
                 return value.instruction !== undefined && value.dotSessionId === undefined
                     && value.expectedInstruction === undefined && value.expectedWorkerInstruction === undefined;
@@ -224,6 +236,7 @@ export const TestloopDotsSnapshotSchema = z.object({
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
+    editVersions: z.record(uuid, dotProjectRevision).optional(),
     projectBindings: z.record(uuid, z.array(dotProjectSummary)).optional(),
     dispatchByMachine: z.record(uuid, z.array(machineDefault).max(256).refine(uniqueMachines)).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),

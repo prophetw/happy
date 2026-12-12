@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { MetadataStore } from './store';
 import { privateDirectory, privateRead } from './privateFs';
 import { ApiError, QueueLedgerError } from './schema';
-import { hash } from '../journal';
+import { hash, type Journal } from '../journal';
+import type { SendAttempt } from './gateway';
 import { canonicalBody } from './auth';
 import { z } from 'zod';
 import { checkoutDigest, storedExecutionSchema, objectID, testEvidenceSchema, restrictedExecution, usesProjectWriteSlot, type TestEvidence } from './execution';
@@ -94,6 +95,8 @@ const stateSchema = legacyStateSchema.omit({version:true,maxConcurrency:true}).e
 }).strict();
 const taskFingerprint = (t: Pick<QueueTask,'requestID'|'grantID'|'workerID'|'sessionID'|'authorization'|'text'|'resources'|'workspaceID'|'legacy'>) => hash(canonicalBody({
     requestID: t.requestID, grantID: t.grantID, workerID: t.workerID, sessionID: t.sessionID, authorization: t.authorization, text: t.text, resources: t.resources, workspaceID: t.workspaceID, legacy: t.legacy }));
+const sendFence = (taskID: string, attempt: SendAttempt, claim: string | null) =>
+    claim === null ? null : hash(canonicalBody([taskID, claim, attempt.sessionID, attempt.digest]));
 export const terminalTask = (t: QueueTask) => ['completed', 'failed', 'cancelled'].includes(t.state);
 const queueDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -600,13 +603,39 @@ export class TaskQueue {
             catch { /* Terminal state is already durable; the Owner's sweep retries. */ }
         }
     }
-    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
+    /** A missing receipt alone never authorizes retry. Close the exact offer
+     * under the same machine lock as enqueue, including cold deduplication.
+     * Only interrupted handoffs add a metadata file. No prompt or task format change. */
+    closeSend(grantID: string, requestID: string, attempt: SendAttempt, journal: Journal) {
+        const id = hash(`${grantID}\n${requestID}`);
+        return this.transaction((s, cold) => {
+            if (s.tasks.some(t => t.id === id) || cold!.task(id) || s.workspaces.some(w => w.id === id)
+                || s.cancellations.some(c => c.grantID === grantID && c.requestID === requestID)
+                || cold!.cancellation(grantID, requestID) || journal.get(requestID)) return false;
+            const key = 'closed-send:' + id;
+            const previous = this.store.get<string>(key);
+            const closed = sendFence(id, attempt, attempt.id);
+            if (!closed || (previous !== closed && previous !== sendFence(id, attempt, attempt.previous))) return false;
+            // Repeat fsync even after an ambiguous post-rename failure.
+            this.store.set(key, closed);
+            return true;
+        });
+    }
+    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>, attempt?: SendAttempt) {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
         return this.transaction((s, cold) => {
             if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)
                 || cold!.cancellation(input.grantID, input.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
             const previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
             if (previous) { if (previous.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409); return previous; }
+            const closed = this.store.get<string>('closed-send:' + id);
+            if (closed !== null || attempt) {
+                const { sessionID, requestID, text } = input;
+                if (!attempt || attempt.sessionID !== sessionID || attempt.previous === attempt.id
+                    || closed !== sendFence(id, attempt, attempt.previous)
+                    || hash(canonicalBody({ method: 'sessions.send', sessionID, requestID, text })) !== attempt.digest)
+                    throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            }
             if (s.workspaces.find(w => w.id === input.workspaceID)?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
             if (input.workspaceID && reclaimRequestFenced(this.directory,input.workspaceID)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);
             if (input.workspaceID && workspaceIdleCloseFenced(this.directory,input.workspaceID)) throw new ApiError('WORKSPACE_IDLE_CLOSE_PENDING',409);

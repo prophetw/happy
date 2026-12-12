@@ -467,9 +467,10 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 || !observed.has(command.requestId) || mirroredUpdates.has(command.requestId)) continue;
             mirroredUpdates.add(command.requestId);
             const dot = result.snapshot?.dots.find(item => item.id === command.dotId);
-            if (!dot || command.name !== undefined && dot.name !== command.name
+            if (!dot || command.name === undefined && command.instruction === undefined
+                || command.name !== undefined && dot.name !== command.name
                 || command.dotSessionId !== undefined && dot.sessionId !== command.dotSessionId
-                || dot.instruction !== command.instruction) continue;
+                || command.instruction !== undefined && dot.instruction !== command.instruction) continue;
             void sync.ensureSessionReady(dot.sessionId).then(() => {
                 if (!validBinding()) return;
                 const current = latestProjection.current.snapshot;
@@ -492,7 +493,8 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const pendingFor = (dotId?: string) => pendingCommands.find(({ request }) => dotsWorkspaceCommandTarget(request) === dotId);
 
     const feedback = ready ? states.flatMap<CommandFeedback>(({ command, result }) => {
-        if (!result || !visible(command) || !observed.has(command.requestId) || command.action === 'update' && command.dotSessionId) return [];
+        if (!result || !visible(command) || !observed.has(command.requestId)
+            || command.action === 'update' && command.dotSessionId && !command.expectedEditVersion && !command.renewProject) return [];
         const target = dotsWorkspaceCommandTarget(command);
         if (result.status === 'rejected') return [{ target, error: dotProjectError(result.error ?? '') ?? `后台未接受本次操作（${result.error}）。` }];
         if (command.action === 'delete') {
@@ -507,6 +509,8 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 ? [{ target, notice: '已清空旧聊天并重置模型上下文；长期记忆、Dot 身份、模型设置、授权和独立任务保留。' }]
                 : [{ target, error: '后台已接受清空，但最新列表尚未确认原 Dot 与会话仍存在，请刷新核对。' }];
         }
+        if (command.action === 'update' && command.renewProject) return [{ target, notice: '已按原范围续期。' }];
+        if (command.action === 'update' && !command.name) return [{ target, notice: '已更新 Dot 设置。' }];
         return [{ target, notice: command.action === 'create' ? `已创建「${command.name}」。` : `已更新「${command.name}」。` }];
     }) : [];
     const workspaceError = error ?? (ready ? readError : null);

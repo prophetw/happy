@@ -163,7 +163,8 @@ export async function fixtureRig(options: { timeoutMs?: number; offerRetryMs?: n
     }
     let mcp: ReturnType<typeof Fastify> | undefined;
     async function startMcp() {
-        mcp = Fastify({ logger: false });
+        // Close the loopback MCP event stream when its isolated fixture is disposed.
+        mcp = Fastify({ logger: false, forceCloseConnections: true });
         mountHttpMcp(mcp, { mode: 'service-token-v1', resource: 'http://127.0.0.1/happy-control/mcp',
             controlURL: address + '/happy-control/v1', authenticateService: gateway.authenticateService!, allowLoopback: true });
         return (await mcp.listen({ port: 0, host: '127.0.0.1' })) + '/happy-control/mcp';

@@ -1,3 +1,10 @@
+# December 12 - Dot projects and editing across devices
+
+Requires the updated TestLoop host and Happy Control.
+
+- Check when a project authorization expires and renew it for the same machine, directory and permissions.
+- If you edit a Dot on two devices, you'll see a conflict before an older draft can overwrite newer settings.
+
 # December 11 - Dot models and reasoning
 
 - Choose a main conversation model and reasoning level from the options your Dot host supports. Existing Dots keep their saved choices.

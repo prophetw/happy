@@ -23,8 +23,12 @@ const listeners = new Map<string, Set<() => void>>();
 const scopeKey = (scope: DotsWorkspaceCommandScope) => JSON.stringify([
     scope.encryption.anonID, scope.serverUrl, scope.sessionId, scope.workspaceId,
 ]);
-const targetKey = (scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand) =>
-    `${scopeKey(scope)}:${dotsWorkspaceCommandTarget(command) ?? 'create'}`;
+// Old clients abort workspace loading on any unrecognised command in their key range.
+const editPrefix = 'dot-edit:';
+const targetKey = (scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand) => {
+    const prefix = command.action === 'update' && (command.expectedEditVersion || command.renewProject) ? editPrefix : '';
+    return `${prefix}${scopeKey(scope)}:${dotsWorkspaceCommandTarget(command) ?? 'create'}`;
+};
 const bindingSchema = z.object({ serverUrl: z.string(), sessionId: z.string(), workspaceId: z.string().uuid() });
 const stateSchema = z.object({ command: TestloopDotsRequestSchema, result: resultSchema.optional() });
 const storedSchema = z.discriminatedUnion('schemaVersion', [
@@ -83,7 +87,9 @@ async function loadState(scope: DotsWorkspaceCommandScope, key: string): Promise
 /** A newer target record supersedes v1 for that target. Other targets leave the v1 intent intact. */
 export async function loadDotsWorkspaceCommandStates(scope: DotsWorkspaceCommandScope): Promise<DotsWorkspaceCommandState[]> {
     const key = scopeKey(scope);
-    const [legacy, ...others] = await Promise.all([key, ...pending.getAllKeys().filter(stored => stored.startsWith(`${key}:`))]
+    // Both ranges use the same scope lock and logical target conflict checks.
+    const [legacy, ...others] = await Promise.all([key, ...pending.getAllKeys().filter(stored =>
+        stored.startsWith(`${key}:`) || stored.startsWith(`${editPrefix}${key}:`))]
         .map(stored => loadState(scope, stored)));
     const states = others.filter(state => state !== null);
     if (legacy && !states.some(state => targetKey(scope, state.command) === targetKey(scope, legacy.command))) states.unshift(legacy);

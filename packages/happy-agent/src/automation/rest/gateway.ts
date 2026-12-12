@@ -6,7 +6,7 @@ import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, bindDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
+import { DotProjects, bindDotProjectSchema, renewDotProjectSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
@@ -16,8 +16,10 @@ import { lockGateway } from './gatewayLock';
 import { retiredTextError, storedExecutionSchema } from './execution';
 import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
-export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
-export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; deadline: number };
+export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
+export type SendAttempt = { id: string; digest: string; previous: string | null; sessionID: string };
+export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; sendAttempt?: SendAttempt; deadline: number };
+const fencedSend = 'send-v1:';
 type DispatchTiming = { requestDigest: string; receivedAt: number; claimedAt?: number; reportedAt?: number };
 type PendingJob = Job & { intent?: Intent; resolve: (value: any) => void; timer?: ReturnType<typeof setTimeout>; delivered: boolean;
     offeredAt?: number; acked?: boolean; reoffered?: boolean; timing?: DispatchTiming };
@@ -164,26 +166,22 @@ export function createGateway(options: GatewayOptions) {
         grants.checkMethod(c, method); return c;
     }
     const createdSessions = new Map<string, Set<string>>();
-    const rememberCreatedSession = (grantID: string, sessionID: string) => {
+    const sessionsForGrant = (grantID: string) => {
         let known = createdSessions.get(grantID);
         if (!known) {
             known = new Set<string>();
+            // After a restart the first operation may be a new create or a late receipt.
+            for (const item of store.list<Intent>(`intent:${grantID}:`)) {
+                if (item.method === 'tasks.create' && item.grantID === grantID && item.sessionID) known.add(item.sessionID);
+            }
             createdSessions.set(grantID, known);
         }
-        known.add(sessionID);
+        return known;
     };
     const intentKey = (c: Connection, requestID: string) => `intent:${c.id}:${requestID}`;
     function target(c: Connection, sessionID: string) {
         if (c.sessionIDs.includes(sessionID)) return;
-        let known = createdSessions.get(c.id);
-        if (!known) {
-            known = new Set<string>();
-            for (const item of store.list<Intent>(`intent:${c.id}:`)) {
-                if (item.method === 'tasks.create' && item.sessionID) known.add(item.sessionID);
-            }
-            createdSessions.set(c.id, known);
-        }
-        if (!known.has(sessionID)) throw new ApiError('SCOPE_DENIED', 403);
+        if (!sessionsForGrant(c.id).has(sessionID)) throw new ApiError('SCOPE_DENIED', 403);
     }
     const pendingReceipt = (intent: Intent) => ({ requestID: intent.requestID, sessionID: intent.sessionID,
         state: 'pending', safeToRetrySameRequestID: true,
@@ -210,9 +208,16 @@ export function createGateway(options: GatewayOptions) {
         const originalJob = lookupIntent?.claimID ? jobs.get(lookupIntent.claimID) : undefined;
         const createAttempt = bound?.method === 'tasks.create' && bound.fingerprint.startsWith('claim-v1:') && id && originalJob?.timer === undefined
             ? { id, digest: bound.fingerprint.slice('claim-v1:'.length), previous: bound.closedCreateAttempt ?? null, ...(bound.createTitleDigest ? {titleDigest:bound.createTitleDigest} : {}) } : undefined;
+        // Let the original poll/re-offer window run out. Only upgraded claims with
+        // no recorded admission can be closed, and only by the queue owner.
+        const sendAttempt = lookupIntent?.method === 'sessions.send' && lookupIntent.sessionID && id
+            && lookupIntent.fingerprint.startsWith(fencedSend) && ['unknown', 'pending'].includes(lookupIntent.state)
+            && (!originalJob || originalJob.deadline <= now())
+            ? { id, digest: lookupIntent.fingerprint.slice(fencedSend.length), previous: lookupIntent.closedSendAttempt ?? null, sessionID: lookupIntent.sessionID }
+            : undefined;
         return new Promise(resolve => {
             const timeout = Math.min(options.timeoutMs ?? 15000, Math.max(1, c.expiresAt - now()));
-            const job: PendingJob = { id: jobID, workerID: c.workerID, grantID: c.id, command, intent, createAttempt, timing, deadline: now() + timeout, delivered: false,
+            const job: PendingJob = { id: jobID, workerID: c.workerID, grantID: c.id, command, intent, createAttempt, sendAttempt, timing, deadline: now() + timeout, delivered: false,
                 resolve, timer: setTimeout(() => {
                     job.timer = undefined;
                     // Leave a bounded re-offer window for incomplete handoff.
@@ -235,7 +240,8 @@ export function createGateway(options: GatewayOptions) {
             if (mutation) {
                 const fingerprint = hash(canonicalBody(command));
                 const claimedProtocolFingerprint = 'claim-v1:' + fingerprint;
-                if (intent && intent.fingerprint !== fingerprint && intent.fingerprint !== claimedProtocolFingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                if (intent && intent.fingerprint !== fingerprint && intent.fingerprint !== claimedProtocolFingerprint
+                    && !(command.method === 'sessions.send' && intent.fingerprint === fencedSend + fingerprint)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
                 if (!intent) {
                     // An older gateway compares only the bare digest. It can still read receipts
                     // but cannot dispatch this ID behind our durable claim boundary on downgrade.
@@ -284,18 +290,25 @@ export function createGateway(options: GatewayOptions) {
         if (result?.ok === true && result.data && typeof result.data === 'object') {
             const requestID = command.requestID;
             const record = typeof requestID === 'string' ? store.get<Intent>(intentKey(c, requestID)) : null;
-            if (lookup && record?.method === 'tasks.create' && result.data.safeToRetrySameRequestID === true) {
+            if (lookup && (record?.method === 'tasks.create' || record?.method === 'sessions.send') && result.data.safeToRetrySameRequestID === true) {
                 // Only the signed worker-result handler can attach this internal receipt.
                 const closed = result[verifiedWithdrawal];
                 if (!closed || closed !== intent?.claimID || record.claimID !== closed
                     || result.data.requestID !== requestID) return unknown();
                 const live = grants.active(c.id, c.clientID);
-                grants.checkMethod(live, 'tasks.create');
-                if (!record.projectID || !scopeProjectIDs(live).includes(record.projectID)) throw new ApiError('SCOPE_DENIED', 403);
+                grants.checkMethod(live, record.method);
+                if (record.method === 'sessions.send') {
+                    if (!record.sessionID || record.sessionID !== result.data.sessionID || record.fingerprint !== intent?.fingerprint
+                        || !['unknown', 'pending'].includes(record.state) || result.data.state !== 'pending') return unknown();
+                    target(live, record.sessionID);
+                    record.closedSendAttempt = closed;
+                } else {
+                    if (!record.projectID || !scopeProjectIDs(live).includes(record.projectID)) throw new ApiError('SCOPE_DENIED', 403);
+                    record.closedCreateAttempt = closed;
+                    record.preparationBlocker = typeof result.data.preparationBlocker==='string' && /^(WORKSPACE|WORKTREE)_[A-Z_]{1,80}$/.test(result.data.preparationBlocker) ? result.data.preparationBlocker : undefined;
+                }
                 const old = jobs.get(closed);
                 if (old) { clearTimeout(old.timer); jobs.delete(closed); old.resolve(unknown()); }
-                record.closedCreateAttempt = closed;
-                record.preparationBlocker = typeof result.data.preparationBlocker==='string' && /^(WORKSPACE|WORKTREE)_[A-Z_]{1,80}$/.test(result.data.preparationBlocker) ? result.data.preparationBlocker : undefined;
                 record.claimID = null;
                 record.state = 'pending';
                 store.set(intentKey(c, record.requestID), record);
@@ -304,7 +317,7 @@ export function createGateway(options: GatewayOptions) {
             if (record && intent && record.claimID === intent.claimID) {
                 if (typeof result.data.sessionID === 'string') {
                     record.sessionID = identifier.parse(result.data.sessionID);
-                    if (record.method === 'tasks.create') rememberCreatedSession(c.id, record.sessionID);
+                    if (record.method === 'tasks.create') sessionsForGrant(c.id).add(record.sessionID);
                 }
                 record.state = typeof result.data.state === 'string' ? result.data.state : 'unknown';
                 store.set(intentKey(c, record.requestID), record);
@@ -447,7 +460,7 @@ export function createGateway(options: GatewayOptions) {
     app.get(`${base}/dot-projects/options`, async req => {
         const userID = await owner(req);
         requireDotProjects();
-        return ok(dotProjects.options(userID, workerOnline));
+        return ok(dotProjects.options(userID, workerOnline, req.query));
     });
     app.post(`${base}/dot-projects/resolve`, async req => {
         const userID = await owner(req);
@@ -464,6 +477,14 @@ export function createGateway(options: GatewayOptions) {
         const input = bindDotProjectSchema.parse(req.body);
         dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
         return ok(await dotProjects.bind(userID, input));
+    });
+    app.post(`${base}/dot-projects/renew`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        limit(`dot-project-renew:${userID}`, 120);
+        const input = renewDotProjectSchema.parse(req.body);
+        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
+        return ok(await dotProjects.renew(userID, input));
     });
     app.post(`${base}/dot-projects/revoke`, async req => {
         const userID = await owner(req);
@@ -552,7 +573,7 @@ export function createGateway(options: GatewayOptions) {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, sendFence: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });
@@ -624,6 +645,7 @@ export function createGateway(options: GatewayOptions) {
             job.resolve(!job.delivered && job.intent ? unsent(job.intent) : unknown());
         }
         const job = [...jobs.values()].find(j => j.workerID === registration.id && j.deadline > now()
+            && (body.sendFence === 1 || !j.intent?.fingerprint.startsWith(fencedSend))
             && (!j.delivered || (!j.acked && (j.offeredAt ?? 0) + offerRetryMs <= now())));
         if (!job) return ok(null);
         try { grants.active(job.grantID); } catch (error) {
@@ -645,8 +667,17 @@ export function createGateway(options: GatewayOptions) {
                 // The Worker can see the command only after its claim is durable. A re-offer of
                 // the same job already has that claim; never replace it with a new job ID.
                 if (current.claimID === null) {
+                    // Never promote a legacy claim on re-offer. The prefix also
+                    // prevents an older gateway from issuing a retry on downgrade.
+                    if (current.method === 'sessions.send' && body.sendFence === 1 && current.fingerprint.startsWith('claim-v1:')) {
+                        current.fingerprint = fencedSend + current.fingerprint.slice('claim-v1:'.length);
+                        job.intent.fingerprint = current.fingerprint;
+                    }
                     current.claimID = job.id;
                     store.set(key, current);
+                }
+                if (current.fingerprint.startsWith(fencedSend) && current.sessionID) {
+                    job.sendAttempt = { id: job.id, sessionID: current.sessionID, digest: current.fingerprint.slice(fencedSend.length), previous: current.closedSendAttempt ?? null };
                 }
             } catch (error) {
                 clearTimeout(job.timer); jobs.delete(job.id); job.resolve(unknown());
@@ -661,7 +692,7 @@ export function createGateway(options: GatewayOptions) {
         if (job.delivered) job.reoffered = true;
         job.delivered = true;
         job.offeredAt = now();
-        return ok({ id: job.id, workerID: job.workerID, grantID: job.grantID, command: job.command, createAttempt: job.createAttempt, deadline: job.deadline });
+        return ok({ id: job.id, workerID: job.workerID, grantID: job.grantID, command: job.command, createAttempt: job.createAttempt, sendAttempt: job.sendAttempt, deadline: job.deadline });
     });
     app.post(`${base}/worker/directory-check`, async req => {
         const p = proof(req, 'worker'), id = workerCheckSchema.parse(req.body).jobID;
@@ -704,6 +735,9 @@ export function createGateway(options: GatewayOptions) {
         const closed = (body.result as { closedCreate?: unknown }).closedCreate;
         if (job.command.method === 'requests.get' && attempt && closed
             && canonicalBody(closed) === canonicalBody(attempt)) Object.defineProperty(result, verifiedWithdrawal, { value: attempt.id });
+        const closedSend = (body.result as { closedSend?: unknown }).closedSend;
+        if (job.command.method === 'requests.get' && job.sendAttempt && closedSend
+            && canonicalBody(closedSend) === canonicalBody(job.sendAttempt)) Object.defineProperty(result, verifiedWithdrawal, { value: job.sendAttempt.id });
         if (job.timing) {
             job.timing.reportedAt = performance.now();
             timings.set(req, job.timing);
