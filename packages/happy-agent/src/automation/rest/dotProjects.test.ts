@@ -26,6 +26,31 @@ function identity({ workspaceId, dotId, grantID }: ReturnType<typeof selection>[
     return { workspaceId, dotId, grantID };
 }
 
+it('exposes the live managed Dot grant to its owner without letting a service token inspect hidden choices', async () => {
+    const agent = { agent: 'codebuddy', models: ['default', 'native'], permissionModes: ['default'], efforts: [],
+        defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' };
+    const r = await setup({
+        launchOptions: { version: 1, agents: [{ agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: [] }] },
+        catalog: () => [agent],
+        dispatchModels: async () => ({ version: 1, agents: [{ agent: 'codebuddy', hiddenModels: agent.models, hiddenEfforts: {} }] }),
+    });
+    const { input, token } = selection();
+    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
+    await r.startWorker();
+    expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([
+        { connectionID: input.grantID, machineID: 'machineA', name: 'Dot', workerName: 'Fixture worker', online: true },
+    ]);
+    const path = `/connections/${input.grantID}/dispatch-catalog?machineID=machineA`;
+    expect((await r.ownerRequest(path)).body.data.agents).toEqual([agent]);
+    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
+    expect((await client.request('GET', '/options?machineID=machineA')).data.agents).toEqual([]);
+    for (const route of [path, '/dispatch-targets']) {
+        const response = await r.gateway.app.inject({ method: 'GET', url: '/happy-control/v1' + route,
+            headers: { origin: r.gatewayOptions.origin, authorization: 'Bearer ' + token } });
+        expect(response.statusCode).toBe(401);
+    }
+});
+
 it('binds only one owner-selected project, reconciles a lost response, and isolates the Dot and external grants', async () => {
     const r = await setup({ multipleProjects: true }), { input, token } = selection();
     const externalID = await r.connect();

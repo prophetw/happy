@@ -106,6 +106,9 @@ export function automationApprovalApi(relayUrl: string, getOwnerAuthorization: (
     const path = (id: string) => { automationConnectionQR(id); return `/connections/${id}`; };
     return {
         compatibility: async () => { const value = await call('/compatibility'); if (value.protocol !== 1 || value.approval !== 1 || value.worker !== 1) throw new Error('AUTOMATION_UPGRADE_REQUIRED'); return value; },
+        dispatchTargets: (): Promise<unknown> => call('/dispatch-targets'),
+        dispatchCatalog: (connectionID: string, machineID: string): Promise<unknown> =>
+            call(`${path(connectionID)}/dispatch-catalog?machineID=${encodeURIComponent(machineID)}`),
         list: () => call('/connections') as Promise<AutomationConsent[]>,
         consent: async (id: string): Promise<AutomationConsent> => { const value = await call(`${path(id)}/consent`); consentProjects(value); return value; },
         approve: async (consent: AutomationConsent) => {

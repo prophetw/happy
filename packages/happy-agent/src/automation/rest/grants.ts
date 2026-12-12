@@ -67,6 +67,10 @@ export class Grants {
         } else if (!this.store.claim(`connection:${connection.id}`, connection)) throw new ApiError('STORE_UNAVAILABLE', 503);
         return connection;
     }
+    ownerConnections(userID: string) {
+        return [...this.store.list<Connection>('connection:'), ...this.store.list<Connection>('dot-grant:')]
+            .filter(c => c.userID === userID);
+    }
     find(id: string) {
         return this.store.get<Connection>(`connection:${id}`) ?? this.store.get<Connection>(`dot-grant:${id}`);
     }

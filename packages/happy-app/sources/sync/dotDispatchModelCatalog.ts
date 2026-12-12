@@ -1,153 +1,100 @@
 import {
-    agyDispatchModelEfforts, codeBuddyModelEfforts, DOT_CODEX_DEFAULT_MODEL, emptyDotDispatchModelsPolicy,
+    dispatchModelOptionsSchema, dispatchDefaultPermissionMode, emptyDotDispatchModelsPolicy,
     dotDispatchModelsAgent,
     type DotDispatchModelsPolicy,
 } from '@slopus/happy-wire';
-import { getEffortLevelsForModel, effortDisplayName, getMachinePermissionModes } from '@/components/modelModeOptions';
+import { effortDisplayName, getMachinePermissionModes } from '@/components/modelModeOptions';
 import { sortPermissionModes } from '@/utils/permissionModeLabels';
-import type { Machine, MachineMetadata } from './storageTypes';
+import { z } from 'zod';
+import { dispatchModelEfforts, dotDispatchCatalog, dotDispatchTarget, type DotDispatchTarget } from './testloopDots';
+import type { Machine } from './storageTypes';
 
 export type DotDispatchEffort = { key: string; label: string };
 export type DotDispatchPermissionMode = { key: string; label: string; description?: string | null };
-export type DotDispatchModel = { model: string; label: string; efforts: DotDispatchEffort[] };
+export type DotDispatchModel = { model: string; label: string; efforts: DotDispatchEffort[]; hiddenByAlias: boolean };
 export type DotDispatchAgentCatalog = {
     agent: string;
     label: string;
     models: DotDispatchModel[];
     availableModels: DotDispatchModel[];
-    systemModels: string[];
+    systemModel?: DotDispatchModel;
+    effectivePermission?: string;
     permissionModes: DotDispatchPermissionMode[];
 };
 
 const agentOrder = ['codex', 'claude', 'agy', 'codebuddy'] as const;
 const agentLabels: Record<string, string> = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', codebuddy: 'CodeBuddy' };
-const DEFAULT_MODEL_LABEL = '默认模型';
 
-/**
- * Match the worker's per-model scale, including native default aliases.
- */
-function modelEfforts(agent: string, model: string, metadata: MachineMetadata): string[] {
-    if (agent === 'codebuddy') {
-        return codeBuddyModelEfforts(metadata.codebuddyOptions?.details, model) ?? [];
-    }
-    if (agent === 'agy') return agyDispatchModelEfforts(model, metadata.agyModels?.options.map(option => option.code) ?? [],
-        metadata.agyModels?.currentCode);
-    return getEffortLevelsForModel(agent, model, null, metadata).map(level => level.key);
+export const dispatchTargetsSchema = z.object({
+    targets: z.array(dotDispatchTarget.extend({ workerName: z.string(), name: z.string(), online: z.boolean() }))
+        .refine(rows => new Set(rows.map(row => row.connectionID)).size === rows.length),
+});
+export type DispatchTarget = z.infer<typeof dispatchTargetsSchema>['targets'][number];
+
+const permission = z.string().min(1).max(128);
+const dispatchCatalogSchema = dotDispatchCatalog.extend({
+    ...dotDispatchTarget.shape,
+    machinePolicy: z.literal(1),
+    agents: z.array(dotDispatchCatalog.shape.agents.element.extend({
+        agent: z.enum(agentOrder), permissionModes: z.array(permission).max(32), defaultPermissionMode: permission,
+    })).max(agentOrder.length).refine(rows => new Set(rows.map(row => row.agent)).size === rows.length),
+    modelOptions: dispatchModelOptionsSchema.optional(),
+});
+export type AuthorizedDispatchCatalog = z.infer<typeof dispatchCatalogSchema>;
+
+export function readDispatchCatalog(target: DotDispatchTarget, response: unknown): AuthorizedDispatchCatalog {
+    const catalog = dispatchCatalogSchema.parse(response);
+    if (catalog.machineID !== target.machineID || catalog.connectionID !== target.connectionID) throw Error('SCOPE_DENIED');
+    return catalog;
 }
 
-function effortList(keys: readonly string[]): DotDispatchEffort[] {
-    return [...new Set(keys)].map(key => ({ key, label: effortDisplayName(key) }));
-}
-
-/**
- * The full catalog the settings page offers for selection. It follows the data
- * the daemon's automation catalog is built from (machine model metadata and CLI
- * availability), merges machines, and re-adds every entry the saved policy
- * hides so a hidden choice always stays visible and reversible — even after the
- * live catalog stops reporting it.
- */
+// Only the fresh Worker/grant intersection supplies choices. Local metadata can
+// improve labels, never add an executor, model, effort or permission.
 export function collectDotDispatchCatalog(
-    machines: readonly Machine[] | null | undefined,
+    catalog: AuthorizedDispatchCatalog,
+    machine?: Machine,
     policy?: DotDispatchModelsPolicy,
     translate: (key: any) => string = () => '',
 ): DotDispatchAgentCatalog[] {
-    const agents = new Map<string, Map<string, { label: string; efforts: Set<string> }>>();
-    const available = new Map<string, Map<string, { label: string; efforts: Set<string> }>>();
-    const systemModels = new Map<string, Set<string>>();
-    const permissions = new Map<string, Map<string, { label: string; description?: string | null }>>();
-    const addTo = (target: typeof agents, agent: string, model: string, label: string | null | undefined, efforts: readonly string[]) => {
-        if (!model) return;
-        const rows = target.get(agent) ?? new Map();
-        target.set(agent, rows);
-        const row = rows.get(model) ?? { label: '', efforts: new Set<string>() };
-        if (!row.label && label) row.label = label;
-        for (const effort of efforts) row.efforts.add(effort);
-        rows.set(model, row);
-    };
-    const addPermission = (agent: string, key: string, label: string | null | undefined, description?: string | null) => {
-        if (!key) return;
-        const rows = permissions.get(agent) ?? new Map();
-        permissions.set(agent, rows);
-        const row = rows.get(key) ?? { label: '', description: null };
-        if (!row.label && label) row.label = label;
-        if (!row.description && description) row.description = description;
-        rows.set(key, row);
-    };
-    for (const machine of machines ?? []) {
-        const metadata = machine.metadata;
-        if (!metadata) continue;
-        const availability = metadata.cliAvailability;
-        const add = (agent: string, model: string, label: string, efforts: string[], alias?: string | null) => {
-            const row = dotDispatchModelsAgent(policy, agent);
-            const display = alias && alias !== model ? `${label} · ${alias}` : label;
-            addTo(agents, agent, model, display, efforts);
-            if (row?.hiddenModels.includes(model) || alias && row?.hiddenModels.includes(alias)) return;
-            addTo(available, agent, model, display, efforts.filter(effort =>
-                !row?.hiddenEfforts[model]?.includes(effort) && !(alias && row?.hiddenEfforts[alias]?.includes(effort))));
-            if (model === (agent === 'codex' ? metadata.codexModels?.dispatchDefaultModel ?? DOT_CODEX_DEFAULT_MODEL : 'default')) {
-                const keys = systemModels.get(agent) ?? new Set<string>();
-                keys.add(model);
-                systemModels.set(agent, keys);
-            }
-        };
-        if (availability?.codex !== false) {
-            for (const option of metadata.codexModels?.options ?? []) add('codex', option.code, option.value, modelEfforts('codex', option.code, metadata));
-        }
-        if (availability?.claude !== false) {
-            add('claude', 'default', DEFAULT_MODEL_LABEL, modelEfforts('claude', 'default', metadata), metadata.claudeModels?.currentCode);
-            for (const option of metadata.claudeModels?.options ?? []) {
-                if (option.code !== 'default') add('claude', option.code, option.value, modelEfforts('claude', option.code, metadata));
-            }
-        }
-        if (availability?.agy !== false && metadata.agyModels) {
-            add('agy', 'default', DEFAULT_MODEL_LABEL, modelEfforts('agy', 'default', metadata), metadata.agyModels.currentCode);
-            for (const option of metadata.agyModels.options ?? []) add('agy', option.code, option.value, modelEfforts('agy', option.code, metadata));
-        }
-        if (availability?.codebuddy === true) {
-            add('codebuddy', 'default', DEFAULT_MODEL_LABEL, modelEfforts('codebuddy', 'default', metadata), metadata.codebuddyOptions?.details?.currentModel);
-            for (const option of metadata.codebuddyOptions?.models ?? []) {
-                if (option.code !== 'default') add('codebuddy', option.code, option.value, modelEfforts('codebuddy', option.code, metadata));
-            }
-        }
-        // Permission modes are executor-wide, not per model. Read the same
-        // machine catalog the manual pickers use; CodeBuddy only publishes
-        // bypass/full-access when the current CLI actually offers them.
-        if (availability?.codex !== false) {
-            for (const mode of getMachinePermissionModes('codex', metadata, translate)) addPermission('codex', mode.key, mode.name, mode.description);
-        }
-        if (availability?.claude !== false) {
-            for (const mode of getMachinePermissionModes('claude', metadata, translate)) addPermission('claude', mode.key, mode.name, mode.description);
-        }
-        if (availability?.agy !== false && metadata.agyModels) {
-            for (const mode of getMachinePermissionModes('agy', metadata, translate)) addPermission('agy', mode.key, mode.name, mode.description);
-        }
-        if (availability?.codebuddy === true) {
-            for (const mode of getMachinePermissionModes('codebuddy', metadata, translate)) addPermission('codebuddy', mode.key, mode.name, mode.description);
-        }
-    }
-    // A saved hidden entry outlives the catalog it came from. Show it so the
-    // owner can unhide it; restore-default clears such stale keys for good.
-    for (const row of policy?.agents ?? []) {
-        if ((row.defaultModel || row.defaultEffort) && !agents.has(row.agent)) agents.set(row.agent, new Map());
-        for (const model of row.hiddenModels) addTo(agents, row.agent, model, model, row.hiddenEfforts[model] ?? []);
-        for (const [model, efforts] of Object.entries(row.hiddenEfforts)) addTo(agents, row.agent, model, model, efforts);
-        for (const mode of row.hiddenPermissionModes ?? []) addPermission(row.agent, mode, mode, null);
-    }
-    const ordered = [...agents.keys()].sort((a, b) => {
-        const left = agentOrder.indexOf(a as typeof agentOrder[number]), right = agentOrder.indexOf(b as typeof agentOrder[number]);
-        return (left < 0 ? agentOrder.length : left) - (right < 0 ? agentOrder.length : right) || a.localeCompare(b);
-    });
-    const modelsFrom = (source: typeof agents, agent: string) => [...source.get(agent)?.entries() ?? []].map(([model, value]) => ({
-        model, label: value.label || model, efforts: effortList([...value.efforts]),
-    }));
-    return ordered.map(agent => ({
-        agent, label: agentLabels[agent] ?? agent,
-        models: modelsFrom(agents, agent), availableModels: modelsFrom(available, agent),
-        systemModels: [...systemModels.get(agent) ?? []],
-        permissionModes: sortPermissionModes([...permissions.get(agent)?.entries() ?? []]
-            .map(([key, value]) => ({ key, name: value.label || key, description: value.description })))
-            .map(mode => ({ key: mode.key, label: mode.name, description: mode.description })),
-    }));
+    if (catalog.fixedAgent) return [];
+    const metadata = machine?.id === catalog.machineID ? machine.metadata : undefined;
+    return catalog.agents.map(entry => {
+        const agent = entry.agent;
+        const row = dotDispatchModelsAgent(policy, agent);
+        const native = agent === 'codebuddy' ? catalog.codebuddy?.currentModel
+            : agent === 'claude' ? metadata?.claudeModels?.currentCode : agent === 'agy' ? metadata?.agyModels?.currentCode : undefined;
+        const names = agent === 'codebuddy' ? metadata?.codebuddyOptions?.models
+            : agent === 'claude' ? metadata?.claudeModels?.options
+            : agent === 'agy' ? metadata?.agyModels?.options : metadata?.codexModels?.options;
+        const modelOptions = catalog.modelOptions?.filter(item => item.agent === agent);
+        const models = entry.models.map(model => {
+            const alias = model === 'default' && native && entry.models.includes(native) ? native : undefined;
+            const label = model === 'default' ? (alias ? `默认模型 · ${alias}` : '默认模型')
+                : names?.find(item => item.code === model)?.value || model;
+            const levels = dispatchModelEfforts(catalog, { ...entry, modelOptions }, model).values;
+            const hiddenByAlias = model === 'default' && !!native && native !== model && !!row?.hiddenModels.includes(native);
+            return { model, label, hiddenByAlias, efforts: levels.map(key => ({ key, label: effortDisplayName(key) })) };
+        });
+        const visible = models.flatMap(item => {
+            const model = item.model;
+            const alias = model === 'default' ? native : undefined;
+            if (row?.hiddenModels.includes(model) || item.hiddenByAlias) return [];
+            return [{ ...item, efforts: item.efforts.filter(e => !row?.hiddenEfforts[model]?.includes(e.key)
+                && !(alias && row?.hiddenEfforts[alias]?.includes(e.key))) }];
+        });
+        const availableModels = visible.filter(item =>
+            !modelOptions?.some(option => option.model === item.model && option.selectable === false));
+        const modes = getMachinePermissionModes(agent, metadata, translate);
+        const permissionModes = sortPermissionModes(entry.permissionModes.map(key => {
+            const mode = modes.find(item => item.key === key);
+            return { key, name: mode?.name || key, description: mode?.description };
+        })).map(mode => ({ key: mode.key, label: mode.name, description: mode.description }));
+        const systemModel = visible.find(item => item.model === entry.defaultModel)
+            ?? (row?.hiddenModels.includes(entry.defaultModel) || (entry.defaultModel === 'default' && native && row?.hiddenModels.includes(native))
+                ? availableModels[0] : undefined);
+        return { agent, label: agentLabels[agent], models, availableModels, systemModel, permissionModes,
+            effectivePermission: dispatchDefaultPermissionMode(policy, entry) };
+    }).sort((left, right) => agentOrder.indexOf(left.agent) - agentOrder.indexOf(right.agent));
 }
 
 function replaceAgent(policy: DotDispatchModelsPolicy, agent: string, patch: Partial<DotDispatchModelsPolicy['agents'][number]>) {

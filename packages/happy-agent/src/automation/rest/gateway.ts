@@ -325,6 +325,31 @@ export function createGateway(options: GatewayOptions) {
             ...(c.credentialMode === 'service-token-v1' && serviceTokens ? { serviceToken: serviceTokens.metadata(c.id) } : {}),
         })));
     });
+    app.get(`${base}/dispatch-targets`, async req => {
+        const userID = await owner(req);
+        emptyQuerySchema.parse(req.query);
+        // Include managed Dot grants without exposing credentials, scopes or project paths.
+        const targets = grants.ownerConnections(userID).flatMap(c => {
+            if (c.state !== 'approved' || c.expiresAt <= now() || !c.methods.includes('options.list') || !c.methods.includes('tasks.create')) return [];
+            const worker = activeWorkers.find(w => w.userID === userID && w.id === c.workerID && w.machineID === c.machineID);
+            return worker ? [{ connectionID: c.id, machineID: c.machineID, name: c.name || c.clientName,
+                workerName: worker.name, online: workerOnline(worker.id) }] : [];
+        });
+        return ok({ targets });
+    });
+    app.get<{ Params: { id: string } }>(`${base}/connections/:id/dispatch-catalog`, async req => {
+        const c = grants.owner(identifier.parse(req.params.id), await owner(req));
+        const { machineID } = taskOptionsQuerySchema.parse(req.query);
+        if (machineID !== c.machineID) throw new ApiError('SCOPE_DENIED', 403);
+        grants.checkMethod(c, 'options.list');
+        grants.checkMethod(c, 'tasks.create');
+        // Only this owner route can ask the Worker for a view before visibility settings.
+        const result = await invoke(c, { method: 'options.list', machineID, ownerCatalog: true });
+        if (result.data?.machinePolicy !== 1) throw new ApiError('UNSUPPORTED_VERSION', 426);
+        if (result.data.machineID !== machineID || canonicalBody(c) !== canonicalBody(grants.active(c.id, c.clientID)))
+            throw new ApiError('SCOPE_DENIED', 403);
+        return ok({ ...result.data, connectionID: c.id });
+    });
     app.get<{ Params: { id: string } }>(`${base}/connections/:id`, async req => {
         const p = clientAuth(req), c = grants.get(identifier.parse(req.params.id));
         if (p.registration.id !== c.clientID || p.registration.userID !== c.userID || (isServiceAuthorization(req.headers.authorization) && p.grantID !== c.id)

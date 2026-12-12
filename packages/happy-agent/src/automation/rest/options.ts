@@ -1,4 +1,4 @@
-import { codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, dotDispatchDefaultPermissionMode, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+import { codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
     hiddenDotDispatchPermissionModes,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
@@ -216,80 +216,12 @@ function hiddenEffortsForModel(policy: DotDispatchModelsPolicy | undefined, entr
     return alias.size ? new Set([...direct, ...alias]) : direct;
 }
 
-/**
- * Safety order for permission modes, lowest privilege first. Only modes with a
- * known rank may replace a hidden ambient default, and only when the
- * replacement is no more permissive than the default. Unknown harness modes are
- * deliberately unranked; auto-selecting them could silently raise access.
- *
- * CodeBuddy publishes two elevated modes: `bypassPermissions` still asks for
- * HIGH/CRITICAL commands, while `fullAccess` skips every check. They are
- * independent keys and are never aliased to one another.
- */
-const PERMISSION_MODE_SAFETY_RANK: Record<string, number> = {
-    'read-only': 0,
-    plan: 0,
-    default: 1,
-    auto: 2,
-    acceptEdits: 3,
-    'safe-yolo': 3,
-    bypassPermissions: 4,
-    yolo: 4,
-    fullAccess: 5,
-};
-
-function permissionModeSafetyRank(mode: string): number | undefined {
-    return PERMISSION_MODE_SAFETY_RANK[mode];
-}
-
 /** Permission modes the owner exposes for one executor. */
 export function exposableDispatchPermissionModes(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
     allowed?: ReadonlySet<string>): string[] {
     const hidden = hiddenDotDispatchPermissionModes(policy, entry.agent);
     return entry.permissionModes.filter(mode => !hidden.has(mode) && (!allowed || allowed.has(mode)));
 }
-
-/**
- * Ambient permission mode: the same value as before unless the policy hides it.
- * A hidden default is replaced only by a visible mode at or below its safety
- * rank, so an omitted option never quietly gains permissions. No safe
- * replacement (including an unknown default/mode) yields undefined, and the
- * caller must not dispatch that agent automatically.
- */
-function ambientDispatchPermissionMode(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
-    allowed?: ReadonlySet<string>): string | undefined {
-    const hidden = hiddenDotDispatchPermissionModes(policy, entry.agent);
-    if (!hidden.has(entry.defaultPermissionMode)) return entry.defaultPermissionMode;
-    const defaultRank = permissionModeSafetyRank(entry.defaultPermissionMode);
-    if (defaultRank === undefined) return undefined;
-    let selected: string | undefined;
-    let selectedRank = -1;
-    for (const mode of entry.permissionModes) {
-        if (hidden.has(mode) || allowed && !allowed.has(mode)) continue;
-        const rank = permissionModeSafetyRank(mode);
-        if (rank === undefined || rank > defaultRank || rank < selectedRank) continue;
-        selected = mode;
-        selectedRank = rank;
-    }
-    return selected;
-}
-
-/**
- * Effective permission for an omitted override: the owner's saved default when
- * it is still visible and allowed, otherwise the system rule above. An invalid
- * saved preference must never fail the executor or fall through to something
- * more permissive; it simply stops applying.
- */
-function dispatchDefaultPermissionMode(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry,
-    allowed?: ReadonlySet<string>): string | undefined {
-    const preferred = dotDispatchDefaultPermissionMode(policy, entry.agent);
-    if (preferred
-        && !hiddenDotDispatchPermissionModes(policy, entry.agent).has(preferred)
-        && entry.permissionModes.includes(preferred)
-        && (!allowed || allowed.has(preferred))) return preferred;
-    return ambientDispatchPermissionMode(policy, entry, allowed);
-}
-
 
 /** Per-model effort exposure. CodeBuddy keeps returning undefined for an unprobed model. */
 export function exposedDispatchEfforts(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): string[] | undefined {

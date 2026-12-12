@@ -841,7 +841,7 @@ export class ScopedWorker {
                     ...(restrictedExecution(workspace.execution.mode) ? { HAPPY_TASK_RESTRICTION: workspace.execution.mode } : {}),
                     ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
-                    live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
+                    live.options || live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
                 };
                 const used = workspace ?? (typeof input.sessionID==='string'?workspaces.find(w => w.sessionID === input.sessionID):undefined);
                 return used && (input.operation === 'create' || input.operation === 'cancel')
@@ -876,6 +876,13 @@ export class ScopedWorker {
         if (command.method === 'options.list') {
             if (command.machineID !== live.machineID) throw new ApiError('SCOPE_DENIED', 403);
             const reply = await catalog();
+            if (command.ownerCatalog === true) {
+                if (!live.methods.includes('tasks.create')) throw new ApiError('SCOPE_DENIED', 403);
+                if (!this.transport.dispatchModels) throw new ApiError('UNSUPPORTED_VERSION', 426);
+                await check(true);
+                return { version: 1, ok: true, data: { machinePolicy: 1, machineID: live.machineID,
+                    ...dispatchOptionCatalog(reply, launchPolicy, live.options, undefined) } };
+            }
             const dispatchPolicy = await this.transport.dispatchModels?.();
             // Only the options this grant may select leave the machine, further
             // narrowed by the owner's account policy. Both copies of the

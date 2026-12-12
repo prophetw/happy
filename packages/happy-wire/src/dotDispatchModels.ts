@@ -1,7 +1,8 @@
 import { z } from 'zod';
 
 /**
- * Account-level visibility policy for Dot dispatch.
+ * Dot dispatch visibility and defaults, inherited from the account unless a
+ * machine has its own policy.
  *
  * The owner edits this in Happy settings. It never grants anything: the daemon
  * still enforces the worker allowlist and the connection grant, and this policy
@@ -17,6 +18,13 @@ export const DOT_DISPATCH_MODELS_KEY = 'dots:dispatch-models';
 export const DOT_DISPATCH_DEFAULTS_KEY = 'dots:dispatch-model-defaults';
 export const DOT_CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
 export const DOT_DISPATCH_MODELS_MAX_BYTES = 64 * 1024;
+
+// Keep the two legacy account records readable by older workers. Each machine
+// has one independent version for both its visibility and its defaults.
+const machineIdentifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export function dotDispatchMachineKey(machineId: string): string {
+    return `dots:dispatch-machine:${machineIdentifier.parse(machineId)}`;
+}
 
 // Per-model exceptions to the executor-wide launch options. Missing efforts means unconfirmed.
 const launchID = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
@@ -88,7 +96,14 @@ export function agyDispatchModelEfforts(model: string, keys: readonly string[], 
         .flatMap(row => row.effort ? [row.effort] : []))];
 }
 
-export type DotDispatchModelsRecord = { policy: DotDispatchModelsPolicy; version: number; defaultsVersion?: number };
+export type DotDispatchModelsRecord = {
+    policy: DotDispatchModelsPolicy;
+    /** CAS version of the selected scope, even while inheriting account preferences. */
+    version: number;
+    defaultsVersion?: number;
+    machineId?: string;
+    inherited?: boolean;
+};
 
 const modelDefaults = z.object({ version: z.literal(1), agents: z.array(dotDispatchModelsAgentSchema.pick({
     agent: true, defaultModel: true, defaultEffort: true,
@@ -125,6 +140,75 @@ export function dotDispatchDefaultPermissionMode(policy: DotDispatchModelsPolicy
     return value && value.length ? value : undefined;
 }
 
+/**
+ * Safety order for permission modes, lowest privilege first. Only modes with a
+ * known rank may replace a hidden ambient default, and only when the
+ * replacement is no more permissive than the default. Unknown harness modes are
+ * deliberately unranked; auto-selecting them could silently raise access.
+ *
+ * CodeBuddy publishes two elevated modes: `bypassPermissions` still asks for
+ * HIGH/CRITICAL commands, while `fullAccess` skips every check. They are
+ * independent keys and are never aliased to one another.
+ */
+const PERMISSION_MODE_SAFETY_RANK: Record<string, number> = {
+    'read-only': 0,
+    plan: 0,
+    default: 1,
+    auto: 2,
+    acceptEdits: 3,
+    'safe-yolo': 3,
+    bypassPermissions: 4,
+    yolo: 4,
+    fullAccess: 5,
+};
+
+function permissionModeSafetyRank(mode: string): number | undefined {
+    return PERMISSION_MODE_SAFETY_RANK[mode];
+}
+
+type DispatchPermissions = { agent: string; permissionModes: string[]; defaultPermissionMode: string };
+
+/**
+ * Ambient permission mode: the same value as before unless the policy hides it.
+ * A hidden default is replaced only by a visible mode at or below its safety
+ * rank, so an omitted option never quietly gains permissions. No safe
+ * replacement (including an unknown default/mode) yields undefined, and the
+ * caller must not dispatch that agent automatically.
+ */
+export function ambientDispatchPermissionMode(policy: DotDispatchModelsPolicy | undefined, entry: DispatchPermissions,
+    allowed?: ReadonlySet<string>): string | undefined {
+    const hidden = hiddenDotDispatchPermissionModes(policy, entry.agent);
+    if (!hidden.has(entry.defaultPermissionMode)) return entry.defaultPermissionMode;
+    const defaultRank = permissionModeSafetyRank(entry.defaultPermissionMode);
+    if (defaultRank === undefined) return undefined;
+    let selected: string | undefined;
+    let selectedRank = -1;
+    for (const mode of entry.permissionModes) {
+        if (hidden.has(mode) || allowed && !allowed.has(mode)) continue;
+        const rank = permissionModeSafetyRank(mode);
+        if (rank === undefined || rank > defaultRank || rank < selectedRank) continue;
+        selected = mode;
+        selectedRank = rank;
+    }
+    return selected;
+}
+
+/**
+ * Effective permission for an omitted override: the owner's saved default when
+ * it is still visible and allowed, otherwise the system rule above. An invalid
+ * saved preference must never fail the executor or fall through to something
+ * more permissive; it simply stops applying.
+ */
+export function dispatchDefaultPermissionMode(policy: DotDispatchModelsPolicy | undefined, entry: DispatchPermissions,
+    allowed?: ReadonlySet<string>): string | undefined {
+    const preferred = dotDispatchDefaultPermissionMode(policy, entry.agent);
+    if (preferred
+        && !hiddenDotDispatchPermissionModes(policy, entry.agent).has(preferred)
+        && entry.permissionModes.includes(preferred)
+        && (!allowed || allowed.has(preferred))) return preferred;
+    return ambientDispatchPermissionMode(policy, entry, allowed);
+}
+
 /** True when this policy removes at least one model, effort level or permission mode. */
 export function dotDispatchModelsHasHiding(policy: DotDispatchModelsPolicy | undefined): boolean {
     return !!policy?.agents.some(row => row.hiddenModels.length > 0
@@ -143,20 +227,24 @@ export function decodeDotDispatchModels(value: string): DotDispatchModelsPolicy 
 }
 
 const bulkRecords = z.object({ values: z.array(z.object({
-    key: z.enum([DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY]),
+    key: z.string(),
     version: z.number().int().nonnegative(),
     value: z.string(),
-})).max(2) });
+})).max(3) });
 
-/** Read the owner's saved policy from the account KV store. Missing = offer everything. */
+/** Missing or JSON null machine records inherit the account. An empty policy is an explicit override. */
 export async function readDotDispatchModels(
     serverUrl: string,
     token: string,
     signal: RequestInit['signal'],
+    machineId?: string,
 ): Promise<DotDispatchModelsRecord> {
+    const keys = [DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY];
+    const machineKey = machineId === undefined ? undefined : dotDispatchMachineKey(machineId);
+    if (machineKey) keys.push(machineKey);
     const request = {
         method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Cache-Control': 'no-cache', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keys: [DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY] }),
+        body: JSON.stringify({ keys }),
         cache: 'no-store' as const,
         redirect: 'error' as const,
         signal,
@@ -164,9 +252,16 @@ export async function readDotDispatchModels(
     const response = await fetch(`${serverUrl.replace(/\/$/, '')}/v1/kv/bulk`, request);
     if (!response.ok) throw Error('dot_dispatch_models_read_failed');
     const text = await response.text();
-    if (text.length > 3 * DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_read_failed');
+    if (text.length > 1.5 * keys.length * DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_read_failed');
     const { values } = bulkRecords.parse(JSON.parse(text));
-    if (new Set(values.map(row => row.key)).size !== values.length) throw Error('dot_dispatch_models_read_failed');
+    if (values.some(row => !keys.includes(row.key)) || new Set(values.map(row => row.key)).size !== values.length) {
+        throw Error('dot_dispatch_models_read_failed');
+    }
+    const machine = machineKey ? values.find(row => row.key === machineKey) : undefined;
+    if (machine) {
+        const override = dotDispatchModelsPolicySchema.nullable().parse(decodeRecord(machine.value));
+        if (override) return { machineId, version: machine.version, inherited: false, policy: override };
+    }
     const visibility = values.find(row => row.key === DOT_DISPATCH_MODELS_KEY);
     const defaults = values.find(row => row.key === DOT_DISPATCH_DEFAULTS_KEY);
     const policy = visibility ? decodeDotDispatchModels(visibility.value) : { version: 1 as const, agents: [] as DotDispatchModelsAgent[] };
@@ -177,5 +272,6 @@ export async function readDotDispatchModels(
             else policy.agents.push({ ...row, hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [] });
         }
     }
+    if (machineKey) return { machineId, version: machine?.version ?? -1, inherited: true, policy };
     return { policy, version: visibility?.version ?? -1, ...(defaults ? { defaultsVersion: defaults.version } : {}) };
 }

@@ -359,7 +359,7 @@ export const SettingsView = React.memo(function SettingsView({
                 {auth.isAuthenticated && <Item title="接单指令" subtitle="仅发给派发出去的接单 Agent（账号级默认，可选，留空不附）"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/worker-instructions' as Href)} />}
-                {auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="选择 Dot 可派发的模型与推理档位，可随时恢复默认"
+                {auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"
                     icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/dispatch-models' as Href)} />}
                 <Item title="大模型供应商" subtitle="配置 DeepSeek / OpenAI / Anthropic / 自定义 API Key、协议与连接测试"

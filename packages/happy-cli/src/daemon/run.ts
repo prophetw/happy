@@ -1841,11 +1841,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       });
     };
 
-    // Account-level "models Dot may dispatch" visibility, read with this
-    // daemon's own credentials. The worker and the final spawn resolution share
+    // Read this machine's dispatch policy with the daemon's own credentials.
+    // The worker and the final spawn resolution share
     // one reader so discovery and what actually launches cannot disagree.
     const dispatchModels = options.automation
-        ? createDotDispatchModelsReader({ serverUrl: () => configuration.serverUrl, token: () => credentials.token })
+        ? createDotDispatchModelsReader({ machineId, serverUrl: () => configuration.serverUrl, token: () => credentials.token })
         : undefined;
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({

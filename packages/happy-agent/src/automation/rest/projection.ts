@@ -42,6 +42,7 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)) {
             const data = value as Record<string, unknown>;
             const agents = projected.agents;
+            if (data.machinePolicy === 1) projected.machinePolicy = 1;
             if (data.fixedAgent === true) projected.fixedAgent = true;
             if (data.modelOptions !== undefined) {
                 const rows = dispatchModelOptionsSchema.parse(data.modelOptions);

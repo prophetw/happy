@@ -59,6 +59,27 @@ describe('account Dot dispatch policy reader', () => {
         expect((fetchMock.mock.calls.at(-1)![1] as { headers: Record<string, string> }).headers.Authorization).toBe('Bearer token-b');
     });
 
+    it('isolates two workers on one account, including a refresh with a foreign machine record', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        const account = policyFor('claude', 'old'), desktop = policyFor('codebuddy', 'slow');
+        desktop.agents[0]!.defaultModel = 'fast';
+        const deps = { serverUrl: () => 'https://relay.example', token: () => 'token-a' };
+        const mini = createDotDispatchModelsReader({ ...deps, machineId: 'mini' });
+        const gpu = createDotDispatchModelsReader({ ...deps, machineId: '4090' });
+        const desktopResponse = () => Response.json({ values: [
+            { key: 'dots:dispatch-models', version: 6, value: encode(account) },
+            { key: 'dots:dispatch-machine:4090', version: 1, value: encode(desktop) },
+        ] });
+        fetchMock.mockResolvedValueOnce(record(account)).mockResolvedValueOnce(desktopResponse()).mockResolvedValueOnce(desktopResponse());
+        await expect(Promise.all([mini.get(), gpu.get()])).resolves.toEqual([account, desktop]);
+        await mini.refresh();
+        await expect(mini.get()).resolves.toEqual(account);
+        await expect(gpu.get()).resolves.toEqual(desktop);
+        expect(fetchMock.mock.calls.map(([, request]) => JSON.parse(String(request?.body)).keys)).toEqual(
+            ['mini', '4090', 'mini'].map(id => ['dots:dispatch-models', 'dots:dispatch-model-defaults', 'dots:dispatch-machine:' + id]));
+    });
+
     it('keeps two account readers isolated even when requests overlap', async () => {
         const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal('fetch', fetchMock);

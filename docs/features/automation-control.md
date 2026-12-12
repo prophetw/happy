@@ -79,15 +79,20 @@ Claude Code 和 Codex 使用 Happy 选择器读取的 `machine.claudeModels/code
 
 机器发布 CodeBuddy 能力且 Worker 和连接授权允许时，调用方可以在创建任务时选择 `options.agent: "codebuddy"`。`options.list` 的 `agents` 提供获准的模型与权限覆盖值，可选的 `codebuddy` 对象提供来自 ACP 的模型元数据和会话选择器。省略覆盖项时沿用本机 CLI 模型和默认权限，推理档位由 CLI 决定。 [CodeBuddy 使用和派活说明](codebuddy-cli.md)
 
-**账号级 Dot 派发模型可见性。** 用户可在 Happy「设置 → 个人助理 → Dot 派发模型」为当前账号编辑一份可见性策略，保存在既有账号 KV `dots:dispatch-models`（与接单指令相同的 `/v1/kv` 持久化和版本冲突流程）。策略是隐藏名单：按执行器记录 `hiddenModels`、逐模型的 `hiddenEfforts` 和执行器级 `hiddenPermissionModes`，同时列出服务再上报的模型/档位/权限模式仍默认可见；记录缺失或 `agents` 为空等价于“全部可用”，与未配置账号的行为一致。设置页的权限模式沿用机器/手动选择器目录（CodeBuddy 的 Bypass、Full Access 只在当前目录实际开放时出现，彼此独立），无论在线机器是否仍上报某个被隐藏项，都会继续显示该项以便重新勾选，也可一键恢复默认（写入空策略）。
+**按机器设置派活模型**
 
-设置页在每个执行器的权限模式下方提供“默认权限”下拉：首项为“跟随系统”，其余只列该执行器当前可见（已勾选）的权限模式。选择具体档位会在策略行写入可选的 `defaultPermissionMode`；选择“跟随系统”、隐藏当前默认档位或恢复默认都会清除该覆盖值。旧记录没有这个字段时继续按系统默认解析。Full Access 只有在当前目录、Worker 和连接授权都允许且用户主动选择时才可能成为默认，不会因跟随系统或安全替换而自动升级。
+在 Happy「设置 → 个人助理 → Dot 派发模型」选择执行机器和授权连接。机器显示为“别名 · 短 ID”，存储与校验都使用完整 ID。同一台机器的多个连接共用这台机器的偏好，每个连接仍单独执行授权检查。页面只提供当前连接授权的模型、推理档位和权限，保留可重新勾选的隐藏项。选择“账号默认值”可以继续修改所有继承机器的公共偏好。
 
-daemon 使用自身账号 token 读取该记录（10 秒 TTL，读取失败保留上次结果；首次失败按未配置处理），并在真实入口上执行：
+- Control 的账号接口 `GET /dispatch-targets` 返回已获批且具备 `options.list` 和 `tasks.create` 的连接，包含 Dot 托管连接。`GET /connections/{id}/dispatch-catalog?machineID=…` 通过原连接查询在线 Worker。Worker 按自己的注册和该连接授权过滤，在应用可见性策略前返回编辑目录。普通服务令牌不能调用该接口。机器离线、授权失效、目标不符或旧 Worker 未确认支持机器策略时，页面不提供编辑目录。
+- 原账号 KV `dots:dispatch-models` 和 `dots:dispatch-model-defaults` 保持不变。未单独保存的机器继续继承账号设置。“仅这台机器”从当前有效策略开始编辑，保存整份 v1 策略到 `dots:dispatch-machine:<完整机器 ID>`，独立校验版本。空策略表示使用该机原始授权目录与系统默认值。“恢复账号继承”写入编码的 JSON `null`，保留键版本，重新跟随账号后续修改。
+- 在 Worker 和连接允许且选项可见的前提下，当次明确选择优先。“管理 Dot”按目标机器填充兼容的缺省项。没有对应机器记录时使用旧 Dot 默认值，明确清空该机器的 Dot 默认值会跳过旧值。剩余缺省项由 Worker 使用本机专属策略或继承的账号策略解析，最后使用执行器默认值。隐藏项不能由 Dot 默认值或显式选择重新开放。
+- CodeBuddy 的安装、机器探测、注册和连接授权分开核对。在机器服务用户的 PATH 中探测到 CLI 并获取 ACP 目录后，还要核对该机和 Control 上对应 Worker 的 `launchOptions.agents`，再看连接的 `options` 和适用的 `codebuddyLaunch`。即使 CLI 已发现，缺少注册、连接不允许、所有模型被隐藏或无安全默认权限时，派活目录都可能不含 CodeBuddy。账号隐藏了 `default` 而本机只准用 `default` 时，可在本机专属设置中恢复该模式。无需为此授权 Bypass 或 Full Access。
+
+daemon 使用自身凭据及启动时核验的机器 ID 读取策略。缓存有效期为 10 秒，刷新失败保留上次结果，首次读取失败按未配置处理。
 
 - `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；隐藏的权限模式同时从 `agents[].permissionModes` 和顶层 `codebuddy.permissionModes` 移除，顶层 `codebuddy.currentPermissionMode` 命中隐藏时省略。某执行器没有可见模型时从 `agents` 中移除；被隐藏的原默认模型/档位会改写为可见替换值。权限模式不使用“第一个可见值”：只有不高于原默认安全等级的已知档位才能作为替换，避免自动提升权限；没有安全替换（包括模式全部隐藏、未知档位或无法由 worker/grant 允许）时该执行器不从 `happy_options` 暴露，也不能自动派发。`agents[].defaultPermissionMode` 返回实际生效的默认：保存的默认仍在可见目录且由 worker/grant 允许时使用它，否则回退到上述系统解析规则。
 - `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、档位或权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务继续使用创建时冻结的 `resolvedOptions`，之后修改策略不影响 send/resume。
-- 该策略只影响自动化派发，不改变普通手动会话的模型/权限目录、worker/grant 白名单或任何授权判断；每个 daemon 只读取自己账号的记录，连接不能读取其他账号的策略。新版策略需要升级实际运行 worker 的 daemon 才能生效。
+- 创建或编辑 Dot 主对话时，Happy 按该会话宿主的机器 ID 读取策略，筛选宿主实际支持的模型。普通手动会话的目录及 Worker、连接的授权边界保持不变。使用机器策略需升级 Control、实际运行的 Worker 和 Happy 客户端，旧 Worker 仍只读取账号策略。
 
 Dot 宿主把用户消息里的 `meta.permissionMode` 当作本次派活已认证的权限。Happy Web/iOS 的消息构造因此只在 Dot 会话存在**显式会话选择**时写入该字段；普通 session 的 agent 默认不再作为 Dot 消息权限发送，避免它遮蔽已保存且受授权的派发默认。显式选择（包括用户在 Dot 会话里持续生效的选择）仍优先；没有显式值时由 Worker 解析默认。旧客户端继续按原行为发送其会话/agent 默认，宿主无法判定来源时保持保守绑定，并返回带 `requestedMode`、`messageMode` 和可执行恢复说明的 `message_mode_mismatch`；用户可在 Dot 会话中重新选择权限后由下一次用户轮次派发。冲突的显式请求仍在登记前拒绝，不派发、不自动重试；Full Access 只有同时获 Workers/grant 授权且被显式选择时才可用。
 

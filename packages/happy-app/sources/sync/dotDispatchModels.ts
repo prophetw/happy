@@ -5,13 +5,8 @@ import type { DotDispatchModelsValue } from './dotDispatchModelsKv';
 
 export { saveDotDispatchModelsPolicy, type DotDispatchModelsValue } from './dotDispatchModelsKv';
 
-/**
- * Account-level visibility for Dot dispatch, read from the same account KV the
- * worker instructions use. The daemon reads the same record with the account
- * token, so a save applies to that account's own machines and nothing else.
- */
-export function useDotDispatchModelsPolicy(server: string, token: string | undefined) {
-    const scope = useMemo(() => ({ server, token }), [server, token]);
+export function useDotDispatchModelsPolicy(server: string, token: string | undefined, machineId?: string) {
+    const scope = useMemo(() => ({ server, token, machineId }), [server, token, machineId]);
     const [result, setResult] = useState<{ scope: typeof scope; value: DotDispatchModelsValue | null }>();
     const [attempt, setAttempt] = useState(0);
     useFocusEffect(useCallback(() => {
@@ -20,7 +15,7 @@ export function useDotDispatchModelsPolicy(server: string, token: string | undef
         let focused = true;
         const timer = setTimeout(() => controller.abort(), 8000);
         setResult(undefined);
-        readDotDispatchModels(scope.server, scope.token, controller.signal).then(
+        readDotDispatchModels(scope.server, scope.token, controller.signal, scope.machineId).then(
             value => { if (focused) setResult({ scope, value }); },
             () => { if (focused) setResult({ scope, value: null }); },
         ).finally(() => clearTimeout(timer));

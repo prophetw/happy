@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import type { Machine, MachineMetadata } from './storageTypes';
 import {
-    collectDotDispatchCatalog,
+    collectDotDispatchCatalog, readDispatchCatalog,
     countDispatchDefaults,
     countHiddenDispatchChoices,
     emptyDispatchPolicy,
@@ -33,47 +33,62 @@ function metadata(overrides: Partial<MachineMetadata> = {}): MachineMetadata {
 const machine = (id: string, value: MachineMetadata): Machine => ({ id, metadata: value } as unknown as Machine);
 
 describe('Dot dispatch settings catalog', () => {
-    it('merges machine catalogs per executor with per-model efforts and the ambient defaults', () => {
-        const catalog = collectDotDispatchCatalog([
-            machine('a', metadata()),
-            machine('b', metadata({ cliAvailability: { claude: true, codex: true, gemini: false, openclaw: false, agy: true, codebuddy: false, detectedAt: 0 },
-                codexModels: { options: [{ code: 'gpt-6.1-sol', value: 'GPT-6.1 Sol', thinkingLevels: ['low', 'ultra'], defaultThinkingLevel: 'ultra' }], currentCode: 'gpt-6.1-sol' } })),
-        ]);
-        expect(catalog.map(agent => agent.agent)).toEqual(['codex', 'claude', 'agy', 'codebuddy']);
-        const codex = catalog.find(agent => agent.agent === 'codex')!;
-        expect(codex.models.map(model => model.model)).toEqual(['gpt-6.1-sol']);
-        expect(codex.models[0].efforts.map(effort => effort.key)).toEqual(['low', 'high', 'ultra']);
-        const claude = catalog.find(agent => agent.agent === 'claude')!;
-        expect(claude.models.map(model => model.model)).toEqual(['default', 'claude-opus-5']);
-        expect(claude.models[0].efforts.map(effort => effort.key)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
-        const agy = catalog.find(agent => agent.agent === 'agy')!;
-        expect(agy.models.map(model => model.model)).toEqual(['default', 'Gemini 4 Neon (High)']);
-        expect(agy.models[1].efforts.map(effort => effort.key)).toEqual(['high']);
-        const codebuddy = catalog.find(agent => agent.agent === 'codebuddy')!;
-        expect(codebuddy.models.map(model => model.model)).toEqual(['default', 'deepseek-v4.1-flash']);
-        expect(codebuddy.models[1].efforts.map(effort => effort.key)).toEqual(['low', 'max']);
-        expect(codebuddy.models[0].efforts.map(effort => effort.key)).toEqual(['low', 'max']);
-        expect(codebuddy.permissionModes.map(mode => mode.key)).toEqual(['fullAccess', 'bypassPermissions', 'default']);
-        expect(codebuddy.permissionModes.find(mode => mode.key === 'fullAccess')?.description).toContain('Skips all permission checks');
-        expect(codex.permissionModes.map(mode => mode.key)).toEqual(['auto', 'safe-yolo', 'read-only', 'yolo', 'default']);
+    const target = { machineID: 'a', connectionID: 'grant-a' };
+    const agent = (agent: string, models: string[], permissionModes = ['default']) => ({
+        agent, models, permissionModes, defaultModel: models[0], defaultEffort: '', defaultPermissionMode: 'default', efforts: ['low', 'high'],
+    });
+    const mini = { ...target, machinePolicy: 1, defaultAgent: 'claude', agents: [
+        agent('claude', ['default', 'claude-opus-5']), agent('agy', ['default', 'Gemini 4 Neon (High)']),
+    ], modelOptions: [{ agent: 'agy', model: 'default', efforts: ['high'], defaultEffort: 'high' }] };
+    const other = { ...mini, machineID: 'b', connectionID: 'grant-b', agents: [
+        agent('codex', ['gpt-6.1-sol'], ['read-only', 'default']), ...mini.agents,
+        agent('codebuddy', ['default', 'deepseek-v4.1-flash'], ['fullAccess', 'default']),
+    ], codebuddy: metadata().codebuddyOptions?.details };
+
+    it('uses only the selected grant even when the machine detects more CLIs or the account contains stale choices', () => {
+        const policy: DotDispatchModelsPolicy = { version: 1, agents: [
+            { agent: 'codebuddy', hiddenModels: ['retired'], hiddenEfforts: {}, defaultPermissionMode: 'fullAccess' },
+            { agent: 'claude', hiddenModels: ['claude-opus-5'], hiddenEfforts: { default: ['ultra'] }, hiddenPermissionModes: ['yolo'] },
+        ] };
+        const catalog = collectDotDispatchCatalog(readDispatchCatalog(target, mini), machine('a', metadata()), policy);
+        expect(catalog.map(row => row.agent)).toEqual(['claude', 'agy']);
+        expect(catalog[0].models.map(m => m.model)).toEqual(['default', 'claude-opus-5']);
+        expect(catalog[0].models[0].efforts.map(e => e.key)).toEqual(['low', 'high']);
+        expect(catalog[0].availableModels).toEqual([]); // native default follows the hidden model
+        expect(catalog[0].permissionModes.map(m => m.key)).toEqual(['default']);
+        expect(catalog[1].models[0].efforts.map(e => e.key)).toEqual(['high']);
+        const full = collectDotDispatchCatalog(readDispatchCatalog(other, other), machine('b', metadata()), policy);
+        expect(full.map(row => row.agent)).toEqual(['codex', 'claude', 'agy', 'codebuddy']);
+        expect(full[0].permissionModes.map(mode => mode.key)).toEqual(['read-only', 'default']);
+        const buddy = full[3];
+        expect(buddy.models.map(m => m.model)).toEqual(['default', 'deepseek-v4.1-flash']);
+        expect(buddy.models.map(m => m.efforts.map(e => e.key))).toEqual([['low', 'max'], ['low', 'max']]);
+        expect(buddy.permissionModes.map(mode => mode.key)).toEqual(['fullAccess', 'default']);
+        expect(buddy.permissionModes[0].description).toContain('Skips all permission checks');
     });
 
-    it('keeps hidden entries visible even after the live catalog stops reporting them', () => {
-        const policy: DotDispatchModelsPolicy = { version: 1, agents: [
-            { agent: 'codex', hiddenModels: ['retired-model'], hiddenEfforts: { 'gpt-6.1-sol': ['ultra'] }, hiddenPermissionModes: ['yolo'] },
-            { agent: 'claude', hiddenModels: ['claude-opus-5'], hiddenEfforts: {}, hiddenPermissionModes: [] },
-        ] };
-        const catalog = collectDotDispatchCatalog([machine('a', metadata())], policy);
-        const codex = catalog.find(agent => agent.agent === 'codex')!;
-        expect(codex.models.map(model => model.model)).toEqual(['gpt-6.1-sol', 'retired-model']);
-        expect(codex.models[0].efforts.map(effort => effort.key)).toContain('ultra');
-        expect(codex.permissionModes.map(mode => mode.key)).toContain('yolo');
-        expect(codex.permissionModes.map(mode => mode.key)).toContain('read-only');
-        expect(catalog.find(agent => agent.agent === 'claude')!.models.map(model => model.model)).toEqual(['default', 'claude-opus-5']);
-        // An agent with no live machine data but a saved hidden entry stays reachable.
-        const legacy = collectDotDispatchCatalog([], { version: 1, agents: [{ agent: 'agy', hiddenModels: ['retired-agy'], hiddenEfforts: {}, hiddenPermissionModes: ['bypassPermissions'] }] });
-        expect(legacy).toEqual([{ agent: 'agy', label: 'Antigravity', models: [{ model: 'retired-agy', label: 'retired-agy', efforts: [] }],
-            availableModels: [], systemModels: [], permissionModes: [{ key: 'bypassPermissions', label: 'bypassPermissions', description: null }] }]);
+    it('warns when inherited permissions leave no safe launch, without promoting the visible elevated mode', () => {
+        const catalog = readDispatchCatalog(other, other);
+        const hidden = withDispatchPermissionModeVisible(emptyDispatchPolicy(), 'codebuddy', 'default', false);
+        const allowed = withDispatchDefaultPermissionMode(hidden, 'codebuddy', 'fullAccess');
+        expect(collectDotDispatchCatalog(catalog, undefined, hidden)[3].effectivePermission).toBeUndefined();
+        expect(collectDotDispatchCatalog(catalog, undefined, allowed)[3].effectivePermission).toBe('fullAccess');
+        const limited = readDispatchCatalog(other, { ...other, agents: [agent('codebuddy', ['default'])] });
+        expect(collectDotDispatchCatalog(limited, undefined, allowed)[0].effectivePermission).toBeUndefined();
+        expect(collectDotDispatchCatalog(limited, undefined, emptyDispatchPolicy())[0].effectivePermission).toBe('default');
+    });
+
+    it('rejects another connection, machine or legacy response and cannot select an implicit default', () => {
+        expect(() => readDispatchCatalog(target, other)).toThrow();
+        expect(() => readDispatchCatalog(target, { ...mini, connectionID: 'other' })).toThrow();
+        expect(() => readDispatchCatalog(target, { ...mini, machinePolicy: undefined })).toThrow();
+        const catalog = readDispatchCatalog(target, { ...mini, modelOptions: [
+            { agent: 'claude', model: 'default', selectable: false, defaultEffort: '' },
+        ] });
+        const rows = collectDotDispatchCatalog(catalog, machine('b', metadata()));
+        expect(rows[0].availableModels.map(m => m.model)).toEqual(['claude-opus-5']);
+        expect(rows[0].models[1].label).toBe('claude-opus-5');
+        expect(collectDotDispatchCatalog({ ...catalog, fixedAgent: true })).toEqual([]);
     });
 
     it('toggles models and per-model efforts without disturbing other choices', () => {

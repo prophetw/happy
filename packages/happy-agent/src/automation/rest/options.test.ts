@@ -428,6 +428,89 @@ const create = (r: any, grant: string, requestID: string, options?: unknown) =>
     r.client.request('POST', '/tasks', { requestID, machineID: 'machineA', projectID: 'projectA', ...(options ? { options } : {}) }, grant);
 
 describe('REST option discovery and allowlisted task creation', () => {
+    it('lists only owned dispatch grants and exposes hidden choices only to their owner on the bound machine', async () => {
+        const dispatchModels = async () => ({ version: 1, agents: [
+            { agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: {} },
+        ] });
+        const r = await setup({ launchOptions: policy, dispatchModels });
+        const grant = await r.connect({ options: { agents: [{ agent: 'codex', models: ['gpt-6-sol'], permissionModes: ['auto'] }] } });
+        const readOnly = await r.connect({ methods: ['options.list'] });
+        const createOnly = await r.connect({ methods: ['tasks.create'] });
+        const path = (id: string, machine = 'machineA') => `/connections/${id}/dispatch-catalog?machineID=${machine}`;
+        await r.startWorker();
+        expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([
+            { connectionID: grant, machineID: 'machineA', name: 'Fixture assistant', workerName: 'Fixture worker', online: true },
+        ]);
+        expect((await r.ownerRequest('/dispatch-targets', 'GET', undefined, 'B')).body.data.targets).toEqual([]);
+        expect((await r.ownerRequest(path(grant), 'GET', undefined, 'B')).status).toBe(404);
+        expect((await r.ownerRequest(path(grant, 'machineB'))).status).toBe(403);
+        expect((await r.ownerRequest(path(readOnly))).status).toBe(403);
+        expect((await r.ownerRequest(path(createOnly))).status).toBe(403);
+        const editor = await r.ownerRequest(path(grant));
+        expect(editor.body.data).toMatchObject({ connectionID: grant, machineID: 'machineA', machinePolicy: 1,
+            agents: [{ agent: 'codex', models: ['gpt-6.1-sol', 'gpt-6-sol'], permissionModes: ['default', 'auto'] }] });
+        const options = await r.client.request('GET', '/options?machineID=machineA', undefined, grant);
+        expect(options.data.agents[0].models).toEqual(['gpt-6.1-sol']);
+        expect(options.data).not.toHaveProperty('machinePolicy');
+        expect((await r.client.request('GET', '/options?machineID=machineA&ownerCatalog=true', undefined, grant)).ok).toBe(false);
+        expect((await r.client.request('GET', path(grant), undefined, grant)).ok).toBe(false);
+        await r.ownerRequest('/connections/' + grant, 'DELETE');
+        expect((await r.ownerRequest(path(grant))).status).toBe(403);
+        expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([]);
+    });
+    it('does not use a legacy worker options reply to edit a machine policy', async () => {
+        const r = await setup({ launchOptions: policy }), grant = await r.connect();
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
+        await poll();
+        const response = r.ownerRequest(`/connections/${grant}/dispatch-catalog?machineID=machineA`);
+        const job = await poll();
+        await r.workerClient.request('POST', '/worker/result', { jobID: job.data.id,
+            result: { version: 1, ok: true, data: { defaultAgent: 'codex', agents: catalog } } });
+        expect((await response).status).toBe(426);
+    });
+    it('keeps discovery, daemon launch and receipt within the grant when machine defaults require more access', async () => {
+        const r = await setup({ launchOptions: policy, dispatchModels: async () => ({ version: 1, agents: [
+            { agent: 'codex', hiddenModels: [], hiddenEfforts: {}, defaultModel: 'gpt-6-sol', defaultPermissionMode: 'yolo' },
+        ] }) });
+        const restricted = await r.connect({ options: { agents: [{ agent: 'codex', models: [], permissionModes: [] }] } });
+        const inherited = await r.connect();
+        await r.startWorker();
+        for (const [grant, model, permissionMode] of [[restricted, 'gpt-6.1-sol', 'default'], [inherited, 'gpt-6-sol', 'yolo']]) {
+            const options = await r.client.request('GET', '/options?machineID=machineA', undefined, grant);
+            expect(options.data.agents[0]).toMatchObject({ defaultModel: model, defaultPermissionMode: permissionMode });
+            const created = await create(r, grant, 'inherit');
+            expect(created.data.options).toMatchObject({ agent: 'codex', model, permissionMode });
+            expect(r.launches.at(-1).options).toEqual(created.data.options);
+        }
+    });
+    it('keeps a detected CodeBuddy gated by registration, grant and the effective permission policy', async () => {
+        const detected = [...catalog, { agent: 'codebuddy', models: ['default', 'buddy'], efforts: [],
+            defaultModel: 'default', defaultEffort: '', permissionModes: ['default', 'fullAccess'], defaultPermissionMode: 'default',
+            codebuddy: { currentModel: 'buddy', models: [{ model: 'buddy', effortOptions: ['low', 'max'] }] } }];
+        const account: DotDispatchModelsPolicy = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {},
+            hiddenPermissionModes: ['default'], defaultPermissionMode: 'fullAccess' }] };
+        const codebuddy = { agent: 'codebuddy' as const, modelSource: 'machine' as const, models: [], permissionModes: ['default'] };
+        const source = { version: 1 as const, defaultAgent: 'codex', agents: detected };
+        expect(dispatchOptionCatalog(source, policy, undefined, account).agents.map(a => a.agent)).toEqual(['codex', 'claude']);
+        const desktop = { ...policy, agents: [...policy.agents, { ...codebuddy, permissionModes: ['default', 'fullAccess'] }] };
+        expect(dispatchOptionCatalog(source, desktop, undefined, account).agents.at(-1)?.defaultPermissionMode).toBe('fullAccess');
+        const launchOptions = { ...policy, agents: [...policy.agents, codebuddy] };
+        let effective = account;
+        const r = await setup({ launchOptions, catalog: () => detected, dispatchModels: async () => effective });
+        const grant = await r.connect(), limited = await r.connect({ options: { agents: [policy.agents[1]] } });
+        await r.startWorker();
+        const options = async (id: string) => (await r.client.request('GET', '/options?machineID=machineA', undefined, id)).data.agents;
+        expect((await options(grant)).map((a: OptionCatalogEntry) => a.agent)).toEqual(['codex', 'claude']);
+        const editor = await r.ownerRequest(`/connections/${grant}/dispatch-catalog?machineID=machineA`);
+        expect(editor.body.data.agents.at(-1)).toMatchObject({ agent: 'codebuddy', permissionModes: ['default'] });
+        effective = { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [], hiddenEfforts: {}, defaultModel: 'buddy', defaultEffort: 'low' }] };
+        expect((await options(grant)).at(-1)).toMatchObject({ agent: 'codebuddy', defaultModel: 'buddy',
+            defaultEffort: 'low', defaultPermissionMode: 'default' });
+        expect((await options(limited)).map((a: OptionCatalogEntry) => a.agent)).toEqual(['claude']);
+        const receipt = await create(r, grant, 'machine-buddy', { agent: 'codebuddy' });
+        expect(receipt.data.options).toEqual({ agent: 'codebuddy', model: 'buddy', permissionMode: 'default', effort: 'low' });
+        expect(r.launches.at(-1).options).toEqual(receipt.data.options);
+    });
     it('returns per-model CodeBuddy evidence only for authorized launches and the observed default', async () => {
         const observed = { model: 'machine-default', maxInputTokens: 320000,
             effortOptions: ['low', 'high'], sessionEffort: { values: ['low', 'high', 'enabled'], current: 'high' },

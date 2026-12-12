@@ -1,7 +1,7 @@
 import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 
 /**
- * Account-level "models Dot may dispatch" policy read from the Happy KV store.
+ * Effective Dot dispatch policy for this daemon, read from the Happy KV store.
  *
  * The value is owner-edited in the app and owned by the account behind the
  * daemon's own access token, so connections cannot read another account's
@@ -25,12 +25,15 @@ type Snapshot = {
 };
 
 export function createDotDispatchModelsReader(deps: {
+    machineId?: string;
     serverUrl: () => string;
     token: () => string;
     now?: () => number;
     ttlMs?: number;
     timeoutMs?: number;
 }): DotDispatchModelsReader {
+    // Bind the cache to the machine authenticated at startup, never a caller's requested target.
+    const { machineId } = deps;
     const now = deps.now ?? Date.now, ttlMs = deps.ttlMs ?? 10_000, timeoutMs = deps.timeoutMs ?? 5_000;
     let snapshot: Snapshot | undefined;
     let inFlight: Promise<void> | undefined;
@@ -39,7 +42,7 @@ export function createDotDispatchModelsReader(deps: {
         const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
         let policy: DotDispatchModelsPolicy | undefined;
         try {
-            const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs));
+            const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs), machineId);
             policy = result.policy;
         } catch {
             // Keep the last known policy; it is visibility, never authorization.

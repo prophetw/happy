@@ -29,10 +29,6 @@ export class DotProjects {
     constructor(private grants: Grants, private directories: DirectorySelections, private now: () => number,
         private maxGrantMs: number, private directoryWorker: (id: string, userID: string) => WorkerRegistration) {}
 
-    private ownerConnections(userID: string) {
-        return [...this.grants.store.list<Connection>('connection:'), ...this.grants.store.list<Connection>('dot-grant:')]
-            .filter(c => c.userID === userID);
-    }
     private knownProjects(w: WorkerRegistration, owned: Connection[]) {
         const projects = new Map(w.projects.map(p => [p.id, { id: p.id, directory: p.directory }]));
         for (const c of owned) {
@@ -48,7 +44,7 @@ export class DotProjects {
         return [...projects.values()];
     }
     options(userID: string, online: (workerID: string) => boolean) {
-        const owned = this.ownerConnections(userID);
+        const owned = this.grants.ownerConnections(userID);
         return { userID, workers: this.grants.workers.filter(w => w.userID === userID).map(w => ({
             id: w.id, name: w.name, machineID: w.machineID, online: online(w.id), projects: this.knownProjects(w, owned),
             ...(w.directorySelection && { directoryRoots: w.directorySelection.roots }),
@@ -75,7 +71,7 @@ export class DotProjects {
         if (known) {
             if (input.directory !== undefined && known.directory !== input.directory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
         } else {
-            const directory = input.directory ?? this.knownProjects(w, this.ownerConnections(userID)).find(p => p.id === input.projectID)?.directory;
+            const directory = input.directory ?? this.knownProjects(w, this.grants.ownerConnections(userID)).find(p => p.id === input.projectID)?.directory;
             if (!directory || !w.directorySelection || !directoryAllowed(directory, w.directorySelection.roots)) throw new ApiError('SCOPE_DENIED', 403);
             const current = this.directoryWorker(w.id, userID);
             [dynamic] = await this.directories.resolve(current, userID, { workerID: w.id, machineID: w.machineID, directories: [directory] });

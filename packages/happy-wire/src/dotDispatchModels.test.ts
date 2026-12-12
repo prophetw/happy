@@ -4,6 +4,7 @@ import {
     DOT_DISPATCH_MODELS_KEY,
     DOT_DISPATCH_DEFAULTS_KEY,
     dotDispatchDefaultPermissionMode,
+    dotDispatchMachineKey,
     dotDispatchModelsHasHiding,
     dotDispatchModelsPolicySchema,
     emptyDotDispatchModelsPolicy,
@@ -52,6 +53,43 @@ describe('dot dispatch models policy', () => {
         // A row may carry only the default permission override.
         expect(decodeDotDispatchModels(encode({ version: 1, agents: [{ agent: 'codex', defaultPermissionMode: 'auto' }] })))
             .toEqual({ version: 1, agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'auto' }] });
+    });
+
+    it('inherits both legacy records until overridden and keeps the machine version on reset', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        const account = [
+            { key: DOT_DISPATCH_MODELS_KEY, version: 6, value: encode({ version: 1, agents: [{ agent: 'claude', hiddenModels: ['old'] }] }) },
+            { key: DOT_DISPATCH_DEFAULTS_KEY, version: 4, value: encode({ version: 1, agents: [{ agent: 'claude', defaultModel: 'fast' }] }) },
+        ];
+        const accountPolicy = { version: 1, agents: [{ agent: 'claude', hiddenModels: ['old'], hiddenEfforts: {}, hiddenPermissionModes: [], defaultModel: 'fast' }] };
+        const key = dotDispatchMachineKey('machine-a');
+        const read = () => readDotDispatchModels('https://relay.example', 'token', undefined, 'machine-a');
+        fetchMock.mockResolvedValueOnce(Response.json({ values: account }))
+            .mockResolvedValueOnce(Response.json({ values: [...account, { key, version: 1, value: encode(emptyDotDispatchModelsPolicy) }] }))
+            .mockResolvedValueOnce(Response.json({ values: [...account, { key, version: 2, value: encode(null) }] }));
+        const inherited = { machineId: 'machine-a', policy: accountPolicy, inherited: true, version: -1 };
+        await expect(read()).resolves.toEqual(inherited);
+        expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ keys: [
+            DOT_DISPATCH_MODELS_KEY, DOT_DISPATCH_DEFAULTS_KEY, 'dots:dispatch-machine:machine-a',
+        ] });
+        await expect(read()).resolves.toEqual({ ...inherited, policy: emptyDotDispatchModelsPolicy, inherited: false, version: 1 });
+        await expect(read()).resolves.toEqual({ ...inherited, version: 2 });
+    });
+
+    it('rejects invalid machine IDs and mismatched, duplicate or malformed machine records', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        const read = (machineId?: string) => readDotDispatchModels('https://relay.example', 'token', undefined, machineId);
+        for (const id of ['', 'other:scope', 'x'.repeat(129)]) await expect(read(id)).rejects.toThrow();
+        expect(fetchMock).not.toHaveBeenCalled();
+        const row = { key: dotDispatchMachineKey('a'), version: 1, value: encode(emptyDotDispatchModelsPolicy) };
+        for (const [machine, values] of [
+            [undefined, [row]], ['b', [row]], ['a', [row, row]], ['a', [{ ...row, value: encode({ version: 2 }) }]],
+        ] as const) {
+            fetchMock.mockResolvedValueOnce(Response.json({ values }));
+            await expect(read(machine)).rejects.toThrow();
+        }
     });
 
     it('treats a missing record as "offer everything" and rejects malformed or foreign records', async () => {
