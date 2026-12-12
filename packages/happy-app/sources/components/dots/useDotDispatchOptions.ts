@@ -3,6 +3,9 @@ import type { DotDispatchCatalog, DotDispatchConnection, ReadDotDispatchOptions 
 import type { DotDispatchTarget } from '@/sync/testloopDots';
 
 type ReadResult<T> = { request: object; value: T | null };
+type CatalogResult = ReadResult<DotDispatchCatalog> & {
+    scope: object; machineID: string; unavailable?: 'denied' | 'offline' | 'unknown';
+};
 
 /** A catalog only belongs to one open editor, request and target machine. */
 export function useDotDispatchOptions(dotId: string | undefined, read: ReadDotDispatchOptions) {
@@ -13,8 +16,8 @@ export function useDotDispatchOptions(dotId: string | undefined, read: ReadDotDi
     const [selected, setSelected] = React.useState<{ scope: object; target: DotDispatchTarget }>();
     const targets = directory?.request === directoryRequest ? directory.value : undefined;
     const preferred = selected?.scope === scope ? selected.target : undefined;
-    const connection = targets?.length === 1 ? targets[0]
-        : targets?.find(item => item.connectionID === preferred?.connectionID && item.machineID === preferred.machineID);
+    const connection = targets?.find(item => item.connectionID === preferred?.connectionID && item.machineID === preferred.machineID)
+        ?? targets?.[0];
 
     React.useEffect(() => {
         if (!dotId) return;
@@ -29,20 +32,30 @@ export function useDotDispatchOptions(dotId: string | undefined, read: ReadDotDi
     const connectionID = connection?.connectionID, machineID = connection?.machineID;
     const target = React.useMemo(() => connectionID && machineID ? { connectionID, machineID } : undefined, [connectionID, machineID]);
     const catalogRequest = React.useMemo(() => ({}), [directoryRequest, target]);
-    const [options, setOptions] = React.useState<ReadResult<DotDispatchCatalog>>();
-    const catalog = options?.request === catalogRequest ? options.value : undefined;
+    const [options, setOptions] = React.useState(new Map<string, CatalogResult>());
+    const active = connectionID ? options.get(connectionID) : undefined;
+    const catalog = active?.request === catalogRequest ? active.value : undefined;
+    const catalogFor = (change: DotDispatchTarget) => {
+        if (!targets?.some(t => t.connectionID === change.connectionID && t.machineID === change.machineID)) return;
+        if (change.connectionID === connectionID) return catalog;
+        const previous = options.get(change.connectionID);
+        return previous?.scope === scope && previous.machineID === change.machineID ? previous.value : undefined;
+    };
     React.useEffect(() => {
         if (!dotId || !target) return;
         let current = true;
-        const settle = (value: DotDispatchCatalog | null) => {
-            if (current) setOptions({ request: catalogRequest, value });
+        const settle = (value: DotDispatchCatalog | null, unavailable?: CatalogResult['unavailable']) => {
+            if (current) setOptions(previous => new Map(previous).set(target.connectionID,
+                { scope, machineID: target.machineID, request: catalogRequest, value, unavailable }));
         };
-        void read(dotId, target).then(result => settle('catalog' in result ? result.catalog : null), () => settle(null));
+        void read(dotId, target).then(result => settle('catalog' in result ? result.catalog : null,
+            'unavailable' in result ? result.unavailable : undefined), () => settle(null));
         return () => { current = false; };
-    }, [read, dotId, target, catalogRequest]);
+    }, [read, dotId, target, catalogRequest, scope]);
 
     return {
-        targets, connection, target, catalog, retry,
+        targets, connection, target, catalog, catalogFor, retry,
+        unavailable: catalog === null ? active?.unavailable : undefined,
         loading: targets === undefined || (target !== undefined && catalog === undefined),
         failed: targets === null || catalog === null,
         selectTarget: (id: string) => {

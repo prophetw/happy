@@ -47,6 +47,7 @@ const dispatchBinding = z.object({
 const dispatchReadReply = z.union([
     dispatchBinding.extend({ targets: z.array(dispatchConnection).max(32) }),
     dispatchBinding.extend({ target: dotDispatchTarget, catalog: dotDispatchCatalog }),
+    dispatchBinding.extend({ target: dotDispatchTarget, unavailable: z.enum(['offline', 'denied', 'unknown']) }),
 ]);
 export type DotDispatchConnection = z.infer<typeof dispatchConnection>;
 export type DotDispatchCatalog = z.infer<typeof dotDispatchCatalog>;

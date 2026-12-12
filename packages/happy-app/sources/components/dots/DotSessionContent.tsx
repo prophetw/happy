@@ -455,6 +455,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
+            hasMachineDefaults={!!snapshot?.dispatchByMachine?.[profileDot.id]?.length}
             global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
                 openEditor: () => router.push('/settings/global-instructions' as Href) } : undefined}
             workerGlobal={isAuthenticated && credentials?.token ? { server, token: credentials.token,

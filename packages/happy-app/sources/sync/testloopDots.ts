@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { codeBuddyModelEfforts, defaultCodeBuddyEffort, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
+import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -24,11 +24,17 @@ export const dotDispatchDefaults = z.object({ agent: launchID, model: launchMode
 const dispatchTargetID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const dotDispatchTarget = z.object({ connectionID: dispatchTargetID, machineID: dispatchTargetID }).strict();
 export type DotDispatchTarget = z.infer<typeof dotDispatchTarget>;
+const machineDefault = z.object({ machineID: dispatchTargetID, defaults: dotDispatchDefaults.nullable() }).strict();
+const uniqueMachines = (rows: { machineID: string }[]) => new Set(rows.map(row => row.machineID)).size === rows.length;
+const dispatchChange = machineDefault.extend({ connectionID: dispatchTargetID });
+export type DotDispatchChange = z.infer<typeof dispatchChange>;
+export type DotDispatchValue = DotDispatchChange['defaults'];
 export const dotDispatchCatalog = z.object({
-    defaultAgent: launchID,
+    defaultAgent: launchID, fixedAgent: z.literal(true).optional(),
     agents: z.array(z.object({
         agent: launchID, models: z.array(launchModel).max(256), efforts: z.array(launchID).max(32),
         defaultModel: launchModel, defaultEffort: launchID.or(z.literal('')),
+        modelOptions: z.array(dispatchModelOptionSchema).max(257).optional(),
     })).max(8),
     codebuddy: z.object({
         currentModel: launchModel.optional(),
@@ -40,6 +46,8 @@ type DispatchCatalog = z.infer<typeof dotDispatchCatalog>;
 
 export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined, agent: DispatchCatalog['agents'][number] | undefined, model?: string) {
     if (!agent) return { values: [], defaultEffort: undefined, known: false };
+    const row = agent.modelOptions?.find(item => item.model === (model ?? agent.defaultModel));
+    if (row) return { values: row.efforts ?? [], defaultEffort: row.defaultEffort, known: row.efforts !== undefined };
     if (agent.agent !== 'codebuddy') return { values: agent.efforts, defaultEffort: agent.defaultEffort, known: true };
     const values = codeBuddyModelEfforts(catalog?.codebuddy, model ?? agent.defaultModel);
     return { values: values ?? [], defaultEffort: defaultCodeBuddyEffort(values), known: values !== undefined };
@@ -97,8 +105,10 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
         dotSessionId: sessionId.optional(), expectedInstruction: z.string().max(2000).optional(),
         expectedWorkerInstruction: z.string().max(2000).optional(),
         dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional(),
+        dispatchChanges: z.array(dispatchChange).min(1).max(32).refine(uniqueMachines).optional(),
         projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
+            if (value.dispatchChanges && (value.name === undefined || value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection)) return false;
             if (value.name !== undefined) {
                 return value.instruction !== undefined && value.dotSessionId === undefined
                     && value.expectedInstruction === undefined && value.expectedWorkerInstruction === undefined;
@@ -215,6 +225,7 @@ export const TestloopDotsSnapshotSchema = z.object({
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
     projectBindings: z.record(uuid, z.array(dotProjectSummary)).optional(),
+    dispatchByMachine: z.record(uuid, z.array(machineDefault).max(256).refine(uniqueMachines)).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
         workerInstruction: z.string().max(2000).optional(), workerInstructionVersion: z.number().int().positive().optional(),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),

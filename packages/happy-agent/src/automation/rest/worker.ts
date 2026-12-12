@@ -18,7 +18,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { filterCatalogForDispatchPolicy, filterCatalogForGrant, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { dispatchOptionCatalog, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
@@ -859,7 +859,7 @@ export class ScopedWorker {
             // CodeBuddy model/effort evidence are filtered so hidden choices do
             // not keep costing tokens in the MCP reply.
             await check(true);
-            return { version: 1, ok: true, data: filterCatalogForDispatchPolicy(filterCatalogForGrant(reply, launchPolicy, live.options), dispatchPolicy, reply.agents) };
+            return { version: 1, ok: true, data: dispatchOptionCatalog(reply, launchPolicy, live.options, dispatchPolicy) };
         }
         if (command.method === 'tasks.create') {
             if ((command.execution as { mode?: unknown } | undefined)?.mode === 'text'

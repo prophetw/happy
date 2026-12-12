@@ -32,7 +32,8 @@ type WorkerInstructionEditor = {
 };
 type Draft = { scope: object; original: string; text: string; requestId?: string; error?: string };
 
-export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor }: {
+export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, hasMachineDefaults }: {
+    hasMachineDefaults?: boolean;
     dot: TestloopDot;
     editor?: InstructionEditor;
     global?: { server: string; token: string; openEditor: () => void };
@@ -244,7 +245,7 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor 
         </View>}
         <View style={{ gap: 9, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>派活默认值</Text>
-            {dispatch ? <>
+            {hasMachineDefaults ? <Text style={muted}>已按目标机器设置。在「管理 Dot」中查看各机器的派活默认值。</Text> : dispatch ? <>
                 <View style={{ gap: 2 }}>
                     <Text style={muted}>已配置的执行器</Text>
                     <Text style={{ color: colors.text, fontSize: 14, lineHeight: 22 }}>

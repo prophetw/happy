@@ -18,6 +18,16 @@ export const DOT_DISPATCH_DEFAULTS_KEY = 'dots:dispatch-model-defaults';
 export const DOT_CODEX_DEFAULT_MODEL = 'gpt-6.2-sol';
 export const DOT_DISPATCH_MODELS_MAX_BYTES = 64 * 1024;
 
+// Per-model exceptions to the executor-wide launch options. Missing efforts means unconfirmed.
+const launchID = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
+export const dispatchModelOptionSchema = z.object({
+    model: z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/),
+    efforts: z.array(launchID).max(32).optional(),
+    defaultEffort: launchID.or(z.literal('')),
+    selectable: z.literal(false).optional(),
+}).strict();
+export const dispatchModelOptionsSchema = z.array(dispatchModelOptionSchema.extend({ agent: launchID })).max(8 * 257);
+
 const policyKey = z.string().min(1).max(256);
 const effortKey = z.string().min(1).max(128);
 

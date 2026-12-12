@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
-import { filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
+import { dispatchOptionCatalog, filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
     optionCatalogSchema, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
 
 const catalog: OptionCatalogEntry[] = [
@@ -19,6 +19,23 @@ const resolve = (requested: Parameters<typeof resolveTaskOptions>[0], grant?: Pa
 describe('machine-sourced dynamic model policy', () => {
     const dynamic = { version: 1 as const, agents: [{ agent: 'codex' as const, modelSource: 'machine' as const,
         models: [], permissionModes: ['read-only'] }] };
+    it('does not infer missing model capabilities or an unauthorized inherited executor', () => {
+        const agent = { ...catalog[0], modelEfforts: { 'gpt-6.1-sol': ['high'] } };
+        const source = { version: 1 as const, defaultAgent: 'codex', agents: [agent, catalog[1]] };
+        const view = dispatchOptionCatalog(source, policy, undefined, undefined);
+        expect(view).toMatchObject({ modelOptions: [
+            { agent: 'codex', model: 'gpt-6.1-sol', efforts: ['high'], selectable: false },
+            { agent: 'codex', model: 'gpt-6-sol', efforts: undefined },
+            { agent: 'claude', model: 'default', selectable: false },
+        ] });
+        const grant = { agents: [policy.agents[1]] };
+        const narrowed = dispatchOptionCatalog(source, policy, grant, {
+            version: 1, agents: [{ agent: 'codex', hiddenModels: ['gpt-6-sol'], hiddenEfforts: {} }],
+        });
+        expect(narrowed.agents.map(a => a.agent)).toEqual(['claude']);
+        expect(narrowed.defaultAgent).toBe('codex');
+        expect(() => resolve({}, grant)).toThrow(OptionsDenied);
+    });
     it('tracks added and removed models without changing the worker or grant configuration', () => {
         const first = { version: 1 as const, defaultAgent: 'codex', agents: [catalog[0]] };
         expect(filterCatalogForGrant(first, dynamic, undefined).agents[0].models).toEqual(catalog[0].models);
@@ -439,6 +456,7 @@ describe('REST option discovery and allowlisted task creation', () => {
             defaultAgent: 'codex',
             agents: [{ ...launch, models: ['default', 'allowed-model'], permissionModes: ['default'] }],
             codebuddy: { ...codebuddy, permissionModes: ['default'], models: [observed, allowed] },
+            modelOptions: [{ agent: 'codebuddy', model: 'default', efforts: ['low', 'high'], defaultEffort: '', selectable: false }],
         });
         agents = catalog;
         expect((await options()).data).toEqual({ defaultAgent: 'codex', agents: [] });
@@ -554,6 +572,30 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect((await create(r, grant, 'removed', { agent: 'agy', model })).error.code).toBe('OPTION_DENIED');
         expect((await create(r, grant, 'fresh', { agent: 'agy', model: 'Fresh Agy model' })).ok).toBe(true);
         expect((await create(r, grant, 'agy-permission', { agent: 'agy', permissionMode: 'bypassPermissions' })).error.code).toBe('OPTION_DENIED');
+    });
+    it('projects only granted models and resolves the same model-specific effort in a signed launch', async () => {
+        const live = { ...catalog[0], models: ['a', 'b', 'hidden', 'forbidden'], defaultModel: 'a',
+            modelEfforts: { a: ['medium', 'high'], b: ['low', 'medium'], hidden: ['high'], forbidden: ['high'] } };
+        const worker = { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: [] }] };
+        const dispatchModels = async () => ({ version: 1, agents: [
+            { agent: 'codex', hiddenModels: ['hidden'], hiddenEfforts: { b: ['medium'] } },
+        ] });
+        const r = await setup({ launchOptions: worker, catalog: () => [live], dispatchModels });
+        const grant = await r.connect({ options: { agents: [{ agent: 'codex', models: ['a', 'b', 'hidden'], permissionModes: [] }] } });
+        await r.startWorker();
+        const { callControlTool } = await import('./mcp');
+        const reply = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
+        expect(reply.data.modelOptions).toEqual([
+            { agent: 'codex', model: 'a', efforts: ['medium', 'high'], defaultEffort: 'high' },
+            { agent: 'codex', model: 'b', efforts: ['low'], defaultEffort: '' },
+        ]);
+        expect(JSON.stringify(reply)).not.toMatch(/hidden|forbidden/);
+        for (const effort of ['medium', 'high']) {
+            expect((await create(r, grant, 'invalid-' + effort, { model: 'b', effort })).error.code).toBe('OPTION_DENIED');
+        }
+        expect((await create(r, grant, 'inherit-b', { model: 'b' })).data.options.effort).toBe('');
+        expect((await create(r, grant, 'explicit-b', { model: 'b', effort: 'low' })).data.options.effort).toBe('low');
+        expect(r.launches.map((item: { options: { effort: string } }) => item.options.effort)).toEqual(['', 'low']);
     });
     it('discovers defaults only when the owner configured no allowlist', async () => {
         const r = await setup(), grant = await r.connect(); await r.startWorker();

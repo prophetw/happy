@@ -411,10 +411,45 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction,
         dispatchDefaults: { agent: 'codex', model: 'dispatch-model', effort: 'max' }, dispatchTarget: target });
     await press(button(renderer, '恢复派活默认值'));
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('系统默认 · dispatch-model');
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · dispatch-model');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchDefaults: null });
+    await act(async () => renderer.unmount());
+});
+
+it('keeps legacy settings and separate drafts when switching between two alias-labelled workers', async () => {
+    const a = { connectionID: 'local', machineID: 'daeef0e8-9e80-4c74-a39f-a44262e75789' };
+    const b = { connectionID: 'remote', machineID: '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386' };
+    const configured = { ...dot, dispatchDefaults: { agent: 'codex', effort: 'xhigh' } };
+    mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', revision: 1, ok: true, dots: [configured], dispatchByMachine: {} },
+        receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    mocks.loadDispatchOptions.mockImplementation(async (_dotId, target) => {
+        if (!target) return { targets: [{ ...a, name: 'Happy' }, { ...b, name: 'Happy' }] };
+        const agent = target.machineID === a.machineID ? 'codex' : 'claude';
+        return { catalog: { defaultAgent: agent, agents: [{ agent, models: [agent + '-model'], defaultModel: agent + '-model',
+            efforts: agent === 'codex' ? ['high', 'xhigh'] : ['low'], defaultEffort: agent === 'codex' ? 'high' : 'low' }] } };
+    });
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, {
+        session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+    })); });
+    await press(button(renderer, '管理 写作助理'));
+    const worker = (name: string) => button(renderer, '选择派活机器 ' + name);
+    expect(worker('MiniNeo · daeef0e8').props.accessibilityState.selected).toBe(true);
+    expect(texts(renderer)).toContain(' · 继承旧设置');
+    await press(worker('4090Wsl2 · 9c2c1c7e'));
+    expect(texts(renderer)).toContain('已失效 · codex');
+    expect(button(renderer, '派活模型')).toBeUndefined();
+    const picker = (title: string) => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === title)!;
+    expect(picker('派活执行器').props.sections[0].options.map((row: any) => row.label)).toEqual(['不可用，请重选', '继承 · claude', 'claude']);
+    await press(button(renderer, '恢复派活默认值'));
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · claude-model');
+    await press(worker('MiniNeo · daeef0e8'));
+    expect(picker('派活推理强度').props.selectedKey).toBe('xhigh');
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
+        action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchChanges: [{ ...b, defaults: null }] });
     await act(async () => renderer.unmount());
 });
 
@@ -429,7 +464,7 @@ it('switches independent option sources and refreshes to one or zero sources wit
     mocks.loadDispatchOptions.mockImplementation(async (_dotId, selection) => selection
         ? { catalog: { defaultAgent: 'codex', agents: [{ agent: 'codex',
             models: [selection.connectionID === 'local-external' ? 'saved-model' : 'other-model'],
-            efforts: [], defaultEffort: '' }] } }
+            defaultModel: 'other-model', efforts: [], defaultEffort: '' }] } }
         : { targets: directory });
     mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', revision: 1, ok: true, dots: [configuredDot] },
         receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
@@ -438,13 +473,12 @@ it('switches independent option sources and refreshes to one or zero sources wit
         session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
     })); });
     await press(button(renderer, '管理 写作助理'));
-    const sourcePicker = () => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === '选项来源');
-    expect(sourcePicker()!.props.sections[0].options.map((choice: any) => choice.label)).toEqual([
-        '选择机器或连接', '开发机 · machine-a · 项目授权', '开发机 · machine-a · 外部连接', 'machine-b · 远程连接',
-    ]);
-    await pick(renderer, '选项来源', 'local-external');
+    const source = (label: string) => button(renderer, '选择派活机器 ' + label);
+    expect(source('开发机 · machine-a · 项目授权').props.accessibilityState.selected).toBe(true);
+    await press(source('开发机 · machine-a · 外部连接'));
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
-    await pick(renderer, '选项来源', 'remote');
+    expect(button(renderer, '派活模型').props.disabled).toBe(true); // No per-machine writes on a legacy multi-target host.
+    await press(source('machine-b · 远程连接'));
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('已失效 · saved-model');
     const refresh = async () => {
         const control = renderer.root.findAllByType('Pressable').find((node: any) =>
@@ -453,15 +487,14 @@ it('switches independent option sources and refreshes to one or zero sources wit
     };
     directory = [targets[1]];
     await refresh();
-    expect(sourcePicker()).toBeUndefined();
+    expect(source('开发机 · machine-a').props.accessibilityState.selected).toBe(true);
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
     directory = [];
     await refresh();
-    expect(sourcePicker()).toBeUndefined();
-    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('saved-model');
-    await press(button(renderer, '恢复派活默认值'));
-    await press(button(renderer, '保存 Dot'));
-    expect(mocks.submit).toHaveBeenLastCalledWith(expect.objectContaining({ dispatchDefaults: null }));
+    expect(source('开发机 · machine-a')).toBeUndefined();
+    expect(button(renderer, '派活模型')).toBeUndefined();
+    expect(texts(renderer)).toContain('codex / saved-model');
+    expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });
 

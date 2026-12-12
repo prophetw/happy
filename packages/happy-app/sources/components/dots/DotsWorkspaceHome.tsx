@@ -25,7 +25,7 @@ import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { dispatchModelEfforts, formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
+import { dispatchModelEfforts, formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotDispatchChange, type DotDispatchValue, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -85,7 +85,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const [name, setName] = React.useState(''), [instruction, setInstruction] = React.useState(''), [workerInstruction, setWorkerInstruction] = React.useState('');
     const [agent, setAgent] = React.useState<DotConversationAgent>('codex');
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
-    const [dispatch, setDispatch] = React.useState<NonNullable<TestloopDot['dispatchDefaults']> | null>(null);
+    const [dispatchChanges, setDispatchChanges] = React.useState<DotDispatchChange[]>([]);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
     const dispatchOptions = useDotDispatchOptions(active ? editing?.id : undefined, data.loadDispatchOptions);
     const editingRef = React.useRef<TestloopDot | null>(null);
@@ -140,7 +140,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const openEdit = React.useCallback((dot: TestloopDot) => {
         setAgent(dot.settings?.agent ?? 'codex');
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
-        setDispatch(dot.dispatchDefaults ?? null);
+        setDispatchChanges([]);
         setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction); setEditWorkerInstruction(dot.workerInstruction ?? '');
     }, []);
     const managementRequest = typeof manageDot === 'string' ? manageDot : undefined;
@@ -159,12 +159,33 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         openedManagement.current = key;
         openEdit(dot);
     }, [active, data.ready, managementRequest, openEdit, session.id, snapshot, workspaceId]);
-    const savedDispatch = editing?.dispatchDefaults;
-    const launchChanged = dispatch?.agent !== savedDispatch?.agent || dispatch?.model !== savedDispatch?.model || dispatch?.effort !== savedDispatch?.effort;
-    const selectedAgent = dispatchOptions.catalog?.agents.find(option => option.agent === dispatch?.agent);
-    const launchValid = !launchChanged || dispatch === null || Boolean(!projects.changed && dispatchOptions.target && selectedAgent
-        && (dispatch.model === undefined || selectedAgent.models.includes(dispatch.model))
-        && (dispatch.effort === undefined || dispatchModelEfforts(dispatchOptions.catalog, selectedAgent, dispatch.model).values.includes(dispatch.effort)));
+    const scoped = snapshot?.dispatchByMachine !== undefined;
+    const target = dispatchOptions.target;
+    const saved = editing && snapshot?.dispatchByMachine?.[editing.id]?.find(row => row.machineID === target?.machineID);
+    const savedDispatch = saved ? saved.defaults : editing?.dispatchDefaults ?? null;
+    const draft = dispatchChanges.find(row => row.machineID === target?.machineID);
+    const dispatch = draft ? draft.defaults : savedDispatch;
+    const setDispatch = (defaults: DotDispatchValue) => {
+        if (!target) return;
+        const rest = dispatchChanges.filter(row => row.machineID !== target.machineID);
+        const unchanged = defaults?.agent === savedDispatch?.agent && defaults?.model === savedDispatch?.model && defaults?.effort === savedDispatch?.effort;
+        setDispatchChanges(unchanged ? rest : [...rest, { ...target, defaults }]);
+    };
+    const selectedProjects = projects.draft?.catalog.projects.filter(project => project.selected)
+        ?? (editing ? snapshot?.projectBindings?.[editing.id] : undefined);
+    const legacyMulti = !scoped && ((dispatchOptions.targets?.length ?? 0) > 1
+        || new Set(selectedProjects?.map(project => project.machineID)).size > 1);
+    const launchChanged = dispatchChanges.length > 0;
+    const invalidChanges = dispatchChanges.filter(change => {
+        const catalog = dispatchOptions.catalogFor(change);
+        if (projects.changed || legacyMulti || !catalog) return true;
+        const value = change.defaults;
+        if (!value) return false;
+        const agent = catalog.agents.find(row => row.agent === value.agent);
+        return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
+            || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort));
+    });
+    const launchValid = !invalidChanges.length;
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
     const savedWorkerInstruction = editing?.workerInstruction ?? '';
@@ -187,7 +208,10 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
                     ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(projects.selection ? { projectSelection: projects.selection } : {}),
-                    ...(launchChanged ? { dispatchDefaults: dispatch, ...(dispatch ? { dispatchTarget: dispatchOptions.target } : {}) } : {}) });
+                    ...(launchChanged ? scoped ? { dispatchChanges } : {
+                        dispatchDefaults: dispatchChanges[0].defaults,
+                        ...(dispatchChanges[0].defaults ? { dispatchTarget: dispatchOptions.target } : {}),
+                    } : {}) });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
@@ -369,8 +393,10 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
                     {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
+                        legacy={!!editing.dispatchDefaults && !saved && !draft} legacyMulti={legacyMulti} changes={dispatchChanges}
                         projectMachines={projects.draft?.catalog.machines} projectsChanged={projects.changed}
-                        discardChange={projects.changed && launchChanged && dispatch ? () => setDispatch(savedDispatch ?? null) : undefined}
+                        projects={selectedProjects} invalidChanges={invalidChanges}
+                        discardChange={id => setDispatchChanges(rows => rows.filter(row => row.machineID !== id))}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
                      <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}

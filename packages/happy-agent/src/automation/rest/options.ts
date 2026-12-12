@@ -309,7 +309,10 @@ function ambientDispatchEffort(policy: DotDispatchModelsPolicy | undefined, entr
     if (defaultModel && row?.defaultEffort && sameModel(model, defaultModel) && (!row.defaultModel || sameModel(row.defaultModel, defaultModel))
         && visible?.includes(row.defaultEffort)) return row.defaultEffort;
     if (entry.agent === 'codebuddy') return defaultCodeBuddyEffort(visible) ?? '';
-    if (!hiddenEffortsForModel(policy, entry, model).has(entry.defaultEffort)) return entry.defaultEffort;
+    if (!hiddenEffortsForModel(policy, entry, model).has(entry.defaultEffort)) {
+        // Never pass the executor's default effort to a model that explicitly excludes it.
+        return entry.modelEfforts && !visible?.includes(entry.defaultEffort) ? '' : entry.defaultEffort;
+    }
     return visible?.at(-1) ?? '';
 }
 
@@ -492,6 +495,39 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         throw new OptionsDenied();
     }
     return resolved;
+}
+
+// Keep the v1 agent rows stable for strict older hosts. Only send exceptions for
+// models that survived both the grant and account policy, never the raw daemon map.
+export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOptionsPolicy | undefined,
+    grant: ConnectionOptions | undefined, policy: DotDispatchModelsPolicy | undefined) {
+    const view = filterCatalogForDispatchPolicy(filterCatalogForGrant(catalog, worker, grant), policy, catalog.agents);
+    if (!worker) return { ...view, fixedAgent: true };
+    // A grant may omit the Worker's ambient executor. Don't present the first
+    // remaining executor as inherited when a launch without options would fail.
+    const defaultAgent = dispatchDefaultAgent(policy, catalog.defaultAgent, catalog.agents);
+    const modelOptions = view.agents.flatMap(entry => {
+        const source = catalog.agents.find(row => row.agent === entry.agent)!;
+        const allowed = worker.agents.find(row => row.agent === entry.agent)!;
+        const scope = grant?.agents.find(row => row.agent === entry.agent);
+        return [...new Set([...entry.models, entry.defaultModel])].flatMap(model => {
+            const selectable = (allowed.modelSource === 'machine' || allowed.models.includes(model))
+                && (!scope || scope.modelSource === 'machine' || scope.models.includes(model)) && entry.models.includes(model);
+            // A provider can advertise models before it returns their effort levels.
+            const actual = model === 'default' ? source.currentModel ?? model : model;
+            const unconfirmed = source.modelEfforts && !source.modelEfforts[model] && !source.modelEfforts[actual];
+            const efforts = unconfirmed ? undefined : exposedDispatchEfforts(policy, source, model);
+            const defaultEffort = ambientDispatchEffort(policy, source, model, entry.defaultModel);
+            // CodeBuddy already publishes native per-model choices.
+            const native = entry.agent === 'codebuddy';
+            const levels = native ? codeBuddyModelEfforts(view.codebuddy, model) : entry.efforts;
+            const fallback = native ? defaultCodeBuddyEffort(levels) ?? '' : entry.defaultEffort;
+            if (selectable && defaultEffort === fallback && efforts?.length === levels?.length
+                && (!efforts || efforts.every((level, i) => level === levels?.[i]))) return [];
+            return [{ agent: entry.agent, model, efforts, defaultEffort, ...(!selectable ? { selectable: false as const } : {}) }];
+        });
+    });
+    return { ...view, defaultAgent, ...(modelOptions.length ? { modelOptions } : {}) };
 }
 
 /** A connection may only narrow the worker's own allowlist. */
