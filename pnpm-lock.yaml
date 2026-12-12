@@ -89,6 +89,9 @@ importers:
       release-it:
         specifier: ^19.0.6
         version: 19.2.4(@types/node@20.19.39)
+      socket.io:
+        specifier: ^4.8.1
+        version: 4.8.3
       tsx:
         specifier: ^4.20.6
         version: 4.21.0
