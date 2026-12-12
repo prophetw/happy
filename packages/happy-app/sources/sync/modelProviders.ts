@@ -1,4 +1,8 @@
+import { z } from 'zod';
 import {
+    modelProviderProfileSchema,
+    modelProvidersStateSchema,
+    modelProviderTestResultSchema,
     MODEL_PROVIDER_PRESETS,
     MODEL_PROVIDER_PROTOCOLS,
     MODEL_PROVIDERS_MACHINE_RPC,
@@ -156,7 +160,7 @@ function formatMachineRpcError(err: unknown): Error {
     if (/method not found|rpc method not available/i.test(clean)) {
         return new Error('目标执行机运行的 Happy Daemon 尚未支持「大模型供应商」加密配置接口（model-providers），请升级该执行机的 Happy CLI / Worker 并重启守护进程。');
     }
-    if (/did not respond|not connected|socket is not connected|timeout/i.test(clean)) {
+    if (/did not respond|not connected|timed out|timeout|target disconnected/i.test(clean)) {
         return new Error('目标执行机未响应加密配置请求，请确认该机器在线且 Happy Daemon / Worker 正在运行。');
     }
     if (/machine encryption not found|unauthorized|forbidden|decrypt/i.test(clean)) {
@@ -165,10 +169,36 @@ function formatMachineRpcError(err: unknown): Error {
     return new Error(clean || '执行机端到端加密配置调用失败。');
 }
 
+const executorSchema = z.object({
+    installed: z.boolean(),
+    authenticated: z.boolean(),
+    version: z.string().nullish(),
+    authSource: z.string().optional(),
+    bundled: z.boolean().optional(),
+});
+
+const providerResponseSchema = z.object({
+    ok: z.literal(true),
+    // The shared storage schema defaults missing profiles to an empty list.
+    // A partial RPC response must not look like a successfully loaded empty state.
+    state: modelProvidersStateSchema.extend({
+        profiles: modelProvidersStateSchema.shape.profiles.removeDefault(),
+        bindings: modelProvidersStateSchema.shape.bindings.removeDefault(),
+    }),
+    executors: z.object({ codex: executorSchema, claude: executorSchema }),
+    effectStatus: z.object({
+        mode: z.enum(['worker_stopped', 'immediate_for_new_sessions', 'restart_recommended']),
+        workerRunning: z.boolean(),
+        message: z.string(),
+        pid: z.number().int().nullish(),
+        runningSessionCount: z.number().int().nonnegative().optional(),
+    }),
+});
+const savedProviderSchema = providerResponseSchema.extend({ profile: modelProviderProfileSchema });
+
 async function callMachineProvidersRpc<T>(
     machineId: string,
     request: ModelProvidersRpcRequest,
-    opts?: { allowStructuredTestFailure?: boolean },
 ): Promise<T> {
     let result: any;
     try {
@@ -180,18 +210,19 @@ async function callMachineProvidersRpc<T>(
     } catch (err) {
         throw formatMachineRpcError(err);
     }
-    if (!result || typeof result !== 'object') {
-        throw new Error('执行机返回了无效的配置响应格式。');
+    if (typeof result?.error === 'string' && /method not found|rpc method not available/i.test(result.error)) {
+        throw formatMachineRpcError(result.error);
     }
-    if (opts?.allowStructuredTestFailure && typeof result.code === 'string') {
-        return result as T;
-    }
-    if (result.ok === false) {
-        const errCode = typeof result.error === 'string' ? result.error : 'RPC_ERROR';
-        const errMsg = typeof result.message === 'string' && result.message.trim()
+    if (result?.ok === false && typeof result.error === 'string') {
+        const message = typeof result.message === 'string' && result.message.trim()
             ? sanitizeProviderErrorText(result.message)
-            : describeProviderTestError(errCode);
-        throw new Error(errMsg);
+            : describeProviderTestError(result.error);
+        throw new Error(message);
+    }
+    const schema = request.action === 'test' ? modelProviderTestResultSchema
+        : request.action === 'save' ? savedProviderSchema : providerResponseSchema;
+    if (result?.error != null || !schema.safeParse(result).success) {
+        throw new Error('执行机返回的供应商数据不完整或格式错误。请重试，若仍失败请检查 Happy CLI / Worker 版本。');
     }
     return result as T;
 }
@@ -242,7 +273,6 @@ export async function testMachineProvider(
     return callMachineProvidersRpc<ModelProviderTestResult>(
         machineId,
         { version: 1, action: 'test', payload },
-        { allowStructuredTestFailure: true },
     );
 }
 

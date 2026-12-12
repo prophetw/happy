@@ -365,9 +365,13 @@ export default function ModelProvidersSettingsScreen() {
         () => targetOptions.find((o) => o.key === selectedTargetKey) ?? null,
         [targetOptions, selectedTargetKey],
     );
-    const activeTarget: ProviderTarget | null = selectedOption && selectedOption.online
-        ? selectedOption.target
-        : null;
+    // Any machine heartbeat rebuilds the options, even for an unchanged selection.
+    const kind = selectedOption?.online ? selectedOption.target.kind : null;
+    const machineId = selectedOption?.target.kind === 'machine' ? selectedOption.target.machineId : null;
+    const activeTarget = React.useMemo<ProviderTarget | null>(() => {
+        if (kind === 'local-launcher') return { kind };
+        return kind === 'machine' && machineId ? { kind, machineId } : null;
+    }, [kind, machineId]);
 
     const [loading, setLoading] = React.useState(false);
     const [payload, setPayload] = React.useState<ModelProvidersResponse | null>(null);
@@ -405,12 +409,13 @@ export default function ModelProvidersSettingsScreen() {
         }
     }, [activeTarget]);
 
-    React.useEffect(() => {
+    React.useLayoutEffect(() => {
         setPayload(null);
         setLoadError('');
         setTestResult(null);
         setActionMessage(null);
         void reload();
+        return () => { requestSeqRef.current++; };
     }, [reload]);
 
     const protocolCompat = React.useMemo(
@@ -661,13 +666,13 @@ export default function ModelProvidersSettingsScreen() {
                     <>
                         <ItemGroup title="执行器当前认证与绑定（新派活立即生效）">
                             <View style={styles.card}>
-                                {loading && !payload ? (
+                                {!payload && !loadError ? (
                                     <ActivityIndicator color={theme.colors.textSecondary} />
                                 ) : loadError ? (
                                     <View style={styles.errorBox} testID="provider-load-error">
                                         <Text style={styles.subTitle}>读取目标执行机供应商配置失败</Text>
                                         <Text style={styles.bodyText}>{loadError}</Text>
-                                        <Pressable style={styles.secondaryBtn} onPress={() => void reload()}>
+                                        <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
                                             <Text style={styles.secondaryBtnText}>重试连接</Text>
                                         </Pressable>
                                     </View>
@@ -756,7 +761,7 @@ export default function ModelProvidersSettingsScreen() {
                                             );
                                         })}
                                         <View style={styles.row}>
-                                            <Pressable style={styles.secondaryBtn} onPress={() => void reload()}>
+                                            <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
                                                 <Text style={styles.secondaryBtnText}>刷新执行器与配置探测</Text>
                                             </Pressable>
                                         </View>
@@ -765,7 +770,7 @@ export default function ModelProvidersSettingsScreen() {
                             </View>
                         </ItemGroup>
 
-                        {!loadError && (
+                        {payload && !loadError && (
                             <>
                                 <ItemGroup title="已保存的供应商配置">
                                     <View style={styles.card}>

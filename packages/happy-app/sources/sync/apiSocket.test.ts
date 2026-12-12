@@ -66,6 +66,12 @@ describe('App RPC startup deadlines', () => {
         expect(await result).toEqual({ error: 'The computer did not respond' });
     });
 
+    it('rejects a provider list request without an ACK at the ordinary deadline', async () => {
+        const result = callMachine('model-providers');
+        await vi.advanceTimersByTimeAsync(50_000);
+        expect(await result).toEqual({ error: 'The computer did not respond' });
+    });
+
     it('keeps ordinary machine RPCs bounded at 50 seconds', async () => {
         mocks.replyAfterMs = 54_000;
         const result = callMachine('bash');

@@ -71,22 +71,22 @@ describe('happy-app sync/modelProviders', () => {
 
     it('routes machine target CRUD and connection test through E2E-encrypted apiSocket.machineRPC', async () => {
         const target = { kind: 'machine' as const, machineId: 'machine-worker-1' };
-        machineRPCMock.mockResolvedValueOnce({
+        const probe = { installed: true, authenticated: false };
+        const response = {
             ok: true,
-            state: { version: 1, profiles: [], bindings: { codex: null, claude: null } },
-            executors: {},
+            state: { version: 1, updatedAt: 'now', profiles: [], bindings: { codex: null, claude: null } },
+            executors: { codex: probe, claude: probe },
             effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'ok' },
-        });
+        };
+        machineRPCMock.mockResolvedValueOnce(response);
         const listRes = await fetchProvidersForTarget(target);
         expect(listRes.ok).toBe(true);
         expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, { version: 1, action: 'list' });
 
         machineRPCMock.mockResolvedValueOnce({
-            ok: true,
-            profile: { id: 'deepseek-codex', name: 'DeepSeek', preset: 'deepseek-codex', protocol: 'openai-responses', baseUrl: 'https://api.deepseek.com', defaultModel: 'deepseek-flash', models: ['deepseek-flash'], hasApiKey: true, apiKeyHint: 'sk-****1234' },
-            state: { version: 1, profiles: [], bindings: { codex: 'deepseek-codex', claude: null } },
-            executors: {},
-            effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'saved' },
+            ...response,
+            profile: { updatedAt: 'now', authMode: 'api_key', id: 'deepseek-codex', name: 'DeepSeek', preset: 'deepseek-codex', protocol: 'openai-responses', baseUrl: 'https://api.deepseek.com', defaultModel: 'deepseek-flash', models: ['deepseek-flash'], hasApiKey: true, apiKeyHint: 'sk-****1234' },
+            state: { version: 1, updatedAt: 'now', profiles: [], bindings: { codex: 'deepseek-codex', claude: null } },
         });
         await saveProviderForTarget(target, {
             id: 'deepseek-codex',
@@ -109,7 +109,7 @@ describe('happy-app sync/modelProviders', () => {
             ok: false,
             code: 'AUTH_FAILED_401',
             httpStatus: 401,
-            message: 'HTTP 401',
+            message: 'HTTP 401', protocol: 'openai-responses', compatibleHarnesses: ['codex'],
         });
         const testRes = await testProviderForTarget(target, {
             protocol: 'openai-responses',
@@ -120,7 +120,7 @@ describe('happy-app sync/modelProviders', () => {
         expect(testRes.ok).toBe(false);
         expect(testRes.code).toBe('AUTH_FAILED_401');
 
-        machineRPCMock.mockResolvedValueOnce({ ok: true, state: { version: 1, profiles: [], bindings: { codex: null, claude: null } }, executors: {}, effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'bound' } });
+        machineRPCMock.mockResolvedValueOnce(response);
         await bindProviderForTarget(target, 'codex', null);
         expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, {
             version: 1,
@@ -129,13 +129,23 @@ describe('happy-app sync/modelProviders', () => {
             profileId: null,
         });
 
-        machineRPCMock.mockResolvedValueOnce({ ok: true, state: { version: 1, profiles: [], bindings: { codex: null, claude: null } }, executors: {}, effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'deleted' } });
+        machineRPCMock.mockResolvedValueOnce(response);
         await deleteProviderForTarget(target, 'deepseek-codex');
         expect(machineRPCMock).toHaveBeenLastCalledWith('machine-worker-1', MODEL_PROVIDERS_MACHINE_RPC, {
             version: 1,
             action: 'delete',
             id: 'deepseek-codex',
         });
+    });
+
+    it('rejects missing handlers inside a successful transport ACK and malformed list responses', async () => {
+        const target = { kind: 'machine' as const, machineId: 'old' };
+        machineRPCMock.mockResolvedValueOnce({ error: 'Method not found' });
+        await expect(fetchProvidersForTarget(target)).rejects.toThrow(/请升级/);
+        for (const reply of [null, [], { error: 'unknown' }, { ok: true }, { ok: false }, { state: {} }]) {
+            machineRPCMock.mockResolvedValueOnce(reply);
+            await expect(fetchProvidersForTarget(target)).rejects.toThrow(/请重试/);
+        }
     });
 
     it('maps daemon method-not-found, offline, and missing-encryption RPC errors to actionable Chinese messages', async () => {

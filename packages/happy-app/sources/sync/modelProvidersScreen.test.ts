@@ -1,0 +1,96 @@
+import React from 'react';
+// @ts-expect-error react-test-renderer has no declarations in this workspace.
+import { act, create } from 'react-test-renderer';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+const rpc = vi.hoisted(() => vi.fn());
+const machines = vi.hoisted(() => ['A', 'B', 'C', 'D'].map(id => ({ id, active: true, activeAt: 0 })));
+vi.mock('./apiSocket', () => ({ apiSocket: { machineRPC: rpc } }));
+vi.mock('./storage', () => ({ useAllMachines: () => machines.map(machine => ({ ...machine })) }));
+vi.mock('./machineChoices', () => ({
+    collectMachineChoices: (items: typeof machines) => items.map(m => ({ name: m.id, happyMachine: m })),
+}));
+vi.mock('react-native', () => ({
+    Platform: { OS: 'ios' }, ActivityIndicator: 'Spinner', Pressable: 'Pressable', TextInput: 'Input', View: 'View',
+}));
+vi.mock('expo-router', () => ({ Stack: { Screen: 'Screen' } }));
+vi.mock('react-native-unistyles', () => ({
+    StyleSheet: { create: () => ({}) }, useUnistyles: () => ({ theme: { colors: {} } }),
+}));
+vi.mock('@/components/ItemList', () => ({ ItemList: 'List' }));
+vi.mock('@/components/ItemGroup', () => ({ ItemGroup: 'Group' }));
+vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
+vi.mock('@/components/layout', () => ({ layout: {} }));
+vi.mock('@/constants/Typography', () => ({ Typography: {} }));
+vi.mock('@/modal', () => ({ Modal: {} }));
+vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ isAuthenticated: true }) }));
+
+import Screen from '@/app/(app)/settings/providers';
+
+const probe = { installed: true, authenticated: false };
+const ok = {
+    ok: true,
+    state: { version: 1, profiles: [], bindings: { codex: null, claude: null }, updatedAt: 'now' },
+    executors: { codex: probe, claude: probe },
+    effectStatus: { mode: 'immediate_for_new_sessions', workerRunning: true, message: 'loaded' },
+};
+let view: ReturnType<typeof create>;
+const render = () => React.createElement(Screen);
+const text = () => JSON.stringify(view.toJSON());
+const mount = async () => { await act(async () => { view = create(render()); }); };
+const refresh = async () => { await act(async () => { view.update(render()); }); };
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    for (const m of machines) Object.assign(m, { active: true, activeAt: 0 });
+});
+afterEach(async () => {
+    await act(async () => { view?.unmount(); });
+    rpc.mockReset();
+    vi.unstubAllGlobals();
+});
+
+it('keeps one request across staggered heartbeats, preserves upgrade errors and retries manually', async () => {
+    let reject!: (error: Error) => void;
+    rpc.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; })).mockResolvedValueOnce(ok);
+    await mount();
+    for (let i = 1; i <= 12; i++) {
+        machines[i % 4].activeAt = i * 5000;
+        await refresh();
+    }
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('Spinner');
+    expect(text()).not.toContain('尚未保存');
+    await act(async () => { reject(new Error('RPC method not available')); });
+    await refresh();
+    expect(text()).toContain('请升级');
+    expect(text()).not.toContain('尚未保存');
+    await act(async () => { view.root.findByProps({ testID: 'provider-load-error' }).findByType('Pressable').props.onPress(); });
+    await refresh();
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(text()).toContain('尚未保存');
+    expect(text()).not.toContain('Spinner');
+});
+
+it('ignores a late reply after a switch and retries only on reconnect after an ACK timeout', async () => {
+    let resolve!: (value: unknown) => void;
+    rpc.mockReturnValueOnce(new Promise(done => { resolve = done; }))
+        .mockRejectedValueOnce(new Error('The computer did not respond')).mockResolvedValueOnce(ok);
+    await mount();
+    await act(async () => { view.root.findByProps({ testID: 'provider-target-machine:B' }).props.onPress(); });
+    await act(async () => { resolve(ok); });
+    expect(text()).toContain('未响应加密配置请求');
+    expect(text()).not.toContain('尚未保存');
+    machines[1].active = false;
+    await refresh();
+    machines[1].active = true;
+    await refresh();
+    expect(rpc.mock.calls.map(args => args[0])).toEqual(['A', 'B', 'B']);
+    expect(text()).toContain('尚未保存');
+});
+
+it('shows a retryable error when list fields are missing instead of synthesizing empty profiles', async () => {
+    rpc.mockResolvedValueOnce({ ...ok, state: { ...ok.state, profiles: undefined } });
+    await mount();
+    expect(text()).toContain('重试连接');
+    expect(text()).not.toContain('尚未保存');
+});
