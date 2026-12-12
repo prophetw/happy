@@ -189,8 +189,13 @@ const hostedWorkerInstructions = z.object({
     dot: hostedWorkerInstructionLayer.optional(),
     inputDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
 }).refine(value => Boolean(value.account || value.dot), 'hosted_worker_instructions_empty');
+export const dotSupplementReceipt = z.object({
+    requestID: dispatchTargetID, turnID: z.string().min(1).max(200).optional(),
+    status: z.enum(['delivered', 'pending', 'queued', 'failed']), reason: z.string().max(500).optional(),
+});
 const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
     requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+    turnID: z.string().min(1).max(200).optional(), lastSupplement: dotSupplementReceipt.optional(),
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),

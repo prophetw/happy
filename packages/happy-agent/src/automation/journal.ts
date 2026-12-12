@@ -14,29 +14,29 @@ export type RecordEntry = {
 };
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 /** Single-writer claim across processes; no prompt, credential or plaintext log persistence. */
-export class Journal {
+export class Journal<Entry extends RecordEntry = RecordEntry> {
     constructor(private directory: string) {}
     private path(id: string) { return join(this.directory, `${hash(id)}.json`); }
-    get(id: string): RecordEntry | null {
-        try { return JSON.parse(readFileSync(this.path(id), 'utf8')) as RecordEntry; }
+    get(id: string): Entry | null {
+        try { return JSON.parse(readFileSync(this.path(id), 'utf8')) as Entry; }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
             throw new ControlError('JOURNAL_UNAVAILABLE');
         }
     }
-    entries(): RecordEntry[] {
-        try { return readdirSync(this.directory).filter(p => /^[a-f0-9]{64}\.json$/.test(p)).map(p => JSON.parse(readFileSync(join(this.directory, p), 'utf8')) as RecordEntry); }
+    entries(): Entry[] {
+        try { return readdirSync(this.directory).filter(p => /^[a-f0-9]{64}\.json$/.test(p)).map(p => JSON.parse(readFileSync(join(this.directory, p), 'utf8')) as Entry); }
         catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
             throw new ControlError('JOURNAL_UNAVAILABLE');
         }
     }
-    claim(entry: RecordEntry): boolean {
+    claim(entry: Entry): boolean {
         try { this.write(entry, true); return true; }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; }
     }
-    save(entry: RecordEntry) { this.write(entry, false); }
-    private write(entry: RecordEntry, exclusive: boolean) {
+    save(entry: Entry) { this.write(entry, false); }
+    private write(entry: Entry, exclusive: boolean) {
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
         const target = exclusive ? this.path(entry.requestID) : `${this.path(entry.requestID)}.${randomUUID()}.tmp`;
         const fd = openSync(target, 'wx', 0o600);

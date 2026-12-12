@@ -396,7 +396,7 @@ function clearSubagentTracking(state: ClaudeSessionProtocolState): void {
     getActiveSubagents(state).clear();
 }
 
-function ensureTurn(state: ClaudeSessionProtocolState, envelopes: SessionEnvelope[]): string {
+export function ensureTurn(state: ClaudeSessionProtocolState, envelopes: SessionEnvelope[]): string {
     if (state.currentTurnId) {
         return state.currentTurnId;
     }

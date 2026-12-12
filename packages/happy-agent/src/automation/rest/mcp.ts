@@ -4,7 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { hash } from '../journal';
 import type { ControlClient } from './client';
-import { ApiError, identifier, scopeSchema, taskTitleSchema } from './schema';
+import { ApiError, identifier, scopeSchema, sendSchema, taskTitleSchema } from './schema';
 import { executionSchema } from './execution';
 import { taskOptionsSchema } from './options';
 import { loadControlSkills } from './skills';
@@ -20,7 +20,7 @@ export const toolContracts = {
     happy_sessions: { method: 'GET', schema: z.object(page).strict(), route: (_: any) => '/sessions', query: true },
     happy_create_task: { method: 'POST', schema: z.object({ requestID: identifier, machineID: identifier, projectID: identifier, title: taskTitleSchema.optional(), options: taskOptionsSchema.optional(), execution: executionSchema.optional() }).strict(), route: (_: any) => '/tasks' },
     happy_options: { method: 'GET', schema: z.object({ machineID: identifier }).strict(), route: (_: any) => '/options', query: true },
-    happy_send: { method: 'POST', schema: z.object({ sessionID: identifier, requestID: identifier, text: z.string().min(1).max(100000) }).strict(), route: (a: any) => `/sessions/${a.sessionID}/messages`, omit: 'sessionID' },
+    happy_send: { method: 'POST', schema: sendSchema.safeExtend({ sessionID: identifier }), route: (a: any) => `/sessions/${a.sessionID}/messages`, omit: 'sessionID' },
     happy_status: { method: 'GET', schema: z.object(events).strict(), route: (a: any) => `/sessions/${a.sessionID}/status`, query: true, omit: 'sessionID' },
     happy_events: { method: 'GET', schema: z.object(events).strict(), route: (a: any) => `/sessions/${a.sessionID}/events`, query: true, omit: 'sessionID' },
     happy_result: { method: 'GET', schema: z.object({ ...events, turnID: identifier }).strict(), route: (a: any) => `/sessions/${a.sessionID}/result`, query: true, omit: 'sessionID' },
@@ -28,12 +28,15 @@ export const toolContracts = {
     happy_request_status: { method: 'GET', schema: z.object({ requestID: identifier }).strict(), route: (a: any) => `/requests/${a.requestID}`, omit: 'requestID' },
 } as const;
 const toolDescriptions: Record<string, string> = {
+    happy_send: 'For an ordinary first or idle send, provide sessionID, text and a stable requestID. To add information to a running task, also supply its original sendRequestID and, when known, turnID. Clarify ambiguous targets. Immediate delivery is the default for supplements. Use delivery="queue" for an explicit later turn. Only deliveryState="delivered" confirms current-turn delivery. Report queued and its deliveryReason, pending, or failed accurately. Reconcile uncertainty with happy_request_status using the same requestID. Never cancel, resend or create a replacement.',
     happy_remote_ref: 'Check a live branch on exactly one authorized Git remote without creating a task or using a project write slot. Use projectID from happy_projects, the configured remote name (for example github or origin), and a full refs/heads/... ref. Call separately for each requested remote. Use path to verify an exact repository-relative Git tree entry at the observed tip and ancestor (full commit SHA) to verify its reachability from that tip. Entry presence cannot establish that a specific commit was merged. Omit both fields for tip only. In resolved, entry null means absent and reachable false means the commit is outside the observed history. Report the checkedAt time, observed tip and any missing evidence. For a denied, unavailable or moved ref, do not substitute local HEAD, the checkout or a remote-tracking ref.',
     happy_create_task: 'Classify the requested outcome before creating a session. For a remote branch, push or merge question call happy_remote_ref with the named remote and ref before considering task creation. Use a separate local read only if the request needs local evidence as well. Answer ordinary questions directly. For explicitly authorized asynchronous text work use the ordinary project session and request text output in the assignment. Use inspect with source baseline for committed local HEAD, and inspect with source checkout only when uncommitted local content is explicitly in scope. Infer the source from the request. Inspections use Codex with explicit read-only permission and do not create a Git worktree or use a project write slot. If the authorized read path cannot access the evidence, report it instead of silently promoting the task to a writer. Use happy_options to verify the requested model and effort before creation. For implementation default to the authorized checkout. Independent ordinary writes can overlap in this checkout; sequence known overlapping edits and do not create worktrees just to obtain another slot. In the send instruction, require preserving staged, unstaged and untracked user edits: no resetting, restoring, stashing, cleaning, or switching branches to clear existing work; if a required change overlaps user edits, report the conflict before overwriting. Select worktree only for a write that needs isolation and can start from committed HEAD. Report execution.reclaimPolicy from the confirmed create receipt when selecting a worktree. Create and send are separate operations; use a stable requestID for each and query the original receipt if an outcome is uncertain.',
     happy_status: 'Read the process, permission or input waits, and the latest observed turn. Pass only sessionID for the summary. To match a send receipt, check that the turn seq follows the send seq. Use happy_events for raw history.',
     happy_result: 'Read a completed turn in one call. Pass only sessionID and the observed turnID so the Worker can assemble the text. If truncated is true, the compact read covered only part of the history or text. Use explicit after_seq or cursor and limit for paginated evidence.',
     happy_events: 'Read raw event evidence by session and sequence for live progress or debugging. Continue with nextCursor while hasMore is true.',
 };
+// Independent HTTP connections can overtake each other before gateway admission.
+const activeSupplements = new Map<string, Promise<unknown>>();
 export async function callControlTool(client: ControlClient, grantID: string, name: keyof typeof toolContracts, input: unknown) {
     const contract = toolContracts[name];
     if (!contract) throw new Error('UNKNOWN_TOOL');
@@ -52,7 +55,14 @@ export async function callControlTool(client: ControlClient, grantID: string, na
         }
         if (query.size) route += '?' + query.toString().replaceAll('.', '%2E').replaceAll('+', '%20').replaceAll('*', '%2A');
     }
-    return client.request(contract.method, route, contract.method === 'POST' ? values : undefined, grantID);
+    const send = () => client.request(contract.method, route, contract.method === 'POST' ? values : undefined, grantID);
+    if (name !== 'happy_send' || !values.sendRequestID) return send();
+    const key = grantID + ':' + values.sendRequestID;
+    const prior = activeSupplements.get(key);
+    const pending = prior ? prior.then(send, send) : send();
+    activeSupplements.set(key, pending);
+    try { return await pending; }
+    finally { if (activeSupplements.get(key) === pending) activeSupplements.delete(key); }
 }
 /** Create/send stay two durable operations, with deterministic child IDs visible on uncertainty. */
 export async function startTask(client: ControlClient, grantID: string, input: { requestID: string; machineID: string; projectID: string; text: string;

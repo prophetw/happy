@@ -1,0 +1,154 @@
+import { join } from 'node:path';
+import type { z } from 'zod';
+import { hash, Journal, type RecordEntry } from '../journal';
+import type { Transport, TransportSession } from '../relay';
+import { obj } from '../sessionRead';
+import { canonicalBody } from './auth';
+import { ApiError, type Connection, type sendSchema } from './schema';
+import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
+import { withWorkspaceAccess } from './taskWorkspaces';
+
+type Entry = RecordEntry & {
+    sessionID: string; sendRequestID: string; targetTurnID?: string; authorization: string;
+    state: 'sending' | 'delivered' | 'queued' | 'pending' | 'failed'; reason?: string;
+};
+
+/** The machine ledger is shared across Worker handoffs. Keep supplemental
+ * receipts separate from the scheduler's send journal: an injection must never
+ * look like another user message to Relay reconciliation or a previous Worker. */
+export class TurnSteering {
+    private journal: Journal<Entry>;
+    constructor(private queue: TaskQueue, private transport: Transport, private grant: Connection,
+        private authorization: string, private check: () => Promise<void>,
+        private session: (id: string) => Promise<TransportSession>, private checking: () => readonly LegacyCheck[]) {
+        this.journal = new Journal(join(queue.directory, 'turn-steer', hash(grant.clientID + '\n' + grant.id)));
+    }
+
+    private receipt(entry: Entry) {
+        const { requestID, sessionID, sendRequestID, targetTurnID, reason: deliveryReason } = entry;
+        const base = { requestID, sessionID, sendRequestID, targetTurnID, deliveryReason };
+        // The queue commit may have succeeded just before a process crash.
+        if (entry.state === 'queued' || entry.state === 'pending') {
+            const task = this.queue.taskByRequest(this.grant.id, requestID);
+            if (task) {
+                if (task.sessionID !== sessionID || task.authorization !== entry.authorization)
+                    throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                return { ...base, ...this.queue.receipt(task, this.checking()), deliveryState: 'queued' };
+            }
+        }
+        if (entry.state === 'delivered') return { ...base, state: 'confirmed', deliveryState: 'delivered', turnID: targetTurnID };
+        if (entry.state === 'failed') return { ...base, state: 'failed', deliveryState: 'failed' };
+        return { ...base, state: 'unknown', deliveryState: 'pending', deliveryReason: 'steer_unconfirmed' };
+    }
+
+    private save(entry: Entry, state: Entry['state'], reason?: string) {
+        this.journal.save({ ...entry, state, reason });
+        return this.receipt({ ...entry, state, reason });
+    }
+
+    private async rpc(entry: Entry, session: TransportSession, beforeSend: () => Promise<void>, text?: string) {
+        const binding = { version: 1, requestID: hash(this.grant.clientID + '\n' + this.grant.id + '\n' + entry.requestID),
+            sessionID: entry.sessionID, messageID: entry.messageID, seq: entry.seq, turnID: entry.targetTurnID };
+        const reply = await this.transport.steer!(session, { ...binding, operation: text === undefined ? 'receipt' : 'steer',
+            ...(text !== undefined ? { text } : {}) }, beforeSend);
+        if (Object.entries(binding).some(([key, value]) => reply[key] !== value)) return;
+        if (reply.state === 'delivered') return 'delivered';
+        if (reply.state === 'unsupported' && reply.reason === 'steer_unsupported') return 'steer_unsupported';
+        if (reply.state === 'failed' && ['steer_rejected', 'steer_target_changed', 'steer_conflict'].includes(String(reply.reason)))
+            return String(reply.reason);
+        return undefined;
+    }
+
+    async lookup(requestID: string) {
+        const entry = this.journal.get(requestID);
+        if (!entry) return;
+        if (entry.machineID !== this.grant.machineID || entry.authorization !== this.authorization) throw new ApiError('SCOPE_DENIED', 403);
+        if ((entry.state === 'sending' || entry.state === 'pending') && !entry.reason && this.transport.steer) {
+            // Read-only even after a restart, timeout, or turn change. A late
+            // unsupported answer does not authorize another mutation here.
+            let outcome;
+            try { outcome = await this.rpc(entry, await this.session(entry.sessionID), this.check); }
+            catch { /* keep the original unknown receipt */ }
+            // A sending claim can still be falling back to the queue in another
+            // Worker. Only pending without a queue reason proves the original
+            // send has finished without choosing that path.
+            if (outcome && (outcome !== 'steer_unsupported' || entry.state === 'pending'))
+                return outcome === 'delivered' ? this.save(entry, 'delivered') : this.save(entry, 'failed', outcome);
+        }
+        return this.receipt(entry);
+    }
+
+    async send(sessionID: string, body: z.infer<typeof sendSchema>, workspace?: Workspace) {
+        const { requestID, text, turnID, sendRequestID } = body;
+        if (!sendRequestID) throw new ApiError('INVALID_REQUEST');
+        const workspaceID = workspace?.id;
+        const target = this.queue.taskByRequest(this.grant.id, sendRequestID);
+        const entry: Entry = { requestID, method: 'sessions.send', sessionID, machineID: this.grant.machineID,
+            sendRequestID, targetTurnID: turnID ?? target?.turnID, authorization: this.authorization,
+            seq: target?.seq, messageID: target?.messageID, fingerprint: hash(canonicalBody({ sessionID, ...body })), state: 'pending' };
+        if (!target || target.legacy || target.endedAt || target.workerID !== this.grant.workerID || target.sessionID !== sessionID
+            || target.authorization !== this.authorization || target.workspaceID !== workspaceID
+            || !['queued','waiting-resource','preparing','running'].includes(target.state)
+            || turnID && target.turnID !== turnID) {
+            entry.state = 'failed'; entry.reason = 'steer_target_changed';
+            entry.targetTurnID = turnID;
+        }
+        let session: TransportSession | undefined;
+        if (entry.state !== 'failed') {
+            if (body.delivery === 'queue') entry.reason = 'requested_queue';
+            else {
+                session = await this.session(sessionID);
+                const metadata = obj(session.metadata);
+                const agent = obj(workspace?.resolvedOptions).agent;
+                if (workspace && (metadata.path !== workspace.cwd || agent && metadata.flavor !== agent)) {
+                    entry.state = 'failed'; entry.reason = 'steer_target_changed';
+                } else if (!this.transport.steer || metadata.dotSteerVersion !== 1) entry.reason = 'steer_unsupported';
+                else if (!entry.targetTurnID || !entry.messageID || !entry.seq) entry.reason = 'steer_turn_unavailable';
+                else entry.state = 'sending';
+            }
+        }
+        await this.check();
+        if (!this.journal.claim(entry)) {
+            const previous = this.journal.get(requestID)!;
+            if (entry.fingerprint !== previous.fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            // A second Worker can receive a duplicate offer while the first
+            // is connecting. Never let it release the next send ahead of us.
+            if (previous.state === 'sending') throw new ApiError('UNAVAILABLE_OR_UNKNOWN', 503);
+            return this.receipt(previous);
+        }
+        if (!target || entry.state === 'failed') return this.receipt(entry);
+        if (!entry.reason) {
+            const beforeSend = async () => {
+                await this.check();
+                const current = this.queue.taskById(target.id);
+                if (!current || current.state !== 'running' || !current.dispatched || current.fingerprint !== target.fingerprint
+                    || current.endedAt || current.turnID !== entry.targetTurnID || current.seq !== entry.seq || current.messageID !== entry.messageID)
+                    throw new ApiError('STEER_TARGET_CHANGED', 409);
+            };
+            const send = () => this.rpc(entry, session!, beforeSend, text);
+            let outcome;
+            try { outcome = workspaceID ? await withWorkspaceAccess(this.queue, workspaceID, send) : await send(); }
+            catch (error) {
+                if (error instanceof ApiError && error.code === 'STEER_TARGET_CHANGED') return this.save(entry, 'failed', 'steer_target_changed');
+                if (error instanceof ApiError) throw error;
+            }
+            if (!outcome) {
+                const current = this.journal.get(requestID)!;
+                return current.state === 'sending' ? this.save(entry, 'pending') : this.receipt(current);
+            }
+            if (outcome === 'delivered') return this.save(entry, 'delivered');
+            if (outcome !== 'steer_unsupported') return this.save(entry, 'failed', outcome);
+            await this.check();
+            entry.state = 'pending'; entry.reason = outcome;
+            this.journal.save(entry);
+        }
+        try {
+            this.queue.enqueue({ requestID, grantID: this.grant.id, workerID: this.grant.workerID, sessionID,
+                workspaceID, authorization: this.authorization, text, resources: target.resources }, undefined, target);
+        } catch (error) {
+            if (error instanceof ApiError && error.code === 'STEER_TARGET_CHANGED') return this.save(entry, 'failed', 'steer_target_changed');
+            throw error;
+        }
+        return this.save(entry, 'queued', entry.reason);
+    }
+}

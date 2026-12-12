@@ -2271,6 +2271,7 @@ describe('CodexAppServerClient sandbox integration', () => {
 
     it('steers the active turn without starting or interrupting another turn', async () => {
         const sent: MockRpcMessage[] = [];
+        let receiptTurn = 'turn-steer';
         let rejectSteer = false;
         const proc = createMockProcess({ onRequest: (message, stdout) => {
             sent.push(message);
@@ -2283,7 +2284,7 @@ describe('CodexAppServerClient sandbox integration', () => {
             }
             if (message.method === 'turn/steer') pushJsonLine(stdout, rejectSteer
                 ? { id: message.id, error: { code: -32600, message: 'No active turn' } }
-                : { id: message.id, result: { turnId: 'turn-steer' } });
+                : { id: message.id, result: { turnId: receiptTurn } });
         } });
         mockSpawn.mockImplementation(() => proc);
         const { CodexAppServerClient } = await import('./codexAppServerClient');
@@ -2300,6 +2301,10 @@ describe('CodexAppServerClient sandbox integration', () => {
             });
             expect(sent.filter(message => message.method === 'turn/start')).toHaveLength(1);
             expect(sent.some(message => message.method === 'turn/interrupt')).toBe(false);
+            expect(await client.steerTurn('stale', [], { expectedTurnId: 'other' })).toBe(false);
+            expect(sent.filter(message => message.method === 'turn/steer')).toHaveLength(1);
+            receiptTurn = 'other';
+            await expect(client.steerTurn('check receipt', [], { expectedTurnId: 'turn-steer' })).rejects.toThrow('Unconfirmed');
             rejectSteer = true;
             expect(await client.steerTurn('Arrived too late')).toBe(false);
             pushJsonLine(proc.stdout, { method: 'turn/completed', params: { threadId: 'thread-steer', turn: { id: 'turn-steer', status: 'completed' } } });

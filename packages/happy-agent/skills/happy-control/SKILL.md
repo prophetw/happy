@@ -14,10 +14,15 @@ description: Guides agents through Happy Control MCP connection, project, machin
 ## 创建与发送是两个持久操作
 
 1. 先调用 `happy_create_task`，确认返回成功且状态为 `confirmed`，取得真实的 `sessionID`。
-2. 再调用 `happy_send`，向该会话持久交办未来轮次；queued 表示已受理、尚未开始，submitted 才表示正文已写入真实会话。同会话后续交办按序等待，不会 steer。不要把创建会话或排队误当成执行完成。
+2. 再调用 `happy_send`，向该会话持久交办未来轮次；queued 表示已受理、尚未开始，submitted 才表示正文已写入真实会话。普通后续交办按序等待。不要把创建会话或排队误当成执行完成。
 3. 两次操作分别使用稳定且互不相同的 `requestID`。同一业务操作重试时复用原 ID；不同操作绝不复用。
 4. 超时、断连或结果不确定时，先用 `happy_request_status` 按该操作的原始 `requestID` 回查，再决定是否重试；不要为同一操作换新 ID 盲目重发。
 5. 保存创建与发送各自的 `requestID`，不要只保存最后生成的派生 ID。
+
+## 补充执行中的任务
+
+- 明确用户所指的原任务、连接、会话和原发送请求。指向不明先澄清。用新的稳定 `requestID` 调用 `happy_send`，带原 `sessionID`、原发送的 `sendRequestID` 和补充正文，已知原轮次时同时带 `turnID`。
+- 补充默认立即送往原轮次。用户明确要求本轮结束后处理时传 `delivery: "queue"`。只有 `deliveryState=delivered` 才能称为已送达当前轮次。排队时说明 `deliveryReason`，失败时说明原任务或轮次限制。待确认只用补充的 `requestID` 查询原回执，不再发送或排队，也不停止原任务。
 
 ## 跟踪与结果
 

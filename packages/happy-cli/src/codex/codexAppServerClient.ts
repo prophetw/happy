@@ -1532,17 +1532,22 @@ export class CodexAppServerClient {
     }
 
     /** Hosted callers can distinguish a definitive rejection from a turn that just ended. */
-    async steerTurn(text: string, extraInputItems: InputItem[] = [], opts?: { reportRejection?: boolean }): Promise<boolean> {
+    async steerTurn(text: string, extraInputItems: InputItem[] = [], opts?: { reportRejection?: boolean; expectedTurnId?: string }): Promise<boolean> {
         const threadId = this._threadId;
         const expectedTurnId = this._turnId;
         if (!threadId || !expectedTurnId || !this.pendingTurnCompletion) return false;
+        if (opts?.expectedTurnId && (opts.expectedTurnId !== expectedTurnId || this.pendingInterrupt
+            || this.interruptRequestedTurnId === expectedTurnId)) return false;
         const input: InputItem[] = [
             ...(text.trim() ? [{ type: 'text' as const, text }] : []),
             ...extraInputItems,
         ];
         if (input.length === 0) return false;
         try {
-            await this.request('turn/steer', { threadId, expectedTurnId, input });
+            const receipt = await this.request('turn/steer', { threadId, expectedTurnId, input }) as { turnId?: string };
+            if (opts?.expectedTurnId && receipt?.turnId !== expectedTurnId) {
+                throw new Error('Unconfirmed turn/steer response');
+            }
             return true;
         } catch (error) {
             if (error instanceof CodexRpcError) {

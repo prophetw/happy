@@ -358,6 +358,35 @@ curl -sS -X POST "$BASE/sessions/session_demo/messages" \
 
 `submitted` 只表示消息已持久写入 Happy，**不证明 agent 已消费、已开始或已完成**。
 
+### 5.2.1 补充到正在执行的工作项
+
+沿用 `POST /sessions/{sessionID}/messages` 或 MCP `happy_send`。MCP 还需传 `sessionID`。给补充使用新的稳定请求 ID，`sendRequestID` 取原发送回执，已知原轮次时带上 `turnID`。省略 `delivery` 时定向补充默认立即发送，填 `queue` 表示本轮结束后处理。首条消息和空闲续聊沿用 5.2。
+
+```json
+{
+  "requestID": "job_1001_add_01",
+  "sendRequestID": "job_1001_send_01",
+  "turnID": "turn_demo",
+  "delivery": "immediate",
+  "text": "必须兼容旧客户端"
+}
+```
+
+Worker 检查原授权、机器、会话、工作区和原队列项，按原消息 ID、序号及轮次调用加密的会话 RPC。即时补充不增加调度项。排队沿用原会话的资源约束。Worker 将请求写入机器账本后再发送，交接或重启后只按原 ID 对账。
+
+| data.deliveryState | 含义 |
+| --- | --- |
+| `delivered` | 执行器确认本轮接收，`turnID` 与 `targetTurnID` 一致。最终结果仍属于原发送。 |
+| `queued` | 已有 `queueID`。原因包括主动排队 `requested_queue`、执行器不支持 `steer_unsupported` 和活动轮次尚不可核实 `steer_turn_unavailable`。 |
+| `pending` | 无确定回执。用 `GET /requests/{requestID}` 或 `happy_request_status` 对账。不能改用新 ID 重发或自动排队。 |
+| `failed` | 轮次已结束或切换、执行器明确拒绝，或迟到的回执确认无法投递。查看 `deliveryReason`。 |
+
+网关受理、普通消息 `submitted` 及传输超时均不能证明本轮送达。旧 Worker 未声明协议能力时网关返回 `WORKER_STEER_UPGRADE_REQUIRED`。新 Worker 遇到未声明能力的 CLI 时排队。失去原 CLI 进程且没有确定回执时，状态可能持续待确认。
+
+本次隔离验证覆盖 Codex CLI 0.177.1 的 app-server `turn/steer` 和 Claude 远程模式的 Agent SDK 0.3.295（内置 CLI 2.1.295）。Claude 在主线程 `PostToolBatch` 或 `Stop` 注入补充，等后续模型响应开始才确认。Claude 本地模式、AGY 1.5.30 和 CodeBuddy 2.191.0 在本项目接入的模式中走排队。后两者的 ACP 初始化未提供可绑定原轮次且有回执的追加接口。
+
+在 Happy 根目录运行 `HAPPY_TEST_DOT_STEER=1 pnpm exec vitest run --config vitest.hosted-authority.config.ts dotSteer` 可用真实 CLI 和本地模拟模型复测。需要已安装的 Codex CLI、Claude SDK 平台包及本机回环端口。
+
 ### 5.3 查询状态
 
 ```bash

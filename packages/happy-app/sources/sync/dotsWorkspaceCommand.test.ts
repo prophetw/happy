@@ -11,7 +11,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 } }));
 
 import { loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand,
-    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, requestDotWorkAction } from './dotsWorkspaceCommand';
+    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, requestDotWorkAction, requestDotSupplement } from './dotsWorkspaceCommand';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const requestId = '22222222-2222-4222-8222-222222222222';
@@ -62,6 +62,29 @@ it('bounds a lost response as unknown so the original command remains recoverabl
     await vi.advanceTimersByTimeAsync(10000);
     await outcome;
 }, 500);
+
+it('accepts only a matching supplement receipt and never promotes a gateway acknowledgement', async () => {
+    const binding = { workspaceId, dotId, dotSessionId: 'dot-session', taskId: requestId, sendRequestID: 'original-send',
+        turnID: 'turn-a', requestID: otherRequest };
+    const action = { ...binding, operation: 'supplement' as const, delivery: 'immediate' as const, text: '追加' };
+    const reply = { schemaVersion: 1, action: 'work-action', ...binding, operation: 'supplement', status: 'delivered' };
+    for (const patch of [
+        { workspaceId: requestId }, { dotId: workspaceId }, { dotSessionId: 'other' }, { taskId: otherRequest },
+        { turnID: 'turn-b' }, { turnID: undefined }, { requestID: requestId }, { sendRequestID: 'other' },
+        { operation: 'supplement-receipt' }, { status: 'submitted' }, { status: 'confirmed' },
+    ]) {
+        mocks.rpc.mockResolvedValueOnce({ ok: true, data: { ...reply, ...patch } });
+        await expect(requestDotSupplement('workspace-session', action)).rejects.toThrow('dots_command_invalid_response');
+    }
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: reply });
+    await expect(requestDotSupplement('workspace-session', { ...action, delivery: 'queue' })).rejects.toThrow('dots_command_invalid_response');
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'assistant_dots_invalid_command' });
+    await expect(requestDotSupplement('workspace-session', action)).resolves.toMatchObject({ status: 'failed' });
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { ...reply, operation: 'supplement-receipt' } });
+    await expect(requestDotSupplement('workspace-session', { ...binding, operation: 'supplement-receipt' }))
+        .resolves.toEqual({ status: 'delivered', requestID: otherRequest, turnID: 'turn-a' });
+    expect(mocks.rpc.mock.calls.at(-1)?.[2]).toEqual({ schemaVersion: 1, action: 'work-action', ...binding, operation: 'supplement-receipt' });
+});
 
 it('validates archived continuation replies against the original send and new task binding', async () => {
     const action = { operation: 'continue-archived' as const, dotId, dotSessionId: 'dot-session', taskId: requestId, sendRequestID: 'original-send' };

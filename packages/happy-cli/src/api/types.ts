@@ -355,6 +355,8 @@ export const MessageContentSchema = z.union([UserMessageSchema, AgentMessageSche
 export type MessageContent = z.infer<typeof MessageContentSchema>
 
 export type Metadata = {
+  /** Encrypted, receipt-bearing Dot RPC with a strict active-turn target. */
+  dotSteerVersion?: 1,
   codexCapabilities?: { steering: boolean; asyncUserInput: boolean },
   /** Saved choices read by the session composer. */
   hostedDotAgent?: 'agy',

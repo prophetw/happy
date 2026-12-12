@@ -164,6 +164,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         lifecycleStateSince: Date.now(),
         flavor: 'claude',
         claudeCapabilities: { steering: (options.startingMode ?? 'local') === 'remote' },
+        dotSteerVersion: options.startingMode === 'remote' ? 1 : undefined,
         ...(modelCatalog ? {
             models: [
                 { code: 'default', value: modelCatalog.currentCode ?? 'Default model', description: 'Claude Code default' },
@@ -225,6 +226,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // Note: connectionState.notifyOffline() was already called by api.ts with error details
     if (!response) {
         let offlineSessionId: string | null = null;
+        // Reconnection only attaches a scanner to the local process.
+        metadata = { ...metadata, claudeCapabilities: { steering: false }, dotSteerVersion: undefined };
 
         const reconnection = startOfflineReconnection({
             serverUrl: configuration.serverUrl,
@@ -348,6 +351,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         if (deliveryCursor === null) session.skipExistingMessages();
         session.updateMetadata((meta) => ({
             ...meta,
+            dotSteerVersion: metadata.dotSteerVersion,
             lifecycleState: 'running',
             archivedBy: undefined,
         }));
@@ -1059,6 +1063,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             session.updateMetadata((currentMetadata) => ({
                 ...currentMetadata,
                 claudeCapabilities: { steering: newMode === 'remote' },
+                dotSteerVersion: newMode === 'remote' ? 1 : undefined,
             }));
             session.sendSessionEvent({ type: 'switch', mode: newMode });
             session.updateAgentState((currentState) => ({

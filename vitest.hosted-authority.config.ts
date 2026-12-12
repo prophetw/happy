@@ -10,6 +10,7 @@ export default defineConfig({
         include: [
             'packages/happy-cli/src/codex/hostedDot*.test.ts',
             'packages/happy-cli/src/claude/hostedClaudeRunner.test.ts',
+            'packages/happy-cli/src/api/dotSteer*.test.ts',
             'packages/happy-cli/src/agyStream/hostedAgy*.test.ts',
             'packages/happy-agent/src/automation/rest/sessionProcessProofs.test.ts',
             'packages/happy-agent/src/automation/rest/persistedScheduling.test.ts',

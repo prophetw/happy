@@ -5,11 +5,13 @@ import { SessionView } from '@/-session/SessionView';
 
 export default React.memo(() => {
     const route = useRoute();
-    const { id: sessionId, dotExecution, dotTaskId, dotSendRequestId } = route.params as {
+    const { id: sessionId, dotExecution, dotTaskId, dotSendRequestId, dotSessionId, dotTurnId } = route.params as {
         id: string;
         dotExecution?: string;
         dotTaskId?: string;
         dotSendRequestId?: string;
+        dotSessionId?: string;
+        dotTurnId?: string;
     };
     // The web session route is singular (see useNavigateToSession): a hop to
     // another session reuses the route key and only swaps params, so key the
@@ -19,6 +21,8 @@ export default React.memo(() => {
             key={sessionId}
             id={sessionId}
             dotExecution={dotExecution === '1'}
+            dotSessionId={typeof dotSessionId === 'string' && dotSessionId.trim() ? dotSessionId.trim() : undefined}
+            dotTurnId={typeof dotTurnId === 'string' && dotTurnId.trim() ? dotTurnId.trim() : undefined}
             dotTaskId={typeof dotTaskId === 'string' && dotTaskId.trim() ? dotTaskId.trim() : undefined}
             dotSendRequestId={typeof dotSendRequestId === 'string' && dotSendRequestId.trim() ? dotSendRequestId.trim() : undefined}
         />

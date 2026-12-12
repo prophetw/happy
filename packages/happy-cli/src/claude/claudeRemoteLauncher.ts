@@ -4,6 +4,8 @@ import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { RemoteModeDisplay } from "@/ui/ink/RemoteModeDisplay";
 import React from "react";
 import { claudeRemote } from "./claudeRemote";
+import { ClaudeDotSteer } from './dotSteer';
+import { createDotSteerHandler } from '../api/dotSteer';
 import { claudeProviderAuthErrorMessage } from './utils/providerAuth';
 import { PermissionHandler } from "./utils/permissionHandler";
 import { mergeUsageLimits } from "./utils/usageLimits";
@@ -101,6 +103,9 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
     // When to abort
     session.client.rpcHandlerManager.registerHandler('abort', doAbort); // When abort clicked
     session.client.rpcHandlerManager.registerHandler('switch', doSwitch); // When switch clicked
+    let dot: ClaudeDotSteer | undefined;
+    session.client.rpcHandlerManager.registerHandler('dot-steer', createDotSteerHandler(session.client, async input =>
+        !dot || exitReason || abortController?.signal.aborted ? 'steer_target_changed' : dot.steer(input)));
     // Removed catch-all stdin handler - now handled by RemoteModeDisplay keyboard handlers
 
     // Create permission handler
@@ -334,6 +339,8 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
             let modeHash: string | null = null;
             let mode: EnhancedMode | null = null;
             let deliveredSequence: number | undefined;
+            let nextSequence: number | undefined;
+            const steering = dot = new ClaudeDotSteer(session.client);
             let completed: {sequence:number;turnID:string} | undefined;
             try {
                 const remoteResult = await claudeRemote({
@@ -352,7 +359,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                         if (pending) {
                             let p = pending;
                             session.client.markUserMessageDelivered(p.seq);
-                            deliveredSequence = p.seq;
+                            deliveredSequence = nextSequence = p.seq;
                             pending = null;
                             permissionHandler.handleModeChange(p.mode.permissionMode);
                             return p;
@@ -389,7 +396,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
 
                             try {
                                 session.client.markUserMessageDelivered(msg.seq);
-                                deliveredSequence = msg.seq;
+                                deliveredSequence = nextSequence = msg.seq;
                             } catch (error) {
                                 // Keep the prompt for the next launcher pass; an
                                 // uncheckpointed input must not disappear on resume.
@@ -447,7 +454,19 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                     onThinkingChange: session.onThinkingChange,
                     claudeEnvVars: session.claudeEnvVars,
                     claudeArgs: session.claudeArgs,
-                    onMessage,
+                    onMessage: message => {
+                        if (!controller.signal.aborted) steering.observe(message);
+                        onMessage(message);
+                    },
+                    onDotBoundary: event => {
+                        if (dot !== steering || exitReason || controller.signal.aborted) return;
+                        if (event === 'UserPromptSubmit') {
+                            steering.begin(nextSequence);
+                            nextSequence = undefined;
+                            return;
+                        }
+                        return steering.take();
+                    },
                     onTokenSpeedBoundary: event => sdkToLogConverter.observeTokenSpeedBoundary(event),
                     onCompletionEvent: (message: string) => {
                         logger.debug(`[remote]: Completion event: ${message}`);
@@ -500,6 +519,8 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
             } finally {
 
                 logger.debug('[remote]: launch finally');
+                dot = undefined;
+                steering.end();
                 session.steeringHandler = null;
 
                 // Terminate all ongoing tool calls

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TurnSteering } from './turnSteer';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
@@ -737,6 +738,18 @@ export class ScopedWorker {
             return { live, projects };
         };
         const { live, projects } = await check();
+        const steering = () => new TurnSteering(this.queue, this.transport, live, leaseFingerprint(live),
+            async () => {
+                await check(true);
+                if (job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
+            }, async id => {
+                const session = await this.localSession(id);
+                const path = obj(session.metadata).path;
+                if (!projects.some(p => p.directory === path) && !this.queue.workspaces(live.id).some(w =>
+                    w.sessionID === id && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)))
+                    throw new ApiError('SCOPE_DENIED', 403);
+                return session;
+            }, () => this.checking());
         const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, live.codebuddyLaunch);
         if (job.workerID !== this.registration.id || job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
         if (remoteRef) {
@@ -774,8 +787,11 @@ export class ScopedWorker {
                         }
                     } catch { /* Recheck on the next receipt read. Execution remains independently readable. */ }
                 }
-                await check(true); return { version: 1, ok: true, data: this.queue.receipt(task, this.checking()) };
+                const supplement = await steering().lookup(job.command.requestID);
+                await check(true); return { version: 1, ok: true, data: supplement ?? this.queue.receipt(task, this.checking()) };
             }
+            const supplement = await steering().lookup(job.command.requestID);
+            if (supplement) { await check(true); return { version: 1, ok: true, data: supplement }; }
             const cancellation = this.queue.cancellation(live.id, job.command.requestID);
             if (cancellation?.targeted) {
                 const { targeted: _, ...data } = cancellation;
@@ -960,7 +976,7 @@ export class ScopedWorker {
                 if (internal && w.execution.candidate.kind !== 'checkout') verifyWorkspace(w);
             }
             if (command.method === 'sessions.send' || launch === 'check') verifyTaskSleepDirectory(this.queue, w);
-            if (internal && (command.method === 'sessions.send' || launch === 'check') && w.resolvedOptions) {
+            if ((internal || command.sendRequestID !== undefined) && (command.method === 'sessions.send' || launch === 'check') && w.resolvedOptions) {
                 const available = await catalog();
                 try {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
@@ -1107,8 +1123,9 @@ export class ScopedWorker {
             if (cancellation) { await check(true); if (!cancellation.targeted && journal.get(String(command.requestID))) return readCore(command); const { targeted: _targeted, ...data } = cancellation; return reply(data); }
         }
         if (!internal && command.method === 'sessions.send') {
-            if (Object.keys(command).some(k => !['version','method','sessionID','requestID','text'].includes(k))) throw new ApiError('INVALID_REQUEST');
-            sendSchema.parse({requestID: command.requestID, text: command.text});
+            const { version, method: _method, sessionID, ...payload } = command;
+            const parsed = sendSchema.safeParse(payload);
+            if (version !== 1 || !parsed.success || typeof sessionID !== 'string') throw new ApiError('INVALID_REQUEST');
             if (typeof command.text !== 'string' || !command.text.trim() || command.text.length > 100000
                 || typeof command.requestID !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(command.requestID)) throw new ApiError('INVALID_REQUEST');
             // Exercise the same owned-session gate before accepting a durable write.
@@ -1117,6 +1134,23 @@ export class ScopedWorker {
             await check(true);
             const previous = journal.get(command.requestID);
             const accepted = this.queue.taskByRequest(live.id, command.requestID);
+            if (parsed.data.sendRequestID) {
+                const w = workspaces.find(w => w.sessionID === sessionID);
+                if (w?.execution.mode === 'text') throw new ApiError(retiredTextError, 409);
+                if (previous || accepted || this.queue.cancellation(live.id, command.requestID)) {
+                    // A repeated handoff can arrive after a queued supplement has already dispatched.
+                    if (!accepted || !await steering().lookup(command.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                }
+                const original = this.queue.taskByRequest(live.id, parsed.data.sendRequestID);
+                // An executor can start before the next periodic observation.
+                // Bind from the original input instead of trusting the latest session turn.
+                if (original?.state === 'running' && original.sessionID === sessionID
+                    && original.authorization === leaseFingerprint(live) && !original.legacy)
+                    await this.scheduler.refreshForSupplement(original);
+                const data = await steering().send(sessionID, parsed.data, w);
+                await check(true);
+                return reply(data);
+            }
             if (previous && !accepted) {
                 const fingerprint = hash(JSON.stringify({ method: 'sessions.send', sessionID: command.sessionID, text: command.text }));
                 if (previous.method !== 'sessions.send' || previous.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -1205,6 +1239,7 @@ export class HTTPWorkerRunner {
     private projectScopes: boolean | undefined;
     private directoryScopes = false;
     private sendFence = false;
+    private turnSteer = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
         private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup, admitWorkspace?: AdmitWorkspace) {
@@ -1244,11 +1279,12 @@ export class HTTPWorkerRunner {
             const compatibility = await this.client.request('GET', '/compatibility');
             if (!compatibility.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
             this.projectScopes = compatibility.data?.projectScopes === 1;
+            this.turnSteer = compatibility.data?.turnSteer === 1;
             this.directoryScopes = compatibility.data?.directoryScopes === 1 && !!this.registration.directorySelection;
             this.sendFence = compatibility.data?.sendFence === 1;
             this.compatibilityUntil = this.now() + 30000;
         }
-        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, busy, ...(this.projectScopes ? { projectScopes: 1 } : {}),
+        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy, ...(this.projectScopes ? { projectScopes: 1 } : {}),
             ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;

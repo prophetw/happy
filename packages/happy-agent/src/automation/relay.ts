@@ -37,6 +37,8 @@ export interface Transport {
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
     messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
     messagesBefore?(session: DecryptedSession, before: number, limit: number): Promise<MessagePage>;
+    /** Session-key RPC. A timeout is an uncertain delivery and cannot trigger a queued send. */
+    steer?(session: DecryptedSession, input: Record<string, unknown>, beforeSend: () => Promise<void>): Promise<Record<string, unknown>>;
     send(session: DecryptedSession, requestID: string, text: string): Promise<{ id: string; seq: number }>;
 }
 export class ControlError extends Error {
@@ -59,28 +61,34 @@ export function relayTransport(serverUrl: string, creds: Credentials): Transport
             return { sessions: data.sessions.map(s => decryptSession(s, creds)), nextCursor: data.nextCursor };
         },
         async rpc(machine, input) {
-            const endpoint = getServerSocketEndpoint(serverUrl);
-            const socket = io(endpoint.origin, { path: endpoint.path, auth: { token: creds.token }, transports: ['websocket'], reconnection: false, autoConnect: false });
-            try {
-                await new Promise<void>((resolve, reject) => {
-                    const timer = setTimeout(() => reject(new ControlError('UNAVAILABLE')), 10_000);
-                    socket.once('connect', () => { clearTimeout(timer); resolve(); });
-                    socket.once('connect_error', () => { clearTimeout(timer); reject(new ControlError('UNAVAILABLE')); });
-                    socket.connect();
-                });
-                const params = encodeBase64(encrypt(machine.encryption.key, machine.encryption.variant, input));
-                const ack = await socket.timeout(60_000).emitWithAck('rpc-call', { method: `${machine.id}:automation-control`, params });
-                if (!ack?.ok || typeof ack.result !== 'string') throw new ControlError('UNAVAILABLE_OR_UNSUPPORTED');
-                const result = decrypt(machine.encryption.key, machine.encryption.variant, decodeBase64(ack.result));
-                if (!result || typeof result !== 'object' || Array.isArray(result) || !('version' in result) || result.version !== 1) throw new ControlError('UNSUPPORTED_VERSION');
-                return result as Record<string, unknown>;
-            } finally { socket.close(); }
+            return encryptedRpc(serverUrl, creds.token, machine.encryption, machine.id + ':automation-control', input);
         },
     };
 }
 
+async function encryptedRpc(serverUrl: string, token: string, encryption: DecryptedSession['encryption'],
+    method: string, input: Record<string, unknown>, beforeSend?: () => Promise<void>) {
+    const endpoint = getServerSocketEndpoint(serverUrl);
+    const socket = io(endpoint.origin, { path: endpoint.path, auth: { token }, transports: ['websocket'], reconnection: false, autoConnect: false });
+    try {
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new ControlError('UNAVAILABLE')), 10_000);
+            socket.once('connect', () => { clearTimeout(timer); resolve(); });
+            socket.once('connect_error', () => { clearTimeout(timer); reject(new ControlError('UNAVAILABLE')); });
+            socket.connect();
+        });
+        await beforeSend?.();
+        const params = encodeBase64(encrypt(encryption.key, encryption.variant, input));
+        const ack = await socket.timeout(beforeSend ? 5_000 : 60_000).emitWithAck('rpc-call', { method, params });
+        if (!ack?.ok || typeof ack.result !== 'string') throw new ControlError('UNAVAILABLE_OR_UNSUPPORTED');
+        const result = decrypt(encryption.key, encryption.variant, decodeBase64(ack.result));
+        if (!result || typeof result !== 'object' || Array.isArray(result) || !('version' in result) || result.version !== 1) throw new ControlError('UNSUPPORTED_VERSION');
+        return result as Record<string, unknown>;
+    } finally { socket.close(); }
+}
+
 /** Record-key-only transport for a trusted daemon; no account secret is needed. */
-export function recordMessageTransport(serverUrl: string, token: string): Required<Pick<Transport, 'messages' | 'messagesBefore' | 'send'>> {
+export function recordMessageTransport(serverUrl: string, token: string): Required<Pick<Transport, 'messages' | 'messagesBefore' | 'send' | 'steer'>> {
     const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: {
         Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1',
     } });
@@ -93,6 +101,7 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
     return {
         messages: (session, cursor, limit) => read(session, { after_seq: cursor }, limit),
         messagesBefore: (session, before, limit) => read(session, { before_seq: before }, limit),
+        steer: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':dot-steer', input, beforeSend),
         async send(session, requestID, text) {
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {
                 // The daemon has already verified and applied the launch selection.

@@ -102,6 +102,8 @@ vi.mock('@/claude/claudeLocal', () => ({
 }));
 
 import { runClaude } from './runClaude';
+import { startOfflineReconnection } from '@/utils/serverConnectionErrors';
+import { claudeLocal } from './claudeLocal';
 import { generateHookSettingsFile } from '@/claude/utils/generateHookSettings';
 
 function createDeferred<T>() {
@@ -987,6 +989,22 @@ describe('runClaude remote JSONL scanner', () => {
         await harness.finish();
     });
 
+    it('does not advertise remote steering after falling back to offline Claude local', async () => {
+        const getOrCreateSession = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'real' });
+        mockApiClientCreate.mockResolvedValue({ getOrCreateMachine: vi.fn(), getOrCreateSession, sessionSyncClient: vi.fn() });
+        vi.mocked(startOfflineReconnection).mockReturnValueOnce({ cancel: vi.fn(), isReconnected: vi.fn(), getSession: vi.fn() });
+        vi.mocked(claudeLocal).mockImplementationOnce(async () => {
+            await vi.mocked(startOfflineReconnection).mock.calls[0][0].onReconnected();
+            throw new Error('end offline test');
+        });
+        await expect(runClaude({
+            token: 'token', encryption: { type: 'legacy', secret: new Uint8Array(32) },
+        }, { startingMode: 'remote', shouldStartDaemon: false })).rejects.toThrow('end offline test');
+        expect(getOrCreateSession.mock.calls[1][0].metadata).toMatchObject({
+            claudeCapabilities: { steering: false }, dotSteerVersion: undefined,
+        });
+    });
+
     it('routes explicit immediate sends to the active Claude steering handler', async () => {
         const harness = await startRemoteRunClaudeHarness();
         const steer = vi.fn(() => true);
@@ -1003,8 +1021,12 @@ describe('runClaude remote JSONL scanner', () => {
         expect(harness.sessionClient.markUserMessageDelivered).toHaveBeenCalledWith(42);
         expect(harness.loopOptions.messageQueue.queue).toEqual([]);
         expect(harness.api.getOrCreateSession).toHaveBeenCalledWith(expect.objectContaining({
-            metadata: expect.objectContaining({ claudeCapabilities: { steering: true } }),
+            metadata: expect.objectContaining({ claudeCapabilities: { steering: true }, dotSteerVersion: 1 }),
         }));
+        harness.loopOptions.onModeChange('local');
+        expect(harness.sessionClient.getMetadata().dotSteerVersion).toBeUndefined();
+        harness.loopOptions.onModeChange('remote');
+        expect(harness.sessionClient.getMetadata().dotSteerVersion).toBe(1);
         await harness.finish();
     });
 

@@ -41,6 +41,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         messages: (...args) => currentRelay().records.messages(...args),
         messagesBefore: (...args) => currentRelay().records.messagesBefore(...args),
         send: (...args) => currentRelay().records.send(...args),
+        steer: (...args) => currentRelay().records.steer(...args),
         machines: async () => [bindings.machine()],
         localSessions: () => bindings.sessions().filter(s => s.encryption.variant === 'dataKey'),
         localSessionStopped: bindings.localSessionStopped,

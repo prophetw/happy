@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { UserMessage } from '@/api/types';
+import { createOfflineSessionStub, transferOfflineRegistrations } from '@/utils/offlineSessionStub';
 
 const mocks = vi.hoisted(() => ({
     createApi: vi.fn(),
@@ -29,6 +30,7 @@ const mocks = vi.hoisted(() => ({
     eventHandler: null as null | ((event: any) => void),
     session: {
         sessionId: 'happy-resumed',
+        hasInput: (seq: number, id: string) => seq === 11 && id === 'input',
         getMetadata: vi.fn<() => { lifecycleState?: string; codexThreadId?: string; hostPid?: number } | null>(() => null),
         getAgentState: vi.fn(() => ({} as { humanIntervention?: unknown })),
         onUserMessage: vi.fn(),
@@ -76,7 +78,7 @@ vi.mock('@/daemon/controlClient', () => ({
     requestCodexSessionSleep: mocks.requestSleep,
 }));
 vi.mock('@/utils/createSessionMetadata', () => ({
-    createSessionMetadata: () => ({ metadata: { hostPid: process.pid, flavor: 'codex' }, state: {} }),
+    createSessionMetadata: ({ startedBy }: { startedBy: string }) => ({ metadata: { startedBy, hostPid: process.pid, flavor: 'codex' }, state: {} }),
 }));
 vi.mock('@/utils/setupOfflineReconnection', () => ({
     setupOfflineReconnection: mocks.setupSession,
@@ -118,7 +120,7 @@ vi.mock('./codexAppServerClient', () => ({
         setUserInputHandler = vi.fn();
     },
 }));
-vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); hasPendingRequests = mocks.pendingPermission; } }));
+vi.mock('./utils/permissionHandler', () => ({ CodexPermissionHandler: class { reset = vi.fn(); updateSession = vi.fn(); hasPendingRequests = mocks.pendingPermission; } }));
 vi.mock('./utils/reasoningProcessor', () => ({ ReasoningProcessor: class { abort = vi.fn(); } }));
 vi.mock('./utils/diffProcessor', () => ({ DiffProcessor: class { reset = vi.fn(); } }));
 vi.mock('./codexSkills', () => ({ discoverCodexSkillCommands: async () => [] }));
@@ -232,6 +234,40 @@ describe('Codex resume startup readiness', () => {
         const latest = { modelMode: 'gpt-6.2-sol', effortLevel: 'max', name: 'User title', lifecycleState: 'archived' };
         const merged = mocks.session.updateMetadata.mock.calls.reduce((metadata, [apply]) => apply(metadata), latest);
         expect(merged).toMatchObject({ ...latest, lifecycleState: 'running', codexThreadId: 'native-thread' });
+    });
+
+    it.each([false, true])('steers only the bound prompt with one final Happy result (offline start %s)', async offline => {
+        const stub = offline ? createOfflineSessionStub('test') : undefined;
+        if (stub) {
+            mocks.createSession.mockResolvedValueOnce(null);
+            mocks.setupSession.mockReturnValueOnce({ session: stub });
+        }
+        mocks.waitForMessage.mockImplementationOnce(async () => {
+            if (stub) {
+                transferOfflineRegistrations(stub, mocks.session as any);
+                mocks.setupSession.mock.calls[0][0].onSessionSwap(mocks.session);
+            }
+            return { message: 'Continue', seq: 11, mode: { permissionMode: 'plan' } };
+        });
+        mocks.steerTurn.mockResolvedValueOnce(true);
+        const request = { version: 1, operation: 'steer', seq: 11, messageID: 'input', requestID: 'add',
+            sessionID: 'happy-resumed', text: 'extra requirement', turnID: 'live' };
+        const replies: unknown[] = [];
+        mocks.sendTurn.mockImplementationOnce(async () => {
+            mocks.eventHandler!({ type: 'task_started', turn_id: 'live' });
+            const [, rpc] = mocks.session.rpcHandlerManager.registerHandler.mock.calls.find(([name]) => name === 'dot-steer')!;
+            replies.push(await rpc({ ...request, requestID: 'wrong', turnID: 'other' }));
+            replies.push(await rpc(request), await rpc(request));
+            mocks.eventHandler!({ type: 'task_complete', status: 'completed' });
+            replies.push(await rpc({ ...request, requestID: 'late' }));
+            return { aborted: false };
+        });
+        await runCodex({ credentials, startedBy: 'daemon' });
+        if (offline) expect(mocks.session.onFileEvent).toHaveBeenCalledOnce();
+        expect(replies).toMatchObject([{ state: 'failed' }, { state: 'delivered' }, { state: 'delivered' }, { state: 'failed' }]);
+        expect(mocks.steerTurn).toHaveBeenCalledExactlyOnceWith(request.text, [], { reportRejection: true, expectedTurnId: 'live' });
+        expect(mocks.sendTurn).toHaveBeenCalledOnce();
+        expect(mocks.notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: 'done' }));
     });
 
     it('sends failure with its type, then success for a successful retry', async () => {

@@ -61,6 +61,7 @@ vi.mock('@/ui/logger', () => ({
 
 vi.mock('@/api/rpc/RpcHandlerManager', () => ({
     RpcHandlerManager: class {
+        registerHandler = vi.fn();
         onSocketConnect = vi.fn();
         onSocketDisconnect = vi.fn();
         handleRequest = vi.fn(async () => '');
@@ -1531,6 +1532,25 @@ describe('ApiSessionClient v3 messages API migration', () => {
         expect(debugOutput).not.toContain(sensitiveName);
         expect(debugOutput).not.toContain(sensitiveRef);
         expect(debugOutput).not.toContain('socket-secret');
+    });
+
+    it('binds only automation input IDs observed in live or catch-up Relay records', async () => {
+        const client = new ApiSessionClient('fake-token', session);
+        const body = { role: 'user', content: { type: 'text', text: 'work' }, meta: { sentFrom: 'happy-automation' } };
+        mockAxiosGet.mockResolvedValueOnce({ data: { hasMore: false, messages: [{
+            id: 'old', seq: 1, content: { t: 'encrypted', c: encryptContent(session, body) },
+        }] } });
+        await (client as any).fetchMessages();
+        expect(client.hasInput(1, 'old')).toBe(true);
+        emitSocketEvent('update', createNewMessageUpdate(2, encryptContent(session, body)));
+        expect(client.hasInput(1, 'old')).toBe(false);
+        expect(client.hasInput(2, 'msg-2')).toBe(true);
+        emitSocketEvent('update', createNewMessageUpdate(3, encryptContent(session, { ...body, meta: {} })));
+        expect(client.hasInput(3, 'msg-3')).toBe(false);
+        expect(client.startClaudeAutomationTurn(3)).toBeUndefined();
+        const original = client.startClaudeAutomationTurn(2);
+        expect(original).toBeTruthy();
+        expect(client.closeClaudeSessionTurn()).toBe(original);
     });
 
     it('applies consecutive new-message updates directly (fast path)', () => {

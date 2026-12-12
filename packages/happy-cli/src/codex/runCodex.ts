@@ -7,6 +7,7 @@ import { render } from "ink";
 import React from "react";
 import { ApiClient } from '@/api/api';
 import { CodexAppServerClient } from './codexAppServerClient';
+import { createCodexDotSteerHandler } from './dotSteer';
 import { readCodexModelCatalog } from './discoverModels';
 import type { ReasoningEffort } from './codexAppServerTypes';
 import { CodexPermissionHandler } from './utils/permissionHandler';
@@ -226,6 +227,7 @@ export async function runCodex(opts: {
     const sleepProcessScope = taskSleepSupported ? launchWorkspace : generation && { generation };
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
+    metadata.dotSteerVersion = 1;
     metadata.codexCapabilities = { steering: true, asyncUserInput: !restriction };
     if (skillCommands.length > 0) {
         metadata.skills = skillCommands;
@@ -317,6 +319,7 @@ export async function runCodex(opts: {
         return {
             ...current,
             hostPid: metadata.hostPid,
+            dotSteerVersion: 1,
             lifecycleState: 'running',
             lifecycleStateSince: Date.now(),
             archivedBy: undefined,
@@ -368,7 +371,7 @@ export async function runCodex(opts: {
     const messageQueue = new MessageQueue2<EnhancedMode>(hashCodexEnhancedMode);
 
     type CompletedInputs = { threadId: string; afterSeq?: number; failedThrough: number; successfulTurnSeq: number };
-    type TurnInput = { checkpoint: CompletedInputs; afterSeq?: number; started?: boolean; outcome?: 'completed' | 'failed' };
+    type TurnInput = { checkpoint: CompletedInputs; originalSeq?: number; afterSeq?: number; started?: boolean; outcome?: 'completed' | 'failed' };
     let completedInputs: CompletedInputs | undefined;
     let activeTurnInput: TurnInput | undefined;
     let idleSleepInputUnconfirmed = false;
@@ -766,6 +769,10 @@ export async function runCodex(opts: {
     client = restriction
         ? createRestrictedTaskClient(taskSleepSupported)
         : new CodexAppServerClient(sandboxConfig, { excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
+    session.rpcHandlerManager.registerHandler('dot-steer', createCodexDotSteerHandler(() => session, client, () => {
+        if (!wakeReady || sleepHandoff || shouldExit || killRequested || abortInProgress || turnOutcome) return;
+        return { originalSeq: activeTurnInput?.originalSeq, turnID: currentTurnId };
+    }));
     async function trySteer(text: string, attachments?: PendingAttachment[], seq?: number): Promise<boolean> {
         if (!client.turnId) return false;
         const images = await prepareCodexImageInputItems(attachments, { sessionId: session.sessionId });
@@ -1616,7 +1623,7 @@ export async function runCodex(opts: {
                     includeTitleInstruction: first && !restriction,
                 });
 
-                const input: TurnInput = { checkpoint, afterSeq: message.seq };
+                const input: TurnInput = { checkpoint, originalSeq: message.seq, afterSeq: message.seq };
                 activeTurnInput = input;
                 const result = await client.sendTurnAndWait(turnPrompt, {
                     model: message.mode.model,

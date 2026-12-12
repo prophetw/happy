@@ -4,7 +4,7 @@ import { MMKV } from 'react-native-mmkv';
 import { AsyncLock } from '@/utils/lock';
 import { apiSocket } from './apiSocket';
 import type { Encryption } from './encryption/encryption';
-import { dotsWorkspaceCommandTarget, isDotsWorkspaceCommand, storedDotsRequestSchema, TestloopDotsRequestSchema, TestloopDotsSnapshotSchema,
+import { dotSupplementReceipt, dotsWorkspaceCommandTarget, isDotsWorkspaceCommand, storedDotsRequestSchema, TestloopDotsRequestSchema, TestloopDotsSnapshotSchema,
     type DotsWorkspaceCommand, type TestloopDotsRequest } from './testloopDots';
 
 const resultSchema = z.object({ schemaVersion: z.literal(1), workspaceId: z.string().uuid(), requestId: z.string().uuid(),
@@ -137,6 +137,40 @@ function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, 
         || !isTerminalDotsWorkspaceResult(result) && snapshot !== undefined)
         throw new Error('dots_command_invalid_response');
     return result;
+}
+
+export type DotSupplementBinding = {
+    workspaceId: string; dotId: string; dotSessionId: string; taskId: string; sendRequestID: string; turnID?: string;
+};
+type DotSupplementAction = DotSupplementBinding & { requestID: string } & (
+    { operation: 'supplement'; delivery: 'immediate' | 'queue'; text: string } | { operation: 'supplement-receipt' }
+);
+const supplementEnvelope = z.discriminatedUnion('ok', [
+    z.object({ ok: z.literal(true), data: dotSupplementReceipt.extend({
+        schemaVersion: z.literal(1), action: z.literal('work-action'), operation: z.enum(['supplement', 'supplement-receipt']),
+        workspaceId: z.string(), dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string(),
+    }) }),
+    z.object({ ok: z.literal(false), error: z.string() }),
+]);
+
+/** A timeout or mismatched response can only be reconciled by the original request ID. */
+export async function requestDotSupplement(sessionId: string, action: DotSupplementAction): Promise<z.infer<typeof dotSupplementReceipt>> {
+    const result = await dotsCommandRequest(() => apiSocket.sessionRPC(sessionId, 'testloop-dots-command',
+        { schemaVersion: 1, action: 'work-action', ...action }));
+    const envelope = supplementEnvelope.safeParse(result);
+    if (!envelope.success) throw new Error('dots_command_invalid_response');
+    if (!envelope.data.ok) {
+        if (action.operation === 'supplement-receipt' || envelope.data.error === 'assistant_dots_operation_failed'
+            || envelope.data.error === 'assistant_dot_binding_changed') throw new Error(envelope.data.error);
+        return { requestID: action.requestID, status: 'failed', reason: envelope.data.error };
+    }
+    const reply = envelope.data.data;
+    if (reply.workspaceId !== action.workspaceId || reply.dotId !== action.dotId || reply.dotSessionId !== action.dotSessionId
+        || reply.taskId !== action.taskId || reply.operation !== action.operation || reply.sendRequestID !== action.sendRequestID
+        || reply.requestID !== action.requestID || (action.turnID && reply.turnID !== action.turnID)
+        || reply.status === 'delivered' && (!reply.turnID || action.operation === 'supplement' && action.delivery === 'queue'))
+        throw new Error('dots_command_invalid_response');
+    return dotSupplementReceipt.parse(reply);
 }
 
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (

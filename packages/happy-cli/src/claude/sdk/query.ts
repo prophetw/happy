@@ -49,12 +49,20 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
         effort: opts?.effort,
     }
 
-    if (opts?.onTokenSpeedBoundary) {
+    if (opts?.onTokenSpeedBoundary || opts?.onDotBoundary) {
         sdkOptions.includePartialMessages = true
         const observeBoundary: HookCallback = async (input) => {
             if (!input.agent_id) {
-                opts.onTokenSpeedBoundary!(input.hook_event_name === 'PostToolBatch' ? 'tool-batch-complete'
-                    : input.hook_event_name === 'UserPromptSubmit' ? 'prompt-submit' : 'interrupt')
+                const event = input.hook_event_name
+                if (event !== 'Stop') {
+                    opts.onTokenSpeedBoundary?.(event === 'PostToolBatch' ? 'tool-batch-complete'
+                        : event === 'UserPromptSubmit' ? 'prompt-submit' : 'interrupt')
+                }
+                if (event === 'UserPromptSubmit') opts.onDotBoundary?.(event)
+                if (event === 'PostToolBatch' || event === 'Stop') {
+                    const additionalContext = opts.onDotBoundary?.(event)
+                    if (additionalContext) return { hookSpecificOutput: { hookEventName: event, additionalContext } }
+                }
             }
             return {}
         }
@@ -62,6 +70,7 @@ export function query(params: { prompt: QueryPrompt; options?: QueryOptions }): 
             'PostToolBatch', 'PreToolUse', 'PermissionRequest', 'Elicitation',
             'PreCompact', 'PreModelSwitch', 'UserPromptSubmit',
         ]
+        if (opts.onDotBoundary) events.push('Stop')
         sdkOptions.hooks = Object.fromEntries(events.map(name => [name, [{ hooks: [observeBoundary] }]]))
     }
 

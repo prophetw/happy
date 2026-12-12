@@ -48,6 +48,7 @@ export async function claudeRemote(opts: {
     onSessionFound: (id: string) => void,
     onThinkingChange?: (thinking: boolean) => void,
     onMessage: (message: SDKMessage) => void,
+    onDotBoundary?: QueryOptions['onDotBoundary'],
     onTokenSpeedBoundary?: QueryOptions['onTokenSpeedBoundary'],
     onCompletionEvent?: (message: string) => void,
     onSessionReset?: () => void,
@@ -140,6 +141,7 @@ export async function claudeRemote(opts: {
     let mode = initial.mode;
     updateHookSettingsEffort(opts.hookSettingsPath, initial.mode.effort);
     const sdkOptions: QueryOptions = {
+        onDotBoundary: opts.onDotBoundary,
         onTokenSpeedBoundary: opts.onTokenSpeedBoundary,
         cwd: opts.path,
         resume: startFrom ?? undefined,

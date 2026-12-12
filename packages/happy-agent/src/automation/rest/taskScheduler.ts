@@ -40,6 +40,15 @@ export class TaskScheduler {
         this.work.set(task.id, work);
         return work;
     }
+    async refreshForSupplement(task: QueueTask) {
+        // An in-flight observation may have snapshotted the session before
+        // turn-start. Let it finish and refresh only this input from its cursor.
+        const active = this.work.get(task.id);
+        if (active) await active;
+        const current = active ? this.queue.taskById(task.id) : task;
+        if (current?.state === 'running' && current.fingerprint === task.fingerprint)
+            await Promise.all(this.reconcile([current]));
+    }
     reconcile(tasks = this.queue.hotTasks(), schedulers?: Record<string, { lastSeen: number }>) {
         if (this.workerID) {
             const now = Date.now();

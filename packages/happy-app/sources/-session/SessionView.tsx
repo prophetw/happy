@@ -84,13 +84,14 @@ import {
 import { RigActivityBar } from '@/components/RigActivityBar';
 import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink } from './DotsWorkspacePanel';
+import { DotExecutionSupplement } from '@/components/dots/DotWorkSupplement';
 import { DotSessionContent } from '@/components/dots/DotSessionContent';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { isSleepingSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
 import { HostedRetryBanner } from '@/components/HostedRetryBanner';
 
-export const SessionView = React.memo((props: { id: string; dotExecution?: boolean; dotTaskId?: string; dotSendRequestId?: string }) => {
+export const SessionView = React.memo((props: { id: string; dotExecution?: boolean; dotTaskId?: string; dotSendRequestId?: string; dotSessionId?: string; dotTurnId?: string }) => {
     const routeId = props.id;
     const router = useRouter();
     const isFocused = useIsFocused();
@@ -537,6 +538,8 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             dotExecution={props.dotExecution}
                             dotTaskId={props.dotTaskId}
                             dotSendRequestId={props.dotSendRequestId}
+                            dotSessionId={props.dotSessionId}
+                            dotTurnId={props.dotTurnId}
                             active={isFocused}
                             headerAccessoryHeight={tabStripHeight}
                             onHeaderBackdropVisibilityChange={contentRunsUnderHeader
@@ -801,6 +804,8 @@ export function SessionViewLoaded({
     dotExecution,
     dotTaskId,
     dotSendRequestId,
+    dotSessionId,
+    dotTurnId,
     active = true,
     embedded = false,
     parentHandlesInsets = false,
@@ -820,6 +825,8 @@ export function SessionViewLoaded({
     dotExecution?: boolean;
     dotTaskId?: string;
     dotSendRequestId?: string;
+    dotSessionId?: string;
+    dotTurnId?: string;
     active?: boolean;
     embedded?: boolean;
     /** The Dots shell supplies top spacing without changing chat capabilities. */
@@ -1272,11 +1279,28 @@ export function SessionViewLoaded({
     // The one composer, and the only part of this screen that survives the
     // chat's arrival untouched. Everything above it is allowed to be rebuilt;
     // this is what the user has their hands on.
+    // Only routes opened from a running Dot task default to target-bound text.
+    // Keep the regular Happy composer available for attachments and tool replies.
+    const supplementSend = React.useRef<(() => void) | null>(null);
+    const [ordinaryFor, setOrdinaryFor] = React.useState<string>();
+    const supplementKey = dotExecution && dotSessionId && dotTaskId && dotSendRequestId && sessionId
+        ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId, dotSessionId, dotTaskId, dotSendRequestId, dotTurnId])
+        : undefined;
+    const supplement = supplementKey && ordinaryFor !== supplementKey;
     const composer = (
         <View onLayout={usesFloatingMobileDock ? handleComposerLayout : undefined}>
+            {supplementKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                {supplement && <DotExecutionSupplement key={supplementKey} dotSessionId={dotSessionId!} taskId={dotTaskId!}
+                    sendRequestID={dotSendRequestId!} turnID={dotTurnId} sessionId={sessionId!} active={active}
+                    input={{ composer: composerHandleRef, send: supplementSend, hasImages: selectedImages.length > 0 }} />}
+                <Pressable accessibilityRole="button" onPress={() => setOrdinaryFor(supplement ? supplementKey : undefined)}
+                    style={{ padding: 8, alignSelf: 'flex-end' }}>
+                    <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : '切换到原任务补充'}</Text>
+                </Pressable>
+            </CenteredInputWidth>}
             <ChatComposer
                 composerHandleRef={composerHandleRef}
-                placeholder={t('session.inputPlaceholder')}
+                placeholder={supplement ? '补充到原任务' : t('session.inputPlaceholder')}
                 sessionId={sessionId}
                 pendingChatId={pendingChatId}
                 focusOnMount={!!pending && !session}
@@ -1292,9 +1316,9 @@ export function SessionViewLoaded({
                 onEffortLevelChange={session && !session.metadata?.hostedDotSettings && isRigReasoningSelectionEnabled(session.metadata) ? updateEffortLevel : undefined}
                 metadata={composerSession?.metadata ?? null}
                 connectionStatus={session ? connectionStatus : undefined}
-                blockSend={isRig && session?.thinking && session.metadata?.capabilities?.steering !== true}
-                onSend={() => handleSend()}
-                onSendImmediately={!isRig && session?.thinking && (
+                blockSend={!supplement && isRig && session?.thinking && session.metadata?.capabilities?.steering !== true}
+                onSend={() => supplement ? supplementSend.current?.() : handleSend()}
+                onSendImmediately={!supplement && !isRig && session?.thinking && (
                     (flavor === 'codex' && session.metadata?.codexCapabilities?.steering)
                     || (flavor === 'claude' && session.metadata?.claudeCapabilities?.steering)
                 ) ? () => handleSend('steer') : undefined}

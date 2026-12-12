@@ -33,6 +33,7 @@ import type { ApiSessionClient } from '@/api/apiSession';
  */
 type OfflineRegistrations = {
     userMessageHandler: Parameters<ApiSessionClient['onUserMessage']>[0] | null;
+    fileEventHandler?: Parameters<ApiSessionClient['onFileEvent']>[0];
     rpcHandlers: Map<string, (...args: any[]) => any>;
 };
 
@@ -54,8 +55,12 @@ export function createOfflineSessionStub(sessionTag: string): ApiSessionClient {
         requestControlTransfer: async () => {},
         flush: async () => {},
         close: async () => {},
-        updateMetadata: () => {},
+        updateMetadata: async () => {},
+        getMetadata: () => null,
         updateAgentState: () => {},
+        onFileEvent: (handler: OfflineRegistrations['fileEventHandler']) => {
+            registrations.fileEventHandler = handler;
+        },
         onUserMessage: (handler: OfflineRegistrations['userMessageHandler']) => {
             registrations.userMessageHandler = handler;
         },
@@ -79,6 +84,9 @@ export function transferOfflineRegistrations(stub: ApiSessionClient, session: Ap
     if (!registrations) return;
     for (const [method, handler] of registrations.rpcHandlers) {
         session.rpcHandlerManager.registerHandler(method, handler);
+    }
+    if (registrations.fileEventHandler) {
+        session.onFileEvent(registrations.fileEventHandler);
     }
     if (registrations.userMessageHandler) {
         session.onUserMessage(registrations.userMessageHandler);

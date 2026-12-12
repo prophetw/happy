@@ -22,6 +22,7 @@ import {
 import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
+    ensureTurn as ensureClaudeTurn,
     mapClaudeLogMessageToSessionEnvelopes,
     type ClaudeSessionProtocolState,
 } from '@/claude/utils/sessionProtocolMapper';
@@ -418,7 +419,7 @@ export class ApiSessionClient extends EventEmitter {
                             ? (body as { content: { type: string } }).content.type
                             : 'unknown',
                     });
-                    this.routeIncomingMessage(body, messageSeq);
+                    this.routeIncomingMessage(body, messageSeq, data.body.message.id);
                     this.lastReceivedSeq = messageSeq;
                 } else if (data.body.t === 'update-session') {
                     if (data.body.metadata && data.body.metadata.version > this.metadataVersion) {
@@ -729,9 +730,20 @@ export class ApiSessionClient extends EventEmitter {
         };
     }
 
-    private routeIncomingMessage(message: unknown, seq?: number) {
+    // The scheduler serializes ordinary automation prompts per session. Only
+    // their actual Relay identities can authorize an active-turn supplement.
+    private automationInput?: { seq: number; id: string };
+
+    hasInput(seq: number, messageID: string): boolean {
+        return this.automationInput?.seq === seq && this.automationInput.id === messageID;
+    }
+
+    private routeIncomingMessage(message: unknown, seq?: number, messageID?: string) {
         const userResult = UserMessageSchema.safeParse(message);
         if (userResult.success) {
+            if (seq !== undefined && messageID && userResult.data.meta?.sentFrom === 'happy-automation') {
+                this.automationInput = { seq, id: messageID };
+            }
             const userMessage = seq === undefined ? userResult.data : { ...userResult.data, seq };
             if (this.pendingMessageCallback) {
                 this.pendingMessageCallback(userMessage);
@@ -846,7 +858,7 @@ export class ApiSessionClient extends EventEmitter {
                 }
                 if (wakingFromCheckpoint && !isRecord(body)) throw new Error('session_message_decryption_failed');
                 if (this.options.receive) await this.options.receive.onMessage({ id: message.id, seq: message.seq, localId: message.localId, body });
-                else this.routeIncomingMessage(body, message.seq);
+                else this.routeIncomingMessage(body, message.seq, message.id);
                 this.lastReceivedSeq = Math.max(this.lastReceivedSeq, message.seq);
             }
 
@@ -1030,6 +1042,17 @@ export class ApiSessionClient extends EventEmitter {
         }
         this.applyClaudeSessionMessageSideEffects(body);
     }
+
+    /** Publish the turn as soon as the SDK accepts the task, before its first output. */
+    startClaudeAutomationTurn(seq: number | undefined) {
+        if (seq === undefined || seq !== this.automationInput?.seq) return;
+        const envelopes: SessionEnvelope[] = [];
+        const turn = ensureClaudeTurn(this.claudeSessionProtocolState, envelopes);
+        this.enqueueSessionProtocolEnvelopes(envelopes);
+        return turn;
+    }
+
+    get claudeTurnID() { return this.claudeSessionProtocolState.currentTurnId; }
 
     closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed') {
         const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status);

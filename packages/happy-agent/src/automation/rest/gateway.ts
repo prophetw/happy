@@ -16,7 +16,7 @@ import { lockGateway } from './gatewayLock';
 import { retiredTextError, storedExecutionSchema } from './execution';
 import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
-export type Intent = { requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
+export type Intent = { supplement?: { sendRequestID: string; turnID?: string; delivery?: string }; requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
 export type SendAttempt = { id: string; digest: string; previous: string | null; sessionID: string };
 export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; sendAttempt?: SendAttempt; deadline: number };
 const fencedSend = 'send-v1:';
@@ -43,12 +43,23 @@ const failure = (code: string) => ({ version: 1, ok: false, error: { code, retry
 // Authorization, storage, and transport errors may also occur after the queue commit.
 const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
     'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED']);
-function boundSendReceipt(job: Job, result: Record<string, unknown>) {
+function boundSendReceipt(grantID: string, command: Record<string, unknown>, result: Record<string, unknown>) {
     if (result.ok !== true || !result.data || typeof result.data !== 'object') return false;
     const data = result.data as Record<string, unknown>;
-    const { requestID, sessionID } = job.command;
+    const { requestID, sessionID } = command;
     if (data.requestID !== requestID || data.sessionID !== sessionID) return false;
-    if (data.queueID !== undefined) return data.queueID === hash(`${job.grantID}\n${requestID}`) && data.taskID === data.queueID;
+    if (command.sendRequestID !== undefined) {
+        if (data.sendRequestID !== command.sendRequestID
+            || command.turnID !== undefined && data.targetTurnID !== command.turnID) return false;
+        if (data.queueID === undefined) {
+            return data.deliveryState === 'failed' && data.state === 'failed'
+                || data.deliveryState === 'pending' && data.state === 'unknown'
+                || data.deliveryState === 'delivered' && data.state === 'confirmed' && command.delivery !== 'queue'
+                    && typeof data.turnID === 'string' && data.turnID === data.targetTurnID;
+        }
+        if (data.deliveryState !== 'queued') return false;
+    } else if (data.deliveryState !== undefined) return false;
+    if (data.queueID !== undefined) return data.queueID === hash(`${grantID}\n${requestID}`) && data.taskID === data.queueID;
     // An older journal can already have submitted this input without a queue ID.
     return data.state === 'submitted' && typeof data.messageID === 'string' && !!data.messageID
         && Number.isSafeInteger(data.seq) && (data.seq as number) >= 0;
@@ -224,7 +235,9 @@ export function createGateway(options: GatewayOptions) {
                 resolve, timer: setTimeout(() => {
                     job.timer = undefined;
                     // Leave a bounded re-offer window for incomplete handoff.
-                    if (!job.delivered) jobs.delete(jobID);
+                    // A timed-out supplement is lookup-only. Do not offer its
+                    // text to a replacement process after the caller saw unknown.
+                    if (!job.delivered || intent?.supplement) jobs.delete(jobID);
                     else if (!job.acked) job.deadline = now() + offerRecoveryMs;
                     resolve(!job.delivered && intent ? unsent(intent) : unknown());
                 }, timeout) };
@@ -252,6 +265,9 @@ export function createGateway(options: GatewayOptions) {
                         projectID: typeof command.projectID === 'string' ? command.projectID : undefined,
                         ...(command.method === 'tasks.create' && typeof command.title === 'string' ? {createTitleDigest:hash(command.title)} : {}),
                         sessionID: typeof command.sessionID === 'string' ? command.sessionID : undefined, state: 'unknown', claimID: null };
+                    if (command.method === 'sessions.send' && typeof command.sendRequestID === 'string')
+                        intent.supplement = { sendRequestID: command.sendRequestID, turnID: command.turnID as string | undefined,
+                            delivery: command.delivery as string | undefined };
                     if (!store.claim(key, intent)) throw new ApiError('STORE_UNAVAILABLE', 503);
                 }
             }
@@ -285,7 +301,7 @@ export function createGateway(options: GatewayOptions) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
             if (code !== 'UNAVAILABLE_OR_UNKNOWN' || !mutation) {
                 const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED'].includes(code) ? 403
-                    : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED'].includes(code) ? 426
+                    : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 'WORKER_STEER_UPGRADE_REQUIRED'].includes(code) ? 426
                     : code === 'UNAVAILABLE_OR_UNKNOWN' ? 503 : 400;
                 throw new ApiError(code, status);
             }
@@ -293,6 +309,8 @@ export function createGateway(options: GatewayOptions) {
         if (result?.ok === true && result.data && typeof result.data === 'object') {
             const requestID = command.requestID;
             const record = typeof requestID === 'string' ? store.get<Intent>(intentKey(c, requestID)) : null;
+            if (lookup && record?.supplement && !boundSendReceipt(c.id, { ...record.supplement,
+                requestID: record.requestID, sessionID: record.sessionID }, result)) return unknown();
             if (lookup && (record?.method === 'tasks.create' || record?.method === 'sessions.send') && result.data.safeToRetrySameRequestID === true) {
                 // Only the signed worker-result handler can attach this internal receipt.
                 const closed = result[verifiedWithdrawal];
@@ -591,7 +609,7 @@ export function createGateway(options: GatewayOptions) {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, sendFence: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, sendFence: 1, turnSteer: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });
@@ -662,13 +680,27 @@ export function createGateway(options: GatewayOptions) {
             clearTimeout(job.timer); jobs.delete(id);
             job.resolve(!job.delivered && job.intent ? unsent(job.intent) : unknown());
         }
-        const job = [...jobs.values()].find(j => j.workerID === registration.id && j.deadline > now()
-            && (body.sendFence === 1 || !j.intent?.fingerprint.startsWith(fencedSend))
-            && (!j.delivered || (!j.acked && (j.offeredAt ?? 0) + offerRetryMs <= now())));
+        // Serialize only supplements for the same original send. Re-offer its existing
+        // claim first. The original running task and unrelated sessions stay independent.
+        const steering = new Set<string>();
+        const job = [...jobs.values()].find(j => {
+            if (j.workerID !== registration.id || j.deadline <= now() || body.sendFence !== 1 && j.intent?.fingerprint.startsWith(fencedSend)) return false;
+            if (j.command.method === 'sessions.send' && j.command.sendRequestID) {
+                const key = j.grantID + ':' + j.command.sendRequestID;
+                if (steering.has(key)) return false;
+                steering.add(key);
+            }
+            return !j.delivered || (!j.acked && (j.offeredAt ?? 0) + offerRetryMs <= now());
+        });
         if (!job) return ok(null);
         try { jobGrant(job); } catch (error) {
             if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(error.code)) throw error;
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure(error.code)); return ok(null);
+        }
+        if (job.command.method === 'sessions.send' && job.command.sendRequestID && body.turnSteer !== 1) {
+            // An older process can still be polling during a rolling handoff.
+            if (job.delivered) return ok(null);
+            jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_STEER_UPGRADE_REQUIRED')); return ok(null);
         }
         if (grants.get(job.grantID).scopeVersion === 3 && body.directoryScopes !== 1) {
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED')); return ok(null);
@@ -687,7 +719,7 @@ export function createGateway(options: GatewayOptions) {
                 if (current.claimID === null) {
                     // Never promote a legacy claim on re-offer. The prefix also
                     // prevents an older gateway from issuing a retry on downgrade.
-                    if (current.method === 'sessions.send' && body.sendFence === 1 && current.fingerprint.startsWith('claim-v1:')) {
+                    if (current.method === 'sessions.send' && !current.supplement && body.sendFence === 1 && current.fingerprint.startsWith('claim-v1:')) {
                         current.fingerprint = fencedSend + current.fingerprint.slice('claim-v1:'.length);
                         job.intent.fingerprint = current.fingerprint;
                     }
@@ -749,7 +781,7 @@ export function createGateway(options: GatewayOptions) {
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         jobGrant(job);
         const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
-        if (job.command.method === 'sessions.send' && !boundSendReceipt(job, result)) {
+        if (job.command.method === 'sessions.send' && !boundSendReceipt(job.grantID, job.command, result)) {
             // Check or result transport can fail on either side of enqueue. A fault
             // is not an admission receipt. A definitive pre-admission refusal may
             // settle only the single offer; after a re-offer another attempt may win.

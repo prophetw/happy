@@ -41,6 +41,8 @@ export type SessionNavigateOptions = {
     dotExecution?: boolean;
     dotTaskId?: string;
     dotSendRequestId?: string;
+    dotSessionId?: string;
+    dotTurnId?: string;
 };
 
 export function navigateToSession(router: Router, sessionId: string, options?: SessionNavigateOptions) {
@@ -49,6 +51,8 @@ export function navigateToSession(router: Router, sessionId: string, options?: S
     if (options?.dotExecution) query.set('dotExecution', '1');
     if (options?.dotTaskId) query.set('dotTaskId', options.dotTaskId);
     if (options?.dotSendRequestId) query.set('dotSendRequestId', options.dotSendRequestId);
+    if (options?.dotSessionId) query.set('dotSessionId', options.dotSessionId);
+    if (options?.dotTurnId) query.set('dotTurnId', options.dotTurnId);
     const search = query.toString();
     const href = (search ? `${sessionHref(sessionId)}?${search}` : sessionHref(sessionId)) as `/session/${string}`;
     const session = storage.getState().sessions[sessionId];

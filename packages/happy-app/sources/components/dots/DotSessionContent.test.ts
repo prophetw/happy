@@ -35,7 +35,7 @@ vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.vis
 vi.mock('react-native-mmkv', () => ({ MMKV: class { getString() { return undefined; } } }));
 vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-host' ? { id, metadata: {displayName: '工作站'} } : null,
     storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
-    useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : null }));
+    useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : mocks.sessions[id] ?? null }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
@@ -79,6 +79,7 @@ vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, r
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
     ...(mocks.data ?? {}),
 }) }));
+import { DotExecutionSupplement } from './DotWorkSupplement';
 import { DotSessionContent } from './DotSessionContent';
 beforeAll(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -678,6 +679,49 @@ it.each(['web', 'ios'])('replaces old hosted fragments with one static report af
     expect(mocks.push).not.toHaveBeenCalled();
     await act(async () => renderer.root.findByType('Modal').props.onDismiss());
     expect(mocks.push).toHaveBeenCalledExactlyOnceWith(href);
+    await act(async () => renderer.unmount());
+});
+
+it('binds execution composer to the original work and reconciles a lost acknowledgement without resending', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222', workspaceId = '11111111-1111-4111-8111-111111111111';
+    const dotSessionId = 'dot-session', workspaceSessionId = 'workspace-session', turnID = 'turnA', sendRequestID = 'original-send';
+    mocks.sessions[dotSessionId] = { metadata: { testloopDots: { schemaVersion: 1, kind: 'dot', dotId, workspaceId, workspaceSessionId } } };
+    const task = { id: '66666666-6666-4666-8666-666666666666', title: '兼容性', kind: 'delegate', status: 'running', needsReview: false,
+        projectID: 'project', goalPhase: null, instruction: '验收', runId: null, reason: null, nextWakeAt: null, finishedAt: null,
+        executionSessionId: 'actual-session', executionOutcome: null, businessVerification: 'unverified', steps: [], result: null,
+        resultTruncated: false, turnID, sendRequestID };
+    const detail = { dotId, taskTotal: 1, tasks: [task], memory: null, selectedTask: task };
+    mocks.rpc.mockImplementation(async (_session, method, req) => {
+        if (method === 'testloop-dots-read') return {
+            schemaVersion: 1, workspaceId, requestId: req.requestId, revision: 1, ok: true,
+            dots: [{ id: dotId, status: 'active', sessionId: dotSessionId, instruction: '', name: '测试' }],
+            workbench: { schemaVersion: 1, revision: 1, asOf: '2026-12-01', dots: [], detail },
+        };
+        if (req.operation === 'supplement') throw Error('lost');
+        return { ok: true, data: { ...req, status: 'delivered' } };
+    });
+    let draft = '旧客户端';
+    const input = { composer: { current: { getMessage: () => draft, clearMessage: () => { draft = ''; } } },
+        send: { current: null as (() => void) | null }, hasImages: false };
+    const props = { active: true, sessionId: task.executionSessionId, dotSessionId, taskId: task.id, turnID, sendRequestID, input };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, props)); });
+    expect(input.send.current).toBeTypeOf('function');
+    await act(async () => { input.send.current!(); input.send.current!(); });
+    const writes = () => mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dots-command').map(call => call[2]);
+    expect(writes()).toEqual([expect.objectContaining({ operation: 'supplement', dotSessionId, taskId: task.id,
+        turnID, sendRequestID, text: draft, delivery: 'immediate' })]);
+    const { text, delivery, ...binding } = writes()[0];
+    draft = '保留新草稿';
+    await pressControl(renderer, '核对补充回执');
+    expect(writes()[1]).toEqual({ ...binding, operation: 'supplement-receipt' });
+    expect(draft).toBe('保留新草稿');
+    expect(JSON.stringify(renderer.toJSON())).toContain('已送达当前轮次');
+    for (const other of [{ sessionId: 'foreign-session' }, { turnID: 'newer-turn' }, { sendRequestID: 'other-send' }]) {
+        await act(async () => renderer.update(React.createElement(DotExecutionSupplement, { ...props, ...other })));
+        expect(input.send.current).toBeNull();
+    }
+    expect(writes()).toHaveLength(2);
     await act(async () => renderer.unmount());
 });
 

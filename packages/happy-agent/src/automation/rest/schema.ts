@@ -106,9 +106,13 @@ export const createTaskSchema = mutationSchema.extend({ machineID: identifier, p
 export const cancelSchema = mutationSchema.extend({
     sendRequestID: identifier.optional(), queuedOnly: z.literal(true).optional(),
 }).strict().refine(value => !value.queuedOnly || value.sendRequestID !== undefined);
-export const sendSchema = mutationSchema.extend({ text: z.string().min(1).max(100000) }).strict();
+export const sendSchema = mutationSchema.extend({
+    text: z.string().min(1).max(100000), sendRequestID: identifier.optional(),
+    turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue']).optional(),
+}).strict().refine(v => v.sendRequestID !== undefined
+    ? v.requestID !== v.sendRequestID : v.turnID === undefined && v.delivery !== 'immediate');
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
-export const workerPollSchema = z.object({ protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional(), sendFence: z.literal(1).optional() }).strict();
+export const workerPollSchema = z.object({ protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional(), turnSteer: z.literal(1).optional(), sendFence: z.literal(1).optional() }).strict();
 export const workerAuthorizeSchema = z.object({ grantID: identifier,
     observe: z.object({ requestID: identifier, sessionID: identifier, deadline: z.number().int().positive() }).strict().optional(),
 }).strict();

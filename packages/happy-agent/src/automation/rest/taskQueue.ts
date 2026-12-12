@@ -621,7 +621,7 @@ export class TaskQueue {
             return true;
         });
     }
-    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>, attempt?: SendAttempt) {
+    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>, attempt?: SendAttempt, original?: QueueTask) {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
         return this.transaction((s, cold) => {
             if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)
@@ -635,6 +635,13 @@ export class TaskQueue {
                     || closed !== sendFence(id, attempt, attempt.previous)
                     || hash(canonicalBody({ method: 'sessions.send', sessionID, requestID, text })) !== attempt.digest)
                     throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            }
+            if (original) {
+                const target = s.tasks.find(t => t.id === original.id);
+                if (!target || target.fingerprint !== original.fingerprint || target.sessionID !== input.sessionID
+                    || target.grantID !== input.grantID || target.workerID !== input.workerID
+                    || !['queued','waiting-resource','preparing','running'].includes(target.state)
+                    || original.turnID && target.turnID !== original.turnID) throw new ApiError('STEER_TARGET_CHANGED', 409);
             }
             if (s.workspaces.find(w => w.id === input.workspaceID)?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
             if (input.workspaceID && reclaimRequestFenced(this.directory,input.workspaceID)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);

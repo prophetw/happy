@@ -1,4 +1,5 @@
 import { DotTaskTiming } from './DotTaskTiming';
+import { canSupplement, DotWorkSupplement } from './DotWorkSupplement';
 import { DotWorkReport } from './DotWorkReport';
 import { formatWorkItemTimestamp } from '@/utils/messageTimestamp';
 import * as React from 'react';
@@ -361,7 +362,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             setClearConfirming(false);
         }
     };
-    const openExecution = async (sessionId: string, context?: { dotTaskId?: string; dotSendRequestId?: string }) => {
+    const openExecution = async (sessionId: string, context?: { dotTaskId?: string; dotSendRequestId?: string; dotSessionId?: string; dotTurnId?: string }) => {
         const operation = navigation.begin(); if (!operation) return;
         setError(null);
         try { await operation.afterReady(() => sync.ensureSessionReady(sessionId), () => {
@@ -858,6 +859,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     state={selectedTask.execution.reclaimPolicy === 'automatic' || selectedTask.execution.reclaimOperationID
                         ? selectedTask.execution.reclaimState : undefined} reason={selectedTask.execution.reclaimReason} open={openSelectedWorkspace}/>}
             <Text style={body}>{selectedTask.instruction}</Text>
+            {active && !retired && own && selectedTask.sendRequestID && <DotWorkSupplement
+                key={JSON.stringify([server, sync.encryption?.anonID, session.id, selectedTask.id, selectedTask.sendRequestID, selectedTask.turnID])}
+                dotSessionId={session.id} dot={metadata} task={selectedTask}
+                current={() => !!memoryIsCurrent() && selectedWorkId.current === selectedTask.id} />}
             {selectedTask.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
                 <Text accessibilityRole="header" style={heading}>本单传递的接单指令</Text>
                 <Text style={muted}>系统在首次派发时冻结并附入接单正文；仅为执行指导，不改变原生配置、权限、项目或机器边界。</Text>
@@ -904,6 +909,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.executionSessionId && action('查看执行会话', () => void openExecution(selectedTask.executionSessionId!, {
                 dotTaskId: selectedTask.id,
                 dotSendRequestId: selectedTask.sendRequestID,
+                ...(canSupplement(selectedTask) && ['running', 'awaiting_user'].includes(selectedTask.status) ? { dotSessionId: session.id, dotTurnId: selectedTask.turnID } : {}),
             }))}
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
