@@ -22,6 +22,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     dispatchModels?: () => Promise<DotDispatchModelsPolicy | undefined>;
     reconcileStoppedSessions?: () => Promise<void>;
     startupSignal?: AbortSignal;
+    restoreSessions?: (worker: HTTPWorkerRunner['worker']) => void;
 }) {
     if (options.registration.id !== options.identity.id || options.registration.machineID !== bindings.machine.id
         || bindings.machine.encryptionVariant !== 'dataKey') throw new Error('AUTOMATION_WORKER_IDENTITY_MISMATCH');
@@ -43,8 +44,11 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
             encryption: { key: s.encryption.encryptionKey, variant: s.encryption.encryptionVariant },
         }] : []),
     });
+    // A poll already in flight may have claimed a job. Finish that job with its
+    // original authorization while fencing new sends synchronously on SIGTERM.
     const controller = new AbortController();
-    const client = new ProofClient(options.endpoint, options.identity, 'worker', { signal: controller.signal });
+    const requests = new AbortController();
+    const client = new ProofClient(options.endpoint, options.identity, 'worker', { signal: requests.signal });
     let runner: HTTPWorkerRunner;
     try {
         const pinsFile = process.env.HAPPY_CONTROL_REMOTE_REFS_FILE;
@@ -66,10 +70,26 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
         }
         throw error;
     }
+    bindings.restoreSessions?.(runner.worker);
+    const fence = () => controller.abort();
+    if (bindings.startupSignal?.aborted) fence();
+    bindings.startupSignal?.addEventListener('abort', fence, { once: true });
     const running = runner.run(controller.signal, 250, options.report);
     return {
         keepPendingCreate: runner.worker.keepPendingCreate.bind(runner.worker),
         confirmTaskIdle: runner.worker.confirmTaskIdle.bind(runner.worker),
-        stop: async () => { controller.abort(); await running; },
+        stop: async () => {
+            bindings.startupSignal?.removeEventListener('abort', fence);
+            fence();
+            // Leave time for already claimed jobs to return their receipts within the six-second drain.
+            const deadline = setTimeout(() => {
+                runner.worker.queue.closeWriter();
+                requests.abort();
+            }, 5000);
+            try { await running; } finally {
+                clearTimeout(deadline);
+                runner.worker.queue.closeWriter();
+            }
+        },
     };
 }

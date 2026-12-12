@@ -9,7 +9,7 @@ vi.mock('axios', () => ({ default: { get: mocks.get } }));
 vi.mock('happy-agent/automation', () => ({
     createDaemonTransport: mocks.transport,
     ProofClient: class { constructor(...args: unknown[]) { mocks.proof(...args); } },
-    HTTPWorkerRunner: class { worker = {keepPendingCreate:mocks.keep,confirmTaskIdle:mocks.idle}; run(signal: AbortSignal) { mocks.run(); return new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); } },
+    HTTPWorkerRunner: class { worker = {queue: { closeWriter: vi.fn() },keepPendingCreate:mocks.keep,confirmTaskIdle:mocks.idle}; run(signal: AbortSignal) { mocks.run(signal); return new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); } },
 }));
 beforeEach(() => { vi.clearAllMocks(); mocks.get.mockResolvedValue({ data: { id: 'userA' } }); });
 function setup() {
@@ -44,6 +44,17 @@ describe('explicit daemon worker bootstrap (no credentials/files/network)', () =
         expect(Object.keys(handle).sort()).toEqual(['confirmTaskIdle','keepPendingCreate','stop']);
         await handle.keepPendingCreate({createRequestID:'original'});
         expect(mocks.keep).toHaveBeenCalledWith({createRequestID:'original'});
+        await handle.stop();
+    });
+    it('restores only after owner verification and fences the running worker on shutdown', async () => {
+        const { options, bindings } = setup();
+        const start = new AbortController(), restoreSessions = vi.fn();
+        const handle = await startDaemonAutomation(options, { ...bindings, startupSignal: start.signal, restoreSessions });
+        expect(restoreSessions).toHaveBeenCalledOnce();
+        expect(restoreSessions.mock.invocationCallOrder[0]).toBeGreaterThan(mocks.get.mock.invocationCallOrder[0]);
+        expect(restoreSessions.mock.invocationCallOrder[0]).toBeLessThan(mocks.run.mock.invocationCallOrder[0]);
+        start.abort();
+        expect(mocks.run.mock.calls[0][0].aborted).toBe(true);
         await handle.stop();
     });
     it('keeps reading the live daemon credentials while the signed runner stays connected to Control', async () => {

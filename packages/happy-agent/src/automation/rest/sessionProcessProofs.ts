@@ -136,12 +136,12 @@ export class SessionProcessProofs {
     importVerified(session: Session, expected: LinuxProcessIdentity): boolean {
         return this.record(session, 'operator-verified', expected);
     }
-    verify(session: Session): boolean {
+    verify(session: Session, requireRunningSource = false): boolean {
         try {
             const proof = proofSchema.parse(this.store.get(`session:${session.id}`));
             const target = this.target(session);
             if (!target) return false;
-            return proof.machineID === this.machineID && proof.sessionID === session.id && proof.directory === target.directory
+            return (!requireRunningSource || proof.source === 'rpc-running') && proof.machineID === this.machineID && proof.sessionID === session.id && proof.directory === target.directory
                 && proof.repository === target.repository && sameIdentity(proof.identity, target.identity);
         } catch { return false; }
     }

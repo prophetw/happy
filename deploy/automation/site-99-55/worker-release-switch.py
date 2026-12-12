@@ -133,7 +133,7 @@ def process(pid):
     try:
         path = pathlib.Path('/proc') / str(pid); raw = (path / 'stat').read_text(); tail = raw[raw.rfind(')') + 2:].split()
         if tail[0] in ['Z', 'X']: return None
-        return {'pid': pid, 'startTicks': tail[19], 'exe': os.readlink(str(path / 'exe')), 'uid': path.stat().st_uid,
+        return {'pid': pid, 'processGroup': int(tail[2]), 'startTicks': tail[19], 'exe': os.readlink(str(path / 'exe')), 'uid': path.stat().st_uid,
                 'cgroup': (path / 'cgroup').read_text(), 'args': (path / 'cmdline').read_bytes().split(b'\0')}
     except FileNotFoundError: return None
 
@@ -315,9 +315,10 @@ class Switch:
         if not status.get('connected') or status.get('machineId') != self.plan['machineID']: raise RuntimeError('OLD_WORKER_NOT_READY')
         for child in local(m['httpPort'], '/list').get('children', []):
             p = process(child['pid'])
-            if p: self.baseline.append({k: p[k] for k in ['pid', 'startTicks', 'cgroup']})
+            if p: self.baseline.append({k: p.get(k) for k in ['pid', 'startTicks', 'cgroup', 'processGroup']})
         atomic(self.root / 'session-baseline.json', (json.dumps(self.baseline, indent=2) + '\n').encode())
         self.record('stopping-old-worker', protectedSessionCount=len(self.baseline)); self.stop_attempted = True
+        switch_started = time.monotonic()
         self.stop(self.plan['oldEntry']); self.record('installing-candidate')
         # Existing account credentials and signer providers are untouched; only the reviewed public registration delta changes.
         self.config_metadata()
@@ -329,8 +330,11 @@ class Switch:
         command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['newEntry']); self.record('starting-new-worker'); started_us = int(time.monotonic() * 1000000);
         try: command(['systemctl', 'start', UNIT])
         finally: self.capture_started(self.plan['newEntry'], started_us)
-        fresh = self.ready(self.plan['newEntry'], self.plan['oldPID']); changed = self.changed_sessions()
-        self.record('worker-connected' if not changed else 'worker-connected-session-change-unconfirmed', success=not changed, worker=fresh, changedOriginalSessionPIDs=changed, originalSessionCount=len(self.baseline))
+        fresh = self.ready(self.plan['newEntry'], self.plan['oldPID'])
+        elapsed = round((time.monotonic() - switch_started) * 1000)
+        changed = self.changed_sessions()
+        self.record('worker-connected' if not changed else 'worker-connected-session-change-unconfirmed', success=not changed, worker=fresh, changedOriginalSessionPIDs=changed, originalSessionCount=len(self.baseline),
+                    stopToReadyMs=elapsed)
         return not changed
 
     def recover(self):
@@ -339,6 +343,7 @@ class Switch:
         if self.installed:
             self.queue_rollback_guard()
         self.record('recovering-original-worker', rollback='pending'); self.reconcile_dropin()
+        switch_started = time.monotonic()
         self.stop(self.plan['newEntry'] if self.installed else self.plan['oldEntry'])
         if self.installed:
             if self.dropin.is_symlink() or sha(self.dropin) != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_OWNERSHIP_CHANGED')
@@ -351,8 +356,10 @@ class Switch:
         command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['oldEntry']); started_us = int(time.monotonic() * 1000000);
         try: command(['systemctl', 'start', UNIT])
         finally: self.capture_started(self.plan['oldEntry'], started_us)
-        restored = self.ready(self.plan['oldEntry'], self.plan['oldPID']); changed = self.changed_sessions()
-        self.record('original-worker-restored', rollback='restored-current-state-preserved', restoredWorker=restored, changedOriginalSessionPIDs=changed)
+        restored = self.ready(self.plan['oldEntry'], self.plan['oldPID'])
+        elapsed = round((time.monotonic() - switch_started) * 1000)
+        changed = self.changed_sessions()
+        self.record('original-worker-restored', rollback='restored-current-state-preserved', restoredWorker=restored, changedOriginalSessionPIDs=changed, rollbackStopToReadyMs=elapsed)
 
 
 def main():
