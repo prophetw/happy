@@ -434,6 +434,8 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
     expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('dispatch-model');
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '选项来源')).toBe(false);
     expect(texts(renderer)).toContain('开发机 · machine-a');
+    expect(texts(renderer).join('')).toContain('读取连接 · Fixture · connection-a');
+    expect(texts(renderer).join('')).toContain('请先选择并保存那台机器的执行项目');
     await pick(renderer, '派活推理强度', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -488,6 +490,97 @@ it('keeps legacy settings and separate drafts when switching between two alias-l
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).toHaveBeenLastCalledWith({ schemaVersion: 1, requestId: deleteRequest.requestId,
         action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction, dispatchChanges: [{ ...b, defaults: null }] });
+    await act(async () => renderer.unmount());
+});
+
+const wsl = { connectionID: 'local', machineID: '9c2c1c7e-28f3-4e9c-a77a-3064f31c3386' };
+const mini = { connectionID: 'remote', machineID: 'daeef0e8-9e80-4c74-a39f-a44262e75789' };
+const wslLabel = '4090Wsl2 · 9c2c1c7e', miniLabel = 'MiniNeo · daeef0e8';
+const refreshDispatch = (renderer: ReturnType<typeof create>) => press(renderer.root.findAllByType('Pressable').find((node: any) =>
+    node.findAllByType('Text').some((child: any) => child.props.children === '刷新派活选项')));
+const readCatalog = async (_dotId: string, target?: typeof wsl) => {
+    if (!target) return { targets: [wsl, mini].map(t => ({ ...t, name: 'happy' })) };
+    const local = target.connectionID === wsl.connectionID;
+    const models = local ? ['gpt-6.3-astra', 'gpt-6.2-sol'] : ['gpt-6.2-sol', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.5'];
+    const common = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+    const codex = { agent: 'codex', models, defaultModel: models[0], efforts: local ? [...common, 'persistent'] : common,
+        defaultEffort: local ? 'xhigh' : 'max', modelOptions: local
+            ? [{ model: 'gpt-6.2-sol', efforts: common, defaultEffort: 'max' }]
+            : [{ model: 'gpt-5.5', efforts: common.slice(0, 4), defaultEffort: '' }] };
+    return { catalog: { defaultAgent: 'codex', agents: [codex, { agent: 'claude' }, { agent: 'codebuddy' }] } };
+};
+
+async function openSameAgentMachines() {
+    mocks.data = { projection: { snapshot: { workspaceId: 'workspace-id', ok: true, dots: [dot], dispatchByMachine: {} },
+        receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    mocks.loadDispatchOptions.mockImplementation(readCatalog);
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, {
+        session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+    })); });
+    await press(button(renderer, '管理 写作助理'));
+    return { renderer, select: (label: string) => press(button(renderer, '选择派活机器 ' + label)),
+        menu: (title: string) => renderer.root.findAllByType('NativeOptionsPicker').find((node: any) => node.props.title === title)?.props };
+}
+
+it('ignores native events from the previous worker even when both offer the same executors', async () => {
+    const { renderer, select, menu } = await openSameAgentMachines();
+    const oldMenu = menu('派活推理强度');
+    expect(oldMenu.sections[0].options.at(-1).key).toBe('persistent');
+    await pick(renderer, '派活推理强度', 'persistent');
+    await select(miniLabel);
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · gpt-6.2-sol');
+    expect(menu('派活推理强度').sections[0].options.map((row: any) => row.key)).not.toContain('persistent');
+    await pick(renderer, '派活推理强度', 'high');
+    await act(async () => oldMenu.onSelect('low'));
+    await press(button(renderer, '保存 Dot'));
+    expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ dispatchChanges: [
+        { ...wsl, defaults: { agent: 'codex', effort: 'persistent' } },
+        { ...mini, defaults: { agent: 'codex', effort: 'high' } },
+    ] }));
+    expect(oldMenu.sections[0].title).toBe(wslLabel);
+    expect(menu('派活执行器').sections[0].title).toBe(miniLabel);
+    expect(texts(renderer)).toContain('codex · 4 个模型 · 默认 gpt-6.2-sol');
+    await act(async () => renderer.unmount());
+});
+
+it('blocks an unverified draft after switching away from a pending re-read and ignores its late response', async () => {
+    const { renderer, select, menu } = await openSameAgentMachines();
+    await pick(renderer, '派活推理强度', 'persistent');
+    await select(miniLabel);
+    let finish!: (value: unknown) => void;
+    mocks.loadDispatchOptions.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await select(wslLabel);
+    expect(menu('派活执行器')).toBeUndefined();
+    expect(button(renderer, '派活模型')).toBeUndefined();
+    await select(miniLabel);
+    await act(async () => finish(await readCatalog(dot.id, wsl)));
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    expect(button(renderer, '派活模型').props.accessibilityValue.text).toBe('继承 · gpt-6.2-sol');
+    await select(wslLabel);
+    expect(menu('派活推理强度').selectedKey).toBe('persistent');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
+    await select(miniLabel);
+    await refreshDispatch(renderer);
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    mocks.loadDispatchOptions.mockResolvedValueOnce(await readCatalog(dot.id, mini));
+    await select(wslLabel);
+    expect(texts(renderer)).toContain('已失效 · persistent');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    await act(async () => renderer.unmount());
+});
+
+it('does not use a draft from another grant as confirmation for the current connection on the same worker', async () => {
+    const { renderer, select } = await openSameAgentMachines();
+    const other = { ...wsl, connectionID: 'limited' };
+    mocks.loadDispatchOptions.mockResolvedValueOnce({ targets: [{ ...wsl, name: 'A' }, { ...other, name: 'B' }] });
+    await refreshDispatch(renderer);
+    await pick(renderer, '派活推理强度', 'persistent');
+    await select(wslLabel + ' · B');
+    expect(texts(renderer)).toContain('已失效 · persistent');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(true);
+    await select(wslLabel + ' · A');
+    expect(button(renderer, '保存 Dot').props.disabled).toBe(false);
     await act(async () => renderer.unmount());
 });
 

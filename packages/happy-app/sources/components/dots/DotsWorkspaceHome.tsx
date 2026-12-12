@@ -164,15 +164,20 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     }, [active, data.ready, managementRequest, openEdit, session.id, snapshot, workspaceId]);
     const scoped = snapshot?.dispatchByMachine !== undefined;
     const target = dispatchOptions.target;
+    // Native menus may deliver a selection after their target has been replaced.
+    const activeTarget = React.useRef(target);
+    React.useLayoutEffect(() => { activeTarget.current = target; }, [target]);
     const saved = editing && snapshot?.dispatchByMachine?.[editing.id]?.find(row => row.machineID === target?.machineID);
     const savedDispatch = saved ? saved.defaults : editing?.dispatchDefaults ?? null;
     const draft = dispatchChanges.find(row => row.machineID === target?.machineID);
     const dispatch = draft ? draft.defaults : savedDispatch;
     const setDispatch = (defaults: DotDispatchValue) => {
-        if (!target) return;
-        const rest = dispatchChanges.filter(row => row.machineID !== target.machineID);
+        if (!target || activeTarget.current !== target) return;
         const unchanged = defaults?.agent === savedDispatch?.agent && defaults?.model === savedDispatch?.model && defaults?.effort === savedDispatch?.effort;
-        setDispatchChanges(unchanged ? rest : [...rest, { ...target, defaults }]);
+        setDispatchChanges(rows => {
+            const rest = rows.filter(row => row.machineID !== target.machineID);
+            return unchanged ? rest : [...rest, { ...target, defaults }];
+        });
     };
     const selectedProjects = projects.draft?.catalog.projects.filter(project => project.selected)
         ?? (editing ? snapshot?.projectBindings?.[editing.id] : undefined);
@@ -183,12 +188,12 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         const catalog = dispatchOptions.catalogFor(change);
         if (projects.changed || legacyMulti || !catalog) return true;
         const value = change.defaults;
-        if (!value) return false;
+        if (!value) return !catalog.agents.some(row => row.agent === catalog.defaultAgent);
         const agent = catalog.agents.find(row => row.agent === value.agent);
         return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
             || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort));
     });
-    const launchValid = !invalidChanges.length;
+    const launchValid = !invalidChanges.length && !(launchChanged && dispatchOptions.loading);
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
     const savedWorkerInstruction = editing?.workerInstruction ?? '';
@@ -415,7 +420,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         onRenew={editing ? renewProject : undefined} renewalBlocked={!editUnchanged || projects.unfinished}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
-                    {editing && <DotDispatchDefaultsFields key={editing.id} value={dispatch} onChange={setDispatch}
+                    {editing && <DotDispatchDefaultsFields key={JSON.stringify([editing.id, target?.machineID, target?.connectionID])} value={dispatch} onChange={setDispatch}
                         legacy={!!editing.dispatchDefaults && !saved && !draft} legacyMulti={legacyMulti} changes={dispatchChanges}
                         projectMachines={projects.draft?.catalog.machines} projectsChanged={projects.changed}
                         projects={selectedProjects} invalidChanges={invalidChanges}

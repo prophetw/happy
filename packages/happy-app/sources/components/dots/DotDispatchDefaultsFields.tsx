@@ -30,15 +30,15 @@ function ChoiceValue({ label, disabled = false, invalid = false }: { label: stri
     </View>;
 }
 
-export function DotChoicePicker({ title, value, label, choices, disabled, invalid, onSelect }: {
-    title: string; value: string; label: string; choices: Choice[]; disabled: boolean; invalid?: boolean; onSelect: (value: string) => void;
+export function DotChoicePicker({ title, source, value, label, choices, disabled, invalid, onSelect }: {
+    title: string; source?: string; value: string; label: string; choices: Choice[]; disabled: boolean; invalid?: boolean; onSelect: (value: string) => void;
 }) {
     const trigger = <ChoiceValue label={label} disabled={disabled} invalid={invalid} />;
     if (disabled) return trigger;
     const selectedKey = invalid ? '#invalid' : value;
     const options = choices.some(choice => choice.key === selectedKey) ? choices
         : [{ key: selectedKey, label: invalid ? '不可用，请重选' : label, disabled: true }, ...choices];
-    return <NativeOptionsPicker title={title} triggerLabel={label} selectedKey={selectedKey} sections={[{ key: title, options }]}
+    return <NativeOptionsPicker title={title} triggerLabel={label} selectedKey={selectedKey} sections={[{ key: title, title: source, options }]}
         onSelect={selected => { if (choices.some(choice => choice.key === selected)) onSelect(selected); }}>
         {trigger}
     </NativeOptionsPicker>;
@@ -75,11 +75,13 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     });
     const missing = [...new Set(projects?.map(p => p.machineID))].filter(id => !directory.some(t => t.machineID === id));
     const machineName = (id: string) => machineLabel(id, projectMachines?.find(m => m.machineID === id)?.name);
+    const catalogSource = choices.find(choice => choice.key === connection?.connectionID)?.label;
     const locked = disabled || legacyMulti || !!catalog?.fixedAgent;
     const defaultAgent = catalog?.agents.find(row => row.agent === catalog.defaultAgent);
     const agent = catalog?.agents.find(option => option.agent === (value?.agent ?? catalog.defaultAgent));
     const agentChoices = toChoices(catalog?.agents.map(option => option.agent) ?? []);
     const models = toChoices(agent?.models ?? []);
+    const modelSummary = agent ? `${agent.agent} · ${models.length} 个模型 · 默认 ${agent.defaultModel}` : undefined;
     const modelDefault = agent ? inherited(agent.defaultModel) : '请先选择执行器';
     const modelState = optionState(value?.model, models, modelDefault, !!agent);
     const reasoning = dispatchModelEfforts(catalog, modelState.invalid ? undefined : agent, value?.model);
@@ -126,6 +128,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                         : !!names?.length && <Text style={text}>{names.join('、')}</Text>}
                 </Pressable>;
             })}
+            {choices.length === 1 && !missing.length && <Text style={text}>当前只有一台可选机器。要添加其他机器，请先选择并保存那台机器的执行项目。</Text>}
             {targets && missing.map(id => <Text key={id} style={text}>{machineName(id)} · 暂无可读取派活选项的授权连接</Text>)}
             {loading && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <ActivityIndicator size="small" /><Text accessibilityLiveRegion="polite" style={text}>正在读取派活选项，生效值待确认…</Text>
@@ -134,6 +137,11 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                 : options.unavailable === 'denied' ? '当前连接无权读取派活选项' : '未能读回派活选项'}，生效值待确认。</Text>}
             {targets?.length === 0 && !missing.length && <Text style={text}>{projects?.length === 0
                 ? '尚未绑定执行项目。' : '暂无可读取派活选项的授权连接。'}</Text>}
+            {catalog && connection && <View>
+                <Text style={{ color: theme.colors.text, fontWeight: '600' }}>目录来源 · {catalogSource}</Text>
+                <Text style={text}>读取连接 · {connection.name} · {shortId(connection.connectionID)}</Text>
+                <Text style={text}>只显示此连接有权执行的选项。</Text>
+            </View>}
             {catalog?.agents.length === 0 && <Text style={text}>此连接没有可用的授权执行器。</Text>}
             {legacyMulti && <Text style={text}>当前宿主仅支持同一 Dot 共用默认值，请升级宿主后分机器编辑。</Text>}
             {catalog?.fixedAgent && <Text style={text}>此机器只允许使用固定默认值。</Text>}
@@ -142,19 +150,23 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                 <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
             </Pressable>}
         </>}
-        {invalidChanges.map(({ machineID }) => <Pressable key={machineID} accessibilityRole="button" disabled={disabled}
+        {invalidChanges.map(({ machineID, connectionID }) => <Pressable key={machineID} accessibilityRole="button" disabled={disabled}
             accessibilityLabel={`撤销派活修改 ${machineName(machineID)}`}
             onPress={() => { closeModel(); discardChange(machineID); }} style={styles.link}>
-            <Text style={{ color: theme.colors.textLink }}>{machineName(machineID)} 的修改尚未通过核对，点此撤销</Text>
+            <Text style={{ color: theme.colors.textLink }}>
+                {choices.find(choice => choice.key === connectionID)?.label ?? machineName(machineID)} 的修改尚未通过核对。
+                {connectionID !== connection?.connectionID && choices.some(choice => choice.key === connectionID) ? '请切回该连接，或点此撤销' : '点此撤销'}
+            </Text>
         </Pressable>)}
         {!!catalog?.agents.length && <>
             <Text style={text}>执行器{value ? ' · ' + source : ''}</Text>
             <View style={field}>
-                <DotChoicePicker title="派活执行器" value={value?.agent ?? ''} {...agentState}
+                <DotChoicePicker title="派活执行器" source={catalogSource} value={value?.agent ?? ''} {...agentState}
                     choices={[...(defaultAgent ? [{ key: '', label: agentDefault }] : []), ...agentChoices]}
                     disabled={locked || !agentChoices.length} onSelect={chooseAgent} />
             </View>
             {agent && !agentState.invalid && <>
+                <Text style={text}>{modelSummary}</Text>
                 <Text style={text}>模型{value?.model ? ' · ' + source : ''}</Text>
                 <Pressable style={field} accessibilityRole="button" accessibilityLabel="派活模型" accessibilityValue={{ text: modelState.label }}
                     accessibilityState={{ expanded: modelOpen, disabled: !changeModel }} disabled={!changeModel}
@@ -162,6 +174,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                     <ChoiceValue {...modelState} disabled={!changeModel} />
                 </Pressable>
                 {modelOpen && changeModel && <PickerSheet title="选择派活模型" visible avoidKeyboard onClose={closeModel}>
+                    <Text style={[text, { marginHorizontal: 24 }]}>{catalogSource} · {modelSummary}</Text>
                     <TextInput accessibilityLabel="搜索派活模型" placeholder="搜索模型" placeholderTextColor={theme.colors.textSecondary}
                         value={search} onChangeText={setSearch} autoCorrect={false} autoCapitalize="none"
                         style={[styles.search, { borderColor: theme.colors.divider, color: theme.colors.text }]} />
@@ -175,7 +188,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                 {!modelState.invalid && <>
                     <Text style={text}>推理强度{value?.effort ? ' · ' + source : ''}</Text>
                     <View style={field}>
-                        <DotChoicePicker title="派活推理强度" value={value?.effort ?? ''} {...effortState}
+                        <DotChoicePicker title="派活推理强度" source={catalogSource} value={value?.effort ?? ''} {...effortState}
                             choices={[{ key: '', label: effortDefault }, ...efforts]} onSelect={id => chooseEffort(id || undefined)}
                             disabled={locked || (!efforts.length && !value?.effort)} />
                     </View>
