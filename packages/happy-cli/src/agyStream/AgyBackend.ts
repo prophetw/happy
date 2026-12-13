@@ -32,7 +32,7 @@ import type {
 import { resolveAgyBin, AGY_PRINT_TIMEOUT } from './constants';
 import { resolveAgyModelName, type DiscoveredModel } from './discoverModels';
 import { StreamJsonParser, type AgyStepUpdate, type StreamJsonParserOptions } from './streamJson';
-import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
+import { AgyIncompleteTurnError, AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import type { AgyPermissionHandler } from './permissionHandler';
 
 export type SpawnFn = typeof spawn;
@@ -252,6 +252,7 @@ export class AgyBackend implements AgentBackend {
       let hasAnswer = false;
       let responseStep: number | undefined;
       let responseComplete = false;
+      const turnTools = new Set<string>();
       const turnPromise = new Promise<void>((resolve, reject) => {
         this.activeTurnResolve = resolve;
         this.activeTurnReject = reject;
@@ -290,11 +291,15 @@ export class AgyBackend implements AgentBackend {
         },
         onResult: ({ result }) => {
           // A result may be repeated in the same read. Only the first can settle the prompt.
-          if (this.requireOriginalConversation && this.conversationId && result.conversation_id && result.conversation_id !== this.conversationId) {
+          if (!result || (this.requireOriginalConversation && this.conversationId && result.conversation_id && result.conversation_id !== this.conversationId)) {
             this.activeTurnReject?.(new AgyTurnUnconfirmedError());
+          } else if (result.finished_reason === 'print_timeout') {
+            this.activeTurnReject?.(new AgyIncompleteTurnError(true, turnTools.size));
+          } else if (result.finished_reason === 'interrupted') {
+            this.activeTurnReject?.(new AgyTurnCancelledError());
           } else if (result.status === 'CANCELED' || result.status === 'CANCELLED') {
             this.activeTurnReject?.(new AgyTurnCancelledError());
-          } else if (result.status === 'SUCCESS') {
+          } else if (result.status === 'SUCCESS' && result.finished_reason !== 'error') {
             this.activeTurnResolve?.();
           } else if (result.status === 'ERROR') {
             // Some versions repeat historical tool errors in result.status.
@@ -312,7 +317,11 @@ export class AgyBackend implements AgentBackend {
           this.activeTurnResolve = null;
           this.activeTurnReject = null;
         },
-        onMessage: msg => this.emit(msg),
+        onMessage: msg => {
+          if (msg.type === 'tool-call') turnTools.add(msg.callId);
+          if (msg.type === 'tool-result') turnTools.delete(msg.callId);
+          this.emit(msg);
+        },
       };
 
       // Send prompt via stream-json user event
@@ -336,6 +345,9 @@ export class AgyBackend implements AgentBackend {
       }
 
       await turnPromise;
+      // Allow terminal tool frames in the same read. A previous turn's late
+      // completion must neither settle nor block this turn.
+      if (turnTools.size) throw new AgyIncompleteTurnError(false, turnTools.size);
       this.emit({ type: 'status', status: 'idle' });
     } catch (err) {
       const failure = handedOff && !(err instanceof AgyTurnError) && !(err instanceof AgyTurnCancelledError)
@@ -350,7 +362,7 @@ export class AgyBackend implements AgentBackend {
       // recycle the child process so it does not retain corrupted state or re-emit stale errors
       // across turns. On the next turn, ensureChildRunning will cleanly respawn agy with
       // --conversation <id> to resume the conversation state.
-      if (this.child && !this.child.killed) {
+      if (!(failure instanceof AgyIncompleteTurnError) && this.child && !this.child.killed) {
         this.log('Turn failed — recycling child process to ensure clean state for next turn');
         this.child.kill('SIGTERM');
         this.child = null;

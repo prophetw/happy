@@ -19,6 +19,16 @@ export class AgyTurnError extends Error {
   }
 }
 
+/** The native turn ended but the command may still be running. Keep its event stream open. */
+export class AgyIncompleteTurnError extends AgyTurnError {
+  constructor(timeout: boolean, readonly pendingTools: number) {
+    super((timeout ? 'AGY 轮次已超时。' : 'AGY 轮次已返回。') +
+      (pendingTools ? `仍有 ${pendingTools} 个工具未确认结束。` : '执行结果未确认。') +
+      '未自动重试，请先核对执行结果，避免重复操作。',
+      timeout ? 'agyPrintTimeout' : 'agyToolsPending', 'partial');
+  }
+}
+
 export class AgyTurnUnconfirmedError extends AgyTurnError {
   constructor(cause?: unknown) {
     super('AGY lost confirmation of the turn. The input was not retried.', 'agyTurnUnconfirmed');

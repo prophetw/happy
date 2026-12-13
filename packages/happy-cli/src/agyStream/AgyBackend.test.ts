@@ -80,6 +80,28 @@ describe('AgyBackend persistent single-process', () => {
     await result;
   });
 
+  it.each([true, false])('treats print_timeout as partial without killing or resending (active tool %s)', async active => {
+    const { child, stdout, stdin } = makeFakeChild();
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'yolo', spawnFn: vi.fn(() => child) as unknown as SpawnFn });
+    const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
+    const started = backend.startSession();
+    frame({ event: 'init', conversation_id: 'fixture' });
+    await started;
+    const first = backend.sendPrompt('/work', 'first');
+    await vi.waitFor(() => expect(stdin.write).toHaveBeenCalledOnce());
+    const tool = (state: string) => frame({ event: 'step_update', step_update: { step_index: 2, step_type: 'tool', state } });
+    if (active) tool('ACTIVE');
+    frame({ event: 'result', result: { status: 'SUCCESS', finished_reason: 'print_timeout' } });
+    frame({ event: 'result', result: { status: 'SUCCESS' } });
+    await expect(first).rejects.toMatchObject({ errorCode: 'agyPrintTimeout', status: 'partial', pendingTools: Number(active) });
+    expect(backend.hasPendingTools()).toBe(active);
+    if (active) tool('DONE');
+    expect(backend.hasPendingTools()).toBe(false);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(stdin.write).toHaveBeenCalledOnce();
+    await backend.dispose();
+  });
+
   it('tracks background tools across turns and retires only the exited child generation', async () => {
     const old = makeFakeChild(), replacement = makeFakeChild();
     const spawnFn = vi.fn().mockReturnValueOnce(old.child).mockReturnValueOnce(replacement.child) as unknown as SpawnFn;
@@ -96,7 +118,7 @@ describe('AgyBackend persistent single-process', () => {
     await vi.waitFor(() => expect(old.stdin.write).toHaveBeenCalledTimes(1));
     frame(old, tool('ACTIVE'));
     frame(old, completed);
-    await first;
+    await expect(first).rejects.toMatchObject({ errorCode: 'agyToolsPending', status: 'partial', pendingTools: 1 });
     expect(backend.hasPendingTools()).toBe(true);
     frame(old, tool('DONE'));
     expect(backend.hasPendingTools()).toBe(false);
@@ -115,7 +137,7 @@ describe('AgyBackend persistent single-process', () => {
     old.child.emit('close', null, 'SIGTERM');
     expect(backend.hasPendingTools()).toBe(true);
     frame(replacement, completed);
-    await next;
+    await expect(next).rejects.toMatchObject({ errorCode: 'agyToolsPending' });
     frame(replacement, tool('DONE'));
     expect(backend.hasPendingTools()).toBe(false);
     await backend.dispose();

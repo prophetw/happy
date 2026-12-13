@@ -68,6 +68,7 @@ export interface AgyStepUpdateEvent {
 export interface AgyResult {
   conversation_id?: string;
   status: 'SUCCESS' | 'ERROR' | 'CANCELED' | string;
+  finished_reason?: string;
   response?: string;
   error?: string;
   duration_seconds?: number;
