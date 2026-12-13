@@ -875,4 +875,106 @@ describe('background Codex sleep handoff', () => {
         expect(mocks.session.resumeMessageReception).not.toHaveBeenCalled();
         expect(mocks.sendTurn).not.toHaveBeenCalled();
     });
+
+    it.skipIf(process.platform !== 'linux')('sleeps a managed Codex task 30 minutes after a Happy UI manual message with appendSystemPrompt and mode override', async () => {
+        const workspace = 'f'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon', permissionMode: 'yolo', model: 'gpt-6.2-sol', effort: 'max' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+
+        // 1. Original Dot automation turn completes
+        sendUserMessage('Dot task prompt', 10, { sentFrom: 'happy-automation' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledTimes(1));
+
+        // 2. Human sends manual follow-up from Happy UI (always carries appendSystemPrompt + UI permissionMode)
+        sendUserMessage('Manual follow-up from Happy UI', 15, {
+            sentFrom: 'ios',
+            appendSystemPrompt: '# Options\nUse options mode.',
+            permissionMode: 'default',
+        });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledTimes(2));
+
+        // Must clear pending-input and arm 30-minute timer (not sleep early)
+        const sleepAfterManual = (mocks.session.getMetadata() as { sleep?: { applicable?: boolean; reason?: string; block?: string; dueAt?: number } } | null)?.sleep;
+        expect(sleepAfterManual).toMatchObject({ applicable: true, reason: 'managed-task', block: undefined });
+        expect(sleepAfterManual?.dueAt).toBeDefined();
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            trigger: 'idle', threadId: 'native-thread', afterSeq: 15,
+        })));
+        await run;
+        expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
+    });
+
+    it.skipIf(process.platform !== 'linux')('records handoff-declined and restarts a full 30-minute cycle without 5-second thrashing when daemon rejects managed sleep', async () => {
+        const workspace = '1'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.requestSleep
+            .mockResolvedValueOnce({ status: 'rejected', reason: 'not ready' })
+            .mockResolvedValueOnce({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Manual follow-up', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(1));
+        expect((mocks.session.getMetadata() as { sleep?: { block?: string } } | null)?.sleep?.block).toBe('handoff-declined');
+
+        // Must NOT spam /session-hibernate every 5 seconds after rejection.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.requestSleep).toHaveBeenCalledTimes(1);
+
+        // Should retry cleanly after the next 30-minute idle window.
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(2));
+        await run;
+    });
+
+    it.skipIf(process.platform !== 'linux')('clears stale pending-input to awaiting-completed-turn after a failed turn in a managed Codex task', async () => {
+        const workspace = '2'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '1000');
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.sendTurn.mockImplementationOnce(async () => {
+            mocks.eventHandler!({ type: 'task_started', turn_id: 'failed-1' });
+            mocks.eventHandler!({ type: 'task_complete', status: 'failed', error: { message: 'boom' } });
+            return { aborted: false };
+        });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Failing manual prompt', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'failed' })));
+        expect((mocks.session.getMetadata() as { sleep?: { block?: string } } | null)?.sleep?.block).toBe('awaiting-completed-turn');
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+
+        sendUserMessage('Recovered manual prompt', 12, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'done' })));
+        await vi.advanceTimersByTimeAsync(1000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            trigger: 'idle', afterSeq: 12,
+        })));
+        await run;
+    });
 });

@@ -286,4 +286,41 @@ describe('claudeRemoteLauncher context usage', () => {
             rmSync(directory, { recursive: true, force: true });
         }
     });
+
+    it('advances deliveredSequence for steered inputs so workspaceIdleClose receives the steered sequence', async () => {
+        const { session, stop } = fixture();
+        const queue = new MessageQueue2<{ permissionMode: string }>(mode => mode.permissionMode);
+        session.queue = queue;
+        (session.client as any).markUserMessageDelivered = vi.fn();
+        (session.client.closeClaudeSessionTurn as any).mockReturnValue('turn-1');
+        session.sessionId = '11111111-2222-4333-8444-555555555555';
+        const idleCloseCalls: Array<{ sequence: number; turnID: string; threadID: string }> = [];
+        let callCount = 0;
+        vi.mocked(claudeRemote).mockImplementation(async opts => {
+            if (callCount++ > 0) {
+                stop();
+                return;
+            }
+            const first = await opts.nextMessage();
+            expect(first?.seq).toBe(10);
+            opts.onSteeringReady?.(() => true);
+            expect((session as any).steeringHandler?.('steered manual followup', [], 15)).toBe(true);
+            opts.onMessage({
+                type: 'assistant', parent_tool_use_id: null,
+                message: { id: 'msg-steer', role: 'assistant', model: 'claude', content: [{ type: 'text', text: 'ok' }] },
+            } as any);
+            await opts.onReady();
+            // Trigger nextMessage() idle loop once so workspaceIdleClose runs
+            const next = await opts.nextMessage();
+            expect(next).toBeNull();
+        });
+        queue.push('initial task', { permissionMode: 'default' }, [], 10);
+
+        await claudeRemoteLauncher(session as any, async (sequence, turnID, threadID) => {
+            idleCloseCalls.push({ sequence, turnID, threadID });
+            return 'sleep';
+        });
+
+        expect(idleCloseCalls).toEqual([{ sequence: 15, turnID: expect.any(String), threadID: '11111111-2222-4333-8444-555555555555' }]);
+    });
 });

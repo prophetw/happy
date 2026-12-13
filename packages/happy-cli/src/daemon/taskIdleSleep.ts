@@ -79,6 +79,13 @@ export function createTaskIdleSleep(
         completed(seq: number | undefined, nativeId: string | null | undefined) {
             if (seq && seq === lastInput && nativeId && checkpoint?.seq !== seq) checkpoint = { seq, nativeId };
         },
+        settledWithoutCheckpoint(seq: number | undefined) {
+            if ((seq === undefined || seq === lastInput) && !checkpoint) stopped('awaiting-completed-turn');
+        },
+        resetToAwaitingTurn() {
+            checkpoint = undefined;
+            stopped('awaiting-completed-turn');
+        },
         waitSignal(signal: AbortSignal) {
             if (!checkpoint) return signal;
             const remaining = checkpoint.idleSince === undefined ? recheckDelay : checkpoint.idleSince + delay - performance.now();

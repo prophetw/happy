@@ -27,7 +27,7 @@ export class Session {
     mode: 'local' | 'remote' = 'local';
     thinking: boolean = false;
     /** Set by the active remote query; returns false when the message must join the normal queue. */
-    steeringHandler: ((text: string, attachments?: PendingAttachment[]) => boolean) | null = null;
+    steeringHandler: ((text: string, attachments?: PendingAttachment[], seq?: number) => boolean) | null = null;
 
     /** Callbacks to be notified when session ID is found/changed */
     private sessionFoundCallbacks: ((sessionId: string) => void)[] = [];

@@ -604,7 +604,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     const attachmentsForThisMessage = await session.drainAttachmentsForUserMessage();
     const hasText = Boolean(message.content.text && message.content.text.trim().length > 0);
     const hasAttachments = Boolean(attachmentsForThisMessage && attachmentsForThisMessage.length > 0);
-    if (!hasText && !hasAttachments) return;
+    if (!hasText && !hasAttachments) {
+      taskSleep?.settledWithoutCheckpoint(message.seq);
+      return;
+    }
 
     const promptText = message.content.text ?? '';
     const specialCommand = hasText ? parseSpecialCommand(promptText) : null;
@@ -809,6 +812,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         thinking = false;
         session.keepAlive(false, 'remote');
         session.sendSessionEvent({ type: 'ready' });
+        taskSleep?.resetToAwaitingTurn();
         continue;
       }
 
@@ -854,6 +858,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('failed'));
+          taskSleep?.settledWithoutCheckpoint(batch.seq);
         } finally {
           thinking = false;
           session.keepAlive(false, 'remote');
@@ -912,6 +917,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('failed'));
+          taskSleep?.settledWithoutCheckpoint(batch.seq);
         } finally {
           thinking = false;
           session.keepAlive(false, 'remote');
@@ -1004,6 +1010,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           }
         } else {
           sendEnvelopes(sessionManager.endTurn('cancelled'));
+          taskSleep?.settledWithoutCheckpoint(batch.seq);
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -1017,6 +1024,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         }
         sendEnvelopes(sessionManager.endTurn(cancelled ? 'cancelled' : failure?.status ?? 'failed',
           cancelled ? undefined : failure?.errorCode));
+        taskSleep?.settledWithoutCheckpoint(batch.seq);
       } finally {
         tokenSpeed.finishTurn();
         if (lastContextUsage && (tokenSpeed.tokensPerSecond !== undefined || Object.keys(tokenSpeed.generationUsage).length > 0)) {

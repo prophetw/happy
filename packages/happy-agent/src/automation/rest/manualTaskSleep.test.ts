@@ -1,0 +1,420 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir, uptime } from 'node:os';
+import { join } from 'node:path';
+import { hasPendingManualWakeInput, readManualCompletedTurn } from '../sessionRead';
+import { fixtureWorker } from './fixtures/parallelTaskHarness';
+import { ScopedWorker } from './worker';
+import { readLinuxProcess } from './sessionProcessProofs';
+import { saveReclaimRequest } from './workspaceReclaimRequests';
+import { methods } from '../control';
+import { hash } from '../journal';
+
+const cliSource = new URL('../../../../happy-cli/src/daemon/automationControl.ts', import.meta.url).href;
+const { createAutomationControl, observeOwnedProcess, observePersistedProcess } = await import(/* @vite-ignore */ cliSource);
+
+const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+const MANUAL_UUID = '11111111-1111-4111-8111-111111111111';
+const MANUAL_UUID_2 = '22222222-2222-4222-8222-222222222222';
+
+const fixtures: Array<{ root: string; children: Map<number, string> }> = [];
+
+async function until(check: () => boolean | Promise<boolean>) {
+    const end = Date.now() + 10000;
+    while (!await check()) {
+        if (Date.now() >= end) throw Error('manual_sleep_fixture_timeout');
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+}
+
+afterEach(async () => {
+    for (const { root, children } of fixtures.splice(0)) {
+        for (const [pid, start] of children) {
+            if (readLinuxProcess(pid)?.startTicks === start) {
+                try { process.kill(-pid, 'SIGKILL'); } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+                }
+            }
+        }
+        await until(() => [...children].every(([pid, start]) => readLinuxProcess(pid)?.startTicks !== start));
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+function makePageReader(rows: Array<{ id: string; seq: number; localId?: string | null; content: unknown }>) {
+    return async (cursor: number, limit: number) => {
+        const slice = rows.filter(r => r.seq > cursor).slice(0, limit);
+        const last = slice.at(-1)?.seq ?? cursor;
+        return { messages: slice as any, hasMore: rows.some(r => r.seq > last) };
+    };
+}
+
+describe('manual turn & wake Relay evidence', () => {
+    it('proves ordinary and steered manual turns while rejecting unstarted or stale turns', async () => {
+        const manualRow = (seq: number, meta: Record<string, unknown> = { sentFrom: 'ios' }, localId = MANUAL_UUID) => ({
+            id: `u-${seq}`, seq, localId,
+            content: { role: 'user', content: { type: 'text', text: 'manual msg' }, meta },
+        });
+        const turnStart = (seq: number, turn: string) => ({
+            id: `s-${seq}`, seq, localId: null,
+            content: { role: 'session', content: { id: `e-${seq}`, time: 1700000000000, role: 'agent', turn, ev: { t: 'turn-start' } } },
+        });
+        const turnEnd = (seq: number, turn: string, status = 'completed') => ({
+            id: `e-${seq}`, seq, localId: null,
+            content: { role: 'session', content: { id: `ee-${seq}`, time: 1700000001000, role: 'agent', turn, ev: { t: 'turn-end', status } } },
+        });
+
+        // 1. Ordinary manual turn completes cleanly.
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15), turnStart(16, 't-manual'), turnEnd(17, 't-manual', 'completed'),
+        ]))).toBe(17);
+
+        // 2. Ordinary manual input followed ONLY by preceding turn's turn-end MUST be rejected (prevents premature sleep).
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15), turnEnd(16, 't-old', 'completed'),
+        ]))).toBeUndefined();
+
+        // 3. Explicit steered manual input folded into active turn completes on that turn's completed turn-end.
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }), turnEnd(16, 't-active', 'completed'),
+        ]))).toBe(16);
+
+        // 4. Steered manual input whose active turn failed is rejected.
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }), turnEnd(16, 't-active', 'failed'),
+        ]))).toBeUndefined();
+
+        // 5. Steered input that fell back to queue requires the newly started turn to finish.
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }),
+            turnEnd(16, 't-prev', 'completed'),
+            turnStart(17, 't-next'),
+        ]))).toBeUndefined();
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }),
+            turnEnd(16, 't-prev', 'completed'),
+            turnStart(17, 't-next'),
+            turnEnd(18, 't-next', 'completed'),
+        ]))).toBe(18);
+
+        // 6. Any later user input after completion invalidates the checkpoint.
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15), turnStart(16, 't-manual'), turnEnd(17, 't-manual'), manualRow(18, { sentFrom: 'web' }, MANUAL_UUID_2),
+        ]))).toBeUndefined();
+    });
+
+    it('proves pending manual wake inputs and rejects automation, /sleep, gaps, and stale completed inputs', async () => {
+        const manualRow = (seq: number, text = 'wake up', meta: Record<string, unknown> = { sentFrom: 'web' }, localId = MANUAL_UUID) => ({
+            id: `u-${seq}`, seq, localId,
+            content: { role: 'user', content: { type: 'text', text }, meta },
+        });
+        const fileEvent = (seq: number) => ({
+            id: `f-${seq}`, seq, localId: null,
+            content: { role: 'session', content: { data: { ev: { t: 'file', ref: 'blob-1', name: 'img.png', size: 10 } } } },
+        });
+        const turnStart = (seq: number, turn: string) => ({
+            id: `s-${seq}`, seq, localId: null,
+            content: { role: 'session', content: { id: `e-${seq}`, time: 1700000000000, role: 'agent', turn, ev: { t: 'turn-start' } } },
+        });
+        const turnEnd = (seq: number, turn: string, status = 'completed') => ({
+            id: `e-${seq}`, seq, localId: null,
+            content: { role: 'session', content: { id: `ee-${seq}`, time: 1700000001000, role: 'agent', turn, ev: { t: 'turn-end', status } } },
+        });
+
+        expect(await hasPendingManualWakeInput(12, makePageReader([fileEvent(13), manualRow(14)]))).toBe(true);
+        expect(await hasPendingManualWakeInput(12, makePageReader([manualRow(13, '/sleep')]))).toBe(false);
+        expect(await hasPendingManualWakeInput(12, makePageReader([manualRow(13, 'from dot', { sentFrom: 'happy-automation' })]))).toBe(false);
+        expect(await hasPendingManualWakeInput(12, makePageReader([manualRow(14)]))).toBe(false); // seq gap
+        expect(await hasPendingManualWakeInput(12, makePageReader([
+            manualRow(13), turnStart(14, 't1'), turnEnd(15, 't1', 'completed'),
+        ]))).toBe(false); // stale already-completed manual input
+        expect(await hasPendingManualWakeInput(12, makePageReader([
+            manualRow(13), turnStart(14, 't1'), turnEnd(15, 't1', 'completed'), manualRow(16, 'new one', { sentFrom: 'ios' }, MANUAL_UUID_2),
+        ]))).toBe(true);
+    });
+});
+
+function createClosedLoopFixture() {
+    const root = mkdtempSync(join(tmpdir(), 'happy-manual-task-sleep-'));
+    const children = new Map<number, string>();
+    fixtures.push({ root, children });
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'config', 'user.name', 'fixture');
+    git(repo, 'config', 'user.email', 'fixture@invalid');
+    writeFileSync(join(repo, 'baseline'), 'ok');
+    git(repo, 'add', 'baseline');
+    git(repo, 'commit', '-qm', 'base');
+
+    const catalog = {
+        version: 1 as const,
+        defaultAgent: 'codex',
+        agents: [
+            { agent: 'codex', models: ['gpt-6.2-sol'], permissionModes: ['default', 'yolo', 'read-only'], efforts: ['high', 'max'], defaultModel: 'gpt-6.2-sol', defaultPermissionMode: 'default', defaultEffort: 'high' },
+            { agent: 'claude', models: ['default'], permissionModes: ['default', 'bypassPermissions'], efforts: ['high'], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: 'high' },
+            { agent: 'agy', models: ['default', 'Gemini 4 Neon (High)'], permissionModes: ['default', 'bypassPermissions'], efforts: ['high'], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' },
+            { agent: 'codebuddy', models: ['default'], permissionModes: ['default', 'bypassPermissions'], efforts: [], defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '' },
+        ],
+    };
+    const registration = {
+        id: 'worker', userID: 'owner', machineID: 'machine', publicKey: 'fixture-key',
+        projects: [{ id: 'project', directory: repo, sessionIDs: [] }],
+        methods: [...methods], protocol: 1, projectConcurrency: 2,
+        launchOptions: {
+            version: 1,
+            agents: [
+                { agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'yolo', 'read-only'] },
+                { agent: 'claude', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] },
+                { agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] },
+                { agent: 'codebuddy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] },
+            ],
+        },
+    };
+    let liveGrant: any = {
+        id: 'grant-a', clientID: 'client-a', userID: 'owner', workerID: 'worker',
+        workerFingerprint: hash('fixture-key'), machineID: 'machine',
+        projectID: 'project', projectDirectory: repo, sessionIDs: [],
+        methods: [...methods], expiresAt: Date.now() + 600000, state: 'approved',
+        options: {
+            agents: [
+                { agent: 'codex', models: ['gpt-6.2-sol'], permissionModes: ['default', 'yolo', 'read-only'] },
+                { agent: 'claude', models: ['default'], permissionModes: ['default', 'bypassPermissions'] },
+                { agent: 'agy', models: ['default', 'Gemini 4 Neon (High)'], permissionModes: ['default', 'bypassPermissions'] },
+                { agent: 'codebuddy', models: ['default'], permissionModes: ['default', 'bypassPermissions'] },
+            ],
+        },
+    };
+    let agyPolicyAllowed = true;
+    writeFileSync(join(root, 'config.json'), JSON.stringify({ registration }));
+    writeFileSync(join(root, 'grants.json'), JSON.stringify({ 'grant-a': liveGrant }));
+
+    const f = fixtureWorker(root);
+    const originalRPC = f.transport.rpc;
+    const saved = new Map<string, { savedAt: number; metadata: any }>();
+    const bootTime = Date.now() - uptime() * 1000;
+    const cli = createAutomationControl({
+        directory: join(root, 'cli-receipts'),
+        spawn: async () => { throw Error('unexpected_cli_spawn'); },
+        stop: () => false,
+        observe: (id: string) => observePersistedProcess(saved.get(id), 'machine', bootTime),
+    });
+
+    f.transport.dispatchModels = async () => ({
+        version: 1 as const,
+        agents: [
+            {
+                agent: 'agy',
+                hiddenModels: agyPolicyAllowed ? [] : ['Gemini 4 Neon (High)'],
+                hiddenEfforts: {},
+                hiddenPermissionModes: [],
+                defaultModel: 'default',
+                defaultPermissionMode: 'default',
+            },
+        ],
+    });
+    f.transport.rpc = async (machine, input) => {
+        if (input.operation === 'capabilities') return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options'] };
+        if (input.operation === 'options') return catalog;
+        if (input.operation === 'status') return { version: 1, process: f.state(String(input.sessionID)) };
+        if (input.operation === 'cancel') return await cli(input) as Record<string, unknown>;
+        const reply = await originalRPC(machine, input);
+        if (input.operation === 'create' && typeof reply.sessionID === 'string') {
+            const opts = (input.options as Record<string, unknown> | undefined) ?? {};
+            const agent = String(opts.agent ?? 'codex');
+            const session = f.sessions().find(item => item.id === reply.sessionID)!;
+            session.metadata.startedBy = 'daemon';
+            session.metadata.startedFromDaemon = true;
+            session.metadata.flavor = agent;
+            if (input.taskEnvironment && typeof (input.taskEnvironment as any).HAPPY_TASK_RESTRICTION === 'string') {
+                session.metadata.happyTaskRestriction = (input.taskEnvironment as any).HAPPY_TASK_RESTRICTION;
+            }
+            if (input.taskEnvironment && typeof (input.taskEnvironment as any).HAPPY_TASK_TITLE === 'string') {
+                session.metadata.happyTask = {
+                    schemaVersion: 1,
+                    taskId: (input.taskEnvironment as any).HAPPY_TASK_ID,
+                    origin: { path: repo },
+                    displayTitle: (input.taskEnvironment as any).HAPPY_TASK_TITLE,
+                };
+            }
+            writeFileSync(join(root, 'sessions', session.id, 'metadata'), JSON.stringify(session));
+            saved.set(session.id, { savedAt: Date.now(), metadata: session.metadata });
+            const identity = readLinuxProcess(session.metadata.hostPid);
+            expect(identity).not.toBeNull();
+            children.set(identity!.pid, identity!.startTicks);
+            const resolved = agent === 'codex'
+                ? { agent: 'codex', model: 'gpt-6.2-sol', permissionMode: String(opts.permissionMode ?? 'default'), effort: 'high' }
+                : agent === 'agy'
+                    ? { agent: 'agy', model: String(opts.model ?? 'Gemini 4 Neon (High)'), permissionMode: String(opts.permissionMode ?? 'default'), effort: 'high' }
+                    : agent === 'claude'
+                        ? { agent: 'claude', model: 'default', permissionMode: String(opts.permissionMode ?? 'default'), effort: 'high' }
+                        : { agent: 'codebuddy', model: 'default', permissionMode: String(opts.permissionMode ?? 'default'), effort: '' };
+            return { ...reply, options: resolved };
+        }
+        return reply;
+    };
+
+    const authorize = async () => liveGrant;
+    const worker = new ScopedWorker(
+        registration as any, f.transport, join(root, 'worker'),
+        authorize, Date.now, undefined, authorize, join(root, 'queue'),
+    );
+    const call = (method: string, args: Record<string, unknown>) =>
+        worker.execute({ id: `job-${Math.random().toString(36).slice(2)}`, workerID: 'worker', grantID: 'grant-a', deadline: Date.now() + 60000, command: { version: 1, method, ...args } }) as Promise<any>;
+
+    const appendManualMessage = (sessionID: string, text: string, opts: { meta?: Record<string, unknown>; localId?: string } = {}) => {
+        const sessionDir = join(root, 'sessions', sessionID);
+        const rows = f.messages(sessionID);
+        const userSeq = rows.length + 1;
+        const row = {
+            id: `m${userSeq}`,
+            seq: userSeq,
+            localId: opts.localId ?? MANUAL_UUID,
+            content: {
+                role: 'user',
+                content: { type: 'text', text },
+                meta: { sentFrom: 'ios', appendSystemPrompt: '# Options', ...(opts.meta ?? {}) },
+            },
+        };
+        writeFileSync(join(sessionDir, 'events'), [...rows, row].map(r => JSON.stringify(r)).join('\n') + '\n');
+        const session = f.sessions().find(s => s.id === sessionID)!;
+        session.seq = userSeq;
+        writeFileSync(join(sessionDir, 'metadata'), JSON.stringify(session));
+        return userSeq;
+    };
+
+    const syncSessionSeq = (sessionID: string) => {
+        const sessionDir = join(root, 'sessions', sessionID);
+        const rows = f.messages(sessionID);
+        const session = f.sessions().find(s => s.id === sessionID)!;
+        session.seq = rows.at(-1)?.seq ?? 0;
+        writeFileSync(join(sessionDir, 'metadata'), JSON.stringify(session));
+        return session.seq;
+    };
+
+    const setSessionState = (sessionID: string, patch: { lifecycleState?: string; requests?: Record<string, unknown> }) => {
+        const session = f.sessions().find(s => s.id === sessionID)!;
+        if (patch.lifecycleState) session.metadata.lifecycleState = patch.lifecycleState;
+        if (patch.requests !== undefined) session.agentState = { ...(session.agentState as any), requests: patch.requests };
+        writeFileSync(join(root, 'sessions', sessionID, 'metadata'), JSON.stringify(session));
+    };
+
+    return {
+        ...f, root, repo, worker, call, appendManualMessage, syncSessionSeq, setSessionState,
+        setGrant: (patch: Record<string, unknown>) => { liveGrant = { ...liveGrant, ...patch }; },
+        setAgyPolicyAllowed: (allowed: boolean) => { agyPolicyAllowed = allowed; },
+        recordProof: (sessionID: string) => {
+            const s = f.sessions().find(item => item.id === sessionID)!;
+            const pid = s.metadata.hostPid;
+            const owned = observeOwnedProcess({ pid, owned: true, stopping: false });
+            expect(worker.processProofs.recordRunning(s, owned)).toBe(true);
+            return readLinuxProcess(pid)!;
+        },
+    };
+}
+
+describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake closed loop (process-level)', () => {
+    it.each([
+        { agent: 'codex', title: 'Codex task', mode: 'legacy' as const, permissionMode: 'yolo' },
+        { agent: 'claude', title: 'Claude task', mode: 'legacy' as const, permissionMode: 'default' },
+        { agent: 'codebuddy', title: 'CodeBuddy task', mode: 'legacy' as const, permissionMode: 'default' },
+        { agent: 'agy', title: undefined, mode: 'legacy' as const, permissionMode: 'default' }, // untitled AGY regression
+    ])('confirms idle sleep after manual turn and authorizes safe manual wake for $agent (title=$title)', async ({ agent, title, mode, permissionMode }) => {
+        const f = createClosedLoopFixture();
+        const created = await f.call('tasks.create', {
+            requestID: `create-${agent}`, machineID: 'machine', projectID: 'project',
+            ...(title ? { title } : {}),
+            execution: { mode },
+            options: { agent, permissionMode, ...(agent === 'agy' ? { model: 'Gemini 4 Neon (High)' } : {}) },
+        });
+        expect(created.ok, JSON.stringify(created)).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        const ws = f.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID)!;
+        const identity = f.recordProof(sessionID);
+
+        // 1. Complete an initial Dot turn in the real child process.
+        const sent = await f.call('sessions.send', { sessionID, requestID: `dot-turn-${agent}`, text: `dot-${agent}.txt` });
+        expect(sent.ok).toBe(true);
+        writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
+        await until(async () => {
+            await f.worker.tick();
+            return f.worker.queue.tasks().find(t => t.requestID === `dot-turn-${agent}`)?.state === 'completed';
+        });
+
+        // 2. Manual Happy UI message arrives & executes in the real child process (NOT in worker.queue.tasks!).
+        const userSeq = f.appendManualMessage(sessionID, `manual-${agent}.txt`);
+        writeFileSync(join(f.root, 'sessions', sessionID, `release-${userSeq}`), '');
+        await until(() => f.messages(sessionID).some(m => m.seq > userSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
+        const tailSeq = f.syncSessionSeq(sessionID);
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+
+        // 3. Pending approval MUST block confirmTaskIdle.
+        f.setSessionState(sessionID, { requests: { 'approval-1': { tool: 'bash' } } });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, userSeq)).toBe(false);
+        f.setSessionState(sessionID, { requests: {} });
+
+        // 4. Clean manual turn MUST pass confirmTaskIdle with manualThrough === tailSeq.
+        const idle = await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, userSeq);
+        expect(idle).toBeTruthy();
+        expect(idle && idle.grantID).toBe('grant-a');
+        expect(idle && idle.manualThrough).toBe(tailSeq);
+        expect(idle && idle.stillIdle()).toBe(true);
+
+        // 5. Simulate runner exit on sleep handoff.
+        try { process.kill(-identity.pid, 'SIGKILL'); } catch { /* already exited */ }
+        await until(() => f.state(sessionID) === 'stopped');
+
+        // 6. While sleeping with NO newer input (stale event), authorizeTaskManualWake MUST reject.
+        const parked = { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' };
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, userSeq)).toBeNull();
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+
+        // 7. New manual Happy UI input arrives strictly after tailSeq (simulating wake input).
+        const wakeSeq = f.appendManualMessage(sessionID, `wake-${agent}.txt`, { localId: MANUAL_UUID_2 });
+
+        // 8. Cross-account userID MUST be rejected.
+        expect(await f.worker.authorizeTaskManualWake(sessionID, { ...parked, userID: 'other-user' }, tailSeq)).toBeNull();
+
+        // 9. Revoked or expired grant MUST be rejected.
+        f.setGrant({ state: 'revoked' });
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+        f.setGrant({ state: 'approved', expiresAt: Date.now() - 1000 });
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+        f.setGrant({ state: 'approved', expiresAt: Date.now() + 600000 });
+
+        // 10. AGY dispatch policy narrowing MUST be rejected on manual wake.
+        if (agent === 'agy') {
+            f.setAgyPolicyAllowed(false);
+            expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+            f.setAgyPolicyAllowed(true);
+        }
+
+        // 11. Valid authorized manual wake MUST pass beforeLaunch and execute the waking turn exactly once in a new child process.
+        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq);
+        expect(authorized).not.toBeNull();
+        expect(authorized!.task.grantID).toBe('grant-a');
+        expect(authorized!.task.options?.agent).toBe(agent);
+        expect(authorized!.task.options?.permissionMode).toBe(permissionMode);
+        expect(authorized!.task.afterSeq).toBe(tailSeq);
+        await authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task));
+        writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
+        await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
+        expect(f.messages(sessionID).filter(m => m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed')).toHaveLength(3);
+        const wokenPid = f.sessions().find(s => s.id === sessionID)!.metadata.hostPid;
+        expect(wokenPid).not.toBe(identity.pid);
+        try { process.kill(-wokenPid, 'SIGKILL'); } catch { /* ignore */ }
+
+        // 12. Reclaim fence MUST block beforeLaunch even after initial authorization.
+        saveReclaimRequest(f.worker.queue.directory, {
+            workspaceID: ws.id, binding: 'a'.repeat(64), policy: 'b'.repeat(64),
+            projectID: 'project', ownerID: 'owner',
+            progress: { state: 'archiving', operationID: 'reclaim-1', updatedAt: Date.now(), permanent: true },
+            nextAt: Date.now(), attempts: 1,
+        }, false);
+        await expect(authorized!.task.beforeLaunch(true)).rejects.toMatchObject({ code: 'WORKSPACE_RETIRED' });
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+    }, 20000);
+});

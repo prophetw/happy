@@ -31,7 +31,12 @@ interface PermissionsField {
     allowedTools?: string[];
 }
 
-export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?: WorkspaceIdleClose, strictResume = false): Promise<'switch' | 'exit'> {
+export async function claudeRemoteLauncher(
+    session: Session,
+    workspaceIdleClose?: WorkspaceIdleClose,
+    strictResume = false,
+    onTurnIncomplete?: (sequence?: number, reset?: boolean) => void,
+): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
 
     // Check if we have a TTY for UI rendering
@@ -447,9 +452,13 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                         });
                     },
                     onSteeringReady: (steer) => {
-                        session.steeringHandler = (text, attachments) => (
-                            steer(claudeMessageContent(text, attachments ?? []))
-                        );
+                        session.steeringHandler = (text, attachments, seq) => {
+                            const accepted = steer(claudeMessageContent(text, attachments ?? []));
+                            if (accepted && seq !== undefined) {
+                                deliveredSequence = deliveredSequence === undefined ? seq : Math.max(deliveredSequence, seq);
+                            }
+                            return accepted;
+                        };
                     },
                     onThinkingChange: session.onThinkingChange,
                     claudeEnvVars: session.claudeEnvVars,
@@ -475,6 +484,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                     onSessionReset: () => {
                         logger.debug('[remote]: Session reset');
                         session.clearSessionId();
+                        onTurnIncomplete?.(deliveredSequence, true);
                     },
                     onReady: async (status) => {
                         await resultProcessing;
@@ -484,6 +494,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                         const turnID=session.client.closeClaudeSessionTurn(status ?? 'completed');
                         completed=status!=='failed'&&deliveredSequence!==undefined&&turnID
                             ?{sequence:deliveredSequence,turnID}:undefined;
+                        if (!completed) onTurnIncomplete?.(deliveredSequence);
                         if (status !== 'failed' && !pending && session.queue.size() === 0) {
                             session.api.push().sendSessionNotification({
                                 kind: 'done',
@@ -505,6 +516,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                 if (!exitReason && abortController.signal.aborted) {
                     session.client.closeClaudeSessionTurn('cancelled');
                     session.client.sendSessionEvent({ type: 'message', message: 'Aborted by user' });
+                    onTurnIncomplete?.(deliveredSequence);
                 }
             } catch (e) {
                 logger.debug('[remote]: launch error', e);
@@ -514,6 +526,7 @@ export async function claudeRemoteLauncher(session: Session, workspaceIdleClose?
                     if (authMessage) await messageQueue.flush();
                     session.client.closeClaudeSessionTurn('failed');
                     session.client.sendSessionEvent({ type: 'message', message: authMessage ?? launchFailureMessage(e) });
+                    onTurnIncomplete?.(deliveredSequence);
                     continue;
                 }
             } finally {

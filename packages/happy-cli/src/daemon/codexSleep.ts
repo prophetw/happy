@@ -151,10 +151,11 @@ export async function readCodexSleepPage(
       // The control row can close an idle turn, but repeated /sleep on a
       // parked session is itself not work that should start a native model.
       if (user.data.content.text.trim() !== '/sleep') {
-        return { kind: 'page' as const, sleepState, metadata, hasUserInput: true, scanSeq, sleepCommand, blocked, onlyOutputs: false, hasMore };
+        const manualUserInput = user.data.meta?.sentFrom !== 'happy-automation';
+        return { kind: 'page' as const, sleepState, metadata, hasUserInput: true, manualUserInput, scanSeq, sleepCommand, blocked, onlyOutputs: false, hasMore };
       }
       sleepCommand = true;
     }
   }
-  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, scanSeq, sleepCommand, blocked, onlyOutputs, hasMore };
+  return { kind: 'page' as const, sleepState, metadata, hasUserInput: false, manualUserInput: false, scanSeq, sleepCommand, blocked, onlyOutputs, hasMore };
 }

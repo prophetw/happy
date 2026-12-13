@@ -1080,6 +1080,7 @@ export async function runAcp(opts: {
   session.onUserMessage((message) => {
     taskSleep?.received(message.seq);
     if (!message.content.text) {
+      taskSleep?.settledWithoutCheckpoint(message.seq);
       return;
     }
 
@@ -1292,6 +1293,7 @@ export async function runAcp(opts: {
         sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'completed', partialTurn ? 'partialSuccess' : undefined));
         session.sendSessionEvent({ type: 'ready' });
         if (!partialTurn && !signal.aborted) taskSleep?.completed(batch.seq, session.getMetadata()?.codebuddySessionId);
+        else taskSleep?.settledWithoutCheckpoint(batch.seq);
         if (verbose) {
           logAcp('muted', `Outgoing prompt completion from ${opts.agentName}`);
         }
@@ -1301,6 +1303,7 @@ export async function runAcp(opts: {
           session.sendSessionEvent({ type: 'ready' });
           clearPendingTurn(error);
           await turnEnded.catch(() => {});
+          taskSleep?.settledWithoutCheckpoint(batch.seq);
           continue;
         }
         const detail = error instanceof Error ? error.message : String(error);
@@ -1313,6 +1316,7 @@ export async function runAcp(opts: {
         }
         sendEnvelopes(sessionManager.endTurn('failed'));
         session.sendSessionEvent({ type: 'ready' });
+        taskSleep?.settledWithoutCheckpoint(batch.seq);
         logAcp('error', `Prompt error from ${opts.agentName}: ${detail}`);
         clearPendingTurn(error instanceof Error ? error : new Error(String(error)));
         await turnEnded.catch(() => {});

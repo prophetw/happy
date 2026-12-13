@@ -1017,7 +1017,7 @@ describe('runClaude remote JSONL scanner', () => {
             seq: 42,
         });
 
-        expect(steer).toHaveBeenCalledWith('add this to the active turn', []);
+        expect(steer).toHaveBeenCalledWith('add this to the active turn', [], 42);
         expect(harness.sessionClient.markUserMessageDelivered).toHaveBeenCalledWith(42);
         expect(harness.loopOptions.messageQueue.queue).toEqual([]);
         expect(harness.api.getOrCreateSession).toHaveBeenCalledWith(expect.objectContaining({

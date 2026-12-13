@@ -142,4 +142,41 @@ describe('task idle handoff', () => {
         now += 30 * 60_000;
         expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
     });
+
+    it('clears stale pending-input to awaiting-completed-turn when a turn settles without a checkpoint or resets', async () => {
+        let metadata = { flavor: 'claude', claudeSessionId: 'original', lifecycleState: 'running', hostPid: process.pid } as Metadata;
+        const client = {
+            getMetadata: () => metadata,
+            getAgentState: vi.fn(() => ({})),
+            hasConfirmedOutbox: vi.fn(() => true),
+            hasPendingAttachments: vi.fn(() => false),
+            confirmSleepCheckpoint: vi.fn(async () => true),
+            pauseMessageReception: vi.fn(),
+            resumeMessageReception: vi.fn(),
+            activateWakePresence: vi.fn(),
+            updateMetadata: vi.fn(async (update: (metadata: Metadata) => Metadata) => { metadata = update(metadata); }),
+        };
+        const policy = { applicable: true, reason: 'managed-task' as const, idleMs: 30 * 60_000, block: 'awaiting-completed-turn' as const };
+        const sleep = createTaskIdleSleep(client as unknown as ApiSessionClient, {
+            id: 'session', seq: 12, encryptionKey: new Uint8Array(32), encryptionVariant: 'dataKey',
+            metadataVersion: 1, agentStateVersion: 0,
+        } as Session, undefined, { policy, ordinary: false });
+
+        sleep.received(15);
+        expect(metadata.sleep?.block).toBe('pending-input');
+        sleep.settledWithoutCheckpoint(15);
+        expect(metadata.sleep?.block).toBe('awaiting-completed-turn');
+        now += 60 * 60_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+
+        sleep.received(16);
+        sleep.completed(16, 'original');
+        await sleep.trySleep(() => true, async () => true);
+        expect(metadata.sleep?.block).toBeUndefined();
+        sleep.resetToAwaitingTurn();
+        expect(metadata.sleep?.block).toBe('awaiting-completed-turn');
+        now += 60 * 60_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+    });
 });

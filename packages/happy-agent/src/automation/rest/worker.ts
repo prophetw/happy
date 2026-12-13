@@ -1,5 +1,5 @@
 import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
-import { obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
+import { hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
 import { workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
@@ -421,6 +421,7 @@ export class ScopedWorker {
     }
     /** Check the bound workspace and grant before accepting a sleep checkpoint. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
+        const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
         const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, workspaceID)
             || reclaimRequestFenced(this.queue.directory, workspaceID);
         const evidence = () => this.queue.transaction(s => {
@@ -432,7 +433,8 @@ export class ScopedWorker {
                 && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
                 && t.turnID && t.messageID && t.endedAt && t.finishedAt);
             if (completed) return { workspace, completed };
-            if (obj(workspace.resolvedOptions).agent === 'agy' && !tasks.some(t => t.seq === afterSeq
+            const agent = String(obj(workspace.resolvedOptions).agent ?? '');
+            if (sleepAgents.has(agent) && !tasks.some(t => t.seq === afterSeq
                 || !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return { workspace, completed: undefined };
             return undefined;
         }, true);
@@ -449,13 +451,15 @@ export class ScopedWorker {
             && isDeepStrictEqual(previousOwner, savedOwner()));
         if (!samePreviousOwner()) throw new ApiError('TASK_SLEEP_PREVIOUS_RUNNER_PROOF', 409);
         const live = completed ? await this.currentGrant(completed) : await this.authorizeGrant?.(workspace.grantID);
-        if (!live || live.id !== workspace.grantID || live.state !== 'approved'
-            || live.userID !== this.registration.userID || live.workerFingerprint !== hash(this.registration.publicKey)
+        if (!live || live.id !== workspace.grantID || live.state !== 'approved' || live.expiresAt <= this.now()
+            || live.userID !== this.registration.userID || live.workerID !== this.registration.id
+            || live.workerFingerprint !== hash(this.registration.publicKey)
             || !live.methods.includes('sessions.send') || !checkBoundProjects(live, this.registration, this.now())
             .some(p => p.id === workspace.projectID && p.directory === workspace.root)) return false;
         const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
-        if (!options || !['codex', 'claude', 'agy', 'codebuddy'].includes(options.agent)
-            || (restrictedExecution(workspace.execution.mode) && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
+        const expectedRestriction = restrictedExecution(workspace.execution.mode) ? workspace.execution.mode : undefined;
+        if (!options || !sleepAgents.has(options.agent)
+            || (expectedRestriction && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))) return false;
         verifyWorkspace(workspace);
         if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return false;
         let manualThrough: number | undefined;
@@ -464,8 +468,9 @@ export class ScopedWorker {
             const session = await this.localSession(sessionID);
             const metadata = obj(session.metadata);
             if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd || metadata.hostPid !== pid
-                || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== 'agy'
-                || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction || obj(metadata.happyTask).taskId !== workspaceID
+                || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
+                || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
+                || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspaceID)
                 || Object.keys(obj(obj(session.agentState).requests)).length) return false;
             if (!previousOwner && !this.processProofs.verify(session)) {
                 const machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
@@ -488,6 +493,151 @@ export class ScopedWorker {
                 && !reclaimFenced() && samePreviousOwner()
                 && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readLinuxProcess(pid)));
         } };
+    }
+    /** Verify grant, workspace, executor policy and real post-checkpoint manual input before waking a parked task. */
+    async authorizeTaskManualWake(
+        sessionID: string,
+        parked: { workspaceID: string; grantID: string; userID: string },
+        afterSeq: number,
+    ): Promise<{ task: import('../relay').TaskResumeContext & { metadata: Record<string, unknown> }; run: <T>(fn: () => Promise<T>) => Promise<T> } | null> {
+        const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
+        if (parked.userID !== this.registration.userID) return null;
+        const reclaimFenced = () => workspaceIdleCloseFenced(this.queue.directory, parked.workspaceID)
+            || reclaimRequestFenced(this.queue.directory, parked.workspaceID);
+        const readBoundWorkspace = () => this.queue.transaction(s => {
+            const workspace = s.workspaces.find(w => w.id === parked.workspaceID && w.sessionID === sessionID && w.grantID === parked.grantID);
+            if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready' || workspace.retirement) return;
+            const tasks = s.tasks.filter(t => t.sessionID === sessionID);
+            if (tasks.some(t => !terminalTask(t) || (!t.legacy && t.dispatched && (!t.seq || !t.messageID)))) return;
+            return workspace;
+        }, true);
+        const verifyLiveGrant = async (workspace: Workspace) => {
+            const live = await this.authorizeGrant?.(workspace.grantID);
+            if (!live || live.id !== workspace.grantID || live.state !== 'approved' || live.expiresAt <= this.now()
+                || live.userID !== this.registration.userID || live.userID !== parked.userID
+                || live.workerID !== this.registration.id || live.workerFingerprint !== hash(this.registration.publicKey)
+                || !live.methods.includes('sessions.send')) return null;
+            const projects = checkBoundProjects(live, this.registration, this.now());
+            if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) return null;
+            if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) return null;
+            if (!projects.some(p => p.id === workspace.projectID && p.directory === workspace.root)) return null;
+            return live;
+        };
+        try {
+            if (reclaimFenced()) return null;
+            const workspace = readBoundWorkspace();
+            if (!workspace) return null;
+            const live = await verifyLiveGrant(workspace);
+            if (!live) return null;
+            const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
+            const expectedRestriction = restrictedExecution(workspace.execution.mode) ? workspace.execution.mode : undefined;
+            if (!options || !sleepAgents.has(options.agent)
+                || (expectedRestriction && (options.agent !== 'codex' || options.permissionMode !== 'read-only'))
+                || (workspace.execution.mode === 'inspect' && !pinnedTaskInspection(this.queue, workspace))) return null;
+            verifyWorkspace(workspace);
+            if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return null;
+            const session = await this.localSession(sessionID);
+            const metadata = obj(session.metadata);
+            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd
+                || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
+                || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
+                || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspace.id)
+                || session.seq <= afterSeq) return null;
+            if (!await hasPendingManualWakeInput(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit))) return null;
+            const revalidateLaunchOptions = async (currentLive: Connection, codeBuddySelection?: { model: string; effort: string }) => {
+                const machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
+                if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
+                const capabilities = await this.transport.rpc(machine, { version: 1, operation: 'capabilities' });
+                if (capabilities.version !== 1 || !Array.isArray(capabilities.operations)
+                    || !(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
+                const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
+                const parsed = optionCatalogSchema.safeParse(reply);
+                if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
+                const available = parsed.data;
+                const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, currentLive.codebuddyLaunch);
+                if (options.agent === 'agy') {
+                    const dispatchPolicy = await this.transport.dispatchModels?.(true);
+                    try {
+                        const requested = taskOptionsSchema.parse(workspace.options ?? {});
+                        const launched = confirmedAgyOptionsSchema.parse(workspace.resolvedOptions);
+                        const entry = available.agents.find(row => row.agent === 'agy');
+                        if (!entry || (this.transport.dispatchModels && !dispatchPolicy)) throw new OptionsDenied();
+                        const resolved = resolveTaskOptions({
+                            ...(launchPolicy ? { agent: launched.agent } : {}),
+                            ...(launched.model !== entry.defaultModel ? { model: launched.model } : {}),
+                            ...(launched.effort ? { effort: launched.effort } : {}),
+                            ...requested,
+                        }, launchPolicy, currentLive.options, 'agy', available.agents, dispatchPolicy);
+                        if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
+                    } catch { throw new ApiError('OPTION_DENIED', 403); }
+                    return;
+                }
+                try {
+                    const requested = taskOptionsSchema.parse(workspace.options ?? {});
+                    const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
+                        ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
+                        : requested;
+                    const ambient = resolveTaskOptions(agentRequest, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
+                    const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
+                    const selected = resolveTaskOptions({
+                        ...agentRequest,
+                        ...(options.model !== ambient.model ? { model: options.model } : {}),
+                        ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
+                        ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
+                    }, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
+                    if (settledCodeBuddyEffort) selected.effort = options.effort;
+                    if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
+                    if (codeBuddySelection) {
+                        const entry = available.agents.find(row => row.agent === 'codebuddy');
+                        const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
+                        resolveTaskOptions({
+                            ...agentRequest,
+                            ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
+                            effort: codeBuddySelection.effort,
+                        }, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
+                    }
+                } catch { throw new ApiError('OPTION_DENIED', 403); }
+            };
+            await revalidateLaunchOptions(live);
+            const afterRead = await verifyLiveGrant(workspace);
+            if (!afterRead || !isDeepStrictEqual(live, afterRead) || reclaimFenced()) return null;
+            return {
+                task: {
+                    directory: workspace.cwd,
+                    metadata,
+                    options,
+                    afterSeq,
+                    grantID: live.id,
+                    workspace: {
+                        id: workspace.id,
+                        temporaryDirectory: workspace.temporaryDirectory,
+                        port: workspace.port,
+                        ...(expectedRestriction ? { restriction: expectedRestriction } : {}),
+                        idleSleep: true,
+                    },
+                    beforeLaunch: async (_parked, codeBuddySelection) => {
+                        if (reclaimFenced()) throw new ApiError('WORKSPACE_RETIRED', 409);
+                        const currentWorkspace = readBoundWorkspace();
+                        if (!currentWorkspace || !isDeepStrictEqual(currentWorkspace, workspace)) {
+                            throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+                        }
+                        const currentLive = await verifyLiveGrant(currentWorkspace);
+                        if (!currentLive || !isDeepStrictEqual(live, currentLive)) {
+                            throw new ApiError('GRANT_REVOKED', 403);
+                        }
+                        await revalidateLaunchOptions(currentLive, codeBuddySelection);
+                        verifyWorkspace(currentWorkspace);
+                        if (!verifyTaskSleepDirectory(this.queue, currentWorkspace)
+                            || !await verifyTaskInspection(this.queue, currentWorkspace)) {
+                            throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+                        }
+                    },
+                },
+                run: <T>(fn: () => Promise<T>) => withWorkspaceAccess(this.queue, workspace.id, fn, true),
+            };
+        } catch {
+            return null;
+        }
     }
     /** A paired account can retain one original, still-uncreated checkout while its Owner service is offline. */
     async keepPendingCreate(raw:unknown) {

@@ -62,6 +62,8 @@ export async function readManualCompletedTurn(afterSeq: number, read: (cursor: n
     let cursor = afterSeq - 1;
     let turnID: string | undefined;
     let completed = false;
+    let steered = false;
+    let steeredCompleted = false;
     const precedingTurns = new Set<string>();
     for (let n = 0; n < 5; n++) {
         const page = await read(cursor, 500);
@@ -71,6 +73,7 @@ export async function readManualCompletedTurn(afterSeq: number, read: (cursor: n
                 if (!row.localId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.localId)) return;
                 const input = UserMessageSchema.safeParse(row.content);
                 if (!input.success || input.data.meta?.sentFrom === 'happy-automation') return;
+                steered = obj(obj(row.content).meta).deliveryMode === 'steer';
                 continue;
             }
             const record = obj(row.content);
@@ -81,16 +84,64 @@ export async function readManualCompletedTurn(afterSeq: number, read: (cursor: n
             if (!turn) continue;
             if (!turn.turnID || completed) return;
             // A new input can be durable before the previous turn's outbox
-            // commits its end. Only a new turn-start can bind this input.
-            if (!turnID && turn.state !== 'running') precedingTurns.add(turn.turnID);
-            else if (turn.state === 'running' && !turnID && !precedingTurns.has(turn.turnID)) turnID = turn.turnID;
-            else if (turn.state === 'completed' && turnID === turn.turnID) completed = true;
-            else return;
+            // commits its end. Only a new turn-start can bind this input,
+            // unless an explicit steer was folded into the active turn.
+            if (!turnID && turn.state !== 'running') {
+                precedingTurns.add(turn.turnID);
+                if (steered) {
+                    if (turn.state === 'completed' && !steeredCompleted) steeredCompleted = true;
+                    else return;
+                }
+            } else if (turn.state === 'running' && !turnID && !precedingTurns.has(turn.turnID)) {
+                turnID = turn.turnID;
+                steeredCompleted = false;
+            } else if (turn.state === 'completed' && turnID === turn.turnID) {
+                completed = true;
+            } else return;
         }
-        if (!page.hasMore) return completed ? cursor : undefined;
+        if (!page.hasMore) return (completed || steeredCompleted) ? cursor : undefined;
         if (!page.messages.length) return;
     }
     return undefined;
+}
+
+/** Prove at least one unconsumed Happy UI manual input exists strictly after afterSeq. */
+export async function hasPendingManualWakeInput(afterSeq: number, read: (cursor: number, limit: number) => Promise<MessagePage>) {
+    let cursor = afterSeq;
+    let pendingManual = false;
+    let activeTurn: string | undefined;
+    const precedingTurns = new Set<string>();
+    for (let n = 0; n < 5; n++) {
+        const page = await read(cursor, 500);
+        for (const row of page.messages) {
+            if (row.seq !== ++cursor) return false;
+            const user = UserMessageSchema.safeParse(row.content);
+            if (user.success) {
+                if (user.data.meta?.sentFrom === 'happy-automation') return false;
+                if (user.data.content.text.trim() === '/sleep') continue;
+                if (!row.localId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.localId)) return false;
+                pendingManual = true;
+                activeTurn = undefined;
+                continue;
+            }
+            const record = obj(row.content);
+            if (record.role !== 'agent' && record.role !== 'session') return false;
+            if (obj(obj(obj(record.content).data).ev).t === 'file') continue;
+            const entry = sessionEvent(record);
+            const turn = entry && turnMessage(row, entry);
+            if (!turn || !pendingManual) continue;
+            if (!turn.turnID) return false;
+            if (!activeTurn && turn.state !== 'running') precedingTurns.add(turn.turnID);
+            else if (turn.state === 'running' && !activeTurn && !precedingTurns.has(turn.turnID)) activeTurn = turn.turnID;
+            else if (turn.state !== 'running' && activeTurn === turn.turnID) {
+                pendingManual = false;
+                activeTurn = undefined;
+            }
+        }
+        if (!page.hasMore) return pendingManual;
+        if (!page.messages.length) return false;
+    }
+    return false;
 }
 
 const serviceError = (event: Record<string, unknown>, includeServiceErrors: boolean) =>

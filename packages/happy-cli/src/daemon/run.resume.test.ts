@@ -74,7 +74,7 @@ vi.mock('./codexSleep', async original => ({
 // Sleep owners here are event emitters. Simulate their group exit using the fixture PID table.
 vi.mock('@/codex/taskSleepProcesses', async original => ({
   ...await original<typeof import('@/codex/taskSleepProcesses')>(),
-  taskBackendExited: async (pids: number[]) => pids.every(pid => {
+  taskBackendExited: async (pids: number | number[]) => (Array.isArray(pids) ? pids : [pids]).every(pid => {
     try { process.kill(pid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
   }),
@@ -1410,5 +1410,88 @@ describe('daemon resume fallback', () => {
       for (const child of owners) expect(() => realKill(child.pid!, 0)).toThrow();
       for (const pid of backends) expect(() => realKill(pid, 0)).toThrow();
     }
+  });
+
+  it.skipIf(process.platform !== 'linux').each([
+    ['codex', { codexThreadId: 'thread-old' }],
+    ['claude', { claudeSessionId: 'thread-old' }],
+    ['agy', { agyConversationId: 'thread-old' }],
+    ['codebuddy', { codebuddySessionId: 'thread-old' }],
+  ] as const)('wakes a parked %s managed task on authorized manual UI input, rejects unauthorized or automation-only wakes, and deduplicates concurrent hints', async (flavor, native) => {
+    const savedAt = Date.now();
+    const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
+    const parkedMetadata = {
+      ...codexOwner, flavor, codexThreadId: undefined, claudeSessionId: undefined,
+      ...native, lifecycleState: 'sleeping' as const,
+      sleep: { applicable: true as const, reason: 'managed-task' as const, idleMs: 30 * 60_000, sleepingAt: savedAt },
+    };
+    mocks.persisted = { 'old-session': {
+      ...fallback, savedAt, metadata: parkedMetadata,
+      codexSleep: { phase: 'ready', ownerPid: 12345, ownerSavedAt: savedAt, afterSeq: 12, threadId: 'thread-old',
+        archiveVersion: 0, relayUrl: 'http://test.invalid', task },
+    } };
+    mockOwnerExited();
+    const authorizeTaskManualWake = vi.fn();
+    mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle: vi.fn(), authorizeTaskManualWake });
+    await boot({ automation: {
+      endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+      identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+      registration: { id: 'worker', userID: task.userID, name: 'Fixture Worker', publicKey: 'fixture',
+        machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+    } });
+
+    // 1. Automation message must NOT trigger manual wake path.
+    const autoMsg = {
+      seq: 13,
+      content: { t: 'encrypted', c: encodeBase64(encrypt(dataKey, 'dataKey', {
+        role: 'user', content: { type: 'text', text: 'from dot' }, meta: { sentFrom: 'happy-automation' },
+      })) },
+    };
+    mocks.get.mockResolvedValueOnce(ownerPage(parkedMetadata, [autoMsg]));
+    mocks.handlers.wakeSleepingCodex('old-session');
+    await vi.waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(1));
+    expect(authorizeTaskManualWake).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    // 2. Manual message with declined authorization (e.g. revoked grant / cross-account / stale) must NOT wake.
+    const manualMsg = {
+      seq: 13,
+      content: { t: 'encrypted', c: encodeBase64(encrypt(dataKey, 'dataKey', {
+        role: 'user', content: { type: 'text', text: 'manual followup' }, meta: { sentFrom: 'ios' },
+      })) },
+    };
+    authorizeTaskManualWake.mockResolvedValueOnce(null);
+    mocks.get.mockResolvedValueOnce(ownerPage(parkedMetadata, [manualMsg]));
+    mocks.handlers.wakeSleepingCodex('old-session');
+    await vi.waitFor(() => expect(authorizeTaskManualWake).toHaveBeenCalledTimes(1));
+    expect(authorizeTaskManualWake).toHaveBeenCalledWith('old-session', task, 12);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    // 3. Authorized manual wake spawns exactly once even with concurrent wake hints.
+    authorizeTaskManualWake.mockResolvedValue({
+      task: {
+        directory: '/project',
+        metadata: parkedMetadata,
+        options: { agent: flavor, model: 'default', permissionMode: 'default', effort: '' },
+        afterSeq: 12,
+        grantID: task.grantID,
+        workspace: { id: task.workspaceID, temporaryDirectory: '/tmp/task-tmp', port: 28901, idleSleep: true },
+        beforeLaunch: vi.fn(async () => {}),
+      },
+      run: async <T>(fn: () => Promise<T>) => await fn(),
+    });
+    mocks.get.mockResolvedValue(ownerPage(parkedMetadata, [manualMsg]));
+    const child = Object.assign(new EventEmitter(), { pid: 23456 });
+    mocks.spawn.mockImplementationOnce(() => {
+      queueMicrotask(() => {
+        mocks.get.mockResolvedValue(ownerPage({ ...parkedMetadata, hostPid: 23456, lifecycleState: 'running' }, [manualMsg]));
+        void mocks.webhook('old-session', { ...parkedMetadata, hostPid: 23456, lifecycleState: 'running' }, codexEncryption, undefined, 12);
+      });
+      return child;
+    });
+    mocks.handlers.wakeSleepingCodex('old-session');
+    mocks.handlers.wakeSleepingCodex('old-session');
+    await vi.waitFor(() => expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ phase: 'confirmed', dispatchPid: 23456, afterSeq: 12, task }));
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
   });
 });

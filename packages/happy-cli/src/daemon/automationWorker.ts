@@ -78,6 +78,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     return {
         keepPendingCreate: runner.worker.keepPendingCreate.bind(runner.worker),
         confirmTaskIdle: runner.worker.confirmTaskIdle.bind(runner.worker),
+        authorizeTaskManualWake: runner.worker.authorizeTaskManualWake.bind(runner.worker),
         stop: async () => {
             bindings.startupSignal?.removeEventListener('abort', fence);
             fence();

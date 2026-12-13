@@ -231,6 +231,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const pollingSleep = new Set<string>();
     const automationUserID = options.automation?.registration.userID;
     let confirmTaskIdle: Awaited<ReturnType<typeof startDaemonAutomation>>['confirmTaskIdle'] | undefined;
+    let authorizeTaskManualWake: Awaited<ReturnType<typeof startDaemonAutomation>>['authorizeTaskManualWake'] | undefined;
     let requestWakeCheck: (id: string) => void = () => {};
     let updateSleepMetadata: ApiMachineClient['updateSessionMetadata'] | undefined;
 
@@ -238,7 +239,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       const sleep = session.codexSleep;
       if (sleep) {
         sleepingSessions.set(id, { ...session, codexSleep: sleep });
-        if (sleep.phase === 'confirmed' || (sleep.task && !session.metadata.sleep)) {
+        if (sleep.phase === 'confirmed' || (sleep.task && !session.metadata.sleep && !options.automation)) {
           sleepPollIds.delete(id);
           sleepScanSeqs.delete(id);
         } else {
@@ -1573,7 +1574,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const checkSleepingSession = async (id: string) => {
       const pending = sleepingSessions.get(id);
       if (shutdownRequested || !pending || pending.codexSleep.phase === 'confirmed'
-        || (pending.codexSleep.task && !pending.metadata.sleep)
+        || (pending.codexSleep.task && !pending.metadata.sleep && !authorizeTaskManualWake)
         || pending.codexSleep.relayUrl !== sleepRelayUrl || configuration.serverUrl !== sleepRelayUrl
         || resumesInFlight.has(id) || pollingSleep.has(id)) return;
       const { phase, dispatchStartedAt } = pending.codexSleep;
@@ -1592,11 +1593,25 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           const key = sleepEncryption(session);
           const published = await updateSleepMetadata?.(sleepRelayUrl, id,
             encodeBase64(encrypt(key.encryptionKey, key.encryptionVariant, metadata)), page.sleepState.metadataVersion);
-          if (session.codexSleep.task && published) sleepPollIds.delete(id);
-        } else if (session.codexSleep.task) {
+          if (session.codexSleep.task && !authorizeTaskManualWake && published) sleepPollIds.delete(id);
+        } else if (session.codexSleep.task && !authorizeTaskManualWake) {
           sleepPollIds.delete(id);
         }
-        if (session.codexSleep.task) return;
+        if (session.codexSleep.task) {
+          if (!authorizeTaskManualWake) return;
+          if (page.hasUserInput && page.manualUserInput) {
+            const authorized = await authorizeTaskManualWake(id, session.codexSleep.task, session.codexSleep.afterSeq);
+            if (!authorized) {
+              logger.debug(`[DAEMON RUN] Managed task manual wake declined for session ${id}`);
+              return;
+            }
+            const result = await authorized.run(() => resumeSession(id, undefined, { task: { ...authorized.task, metadata: page.metadata }, wakeup: { session, page } }));
+            if (result.type === 'error') logger.debug(`[DAEMON RUN] Managed task manual wake could not resume session ${id}: ${result.errorMessage}`);
+          } else if (!page.hasUserInput && page.scanSeq > scanSeq) {
+            sleepScanSeqs.set(id, page.scanSeq);
+          }
+          return;
+        }
         if (page.hasUserInput) {
           const result = await resumeSession(id, undefined, { wakeup: { session, page } });
           if (result.type === 'error') logger.debug(`[DAEMON RUN] Codex wake could not resume session ${id}: ${result.errorMessage}`);
@@ -1954,6 +1969,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;
     confirmTaskIdle = automationWorker?.confirmTaskIdle;
+    authorizeTaskManualWake = automationWorker?.authorizeTaskManualWake;
     if (automationWorker) apiMachine.setWorkspaceKeepHandler(automationWorker.keepPendingCreate);
     machineVerified = true;
     apiMachine.connect();

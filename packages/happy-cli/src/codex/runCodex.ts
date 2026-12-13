@@ -458,7 +458,7 @@ export async function runCodex(opts: {
 
         const attachmentsForThisMessage = restriction ? [] : await session.drainAttachmentsForUserMessage();
 
-        const modeResolution = remoteModeState.resolve(message.meta);
+        const modeResolution = remoteModeState.resolve(restriction ? { ...message.meta, permissionMode: undefined } : message.meta);
         if (modeResolution.permission.kind === 'updated') {
             logger.debug(`[Codex] Permission mode updated from user message to: ${modeResolution.permissionMode}`);
             if (!restriction) {
@@ -1114,9 +1114,7 @@ export async function runCodex(opts: {
     const taskSleepEligible = (current: Metadata) => taskSleepSupported
         && current.happyTaskRestriction === restriction && (!current.happyTask || current.happyTask.taskId === launchWorkspace)
         && !current.parentSessionId && !current.forkedFromMessageId && !current.isSideChat
-        && remoteModeState.currentPermissionMode === launchMode.permissionMode
-        && remoteModeState.currentModel === launchMode.model && remoteModeState.currentEffort === launchMode.effort
-        && (!sandboxConfig?.enabled || client.sandboxEnabled) && !currentAppendSystemPrompt;
+        && (!sandboxConfig?.enabled || client.sandboxEnabled);
     const sleepEligible = (current: Metadata, trigger?: 'idle') => !isArchived(current)
         && (sleepSupported && isOrdinarySleepSession(current) || trigger === 'idle' && taskSleepEligible(current));
     const isIdleAt = (afterSeq: number) => !shouldExit && !killRequested && !thinking && !client.turnId
@@ -1130,11 +1128,33 @@ export async function runCodex(opts: {
         return !idleSleepInputUnconfirmed && checkpoint && checkpoint.threadId === client.threadId
             && checkpoint.failedThrough <= checkpoint.successfulTurnSeq ? checkpoint : undefined;
     };
+    const markSleepIneligible = () => {
+        if (!sleepPolicy.applicable) return;
+        sleepObservation = {};
+        void session.updateMetadata(current => current.hostPid === process.pid && current.lifecycleState === 'running'
+            && current.sleep?.applicable
+            ? { ...current, sleep: { applicable: false, reason: 'managed-policy' } } : current, true)
+            .catch(error => logger.debug('[Codex] Could not publish ineligible idle state:', error));
+    };
+    const markAwaitingTurnIfIdle = () => {
+        if (shouldExit || killRequested || inputHandlingFailed || !sleepPolicy.applicable) return;
+        if (inputHandlersPending === 0 && messageQueue.size() === 0 && !session.hasPendingAttachments()
+            && !permissionHandler.hasPendingRequests() && !communicationHandler?.hasPendingQuestions()) {
+            observeSleep({ idleSince: undefined, dueAt: undefined, block: 'awaiting-completed-turn' });
+        }
+    };
     const armIdleSleep = () => {
         const current = session.getMetadata();
         const checkpoint = completedInputCheckpoint();
-        if (idleSleepMs === 0 || shouldExit || killRequested || inputHandlingFailed
-            || !response || !current || !sleepEligible(current, 'idle') || !checkpoint) return;
+        if (idleSleepMs === 0 || shouldExit || killRequested || inputHandlingFailed || !response || !current) return;
+        if (!sleepEligible(current, 'idle')) {
+            if (!isArchived(current)) markSleepIneligible();
+            return;
+        }
+        if (!checkpoint) {
+            markAwaitingTurnIfIdle();
+            return;
+        }
         const afterSeq = checkpoint.afterSeq;
         if (afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox()) {
             const idleSince = Date.now();
@@ -1265,8 +1285,16 @@ export async function runCodex(opts: {
             }
             sleepHandoff = true;
             session.pauseMessageReception();
-            const cancelHandoff = (message: string, result: SleepResult = 'running'): SleepResult => {
-                void session.updateMetadata(current => isArchived(current) ? current : runningMetadata(current));
+            const cancelHandoff = (message: string, result: SleepResult = 'running', block?: SessionSleep['block']): SleepResult => {
+                if (block && sleepPolicy.applicable) {
+                    sleepObservation = { ...sleepObservation, idleSince: undefined, dueAt: undefined, block };
+                }
+                void session.updateMetadata(current => isArchived(current) ? current : {
+                    ...runningMetadata(current),
+                    ...(block && sleepPolicy.applicable && current.sleep
+                        ? { sleep: { ...sleepPolicy, ...current.sleep, idleSince: undefined, dueAt: undefined, block } }
+                        : {}),
+                });
                 session.resumeMessageReception();
                 sleepHandoff = false;
                 showStatus(message);
@@ -1301,8 +1329,7 @@ export async function runCodex(opts: {
             }).catch(() => ({ status: 'unknown' as const, reason: 'The daemon response was unavailable' }));
             const reason = result.reason ? ` (${result.reason})` : '';
             if (result.status === 'rejected') {
-                return cancelHandoff(`The Happy daemon declined the sleep request${reason}. The session is still running.`,
-                    trigger === 'idle' && taskSleepSupported ? 'retry-checkpoint' : 'running');
+                return cancelHandoff(`The Happy daemon declined the sleep request${reason}. The session is still running.`, 'running', 'handoff-declined');
             }
             // Only a definite rejection allows this runner to consume after the checkpoint.
             if (result.status !== 'accepted') {
@@ -1509,6 +1536,7 @@ export async function runCodex(opts: {
             if (message.isolate && message.message === SLEEP_COMMAND) {
                 const prepared = await prepareSleep(message.seq);
                 if (typeof prepared === 'function' && await prepared() === 'exit') break;
+                markAwaitingTurnIfIdle();
                 continue;
             }
 
@@ -1549,6 +1577,7 @@ export async function runCodex(opts: {
                     hasPendingQuestions: communicationHandler?.hasPendingQuestions(),
                     sendReady,
                 });
+                markAwaitingTurnIfIdle();
                 continue;
             }
 
@@ -1697,6 +1726,8 @@ export async function runCodex(opts: {
                 if (completed) {
                     armIdleSleep();
                     await confirmWakeCompletion();
+                } else {
+                    markAwaitingTurnIfIdle();
                 }
                 logActiveHandles('after-turn');
             }

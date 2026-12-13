@@ -914,6 +914,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
                         content: [{ type: 'text', text: responseText }],
                     },
                 } as any);
+                if (taskSleep) taskSleep.settledWithoutCheckpoint(message.seq);
                 return;
             }
         }
@@ -922,7 +923,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         // turn ended concurrently, the handler rejects and this message joins
         // the ordinary queue exactly once. Slash commands keep queue ordering.
         const shouldSteer = message.meta?.deliveryMode === 'steer' && !message.content.text.trim().startsWith('/');
-        if (shouldSteer && currentSession?.steeringHandler?.(message.content.text, attachmentsForThisMessage)) {
+        if (shouldSteer && currentSession?.steeringHandler?.(message.content.text, attachmentsForThisMessage, message.seq)) {
             try {
                 session.markUserMessageDelivered(message.seq);
             } catch (error) {
@@ -1077,6 +1078,10 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         },
         onAbort: resetCurrentModeDefaults,
         strictResume: wakeAfterSeq !== undefined,
+        onTurnIncomplete: taskSleep ? (sequence, reset) => {
+            if (reset) taskSleep.resetToAwaitingTurn();
+            else taskSleep.settledWithoutCheckpoint(sequence);
+        } : undefined,
         workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle) => {
             if (workspaceID && nativeIdle() && stillIdle(sequence)) {
                 try {
