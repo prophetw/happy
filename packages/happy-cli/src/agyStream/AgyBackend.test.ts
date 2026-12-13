@@ -983,3 +983,85 @@ describe('AgyBackend model switching', () => {
     );
   });
 });
+
+describe('stream-json transport termination', () => {
+  async function fixture() {
+    const old = makeFakeChild(), next = makeFakeChild();
+    const spawn = vi.fn().mockReturnValueOnce(old.child).mockReturnValueOnce(next.child);
+    const backend = new AgyBackend({ cwd: '/work', permissionMode: 'yolo', spawnFn: spawn as SpawnFn });
+    const init = '{"event":"init","conversation_id":"fixture"}\n';
+    const result = '{"event":"result","result":{"status":"SUCCESS"}}';
+    const events: AgentMessage[] = [];
+    backend.onMessage(m => events.push(m));
+    const started = backend.startSession();
+    old.stdout.emit('data', init);
+    await started;
+    const pending = backend.sendPrompt('/work', 'one');
+    await Promise.resolve();
+    expect(old.stdin.write).toHaveBeenCalledOnce();
+    return { ...old, backend, next, spawn, events, pending, result, init };
+  }
+
+  it.each(['end', 'close', 'exit'])('drains an unterminated valid final frame once on %s', async edge => {
+    vi.useFakeTimers();
+    try {
+      const { child, stdout, result, pending, events } = await fixture();
+      if (edge === 'exit') child.emit('exit', 0);
+      stdout.emit('data', result.slice(0, -3));
+      stdout.emit('data', result.slice(-3));
+      if (edge === 'end') stdout.emit('end');
+      if (edge === 'close') child.emit('close', 0);
+      if (edge === 'exit') vi.advanceTimersByTime(600);
+      await pending;
+      child.emit('close', 0);
+      expect(events.filter(e => e.type === 'status').map(e => e.status)).toEqual(['running', 'idle']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['end', 'exit'])('bounds missing confirmation after %s even without close', async edge => {
+    vi.useFakeTimers();
+    try {
+      const { child, stdout, pending, spawn, stdin } = await fixture();
+      stdout.emit('data', '{"event":"res');
+      if (edge === 'end') stdout.emit('end');
+      else child.emit('exit', 0);
+      vi.advanceTimersByTime(600);
+      await expect(pending).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed' });
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(stdin.write).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('confirms cancellation on exit, then ignores stale data/close during a single continuation', async () => {
+    const { backend, pending, events, child, stdout, result, spawn, next, init } = await fixture();
+    await backend.cancel();
+    await backend.cancel();
+    expect(child.kill).toHaveBeenCalledOnce();
+    stdout.emit('end');
+    expect(events.filter(e => e.type === 'status')).toHaveLength(1);
+    child.emit('exit', null, 'SIGTERM');
+    await expect(pending).rejects.toMatchObject({ name: 'AgyTurnCancelledError' });
+    const resumed = backend.sendPrompt('/work', 'continue');
+    expect(spawn.mock.calls[1][1]).toContain('fixture');
+    next.stdout.emit('data', init);
+    await vi.waitFor(() => expect(next.stdin.write).toHaveBeenCalledOnce());
+    stdout.emit('data', result + '\n');
+    child.emit('close', null);
+    next.stdout.emit('data', result + '\n');
+    await resumed;
+    expect(next.stdin.write.mock.calls[0][0]).toContain('continue');
+    expect(events.filter(e => e.type === 'status').map(e => e.status)).toEqual(['running','stopped','running','idle']);
+  });
+
+  it('reports an unconfirmed stop when the child ignores SIGTERM and blocks replacement', async () => {
+    vi.useFakeTimers();
+    try {
+      const { backend, pending, spawn } = await fixture();
+      await backend.cancel();
+      vi.advanceTimersByTime(5100);
+      await expect(pending).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed', message: expect.stringContaining('未能确认') });
+      await expect(backend.sendPrompt('/work', 'continue')).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed' });
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+});

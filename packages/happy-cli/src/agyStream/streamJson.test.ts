@@ -200,7 +200,7 @@ describe('StreamJsonParser', () => {
     parser.feed('Some initial banner text from startup\n');
     parser.feed('{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"OK"}}\n');
 
-    expect(logs).toContain('non-json stdout: Some initial banner text from startup');
+    expect(logs[0]).toMatch(/^non-json stdout \(\d+ characters\)$/);
     expect(messages).toEqual([
       { type: 'model-output', textDelta: 'OK' },
     ]);

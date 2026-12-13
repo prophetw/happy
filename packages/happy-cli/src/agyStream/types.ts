@@ -30,8 +30,8 @@ export class AgyIncompleteTurnError extends AgyTurnError {
 }
 
 export class AgyTurnUnconfirmedError extends AgyTurnError {
-  constructor(cause?: unknown) {
-    super('AGY lost confirmation of the turn. The input was not retried.', 'agyTurnUnconfirmed');
+  constructor(cause?: unknown, message = 'AGY lost confirmation of the turn. The input was not retried.') {
+    super(message, 'agyTurnUnconfirmed');
     this.cause = cause;
   }
 }

@@ -96,7 +96,8 @@ export class AgyBackend implements AgentBackend {
   private model?: string;
   private models?: DiscoveredModel[];
   private conversationId: string | null = null;
-  private cancelledChild?: ChildProcess;
+  private requestCancellation?: () => void;
+  private cancellationUnconfirmed = false;
   private readonly recentToolErrors = new Set<string>();
 
   private child: ChildProcess | null = null;
@@ -161,7 +162,6 @@ export class AgyBackend implements AgentBackend {
         `(conversation ${this.conversationId ?? 'none'} is preserved on respawn)`,
     );
     const oldChild = this.child;
-    (oldChild as any)._killedForRestart = true;
     this.child = null;
     oldChild.kill('SIGTERM');
   }
@@ -230,6 +230,7 @@ export class AgyBackend implements AgentBackend {
       throw new Error('AgyBackend is disposed');
     }
 
+    if (this.isTurnRunning) throw new Error('AGY is already processing a turn.');
     const trimmedPrompt = prompt.trim();
     if (trimmedPrompt === '/skills') {
       const errText =
@@ -246,6 +247,7 @@ export class AgyBackend implements AgentBackend {
     try {
       await this.ensureChildRunning();
       const stdin = this.child?.stdin;
+      if (this.child?.killed) throw new AgyTurnCancelledError();
       if (!stdin?.writable) throw new Error('AGY exited before receiving the input.');
 
       let response = '';
@@ -382,6 +384,8 @@ export class AgyBackend implements AgentBackend {
   }
 
   private async ensureChildRunning(): Promise<void> {
+    if (this.cancellationUnconfirmed) throw new AgyTurnUnconfirmedError();
+    if (this.child && (this.child.exitCode != null || this.child.signalCode != null)) this.child = null;
     if (this.child && !this.child.killed) {
       if (this.pendingModelRestart) {
         this.pendingModelRestart = false;
@@ -472,14 +476,16 @@ export class AgyBackend implements AgentBackend {
         log: this.log,
       });
       this.liveParsers.set(child, parser);
-      child.once('exit', () => this.liveParsers.delete(child));
+      let finished = false;
+      let cancelling = false;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       let initialized = false;
       let startupBuffer = '';
       const originalId = this.requireOriginalConversation ? this.conversationId : undefined;
 
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => {
-        if (this.child !== child) return;
+      const receive = (chunk: string) => {
+        if (this.child !== child || cancelling || finished) return;
         if (!initialized) {
           // Check for initial init or result event
           startupBuffer += chunk;
@@ -525,69 +531,97 @@ export class AgyBackend implements AgentBackend {
           return;
         }
         parser.feed(chunk);
-      });
+      };
+      child.stdout?.on('data', receive);
 
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (chunk: string) => {
+        if (this.child !== child || finished) return;
         const text = chunk.trimEnd();
         if (text) {
-          this.log(`[agy stderr] ${text}`);
-          this.activeTurnStderr += chunk;
+          this.log(`[agy stderr] ${chunk.length} characters`);
+          this.activeTurnStderr = (this.activeTurnStderr + chunk).slice(-8192);
         }
       });
+
+      // Node 'exit' can precede the last data. 'close' can be held open
+      // indefinitely by descendants. Only the owning generation may settle.
+      const finish = (reason: 'eof' | 'close' | 'drained' | 'cancel-timeout' | 'error', cause?: Error) => {
+        if (finished) return;
+        clearTimeout(deadline);
+        this.liveParsers.delete(child);
+        if (this.child === child) {
+          if (!cancelling) {
+            if (!initialized && startupBuffer) receive('\n');
+            parser.flush();
+          }
+          this.child = null;
+          this.requestCancellation = undefined;
+          let failure: Error = cause ?? new Error(`AGY stream ended (${reason})`);
+          if (reason === 'cancel-timeout') {
+            this.cancellationUnconfirmed = true;
+            failure = new AgyTurnUnconfirmedError(undefined,
+              '已请求取消，未能确认 AGY 进程退出。外部命令可能仍在运行，请先核对状态。未重试。');
+          } else if (cancelling) {
+            failure = new AgyTurnCancelledError();
+            if (this.activeTurnReject) this.notice('已确认 AGY 主进程退出。外部命令的结果仍需核对。');
+          }
+          if (!initialized) reject(failure);
+          this.activeTurnReject?.(failure);
+        }
+        finished = true;
+        if (reason === 'eof' || reason === 'cancel-timeout' || reason === 'error') {
+          child.stdin?.end();
+          child.unref?.();
+        }
+        if (reason !== 'close') {
+          child.stdout?.destroy?.();
+          child.stderr?.destroy?.();
+          if (reason !== 'eof') child.stdin?.destroy?.();
+        }
+      };
 
       child.stdin?.on('error', error => {
-        if (this.child === child) this.activeTurnReject?.(error);
+        if (this.child === child && !cancelling) this.activeTurnReject?.(error);
       });
-      child.on('error', (err: Error) => {
-        if (!initialized) {
-          initialized = true;
-          reject(err);
-        }
-        // A late error from a replaced child (e.g. after a model-change restart)
-        // must not fail the turn running on the new process.
-        if (this.isTurnRunning && this.child === child) {
-          this.activeTurnReject?.(err);
-        }
+      child.on('error', error => {
+        if (!cancelling) finish('error', error);
       });
-
-      child.on('close', (code: number | null) => {
-        this.liveParsers.delete(child);
-        this.log(`Persistent agy process exited with code ${code ?? 'null'}`);
-        // The close of a killed process arrives asynchronously, possibly after a
-        // replacement was already spawned (model-change restart). Only clear the
-        // reference if it still points at THIS child — otherwise the next prompt
-        // would be written into the void via `this.child?.stdin?.write` on null.
-        if (this.child === child) {
-          this.child = null;
-        }
-        if ((child as any)._killedForRestart || this.isDisposed) {
+      child.stdout?.on('error', error => {
+        if (!cancelling) finish('error', error);
+      });
+      child.stderr?.on('error', () => this.log('AGY stderr stream error'));
+      child.stdout?.once('end', () => {
+        if (!cancelling) finish('eof');
+      });
+      child.once('exit', () => {
+        if (finished) return;
+        if (cancelling || this.child !== child) finish('drained');
+        else deadline = setTimeout(() => finish('drained'), 500);
+      });
+      child.once('close', () => finish('close'));
+      this.requestCancellation = () => {
+        if (this.child !== child || finished || cancelling) return;
+        cancelling = true;
+        if (this.activeTurnReject) this.notice('已请求取消，正在等待 AGY 主进程退出。');
+        clearTimeout(deadline);
+        if (child.exitCode != null || child.signalCode != null) {
+          finish('drained');
           return;
         }
-        if (!initialized) {
-          initialized = true;
-          reject(new Error(`agy process exited during startup with code ${code ?? 'null'}: ${this.activeTurnStderr}`));
-        }
-        // Reject the active turn when the process serving it died. After a
-        // model-change restart `this.child` already points at the replacement,
-        // so a late close from the old process must not reject the new turn.
-        // `this.child === null` covers cancel()/abort, which nulls the
-        // reference before this event arrives and still needs the rejection.
-        if (this.isTurnRunning && (this.child === child || this.child === null)) {
-          this.activeTurnReject?.(this.cancelledChild === child ? new AgyTurnCancelledError()
-            : new Error(`agy process exited unexpectedly during turn (code ${code})`));
-        }
-        if (this.cancelledChild === child) this.cancelledChild = undefined;
-      });
+        deadline = setTimeout(() => finish('cancel-timeout'), 5000);
+        deadline.unref?.();
+        child.kill('SIGTERM');
+      };
     });
   }
 
+  private notice(text: string): void {
+    this.emit({ type: 'event', name: 'agy-notice', payload: { text } });
+  }
+
   async cancel(_sessionId?: SessionId): Promise<void> {
-    if (this.child) {
-      if (this.activeTurnReject) this.cancelledChild = this.child;
-      this.child.kill('SIGTERM');
-      this.child = null;
-    }
+    this.requestCancellation?.();
   }
 
   onMessage(handler: AgentMessageHandler): void {

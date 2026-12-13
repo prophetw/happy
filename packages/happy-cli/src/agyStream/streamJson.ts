@@ -137,7 +137,7 @@ export class StreamJsonParser {
       parsed = JSON.parse(trimmed);
     } catch {
       // Non-JSON line from agy (e.g. debug log or banner before JSON begins)
-      this.options.log?.(`non-json stdout: ${trimmed}`);
+      this.options.log?.(`non-json stdout (${trimmed.length} characters)`);
       return;
     }
 

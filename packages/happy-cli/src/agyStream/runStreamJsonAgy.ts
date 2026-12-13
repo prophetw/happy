@@ -427,9 +427,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
   const onBackendMessage = (msg: AgentMessage) => {
     if (verbose) {
-      log(`Backend message: ${JSON.stringify(msg).slice(0, 200)}`);
+      log(`Backend message: ${msg.type}`);
     }
 
+    if (msg.type === 'event' && msg.name === 'agy-notice' && backend instanceof AgyBackend) {
+      sendEnvelopes(sessionManager.service((msg.payload as { text: string }).text));
+      return;
+    }
     if (msg.type === 'event' && msg.name === 'agy_context_usage') {
       const { used, size } = msg.payload as { used: number; size: number };
       hasAcpContextUsage = true;
