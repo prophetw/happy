@@ -103,12 +103,19 @@ vi.mock('./imageInput', () => ({
 }));
 
 import { PushNotificationClient } from '@/api/pushNotifications';
-import { runStreamJsonAgy } from './runStreamJsonAgy';
+import { runStreamJsonAgy, wslCommandGuidance } from './runStreamJsonAgy';
 import { AgyTurnCancelledError } from './types';
 import { AgyBackend, type SpawnFn } from './AgyBackend';
 import { fetchAgyUsage } from './usage';
 import { discoverAgyModels, resolveAgyModelSelection } from './discoverModels';
 import * as conversationSummary from './conversationSummary';
+
+it('limits terminal guidance to ordinary WSL prompts and preserves stdin-dependent commands', () => {
+  expect(wslCommandGuidance('hello', '6.6-microsoft-standard-WSL2')).toContain('</dev/null');
+  expect(wslCommandGuidance('hello', 'WSL')).toContain('Preserve input for pipes');
+  expect(wslCommandGuidance('hello', '6.6-generic')).toBe('hello');
+  expect(wslCommandGuidance(' /review this', 'WSL')).toBe(' /review this');
+});
 
 describe('AGY session push notifications', () => {
   let session: ReturnType<typeof mocks.makeSession>;

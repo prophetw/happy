@@ -94,6 +94,14 @@ export interface RunStreamJsonAgyOptions {
   forceEngine?: 'sdk' | 'cli' | 'acp';
 }
 
+export function wslCommandGuidance(prompt: string, release = os.release()): string {
+  if (!/microsoft|wsl/i.test(release) || !prompt.trim() || prompt.trimStart().startsWith('/')) return prompt;
+  return prompt + '\n\n<environment_hint>WSL command PTYs may leave Windows programs waiting for a cursor reply. '
+    + 'For noninteractive PowerShell commands that explicitly need no stdin, use powershell.exe -NoProfile -NonInteractive '
+    + '-Command \'...\' </dev/null and propagate $LASTEXITCODE for native commands. Preserve input for pipes, scripts '
+    + 'reading stdin and interactive tools. If a command stalls, verify its outcome before repeating side effects.</environment_hint>';
+}
+
 export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<void> {
   const verbose = opts.verbose === true;
   const sessionTag = randomUUID();
@@ -285,6 +293,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   let abortController = new AbortController();
   let thinking = false;
   let abortCount = 0;
+  let sentCommandGuidance = false;
   const tokenSpeed = new AgyTokenSpeedTracker();
 
   let displayedModel = initialModel;
@@ -788,6 +797,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       }
       if (specialCommand.type === 'clear') {
         log('Handling /clear command - resetting agy session');
+        sentCommandGuidance = false;
         cancelActiveTitleSync?.();
         cancelActiveTitleSync = null;
         await backend.reset();
@@ -937,7 +947,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         }
       }
 
-      log(`Incoming prompt: ${promptToSend.slice(0, 200)}`);
+      log(`Incoming prompt length: ${promptToSend.length}`);
       if (!metadata.summary) {
         const titleSource = batch.message.trim() || (batch.attachments?.[0]?.name ? `Image: ${batch.attachments[0].name}` : 'Image session');
         const title = extractSessionTitle(titleSource);
@@ -981,7 +991,11 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           if (acpBackend) {
             await acpBackend.sendTurn(promptToSend, batch.attachments ?? [], deliverInput);
           } else if (backend instanceof AgyBackend) {
-            await backend.sendPrompt(process.cwd(), promptToSend, deliverInput);
+            const input = sentCommandGuidance ? promptToSend : wslCommandGuidance(promptToSend);
+            await backend.sendPrompt(process.cwd(), input, () => {
+              deliverInput();
+              if (input !== promptToSend) sentCommandGuidance = true;
+            });
           } else if ('sendPrompt' in backend) {
             await backend.sendPrompt(process.cwd(), promptToSend);
           }

@@ -689,6 +689,17 @@ python3 -I -B deploy/automation/worker-release.py \
 
 #### 3.2 原请求目录安装、预检、启动、续办与回退命令
 
+在 WSL 的 AGY 命令终端中，PowerShell 启动可能等待光标位置应答。发布包装器中明确不读输入的
+内联命令可使用以下入口。示例只检查返回码，实际维护仍需先核对发行版、身份、脚本摘要和发布目标。
+
+```bash
+bash deploy/automation/wsl-powershell.sh --no-stdin \
+  '& wsl.exe -d Ubuntu-22.04 --user dev --exec /bin/true; exit $LASTEXITCODE'
+```
+
+需要交互、管道或 `-Command -` 时保留原调用和输入，不加 `--no-stdin`。不要重定向整个会话。
+调用长时间无回执时先查对应进程、阶段记录和下方的 `--status`，不要重发发布命令。
+
 以下命令由已授权的 WSL `root` 通道执行（示例以单个 `stage_id` 为例；两阶段时先完成 `stage-a` 再执行 `stage-b`）：
 
 ```bash
