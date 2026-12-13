@@ -310,6 +310,8 @@ interface StorageState {
     socketLastConnectedAt: number | null;
     socketLastDisconnectedAt: number | null;
     isDataReady: boolean;
+    sessionsReadError: boolean;
+    messageReadErrors: ReadonlySet<string>;
     nativeUpdateStatus: { available: boolean; updateUrl?: string } | null;
     applySessions: (sessions: (Omit<Session, 'presence'> & { presence?: "online" | number })[]) => void;
     applyMachines: (machines: Machine[], replace?: boolean) => void;
@@ -543,6 +545,8 @@ export const storage = create<StorageState>()((set, get) => {
         socketLastConnectedAt: null,
         socketLastDisconnectedAt: null,
         isDataReady: false,
+        sessionsReadError: false,
+        messageReadErrors: new Set<string>(),
         nativeUpdateStatus: null,
         unreadSessionIds: new Set<string>(),
         sessionAttention: {},
@@ -1523,6 +1527,8 @@ export const storage = create<StorageState>()((set, get) => {
             // Remove session from sessions
             const { [sessionId]: deletedSession, ...remainingSessions } = state.sessions;
             
+            const messageReadErrors = new Set(state.messageReadErrors);
+            messageReadErrors.delete(sessionId);
             // Remove session messages if they exist
             const { [sessionId]: deletedMessages, ...remainingSessionMessages } = state.sessionMessages;
             
@@ -1552,6 +1558,7 @@ export const storage = create<StorageState>()((set, get) => {
             return {
                 ...state,
                 sessions: remainingSessions,
+                messageReadErrors,
                 sessionMessages: remainingSessionMessages,
                 sessionFileCache: remainingFileCache,
                 sessionListViewData
@@ -2053,6 +2060,10 @@ export function useSessionProjectFiles(sessionId: string): ProjectFilesList | nu
 
 export function useSessionFileCache(sessionId: string, filePath: string) {
     return storage(useShallow((state) => state.sessionFileCache[sessionId]?.[filePath] ?? null));
+}
+
+export function useAppIsActive(): boolean {
+    return storage(state => state.appIsActive);
 }
 
 export function useIsDataReady(): boolean {

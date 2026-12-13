@@ -1436,10 +1436,12 @@ describe('reducer', () => {
             
             const result2 = reducer(state, toolMessages);
             expect(result2.messages).toHaveLength(1);
-            if (result2.messages[0].kind === 'tool-call') {
-                expect(result2.messages[0].tool.state).toBe('running'); // Result was ignored
-                expect(result2.messages[0].tool.result).toBeUndefined();
-            }
+            // A newer page can contain the result before the older call is loaded.
+            // The deferred event must settle that call without another delivery.
+            expect(result2.messages[0]).toMatchObject({
+                kind: 'tool-call', tool: { state: 'completed', result: 'Success' },
+            });
+            expect(state.pendingToolEvents.size).toBe(0);
             
             // Result arrives again (with different message ID since it's a new message)
             const resultMessages2: NormalizedMessage[] = [
@@ -1462,16 +1464,12 @@ describe('reducer', () => {
             
             const result3 = reducer(state, resultMessages2, null);
             
-            // Debug: Check if tool was properly registered
-            const toolId = 'tool-1';
-            const msgId = state.toolIdToMessageId.get(toolId);
-            const message = msgId ? state.messages.get(msgId) : null;
-            
-            expect(result3.messages).toHaveLength(1);
-            if (result3.messages[0].kind === 'tool-call') {
-                expect(result3.messages[0].tool.state).toBe('completed');
-                expect(result3.messages[0].tool.result).toBe('Success');
-            }
+            // Duplicate results cannot settle or announce the tool a second time.
+            expect(result3.messages).toHaveLength(0);
+            const msgId = state.toolIdToMessageId.get('tool-1')!;
+            expect(state.messages.get(msgId)?.tool).toMatchObject({
+                state: 'completed', result: 'Success', completedAt: 1000,
+            });
         });
 
         it('should handle interleaved messages from multiple sources correctly', () => {

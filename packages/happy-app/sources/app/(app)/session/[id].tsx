@@ -1,5 +1,6 @@
 import * as React from 'react';
-import { useRoute } from "@react-navigation/native";
+import { dotOpening } from '@/sync/testloopDotsNavigation';
+import { useFocusEffect, useRoute } from "@react-navigation/native";
 import { Platform } from 'react-native';
 import { useAuth } from '@/auth/AuthContext';
 import { returnSessionId } from '@/auth/webSessionLink';
@@ -18,6 +19,7 @@ export default React.memo(() => {
         dotTurnId?: string;
     };
     const auth = useAuth();
+    useFocusEffect(React.useCallback(() => dotOpening.focus(sessionId), [sessionId]));
     if (Platform.OS === 'web' && !auth.isAuthenticated) {
         return <NotAuthenticated returnSessionId={returnSessionId(sessionId)} />;
     }

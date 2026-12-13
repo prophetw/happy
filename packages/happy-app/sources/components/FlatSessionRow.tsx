@@ -1,5 +1,6 @@
 import React from 'react';
-import { Platform, Pressable, View } from 'react-native';
+import { dotOpening } from '@/sync/testloopDotsNavigation';
+import { ActivityIndicator, Platform, Pressable, View } from 'react-native';
 import { Swipeable } from 'react-native-gesture-handler';
 import { Ionicons } from '@expo/vector-icons';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
@@ -57,7 +58,8 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
     const { session, projectName, workspaceName } = row;
     const styles = stylesheet;
     const { theme } = useUnistyles();
-    const sessionPressHandlers = useSessionPressHandlers(session.id);
+    const sessionPressHandlers = useSessionPressHandlers(session.id, !!session.testloopDotsKind);
+    const opening = React.useSyncExternalStore(dotOpening.subscribe, () => dotOpening.target() === session.id, () => false);
     const swipeableRef = React.useRef<Swipeable | null>(null);
     const swipeEnabled = Platform.OS !== 'web';
     const [actionsAnchor, setActionsAnchor] = React.useState<SessionActionsAnchor | null>(null);
@@ -134,7 +136,8 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
 
     const content = (
         <Pressable
-            style={[styles.row, selected && styles.rowSelected]}
+            style={({ pressed }) => [styles.row, selected && styles.rowSelected, (pressed || opening) && { opacity: 0.6 }]}
+            accessibilityState={{ busy: opening }}
             accessibilityRole={session.testloopDotsKind ? 'button' : undefined}
             accessibilityLabel={session.testloopDotsKind ? session.name : undefined}
             {...sessionPressHandlers}
@@ -177,6 +180,7 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
                             </Text>
                         )}
                     </View>
+                    {opening && <ActivityIndicator size="small" accessibilityLabel="正在打开" />}
                     <SessionShortcutHintBadge sessionId={session.id} style={styles.shortcutBadge} />
                     {showStatusBadge ? <SessionStatusBadge state={session.state} hasUnread={showUnreadDot} kind={session.attentionKind} /> : <View
                         style={styles.topRightStatus}

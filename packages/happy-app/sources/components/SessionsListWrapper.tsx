@@ -5,7 +5,8 @@ import { SessionsList } from './SessionsList';
 import { EmptyMainScreen } from './EmptyMainScreen';
 import { ProjectHomeList } from './ProjectHomeList';
 import { useHasArchivedSessions, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
-import { useAllMachines, useSetting, useSettingMutable } from '@/sync/storage';
+import { SessionReadError } from './SessionReadError';
+import { storage, useAllMachines, useSetting, useSettingMutable } from '@/sync/storage';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { LinkComputerChecklist } from './onboarding/LinkComputer';
 import { resolveHomeEmptyState } from './onboarding/firstRunOnboarding';
@@ -63,6 +64,10 @@ export const SessionsListWrapper = React.memo(({
     const groupByProject = useSetting('sessionListGrouping') === 'project';
     const styles = stylesheet;
 
+    const readError = storage(state => state.sessionsReadError);
+    if (readError && !sessionListViewData?.length) {
+        return <View style={styles.loadingContainer}><SessionReadError /></View>;
+    }
     if (sessionListViewData === null) {
         return (
             <View style={styles.container}>

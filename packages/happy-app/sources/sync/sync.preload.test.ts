@@ -30,7 +30,7 @@ vi.mock('@/sync/webTabTitle', () => ({ notifyUnreadMessage: vi.fn() }));
 vi.mock('@/sync/encryption/encryption', () => ({ Encryption: class {} }));
 vi.mock('@/sync/encryption/artifactEncryption', () => ({ ArtifactEncryption: class {} }));
 vi.mock('@/sync/encryption/encryptionCache', () => ({ EncryptionCache: class {} }));
-vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({
+vi.mock('@/sync/storage', () => ({ storage: { setState: (patch: object) => Object.assign(mocks.state, patch), getState: () => ({
     ...mocks.state,
     getActiveSessions: () => [],
     applySessions: (sessions: any[]) => {
@@ -552,5 +552,85 @@ describe('chat preload sync integration', () => {
         engine.onSessionDataUpdated('a');
         expect(mocks.gitInvalidate).toHaveBeenCalledOnce();
         await engine.getMessagesSync('a').awaitQueue();
+    });
+});
+
+describe('history recovery and live batches', () => {
+    it('releases a handed-off hung preload, ignores its late result and falls back once', async () => {
+        vi.useFakeTimers();
+        let late!: (value: unknown) => void;
+        mocks.request.mockImplementationOnce(() => new Promise(resolve => { late = resolve; }));
+        engine.preloadSession('a');
+        await vi.advanceTimersByTimeAsync(1);
+        const read = engine.getMessagesSync('a').invalidateAndAwait();
+        engine.preloadSession('b');
+        await vi.advanceTimersByTimeAsync(3500);
+        await read;
+        expect(mocks.request.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(mocks.request.mock.calls.filter(([path]) => path.includes('/a/'))).toHaveLength(2);
+        late(response([{ ...message(), seq: 200 }]));
+        await vi.runAllTimersAsync();
+        expect(engine.sessionLastSeq.get('a')).toBe(100);
+        expect(mocks.applyMessages.mock.calls.filter(([id]) => id === 'a')).toHaveLength(1);
+    });
+
+    it('bounds unresponsive bodies, releases all waiters and retries on a new visit', async () => {
+        vi.useFakeTimers();
+        mocks.request.mockResolvedValue({ ok: true, json: () => new Promise(() => {}) });
+        const read = engine.getMessagesSync('a').invalidateAndAwait();
+        // A Dot and its embedded workspace can claim the same page in one commit.
+        engine.onSessionVisible('a');
+        engine.onSessionVisible('a');
+        const waiter = engine.getMessagesSync('a').awaitQueue();
+        await vi.advanceTimersByTimeAsync(17000);
+        await Promise.all([read, waiter]);
+        expect(mocks.request).toHaveBeenCalledTimes(2);
+        expect(mocks.request.mock.calls.every(([, init]) => init.signal.aborted)).toBe(true);
+        expect(mocks.state.messageReadErrors.has('a')).toBe(true);
+        expect(engine.sessionLastSeq.has('a')).toBe(false);
+        mocks.request.mockResolvedValue(response([]));
+        engine.onSessionVisible('a');
+        await engine.getMessagesSync('a').awaitQueue();
+        expect(mocks.state.messageReadErrors.has('a')).toBe(false);
+        expect(engine.sessionLastSeq.get('a')).toBe(0);
+        expect(mocks.state.sessionMessages.a.isLoaded).toBe(true);
+    });
+
+    it('does not skip or partially apply a page on transient decryption failure', async () => {
+        vi.useFakeTimers();
+        engine.sessionLastSeq.set('a', 98);
+        mocks.request.mockResolvedValue(response([{ ...message(), seq: 99 }, message()]));
+        encryption.decryptMessages.mockResolvedValueOnce([message(), null]);
+        const read = engine.getMessagesSync('a').invalidateAndAwait();
+        await vi.advanceTimersByTimeAsync(300);
+        expect(engine.sessionLastSeq.get('a')).toBe(98);
+        expect(mocks.applyMessages).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(100);
+        await read;
+        expect(mocks.request.mock.calls.map(([path]) => path)).toEqual(Array(2).fill('/v3/sessions/a/messages?after_seq=98&limit=100'));
+        expect(engine.sessionLastSeq.get('a')).toBe(100);
+        expect(mocks.applyMessages).toHaveBeenCalledOnce();
+    });
+
+    it('orders and deduplicates the live tail per session and reads only the gap', async () => {
+        vi.useFakeTimers();
+        for (const id of ['a', 'b']) engine.sessionLastSeq.set(id, 0);
+        const msg = (id: string) => ({ ...message().content, id });
+        for (let i = 100; i > 0; i--) engine.queueStreamMessage('a', i, msg('a' + i));
+        engine.queueStreamMessage('a', 90, msg('a90'));
+        engine.queueStreamMessage('b', 1, msg('b1'));
+        await vi.runAllTimersAsync();
+        expect(mocks.request).not.toHaveBeenCalled();
+        const ids = (id: string) => mocks.applyMessages.mock.calls.filter(([sid]) => sid === id)
+            .flatMap(([, msgs]) => msgs.map((m: any) => m.id));
+        expect(ids('a')).toEqual(Array.from({ length: 100 }, (_, i) => 'a' + (i + 1)));
+        expect(ids('b')).toEqual(['b1']);
+        expect(engine.sessionLastSeq.get('a')).toBe(100);
+        mocks.request.mockResolvedValue(response([{ ...message(), seq: 101 }, { ...message(), seq: 102 }]));
+        engine.queueStreamMessage('a', 102, msg('a102'));
+        await vi.runAllTimersAsync();
+        expect(mocks.request).toHaveBeenCalledOnce();
+        expect(mocks.request.mock.calls[0][0]).toContain('after_seq=100');
+        expect(engine.sessionLastSeq.get('a')).toBe(102);
     });
 });

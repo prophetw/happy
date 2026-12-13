@@ -1,3 +1,4 @@
+import { readWithDeadline } from './sessionRead';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
@@ -27,7 +28,7 @@ function transport(state: ReturnType<typeof createReducer>, sleeping = false) {
     const parsed = source('./sync.ts');
     const klass = parsed.statements.find((node): node is ts.ClassDeclaration =>
         ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
-    const names = ['flushOutbox', 'fetchForwardSince', 'applyFetchedMessages'];
+    const names = ['historyReads', 'readHistoryPage', 'flushOutbox', 'fetchForwardSince', 'applyFetchedMessages'];
     const methods = klass.members
         .filter((member) => member.name && names.includes(member.name.getText(parsed)))
         .map((member) => member.getText(parsed)).join('\n');
@@ -67,14 +68,14 @@ function transport(state: ReturnType<typeof createReducer>, sleeping = false) {
         },
     };
     const storage = { getState: () => ({
-        sessions: sleeping ? { session: { metadata: { machineId: 'machine', flavor: 'codex', lifecycleState: 'sleeping' } } } : {},
+        sessions: sleeping ? { session: { metadata: { machineId: 'machine', flavor: 'codex', lifecycleState: 'sleeping' } } } : { session: {} },
         applyUserMessageServerIds: (_sid: string, pairs: { serverId: string; localId: string }[]) => registerUserMessageServerIds(state, pairs),
     }) };
     const javascript = ts.transpile(`${batchHelpers}\nclass Sync { ${methods} }; return Sync;`, {
         target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
     });
     const dependencies = {
-        apiSocket, storage, normalizeRawMessage, isSleepingSession, log: { log() {} }, getServerUrl: () => 'https://test.invalid',
+        apiSocket, storage, readWithDeadline, normalizeRawMessage, isSleepingSession, log: { log() {} }, getServerUrl: () => 'https://test.invalid',
         SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT,
         require: (path: string) => {
             if (path === './relayMigrations') return { waitForRelaySessionMigration: async () => {} };
@@ -134,7 +135,9 @@ describe('receipt transport races', () => {
         expect(sync.invalidations).toBe(1);
         expect(state.messageIds.get('server-2')).toBe(state.localIds.get('local-2'));
 
-        await sync.fetchForwardSince('session', { decryptMessages: async (messages: unknown[]) => messages }, 10);
+        const key = { decryptMessages: async (messages: unknown[]) => messages };
+        sync.encryption = { getSessionEncryption: () => key };
+        await sync.fetchForwardSince('session', key, 10);
         expect(requests.at(-1)).toContain('after_seq=10');
         expect(sync.sessionLastSeq.get('session')).toBe(12);
         expect(state.messages.get(state.localIds.get('local-1')!)).toMatchObject({ pending: false, sortAt: 3000 });

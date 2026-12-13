@@ -79,7 +79,7 @@ beforeEach(async () => {
     mocks.waitForMigration.mockReset().mockResolvedValue(undefined);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     mocks.state = {
-        sessions: {}, sessionMessages: {}, settings: settingsDefaults,
+        sessions: {}, sessionMessages: {}, settings: settingsDefaults, applyReady: vi.fn(),
         getActiveSessions: () => [],
         applySessions: (sessions: any[]) => { for (const session of sessions) mocks.state.sessions[session.id] = session; },
         markSessionMessageSent: vi.fn(),

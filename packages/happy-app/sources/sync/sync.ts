@@ -76,6 +76,7 @@ import { isRigMetadataV1, rigCanUseAttachments, usesControlledSessionUi } from '
 import { fetchProjects as fetchProjectRecords } from './apiProjects';
 import { decryptProjectRecord, loadProjectAvatar, type DecryptedProjectRecord } from './projects';
 import type { Project, ProjectAvatar } from './projectTypes';
+import { readWithDeadline, retrySessionRead } from './sessionRead';
 import { SessionMessagePreloader } from './sessionMessagePreloader';
 import { messagePlanMode } from './messagePlanMode';
 import { loadSessionAvatar } from './sessionAvatars';
@@ -169,10 +170,14 @@ class Sync {
             // Clear any cached git status
             gitStatusSync.clearForSession(sessionId);
             this.messagePreloader.cancel(sessionId);
+            this.historyReads.get(sessionId)?.abort();
             this.historyPrefetchSessions.delete(sessionId);
             this.olderMessagesPrefetchAttempts.delete(sessionId);
             this.preloadedPlanModes.delete(sessionId);
+            this.messagesSync.get(sessionId)?.stop();
             this.messagesSync.delete(sessionId);
+            this.streamActivity.delete(sessionId);
+            this.streamMessages.delete(sessionId);
             this.sendSync.delete(sessionId);
             this.sendAbortControllers.get(sessionId)?.abort();
             for (const message of this.pendingOutbox.get(sessionId) ?? []) message.settleRelay?.(false);
@@ -199,6 +204,7 @@ class Sync {
     private attentionUnsubscribe?: () => void;
     private attentionScope = '';
     private projectsSync: InvalidateSync;
+    private historyReads = new Map<string, AbortController>();
     private messagesSync = new Map<string, InvalidateSync>();
     private messagePreloader = new SessionMessagePreloader((sessionId, signal) => this.preloadLatestPage(sessionId, signal));
     private historyPrefetchSessions = new Set<string>();
@@ -260,7 +266,17 @@ class Sync {
     private lastRecalculationTime = 0;
 
     constructor() {
-        this.sessionsSync = new InvalidateSync(this.fetchSessions);
+        // Only a successful directory read can establish an empty account.
+        // Machine discovery runs independently and must not delay the list.
+        this.sessionsSync = new InvalidateSync(async () => {
+            const scope = this.credentials;
+            const current = () => !!scope && this.credentials === scope;
+            if (storage.getState().sessionsReadError) storage.setState({ sessionsReadError: false });
+            const ok = await retrySessionRead(this.fetchSessions, current);
+            if (!current()) return;
+            if (!ok) storage.setState({ sessionsReadError: true });
+            else if (!storage.getState().isDataReady) storage.getState().applyReady();
+        });
         this.attentionSync = new InvalidateSync(this.fetchSessionAttention);
         this.attentionReadSync = new InvalidateSync(this.flushAttentionReads);
         this.mobileAttentionSync = new InvalidateSync(this.fetchMobileSessionAttention);
@@ -284,6 +300,8 @@ class Sync {
         // Listen for app state changes to refresh purchases
         AppState.addEventListener('change', (nextAppState) => {
             this.appState = nextAppState;
+            this.flushStreamActivity();
+            this.flushStreamMessages();
             storage.setState({ appIsActive: getCurrentAppState() === 'active' });
             if (nextAppState === 'active') {
                 this.attentionSync.invalidate();
@@ -327,11 +345,11 @@ class Sync {
                 // viewing session's messages — without this the visible chat stays
                 // stale until the user leaves and re-enters it (it only re-fetches on a
                 // fresh SessionView mount). getMessagesSync does a bounded forward sync;
-                // if the socket hasn't reconnected yet, InvalidateSync's backoff retries
-                // until it has.
+                // reconnect can request another pass if the network is still down.
                 const resumeViewingSessionId = storage.getState().currentViewingSessionId;
                 if (resumeViewingSessionId) {
-                    this.onSessionVisible(resumeViewingSessionId);
+                    this.historyReads.get(resumeViewingSessionId)?.abort();
+                    this.onSessionVisible(resumeViewingSessionId, true);
                 }
             } else {
                 log.log(`📱 App state changed to: ${nextAppState}`);
@@ -345,8 +363,15 @@ class Sync {
         // the user is actually looking at this client.
         if (Platform.OS === 'web' && typeof document !== 'undefined') {
             const broadcast = () => {
-                storage.setState({ appIsActive: getCurrentAppState() === 'active' });
+                const state = storage.getState();
+                const active = getCurrentAppState() === 'active';
+                storage.setState({ appIsActive: active });
                 apiSocket.sendAppState(getCurrentAppState());
+                // A window can regain focus without AppState changing.
+                if (active && !state.appIsActive) {
+                    if (state.sessionsReadError) this.sessionsSync.invalidate();
+                    if (state.currentViewingSessionId) this.getMessagesSync(state.currentViewingSessionId).invalidate();
+                }
             };
             document.addEventListener('visibilitychange', broadcast);
             window.addEventListener('focus', broadcast);
@@ -507,28 +532,20 @@ class Sync {
         this.artifactsSync.invalidate();
         this.feedSync.invalidate();
         log.log('🔄 #init: All syncs invalidated, including artifacts');
-
-        // Mark UI ready as soon as sessions load. Machines sync may hang
-        // when encryption keys are unavailable (e.g. V1 auth fallback) —
-        // let it resolve in the background instead of blocking the UI.
-        this.sessionsSync.awaitQueue().then(() => {
-            storage.getState().applyReady();
-        }).catch((error) => {
-            console.error('Failed to load sessions:', error);
-            // Still mark ready so the UI doesn't stay on a blank screen forever
-            storage.getState().applyReady();
-        });
     }
 
 
-    onSessionVisible = (sessionId: string) => {
+    onSessionVisible = (sessionId: string, recovering = false) => {
         releaseSpawnedSession(sessionId);
         this.historyPrefetchSessions.add(sessionId);
-        this.refreshSessionData(sessionId);
+        const messages = this.getMessagesSync(sessionId);
+        if (recovering) messages.invalidate();
+        else messages.invalidateIfIdle();
+        gitStatusSync.getSync(sessionId).invalidate();
         // Also cover focus arriving while the speculative first page is still
         // being decrypted. Revalidate first so a newer ExitPlanMode can cancel
         // the deferred transition before activation consumes it once.
-        void this.getMessagesSync(sessionId).awaitQueue().then(() => this.activatePreloadedPlanMode(sessionId));
+        void messages.awaitQueue().then(() => this.activatePreloadedPlanMode(sessionId));
 
         this.notifyVoiceSessionFocus(sessionId);
     }
@@ -540,15 +557,8 @@ class Sync {
         }
     }
 
-    private refreshSessionData = (sessionId: string) => {
-        this.getMessagesSync(sessionId).invalidate();
-
-        // Also invalidate git status sync for this session
-        gitStatusSync.getSync(sessionId).invalidate();
-    }
-
-    private onSessionDataUpdated = (sessionId: string) => {
-        this.getMessagesSync(sessionId).invalidate();
+    private onSessionDataUpdated = (sessionId: string, needsHistory = true) => {
+        if (needsHistory) this.getMessagesSync(sessionId).invalidate();
         // Background messages must not start Git polling for every open machine.
         if (storage.getState().currentViewingSessionId === sessionId) {
             gitStatusSync.getSync(sessionId).invalidate();
@@ -557,6 +567,72 @@ class Sync {
         // Unlike a user visit, these must not opt a session into full history.
         this.notifyVoiceSessionFocus(sessionId);
     }
+
+    // Only coalesce the list projection. Keep lifecycle transitions synchronous
+    // for unread detection and merge timestamps into the *current* session.
+    private streamActivity = new Map<string, { updatedAt: number; seq: number }>();
+    private activityTimer?: ReturnType<typeof setTimeout>;
+    private flushStreamActivity = () => {
+        clearTimeout(this.activityTimer);
+        this.activityTimer = undefined;
+        const sessions = storage.getState().sessions;
+        const updates: Session[] = [];
+        for (const [id, patch] of this.streamActivity) {
+            const session = sessions[id];
+            if (session && (patch.updatedAt > session.updatedAt || patch.seq > session.seq)) {
+                updates.push({ ...session, updatedAt: Math.max(session.updatedAt, patch.updatedAt),
+                    seq: Math.max(session.seq, patch.seq) });
+            }
+        }
+        this.streamActivity.clear();
+        if (updates.length) this.applySessions(updates);
+    };
+
+    // Preserve every sequence number, including receipts. A single reducer
+    // commit per batch also prevents a forward read racing the live cursor.
+    private streamMessages = new Map<string, Map<number, NormalizedMessage>>();
+    private streamTimer?: ReturnType<typeof setTimeout>;
+    private queueStreamMessage(id: string, seq: number, message: NormalizedMessage) {
+        let queue = this.streamMessages.get(id);
+        if (!queue) this.streamMessages.set(id, queue = new Map());
+        queue.set(seq, message);
+        this.streamTimer ??= setTimeout(this.flushStreamMessages, 40);
+    }
+
+    private flushStreamMessages = () => {
+        clearTimeout(this.streamTimer);
+        this.streamTimer = undefined;
+        for (const [id, queue] of this.streamMessages) {
+            const lock = this.getSessionMessageLock(id);
+            void lock.inLock(async () => {
+                if (this.sessionMessageLocks.get(id) !== lock || !storage.getState().sessions[id]) return;
+                const from = this.sessionLastSeq.get(id);
+                let cursor = from;
+                const batch: NormalizedMessage[] = [];
+                for (const [seq, message] of [...queue].sort(([a], [b]) => a - b)) {
+                    if (cursor !== undefined && seq <= cursor) continue;
+                    if (cursor === undefined || seq !== cursor + 1) {
+                        this.onSessionDataUpdated(id);
+                        break; // The authoritative forward read includes the tail.
+                    }
+                    batch.push(message);
+                    cursor = seq;
+                }
+                if (from === undefined) return;
+                for (let i = 0; i < batch.length; i += 32) {
+                    if (i) await new Promise(resolve => setTimeout(resolve, 0));
+                    if (this.sessionMessageLocks.get(id) !== lock) return;
+                    const slice = batch.slice(i, i + 32);
+                    this.applyMessages(id, slice);
+                    this.sessionLastSeq.set(id, from + i + slice.length);
+                }
+                if (batch.length) this.onSessionDataUpdated(id, false);
+            }).catch(() => {
+                if (this.sessionMessageLocks.get(id) === lock) this.getMessagesSync(id).invalidate();
+            });
+        }
+        this.streamMessages.clear();
+    };
 
     preloadSession = (sessionId: string) => {
         this.messagePreloader.preload(sessionId);
@@ -592,10 +668,25 @@ class Sync {
     private getMessagesSync(sessionId: string): InvalidateSync {
         let sync = this.messagesSync.get(sessionId);
         if (!sync) {
-            sync = new InvalidateSync(() => this.fetchMessages(sessionId));
+            sync = new InvalidateSync(async () => {
+                const current = () => this.messagesSync.get(sessionId) === sync && !!storage.getState().sessions[sessionId];
+                if (!current()) return;
+                this.setReadError(sessionId, false);
+                const ok = await retrySessionRead(() => this.fetchMessages(sessionId), current);
+                if (current()) this.setReadError(sessionId, !ok);
+            });
             this.messagesSync.set(sessionId, sync);
         }
         return sync;
+    }
+
+    private setReadError(sessionId: string, failed: boolean) {
+        const errors = storage.getState().messageReadErrors;
+        if (!!errors?.has(sessionId) === failed) return;
+        const next = new Set(errors);
+        if (failed) next.add(sessionId);
+        else next.delete(sessionId);
+        storage.setState({ messageReadErrors: next });
     }
 
     private getSendSync(sessionId: string): InvalidateSync {
@@ -1488,10 +1579,13 @@ class Sync {
         if (loadDirectory) {
             sessions = await loadDirectory(API_ENDPOINT, headers, signal, isCurrent);
         } else {
-            const response = await fetch(`${API_ENDPOINT}/v1/sessions`, { signal, headers });
-            if (!response.ok) throw new Error(`Failed to fetch sessions: ${response.status}`);
-            const data = await response.json();
-            sessions = data.sessions as SessionHydrationRecord[];
+            sessions = await readWithDeadline(async requestSignal => {
+                const response = await fetch(`${API_ENDPOINT}/v1/sessions`, { signal: requestSignal, headers });
+                if (!response.ok) throw new Error(`Failed to fetch sessions: ${response.status}`);
+                const data = await response.json();
+                if (!Array.isArray(data.sessions)) throw new Error('Invalid sessions response');
+                return data.sessions as SessionHydrationRecord[];
+            }, signal);
         }
         if (!scopeCurrent()) return;
         // Reuse the existing list endpoint, but a send only needs its target.
@@ -1574,8 +1668,20 @@ class Sync {
         // - Gated on `active`: a dead session can never send the clearing
         //   ephemeral, so a preserved `true` would otherwise be immortal.
         const current = storage.getState().sessions;
-        this.applySessions(decryptedSessions.map(s => ({
+        if (sessionsToHydrate.length && !decryptedSessions.length && !loadDirectory) {
+            throw new Error('Session directory decryption failed');
+        }
+        this.applySessions(decryptedSessions.filter(s => !avatarsBeforeFetch[s.id] || current[s.id]).map(s => ({
             ...s,
+            ...(current[s.id]?.updatedAt > s.updatedAt ? {
+                updatedAt: current[s.id].updatedAt, seq: current[s.id].seq,
+            } : {}),
+            ...(current[s.id]?.activeAt > s.activeAt ? {
+                activeAt: current[s.id].activeAt, active: current[s.id].active,
+            } : {}),
+            ...(current[s.id]?.agentStateVersion > s.agentStateVersion ? {
+                agentState: current[s.id].agentState, agentStateVersion: current[s.id].agentStateVersion,
+            } : {}),
             // A live replacement or removal received during this fetch wins over its snapshot.
             ...((current[s.id]?.avatarRevision !== undefined && s.avatarRevision !== undefined
                 ? current[s.id].avatarRevision! > s.avatarRevision
@@ -2660,20 +2766,36 @@ class Sync {
         }
     }
 
+    // All pages for a session run inside its message lock, including a
+    // speculative request after take(). Cancellation therefore frees that lock
+    // even if fetch never settles and the speculative owner is already gone.
+    private readHistoryPage = async (sessionId: string, cursor: string, parent?: AbortSignal) => {
+        const controller = new AbortController();
+        this.historyReads.set(sessionId, controller);
+        const cancel = () => controller.abort();
+        if (parent?.aborted) cancel();
+        parent?.addEventListener('abort', cancel);
+        try {
+            return await readWithDeadline(async signal => {
+                const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?${cursor}&limit=100`, { signal });
+                if (!response.ok) throw new Error(`History unavailable: ${response.status}`);
+                const page = await response.json() as V3GetSessionMessagesResponse;
+                if (!Array.isArray(page.messages)) throw new Error('Invalid history page');
+                return page;
+            }, controller.signal, parent ? 3500 : 8000);
+        } finally {
+            parent?.removeEventListener('abort', cancel);
+            if (this.historyReads.get(sessionId) === controller) this.historyReads.delete(sessionId);
+        }
+    }
+
     private fetchInitialLatestPage = async (
         sessionId: string,
         encryption: ReturnType<Encryption['getSessionEncryption']> & {},
         preloadSignal?: AbortSignal,
     ) => {
-        const response = await apiSocket.request(
-            `/v3/sessions/${sessionId}/messages?before_seq=${SEQ_BACKWARD_INITIAL_SENTINEL}&limit=100`,
-            { signal: preloadSignal },
-        );
-        if (!response.ok) {
-            throw new Error(`Failed to fetch initial page for ${sessionId}: ${response.status}`);
-        }
-        const data = await response.json() as V3GetSessionMessagesResponse;
-        const messages = Array.isArray(data.messages) ? data.messages : [];
+        const data = await this.readHistoryPage(sessionId, `before_seq=${SEQ_BACKWARD_INITIAL_SENTINEL}`, preloadSignal);
+        const messages = data.messages;
 
         await this.applyFetchedMessages(sessionId, encryption, messages, preloadSignal);
 
@@ -2703,12 +2825,8 @@ class Sync {
     ) => {
         let afterSeq = fromSeq;
         while (true) {
-            const response = await apiSocket.request(`/v3/sessions/${sessionId}/messages?after_seq=${afterSeq}&limit=100`);
-            if (!response.ok) {
-                throw new Error(`Failed to forward-sync ${sessionId}: ${response.status}`);
-            }
-            const data = await response.json() as V3GetSessionMessagesResponse;
-            const messages = Array.isArray(data.messages) ? data.messages : [];
+            const data = await this.readHistoryPage(sessionId, `after_seq=${afterSeq}`);
+            const messages = data.messages;
 
             await this.applyFetchedMessages(sessionId, encryption, messages);
 
@@ -2720,8 +2838,7 @@ class Sync {
 
             if (!data.hasMore) break;
             if (maxSeq === afterSeq) {
-                log.log(`💬 fetchForwardSince: pagination stalled for ${sessionId}, stopping to avoid infinite loop`);
-                break;
+                throw new Error('Forward history cursor did not advance');
             }
             afterSeq = maxSeq;
         }
@@ -2733,24 +2850,33 @@ class Sync {
         messages: ApiMessage[],
         preloadSignal?: AbortSignal,
     ) => {
-        const assertPreloadActive = () => {
-            if (preloadSignal && (preloadSignal.aborted || !storage.getState().sessions[sessionId]
-                || this.encryption.getSessionEncryption(sessionId) !== encryption)) {
-                throw new Error('Session preload cancelled');
+        const assertCurrent = () => {
+            if (preloadSignal?.aborted || !storage.getState().sessions[sessionId]
+                || this.encryption.getSessionEncryption(sessionId) !== encryption) {
+                throw new Error('Session history cancelled');
             }
         };
-        assertPreloadActive();
+        assertCurrent();
         if (messages.length === 0) return;
         const orderedMessages = [...messages].sort((a, b) => a.seq - b.seq);
-        const decryptedMessages = await encryption.decryptMessages(orderedMessages);
-        assertPreloadActive();
         const normalizedMessages: NormalizedMessage[] = [];
-        for (let i = 0; i < decryptedMessages.length; i++) {
-            const decrypted = decryptedMessages[i];
-            if (!decrypted) continue;
-            const normalized = normalizeRawMessage(decrypted.id, decrypted.localId, decrypted.createdAt, decrypted.content);
-            if (normalized) {
-                normalizedMessages.push(normalized);
+        let sliceStarted = Date.now();
+        for (let i = 0; i < orderedMessages.length; i += 24) {
+            if (i && Date.now() - sliceStarted >= 6) {
+                await new Promise(resolve => setTimeout(resolve, 0));
+                sliceStarted = Date.now();
+            }
+            assertCurrent();
+            const chunk = orderedMessages.slice(i, i + 24);
+            const decrypted = await readWithDeadline(() => encryption.decryptMessages(chunk), preloadSignal, preloadSignal ? 3500 : 8000);
+            assertCurrent();
+            for (let j = 0; j < chunk.length; j++) {
+                const row = decrypted[j];
+                // Do not advance either cursor past a failed encrypted row.
+                // Successfully decrypted protocol-only records may render nothing.
+                if (!row || row.content == null) throw new Error('History decryption failed');
+                const normalized = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content);
+                if (normalized) normalizedMessages.push(normalized);
             }
         }
         if (normalizedMessages.length > 0) {
@@ -2798,14 +2924,8 @@ class Sync {
                 if (beforeSeq === undefined || beforeSeq <= 1) {
                     return false;
                 }
-                const response = await apiSocket.request(
-                    `/v3/sessions/${sessionId}/messages?before_seq=${beforeSeq}&limit=100`
-                );
-                if (!response.ok) {
-                    throw new Error(`Failed to load older messages for ${sessionId}: ${response.status}`);
-                }
-                const data = await response.json() as V3GetSessionMessagesResponse;
-                const messages = Array.isArray(data.messages) ? data.messages : [];
+                const data = await this.readHistoryPage(sessionId, `before_seq=${beforeSeq}`);
+                const messages = data.messages;
 
                 await this.applyFetchedMessages(sessionId, encryption, messages);
 
@@ -2867,7 +2987,14 @@ class Sync {
         apiSocket.onMessage('update', this.handleUpdate.bind(this));
         apiSocket.onMessage('ephemeral', this.handleEphemeralUpdate.bind(this));
 
-        // Subscribe to connection state changes
+        // The first socket handshake also emits onReconnected. Do not abort a
+        // healthy cold-start GET, or a fresh GET started after a network switch.
+        let interrupted: AbortController | undefined;
+        apiSocket.onStatusChange(status => {
+            if (status !== 'disconnected') return;
+            const id = storage.getState().currentViewingSessionId;
+            interrupted = id ? this.historyReads.get(id) : undefined;
+        });
         apiSocket.onReconnected(() => {
             this.attentionSync.invalidate();
             this.attentionReadSync.invalidate();
@@ -2898,8 +3025,10 @@ class Sync {
             // never fired on reconnect.)
             const reconnectViewingSessionId = storage.getState().currentViewingSessionId;
             if (reconnectViewingSessionId) {
-                this.onSessionVisible(reconnectViewingSessionId);
+                if (interrupted && this.historyReads.get(reconnectViewingSessionId) === interrupted) interrupted.abort();
+                this.onSessionVisible(reconnectViewingSessionId, true);
             }
+            interrupted = undefined;
             for (const sync of this.sendSync.values()) {
                 sync.invalidate();
             }
@@ -2930,7 +3059,7 @@ class Sync {
                 encryption = this.encryption.getSessionEncryption(updateData.body.sid);
                 if (!encryption) {
                     console.error(`Session ${updateData.body.sid} not found after sync`);
-                    this.fetchSessions();
+                    this.sessionsSync.invalidate();
                     return;
                 }
             }
@@ -2938,8 +3067,9 @@ class Sync {
             // Decrypt message
             let lastMessage: NormalizedMessage | null = null;
             if (updateData.body.message) {
-                const decrypted = await encryption.decryptMessage(updateData.body.message);
-                if (decrypted) {
+                const decrypted = await encryption.decryptMessage(updateData.body.message).catch(() => null);
+                if (this.encryption.getSessionEncryption(updateData.body.sid) !== encryption) return;
+                if (decrypted?.content != null) {
                     lastMessage = normalizeRawMessage(decrypted.id, decrypted.localId, decrypted.createdAt, decrypted.content);
 
                     // Check for task lifecycle events to update thinking state
@@ -2980,15 +3110,22 @@ class Sync {
 
                     // Update session
                     const session = storage.getState().sessions[updateData.body.sid];
-                    if (session && (!(isTaskComplete || isTaskStarted) || updateData.body.message.seq > (session.lastTurnSeq ?? -1))) {
+                    if (session && !isTaskComplete && !isTaskStarted) {
+                        const prior = this.streamActivity.get(session.id);
+                        this.streamActivity.set(session.id, {
+                            updatedAt: Math.max(prior?.updatedAt ?? 0, updateData.createdAt),
+                            seq: Math.max(prior?.seq ?? 0, updateData.seq),
+                        });
+                        this.activityTimer ??= setTimeout(this.flushStreamActivity, 180);
+                    } else if (session && updateData.body.message.seq > (session.lastTurnSeq ?? -1)) {
                         const turnStatus = rawContent?.content?.data?.ev?.status ?? rawContent?.content?.data?.status;
                         const failed = turnStatus === 'failed' || (rawContent?.content?.data?.error != null);
                         const partial = turnStatus === 'partial';
                         const errorCode = rawContent?.content?.data?.ev?.errorCode;
                         this.applySessions([{
                             ...session,
-                            updatedAt: updateData.createdAt,
-                            seq: updateData.seq,
+                            updatedAt: Math.max(session.updatedAt, updateData.createdAt),
+                            seq: Math.max(session.seq, updateData.seq),
                             // Update thinking state based on task lifecycle events
                             ...(isTaskComplete ? { thinking: false, lastTurnSeq: updateData.body.message.seq,
                                 lastTurnStatus: failed ? 'failed' as const : partial ? 'partial' as const : dataType === 'turn_aborted' || ['cancelled', 'canceled', 'interrupted', 'aborted'].includes(turnStatus ?? '')
@@ -3002,24 +3139,16 @@ class Sync {
                         }
                     } else if (!session) {
                         // Fetch sessions again if we don't have this session
-                        this.fetchSessions();
+                        this.sessionsSync.invalidate();
                     }
 
-                    // Fast-path only on consecutive seq values, otherwise fetch from server.
-                    const currentLastSeq = this.sessionLastSeq.get(updateData.body.sid);
-                    const incomingSeq = updateData.body.message.seq;
-                    if (lastMessage && currentLastSeq !== undefined && incomingSeq === currentLastSeq + 1) {
-                        this.enqueueMessages(updateData.body.sid, [lastMessage]);
-                        this.sessionLastSeq.set(updateData.body.sid, incomingSeq);
-                        let hasMutableTool = false;
-                        if (lastMessage.role === 'agent' && lastMessage.content[0] && lastMessage.content[0].type === 'tool-result') {
-                            hasMutableTool = storage.getState().isMutableToolCall(updateData.body.sid, lastMessage.content[0].tool_use_id);
+                    if (session && lastMessage) {
+                        this.queueStreamMessage(session.id, updateData.body.message.seq, lastMessage);
+                        if (lastMessage.role === 'agent' && lastMessage.content[0]?.type === 'tool-result'
+                            && storage.getState().isMutableToolCall(session.id, lastMessage.content[0].tool_use_id)) {
+                            gitStatusSync.invalidate(session.id);
                         }
-                        if (hasMutableTool) {
-                            gitStatusSync.invalidate(updateData.body.sid);
-                        }
-                    } else {
-                        this.getMessagesSync(updateData.body.sid).invalidate();
+                        return;
                     }
                 }
             }
@@ -3053,7 +3182,7 @@ class Sync {
             if (session) {
                 if (!sessionEncryption) {
                     console.error(`Session encryption not found for ${updateData.body.id} after sync`);
-                    this.fetchSessions();
+                    this.sessionsSync.invalidate();
                     return;
                 }
 

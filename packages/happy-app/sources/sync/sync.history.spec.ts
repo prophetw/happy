@@ -5,6 +5,7 @@ import { createReducer, reducer } from './reducer/reducer';
 import { normalizeRawMessage, RawRecordSchema } from './typesRaw';
 import { messageSortKey } from './typesMessage';
 import { messagePlanMode } from './messagePlanMode';
+import { readWithDeadline } from './sessionRead';
 import { AsyncLock } from '@/utils/lock';
 
 // Like sync.receipts.spec.ts, extract the real transport/store adapters without
@@ -27,7 +28,7 @@ visit(storeSource);
 expect(adapters).toHaveLength(adapterNames.length);
 const syncSource = source('./sync.ts');
 const klass = syncSource.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'Sync')!;
-const methodNames = ['fetchMessages', 'fetchInitialLatestPage', 'fetchForwardSince', 'applyFetchedMessages', 'loadOlderMessages', 'ensureSessionMessage', 'preloadLatestPage', 'fetchOlderMessagesInBackground'];
+const methodNames = ['historyReads', 'readHistoryPage', 'fetchMessages', 'fetchInitialLatestPage', 'fetchForwardSince', 'applyFetchedMessages', 'loadOlderMessages', 'ensureSessionMessage', 'preloadLatestPage', 'fetchOlderMessagesInBackground'];
 const methods = klass.members.filter(node => node.name && methodNames.includes(node.name.getText(syncSource))).map(node => node.getText(syncSource));
 expect(methods).toHaveLength(methodNames.length);
 
@@ -62,7 +63,7 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
         return { ok: true, status: 200, json: async () => ({ messages: matching.slice(0, 100), hasMore: matching.length > 100 }) };
     });
     const Harness = compile(`class Sync { ${methods.join('\n')} }; return Sync;`, {
-        storage, apiSocket: { request }, normalizeRawMessage, SEQ_BACKWARD_INITIAL_SENTINEL: 2147483647,
+        storage, readWithDeadline, apiSocket: { request }, normalizeRawMessage, SEQ_BACKWARD_INITIAL_SENTINEL: 2147483647,
         log: { log() {} }, setTimeout: (resolve: () => void) => resolve(),
     });
     const sync = new Harness();

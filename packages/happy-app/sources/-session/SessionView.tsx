@@ -18,6 +18,7 @@ import { useProjectWorktreeSummary } from '@/hooks/useProjectWorktree';
 import { ChatList } from '@/components/ChatList';
 import { ResumeNativeSessionSheet } from '@/components/ResumeNativeSessionSheet';
 import { Deferred } from '@/components/Deferred';
+import { SessionReadError } from '@/components/SessionReadError';
 import { EmptyMessages } from '@/components/EmptyMessages';
 import { Avatar } from '@/components/Avatar';
 import { VoiceAssistantStatusBar, VOICE_PILL_TOTAL_HEIGHT } from '@/components/VoiceAssistantStatusBar';
@@ -139,6 +140,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         [headerSession?.metadata, gitStatus],
     );
     const isDataReady = useIsDataReady();
+    const listUnavailable = storage(state => state.sessionsReadError) && !session && !pendingChat && !retiredDot;
     // Grouped by project, a chat is one tab of its checkout: the header names
     // the checkout, and the strip under it holds the checkout's chats.
     const worktree = useProjectWorktreeSummary(headerSessionId);
@@ -508,7 +510,9 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                         : 0,
                 }}
             >
-                {!isDataReady ? (
+                {listUnavailable ? (
+                    <View style={{ flex: 1, justifyContent: 'center' }}><SessionReadError /></View>
+                ) : !isDataReady ? (
                     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
                         <ActivityIndicator size="small" color={theme.colors.textSecondary} />
                     </View>
@@ -895,6 +899,7 @@ export function SessionViewLoaded({
 
     const realtimeStatus = useRealtimeStatus();
     const { messages, isLoaded } = useSessionMessages(sessionId ?? '');
+    const readError = storage(state => !!sessionId && state.messageReadErrors.has(sessionId));
     const pendingCommunications = useSessionPendingCommunications(sessionId ?? '');
     const acknowledgedCliVersions = useLocalSetting('acknowledgedCliVersions');
     const zenMode = useLocalSetting('zenMode');
@@ -1271,7 +1276,7 @@ export function SessionViewLoaded({
         pending ? <PendingChatPlaceholder pending={pending} /> : null
     ) : messages.length === 0 ? (
         <>
-            {isLoaded ? (
+            {readError && sessionId ? <SessionReadError sessionId={sessionId} /> : isLoaded ? (
                 <EmptyMessages session={session} />
             ) : (
                 <ActivityIndicator size="small" color={theme.colors.textSecondary} />
@@ -1292,6 +1297,7 @@ export function SessionViewLoaded({
     const supplement = supplementKey && ordinaryFor !== supplementKey;
     const composer = (
         <View onLayout={usesFloatingMobileDock ? handleComposerLayout : undefined}>
+            {readError && sessionId && messages.length > 0 && <SessionReadError sessionId={sessionId} />}
             {supplementKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 {supplement && <DotExecutionSupplement key={supplementKey} dotSessionId={dotSessionId!} taskId={dotTaskId!}
                     sendRequestID={dotSendRequestId!} turnID={dotTurnId} sessionId={sessionId!} active={active}

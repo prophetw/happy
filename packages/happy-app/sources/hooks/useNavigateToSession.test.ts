@@ -21,12 +21,13 @@ vi.mock('@/sync/sync', () => ({ sync: { preloadSession: mocks.preloadSession } }
 vi.mock('@/track', () => ({ trackSessionSwitched: mocks.trackSessionSwitched }));
 vi.mock('@/utils/perfLog', () => ({ perfMark: mocks.perfMark }));
 
+import { dotOpening } from '@/sync/testloopDotsNavigation';
 import { replaceToSession, singularSessionRoute, useSessionPressHandlers } from './useNavigateToSession';
 
 let renderer: ReturnType<typeof create>;
 let handlers: ReturnType<typeof useSessionPressHandlers>;
-function Harness({ id }: { id: string }) {
-    handlers = useSessionPressHandlers(id);
+function Harness({ id, dot = false }: { id: string; dot?: boolean }) {
+    handlers = useSessionPressHandlers(id, dot);
     return null;
 }
 
@@ -124,4 +125,43 @@ describe('session row press contract', () => {
             expect(mocks.router.push).toHaveBeenCalledWith('/session/a');
         }
     });
+});
+
+it('accepts one Dot press until real focus and allows re-entry after Back', () => {
+    vi.useFakeTimers();
+    try {
+        act(() => renderer.update(React.createElement(Harness, { id: 'a', dot: true })));
+        for (let i = 0; i < 3; i++) {
+            handlers.onPressIn();
+            handlers.onPress();
+            vi.advanceTimersByTime(800);
+        }
+        expect(mocks.router.push).toHaveBeenCalledExactlyOnceWith('/session/a', { dangerouslySingular: true });
+        expect(mocks.router.prefetch).toHaveBeenCalledOnce();
+        expect(dotOpening.target()).toBe('a');
+        const back = dotOpening.focus('a');
+        handlers.onPress();
+        expect(mocks.router.push).toHaveBeenCalledOnce();
+        back();
+        handlers.onPress();
+        expect(mocks.router.push).toHaveBeenCalledTimes(2);
+        dotOpening.focus('a')();
+    } finally { vi.useRealTimers(); }
+});
+
+it('cancels stale hydration, releases failures and times out an ignored dispatch', () => {
+    vi.useFakeTimers();
+    try {
+        const first = dotOpening.begin('a')!;
+        expect(dotOpening.begin('a')).toBeNull();
+        const next = dotOpening.begin('b')!;
+        first.cancel();
+        expect(first.current()).toBe(false);
+        expect(next.current()).toBe(true);
+        next.cancel();
+        expect(dotOpening.target()).toBeUndefined();
+        dotOpening.begin('a');
+        vi.advanceTimersByTime(21000);
+        expect(dotOpening.target()).toBeUndefined();
+    } finally { vi.useRealTimers(); }
 });

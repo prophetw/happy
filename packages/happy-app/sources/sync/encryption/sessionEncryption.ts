@@ -37,7 +37,7 @@ export class SessionEncryption {
 
             // Check cache first
             const cached = this.cache.getCachedMessage(message.id);
-            if (cached) {
+            if (cached?.content != null) {
                 results[i] = cached;
             } else if (message.content.t === 'encrypted') {
                 toDecrypt.push({ index: i, message });
@@ -50,7 +50,7 @@ export class SessionEncryption {
                     content: null,
                     createdAt: message.createdAt,
                 };
-                this.cache.setCachedMessage(message.id, results[i]!, 0);
+
             }
         }
 
@@ -77,15 +77,8 @@ export class SessionEncryption {
                     this.cache.setCachedMessage(message.id, result, message.content.c.length);
                     results[index] = result;
                 } else {
-                    const result: DecryptedMessage = {
-                        id: message.id,
-                        seq: message.seq,
-                        localId: message.localId ?? null,
-                        content: null,
-                        createdAt: message.createdAt,
-                    };
-                    this.cache.setCachedMessage(message.id, result, 0);
-                    results[index] = result;
+                    // A failed open is recoverable. Do not poison subsequent page reads.
+                    results[index] = null;
                 }
             }
         }

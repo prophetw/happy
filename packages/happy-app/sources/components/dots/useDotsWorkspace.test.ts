@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
     archive: vi.fn(), updateIdentity: vi.fn(), read: vi.fn(), loaded: false, token: 'token',
     rpc: vi.fn(), valuesOnDisk: new Map<string, string>(), encryptions: new Map<string, any>(), failStorage: false,
     extraSessions: {} as Record<string, any>,
-    active: true, realtime: 'connected', socket: 'connected',
+    foreground: true, active: true, realtime: 'connected', socket: 'connected',
 }));
 
 vi.mock('expo-crypto', () => ({ randomUUID: () => listId }));
@@ -37,6 +37,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
     delete(key: string) { mocks.valuesOnDisk.delete(key); }
 } }));
 vi.mock('@/sync/storage', () => ({
+    useAppIsActive: () => mocks.foreground,
     useRealtimeStatus: () => mocks.realtime,
     useSocketStatus: () => ({ status: mocks.socket }),
     useSessionMessages: () => ({ messages: mocks.messages, isLoaded: mocks.loaded }),
@@ -87,7 +88,7 @@ beforeEach(() => {
     mocks.loaded = false; mocks.token = `token-${++accountSequence}`;
     mocks.valuesOnDisk.clear(); mocks.encryptions.clear(); mocks.failStorage = false;
     mocks.extraSessions = {};
-    mocks.active = true; mocks.realtime = 'disconnected'; mocks.socket = 'connected';
+    mocks.foreground = true; mocks.active = true; mocks.realtime = 'disconnected'; mocks.socket = 'connected';
     mocks.rpc.mockReset().mockImplementation(async (_session, _method, request) => ({ ok: true, data: {
         schemaVersion: 1, workspaceId, requestId: request.command.requestId, status: 'queued', error: null,
     } }));
@@ -488,5 +489,33 @@ it('deduplicates refreshes and ignores an old account response after credentials
     await act(async () => finish({ schemaVersion: 1, workspaceId, revision: 1, requestId: listId, ok: true, dots: [dot] }));
     expect(mocks.values[0].projection.snapshot.dots).toEqual([]);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
+it('bounds timeout retries and refreshes only the read on reconnect and resume', async () => {
+    mocks.read.mockRejectedValueOnce(new Error('dots_read_timeout')).mockRejectedValueOnce(new Error('dots_read_timeout'));
+    const renderer = await render();
+    expect(mocks.read).toHaveBeenCalledTimes(2);
+    expect(mocks.values[0].error).toContain('暂时无法刷新');
+    mocks.socket = 'disconnected'; await update(renderer);
+    mocks.socket = 'connected'; await update(renderer);
+    expect(mocks.read).toHaveBeenCalledTimes(3);
+    expect(mocks.values[0].error).toBeFalsy();
+    mocks.foreground = false; await update(renderer);
+    mocks.foreground = true; await update(renderer);
+    expect(mocks.read).toHaveBeenCalledTimes(4);
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
+it('ignores a late directory reply belonging to the previous connection', async () => {
+    let finish!: (value: unknown) => void;
+    mocks.read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const renderer = await render();
+    mocks.socket = 'disconnected'; await update(renderer);
+    mocks.socket = 'connected'; await update(renderer);
+    await act(async () => finish({ schemaVersion: 1, workspaceId, revision: 999, requestId: listId, ok: true, dots: [dot] }));
+    expect(mocks.values[0].projection.snapshot.dots).toHaveLength(0);
     await act(async () => renderer.unmount());
 });

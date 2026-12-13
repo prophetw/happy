@@ -8,7 +8,7 @@ vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: true }) }));
 vi.mock('@/sync/sync', () => ({ sync: { getCredentials: () => mocks.credentials, ensureSessionReady: mocks.ensure } }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'https://relay.example' }));
-vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: { workspace: { metadata: { testloopDots: {
+vi.mock('@/sync/storage', () => ({ useAllMachines: () => [], storage: { getState: () => ({ sessions: { workspace: { metadata: { testloopDots: {
     schemaVersion: 1, kind: 'workspace', workspaceId: '11111111-1111-4111-8111-111111111111',
 } } } } }) } }));
 vi.mock('expo-crypto', () => ({ randomUUID: () => `33333333-3333-4333-8333-${String(++mocks.uuid).padStart(12, '0')}` }));

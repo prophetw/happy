@@ -45,9 +45,6 @@ vi.mock('@/sync/storage', () => ({
 }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: vi.fn() } }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => 'http://test', isDotSetupWeb: () => false }));
-vi.mock('@/sync/testloopDotsNavigation', () => ({ createTestloopDotsNavigationGuard: () => ({
-    update: vi.fn(), invalidate: vi.fn(), begin: vi.fn(),
-}) }));
 vi.mock('./DotsConnectionsPanel', () => ({ DotsConnectionsPanel: () => null }));
 vi.mock('./DotsWorkspacesPanel', () => ({ DotsWorkspacesPanel: () => null }));
 vi.mock('./DotRestartControl', () => ({ DotRestartControl: () => null }));

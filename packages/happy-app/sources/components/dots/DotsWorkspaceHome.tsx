@@ -17,7 +17,7 @@ import { getServerUrl, isDotSetupWeb } from '@/sync/serverConfig';
 import { useAuth } from '@/auth/AuthContext';
 import { useDotDispatchModelsPolicy } from '@/sync/dotDispatchModels';
 import { dotConversationModels } from '@/sync/dotConversationModels';
-import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
+import { createTestloopDotsNavigationGuard, dotOpening } from '@/sync/testloopDotsNavigation';
 import { useDotsWorkspace } from './useDotsWorkspace';
 import { useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
@@ -47,7 +47,7 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, disabled }: {
         <Pressable accessibilityRole="button" accessibilityLabel={`打开 ${dot.name} 的专属对话`} disabled={disabled} onPress={onOpen}
             style={({ pressed }) => ({ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 22,
                 opacity: disabled || pressed ? 0.5 : 1 })}>
-            <DotAvatar name={dot.name} />
+            {disabled ? <ActivityIndicator accessibilityLabel="正在打开" /> : <DotAvatar name={dot.name} />}
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}><Text style={{ color: theme.colors.text, fontSize: 17, fontWeight: '600' }}>{dot.name}</Text>
                 <Text numberOfLines={2} style={{ color: theme.colors.textSecondary, lineHeight: 21 }}>{dot.instruction}</Text>
                 {projects && <Text numberOfLines={3} style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
@@ -91,15 +91,17 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const editingRef = React.useRef<TestloopDot | null>(null);
     editingRef.current = editing;
     const [editName, setEditName] = React.useState(''), [editInstruction, setEditInstruction] = React.useState(''), [editWorkerInstruction, setEditWorkerInstruction] = React.useState('');
-    const [opening, setOpening] = React.useState<string | null>(null), [openError, setOpenError] = React.useState<string | null>(null);
+    const opening = React.useSyncExternalStore(dotOpening.subscribe, dotOpening.target, dotOpening.target);
+    const preparing = React.useRef<ReturnType<typeof dotOpening.begin>>(null);
+    const [openError, setOpenError] = React.useState<string | null>(null);
     const [deleteConfirming, setDeleteConfirming] = React.useState(false);
     const formSubmitting = React.useRef(new Set<string | undefined>());
     const createId = React.useRef<string | null>(null), deleteId = React.useRef<string | null>(null);
     const updateIds = React.useRef(new Map<string, string>());
     const compact = width < 760;
     useFocusEffect(React.useCallback(() => {
-        navigation.update(`${session.id}:${workspaceId}`, active); setOpening(null); setOpenError(null);
-        return () => navigation.invalidate();
+        navigation.update(`${session.id}:${workspaceId}`, active); setOpenError(null);
+        return () => { navigation.invalidate(); preparing.current?.cancel(); };
     }, [navigation, session.id, workspaceId, active]));
     React.useEffect(() => {
         if (createId.current && data.projection?.receipts[createId.current]?.ok) {
@@ -127,15 +129,23 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         closeEdit();
     }, [data.projection, editing]);
     const openDot = async (dot: TestloopDot) => {
-        const operation = navigation.begin(); if (!operation) return;
-        setOpening(dot.id); setOpenError(null);
+        const intent = dotOpening.begin(dot.sessionId);
+        if (!intent) return;
+        const operation = navigation.begin();
+        if (!operation) { intent.cancel(); return; }
+        preparing.current = intent;
+        setOpenError(null);
         try { await operation.afterReady(() => sync.ensureSessionReady(dot.sessionId), () => {
+            if (!intent.current()) return;
             const binding = readTestloopDotsMetadata(storage.getState().sessions[dot.sessionId]?.metadata);
             if (binding?.kind !== 'dot' || binding.dotId !== dot.id || binding.workspaceId !== workspaceId
                 || binding.workspaceSessionId !== session.id) throw new Error('dot_binding_changed');
-            navigate(dot.sessionId);
-        }); } catch { if (operation.isCurrent()) setOpenError('暂时无法打开这个 Dot，请刷新后重试。'); }
-        finally { if (operation.isCurrent()) setOpening(null); }
+            preparing.current = null;
+            navigate(dot.sessionId, { dotEntry: true });
+        }); } catch {
+            if (operation.isCurrent() && intent.current()) setOpenError('暂时无法打开这个 Dot，请刷新后重试。');
+            intent.cancel();
+        }
     };
     const [editVersion, setEditVersion] = React.useState<string>();
     const openEdit = React.useCallback((dot: TestloopDot) => {
@@ -352,16 +362,16 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             })}
             <View style={{ flexDirection: compact ? 'column' : 'row', gap: 30, alignItems: 'flex-start' }}>
                 <View style={{ flex: 1, width: '100%', minWidth: 0, gap: 8 }}><Text style={s.heading}>助理目录{snapshot ? ` · ${snapshot.dots.length}` : ''}</Text>
-                    {!snapshot ? <Text style={s.muted}>正在读取 Dots 列表…</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
+                    {!snapshot ? <Text style={s.muted}>{workspaceError ? 'Dots 列表暂不可用' : '正在读取 Dots 列表…'}</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
                         : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} machineLabel={machineLabel} projects={snapshot.projectBindings?.[dot.id]}
-                            disabled={opening !== null} onOpen={() => void openDot(dot)}
+                            disabled={opening === dot.sessionId} onOpen={() => void openDot(dot)}
                             onEdit={() => openEdit(dot)} />)}
                 </View>
                 <View style={[s.attention, { width: compact ? '100%' : 280 }]}><Text style={s.heading}>需要你处理</Text>
                     {unavailable && <Text accessibilityRole="alert" style={s.muted}>部分助理的工作项暂时无法读取，请进入对应对话核对或刷新重试。</Text>}
                     {!snapshot?.workbench ? <Text style={s.muted}>{snapshot ? '当前宿主尚未提供任务概览，请升级宿主后刷新。' : '正在读取工作进展…'}</Text>
                         : !attention.length ? !unavailable && <Text style={s.muted}>当前展示的工作项中没有待处理事项。</Text> : attention.map(task => <Pressable key={`${task.dot.id}:${task.id}`} accessibilityRole="button"
-                            accessibilityLabel={`查看 ${task.dot.name} 的工作：${task.title}`} disabled={opening !== null} onPress={() => void openDot(task.dot)}
+                            accessibilityLabel={`查看 ${task.dot.name} 的工作：${task.title}`} disabled={opening === task.dot.sessionId} onPress={() => void openDot(task.dot)}
                             style={{ gap: 5, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: theme.colors.divider }}>
                             <Text style={{ color: theme.colors.text, lineHeight: 22 }}>{task.title}</Text><Text style={s.muted}>{task.dot.name} · {testloopWorkStatus(task)}</Text>
                         </Pressable>)}

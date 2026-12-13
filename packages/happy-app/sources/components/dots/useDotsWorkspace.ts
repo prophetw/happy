@@ -3,7 +3,7 @@ import { randomUUID } from 'expo-crypto';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '@/auth/AuthContext';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
-import { storage, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
+import { storage, useAppIsActive, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
 import { readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
@@ -162,12 +162,15 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     }, [sessionId, workspaceId, active, ready, validBinding]);
     const realtime = useRealtimeStatus();
     const { status: socketStatus } = useSocketStatus();
+    const foreground = useAppIsActive();
+    const readGeneration = React.useRef(0);
     useSessionVisibility(sessionId, active && ready, Boolean(detailDotId), realtime);
     const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean } = {}): Promise<void> => {
         if (!validBinding() || !active) return Promise.resolve();
         const epoch = generation.current;
         if (inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
-        const current = () => mounted.current && generation.current === epoch && validBinding();
+        const version = ++readGeneration.current;
+        const current = () => mounted.current && generation.current === epoch && version === readGeneration.current && validBinding();
         const query = workRequest.query;
         const prior = workRequest.snapshot ?? readResults.get(readKey);
         const workView = options.append && query.filter ? { ...query, filter: { ...query.filter, page: options.append } } : query;
@@ -187,7 +190,11 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     ...(detailDotId ? { workView } : {}),
                     ...(detailDotId && (workOffsets.activeOffset || workOffsets.historyOffset) ? { workPage: { ...workOffsets } } : {}),
                     ...(batch.length ? { archiveSessionIds: batch } : {}) };
-                const received = await readDotsWorkspace(sessionId, request);
+                // Only repeat the read-only RPC, never a task/command or its write.
+                const received = await readDotsWorkspace(sessionId, request).catch(error => {
+                    if (!current() || !(error instanceof Error) || error.message !== 'dots_read_timeout') throw error;
+                    return readDotsWorkspace(sessionId, { ...request, requestId: randomUUID() });
+                });
                 if (!current()) return;
                 if (prior && isOlderDotsWorkspaceSnapshot(received, prior)) continue;
                 for (const deletion of received.deletedDots ?? []) deletions.set(deletion.requestId, deletion);
@@ -294,9 +301,25 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         return true;
     }, [ready, commandScope, validBinding, active, observed, sessionId, workspaceId, refreshDirectory, checkCommand]);
 
+    // A read from the old transport cannot own a new foreground visit. Keep
+    // the last good projection visible and revalidate it independently of writes.
+    const online = foreground && socketStatus === 'connected';
+    const wasOnline = React.useRef(online);
     React.useEffect(() => {
-        if (ready && active) void refreshDirectory();
-    }, [ready, active, refreshDirectory]);
+        const resumed = !wasOnline.current && online;
+        wasOnline.current = online;
+        if (!active) return;
+        if (!online) {
+            readGeneration.current++;
+            inFlightRead.current = null;
+            setRefreshing(false);
+            if (ready) setReadError('连接暂不可用，恢复后将自动刷新工作台。');
+        } else if (ready) {
+            void refreshDirectory();
+        } else if (resumed && sameAccount()) {
+            setReload(value => value + 1);
+        }
+    }, [ready, active, online, sameAccount, refreshDirectory]);
 
     const actOnWork = async (request: DotWorkAction) => {
         if (!ready || !active || !validBinding() || detailDotId !== request.dotId) throw new Error('assistant_dot_binding_changed');

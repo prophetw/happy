@@ -2,6 +2,7 @@ import type { Router } from "expo-router"
 import { useRouter } from "expo-router"
 import { useCallback } from 'react';
 import { Platform } from 'react-native';
+import { dotOpening } from '@/sync/testloopDotsNavigation';
 import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { trackSessionSwitched } from '@/track';
@@ -38,6 +39,7 @@ export function prefetchSession(router: Router, sessionId: string) {
 }
 
 export type SessionNavigateOptions = {
+    dotEntry?: boolean;
     dotExecution?: boolean;
     dotTaskId?: string;
     dotSendRequestId?: string;
@@ -69,7 +71,10 @@ export function navigateToSession(router: Router, sessionId: string, options?: S
         router.push(href, { dangerouslySingular: singularSessionRoute });
         return;
     }
-    router.push(href);
+    // Keep different native sessions in the stack, but never duplicate a Dot
+    // even when an old press is delivered after the focus event.
+    if (options?.dotEntry) router.push(href, { dangerouslySingular: true });
+    else router.push(href);
 }
 
 /**
@@ -94,9 +99,21 @@ export function useNavigateToSession() {
 }
 
 /** Pressable owns tap cancellation, scrolling and long-press recognition. */
-export function useSessionPressHandlers(sessionId: string) {
+export function useSessionPressHandlers(sessionId: string, dotEntry = false) {
     const router = useRouter();
-    const onPressIn = useCallback(() => prefetchSession(router, sessionId), [router, sessionId]);
-    const onPress = useCallback(() => navigateToSession(router, sessionId), [router, sessionId]);
+    const onPressIn = useCallback(() => {
+        if (!dotEntry || dotOpening.target() !== sessionId) prefetchSession(router, sessionId);
+    }, [router, sessionId, dotEntry]);
+    const onPress = useCallback(() => {
+        if (!dotEntry) return navigateToSession(router, sessionId);
+        const intent = dotOpening.begin(sessionId);
+        if (!intent) return;
+        try {
+            navigateToSession(router, sessionId, { dotEntry: true });
+        } catch (error) {
+            intent.cancel();
+            console.warn('Unable to open Dot', error);
+        }
+    }, [router, sessionId, dotEntry]);
     return { onPressIn, onPress };
 }

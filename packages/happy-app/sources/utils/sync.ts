@@ -11,6 +11,12 @@ export class InvalidateSync {
         this._command = command;
     }
 
+    /** Join an existing read when a second observer mounts for the same data.
+     * Actual data changes still use invalidate() to request a trailing pass. */
+    invalidateIfIdle() {
+        if (!this._invalidated) this.invalidate();
+    }
+
     invalidate() {
         if (this._stopped) {
             return;
