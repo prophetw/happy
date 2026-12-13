@@ -129,19 +129,39 @@ class SwitchSafety(unittest.TestCase):
  def test_candidate_allows_only_the_explicit_directory_policy_and_keeps_projects_credentials_unchanged(self):
   import json
   with tempfile.TemporaryDirectory() as root:
-   s=self.fixture(root);release=str(pathlib.Path('/home/dev/.local/share/happy-automation/releases/fixture-only'))
+   s=self.fixture(root);release=pathlib.Path(root)/'fixture-only'
+   worker='packages/happy-cli/bin/happy-control-worker.mjs'
+   (release/worker).parent.mkdir(parents=True);(release/worker).write_text('export {}')
+   packages=['.', 'packages/happy-cli','packages/happy-agent','packages/happy-wire']
+   (release/'pnpm-lock.yaml').write_text(json.dumps({'lockfileVersion':'9.0','importers':dict.fromkeys(packages,{}),'snapshots':{}}))
+   (release/'node_modules').mkdir()
+   for package in packages:
+    (release/package).mkdir(parents=True,exist_ok=True);(release/package/'package.json').write_text('{}')
    before={'registration':{'projects':[{'id':'existing','directory':'/fixture/existing'}]},'secrets':{'fixture':'reference-only'}}
    after={**before,'registration':{**before['registration'],'directorySelection':{'roots':['/home/dev/code']}}}
    for name,data in [('before-worker.json',before),('candidate-worker.json',after)]: (pathlib.Path(root)/name).write_text(json.dumps(data))
-   s.plan.update({'release':release,'fileHashes':{},'configChange':'directory-selection','authorizedDirectoryRoots':['/home/dev/code'],'expectedDirectorySelection':None})
+   hashes={str(path.relative_to(release)):'drop' for path in release.rglob('*') if path.is_file()}
+   s.plan.update({'release':str(release),'newEntry':str(release/worker),'fileHashes':hashes,'configChange':'directory-selection','authorizedDirectoryRoots':['/home/dev/code'],'expectedDirectorySelection':None})
    def digest(path):return 'old' if str(path).endswith('before-worker.json') else 'new' if str(path).endswith('candidate-worker.json') else 'drop'
-   with patch.object(m,'sha',side_effect=digest):
+   with patch.object(m,'sha',side_effect=digest),patch.object(m,'ALLOWED_RELEASE_ROOT',pathlib.Path(root)):
     s.candidate_files();s.plan['authorizedDirectoryRoots']=['/']
     with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
     s.plan['authorizedDirectoryRoots']=['/home/dev/code'];after['secrets']['fixture']='different-reference';(pathlib.Path(root)/'candidate-worker.json').write_text(json.dumps(after))
     with self.assertRaisesRegex(RuntimeError,'UNEXPECTED_WORKER_CONFIG_DELTA'):s.candidate_files()
     before['registration']['directorySelection']={'roots':['/fixture']};s.plan['expectedDirectorySelection']=before['registration']['directorySelection'];(pathlib.Path(root)/'before-worker.json').write_text(json.dumps(before))
     with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
+ def test_standalone_plan_rejects_an_external_entry_or_dependency_before_stopping_worker(self):
+  with tempfile.TemporaryDirectory() as root,patch.object(m,'ALLOWED_RELEASE_ROOT',pathlib.Path(root)):
+   s=self.fixture(root);release=pathlib.Path(root)/'new'
+   worker='packages/happy-cli/bin/happy-control-worker.mjs'
+   (release/worker).parent.mkdir(parents=True);(release/worker).write_text('export {}')
+   s.plan.update({'release':str(release),'fileHashes':{worker:m.sha(release/worker)}})
+   with self.assertRaisesRegex(RuntimeError,'CANDIDATE_ENTRY_MISMATCH'):s.candidate_files()
+   s.plan['newEntry']=str(release/worker)
+   (release/'packages/happy-cli/node_modules').symlink_to(root)
+   with patch.object(s,'record'),patch.object(s,'stop') as stop:
+    with self.assertRaisesRegex(RuntimeError,'RELEASE_EXTERNAL_LINK'):s.run()
+    stop.assert_not_called();self.assertFalse(s.stop_attempted)
  def test_next_dropin_name_sorts_after_long_z_prefix_without_growing_and_bounds_length(self):
   legacy=['/etc/systemd/system/happy-automation-worker.service.d/'+('z'*129)+'-twofix-099265003ce3.conf']
   first=m.next_dropin_name(legacy,'stage-a-0b928a698')

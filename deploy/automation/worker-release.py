@@ -201,6 +201,7 @@ def _verify_release_manifest(release_dir, expected_sha, expected_manifest_sha=No
             raise RuntimeError('CANDIDATE_CHANGED')
         if m.sha(resolved) != expected_hash:
             raise RuntimeError('CANDIDATE_CHANGED')
+    m.verify_runtime_dependencies(resolved_root, files)
     return manifest_data
 
 
@@ -366,7 +367,9 @@ def verify_manifest(manifest, *, machine_id, probe_script, node_executable, sess
 
         probe_target = None
         probe_baseline = None
-        if agy_needed:
+        # The replay probe imports candidate code. Never run it after a failed
+        # preflight, including when a rejected stage becomes the next baseline.
+        if agy_needed and not issues:
             probe_target = run_resume_probe(node_executable, probe_script, target_dir, sessions_path, processes_dir)
             if not probe_target.get('ok'):
                 record_issue(f'TARGET_REPLAY_INCOMPATIBLE:{stage_id}')

@@ -64,8 +64,35 @@ def write_bundle_package(release_dir: Path, source_sha: str, compat_mode: str, r
         files_to_hash[rel] = sha_file(p)
         return p
 
+    put('package.json', '{"name":"monorepo"}')
+    put('pnpm-lock.yaml', """lockfileVersion: '9.0'
+importers:
+  .: {}
+  packages/happy-cli:
+    dependencies:
+      happy-agent: {specifier: 'workspace:*', version: 'link:../happy-agent'}
+      runtime: {specifier: ^1.0.0, version: 1.2.3(peer@2.0.0)}
+  packages/happy-agent: {}
+  packages/happy-wire: {}
+snapshots:
+  runtime@1.2.3(peer@2.0.0):
+    dependencies:
+      '@scope/child': 2.0.0
+  '@scope/child@2.0.0': {}
+""")
+    put('packages/happy-cli/package.json', '{"name":"happy","dependencies":{"happy-agent":"workspace:*","runtime":"^1.0.0"}}')
+    put('packages/happy-agent/package.json', '{"name":"happy-agent","version":"0.1.0"}')
+    put('packages/happy-wire/package.json', '{"name":"@slopus/happy-wire","version":"0.1.0"}')
+    modules = release_dir / 'node_modules'
+    modules.mkdir()
+    (modules / 'happy-agent').symlink_to('../packages/happy-agent')
+    for dep, version in [('runtime', '1.2.3'), ('@scope/child', '2.0.0')]:
+        (modules / dep).mkdir(parents=True)
+        (modules / dep / 'package.json').write_text(json.dumps({'name': dep, 'version': version}))
     put('packages/happy-cli/bin/happy.mjs', f'// happy cli {source_sha}\n')
     put('packages/happy-cli/bin/happy-control-worker.mjs', f'// worker {source_sha}\n')
+    put('packages/happy-cli/dist/daemon/automationMain.mjs', 'export {}\n')
+    put('packages/happy-cli/dist/index.mjs', 'export {}\n')
     put('packages/happy-agent/dist/automation/rest/index.mjs', 'export class TaskQueue {}\n')
 
     if compat_mode == 'b9':
@@ -307,6 +334,8 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
     def test_python_isolated_mode_from_repo_and_standalone_install_dir(self):
         with tempfile.TemporaryDirectory() as td:
             f = self._build_fixture(Path(td))
+            # A pinned legacy rollback may still depend on a protected older location.
+            (f.pkg_b9 / 'node_modules/legacy').symlink_to(f.tmp)
             with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases):
                 res = wr.verify_manifest(
                     f.manifest,
@@ -338,6 +367,100 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
             status_out = json.loads(proc.stdout)
             self.assertEqual(status_out['stageId'], 'stage-b')
             self.assertEqual(status_out['verdict'], 'installed')
+
+    def test_target_dependencies_must_resolve_inside_the_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            root = f.pkg_b
+
+            def verify():
+                return wr._verify_release_manifest(root, f.git['stage_b'], f.man_b)
+
+            verify()
+            modules = root / 'packages/happy-cli/node_modules'
+            modules.symlink_to(f.pkg_a / 'node_modules')
+            with self.assertRaisesRegex(RuntimeError, 'RELEASE_EXTERNAL_LINK'):
+                verify()
+            modules.unlink()
+            (f.tmp / 'redirect').symlink_to(root / 'node_modules')
+            modules.symlink_to(f.tmp / 'redirect')
+            with self.assertRaisesRegex(RuntimeError, 'RELEASE_EXTERNAL_LINK'):
+                verify()
+            modules.unlink()
+            modules.symlink_to('../../node_modules')
+            verify()
+            checkout = root / 'packages/.git'
+            checkout.write_text('gitdir: elsewhere')
+            with self.assertRaisesRegex(RuntimeError, 'RELEASE_CONTAINS_CHECKOUT'):
+                verify()
+            checkout.unlink()
+            broken = root / 'node_modules/broken'
+            for destination in ('missing', 'broken'):
+                broken.symlink_to(destination)
+                with self.assertRaisesRegex(RuntimeError, 'RELEASE_DEPENDENCIES_UNREADABLE'):
+                    verify()
+                broken.unlink()
+            (root / 'node_modules/happy-agent').unlink()
+            with self.assertRaisesRegex(RuntimeError, 'RELEASE_DEPENDENCY_MISSING'):
+                verify()
+
+    def test_preflight_blocks_wrong_or_missing_dependencies_before_executing_target_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            modules = f.pkg_a / 'node_modules'
+            local = f.pkg_a / 'packages/happy-cli/node_modules/runtime'
+            local.mkdir(parents=True)
+
+            def blocked(code):
+                with patch.object(sw, 'ALLOWED_RELEASE_ROOT', f.releases), patch.object(wr, 'run_resume_probe') as probe:
+                    result = wr.verify_manifest(
+                        f.manifest, machine_id=f.manifest['machineID'], node_executable=NODE,
+                        probe_script=AUTOMATION_DIR / 'resume-compat-probe.mjs', sessions_path=f.profile / 'sessions.json',
+                    )
+                    self.assertEqual(result['verdict'], 'blocked')
+                    self.assertIn(code, result['issues'])
+                    probe.assert_not_called()
+
+            # A valid hoisted copy does not repair the package actually selected by Node.
+            for name, version in [('different', '1.2.3'), ('runtime', '1.2.4')]:
+                with self.subTest(name=name, version=version):
+                    (local / 'package.json').write_text(json.dumps({'name': name, 'version': version}))
+                    blocked('RELEASE_DEPENDENCY_MISMATCH')
+            (local / 'package.json').write_text('{"name":"runtime","version":"1.2.3"}')
+            (modules / 'happy-agent').unlink()
+            (modules / 'happy-agent').mkdir()
+            (modules / 'happy-agent/package.json').write_bytes((f.pkg_a / 'packages/happy-agent/package.json').read_bytes())
+            blocked('RELEASE_DEPENDENCY_MISMATCH')
+            shutil.rmtree(modules / 'happy-agent')
+            (modules / 'happy-agent').symlink_to('../packages/happy-agent')
+            child = modules / '@scope/child/package.json'
+            child.write_text('{"name":"@scope/child","version":"1.0.0"}')
+            blocked('RELEASE_DEPENDENCY_MISMATCH')
+            child.unlink()
+            blocked('RELEASE_DEPENDENCY_MISSING')
+
+    def test_target_must_pin_package_manifests_and_a_matching_lockfile(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            root = f.pkg_b
+            manifest = root / 'manifest.json'
+            original = json.loads(manifest.read_text())
+            for path in ['pnpm-lock.yaml', 'packages/happy-cli/package.json']:
+                with self.subTest(unpinned=path):
+                    files = dict(original['files'])
+                    del files[path]
+                    manifest.write_text(json.dumps({**original, 'files': files}))
+                    with self.assertRaisesRegex(RuntimeError, 'RELEASE_DEPENDENCY_UNPINNED'):
+                        wr._verify_release_manifest(root, f.git['stage_b'], sha_file(manifest))
+            lock = root / 'pnpm-lock.yaml'
+            good = lock.read_text()
+            for invalid in [good.replace('^1.0.0', '^2.0.0'), 'importers: [', 'lockfileVersion: 9.0']:
+                with self.subTest(invalid=invalid[:25]):
+                    lock.write_text(invalid)
+                    original['files']['pnpm-lock.yaml'] = sha_file(lock)
+                    manifest.write_text(json.dumps(original))
+                    with self.assertRaisesRegex(RuntimeError, 'RELEASE_LOCKFILE_INVALID'):
+                        wr._verify_release_manifest(root, f.git['stage_b'], sha_file(manifest))
 
     def test_manifest_rejects_broken_stage_chain_unsafe_dirs_tampered_hashes_and_incompatible_targets(self):
         with tempfile.TemporaryDirectory() as td:
@@ -697,7 +820,8 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
 
                     # --- Explicit rollback after Stage B verified preserves new ledger and restores Stage A ---
                     (f.queue_dir / 'ledger.json').write_text('{"seq":3}\n')
-                    rb_res = ctl_b.rollback('stage-b')
+                    with patch.object(sw, 'verify_runtime_dependencies', side_effect=AssertionError('forward checks during recovery')):
+                        rb_res = ctl_b.rollback('stage-b')
                     self.assertEqual(rb_res['verdict'], 'rolled_back')
                     self.assertTrue((dest_b / 'attempts/attempt-2/queue-after-rollback.json').is_file())
                     timing = json.loads((dest_b / 'attempts/attempt-2/status.json').read_text())

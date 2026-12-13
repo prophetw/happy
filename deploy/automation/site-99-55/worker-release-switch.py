@@ -19,6 +19,7 @@ STATE = pathlib.Path('/home/dev/.happy/daemon.state.json')
 LOCK = pathlib.Path('/home/dev/.happy/daemon.state.json.lock')
 CONFIG = pathlib.Path('/etc/happy-control/worker.json')
 ALLOWED_RELEASE_ROOT = pathlib.Path('/home/dev/.local/share/happy-automation/releases')
+RUNTIME_PACKAGES = ('.', 'packages/happy-cli', 'packages/happy-agent', 'packages/happy-wire')
 MAX_DROPIN_NAME_BYTES = 180
 DROPIN_NAME_RE = re.compile(r'^[~A-Za-z0-9][~A-Za-z0-9._-]*\.conf$')
 DROPIN_SEQ_RE = re.compile(r'^~(\d{6})-[a-z0-9][a-z0-9._-]*\.conf$')
@@ -93,6 +94,123 @@ def verify_release_directory(release_path, allowed_root=None):
     if str(root) != str(resolved_root) or resolved_root == resolved_base or not resolved_root.is_relative_to(resolved_base):
         raise RuntimeError('UNSAFE_RELEASE')
     return root
+
+
+def runtime_lockfile(path):
+    # Keep status and recovery usable even if the host lacks the YAML reader.
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError('RELEASE_YAML_READER_REQUIRED') from exc
+    try:
+        lock = yaml.load(path.read_bytes(), Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader))
+    except yaml.YAMLError as exc:
+        raise RuntimeError('RELEASE_LOCKFILE_INVALID') from exc
+    if (not isinstance(lock, dict) or str(lock.get('lockfileVersion')) != '9.0'
+            or not isinstance(lock.get('importers'), dict) or not isinstance(lock.get('snapshots'), dict)):
+        raise RuntimeError('RELEASE_LOCKFILE_INVALID')
+    return lock
+
+
+def runtime_package(directory):
+    path = directory / 'package.json'
+    if not path.is_file():
+        raise RuntimeError('RELEASE_DEPENDENCY_MISSING')
+    package = json.loads(path.read_text())
+    if not isinstance(package, dict) or not isinstance(package.get('dependencies', {}), dict):
+        raise RuntimeError('RELEASE_PACKAGE_INVALID')
+    return package
+
+
+def dependency_directory(root, directory, name):
+    """Use the nearest package, following pnpm links but never searching above the release."""
+    if not re.fullmatch(r'(?:@[\w.-]+/)?[\w-][\w.-]*', name):
+        raise RuntimeError('RELEASE_PACKAGE_INVALID')
+    for base in (directory, *directory.parents):
+        candidate = base / 'node_modules' / name
+        if base.name != 'node_modules' and candidate.exists():
+            target = candidate.resolve(strict=True)
+            if root not in target.parents:
+                raise RuntimeError('RELEASE_EXTERNAL_LINK')
+            return target
+        if base == root:
+            break
+    raise RuntimeError('RELEASE_DEPENDENCY_MISSING')
+
+
+def verify_locked_packages(root, lock):
+    pending = []
+    for name in RUNTIME_PACKAGES:
+        directory = root / name
+        declared = runtime_package(directory).get('dependencies', {})
+        importer = lock['importers'].get(name)
+        locked = importer.get('dependencies', {}) if isinstance(importer, dict) else None
+        if not isinstance(locked, dict) or declared.keys() != locked.keys():
+            raise RuntimeError('RELEASE_LOCKFILE_INVALID')
+        for dep, spec in declared.items():
+            record = locked[dep]
+            if (not isinstance(spec, str) or not spec or not isinstance(record, dict)
+                    or record.get('specifier') != spec or not isinstance(record.get('version'), str)):
+                raise RuntimeError('RELEASE_LOCKFILE_INVALID')
+            version = record['version']
+            if spec.startswith('workspace:'):
+                target = dependency_directory(root, directory, dep)
+                if (not version.startswith('link:') or target != (directory / version[5:]).resolve()
+                        or target not in [root / pkg for pkg in RUNTIME_PACKAGES[1:]]
+                        or runtime_package(target).get('name') != dep):
+                    raise RuntimeError('RELEASE_DEPENDENCY_MISMATCH')
+            else:
+                pending.append((directory, dep, version))
+
+    # Follow required edges only. Peer suffixes identify snapshots, not package versions.
+    seen = set()
+    while pending:
+        directory, dep, version = pending.pop()
+        if not isinstance(dep, str) or not isinstance(version, str) or not version:
+            raise RuntimeError('RELEASE_LOCKFILE_INVALID')
+        target = dependency_directory(root, directory, dep)
+        key = f'{dep}@{version}'
+        if (target, key) in seen:
+            continue
+        seen.add((target, key))
+        package = runtime_package(target)
+        if package.get('name') != dep or package.get('version') != version.partition('(')[0]:
+            raise RuntimeError('RELEASE_DEPENDENCY_MISMATCH')
+        snapshot = lock['snapshots'].get(key)
+        children = snapshot.get('dependencies', {}) if isinstance(snapshot, dict) else None
+        if not isinstance(children, dict):
+            raise RuntimeError('RELEASE_LOCKFILE_INVALID')
+        pending.extend((target, child, ref) for child, ref in children.items())
+
+
+def verify_runtime_dependencies(root, file_hashes):
+    """Only new targets must be self-contained. A pinned baseline can still be restored."""
+    try:
+        pending = [root]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.name == '.git':
+                        raise RuntimeError('RELEASE_CONTAINS_CHECKOUT')
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.is_symlink():
+                        path = pathlib.Path(entry.path)
+                        # An external first hop can also lead back into the release.
+                        target = pathlib.Path(os.path.abspath(path.parent / os.readlink(path)))
+                        if root not in target.parents or root not in pathlib.Path(os.path.realpath(path, strict=True)).parents:
+                            raise RuntimeError('RELEASE_EXTERNAL_LINK')
+        if not (root / 'pnpm-lock.yaml').is_file():
+            raise RuntimeError('RELEASE_LOCKFILE_REQUIRED')
+        if not (root / 'node_modules').is_dir():
+            raise RuntimeError('RELEASE_MODULES_REQUIRED')
+        inputs = {str(pathlib.Path(pkg) / 'package.json') for pkg in RUNTIME_PACKAGES}
+        inputs.add('pnpm-lock.yaml')
+        if not inputs.issubset(file_hashes):
+            raise RuntimeError('RELEASE_DEPENDENCY_UNPINNED')
+        verify_locked_packages(root, runtime_lockfile(root / 'pnpm-lock.yaml'))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('RELEASE_DEPENDENCIES_UNREADABLE') from exc
 
 
 def snapshot_inventory(source, queue):
@@ -199,6 +317,9 @@ class Switch:
     def candidate_files(self):
         root = verify_release_directory(self.plan['release'])
         resolved_root = root.resolve()
+        worker = 'packages/happy-cli/bin/happy-control-worker.mjs'
+        if self.plan['newEntry'] != str(root / worker) or worker not in self.plan['fileHashes']:
+            raise RuntimeError('CANDIDATE_ENTRY_MISMATCH')
         for relative, digest in self.plan['fileHashes'].items():
             rel = pathlib.Path(relative)
             if not relative or rel.is_absolute() or '..' in rel.parts:
@@ -209,6 +330,7 @@ class Switch:
             resolved = path.resolve()
             if resolved == resolved_root or not resolved.is_relative_to(resolved_root) or not resolved.is_file() or sha(resolved) != digest:
                 raise RuntimeError('CANDIDATE_CHANGED')
+        verify_runtime_dependencies(resolved_root, self.plan['fileHashes'])
         if sha(self.root / 'candidate-worker.json') != self.plan['candidateConfigSHA256'] or sha(self.root / 'before-worker.json') != self.plan['oldConfigSHA256']: raise RuntimeError('CONFIG_CANDIDATE_CHANGED')
         if sha(self.root / 'candidate-release.conf') != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_CANDIDATE_CHANGED')
         before = json.loads((self.root / 'before-worker.json').read_text()); after = json.loads((self.root / 'candidate-worker.json').read_text())
