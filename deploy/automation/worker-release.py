@@ -27,7 +27,6 @@ STAGE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,47}$')
 UNIT_BASE_RE = re.compile(r'^happy-automation-maintenance-[A-Za-z0-9-]+$')
 
 CLI = 'packages/happy-cli/bin/happy.mjs'
-WORKER = 'packages/happy-cli/bin/happy-control-worker.mjs'
 REST = 'packages/happy-agent/dist/automation/rest/index.mjs'
 DEFAULT_POLICY = {'projectConcurrency': 5, 'machineConcurrency': None, 'projectOverrides': {}}
 HELPER_FILES = (
@@ -52,6 +51,7 @@ def load_switch_module():
 
 
 m = load_switch_module()
+WORKER = m.WORKER
 
 
 def require(condition, message):
@@ -176,17 +176,27 @@ def _verify_regular_file(path, error_code):
     return p
 
 
-def _verify_release_manifest(release_dir, expected_sha, expected_manifest_sha=None):
+def _read_target_manifest(release_dir, expected_manifest_sha):
     manifest_file = _verify_regular_file(release_dir / 'manifest.json', 'MANIFEST_CHANGED')
-    if expected_manifest_sha is not None and m.sha(manifest_file) != expected_manifest_sha:
+    data = manifest_file.read_bytes()
+    if expected_manifest_sha is not None and hashlib.sha256(data).hexdigest() != expected_manifest_sha:
         raise RuntimeError('MANIFEST_CHANGED')
+    try:
+        manifest = json.loads(data)
+    except ValueError as exc:
+        raise RuntimeError('MANIFEST_INVALID') from exc
+    require(isinstance(manifest, dict), 'MANIFEST_INVALID')
+    return manifest
+
+
+def _verify_release_manifest(release_dir, expected_sha, expected_manifest_sha=None):
+    manifest_data = _read_target_manifest(release_dir, expected_manifest_sha)
     stack_file = _verify_regular_file(release_dir / 'stack-release.json', 'RELEASE_SOURCE_CHANGED')
-    if read_json(stack_file).get('sourceSHA') != expected_sha:
+    if manifest_data.get('sourceSHA') != expected_sha or read_json(stack_file).get('sourceSHA') != expected_sha:
         raise RuntimeError('RELEASE_SOURCE_CHANGED')
-    manifest_data = read_json(manifest_file)
     files = manifest_data.get('files')
     require(isinstance(files, dict) and files, 'MANIFEST_INVALID')
-    for required_rel in (CLI, WORKER, REST):
+    for required_rel in (CLI, 'packages/happy-cli/dist/index.mjs', WORKER, m.WORKER_MAIN, REST):
         require(required_rel in files, 'MANIFEST_MISSING_ENTRYPOINT')
     resolved_root = release_dir.resolve()
     for rel, expected_hash in files.items():
@@ -953,7 +963,7 @@ class ReleaseController:
 
         cfg_info = m.CONFIG.lstat()
         fragment = m.command(['systemctl', 'show', m.UNIT, '-p', 'FragmentPath', '--value'])
-        new_manifest = read_json(new_dir / 'manifest.json')
+        new_manifest = _read_target_manifest(new_dir, stage['target']['manifestSHA256'])
         queue_dir = Path(self.env['queueBaseDir']) / hashlib.sha256(reg['machineID'].encode()).hexdigest()
         plan = {
             'directory': str(attempt_dir),

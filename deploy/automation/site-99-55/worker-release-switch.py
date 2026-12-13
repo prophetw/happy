@@ -20,6 +20,8 @@ LOCK = pathlib.Path('/home/dev/.happy/daemon.state.json.lock')
 CONFIG = pathlib.Path('/etc/happy-control/worker.json')
 ALLOWED_RELEASE_ROOT = pathlib.Path('/home/dev/.local/share/happy-automation/releases')
 RUNTIME_PACKAGES = ('.', 'packages/happy-cli', 'packages/happy-agent', 'packages/happy-wire')
+WORKER = 'packages/happy-cli/bin/happy-control-worker.mjs'
+WORKER_MAIN = 'packages/happy-cli/dist/daemon/automationMain.mjs'
 MAX_DROPIN_NAME_BYTES = 180
 DROPIN_NAME_RE = re.compile(r'^[~A-Za-z0-9][~A-Za-z0-9._-]*\.conf$')
 DROPIN_SEQ_RE = re.compile(r'^~(\d{6})-[a-z0-9][a-z0-9._-]*\.conf$')
@@ -308,19 +310,36 @@ class Switch:
         if u['DropInPaths'].strip() not in expected: raise RuntimeError('UNOWNED_UNIT_DROPIN')
         return u
 
+    def worker_command(self, entry):
+        return f"{self.plan['nodeExecutable']} {entry} --config {CONFIG}"
+
     def effective_entry(self, entry):
         raw = command(['systemctl', 'show', UNIT, '-p', 'ExecStart', '--value'])
-        expected = self.plan['nodeExecutable'] + ' ' + entry + ' --config ' + str(CONFIG)
-        if re.findall(r'argv\[\]=(.*?) ;', raw) != [expected]:
+        if re.findall(r'argv\[\]=(.*?) ;', raw) != [self.worker_command(entry)]:
             raise RuntimeError('EFFECTIVE_WORKER_ENTRY_MISMATCH')
+
+    def candidate_dropin(self):
+        data = (self.root / 'candidate-release.conf').read_bytes()
+        if hashlib.sha256(data).hexdigest() != self.plan['dropinSHA256']:
+            raise RuntimeError('DROPIN_CANDIDATE_CHANGED')
+        # Both supported templates reset ExecStart and set one command in [Service].
+        # Still check systemd's merged argv after reload and before starting the worker.
+        lines = [line.strip() for line in data.decode().splitlines()
+                 if line.strip() and not line.lstrip().startswith(('#', ';'))]
+        commands = [line for line in lines if re.match(r'ExecStart\s*=', line)]
+        if (not lines or lines[0] != '[Service]' or any(line.startswith('[') or line.endswith('\\') for line in lines[1:])
+                or commands != ['ExecStart=', 'ExecStart=' + self.worker_command(self.plan['newEntry'])]):
+            raise RuntimeError('CANDIDATE_ENTRY_MISMATCH')
+        return data
 
     def candidate_files(self):
         root = verify_release_directory(self.plan['release'])
         resolved_root = root.resolve()
-        worker = 'packages/happy-cli/bin/happy-control-worker.mjs'
-        if self.plan['newEntry'] != str(root / worker) or worker not in self.plan['fileHashes']:
+        files = self.plan.get('fileHashes')
+        if (self.plan.get('newEntry') != str(root / WORKER) or not isinstance(files, dict)
+                or WORKER not in files or WORKER_MAIN not in files):
             raise RuntimeError('CANDIDATE_ENTRY_MISMATCH')
-        for relative, digest in self.plan['fileHashes'].items():
+        for relative, digest in files.items():
             rel = pathlib.Path(relative)
             if not relative or rel.is_absolute() or '..' in rel.parts:
                 raise RuntimeError('CANDIDATE_CHANGED')
@@ -330,10 +349,13 @@ class Switch:
             resolved = path.resolve()
             if resolved == resolved_root or not resolved.is_relative_to(resolved_root) or not resolved.is_file() or sha(resolved) != digest:
                 raise RuntimeError('CANDIDATE_CHANGED')
-        verify_runtime_dependencies(resolved_root, self.plan['fileHashes'])
-        if sha(self.root / 'candidate-worker.json') != self.plan['candidateConfigSHA256'] or sha(self.root / 'before-worker.json') != self.plan['oldConfigSHA256']: raise RuntimeError('CONFIG_CANDIDATE_CHANGED')
-        if sha(self.root / 'candidate-release.conf') != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_CANDIDATE_CHANGED')
-        before = json.loads((self.root / 'before-worker.json').read_text()); after = json.loads((self.root / 'candidate-worker.json').read_text())
+        verify_runtime_dependencies(resolved_root, files)
+        prior = (self.root / 'before-worker.json').read_bytes()
+        candidate = (self.root / 'candidate-worker.json').read_bytes()
+        if (hashlib.sha256(candidate).hexdigest() != self.plan['candidateConfigSHA256']
+                or hashlib.sha256(prior).hexdigest() != self.plan['oldConfigSHA256']):
+            raise RuntimeError('CONFIG_CANDIDATE_CHANGED')
+        before, after = json.loads(prior), json.loads(candidate)
         if self.plan.get('configChange') == 'none':
             pass
         elif self.plan.get('configChange') == 'directory-selection':
@@ -349,6 +371,8 @@ class Switch:
         else:
             before['registration']['projects'] = self.plan['candidateProjects']
         if before != after: raise RuntimeError('UNEXPECTED_WORKER_CONFIG_DELTA')
+        # Install exactly the bytes verified before stopping the old process.
+        return candidate, self.candidate_dropin()
 
     def config_metadata(self):
         info = CONFIG.lstat()
@@ -424,7 +448,9 @@ class Switch:
         return changed
 
     def run(self):
-        self.record('preflight'); self.candidate_files(); u = self.verify_base(); old = process(self.plan['oldPID']); m = metadata()
+        self.record('preflight')
+        config_bytes, dropin_bytes = self.candidate_files()
+        u = self.verify_base(); old = process(self.plan['oldPID']); m = metadata()
         verify_dropin_precedence(self.dropin, self.plan.get('expectedDropInPaths', [item['path'] for item in self.plan.get('priorDropIns', [])]))
         if not old or old['startTicks'] != self.plan['oldStartTicks'] or self.plan['oldEntry'].encode() not in old['args'] or old['exe'] != self.plan['nodeExecutable'] or old['uid'] != 1000 or int(u['MainPID']) != old['pid'] or not m or m.get('pid') != old['pid']: raise RuntimeError('OLD_WORKER_IDENTITY_CHANGED')
         self.effective_entry(self.plan['oldEntry'])
@@ -446,9 +472,9 @@ class Switch:
         self.config_metadata()
         if sha(CONFIG) != self.plan['oldConfigSHA256']: raise RuntimeError('LIVE_CONFIG_CHANGED')
         if self.plan.get('configChange') != 'none':
-            atomic(CONFIG, (self.root / 'candidate-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
+            atomic(CONFIG, config_bytes, self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
         self.dropin.parent.mkdir(mode=0o755, exist_ok=True); self.install_attempted = True
-        atomic(self.dropin, (self.root / 'candidate-release.conf').read_bytes(), identity=self.dropin_identity); self.reconcile_dropin()
+        atomic(self.dropin, dropin_bytes, identity=self.dropin_identity); self.reconcile_dropin()
         command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['newEntry']); self.record('starting-new-worker'); started_us = int(time.monotonic() * 1000000);
         try: command(['systemctl', 'start', UNIT])
         finally: self.capture_started(self.plan['newEntry'], started_us)

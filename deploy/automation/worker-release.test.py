@@ -462,6 +462,24 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'RELEASE_LOCKFILE_INVALID'):
                         wr._verify_release_manifest(root, f.git['stage_b'], sha_file(manifest))
 
+    def test_plan_uses_the_pinned_manifest_for_both_entrypoints_and_their_modules(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = self._build_fixture(Path(td))
+            path = f.pkg_b / 'manifest.json'
+            original = json.loads(path.read_text())
+            for entry in [wr.CLI, 'packages/happy-cli/dist/index.mjs', wr.WORKER, sw.WORKER_MAIN]:
+                with self.subTest(entry=entry):
+                    files = dict(original['files'])
+                    del files[entry]
+                    path.write_text(json.dumps({**original, 'files': files}))
+                    with self.assertRaisesRegex(RuntimeError, 'MANIFEST_MISSING_ENTRYPOINT'):
+                        wr._verify_release_manifest(f.pkg_b, f.git['stage_b'], sha_file(path))
+            path.write_text(json.dumps({**original, 'sourceSHA': f.git['stage_a']}))
+            with self.assertRaisesRegex(RuntimeError, 'RELEASE_SOURCE_CHANGED'):
+                wr._verify_release_manifest(f.pkg_b, f.git['stage_b'], sha_file(path))
+            with self.assertRaisesRegex(RuntimeError, 'MANIFEST_CHANGED'):
+                wr._read_target_manifest(f.pkg_b, f.man_b)
+
     def test_manifest_rejects_broken_stage_chain_unsafe_dirs_tampered_hashes_and_incompatible_targets(self):
         with tempfile.TemporaryDirectory() as td:
             f = self._build_fixture(Path(td))

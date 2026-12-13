@@ -36,7 +36,7 @@ class SwitchSafety(unittest.TestCase):
  def test_changed_process_fails_before_stop_or_config_write(self):
   with tempfile.TemporaryDirectory() as root:
    s=self.fixture(root)
-   with patch.object(s,'record'),patch.object(s,'candidate_files'),patch.object(s,'verify_base',return_value={'MainPID':'123'}),patch.object(m,'process',return_value=None),patch.object(m,'metadata',return_value=None),patch.object(s,'stop') as stop,patch.object(m,'atomic') as atomic:
+   with patch.object(s,'record'),patch.object(s,'candidate_files',return_value=(b'{}',b'')),patch.object(s,'verify_base',return_value={'MainPID':'123'}),patch.object(m,'process',return_value=None),patch.object(m,'metadata',return_value=None),patch.object(s,'stop') as stop,patch.object(m,'atomic') as atomic:
     with self.assertRaisesRegex(RuntimeError,'OLD_WORKER_IDENTITY_CHANGED'):s.run()
     stop.assert_not_called();atomic.assert_not_called();self.assertFalse(s.stop_attempted)
  def test_unknown_owner_metadata_is_retained_no_restart_or_lock_steal(self):
@@ -126,42 +126,101 @@ class SwitchSafety(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError,'UNOWNED_UNIT_DROPIN'):s.verify_base()
    with patch.object(pathlib.Path,'lstat',return_value=fake),patch.object(m,'sha',return_value='expected'),patch.object(m,'unit',return_value=unit):
     with self.assertRaisesRegex(RuntimeError,'PRIOR_DROPIN_CHANGED'):s.verify_base()
- def test_candidate_allows_only_the_explicit_directory_policy_and_keeps_projects_credentials_unchanged(self):
+ def candidate(self, root):
   import json
-  with tempfile.TemporaryDirectory() as root:
-   s=self.fixture(root);release=pathlib.Path(root)/'fixture-only'
-   worker='packages/happy-cli/bin/happy-control-worker.mjs'
-   (release/worker).parent.mkdir(parents=True);(release/worker).write_text('export {}')
-   packages=['.', 'packages/happy-cli','packages/happy-agent','packages/happy-wire']
-   (release/'pnpm-lock.yaml').write_text(json.dumps({'lockfileVersion':'9.0','importers':dict.fromkeys(packages,{}),'snapshots':{}}))
-   (release/'node_modules').mkdir()
-   for package in packages:
-    (release/package).mkdir(parents=True,exist_ok=True);(release/package/'package.json').write_text('{}')
+  switch = self.fixture(root)
+  release = pathlib.Path(root) / 'new'
+  worker = 'packages/happy-cli/bin/happy-control-worker.mjs'
+  main = 'packages/happy-cli/dist/daemon/automationMain.mjs'
+  for entry in (worker, main):
+   (release / entry).parent.mkdir(parents=True)
+   (release / entry).write_text('export {}')
+  importers = {pkg: {} for pkg in ('.', 'packages/happy-cli', 'packages/happy-agent', 'packages/happy-wire')}
+  for pkg in importers:
+   (release / pkg).mkdir(parents=True, exist_ok=True)
+   (release / pkg / 'package.json').write_text('{}')
+  (release / 'packages/happy-cli/package.json').write_text('{"dependencies":{"runtime":"1.0.0"}}')
+  importers['packages/happy-cli']['dependencies'] = {'runtime': {'specifier': '1.0.0', 'version': '1.0.0'}}
+  lock = {'lockfileVersion': '9.0', 'importers': importers, 'snapshots': {'runtime@1.0.0': {}}}
+  (release / 'pnpm-lock.yaml').write_text(json.dumps(lock))
+  hashes = {str(p.relative_to(release)): m.sha(p) for p in release.rglob('*') if p.is_file()}
+  (release / 'node_modules/runtime').mkdir(parents=True)
+  (release / 'node_modules/runtime/package.json').write_text('{"name":"runtime","version":"1.0.0"}')
+  dropin = switch.root / 'candidate-release.conf'
+  dropin.write_text(f'[Service]\nExecStart=\nExecStart=/node {release / worker} --config {m.CONFIG}\n')
+  switch.plan.update(release=str(release), newEntry=str(release / worker), fileHashes=hashes,
+                     dropinSHA256=m.sha(dropin), configChange='none')
+  self.config_files(switch, {}, {})
+  return switch
+
+ def config_files(self, switch, before, after):
+  import json
+  for filename, data, key in [('before-worker.json', before, 'oldConfigSHA256'),
+                              ('candidate-worker.json', after, 'candidateConfigSHA256')]:
+   path = switch.root / filename
+   path.write_text(json.dumps(data))
+   switch.plan[key] = m.sha(path)
+
+ def test_candidate_allows_only_the_explicit_directory_policy_and_keeps_projects_credentials_unchanged(self):
+  with tempfile.TemporaryDirectory() as root, patch.object(m, 'ALLOWED_RELEASE_ROOT', pathlib.Path(root)):
+   s = self.candidate(root)
    before={'registration':{'projects':[{'id':'existing','directory':'/fixture/existing'}]},'secrets':{'fixture':'reference-only'}}
    after={**before,'registration':{**before['registration'],'directorySelection':{'roots':['/home/dev/code']}}}
-   for name,data in [('before-worker.json',before),('candidate-worker.json',after)]: (pathlib.Path(root)/name).write_text(json.dumps(data))
-   hashes={str(path.relative_to(release)):'drop' for path in release.rglob('*') if path.is_file()}
-   s.plan.update({'release':str(release),'newEntry':str(release/worker),'fileHashes':hashes,'configChange':'directory-selection','authorizedDirectoryRoots':['/home/dev/code'],'expectedDirectorySelection':None})
-   def digest(path):return 'old' if str(path).endswith('before-worker.json') else 'new' if str(path).endswith('candidate-worker.json') else 'drop'
-   with patch.object(m,'sha',side_effect=digest),patch.object(m,'ALLOWED_RELEASE_ROOT',pathlib.Path(root)):
-    s.candidate_files();s.plan['authorizedDirectoryRoots']=['/']
-    with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
-    s.plan['authorizedDirectoryRoots']=['/home/dev/code'];after['secrets']['fixture']='different-reference';(pathlib.Path(root)/'candidate-worker.json').write_text(json.dumps(after))
-    with self.assertRaisesRegex(RuntimeError,'UNEXPECTED_WORKER_CONFIG_DELTA'):s.candidate_files()
-    before['registration']['directorySelection']={'roots':['/fixture']};s.plan['expectedDirectorySelection']=before['registration']['directorySelection'];(pathlib.Path(root)/'before-worker.json').write_text(json.dumps(before))
-    with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
- def test_standalone_plan_rejects_an_external_entry_or_dependency_before_stopping_worker(self):
-  with tempfile.TemporaryDirectory() as root,patch.object(m,'ALLOWED_RELEASE_ROOT',pathlib.Path(root)):
-   s=self.fixture(root);release=pathlib.Path(root)/'new'
-   worker='packages/happy-cli/bin/happy-control-worker.mjs'
-   (release/worker).parent.mkdir(parents=True);(release/worker).write_text('export {}')
-   s.plan.update({'release':str(release),'fileHashes':{worker:m.sha(release/worker)}})
-   with self.assertRaisesRegex(RuntimeError,'CANDIDATE_ENTRY_MISMATCH'):s.candidate_files()
-   s.plan['newEntry']=str(release/worker)
-   (release/'packages/happy-cli/node_modules').symlink_to(root)
-   with patch.object(s,'record'),patch.object(s,'stop') as stop:
-    with self.assertRaisesRegex(RuntimeError,'RELEASE_EXTERNAL_LINK'):s.run()
-    stop.assert_not_called();self.assertFalse(s.stop_attempted)
+   self.config_files(s, before, after)
+   s.plan.update(configChange='directory-selection', authorizedDirectoryRoots=['/home/dev/code'], expectedDirectorySelection=None)
+   s.candidate_files()
+   s.plan['authorizedDirectoryRoots']=['/']
+   with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
+   s.plan['authorizedDirectoryRoots']=['/home/dev/code']
+   after['secrets']={'fixture':'different-reference'}
+   self.config_files(s, before, after)
+   with self.assertRaisesRegex(RuntimeError,'UNEXPECTED_WORKER_CONFIG_DELTA'):s.candidate_files()
+   before['registration']['directorySelection']={'roots':['/fixture']}
+   s.plan['expectedDirectorySelection']=before['registration']['directorySelection']
+   self.config_files(s, before, after)
+   with self.assertRaisesRegex(RuntimeError,'UNAPPROVED_DIRECTORY_POLICY'):s.candidate_files()
+
+ def assert_blocked_before_stop(self, switch, reason):
+  with patch.object(switch, 'record'), patch.object(switch, 'stop') as stop, patch.object(m, 'atomic') as write, \
+       patch.object(switch, 'verify_base', side_effect=AssertionError('invalid candidate reached live checks')):
+   with self.assertRaisesRegex(RuntimeError, reason):
+    switch.run()
+   stop.assert_not_called()
+   write.assert_not_called()
+   self.assertFalse(switch.stop_attempted)
+
+ def test_standalone_plan_binds_both_worker_files_and_the_dropin_before_stop(self):
+  with tempfile.TemporaryDirectory() as root, patch.object(m, 'ALLOWED_RELEASE_ROOT', pathlib.Path(root)):
+   s = self.candidate(root)
+   s.candidate_files()
+   with patch.dict(s.plan, newEntry='/other/worker'):
+    self.assert_blocked_before_stop(s, 'CANDIDATE_ENTRY_MISMATCH')
+   for entry in ['packages/happy-cli/bin/happy-control-worker.mjs', 'packages/happy-cli/dist/daemon/automationMain.mjs']:
+    with self.subTest(entry=entry), patch.dict(s.plan['fileHashes']):
+     del s.plan['fileHashes'][entry]
+     self.assert_blocked_before_stop(s, 'CANDIDATE_ENTRY_MISMATCH')
+   dropin = s.root / 'candidate-release.conf'
+   good = dropin.read_text()
+   dropin.write_text(good + '# changed\n')
+   self.assert_blocked_before_stop(s, 'DROPIN_CANDIDATE_CHANGED')
+   for invalid in [good.replace(s.plan['newEntry'], '/other/worker'), good + 'ExecStart=/other/worker\n']:
+    dropin.write_text(invalid)
+    s.plan['dropinSHA256'] = m.sha(dropin)
+    self.assert_blocked_before_stop(s, 'CANDIDATE_ENTRY_MISMATCH')
+
+ def test_standalone_plan_rechecks_the_installed_dependency_before_stop(self):
+  with tempfile.TemporaryDirectory() as root, patch.object(m, 'ALLOWED_RELEASE_ROOT', pathlib.Path(root)):
+   s = self.candidate(root)
+   s.candidate_files()
+   release = pathlib.Path(s.plan['release'])
+   package = release / 'node_modules/runtime/package.json'
+   package.write_text('{"name":"runtime","version":"2.0.0"}')
+   self.assert_blocked_before_stop(s, 'RELEASE_DEPENDENCY_MISMATCH')
+   package.unlink()
+   self.assert_blocked_before_stop(s, 'RELEASE_DEPENDENCY_MISSING')
+   (release / 'packages/happy-cli/node_modules').symlink_to(root)
+   self.assert_blocked_before_stop(s, 'RELEASE_EXTERNAL_LINK')
+
  def test_next_dropin_name_sorts_after_long_z_prefix_without_growing_and_bounds_length(self):
   legacy=['/etc/systemd/system/happy-automation-worker.service.d/'+('z'*129)+'-twofix-099265003ce3.conf']
   first=m.next_dropin_name(legacy,'stage-a-0b928a698')
