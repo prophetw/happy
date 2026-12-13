@@ -69,6 +69,7 @@ import { formatAgyPromptWithAttachments, prepareAgyImageAttachments } from './im
 import { AgyPermissionHandler } from './permissionHandler';
 import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import { AgyTokenSpeedTracker } from './tokenSpeed';
+import { AgyTurnProgress } from './turnProgress';
 import { speedSampleUsage } from '@/utils/tokenSpeed';
 import { AgyQuotaStore, type AgyStatusLineQuota } from './statusLine';
 import {
@@ -295,6 +296,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   let abortCount = 0;
   let sentCommandGuidance = false;
   const tokenSpeed = new AgyTokenSpeedTracker();
+  let progress: AgyTurnProgress | undefined;
 
   let displayedModel = initialModel;
   let reportedModel = initialModel;
@@ -426,6 +428,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   };
 
   const onBackendMessage = (msg: AgentMessage) => {
+    progress?.observe(msg);
     if (verbose) {
       log(`Backend message: ${msg.type}`);
     }
@@ -678,6 +681,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
   const keepAliveInterval = setInterval(() => {
     session.keepAlive(thinking, 'remote');
+    progress?.check();
   }, 2000);
 
   async function handleAbort() {
@@ -685,6 +689,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     // Mark cancellation before awaiting the backend: it may resolve the turn
     // while cancel() itself is still settling (notably the SDK bridge).
     abortCount += 1;
+    progress = undefined;
     tokenSpeed.interrupt();
     permissionHandler.abortAll();
     try {
@@ -969,6 +974,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       if (abortCountAtTurnStart !== abortCount) continue;
       sendEnvelopes(sessionManager.startTurn());
       tokenSpeed.startTurn();
+      if (backend instanceof AgyBackend) {
+        progress = new AgyTurnProgress(text => sendEnvelopes(sessionManager.service(text)));
+      }
       try {
         if (acpBackend) {
           const previousModel = session.getMetadata()?.currentModelCode;
@@ -1045,6 +1053,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           cancelled ? undefined : failure?.errorCode));
         taskSleep?.settledWithoutCheckpoint(batch.seq);
       } finally {
+        progress = undefined;
         tokenSpeed.finishTurn();
         if (lastContextUsage && (tokenSpeed.tokensPerSecond !== undefined || Object.keys(tokenSpeed.generationUsage).length > 0)) {
           sendUsageEnvelope(createEnvelope('agent', { t: 'service', text: '' }, { usage: lastContextUsage }));

@@ -310,6 +310,58 @@ describe('AGY session push notifications', () => {
     await onMessage({ content: { text }, meta: {} });
   }
 
+  it('publishes deduplicated silence/recovery notices and never pushes done for print_timeout', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const timers = vi.spyOn(globalThis, 'setInterval');
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const frame = (event: object) => stdout.emit('data', JSON.stringify(event) + '\n');
+    const tool = (state: string) => frame({ event: 'step_update', step_update: { step_index: 2, step_type: 'tool',
+      state, tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'private-command' } } } });
+    const child = Object.assign(new EventEmitter(), { stdout, stderr, killed: false,
+      stdin: Object.assign(new EventEmitter(), { writable: true, write: vi.fn(), end: vi.fn() }), kill: vi.fn() });
+    child.kill.mockImplementation(() => { child.killed = true; queueMicrotask(() => child.emit('close', 0)); return true; });
+    mocks.createBackend.mockImplementationOnce(options => new AgyBackend({ ...options,
+      spawnFn: (() => {
+        queueMicrotask(() => frame({ event: 'init', conversation_id: 'long' }));
+        return child;
+      }) as unknown as SpawnFn,
+    }));
+    await start('cli');
+    const tick = timers.mock.calls.find(([, ms]) => ms === 2000)![0] as () => void;
+    const frames = () => session.sendSessionProtocolMessage.mock.calls.map(([e]) => e);
+    const notices = () => frames().filter(e => e.ev.t === 'service' && e.ev.text).map(e => e.ev.text);
+    await send('long');
+    await vi.waitFor(() => expect(child.stdin.write).toHaveBeenCalledOnce());
+    tool('ACTIVE');
+    now = 119999;
+    tick();
+    tool('ACTIVE');
+    stderr.emit('data', 'private-stderr');
+    expect(notices()).toHaveLength(0);
+    now++;
+    tick();
+    now += 3600000;
+    tick();
+    expect(notices()).toEqual([expect.stringContaining('等待 1 个工具')]);
+    expect(turnStatuses()).toEqual([]);
+    tool('DONE');
+    now += 120000;
+    tick();
+    expect(notices()).toEqual([expect.any(String), expect.stringContaining('有新进展'), expect.stringContaining('等待模型')]);
+    frame({ event: 'result', result: { status: 'SUCCESS', finished_reason: 'print_timeout' } });
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['partial']));
+    now += 120000;
+    tick();
+    expect(notices()).toHaveLength(4);
+    expect(notices().join('')).not.toContain('private-');
+    expect(frames().find(e => e.ev.t === 'turn-end').ev.errorCode).toBe('agyPrintTimeout');
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(child.stdin.write).toHaveBeenCalledOnce();
+    expect(mocks.post.mock.calls.map(([, body]) => body.data.kind)).toEqual(['permission']);
+  });
+
   it('returns the actual result beyond the former one-hour limit and still honors abort', async () => {
     const formerLimitMs = 60 * 60_000;
     const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });

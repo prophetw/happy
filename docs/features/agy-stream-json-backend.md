@@ -45,8 +45,8 @@ agy child process  ──NDJSON over stdout──▶  StreamJsonParser ──▶
    Startup completes when the child emits `{"event":"init","conversation_id":...}`;
    the conversation id is stored and surfaced via `onConversationId` listeners.
 2. **Turn**: `sendPrompt()` writes `{"event":"user","message":{"content":...}}` to
-   the child's stdin and resolves when a `result` event with `status: "SUCCESS"`
-   arrives for the turn. Turns are serialized by the message queue in `runAgy.ts`.
+   the child's stdin once. The runner serializes prompts in `runStreamJsonAgy.ts`.
+   A success requires a confirmed result and no outstanding calls from that prompt.
 3. **Model switch**: the client's model picker applies the new model to the
    *next* user message via `meta.model`. `runAgy.ts` calls
    `backend.setModel()` and updates session metadata (`currentModelCode`) so the
@@ -59,12 +59,13 @@ it was started with. To make client-side model changes actually take effect:
 
 - `AgyBackend.setModel()` compares the resolved model against the current one.
   Unchanged → no-op.
-- If the child is alive and **no turn is running**, the child is killed
+- If the child is alive and **no turn or tool is running**, the child is killed
   (`SIGTERM`) immediately; the next `sendPrompt()` respawns with the new
   `--model` and the same `--conversation <id>` (context preserved).
 - If a turn **is running**, killing mid-turn would fail the in-flight prompt,
   so the restart is deferred via `pendingModelRestart` and executed in the
-  `sendPrompt()` `finally` block after the turn settles.
+  `sendPrompt()` `finally` block after the turn settles. An outstanding tool
+  defers the switch. A prompt requiring the switch is refused with `agyModelBusy`.
 
 Consequence: the model reported in session metadata and the model actually in
 use can briefly diverge while a turn is in flight; they converge once the turn
@@ -95,6 +96,30 @@ The stream-json backend passes `--print-timeout 0s` by default so a turn can
 finish its background work regardless of elapsed time. Callers can pass an
 explicit `printTimeout` when they need a deadline. Users can still cancel an
 active turn through Happy.
+
+## Progress and recovery
+
+- After two minutes without new model content, a new call or a tool result,
+  Happy posts one service message on that turn. A subsequent progress event
+  reports recovery. Heartbeats and token counts do not reset this clock.
+  Neither notice contains command text. Long tasks keep running.
+- `finished_reason=print_timeout` takes precedence over `SUCCESS`. This
+  produces `partial/agyPrintTimeout`. A success with pending tools produces
+  `partial/agyToolsPending`. Neither sends a completion push or a sleep
+  checkpoint. A late tool result updates the original call and turn only.
+- The parser keys native steps within one child and assigns distinct wire
+  call IDs. Error states and nonzero exit codes in the AGY 1.5.30
+  `run_command` header mark the tool as failed. A model answer may still
+  explain a failed command. A current tool failure plus a native error stays
+  failed or partial even with an answer.
+- EOF flushes a final complete JSON record without a newline. After process
+  exit, wait at most 500 ms for inherited pipes. Losing the result after
+  dispatch yields `agyTurnUnconfirmed`. Cancel requests signal only the
+  owned child. Report whether it exits within five seconds. An unconfirmed
+  cancellation blocks automatic replacement. External effects can outlive AGY.
+- Never replay a command on timeout. Check its receipt, process and target
+  state before deciding how to continue. For input-free Windows commands
+  under WSL, see `deploy/automation/wsl-powershell.sh` and `DEPLOY.md`.
 
 ## External Dependencies
 

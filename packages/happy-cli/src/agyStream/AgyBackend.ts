@@ -262,9 +262,10 @@ export class AgyBackend implements AgentBackend {
       });
 
       this.currentTurn = {
-        onStepUpdate: ({ step_update: step }) => {
+        onStepUpdate: ({ step_update: step }, timingOnly) => {
           if (!step) return;
           this.onStepUpdate?.(step);
+          if (timingOnly) return;
           if (step.step_type === 'agent_response') {
             if (responseStep !== step.step_index) response = '';
             responseStep = step.step_index;
@@ -471,7 +472,7 @@ export class AgyBackend implements AgentBackend {
         conversationId: () => this.conversationId,
         onInit: event => this.currentTurn?.onInit?.(event),
         onResult: event => this.currentTurn?.onResult?.(event),
-        onStepUpdate: event => this.currentTurn?.onStepUpdate?.(event),
+        onStepUpdate: (event, timingOnly) => this.currentTurn?.onStepUpdate?.(event, timingOnly),
         onMessage: message => {
           if (this.currentTurn) this.currentTurn.onMessage?.(message);
           else if (message.type === 'tool-result') this.emit(message);

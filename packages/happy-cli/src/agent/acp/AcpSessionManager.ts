@@ -78,7 +78,7 @@ export class AcpSessionManager {
 
   service(text: string): SessionEnvelope[] {
     if (!this.currentTurnId) return [];
-    return [createEnvelope('agent', { t: 'service', text }, turnOptions(this.currentTurnId, this.nextTime()))];
+    return [...this.flush(), createEnvelope('agent', { t: 'service', text }, turnOptions(this.currentTurnId, this.nextTime()))];
   }
 
   startTurn(): SessionEnvelope[] {

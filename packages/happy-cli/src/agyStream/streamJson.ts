@@ -92,7 +92,7 @@ export type AgyStreamEvent =
 export interface StreamJsonParserOptions {
   conversationId?: () => string | null;
   onInit?: (event: AgyInitEvent) => void;
-  onStepUpdate?: (event: AgyStepUpdateEvent) => void;
+  onStepUpdate?: (event: AgyStepUpdateEvent, timingOnly?: boolean) => void;
   onResult?: (event: AgyResultEvent) => void;
   onMessage?: (message: AgentMessage) => void;
   onRawLine?: (line: string) => void;
@@ -102,7 +102,7 @@ export interface StreamJsonParserOptions {
 export class StreamJsonParser {
   private buffer = '';
   private readonly activeToolCalls = new Map<number, { callId: string; toolName: string; turn: number }>();
-  private readonly finishedTools = new Set<number>();
+  private readonly finishedTools = new Map<number, number>();
   private turn = 0;
   private inputIndex?: number;
 
@@ -181,7 +181,13 @@ export class StreamJsonParser {
         if (step.step_type === 'tool') {
           const index = step.step_index;
           const active = this.activeToolCalls.get(index);
-          if (!Number.isSafeInteger(index) || this.finishedTools.has(index) || (active && step.state === 'ACTIVE')) break;
+          if (!Number.isSafeInteger(index)) break;
+          const owner = this.finishedTools.get(index);
+          if (owner !== undefined || (active && step.state === 'ACTIVE')) {
+            // Timing must still exclude repeated activity on the same native step.
+            if ((owner ?? active?.turn) === this.turn) this.options.onStepUpdate?.(stepEv, true);
+            break;
+          }
           if (!active && this.inputIndex !== undefined && index < this.inputIndex) break;
           if (active && active.turn !== this.turn) {
             this.handleTool(step);
@@ -260,7 +266,7 @@ export class StreamJsonParser {
     }
     if (!terminal) return;
     this.activeToolCalls.delete(index);
-    this.finishedTools.add(index);
+    this.finishedTools.set(index, call.turn);
     // AGY 1.5.30 reports run_command as DONE even for nonzero exit codes.
     // Read only its header, never search the command's own output.
     const header = typeof info?.output === 'string' && /^Command exited with code (-?\d+)\.(?:\r?\n|$)/.exec(info.output);
