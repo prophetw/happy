@@ -37,7 +37,7 @@ export function canonicalRepository(root: string): string {
  * a second checkout while the original Git process is still running.
  */
 export async function workspaceGit(cwd: string, args: string[], lockFD?: number, timeoutMs = 30_000, indexFile?:string,
-    options: { isolatedConfig?: boolean; input?: string } = {}): Promise<string> {
+    options: { isolatedConfig?: boolean; input?: string; onStdout?: () => void } = {}): Promise<string> {
     return new Promise((resolve, reject) => {
         const stdio = [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] as ('ignore' | 'pipe' | number)[];
         if (lockFD !== undefined) stdio.push(lockFD);
@@ -48,7 +48,11 @@ export async function workspaceGit(cwd: string, args: string[], lockFD?: number,
         child.stdin?.end(options.input);
         let output = '', bytes = 0, timedOut = false;
         let killTimer:ReturnType<typeof setTimeout>|undefined;
-        child.stdout?.on('data', data => { bytes += data.length; if (bytes <= 1024*1024) output += data; });
+        child.stdout?.on('data', data => {
+            if (options.onStdout) return options.onStdout();
+            bytes += data.length;
+            if (bytes <= 1024*1024) output += data;
+        });
         child.stderr?.on('data', data => { bytes += data.length; });
         const stop=(signal:NodeJS.Signals)=>{if(child.pid)try{process.kill(-child.pid,signal);}catch {/* Already exited. */}};
         const timer = setTimeout(() => { timedOut = true;stop('SIGTERM');killTimer=setTimeout(()=>stop('SIGKILL'),750); },timeoutMs);
@@ -409,10 +413,16 @@ export function workspaceBranch(w: Workspace) {
     return w.branch ? gitOptional(w.cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']) : null;
 }
 
-export function workspaceResult(w: Workspace) {
+export async function workspaceResult(w: Workspace) {
     verifyWorkspace(w);
     if (restrictedExecution(w.execution.mode) || w.repository === w.root || w.execution.candidate?.kind === 'commit') return {};
-    return { resultCommit: git(w.cwd,['rev-parse','--verify','HEAD^{commit}']), worktreeDirty: Boolean(git(w.cwd,['status','--porcelain=v1','--untracked-files=all'])) };
+    const resultCommit = git(w.cwd, ['rev-parse', '--verify', 'HEAD^{commit}']);
+    // A large status listing must not prevent a finished turn from releasing its slot.
+    // Drain stdout without buffering paths, and still require Git to exit successfully.
+    let worktreeDirty = false;
+    await workspaceGit(w.cwd, ['status', '--porcelain=v1', '--untracked-files=normal'], undefined, undefined, undefined,
+        { onStdout: () => { worktreeDirty = true; } });
+    return { resultCommit, worktreeDirty };
 }
 
 // A snapshot is captured after the scheduler reserves the checkout and before

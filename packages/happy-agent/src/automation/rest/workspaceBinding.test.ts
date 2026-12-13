@@ -24,12 +24,21 @@ function setup() {
 }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
-it('accepts a task that commits on the assigned branch and reports that branch', () => {
+it('accepts a task that commits on the assigned branch and reports that branch', async () => {
     const f = setup();
     writeFileSync(join(f.cwd, 'fix.txt'), 'work'); git(f.cwd, 'add', 'fix.txt'); git(f.cwd, 'commit', '-qm', 'fix');
     expect(verifyWorkspace(f.workspace)).toEqual({ branch: f.branch });
     expect(workspaceBranch(f.workspace)).toBe(f.branch);
-    expect(workspaceResult(f.workspace).resultCommit).toBe(git(f.cwd, 'rev-parse', 'HEAD'));
+    expect(await workspaceResult(f.workspace)).toEqual({ resultCommit: git(f.cwd, 'rev-parse', 'HEAD'), worktreeDirty: false });
+    mkdirSync(join(f.cwd, 'new'));
+    writeFileSync(join(f.cwd, 'new', 'untracked'), 'change');
+    expect((await workspaceResult(f.workspace)).worktreeDirty).toBe(true);
+});
+
+it('rejects a failed Git status instead of reporting a clean checkout', async () => {
+    const f = setup();
+    writeFileSync(join(git(f.cwd, 'rev-parse', '--absolute-git-dir'), 'index'), 'bad index');
+    await expect(workspaceResult(f.workspace)).rejects.toThrow('WORKTREE_PREPARATION_UNCONFIRMED');
 });
 
 it('accepts a new branch created from the assigned history and reports the real branch', () => {

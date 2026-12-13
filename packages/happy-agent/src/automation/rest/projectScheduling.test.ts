@@ -77,6 +77,38 @@ it('default policy runs five independent Git worktrees in five overlapping real 
     }
 },30000);
 
+it.each([1, 5])('releases a completed turn after restart with a live process and oversized Git status (limit %i)', async limit => {
+    const f = setup({ projectConcurrency: limit });
+    const first = await f.start(0, 'first');
+    for (let i = 1; i < limit; i++) await f.start(0, 'active-' + i);
+    const next = await f.start(0, 'next');
+    await f.start(1, 'other-project');
+    await f.tick();
+    const waiting = f.state('next');
+    expect(waiting).toMatchObject({ state: 'queued', reason: 'project-limit', dispatched: false });
+    expect(f.state('other-project').state).toBe('running');
+    expect(f.queue.tasks().filter(t => t.state === 'running')).toHaveLength(limit + 1);
+    f.release('first');
+    await until(() => f.workers[0].messages(first.sessionID).at(-1)?.content.content.ev?.t === 'turn-end');
+
+    // Many long paths exceed the old 1 MiB limit even without expanding untracked directories.
+    const repo = f.projects[0].directory;
+    const deep = join(repo, ...Array(8).fill('x'.repeat(200)));
+    mkdirSync(deep, { recursive: true });
+    for (let i = 0; i < 700; i++) writeFileSync(join(deep, String(i)), '');
+    git(repo, 'add', '--', deep);
+    const recovered = fixtureWorker(f.root, 'grant-0');
+    const receipt = async () => (await recovered.call('requests.get', { requestID: 'next' })).data;
+    expect(await receipt()).toMatchObject({ queueID: waiting.id, queueReason: 'project-limit', executionDispatched: false });
+    await recovered.worker.tick();
+    expect(f.state('first')).toMatchObject({ state: 'completed', worktreeDirty: true, resultCommit: git(repo, 'rev-parse', 'HEAD') });
+    expect(recovered.state(first.sessionID)).toBe('running');
+    expect(await receipt()).toMatchObject({ queueID: waiting.id, executionState: 'running', executionDispatched: true, seq: 1 });
+    await recovered.worker.tick();
+    expect(f.queue.tasks().filter(t => t.state === 'running')).toHaveLength(limit + 1);
+    for (const id of [first.sessionID, next.sessionID]) expect(recovered.messages(id).filter(m => m.localId)).toHaveLength(1);
+}, 30000);
+
 it('ordinary writes share the same checkout without needing independent worktrees',async()=>{
     const f=setup();
     for(let i=0;i<5;i++) await f.start(i,'legacy'+i);
@@ -145,7 +177,9 @@ it('different project IDs and Dot grants for one Git common directory share one 
     const b=fixtureWorker(f.root,'grant-1','worker-b');
     for(const id of ['owner-b','owner-c']) {const created=await b.call('tasks.create',{requestID:'create-'+id,projectID:'project1',machineID:'machine',execution:{mode:'worktree'}});expect(created.ok).toBe(true);await b.call('sessions.send',{requestID:id,sessionID:created.data.sessionID,text:id+'.txt'});}
     b.worker.queue.noteScheduler('worker-b');
+    await f.start(0,'later',{mode:'worktree'});
     await f.tick(); expect(f.state('owner-b').state).toBe('queued'); // a Worker cannot claim another owner's queue.
+    expect(f.state('later')).toMatchObject({ reason: 'project-limit', dispatched: false }); // Live owner B reserves the second slot.
     await b.worker.scheduler.tick(); await f.tick();
     expect(f.state('owner-a').state).toBe('running');expect(f.state('owner-b').state).toBe('running');expect(f.state('owner-c').reason).toBe('project-limit');
 },30000);

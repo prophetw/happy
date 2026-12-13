@@ -73,7 +73,7 @@ it('reclaims a second Dot on the same repository without consuming another grant
     const task = f.queue.enqueue({ requestID: 'second-send', grantID: w.grantID, workerID: 'fixture-worker', sessionID,
         workspaceID: w.id, authorization: '', text: 'work', resources: workspaceResources(w, sessionID) });
     const scheduler = new TaskScheduler(f.queue, { authorize: async () => {}, send: async () => ({ seq: 1, id: 'second-message' }),
-        observe: async () => ({ process: 'stopped', cursor: 1, seq: 1, outcome: 'completed', ...workspaceResult(w) }), stop: async () => {} });
+        observe: async () => ({ process: 'stopped', cursor: 1, seq: 1, outcome: 'completed', ...await workspaceResult(w) }), stop: async () => {} });
     await scheduler.tick(); await scheduler.tick();
     const activity = async () => ({ confirmed: true, blockers: [], fingerprint: 'fixture-clear' });
     const scan = (grant: string) => executeWorkspaceReclamation(f.configFile, owner, f.scope.projectID, async () => {}, activity, true, grant);

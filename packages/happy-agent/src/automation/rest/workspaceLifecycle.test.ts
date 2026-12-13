@@ -42,7 +42,7 @@ async function fixture(retireAfterIntegration = false, permanent = false, localM
     const manager=(overrides:Partial<WorkspacePolicy>={},effect=workspaceGit,authorize:()=>void|Promise<void>=()=>{},current:()=>void=()=>{})=>new WorkspaceLifecycle(queue,{...policy,...overrides},async()=>activity,()=>clock,effect,authorize,current,async()=>activity,undefined,false,async()=>{},{
         directory:localMain?repo:undefined,activity:async()=>activity,
     });
-    const scheduler=new TaskScheduler(queue,{authorize:async()=>{},send:async()=>({seq:1,id:'sent'}),stop:async()=>{},observe:async()=>({process:'running',cursor:1,seq:1,outcome:'completed',...workspaceResult(w)})});
+    const scheduler=new TaskScheduler(queue,{authorize:async()=>{},send:async()=>({seq:1,id:'sent'}),stop:async()=>{},observe:async()=>({process:'running',cursor:1,seq:1,outcome:'completed',...await workspaceResult(w)})});
     const complete=async()=>{await scheduler.tick();await scheduler.tick();expect(queue.tasks()[0].state).toBe('completed');};
     const save=()=>{writeFileSync(join(w.cwd,'feature.txt'),'feature\n');git(w.cwd,'add','feature.txt');git(w.cwd,'commit','-qm','feature');queue.update(task.id,t=>{t.resultCommit=git(w.cwd,'rev-parse','HEAD');t.worktreeDirty=false;});};
     const integrate=()=>git(repo,'merge','--ff-only',git(w.cwd,'rev-parse','HEAD'));

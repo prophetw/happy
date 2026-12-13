@@ -672,7 +672,7 @@ export class ScopedWorker {
         if (!outcome || outcome === 'running' || result.externalRunning) return result;
         try {
             await verifyReviewCandidate(workspace);
-            Object.assign(result, workspaceResult(workspace));
+            Object.assign(result, await workspaceResult(workspace));
             if (outcome === 'completed' && workspace.execution.handoff) result.checkoutDigest = await checkoutVersion(workspace.cwd);
             if (workspace.admission && turnID && sentSeq !== undefined && !workspace.closeoutHeld) {
                 try {

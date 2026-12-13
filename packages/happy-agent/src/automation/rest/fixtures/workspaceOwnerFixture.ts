@@ -32,7 +32,7 @@ export async function workspaceOwnerFixture(processProbe?: { root: string; socke
         });
         const task=queue.enqueue({requestID:`send-${name}`,grantID:'fixture-grant',workerID:'fixture-worker',sessionID:`session-${name}`,workspaceID:w.id,authorization:'',text:'synthetic fixture input',resources:workspaceResources(w,`session-${name}`)});
         const scheduler=new TaskScheduler(queue,{authorize:async()=>{},send:async()=>({seq:1,id:'fixture-sent'}),stop:async()=>{},
-            observe:async()=>({process:'running',cursor:1,seq:1,outcome:'completed',...workspaceResult(w)})});
+            observe:async()=>({process:'running',cursor:1,seq:1,outcome:'completed',...await workspaceResult(w)})});
         await scheduler.tick();await scheduler.tick();
         if(name==='dirty')writeFileSync(join(w.cwd,'keep.txt'),'must retain\n');
         if(name==='legacy')queue.transaction(s=>{delete s.workspaces.find(x=>x.id===w.id)!.managedBy;});
