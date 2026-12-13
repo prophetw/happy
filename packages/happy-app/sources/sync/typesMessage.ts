@@ -46,6 +46,7 @@ export type UserTextMessage = {
     id: string;
     serverId?: string;
     localId: string | null;
+    seq?: number;
     createdAt: number;
     text: string;
     displayText?: string; // Optional text to display in UI instead of actual text
@@ -88,6 +89,7 @@ export type UserTextMessage = {
 export type ModeSwitchMessage = {
     kind: 'agent-event';
     id: string;
+    seq?: number;
     createdAt: number;
     turn?: string;
     event: AgentEvent;
@@ -98,6 +100,7 @@ export type AgentTextMessage = {
     kind: 'agent-text';
     id: string;
     localId: string | null;
+    seq?: number;
     createdAt: number;
     turn?: string;
     text: string;
@@ -116,6 +119,7 @@ export type ToolCallMessage = {
     /** Stable server/envelope id used by detail deep links across reloads. */
     realID?: string | null;
     localId: string | null;
+    seq?: number;
     createdAt: number;
     turn?: string;
     tool: ToolCall;
@@ -144,4 +148,26 @@ export function messageSortKey(message: Message): number {
         return message.sortAt;
     }
     return message.createdAt;
+}
+
+/**
+ * Deterministic newest-first comparator for chat messages.
+ * Preserves pending/settled `sortAt` placement on user messages, while ordering
+ * ordinary server messages by monotonic server `seq` so same-millisecond bursts
+ * or slight clock skew can never flip adjacent rows.
+ */
+export function compareMessagesDesc(a: Message, b: Message): number {
+    const aHasCustomSort = a.kind === 'user-text' && a.sortAt !== undefined;
+    const bHasCustomSort = b.kind === 'user-text' && b.sortAt !== undefined;
+    if (!aHasCustomSort && !bHasCustomSort && a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) {
+        return b.seq - a.seq;
+    }
+    const sortDiff = messageSortKey(b) - messageSortKey(a);
+    if (sortDiff !== 0) {
+        return sortDiff;
+    }
+    if (a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) {
+        return b.seq - a.seq;
+    }
+    return b.id.localeCompare(a.id);
 }

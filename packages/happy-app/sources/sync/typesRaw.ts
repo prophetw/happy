@@ -630,6 +630,7 @@ export type NormalizedMessage = ({
 }) & {
     id: string,
     localId: string | null,
+    seq?: number,
     createdAt: number,
     isSidechain: boolean,
     meta?: MessageMeta,
@@ -965,7 +966,18 @@ function normalizeSessionEnvelope(
     return null;
 }
 
-export function normalizeRawMessage(id: string, localId: string | null, createdAt: number, raw: RawRecord): NormalizedMessage | null {
+export function normalizeRawMessage(id: string, localId: string | null, createdAt: number, raw: RawRecord, seq?: number): NormalizedMessage | null {
+    const normalized = normalizeRawMessageInner(id, localId, createdAt, raw);
+    if (!normalized) {
+        return null;
+    }
+    if (typeof seq === 'number' && Number.isFinite(seq)) {
+        return { ...normalized, seq };
+    }
+    return normalized;
+}
+
+function normalizeRawMessageInner(id: string, localId: string | null, createdAt: number, raw: RawRecord): NormalizedMessage | null {
     // Zod transform handles normalization during validation
     let parsed = rawRecordSchema.safeParse(raw);
     if (!parsed.success) {

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
 import { createReducer, reducer, registerUserMessageServerIds } from './reducer/reducer';
 import { isSleepingSession } from './sessionArchive';
-import { messageSortKey } from './typesMessage';
+import { compareMessagesDesc, messageSortKey } from './typesMessage';
 import { normalizeRawMessage, type NormalizedMessage } from './typesRaw';
 
 const HOLD = { holdUserMessagesUntilAccepted: true };
@@ -159,8 +159,8 @@ describe('receipt transport races', () => {
         };
         const set = (update: (current: typeof state) => Partial<typeof state>) => Object.assign(state, update(state));
         const javascript = ts.transpile(`const apply = ${adapter!.getText(parsed)}; return apply;`, { target: ts.ScriptTarget.ES2022 });
-        const apply = new Function('set', 'createReducer', 'registerUserMessageServerIds', 'messageSortKey', javascript)(
-            set, createReducer, registerUserMessageServerIds, messageSortKey,
+        const apply = new Function('set', 'createReducer', 'registerUserMessageServerIds', 'compareMessagesDesc', 'messageSortKey', javascript)(
+            set, createReducer, registerUserMessageServerIds, compareMessagesDesc, messageSortKey,
         );
 
         apply('session', [{ serverId: 'server-1', localId: 'local-1' }]);

@@ -2875,7 +2875,7 @@ class Sync {
                 // Do not advance either cursor past a failed encrypted row.
                 // Successfully decrypted protocol-only records may render nothing.
                 if (!row || row.content == null) throw new Error('History decryption failed');
-                const normalized = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content);
+                const normalized = normalizeRawMessage(row.id, row.localId, row.createdAt, row.content, row.seq ?? undefined);
                 if (normalized) normalizedMessages.push(normalized);
             }
         }
@@ -3070,7 +3070,7 @@ class Sync {
                 const decrypted = await encryption.decryptMessage(updateData.body.message).catch(() => null);
                 if (this.encryption.getSessionEncryption(updateData.body.sid) !== encryption) return;
                 if (decrypted?.content != null) {
-                    lastMessage = normalizeRawMessage(decrypted.id, decrypted.localId, decrypted.createdAt, decrypted.content);
+                    lastMessage = normalizeRawMessage(decrypted.id, decrypted.localId, decrypted.createdAt, decrypted.content, updateData.body.message.seq);
 
                     // Check for task lifecycle events to update thinking state
                     // This ensures UI updates even if volatile activity updates are lost
