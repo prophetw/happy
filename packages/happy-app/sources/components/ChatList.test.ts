@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
     session: null as any,
     platform: 'ios',
     scrollNode: null as any,
+    scrollToOffset: vi.fn(),
 }));
 vi.hoisted(() => {
     vi.stubGlobal('__DEV__', false);
@@ -50,7 +51,7 @@ vi.mock('@shopify/flash-list', async () => {
             const node = state.scrollNode;
             ReactModule.useImperativeHandle(props.ref, () => ({
                 getScrollableNode: () => node,
-                scrollToOffset: vi.fn(),
+                scrollToOffset: state.scrollToOffset,
             }), [node]);
             return ReactModule.createElement(
             'FlashList',
@@ -946,5 +947,37 @@ describe('ChatList work-group folding', () => {
         state.session = { ...state.session, id: 'other-session', metadata: { revision: 5 } };
         renderChat(renderer);
         expect(messageIds(renderer)).not.toContain('tool-earliest');
+    });
+
+    it('restores live follow immediately when clicking scroll-to-bottom on web', () => {
+        state.platform = 'web';
+        state.scrollToOffset = vi.fn();
+        state.messages = [agentMessage('m2', 200), userMessage('m1', 100)];
+        state.session = { id: 'session-web', metadata: null, thinking: false, agentState: { requests: {} } };
+        const renderer = renderChat(undefined);
+
+        const list = renderer.root.findByType('FlashList');
+        act(() => {
+            list.props.onScroll({
+                nativeEvent: {
+                    contentOffset: { x: 0, y: 450 },
+                    contentSize: { width: 400, height: 1800 },
+                    layoutMeasurement: { width: 400, height: 700 },
+                },
+            });
+        });
+
+        const scrollButton = renderer.root.findAllByType('Pressable')
+            .find((node: any) => node.props.accessibilityLabel === '滚动到最新消息');
+        expect(scrollButton).toBeDefined();
+
+        act(() => {
+            scrollButton!.props.onPress();
+        });
+
+        expect(state.scrollToOffset).toHaveBeenCalledWith({ offset: 0, animated: false });
+        const afterClickButton = renderer.root.findAllByType('Pressable')
+            .find((node: any) => node.props.accessibilityLabel === '滚动到最新消息');
+        expect(afterClickButton).toBeUndefined();
     });
 });

@@ -668,9 +668,21 @@ const ChatListInternal = React.memo((props: {
 
     // Offset 0 is the newest message, so returning to it is a plain scroll to
     // the origin rather than a measurement of where the content currently ends.
+    // On Web, jump immediately to offset 0 so live burst updates do not race a
+    // smooth scroll animation and follow resumes on the very next frame.
     const scrollToBottom = useCallback(() => {
+        if (Platform.OS === 'web') {
+            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+            scrollMetricsRef.current.offsetY = 0;
+            updateBottomDockVisibility(0);
+            if (showScrollButtonRef.current) {
+                showScrollButtonRef.current = false;
+                setShowScrollButton(false);
+            }
+            return;
+        }
         listRef.current?.scrollToOffset({ offset: 0, animated: true });
-    }, []);
+    }, [updateBottomDockVisibility]);
 
     // History fills in ahead of the reader. Whenever the oldest rendered
     // message is within a viewport of the screen — which includes a list too

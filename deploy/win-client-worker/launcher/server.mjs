@@ -165,9 +165,10 @@ function defaultConfig() {
 
 function toWslPath(winPath) {
   if (!winPath) return '';
-  if (winPath.startsWith('/')) return winPath;
-  const full = path.resolve(winPath);
-  const m = /^([A-Za-z]):[\\/](.*)$/.exec(full);
+  const trimmed = String(winPath).trim();
+  if (trimmed.startsWith('/')) return trimmed;
+  const candidate = /^[A-Za-z]:[\\/]/.test(trimmed) ? trimmed : path.resolve(trimmed);
+  const m = /^([A-Za-z]):[\\/](.*)$/.exec(candidate);
   if (!m) return '';
   const rest = m[2].replace(/\\/g, '/').replace(/\/+$/, '');
   return rest ? `/mnt/${m[1].toLowerCase()}/${rest}` : `/mnt/${m[1].toLowerCase()}`;
@@ -208,35 +209,76 @@ function normalizePathPrefix(value) {
   return cleaned;
 }
 
-function writeConfig(next) {
-  const prev = readConfig();
-  const pkgDefaults = readPackageDefaults();
-  let remoteOrigin = '';
-  let relayPath = normalizePathPrefix(next.relayPath ?? prev.relayPath ?? '/home-relay') || '/home-relay';
-  const hasExplicitRelayUrl = typeof next.relayURL === 'string' || typeof next.relayUrl === 'string';
-  const rawRelayUrl = typeof next.relayURL === 'string' ? next.relayURL : (typeof next.relayUrl === 'string' ? next.relayUrl : '');
-  if (hasExplicitRelayUrl) {
-    const parsed = parseRelayUrlInput(rawRelayUrl, relayPath);
-    remoteOrigin = parsed.remoteOrigin;
-    relayPath = parsed.relayPath;
-  } else {
-    const rawOrigin = next.remoteOrigin ?? prev.remoteOrigin ?? '';
-    if (rawOrigin && String(rawOrigin).trim()) {
-      const parsed = parseRelayUrlInput(rawOrigin, relayPath);
-      remoteOrigin = parsed.remoteOrigin;
-      if (new URL(String(rawOrigin).trim()).pathname.replace(/\/+$/, '')) {
-        relayPath = parsed.relayPath;
-      }
+function hasExplicitPathInUrl(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  const u = new URL(trimmed);
+  return Boolean(u.pathname.replace(/\/+$/, ''));
+}
+
+function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new Error('INVALID_CONFIG_PAYLOAD');
+  }
+  const hasRelayPath = Object.prototype.hasOwnProperty.call(patch, 'relayPath') && patch.relayPath !== undefined;
+  if (hasRelayPath && typeof patch.relayPath !== 'string') {
+    throw new Error('Invalid relayPath');
+  }
+  const fallbackRelayPath = normalizePathPrefix(hasRelayPath ? patch.relayPath : (prev.relayPath ?? '/home-relay')) || '/home-relay';
+
+  const hasRelayURL = Object.prototype.hasOwnProperty.call(patch, 'relayURL') && patch.relayURL !== undefined;
+  const hasRelayUrl = Object.prototype.hasOwnProperty.call(patch, 'relayUrl') && patch.relayUrl !== undefined;
+  const hasRemoteOrigin = Object.prototype.hasOwnProperty.call(patch, 'remoteOrigin') && patch.remoteOrigin !== undefined;
+  if ((hasRelayURL && typeof patch.relayURL !== 'string')
+    || (hasRelayUrl && typeof patch.relayUrl !== 'string')
+    || (hasRemoteOrigin && typeof patch.remoteOrigin !== 'string')) {
+    throw new Error('relayURL, relayUrl, and remoteOrigin must be strings');
+  }
+
+  const parsedRelayURL = hasRelayURL ? parseRelayUrlInput(patch.relayURL, fallbackRelayPath) : null;
+  const parsedRelayUrl = hasRelayUrl ? parseRelayUrlInput(patch.relayUrl, fallbackRelayPath) : null;
+  const parsedOrigin = hasRemoteOrigin ? parseRelayUrlInput(patch.remoteOrigin, fallbackRelayPath) : null;
+  const originHasPath = hasRemoteOrigin && hasExplicitPathInUrl(patch.remoteOrigin);
+
+  if (parsedRelayURL && parsedRelayUrl && parsedRelayURL.relayURL !== parsedRelayUrl.relayURL) {
+    throw new Error('CONFLICTING_RELAY_CONFIG: relayURL and relayUrl do not match');
+  }
+  const primaryRelay = parsedRelayURL || parsedRelayUrl;
+  const primaryRelayRaw = hasRelayURL ? patch.relayURL : (hasRelayUrl ? patch.relayUrl : '');
+  const primaryHasPath = Boolean(primaryRelay) && hasExplicitPathInUrl(primaryRelayRaw);
+  if (hasRelayPath && primaryHasPath && primaryRelay.relayPath !== fallbackRelayPath) {
+    throw new Error('CONFLICTING_RELAY_CONFIG: relayPath conflicts with relayURL/relayUrl path');
+  }
+  if (hasRelayPath && originHasPath && parsedOrigin.relayPath !== fallbackRelayPath) {
+    throw new Error('CONFLICTING_RELAY_CONFIG: relayPath conflicts with remoteOrigin path');
+  }
+  if (primaryRelay && parsedOrigin) {
+    if (primaryRelay.remoteOrigin !== parsedOrigin.remoteOrigin) {
+      throw new Error('CONFLICTING_RELAY_CONFIG: relayURL/relayUrl and remoteOrigin do not match');
+    }
+    if (originHasPath && primaryHasPath && parsedOrigin.relayPath !== primaryRelay.relayPath) {
+      throw new Error('CONFLICTING_RELAY_CONFIG: remoteOrigin path conflicts with relayURL/relayUrl');
     }
   }
-  const controlPath = normalizePathPrefix(next.controlPath ?? prev.controlPath ?? '/happy-control') || '/happy-control';
-  const windowsProjectDir = typeof next.windowsProjectDir === 'string' ? next.windowsProjectDir.trim() : prev.windowsProjectDir;
-  const wslProjectDir = windowsProjectDir ? toWslPath(windowsProjectDir) : (next.wslProjectDir ?? prev.wslProjectDir);
-  const caCertPath = typeof next.caCertPath === 'string' ? next.caCertPath.trim() : prev.caCertPath;
+
+  let remoteOrigin = prev.remoteOrigin || '';
+  let relayPath = fallbackRelayPath;
+  if (primaryRelay) {
+    remoteOrigin = primaryRelay.remoteOrigin;
+    relayPath = primaryHasPath ? primaryRelay.relayPath : (originHasPath ? parsedOrigin.relayPath : fallbackRelayPath);
+  } else if (parsedOrigin) {
+    remoteOrigin = parsedOrigin.remoteOrigin;
+    relayPath = originHasPath ? parsedOrigin.relayPath : fallbackRelayPath;
+  }
+
+  const controlPath = normalizePathPrefix(patch.controlPath ?? prev.controlPath ?? '/happy-control') || '/happy-control';
+  const windowsProjectDir = typeof patch.windowsProjectDir === 'string' ? patch.windowsProjectDir.trim() : prev.windowsProjectDir;
+  const wslProjectDir = windowsProjectDir ? toWslPath(windowsProjectDir) : (typeof patch.wslProjectDir === 'string' ? patch.wslProjectDir : prev.wslProjectDir);
+  const caCertPath = typeof patch.caCertPath === 'string' ? patch.caCertPath.trim() : prev.caCertPath;
   const wslCaCertPath = caCertPath ? toWslPath(caCertPath) : '';
 
   const prevDownloads = resolveMobileDownloads(prev, pkgDefaults);
-  const nextDownloadsInput = (next.mobileDownloads && typeof next.mobileDownloads === 'object') ? next.mobileDownloads : {};
+  const nextDownloadsInput = (patch.mobileDownloads && typeof patch.mobileDownloads === 'object') ? patch.mobileDownloads : {};
   const mobileDownloads = {
     androidStoreUrl: typeof nextDownloadsInput.androidStoreUrl === 'string'
       ? (sanitizeOptionalHttpsUrl(nextDownloadsInput.androidStoreUrl) || OFFICIAL_ANDROID_STORE_URL)
@@ -252,23 +294,35 @@ function writeConfig(next) {
       : prevDownloads.iosTestFlightUrl,
   };
 
-  const safe = {
+  const resolvedPort = overrides.port !== undefined
+    ? Number(overrides.port)
+    : (patch.port !== undefined && Number.isInteger(Number(patch.port)) ? Number(patch.port) : prev.port);
+  const nextProxyMode = patch.proxyMode !== undefined ? patch.proxyMode : prev.proxyMode;
+
+  return {
     ...prev,
     version: 1,
-    instanceName: String(next.instanceName || prev.instanceName || 'default').replace(/[^a-zA-Z0-9._-]/g, '_'),
-    port: Number.isInteger(Number(next.port)) ? Number(next.port) : prev.port,
+    instanceName: String(patch.instanceName || prev.instanceName || 'default').replace(/[^a-zA-Z0-9._-]/g, '_'),
+    port: resolvedPort,
     remoteOrigin,
     relayPath,
     controlPath,
-    proxyMode: next.proxyMode === 'direct' ? 'direct' : 'local-proxy',
+    proxyMode: nextProxyMode === 'direct' ? 'direct' : 'local-proxy',
     caCertPath,
     wslCaCertPath,
     windowsProjectDir,
     wslProjectDir,
+    ...(typeof patch.workerName === 'string' && patch.workerName.trim() ? { workerName: patch.workerName.trim() } : {}),
     relayURL: remoteOrigin ? `${remoteOrigin}${relayPath}` : '',
     controlEndpoint: remoteOrigin ? `${remoteOrigin}${controlPath}/v1` : '',
     mobileDownloads,
   };
+}
+
+function writeConfig(patch, overrides = {}) {
+  const prev = readConfig();
+  const pkgDefaults = readPackageDefaults();
+  const safe = mergeLauncherConfig(prev, patch, pkgDefaults, overrides);
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   const tmp = `${configPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(safe, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
@@ -1257,7 +1311,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
-      const updated = writeConfig({ ...cfg, ...body, port: listenPort });
+      const updated = writeConfig(body, { port: listenPort });
       await runWslBootstrap(updated, ['probe'], 15000).catch(() => {});
       sendJson(res, 200, { ok: true, config: updated });
     } catch (err) {

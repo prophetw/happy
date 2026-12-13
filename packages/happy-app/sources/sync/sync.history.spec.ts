@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { createReducer, reducer } from './reducer/reducer';
 import { normalizeRawMessage, RawRecordSchema } from './typesRaw';
-import { messageSortKey } from './typesMessage';
+import { compareMessagesDesc, messageSortKey } from './typesMessage';
 import { messagePlanMode } from './messagePlanMode';
 import { readWithDeadline } from './sessionRead';
 import { AsyncLock } from '@/utils/lock';
@@ -52,7 +52,7 @@ function setup(rows: ReturnType<typeof record>[], archived = false) {
     let state: any = { sessions: { session: { id: 'session', active: !archived, metadata: null, agentState: null } }, sessionMessages: {} };
     Object.assign(state, compile(`return ({${adapters.join(',')}});`, {
         set: (update: (state: any) => any) => { state = update(state); },
-        createReducer, reducer, messageSortKey, messagePlanMode, rigSendsMessageReceipts: () => false,
+        createReducer, reducer, compareMessagesDesc, messageSortKey, messagePlanMode, rigSendsMessageReceipts: () => false,
     }));
     const storage = { getState: () => state };
     const request = vi.fn(async (url: string) => {
