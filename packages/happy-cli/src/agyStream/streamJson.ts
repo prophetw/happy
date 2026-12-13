@@ -11,6 +11,7 @@
  * structured Happy AgentMessage events.
  */
 
+import { createId } from '@paralleldrive/cuid2';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 
 export interface AgyInitEvent {
@@ -89,6 +90,7 @@ export type AgyStreamEvent =
   | { event: string; [key: string]: unknown };
 
 export interface StreamJsonParserOptions {
+  conversationId?: () => string | null;
   onInit?: (event: AgyInitEvent) => void;
   onStepUpdate?: (event: AgyStepUpdateEvent) => void;
   onResult?: (event: AgyResultEvent) => void;
@@ -99,12 +101,29 @@ export interface StreamJsonParserOptions {
 
 export class StreamJsonParser {
   private buffer = '';
-  private readonly activeToolCalls = new Map<number, string>();
+  private readonly activeToolCalls = new Map<number, { callId: string; toolName: string; turn: number }>();
+  private readonly finishedTools = new Set<number>();
+  private turn = 0;
+  private inputIndex?: number;
 
   constructor(private readonly options: StreamJsonParserOptions = {}) {}
 
   get hasPendingTools(): boolean {
     return this.activeToolCalls.size > 0;
+  }
+
+  beginTurn(): void {
+    this.turn++;
+    this.inputIndex = undefined;
+  }
+
+  // This ends UI tracking only. Never count transport loss as a native result.
+  abandonTools(emit: (message: AgentMessage) => void): void {
+    for (const { callId, toolName } of this.activeToolCalls.values()) {
+      emit({ type: 'tool-result', callId, toolName, isError: true,
+        result: 'AGY 跟踪已中断，工具结果未确认。请先核对外部执行状态。' });
+    }
+    this.activeToolCalls.clear();
   }
 
   feed(chunk: string): void {
@@ -155,8 +174,22 @@ export class StreamJsonParser {
       }
       case 'step_update': {
         const stepEv = event as AgyStepUpdateEvent;
+        const step = stepEv.step_update;
+        const conversation = this.options.conversationId?.();
+        if (!step || (conversation && step.conversation_id && step.conversation_id !== conversation)) break;
+        if (step.step_type === 'user_input') this.inputIndex = step.step_index;
+        if (step.step_type === 'tool') {
+          const index = step.step_index;
+          const active = this.activeToolCalls.get(index);
+          if (!Number.isSafeInteger(index) || this.finishedTools.has(index) || (active && step.state === 'ACTIVE')) break;
+          if (!active && this.inputIndex !== undefined && index < this.inputIndex) break;
+          if (active && active.turn !== this.turn) {
+            this.handleTool(step);
+            break;
+          }
+        }
         this.options.onStepUpdate?.(stepEv);
-        this.handleStepUpdate(stepEv.step_update);
+        this.handleStepUpdate(step);
         break;
       }
       case 'result': {
@@ -208,28 +241,34 @@ export class StreamJsonParser {
         });
       }
     } else if (stepType === 'tool') {
-      const callId = `agy-step-${step.step_index}`;
-      const toolName = step.tool_name || step.tool_info?.name || 'tool';
-
-      if (step.state === 'ACTIVE') {
-        this.activeToolCalls.set(step.step_index, toolName);
-        this.options.onMessage?.({
-          type: 'tool-call',
-          callId,
-          toolName,
-          args: step.tool_info?.parameters || {},
-        });
-      } else if (step.state === 'DONE' || step.state === 'ERROR') {
-        const name = this.activeToolCalls.get(step.step_index) || toolName;
-        this.activeToolCalls.delete(step.step_index);
-        this.options.onMessage?.({
-          type: 'tool-result',
-          callId,
-          toolName: name,
-          result: step.tool_info?.output ?? '',
-        });
-      }
+      this.handleTool(step);
     }
+  }
+
+  private handleTool(step: AgyStepUpdate): void {
+    const index = step.step_index;
+    const terminal = ['DONE', 'ERROR', 'CANCELED', 'CANCELLED', 'FAILED'].includes(step.state);
+    if (!terminal && step.state !== 'ACTIVE') return;
+    const info = step.tool_info;
+    let call = this.activeToolCalls.get(index);
+    if (!call) {
+      // Step indices are local to an AGY conversation. Never reuse one as a wire ID.
+      call = { callId: createId(), toolName: step.tool_name || info?.name || 'tool', turn: this.turn };
+      this.activeToolCalls.set(index, call);
+      this.options.onMessage?.({ type: 'tool-call', callId: call.callId, toolName: call.toolName,
+        args: info?.parameters || {}, ...(terminal ? { alreadyFinished: true } : {}) });
+    }
+    if (!terminal) return;
+    this.activeToolCalls.delete(index);
+    this.finishedTools.add(index);
+    // AGY 1.5.30 reports run_command as DONE even for nonzero exit codes.
+    // Read only its header, never search the command's own output.
+    const header = typeof info?.output === 'string' && /^Command exited with code (-?\d+)\.(?:\r?\n|$)/.exec(info.output);
+    const code = info?.exit_code ?? info?.exitCode ?? (header ? Number(header[1]) : undefined);
+    const failed = step.state !== 'DONE' || !!info?.error ||
+      (call.toolName === 'run_command' && typeof code === 'number' && code !== 0);
+    this.options.onMessage?.({ type: 'tool-result', callId: call.callId, toolName: call.toolName,
+      result: info?.output ?? (failed ? 'AGY 工具失败或已取消。' : ''), ...(failed ? { isError: true } : {}) });
   }
 
   private handleResult(result: AgyResult): void {

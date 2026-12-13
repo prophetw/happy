@@ -109,7 +109,7 @@ describe('AgyBackend persistent single-process', () => {
     const frame = (child: typeof old, event: object) => child.stdout.emit('data', JSON.stringify(event) + '\n');
     const init = { event: 'init', conversation_id: 'same-conversation' };
     const completed = { event: 'result', result: { status: 'SUCCESS', conversation_id: init.conversation_id } };
-    const tool = (state: string) => ({ event: 'step_update', step_update: { step_type: 'tool', step_index: 1, state } });
+    const tool = (state: string, step_index = 1) => ({ event: 'step_update', step_update: { step_type: 'tool', step_index, state } });
     const start = backend.startSession();
     frame(old, init);
     await start;
@@ -123,15 +123,19 @@ describe('AgyBackend persistent single-process', () => {
     frame(old, tool('DONE'));
     expect(backend.hasPendingTools()).toBe(false);
 
-    frame(old, tool('ACTIVE'));
+    frame(old, tool('ACTIVE', 2));
     backend.setModel('other-model');
-    expect(old.child.kill).toHaveBeenCalledWith('SIGTERM');
-    expect(backend.hasPendingTools()).toBe(true);
+    expect(old.child.kill).not.toHaveBeenCalled();
+    await expect(backend.sendPrompt('/work', 'blocked')).rejects.toMatchObject({ errorCode: 'agyModelBusy' });
+    expect(old.stdin.write).toHaveBeenCalledOnce();
+    frame(old, tool('DONE', 2));
+    expect(backend.hasPendingTools()).toBe(false);
     const next = backend.sendPrompt('/work', 'continue the same conversation');
     await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledTimes(2));
     frame(replacement, init);
     await vi.waitFor(() => expect(replacement.stdin.write).toHaveBeenCalled());
     frame(replacement, tool('ACTIVE'));
+    expect(old.child.kill).toHaveBeenCalledWith('SIGTERM');
     frame(old, tool('DONE'));
     old.child.emit('exit', null, 'SIGTERM');
     old.child.emit('close', null, 'SIGTERM');
@@ -448,7 +452,7 @@ describe('AgyBackend persistent single-process', () => {
     expect(messages.some((m) => m.type === 'model-output' && m.textDelta === 'all good')).toBe(true);
   });
 
-  it('resolves turn successfully when agy returns result with response even if status is ERROR from past tool error', async () => {
+  it('keeps the answer but reports a current tool error plus native ERROR as partial', async () => {
     const { child, stdout } = makeFakeChild();
     const spawnFn = vi.fn(() => child) as unknown as SpawnFn;
 
@@ -499,7 +503,7 @@ describe('AgyBackend persistent single-process', () => {
         },
       }) + '\n'
     );
-    // agy result event includes the historical tool error in result.error and status: ERROR
+    // An error observed in this same turn is not a historical error.
     stdout.emit(
       'data',
       JSON.stringify({
@@ -513,11 +517,9 @@ describe('AgyBackend persistent single-process', () => {
       }) + '\n'
     );
 
-    await expect(turn).resolves.toBeUndefined();
-
-    // No error status should be emitted because the turn produced a response
-    const errorStatuses = messages.filter((m) => m.type === 'status' && m.status === 'error');
-    expect(errorStatuses).toHaveLength(0);
+    await expect(turn).rejects.toMatchObject({ errorCode: 'agyNativeError', status: 'partial' });
+    expect(messages.filter((m) => m.type === 'status' && m.status === 'error')).toHaveLength(1);
+    expect(messages.find(m => m.type === 'tool-result')).toMatchObject({ isError: true });
     expect(messages.some((m) => m.type === 'model-output' && m.textDelta === 'I found the files.\n')).toBe(true);
     expect(child.kill).not.toHaveBeenCalled();
   });
@@ -577,7 +579,7 @@ describe('AgyBackend persistent single-process', () => {
         },
       }) + '\n'
     );
-    await expect(turn1).resolves.toBeUndefined();
+    await expect(turn1).rejects.toMatchObject({ errorCode: 'agyNativeError', status: 'partial' });
 
     // Turn 2: regular prompt, agy still outputs the old error in result event
     messages.length = 0;
@@ -862,7 +864,7 @@ describe('AgyBackend model switching', () => {
     const turn = backend.sendPrompt('/work', 'abort me');
     await new Promise((r) => setTimeout(r, 10));
 
-    // cancel() kills and nulls the reference BEFORE the close event arrives.
+    // The request returns before the child confirms termination.
     await backend.cancel();
     child.emit('close', null);
 

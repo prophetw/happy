@@ -4,6 +4,53 @@ import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
 
 describe('StreamJsonParser', () => {
+  it.each([false, true])('closes late tools once on the original turn, next prompt started: %s', next => {
+    const manager = new AcpSessionManager({ nativeToolIds: 'stream-json' });
+    const frames = manager.startTurn();
+    const parser = new StreamJsonParser({ onMessage: msg => frames.push(...manager.mapMessage(msg)) });
+    const send = (state: string) => parser.feed(JSON.stringify({ event: 'step_update', step_update: {
+      step_type: 'tool', step_index: 3, state, tool_name: 'run_command',
+    } }) + '\n');
+    parser.beginTurn();
+    send('ACTIVE');
+    send('ACTIVE');
+    frames.push(...manager.endTurn('partial'));
+    if (next) {
+      parser.beginTurn();
+      frames.push(...manager.startTurn());
+      manager.mapMessage({ type: 'model-output', textDelta: 'current' });
+    }
+    send('ERROR');
+    send('DONE');
+    send('ACTIVE');
+    expect(frames.filter(f => f.ev.t === 'tool-call-start')).toHaveLength(1);
+    expect(frames.filter(f => f.ev.t === 'tool-call-end')).toMatchObject([
+      { turn: frames[0].turn, ev: { call: (frames[1].ev as { call: string }).call, isError: true } },
+    ]);
+    if (next) expect(manager.endTurn('completed')[0].ev).toMatchObject({ text: 'current' });
+    expect(parser.hasPendingTools).toBe(false);
+  });
+
+  it.each([
+    ['ERROR', 'output', true], ['CANCELLED', '', true],
+    ['DONE', 'Command exited with code 7.\n\nCommand output:\nok', true],
+    ['DONE', 'Command exited with code 0.\n\nCommand output:\nCommand exited with code 7.', false],
+  ] as const)('handles terminal-first %s %s without approval or duplicate settlement', (state, output, failed) => {
+    const messages: AgentMessage[] = [];
+    const parser = new StreamJsonParser({ onMessage: m => messages.push(m), conversationId: () => 'here' });
+    const step = (state: string, conversation_id = 'here') => parser.feed(JSON.stringify({
+      event: 'step_update', step_update: { state, step_type: 'tool', step_index: 4, conversation_id,
+        tool_name: 'run_command', tool_info: { output } },
+    }) + '\n');
+    step('ACTIVE', 'elsewhere');
+    step(state);
+    step('ACTIVE');
+    step(state);
+    expect(messages).toMatchObject([{ type: 'tool-call', alreadyFinished: true }, { type: 'tool-result', result: output }]);
+    expect(messages[1].type === 'tool-result' && !!messages[1].isError).toBe(failed);
+    expect(parser.hasPendingTools).toBe(false);
+  });
+
   it('preserves agy command output through the session protocol mapper', () => {
     const manager = new AcpSessionManager();
     const envelopes = manager.startTurn();
@@ -116,12 +163,14 @@ describe('StreamJsonParser', () => {
     expect(messages).toEqual([
       {
         type: 'tool-call',
-        callId: 'agy-step-3',
+        callId: expect.any(String),
         toolName: 'run_command',
         args: { CommandLine: 'ls -la' },
       },
     ]);
 
+    const call = messages[0];
+    if (call.type !== 'tool-call') throw new Error('Missing call');
     // Tool end (escaped \n inside JSON)
     parser.feed(
       '{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","output":"file1.txt\\nfile2.txt"}}}\n',
@@ -130,13 +179,13 @@ describe('StreamJsonParser', () => {
     expect(messages).toEqual([
       {
         type: 'tool-call',
-        callId: 'agy-step-3',
+        callId: expect.any(String),
         toolName: 'run_command',
         args: { CommandLine: 'ls -la' },
       },
       {
         type: 'tool-result',
-        callId: 'agy-step-3',
+        callId: call.callId,
         toolName: 'run_command',
         result: 'file1.txt\nfile2.txt',
       },

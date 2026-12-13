@@ -27,7 +27,7 @@ export type ToolCallId = string;
 export type AgentMessage =
   | { type: 'model-output'; textDelta?: string; fullText?: string }
   | { type: 'status'; status: 'starting' | 'running' | 'idle' | 'stopped' | 'error' | 'partial'; detail?: string }
-  | { type: 'tool-call'; toolName: string; args: Record<string, unknown>; callId: ToolCallId }
+  | { type: 'tool-call'; toolName: string; args: Record<string, unknown>; callId: ToolCallId; alreadyFinished?: boolean }
   | ToolCallUpdateMessage
   | ToolResultMessage
   | { type: 'permission-request'; id: string; reason: string; payload: unknown }

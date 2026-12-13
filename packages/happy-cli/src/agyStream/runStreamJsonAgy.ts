@@ -287,7 +287,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   };
 
   type AgyTurnMode = { permissionMode?: PermissionMode; model?: string; effort?: string | null };
-  const sessionManager = new AcpSessionManager(acp ? { streamOutput: true, nativeToolIds: true } : undefined);
+  const sessionManager = new AcpSessionManager(native ? { streamOutput: acp, nativeToolIds: acp || 'stream-json' } : undefined);
   const messageQueue = new MessageQueue2<AgyTurnMode>((mode) => JSON.stringify(mode));
   let shouldExit = false;
   let abortController = new AbortController();
@@ -449,7 +449,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       messageBuffer.addMessage(msg.textDelta, 'assistant');
     } else if (msg.type === 'tool-call') {
       messageBuffer.addMessage(`🔧 ${msg.toolName}`, 'status');
-      if (!acpBackend) permissionHandler.handleToolCall(msg.callId, msg.toolName, msg.args).catch((err) => {
+      if (!acpBackend && !msg.alreadyFinished) permissionHandler.handleToolCall(msg.callId, msg.toolName, msg.args).catch((err) => {
         logger.debug('[agy] Tool permission rejected or aborted:', err);
       });
     } else if (msg.type === 'tool-result') {
@@ -1037,6 +1037,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         if (unconfirmed) shouldExit = true;
         const cancelled = !unconfirmed && (abortCountAtTurnStart !== abortCount || error instanceof AgyTurnCancelledError);
         const failure = error instanceof AgyTurnError ? error : undefined;
+        if (failure?.errorCode === 'agyModelBusy') session.markUserMessageDelivered(batch.seq);
         if (!cancelled) {
           sendEnvelopes(sessionManager.mapMessage({ type: 'status', status: 'error', detail: redact(msg) }));
         }

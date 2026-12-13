@@ -147,7 +147,7 @@ export class AgyBackend implements AgentBackend {
     // to honor the change; the respawn passes `--conversation <id>` so context is
     // preserved. Never kill mid-turn or during startup — defer until turn finishes or child initializes.
     if (this.child && !this.child.killed) {
-      if (this.isTurnRunning || this.isStartingChild) {
+      if (this.isTurnRunning || this.isStartingChild || this.hasPendingTools()) {
         this.pendingModelRestart = true;
       } else {
         this.restartChildForModelChange();
@@ -254,6 +254,7 @@ export class AgyBackend implements AgentBackend {
       let hasAnswer = false;
       let responseStep: number | undefined;
       let responseComplete = false;
+      let currentToolFailed = false;
       const turnTools = new Set<string>();
       const turnPromise = new Promise<void>((resolve, reject) => {
         this.activeTurnResolve = resolve;
@@ -306,7 +307,7 @@ export class AgyBackend implements AgentBackend {
           } else if (result.status === 'ERROR') {
             // Some versions repeat historical tool errors in result.status.
             // Match both the original tool failure and today's completed output.
-            if (result.error && this.recentToolErrors.has(result.error)
+            if (!currentToolFailed && result.finished_reason !== 'error' && result.error && this.recentToolErrors.has(result.error)
               && responseComplete && response.trim() && result.response?.trim() === response.trim()) {
               this.activeTurnResolve?.();
             } else {
@@ -321,7 +322,7 @@ export class AgyBackend implements AgentBackend {
         },
         onMessage: msg => {
           if (msg.type === 'tool-call') turnTools.add(msg.callId);
-          if (msg.type === 'tool-result') turnTools.delete(msg.callId);
+          if (msg.type === 'tool-result' && turnTools.delete(msg.callId) && msg.isError) currentToolFailed = true;
           this.emit(msg);
         },
       };
@@ -337,6 +338,7 @@ export class AgyBackend implements AgentBackend {
       this.log(`Dispatching user turn to persistent agy process (length: ${prompt.length})`);
       markDelivered?.();
       handedOff = true;
+      if (this.child) this.liveParsers.get(this.child)?.beginTurn();
       const rejectWrite = this.activeTurnReject;
       try {
         stdin.write(JSON.stringify(payload) + '\n', error => {
@@ -360,11 +362,8 @@ export class AgyBackend implements AgentBackend {
         status: failure instanceof AgyTurnCancelledError ? 'stopped' : 'error',
         detail: errorMsg,
       });
-      // When a turn fails with an error (e.g. tool failure or unhandled exception in agy),
-      // recycle the child process so it does not retain corrupted state or re-emit stale errors
-      // across turns. On the next turn, ensureChildRunning will cleanly respawn agy with
-      // --conversation <id> to resume the conversation state.
-      if (!(failure instanceof AgyIncompleteTurnError) && this.child && !this.child.killed) {
+      // A partial native response is not a broken transport. Keep listening for late results.
+      if (handedOff && !(failure instanceof AgyTurnError && failure.status === 'partial') && this.child && !this.child.killed) {
         this.log('Turn failed — recycling child process to ensure clean state for next turn');
         this.child.kill('SIGTERM');
         this.child = null;
@@ -376,7 +375,7 @@ export class AgyBackend implements AgentBackend {
       this.activeTurnReject = null;
       this.currentTurn = null;
       this.activeTurnStderr = '';
-      if (this.pendingModelRestart) {
+      if (this.pendingModelRestart && !this.hasPendingTools()) {
         this.pendingModelRestart = false;
         this.restartChildForModelChange();
       }
@@ -388,6 +387,9 @@ export class AgyBackend implements AgentBackend {
     if (this.child && (this.child.exitCode != null || this.child.signalCode != null)) this.child = null;
     if (this.child && !this.child.killed) {
       if (this.pendingModelRestart) {
+        if (this.hasPendingTools()) {
+          throw new AgyTurnError('上一轮工具仍未结束，暂时无法切换模型。本次输入未发送。', 'agyModelBusy');
+        }
         this.pendingModelRestart = false;
         this.restartChildForModelChange();
       } else {
@@ -466,6 +468,7 @@ export class AgyBackend implements AgentBackend {
       // A tool can finish between prompts. Keep its state with the child that
       // reported it, including while a cancelled or replaced child is exiting.
       const parser = new StreamJsonParser({
+        conversationId: () => this.conversationId,
         onInit: event => this.currentTurn?.onInit?.(event),
         onResult: event => this.currentTurn?.onResult?.(event),
         onStepUpdate: event => this.currentTurn?.onStepUpdate?.(event),
@@ -569,6 +572,7 @@ export class AgyBackend implements AgentBackend {
           if (!initialized) reject(failure);
           this.activeTurnReject?.(failure);
         }
+        parser.abandonTools(message => this.emit(message));
         finished = true;
         if (reason === 'eof' || reason === 'cancel-timeout' || reason === 'error') {
           child.stdin?.end();
