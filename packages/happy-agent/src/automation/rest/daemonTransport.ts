@@ -15,7 +15,7 @@ export type DaemonTransportBindings = {
     localSessionStopped?: (sessionID: string) => boolean;
     resumeSession?: Transport['resumeSession'];
     /** Account-level Dot dispatch visibility policy, read by the local daemon. */
-    dispatchModels?: () => Promise<DotDispatchModelsPolicy | undefined>;
+    dispatchModels?: (requireFresh?: boolean) => Promise<DotDispatchModelsPolicy | undefined>;
     control: (input: unknown, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>) => Promise<unknown>;
 };
 function sessionProcessID(localMetadata: unknown, relayMetadata: unknown, machineID: string): number | undefined {

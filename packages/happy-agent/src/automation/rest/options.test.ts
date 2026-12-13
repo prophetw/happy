@@ -751,6 +751,35 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect((await create(r, grant, 'fresh', { agent: 'agy', model: 'Fresh Agy model' })).ok).toBe(true);
         expect((await create(r, grant, 'agy-permission', { agent: 'agy', permissionMode: 'bypassPermissions' })).error.code).toBe('OPTION_DENIED');
     });
+    it('keeps a signed stream-only AGY launch and send idempotent without a permission override', async () => {
+        const model = 'Gemini 4 Neon (High)';
+        const options = { agent: 'agy', model, effort: 'high' };
+        const live = { ...catalog[1], agent: 'agy', models: ['default', model], permissionModes: ['bypassPermissions'],
+            modelEfforts: { [model]: ['high'] }, defaultEffort: '' };
+        const launchOptions = { version: 1, agents: [{ agent: 'agy', models: [model], permissionModes: live.permissionModes }] };
+        const owner = { agent: 'agy', hiddenModels: [], hiddenEfforts: {} as Record<string, string[]>, defaultPermissionMode: 'bypassPermissions' };
+        const r = await setup({ launchOptions, catalog: () => [live], dispatchModels: async () => ({ version: 1, agents: [owner] }) });
+        const grant = await r.connect({ options: { agents: launchOptions.agents } });
+        await r.startWorker();
+        const { callControlTool } = await import('./mcp');
+        const listed = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
+        expect(listed.data.agents[0]).toMatchObject({ agent: 'agy', defaultPermissionMode: 'bypassPermissions' });
+        for (const [id, invalid] of Object.entries({ wrongModel: { ...options, model: 'Gemini 4 Neon' }, wrongLevel: { ...options, effort: 'low' } }))
+            expect((await create(r, grant, id, invalid)).error.code).toBe('OPTION_DENIED');
+        owner.hiddenEfforts = { [model]: ['high'] };
+        expect((await create(r, grant, 'implicit-hidden', { agent: 'agy', model })).error.code).toBe('OPTION_DENIED');
+        owner.hiddenEfforts = {};
+        const task = await create(r, grant, 'neon', options);
+        expect(task.data.options).toEqual({ ...options, permissionMode: 'bypassPermissions' });
+        expect((await create(r, grant, 'neon', options)).data.sessionID).toBe(task.data.sessionID);
+        expect(r.launches).toHaveLength(1);
+        const send = () => r.client.request('POST', '/sessions/' + task.data.sessionID + '/messages', { requestID: 'first', text: 'fixture' }, grant);
+        const queued = await send();
+        const sent = await r.waitForSubmitted(grant, 'first');
+        expect(sent.data).toMatchObject({ executionDispatched: true, queueID: queued.data.queueID });
+        expect((await send()).data.queueID).toBe(sent.data.queueID);
+        expect(r.sendCount).toBe(1);
+    });
     it('projects only granted models and resolves the same model-specific effort in a signed launch', async () => {
         const live = { ...catalog[0], models: ['a', 'b', 'hidden', 'forbidden'], defaultModel: 'a',
             modelEfforts: { a: ['medium', 'high'], b: ['low', 'medium'], hidden: ['high'], forbidden: ['high'] } };

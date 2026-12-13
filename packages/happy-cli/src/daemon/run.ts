@@ -1854,8 +1854,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         spawn: (directory, launch, environmentVariables, automationCreate) => spawnSession({ directory, environmentVariables, agent: launch.agent as SpawnSessionOptions['agent'],
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,
           modelMode: launch.model, effortLevel: launch.effort || undefined }, automationCreate),
-        options: async () => {
-            const dispatchPolicy = await dispatchModels?.get();
+        options: async requireFresh => {
+            const dispatchPolicy = await dispatchModels?.get(requireFresh);
             // A successful empty KV read returns a policy. Until the first verified read,
             // no freshly installed executor can fall through an unknown account restriction.
             const entries = dispatchModels && !dispatchPolicy ? [] : buildAutomationCatalog(
@@ -1949,7 +1949,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           pidToTrackedSession.set(pid, { ...tracked, pid, startedBy: 'daemon', taskWorkspaceID: workspace.id, handoff });
         }
       },
-      ...(dispatchModels ? { dispatchModels: () => dispatchModels.get() } : {}),
+      ...(dispatchModels ? { dispatchModels: dispatchModels.get } : {}),
       reconcileStoppedSessions,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;

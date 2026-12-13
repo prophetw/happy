@@ -59,6 +59,21 @@ describe('account Dot dispatch policy reader', () => {
         expect((fetchMock.mock.calls.at(-1)![1] as { headers: Record<string, string> }).headers.Authorization).toBe('Bearer token-b');
     });
 
+    it('rechecks AGY immediately and never uses cached approval after a failed verification', async () => {
+        const owner = policyFor('agy', 'hidden');
+        owner.agents[0]!.defaultPermissionMode = 'bypassPermissions';
+        const withdrawn = policyFor('agy', 'hidden');
+        const fetchMock = vi.fn().mockResolvedValueOnce(record(owner)).mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValueOnce(record(withdrawn));
+        vi.stubGlobal('fetch', fetchMock);
+        const reader = createDotDispatchModelsReader({ serverUrl: () => 'https://relay.example', token: () => 'test' });
+        await expect(reader.get()).resolves.toEqual(owner);
+        await expect(reader.get(true)).resolves.toBeUndefined();
+        await expect(reader.get()).resolves.toEqual(owner);
+        await expect(reader.get(true)).resolves.toEqual(withdrawn);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
     it('distinguishes failed policy initialization from an account without saved choices', async () => {
         vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(Response.json({ values: [] })));
         const reader = createDotDispatchModelsReader({ machineId: 'mini', serverUrl: () => 'https://relay.example', token: () => 'token-a' });

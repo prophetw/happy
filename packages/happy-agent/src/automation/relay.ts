@@ -33,7 +33,7 @@ export interface Transport {
     /** Private daemon hook. Resolves with the original ID only after its reconnect webhook. */
     resumeSession?(session: TransportSession, context: TaskResumeContext): Promise<string | undefined>;
     /** Owner account's Dot dispatch visibility policy. Absent = offer everything. */
-    dispatchModels?(): Promise<DotDispatchModelsPolicy | undefined>;
+    dispatchModels?(requireFresh?: boolean): Promise<DotDispatchModelsPolicy | undefined>;
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
     messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
     messagesBefore?(session: DecryptedSession, before: number, limit: number): Promise<MessagePage>;

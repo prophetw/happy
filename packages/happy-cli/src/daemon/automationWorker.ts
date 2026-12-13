@@ -19,7 +19,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     sessions: () => TrackedSession[]; control: DaemonTransportBindings['control'];
     resumeSession?: DaemonTransportBindings['resumeSession'];
     localSessionStopped?: (sessionID: string) => boolean;
-    dispatchModels?: () => Promise<DotDispatchModelsPolicy | undefined>;
+    dispatchModels?: (requireFresh?: boolean) => Promise<DotDispatchModelsPolicy | undefined>;
     reconcileStoppedSessions?: () => Promise<void>;
     startupSignal?: AbortSignal;
     restoreSessions?: (worker: HTTPWorkerRunner['worker']) => void;

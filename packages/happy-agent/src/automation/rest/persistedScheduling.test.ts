@@ -55,7 +55,7 @@ function fixture() {
         const input = f.messages(id).find(row => row.localId), turn = f.messages(id).find(row => row.content?.content?.ev?.t === 'turn-start').content.content.turn;
         const task = f.worker.queue.adoptLegacy({ requestID: hash(`legacy:${id}:${turn}`), workerID: 'worker', grantID: 'legacy-import', sessionID: id, authorization: '', text: '', resources: [{ key: 'machine', mode: 'exclusive' }], legacy: true, seq: input.seq, turnID: turn, processID: relayPID ?? session(id).metadata.hostPid }); return { id, task };
     };
-    return { ...f, root, repoA, repoB, saved, restore, call, create, send, session, cliStatus, trustPreviousOwnedChild, ordinaryLiveSession, noKillAuthorityCalls: () => noKillAuthorityCalls };
+    return { ...f, root, repoA, repoB, saved, children, restore, call, create, send, session, cliStatus, trustPreviousOwnedChild, ordinaryLiveSession, noKillAuthorityCalls: () => noKillAuthorityCalls };
 }
 afterEach(async () => { for (const { root, children } of fixtures.splice(0)) { for (const [pid, start] of children) if (readLinuxProcess(pid)?.startTicks === start) { try { process.kill(-pid, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; } } await until(() => [...children].every(([pid, start]) => readLinuxProcess(pid)?.startTicks !== start)); rmSync(root, { recursive: true, force: true }); } });
 
@@ -711,3 +711,154 @@ it('resumes a parked session whose permissionMode came from account dispatch def
     const revokedTask = worker.queue.tasks().find(t => t.requestID === 'agy-real-revoke')!;
     expect(revokedTask).toMatchObject({ state: 'failed', reason: 'authorization_revoked', dispatched: false });
 }, 25000);
+
+it('dispatches exactly once per confirmed stream-only AGY input across running, stopped and parked sessions', async () => {
+    const f = fixture();
+    const { buildAutomationCatalog } = await import(/* @vite-ignore */ new URL('./automationOptions.ts', cliSource).href);
+    const model = 'Gemini 4 Neon (High)';
+    const options = { agent: 'agy', model, effort: 'high' };
+    const expected = { ...options, permissionMode: 'bypassPermissions' };
+    const entry = buildAutomationCatalog({
+        cliAvailability: { agy: true }, agyRequiresBypass: true,
+        agyModels: { options: [{ code: model, value: model }], currentCode: model },
+    })[0];
+    const agy = { ...entry, models: entry.models.map((v: { key: string }) => v.key),
+        permissionModes: entry.permissionModes.map((v: { key: string }) => v.key) };
+    expect(agy).toMatchObject({ permissionModes: ['bypassPermissions'], defaultPermissionMode: 'default', modelEfforts: { [model]: ['high'] } });
+    const policy = { version: 1, agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] }] };
+    const grant = { ...f.grant('grant-a'), options: { agents: [{ agent: 'agy', models: [model], permissionModes: ['default', 'bypassPermissions'] }] } };
+    const owner = { agent: 'agy', hiddenModels: [] as string[], hiddenEfforts: {} as Record<string, string[]>,
+        hiddenPermissionModes: [] as string[], defaultPermissionMode: 'bypassPermissions' };
+    const dispatchModels = { version: 1 as const, agents: [owner] };
+    const registration = { ...JSON.parse(readFileSync(join(f.root, 'config.json'), 'utf8')).registration, launchOptions: policy };
+    const original = f.transport.rpc, resume = f.transport.resumeSession!;
+    let creates = 0, resumes = 0, parked = false;
+    const markAgy = (id: string) => {
+        const session = f.session(id);
+        Object.assign(session.metadata, { flavor: 'agy', agyEngine: 'stream-json', currentModelCode: model, currentThoughtLevelCode: 'high' });
+        writeFileSync(join(f.root, 'sessions', id, 'metadata'), JSON.stringify(session));
+    };
+    const control = createAutomationControl({
+        directory: join(f.root, 'agy-receipts'), stop: () => false, observe: f.state,
+        options: () => ({ defaultAgent: 'codex', catalog: [agy], policy, dispatchModels }),
+        spawn: async (directory: string, launch: unknown) => {
+            expect(launch).toEqual(expected);
+            const created = await original((await f.transport.machines())[0], { operation: 'create', directory, requestID: 'agy-' + ++creates });
+            markAgy(String(created.sessionID));
+            return { type: 'success', sessionId: created.sessionID };
+        },
+    });
+    let unavailable = false;
+    f.transport.dispatchModels = async fresh => fresh && unavailable ? undefined : dispatchModels;
+    f.transport.rpc = async (_, input, scope) => control(input, scope);
+    f.transport.resumeSession = async (session, context) => {
+        expect(context.options).toEqual(expected);
+        const id = await resume(session, { ...context, beforeLaunch: () => context.beforeLaunch(parked) });
+        expect(id).toBe(session.id);
+        const identity = readLinuxProcess(f.session(session.id).metadata.hostPid)!;
+        f.children.set(identity.pid, identity.startTicks);
+        markAgy(session.id);
+        resumes++;
+        return id;
+    };
+    const worker = new ScopedWorker(registration, f.transport, join(f.root, 'worker'), async () => grant, Date.now, undefined,
+        async () => grant, join(f.root, 'queue'));
+    const listing = await f.call(worker, 'options.list', { machineID: 'machine' });
+    expect(listing.data.agents[0]).toMatchObject({ defaultPermissionMode: 'bypassPermissions', models: expect.arrayContaining([model]) });
+    const create = () => f.call(worker, 'tasks.create', { requestID: 'agy-create', machineID: 'machine', projectID: 'project', options });
+    const created = await create();
+    expect(created.data).toMatchObject({ state: 'confirmed', process: 'running', execution: { mode: 'legacy' }, options: expected });
+    const { sessionID } = created.data;
+    expect((await create()).data.sessionID).toBe(sessionID);
+    expect(creates).toBe(1);
+    const trustedRpc = f.transport.rpc;
+    f.transport.rpc = async (machine, input, scope) => {
+        const result = await trustedRpc(machine, input, scope);
+        return input.operation === 'request' ? { ...result, options: { ...expected, permissionMode: 'default' } } : result;
+    };
+    await expect(f.call(worker, 'requests.get', { requestID: 'agy-create' })).rejects.toMatchObject({ code: 'OPTION_DENIED' });
+    f.transport.rpc = trustedRpc;
+    expect((await f.call(worker, 'requests.get', { requestID: 'agy-create' })).data.options).toEqual(expected);
+    const settle = async (requestID: string) => {
+        const first = await f.send(worker, sessionID, requestID);
+        expect(await f.send(worker, sessionID, requestID)).toMatchObject({ queueID: first.queueID });
+        await until(async () => {
+            await worker.tick();
+            const row = worker.queue.taskById(first.queueID)!;
+            return ['completed', 'failed'].includes(row.state);
+        });
+        const receipt = (await f.call(worker, 'requests.get', { requestID })).data;
+        expect(receipt.queueID).toBe(first.queueID);
+        return receipt;
+    };
+    for (const [i, phase] of ['first', 'followup', 'stopped', 'parked'].entries()) {
+        if (i >= 2) {
+            parked = phase === 'parked';
+            process.kill(-f.session(sessionID).metadata.hostPid, 'SIGTERM');
+            await until(() => f.state(sessionID) === 'stopped');
+        }
+        const seq = i * 4 + 1;
+        writeFileSync(join(f.root, 'sessions', sessionID, 'release-' + seq), '');
+        const receipt = await settle(phase);
+        expect(receipt).toMatchObject({ executionState: 'completed', executionDispatched: true, seq, turnID: 'turn' + seq });
+        expect(await f.send(worker, sessionID, phase)).toMatchObject({ queueID: receipt.queueID, turnID: receipt.turnID });
+        expect(f.messages(sessionID).filter(m => m.content.content.ev?.t === 'turn-start')).toHaveLength(i + 1);
+    }
+    expect(resumes).toBe(2);
+    const denied = async (id: string) => {
+        expect(await settle(id)).toMatchObject({ executionState: 'failed', executionDispatched: false, queueReason: 'OPTION_DENIED' });
+    };
+    unavailable = true;
+    await denied('unverified-policy');
+    unavailable = false;
+    agy.permissionModes = ['default', 'bypassPermissions'];
+    grant.options.agents[0].permissionModes = ['default'];
+    await denied('narrowed');
+    grant.options.agents[0].permissionModes.push('bypassPermissions');
+    policy.agents[0].permissionModes = ['default'];
+    await denied('worker-narrowed');
+    policy.agents[0].permissionModes.push('bypassPermissions');
+    owner.defaultPermissionMode = 'default';
+    await denied('preference-withdrawn');
+    owner.defaultPermissionMode = 'bypassPermissions';
+    agy.permissionModes = ['default'];
+    await denied('mode-removed');
+    agy.permissionModes.push('bypassPermissions');
+    owner.hiddenPermissionModes = ['bypassPermissions'];
+    await denied('hidden-permission');
+    owner.hiddenPermissionModes = [];
+    owner.hiddenModels = [model];
+    await denied('hidden-model');
+    owner.hiddenModels = [];
+    owner.hiddenEfforts = { [model]: ['high'] };
+    await denied('hidden-effort');
+    owner.hiddenEfforts = {};
+    agy.modelEfforts[model] = ['low'];
+    await denied('effort-removed');
+    agy.modelEfforts[model] = ['high'];
+    agy.models = ['default'];
+    await denied('model-removed');
+    agy.models.push(model);
+    process.kill(-f.session(sessionID).metadata.hostPid, 'SIGTERM');
+    await until(() => f.state(sessionID) === 'stopped');
+    for (const sleeping of [false, true]) {
+        let checked = false;
+        f.transport.resumeSession = async (_, context) => {
+            checked = true;
+            owner.hiddenPermissionModes = ['bypassPermissions'];
+            await context.beforeLaunch(sleeping);
+            throw new Error('unexpected_resume');
+        };
+        await denied(sleeping ? 'hidden-before-wake' : 'hidden-before-restart');
+        expect(checked).toBe(true);
+        owner.hiddenPermissionModes = [];
+    }
+    for (const [key, invalid] of Object.entries({ missing: undefined, incomplete: options,
+        inconsistent: { ...expected, effort: 'low' }, forged: { ...expected, agent: 'codex' } })) {
+        worker.queue.transaction(state => { state.workspaces.find(w => w.sessionID === sessionID)!.resolvedOptions = invalid; });
+        await denied(key);
+    }
+    worker.queue.transaction(state => { delete state.workspaces.find(w => w.sessionID === sessionID)!.sessionID; });
+    await expect(f.send(worker, sessionID, 'unbound')).rejects.toMatchObject({ code: 'OPTION_DENIED' });
+    expect(f.messages(sessionID)).toHaveLength(16);
+}, 30000);

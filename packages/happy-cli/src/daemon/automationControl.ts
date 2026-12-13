@@ -48,7 +48,7 @@ type Dependencies = {
      * the account-level Dot dispatch visibility policy. Absent catalog = fixed
      * defaults; any requested override is rejected.
      */
-    options?: () => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
+    options?: (requireFresh?: boolean) => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
         | Promise<{ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy }>;
 };
 
@@ -225,7 +225,7 @@ export function createAutomationControl(deps: Dependencies) {
             const parsed = taskOptionsSchema.safeParse(req.options ?? {});
             if (!parsed.success) throw new Error('INVALID_REQUEST');
             if (operation === 'create' && deps.options) {
-                const { defaultAgent, catalog, policy, dispatchModels } = await deps.options();
+                const { defaultAgent, catalog, policy, dispatchModels } = await deps.options(parsed.data.agent === 'agy');
                 try { launch = resolveTaskOptions(parsed.data, policyForCodeBuddyApproval(policy, grant?.codebuddyLaunch), grant?.options, defaultAgent, catalog, dispatchModels); }
                 catch (error) { if (error instanceof OptionsDenied) return { version: 1, errorCode: 'OPTION_DENIED' }; throw error; }
             } else if (Object.values(parsed.data).some(v => v !== undefined)) return { version: 1, errorCode: 'OPTION_DENIED' };

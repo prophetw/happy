@@ -12,7 +12,7 @@ import { readDotDispatchModels, type DotDispatchModelsPolicy } from '@slopus/hap
  */
 export type DotDispatchModelsReader = {
     /** Latest policy, refreshed when older than the TTL. Never throws. */
-    get(): Promise<DotDispatchModelsPolicy | undefined>;
+    get(requireFresh?: boolean): Promise<DotDispatchModelsPolicy | undefined>;
     /** Force a read; used by tests and explicit refreshes. */
     refresh(): Promise<void>;
 };
@@ -36,7 +36,7 @@ export function createDotDispatchModelsReader(deps: {
     const { machineId } = deps;
     const now = deps.now ?? Date.now, ttlMs = deps.ttlMs ?? 10_000, timeoutMs = deps.timeoutMs ?? 5_000;
     let snapshot: Snapshot | undefined;
-    let inFlight: Promise<void> | undefined;
+    let inFlight: Promise<boolean> | undefined;
     const current = (serverUrl: string, token: string) => snapshot?.serverUrl === serverUrl && snapshot.token === token ? snapshot : undefined;
     const read = async () => {
         const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
@@ -45,18 +45,20 @@ export function createDotDispatchModelsReader(deps: {
             const result = await readDotDispatchModels(serverUrl, token, AbortSignal.timeout(timeoutMs), machineId);
             policy = result.policy;
         } catch {
-            // Keep the last known policy; it is visibility, never authorization.
+            // A cached selection remains useful for discovery, but cannot prove current approval.
         }
         const previous = current(serverUrl, token);
         snapshot = { serverUrl, token, policy: policy ?? previous?.policy, checkedAt: now() };
+        return policy !== undefined;
     };
     return {
-        async get() {
+        async get(requireFresh = false) {
             const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
             const fresh = current(serverUrl, token);
-            if (fresh && now() - fresh.checkedAt < ttlMs) return fresh.policy;
+            if (!requireFresh && fresh && now() - fresh.checkedAt < ttlMs) return fresh.policy;
             if (!inFlight) inFlight = read().finally(() => { inFlight = undefined; });
-            await inFlight;
+            const verified = await inFlight;
+            if (requireFresh && !verified) return undefined;
             return current(serverUrl, token)?.policy;
         },
         async refresh() {

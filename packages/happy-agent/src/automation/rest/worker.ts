@@ -19,7 +19,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { confirmedAgyOptionsSchema, dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
@@ -932,7 +932,9 @@ export class ScopedWorker {
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
                 const reply = await catalog();
-                const dispatchPolicy = await this.transport.dispatchModels?.();
+                const agy = (requested.agent ?? reply.defaultAgent) === 'agy';
+                const dispatchPolicy = await this.transport.dispatchModels?.(agy);
+                if (agy && this.transport.dispatchModels && !dispatchPolicy) throw new ApiError('OPTION_DENIED', 403);
                 try { resolveTaskOptions(requested, launchPolicy, live.options, reply.defaultAgent, reply.agents, dispatchPolicy); }
                 catch (error) { if (error instanceof OptionsDenied) throw new ApiError('OPTION_DENIED', 403); throw error; }
             }
@@ -968,6 +970,26 @@ export class ScopedWorker {
             workspaces = this.queue.workspaces(live.id);
             if (!policy.machines[0].directories.includes(workspace.cwd)) policy.machines[0].directories.push(workspace.cwd);
         }
+        // The authenticated workspace holds the daemon's confirmed selection. Re-check
+        // its model and level, but never turn an omitted permission into a caller override.
+        // Only a still-authorized owner default may resolve that omission to elevated access.
+        const verifyAgyLaunch = async (w: Workspace) => {
+            const available = await catalog();
+            const dispatchPolicy = await this.transport.dispatchModels?.(true);
+            try {
+                const requested = taskOptionsSchema.parse(w.options ?? {});
+                const launched = confirmedAgyOptionsSchema.parse(w.resolvedOptions);
+                const entry = available.agents.find(row => row.agent === 'agy');
+                if (!entry || (this.transport.dispatchModels && !dispatchPolicy)) throw new OptionsDenied();
+                const resolved = resolveTaskOptions({
+                    ...(launchPolicy ? { agent: launched.agent } : {}),
+                    ...(launched.model !== entry.defaultModel ? { model: launched.model } : {}),
+                    ...(launched.effort ? { effort: launched.effort } : {}),
+                    ...requested,
+                }, launchPolicy, live.options, 'agy', available.agents, dispatchPolicy);
+                if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
+            } catch { throw new ApiError('OPTION_DENIED', 403); }
+        };
         for (const w of workspaces.filter(w => typeof command.sessionID === 'string' && w.sessionID === command.sessionID)) {
             if (historyOnly) continue;
             if (!w.execution.candidate) verifyWorkspace(w);
@@ -976,7 +998,12 @@ export class ScopedWorker {
                 if (internal && w.execution.candidate.kind !== 'checkout') verifyWorkspace(w);
             }
             if (command.method === 'sessions.send' || launch === 'check') verifyTaskSleepDirectory(this.queue, w);
-            if ((internal || command.sendRequestID !== undefined) && (command.method === 'sessions.send' || launch === 'check') && w.resolvedOptions) {
+            if ((internal || command.sendRequestID !== undefined) && (command.method === 'sessions.send' || launch === 'check')) {
+                if (w.options?.agent === 'agy' || obj(w.resolvedOptions).agent === 'agy') {
+                    await verifyAgyLaunch(w);
+                    continue;
+                }
+                if (!w.resolvedOptions) continue;
                 const available = await catalog();
                 try {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
@@ -1042,7 +1069,9 @@ export class ScopedWorker {
             const resume = () => this.transport.resumeSession!(session, {
                 directory, options, afterSeq: preparing.cursor,
                 beforeLaunch: async (parked, codeBuddySelection) => {
-                    if (w && options && (parked || codeBuddySelection)) {
+                    if (w && options?.agent === 'agy') {
+                        await verifyAgyLaunch(w);
+                    } else if (w && options && (parked || codeBuddySelection)) {
                         const available = await catalog();
                         try {
                             const requested = taskOptionsSchema.parse(w.options ?? {});
@@ -1069,9 +1098,9 @@ export class ScopedWorker {
                                 }, launchPolicy, live.options, available.defaultAgent, available.agents);
                             }
                         } catch { throw new ApiError('OPTION_DENIED', 403); }
-                        if (parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
-                            throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                     }
+                    if (w && parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
+                        throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                     await check(true);
                     preparingTask();
                     if (w) {
@@ -1161,6 +1190,10 @@ export class ScopedWorker {
             // A new turn on an authorized pre-queue session is ordinary project work.
             // Importing its already-live old turn still retains global exclusion in tick().
             const session = !w && !accepted ? await this.localSession(String(command.sessionID)) : undefined;
+            // A daemon response can have reached the journal before its create
+            // evidence was verified. It cannot authorize a new AGY session alone.
+            if (session && obj(session.metadata).flavor === 'agy' && !live.sessionIDs.includes(session.id))
+                throw new ApiError('OPTION_DENIED', 403);
             const project = session ? projects.find(p=>p.directory===(session.metadata as any)?.path) : undefined;
             const binding = w ?? (project ? {repository:canonicalRepository(project.directory),root:project.directory,cwd:project.directory,execution:{mode:'legacy' as const,resources:[]}} : undefined);
             if (job.sendAttempt && job.sendAttempt.id !== job.id) throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -1200,7 +1233,25 @@ export class ScopedWorker {
         workspace ??= command.method === 'requests.get' ? workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`)) : undefined;
         if (workspace && (result as any)?.data?.sessionID) {
             workspace=this.queue.transaction(s => { const w = s.workspaces.find(w => w.id === workspace!.id)!;
-                if(!w.retirement){w.sessionID = (result as any).data.sessionID; if ((result as any).data.options) w.resolvedOptions = (result as any).data.options;}
+                if (!w.retirement) {
+                    const data = (result as any).data;
+                    if (w.options?.agent === 'agy' || obj(w.resolvedOptions).agent === 'agy' || data.options?.agent === 'agy') {
+                        // Bind a confirmed create receipt only. A late lookup must never
+                        // replace the session or change the launch of an existing workspace.
+                        const confirmed = confirmedAgyOptionsSchema.safeParse(data.options);
+                        const creation = journal.get(String(command.requestID));
+                        if (!confirmed.success || data.state !== 'confirmed' || data.taskID !== command.requestID
+                            || data.machineID !== live.machineID || creation?.method !== 'tasks.create'
+                            || creation.state !== 'confirmed' || creation.sessionID !== data.sessionID || creation.directory !== w.cwd
+                            || canonicalBody(creation.options ?? {}) !== canonicalBody(w.options ?? {})
+                            || Object.entries(w.options ?? {}).some(([key, value]) => value !== data.options[key])
+                            || (w.sessionID && w.sessionID !== data.sessionID)
+                            || (w.resolvedOptions && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)))
+                            throw new ApiError('OPTION_DENIED', 403);
+                    }
+                    w.sessionID = data.sessionID;
+                    if (data.options) w.resolvedOptions = data.options;
+                }
                 return w;
             });
             if (!workspace.retirement && (result as any).data.process === 'running') {

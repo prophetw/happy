@@ -1,4 +1,4 @@
-import { codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+import { agyDispatchVariant, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
     hiddenDotDispatchPermissionModes,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
@@ -145,6 +145,10 @@ export const optionCatalogEntrySchema = z.object({
     currentModel: launchModelValue.optional(),
     codebuddy: codeBuddyOptionsDetailsSchema.optional().catch(undefined),
 }).strict();
+export const confirmedAgyOptionsSchema = taskOptionsSchema.required().extend({
+    agent: z.literal('agy'),
+    effort: optionCatalogEntrySchema.shape.defaultEffort,
+});
 export const optionCatalogSchema = z.object({
     version: z.literal(1), defaultAgent: launchOptionValue,
     agents: z.array(optionCatalogEntrySchema).max(8),
@@ -446,7 +450,18 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         && hiddenDotDispatchPermissionModes(dispatchPolicy, agent).has(requested.permissionMode)) throw new OptionsDenied();
     check(resolved.permissionMode, requested.permissionMode, workerAgent.permissionModes, grantAgent?.permissionModes, c.permissionModes);
     const efforts = exposedDispatchEfforts(dispatchPolicy, c, resolved.model);
-    if (agent === 'codebuddy') {
+    if (agent === 'agy') {
+        // The display name can itself select a level, even with no effort flag.
+        // A global union must not authorize a level missing from the model's row.
+        const native = model === 'default' ? c.currentModel ?? model : model;
+        const variant = agyDispatchVariant(native).effort;
+        const level = resolved.effort || variant;
+        if (!c.models.includes(model) || c.defaultPermissionMode !== 'default') throw new OptionsDenied();
+        if (variant && level !== variant) throw new OptionsDenied();
+        if (level && !efforts?.includes(level)) throw new OptionsDenied();
+        if (level && c.modelEfforts && !(c.modelEfforts[model] ?? c.modelEfforts[native])?.includes(level))
+            throw new OptionsDenied();
+    } else if (agent === 'codebuddy') {
         if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied();
     } else if (requested.effort !== undefined && ((c.efforts.length && !(efforts ?? []).includes(resolved.effort))
         || hiddenEffortsForModel(dispatchPolicy, c, resolved.model).has(resolved.effort))) {
