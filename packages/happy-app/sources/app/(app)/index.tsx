@@ -47,7 +47,7 @@ function Authenticated() {
     return <MainView variant="phone" />;
 }
 
-function NotAuthenticated() {
+export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string }) {
     const auth = useAuth();
     const router = useRouter();
     const isMobile = Platform.OS === 'android' || Platform.OS === 'ios';
@@ -67,7 +67,7 @@ function NotAuthenticated() {
 
     const openRestore = () => {
         trackAccountRestored();
-        router.push('/restore');
+        router.push(returnSessionId ? { pathname: '/restore', params: { returnSessionId } } : '/restore');
     };
 
     // One filled action and one quiet text action underneath it. On a phone

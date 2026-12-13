@@ -31,7 +31,7 @@ import { getCurrentVoiceConversationId, getCurrentVoiceSessionDurationSeconds, s
 import { sessionAbort, sessionCancelCommunication, sessionGoalAction, sessionSetAgentModes, spawnSideChat, sessionKill, sessionArchive } from '@/sync/ops';
 import { dismissPendingChat, getPendingChat, setPendingChatDraft, submitPendingChat, usePendingChat, type PendingChat } from '@/sync/pendingChats';
 import { claimComposerFocus } from '@/utils/composerFocus';
-import { storage, useIsDataReady, useLocalSetting, useRealtimeStatus, useSessionGitStatus, useSessionMessages, useSessionPendingCommunications, useSessionAvatar, useSessionUsage, useSetting, useSideChatSessions } from '@/sync/storage';
+import { storage, useIsDataReady, useLocalSetting, useRealtimeStatus, useSessionGitStatus, useGitStatusUnavailable, useSessionMessages, useSessionPendingCommunications, useSessionAvatar, useSessionUsage, useSetting, useSideChatSessions } from '@/sync/storage';
 import { useSession } from '@/sync/storage';
 import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { getSessionForkSource } from '@/utils/sessionFork';
@@ -133,6 +133,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     const headerSessionId = session ? sessionId! : pendingChat?.anchorSessionId ?? routeId;
     const headerSession = useSession(headerSessionId);
     const gitStatus = useSessionGitStatus(headerSessionId);
+    const gitUnavailable = useGitStatusUnavailable(headerSessionId);
     const headerGit = React.useMemo(
         () => resolveSessionGitPresentation(headerSession?.metadata, gitStatus),
         [headerSession?.metadata, gitStatus],
@@ -569,7 +570,9 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                         title={showTabStrip
                             ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
                             : headerProps.title}
-                        subtitle={testloopDots?.kind === 'dot' ? undefined : showTabStrip
+                        subtitle={testloopDots?.kind === 'dot' ? undefined
+                            : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
+                            : showTabStrip
                             ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
                             : headerSession && isDataReady ? headerGit.subtitle : undefined}
                         gitChanges={!testloopDots && headerSession && isDataReady ? headerGit.changes : null}

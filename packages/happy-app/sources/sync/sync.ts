@@ -548,7 +548,11 @@ class Sync {
     }
 
     private onSessionDataUpdated = (sessionId: string) => {
-        this.refreshSessionData(sessionId);
+        this.getMessagesSync(sessionId).invalidate();
+        // Background messages must not start Git polling for every open machine.
+        if (storage.getState().currentViewingSessionId === sessionId) {
+            gitStatusSync.getSync(sessionId).invalidate();
+        }
         // Preserve existing voice-follow behavior for actual server events.
         // Unlike a user visit, these must not opt a session into full history.
         this.notifyVoiceSessionFocus(sessionId);

@@ -7,6 +7,7 @@ import * as Notifications from 'expo-notifications';
 import { FontAwesome } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { AuthCredentials, TokenStorage } from '@/auth/tokenStorage';
+import { webSessionCredentials } from '@/auth/webSessionLink';
 import { AuthProvider } from '@/auth/AuthContext';
 import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
@@ -314,6 +315,9 @@ export default function RootLayout() {
                     }
                 }
 
+                if (credentials && Platform.OS === 'web' && /\/session\/[^/]+\/?$/.test(window.location.pathname)) {
+                    credentials = await webSessionCredentials(credentials, getServerUrl());
+                }
                 if (credentials) {
                     await syncRestore(credentials);
                 }

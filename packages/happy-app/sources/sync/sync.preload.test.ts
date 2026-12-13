@@ -543,9 +543,14 @@ describe('chat preload sync integration', () => {
         mocks.request.mockResolvedValue(response([message()], true));
         const older = vi.spyOn(engine, 'loadOlderMessages');
         engine.onSessionDataUpdated('a');
+        expect(mocks.gitInvalidate).not.toHaveBeenCalled();
         await engine.getMessagesSync('a').awaitQueue();
         expect(mocks.voiceFocus).toHaveBeenCalledWith('a', {});
         expect(mocks.state.currentViewingSessionId).toBeNull();
         expect(older).not.toHaveBeenCalled();
+        mocks.state.currentViewingSessionId = 'a';
+        engine.onSessionDataUpdated('a');
+        expect(mocks.gitInvalidate).toHaveBeenCalledOnce();
+        await engine.getMessagesSync('a').awaitQueue();
     });
 });

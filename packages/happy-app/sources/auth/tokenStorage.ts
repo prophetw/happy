@@ -14,7 +14,13 @@ export interface AuthCredentials {
 export const TokenStorage = {
     async getCredentials(): Promise<AuthCredentials | null> {
         if (Platform.OS === 'web') {
-            return localStorage.getItem(AUTH_KEY) ? JSON.parse(localStorage.getItem(AUTH_KEY)!) as AuthCredentials : null;
+            const stored = localStorage.getItem(AUTH_KEY);
+            try {
+                return stored ? JSON.parse(stored) as AuthCredentials : null;
+            } catch {
+                // Leave malformed storage intact so the user can recover it.
+                return null;
+            }
         }
         try {
             const stored = await SecureStore.getItemAsync(AUTH_KEY);

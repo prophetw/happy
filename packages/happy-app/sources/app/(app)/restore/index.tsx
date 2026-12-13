@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Platform, View, Text, ScrollView, ActivityIndicator } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { returnSessionId, sessionAfterLogin } from '@/auth/webSessionLink';
 import { useAuth } from '@/auth/AuthContext';
 import { RoundButton } from '@/components/RoundButton';
 import { Typography } from '@/constants/Typography';
@@ -71,6 +72,8 @@ export default function Restore() {
     const styles = stylesheet;
     const auth = useAuth();
     const router = useRouter();
+    const params = useLocalSearchParams();
+    const target = Platform.OS === 'web' ? returnSessionId(params.returnSessionId) : undefined;
     const [authReady, setAuthReady] = useState(false);
     const isCancelledRef = useRef(false);
 
@@ -102,10 +105,7 @@ export default function Restore() {
                     const secretString = encodeBase64(credentials.secret, 'base64url');
                     await auth.login(credentials.token, secretString);
                     if (!isCancelledRef.current) {
-                        // Straight home: the home route now renders the
-                        // signed-in state, and there is no restore screen to
-                        // return to.
-                        router.dismissTo('/');
+                        router.dismissTo(sessionAfterLogin(target));
                     }
                 } else if (!isCancelledRef.current) {
                     Modal.alert(t('common.error'), t('errors.authenticationFailed'));
@@ -154,7 +154,7 @@ export default function Restore() {
                     size="normal"
                     display="inverted"
                     title={t('onboarding.restoreUseKey')}
-                    onPress={() => router.push('/restore/manual')}
+                    onPress={() => router.push(target ? { pathname: '/restore/manual', params: { returnSessionId: target } } : '/restore/manual')}
                 />
             </View>
         </ScrollView>

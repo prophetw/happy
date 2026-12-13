@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Platform, View, Text, TextInput, ScrollView, KeyboardAvoidingView } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { returnSessionId, sessionAfterLogin } from '@/auth/webSessionLink';
 import { useAuth } from '@/auth/AuthContext';
 import { RoundButton } from '@/components/RoundButton';
 import { Typography } from '@/constants/Typography';
@@ -57,6 +58,8 @@ export default function Restore() {
     const styles = stylesheet;
     const auth = useAuth();
     const router = useRouter();
+    const params = useLocalSearchParams();
+    const target = Platform.OS === 'web' ? returnSessionId(params.returnSessionId) : undefined;
     const [restoreKey, setRestoreKey] = useState('');
 
     const handleRestore = async () => {
@@ -87,7 +90,7 @@ export default function Restore() {
             await auth.login(token, normalizedKey);
 
             // Skip the QR restore screen underneath so it cannot restart pairing.
-            router.dismissTo(isDotSetupWeb() ? '../dot-setup' : '/');
+            router.dismissTo(isDotSetupWeb() ? '../dot-setup' : sessionAfterLogin(target));
 
         } catch (error) {
             console.error('Restore error:', error);

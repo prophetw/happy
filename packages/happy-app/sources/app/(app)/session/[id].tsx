@@ -1,5 +1,9 @@
 import * as React from 'react';
 import { useRoute } from "@react-navigation/native";
+import { Platform } from 'react-native';
+import { useAuth } from '@/auth/AuthContext';
+import { returnSessionId } from '@/auth/webSessionLink';
+import { NotAuthenticated } from '../index';
 import { SessionView } from '@/-session/SessionView';
 
 
@@ -13,6 +17,10 @@ export default React.memo(() => {
         dotSessionId?: string;
         dotTurnId?: string;
     };
+    const auth = useAuth();
+    if (Platform.OS === 'web' && !auth.isAuthenticated) {
+        return <NotAuthenticated returnSessionId={returnSessionId(sessionId)} />;
+    }
     // The web session route is singular (see useNavigateToSession): a hop to
     // another session reuses the route key and only swaps params, so key the
     // view on the id to remount the session-local state.

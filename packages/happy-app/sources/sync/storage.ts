@@ -288,7 +288,7 @@ interface StorageState {
     sessionsData: SessionListItem[] | null;  // Legacy - to be removed
     sessionListViewData: SessionListViewItem[] | null;
     sessionMessages: Record<string, SessionMessages>;
-    pathGitStatus: Record<string, GitStatus | null>;        // keyed by "machineId:path"
+    pathGitStatus: Record<string, GitStatus | null | 'unavailable'>;        // keyed by "machineId:path"
     pathGitStatusFiles: Record<string, GitStatusFiles | null>; // keyed by "machineId:path"
     pathProjectFiles: Record<string, ProjectFilesList | null>;  // keyed by "machineId:path"
     sessionFileCache: Record<string, Record<string, { content: string | null; diff: string | null; isBinary: boolean; cachedAt: number }>>;
@@ -328,7 +328,7 @@ interface StorageState {
     applyLocalSettings: (settings: Partial<LocalSettings>) => void;
     applyPurchases: (customerInfo: CustomerInfo) => void;
     applyProfile: (profile: Profile) => void;
-    applyGitStatus: (pathKey: string, status: GitStatus | null) => void;
+    applyGitStatus: (pathKey: string, status: GitStatus | null | 'unavailable') => void;
     applyGitStatusFiles: (pathKey: string, files: GitStatusFiles | null) => void;
     applyProjectFiles: (pathKey: string, files: ProjectFilesList | null) => void;
     getSessionPathKey: (sessionId: string) => string | null;
@@ -1186,7 +1186,7 @@ export const storage = create<StorageState>()((set, get) => {
                 profile
             };
         }),
-        applyGitStatus: (pathKey: string, status: GitStatus | null) => set((state) => ({
+        applyGitStatus: (pathKey: string, status: GitStatus | null | 'unavailable') => set((state) => ({
             ...state,
             pathGitStatus: {
                 ...state.pathGitStatus,
@@ -2025,8 +2025,16 @@ export function useSessionAgentFormCommunication(sessionId: string, toolUseId: s
 export function useSessionGitStatus(sessionId: string): GitStatus | null {
     return storage(useShallow((state) => {
         const pathKey = state.getSessionPathKey(sessionId);
-        return pathKey ? state.pathGitStatus[pathKey] ?? null : null;
+        const status = pathKey ? state.pathGitStatus[pathKey] : null;
+        return status === 'unavailable' ? null : status ?? null;
     }));
+}
+
+export function useGitStatusUnavailable(sessionId: string): boolean {
+    return storage(state => {
+        const key = state.getSessionPathKey(sessionId);
+        return !!key && state.pathGitStatus[key] === 'unavailable';
+    });
 }
 
 export function useSessionGitStatusFiles(sessionId: string): GitStatusFiles | null {
