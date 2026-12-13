@@ -97,6 +97,7 @@ export class AgyBackend implements AgentBackend {
   private models?: DiscoveredModel[];
   private conversationId: string | null = null;
   private requestCancellation?: () => void;
+  private stopping?: Promise<void>;
   private cancellationUnconfirmed = false;
   private readonly recentToolErrors = new Set<string>();
 
@@ -246,6 +247,11 @@ export class AgyBackend implements AgentBackend {
     let handedOff = false;
     try {
       await this.ensureChildRunning();
+      if (this.stopping) {
+        await this.stopping;
+        if (this.cancellationUnconfirmed) throw new AgyTurnUnconfirmedError();
+        throw new AgyTurnCancelledError();
+      }
       const stdin = this.child?.stdin;
       if (this.child?.killed) throw new AgyTurnCancelledError();
       if (!stdin?.writable) throw new Error('AGY exited before receiving the input.');
@@ -384,6 +390,9 @@ export class AgyBackend implements AgentBackend {
   }
 
   private async ensureChildRunning(): Promise<void> {
+    // A partial turn may have already returned when the user presses stop.
+    // ChildProcess.killed only means delivery of the signal was requested.
+    if (this.stopping) await this.stopping;
     if (this.cancellationUnconfirmed) throw new AgyTurnUnconfirmedError();
     if (this.child && (this.child.exitCode != null || this.child.signalCode != null)) this.child = null;
     if (this.child && !this.child.killed) {
@@ -414,6 +423,7 @@ export class AgyBackend implements AgentBackend {
       } catch (err) {
         this.isStartingChild = false;
         lastError = err instanceof Error ? err : new Error(String(err));
+        if (err instanceof AgyTurnCancelledError || err instanceof AgyTurnUnconfirmedError) throw err;
         const isRetryable = isRetryableAgyError(lastError.message, this.activeTurnStderr);
         if (isRetryable && attempt < this.maxRetries && !this.isDisposed) {
           const delayMs = (attempt + 1) * 750;
@@ -482,6 +492,8 @@ export class AgyBackend implements AgentBackend {
       this.liveParsers.set(child, parser);
       let finished = false;
       let cancelling = false;
+      let confirmStop: (() => void) | undefined;
+      let stoppingCall: string | undefined;
       let deadline: ReturnType<typeof setTimeout> | undefined;
       let initialized = false;
       let startupBuffer = '';
@@ -566,14 +578,19 @@ export class AgyBackend implements AgentBackend {
             this.cancellationUnconfirmed = true;
             failure = new AgyTurnUnconfirmedError(undefined,
               '已请求取消，未能确认 AGY 进程退出。外部命令可能仍在运行，请先核对状态。未重试。');
+            if (stoppingCall) this.notice(failure.message, stoppingCall);
           } else if (cancelling) {
             failure = new AgyTurnCancelledError();
-            if (this.activeTurnReject) this.notice('已确认 AGY 主进程退出。外部命令的结果仍需核对。');
+            if (this.activeTurnReject || stoppingCall) this.notice('已确认 AGY 主进程退出。外部命令的结果仍需核对。', stoppingCall);
           }
           if (!initialized) reject(failure);
           this.activeTurnReject?.(failure);
         }
         parser.abandonTools(message => this.emit(message));
+        if (confirmStop) {
+          this.stopping = undefined;
+          confirmStop();
+        }
         finished = true;
         if (reason === 'eof' || reason === 'cancel-timeout' || reason === 'error') {
           child.stdin?.end();
@@ -607,8 +624,11 @@ export class AgyBackend implements AgentBackend {
       child.once('close', () => finish('close'));
       this.requestCancellation = () => {
         if (this.child !== child || finished || cancelling) return;
+        if (initialized) parser.flush();
         cancelling = true;
-        if (this.activeTurnReject) this.notice('已请求取消，正在等待 AGY 主进程退出。');
+        this.stopping = new Promise<void>(resolve => { confirmStop = resolve; });
+        stoppingCall = this.activeTurnReject ? undefined : parser.pendingCallId;
+        if (this.activeTurnReject || stoppingCall) this.notice('已请求取消，正在等待 AGY 主进程退出。', stoppingCall);
         clearTimeout(deadline);
         if (child.exitCode != null || child.signalCode != null) {
           finish('drained');
@@ -621,8 +641,8 @@ export class AgyBackend implements AgentBackend {
     });
   }
 
-  private notice(text: string): void {
-    this.emit({ type: 'event', name: 'agy-notice', payload: { text } });
+  private notice(text: string, callId?: string): void {
+    this.emit({ type: 'event', name: 'agy-notice', payload: { text, callId } });
   }
 
   async cancel(_sessionId?: SessionId): Promise<void> {

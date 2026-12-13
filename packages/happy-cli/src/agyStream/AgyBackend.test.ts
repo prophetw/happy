@@ -1034,6 +1034,34 @@ describe('stream-json transport termination', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('waits for exit even if cancellation comes after a partial turn and before the next input', async () => {
+    const { backend, pending, events, child, stdout, result, spawn, next, init, stdin } = await fixture();
+    stdout.emit('data', '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"ACTIVE"}}\n');
+    stdout.emit('data', result + '\n');
+    await expect(pending).rejects.toMatchObject({ errorCode: 'agyToolsPending' });
+    await backend.cancel();
+    const resumed = backend.sendPrompt('/work', 'continue');
+    await Promise.resolve();
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(stdin.write).toHaveBeenCalledOnce();
+    child.emit('exit', null, 'SIGTERM');
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    expect(events.filter(e => e.type === 'event' && e.name === 'agy-notice')).toHaveLength(2);
+    expect(events.filter(e => e.type === 'tool-result')).toMatchObject([{ isError: true, result: expect.stringContaining('未确认') }]);
+    next.stdout.emit('data', init);
+    await vi.waitFor(() => expect(next.stdin.write).toHaveBeenCalledOnce());
+    next.stdout.emit('data', result + '\n');
+    await resumed;
+  });
+
+  it('preserves a complete buffered result when stop races with an unterminated line', async () => {
+    const { backend, pending, stdout, result, child } = await fixture();
+    stdout.emit('data', result);
+    await backend.cancel();
+    child.emit('exit', 0);
+    await pending;
+  });
+
   it('confirms cancellation on exit, then ignores stale data/close during a single continuation', async () => {
     const { backend, pending, events, child, stdout, result, spawn, next, init } = await fixture();
     await backend.cancel();

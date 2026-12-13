@@ -76,9 +76,11 @@ export class AcpSessionManager {
     return [createEnvelope('agent', { t: 'text', text }, turnOptions(this.currentTurnId, this.nextTime()))];
   }
 
-  service(text: string): SessionEnvelope[] {
-    if (!this.currentTurnId) return [];
-    return [...this.flush(), createEnvelope('agent', { t: 'service', text }, turnOptions(this.currentTurnId, this.nextTime()))];
+  service(text: string, callId?: string): SessionEnvelope[] {
+    const turn = callId ? this.nativeToolTurns.get(callId) : this.currentTurnId;
+    if (!turn) return [];
+    const flushed = turn === this.currentTurnId ? this.flush() : [];
+    return [...flushed, createEnvelope('agent', { t: 'service', text }, turnOptions(turn, this.nextTime()))];
   }
 
   startTurn(): SessionEnvelope[] {

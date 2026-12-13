@@ -112,6 +112,10 @@ export class StreamJsonParser {
     return this.activeToolCalls.size > 0;
   }
 
+  get pendingCallId(): string | undefined {
+    return this.activeToolCalls.values().next().value?.callId;
+  }
+
   beginTurn(): void {
     this.turn++;
     this.inputIndex = undefined;

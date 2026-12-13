@@ -434,7 +434,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
 
     if (msg.type === 'event' && msg.name === 'agy-notice' && backend instanceof AgyBackend) {
-      sendEnvelopes(sessionManager.service((msg.payload as { text: string }).text));
+      const { text, callId } = msg.payload as { text: string; callId?: string };
+      sendEnvelopes(sessionManager.service(text, callId));
       return;
     }
     if (msg.type === 'event' && msg.name === 'agy_context_usage') {
