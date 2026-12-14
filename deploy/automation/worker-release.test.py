@@ -204,6 +204,25 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_dev_queue_probes_run_without_access_to_private_maintenance_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctl = wr.ReleaseController(root, env={'nodeExecutable': NODE})
+            run = subprocess.run
+            for name in ('queue-check.mjs', 'check-worker-queue.mjs'):
+                probe = root / name
+                probe.write_text("import {readFileSync} from 'node:fs'; console.log(process.argv[2], readFileSync(0, 'utf8'))")
+                probe.chmod(0o600)
+                def as_dev(cmd, **options):
+                    self.assertEqual(cmd[:4], ['/usr/sbin/runuser', '-u', 'dev', '--'])
+                    # Emulate dev's inability to open the root-only script.
+                    probe.rename(root / 'private')
+                    return run(cmd[4:], **options)
+                with patch.object(wr.subprocess, 'run', as_dev):
+                    result = ctl._default_run_as_dev([NODE, str(probe), 'retention'], b'fixture')
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout.strip(), b'retention fixture')
+
     def _build_fixture(self, tmp: Path):
         releases = tmp / 'releases'
         releases.mkdir()

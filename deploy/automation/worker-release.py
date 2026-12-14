@@ -741,6 +741,14 @@ class ReleaseController:
         self.verify_kw = verify_kw or {}
 
     def _default_run_as_dev(self, cmd, stdin_bytes=None, timeout=40):
+        # Installed probes live under a root-only directory beside the cold backup.
+        # Pass only the pinned, self-contained public module source to Node. Keep
+        # argv[2:] and stdin intact for the retention and handoff protocols.
+        if len(cmd) >= 2 and cmd[0] == self.env['nodeExecutable'] and Path(cmd[1]) in (
+            self.root / 'check-worker-queue.mjs', self.root / 'queue-check.mjs',
+        ):
+            probe = _verify_regular_file(Path(cmd[1]), 'HELPER_CHANGED')
+            cmd = [cmd[0], '--input-type=module', '--eval', probe.read_text(), '--', probe.name, *cmd[2:]]
         full = ['/usr/sbin/runuser', '-u', 'dev', '--', *[str(x) for x in cmd]]
         return subprocess.run(full, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
 

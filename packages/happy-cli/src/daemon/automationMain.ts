@@ -84,4 +84,9 @@ export async function registerSingleHostWorker(input: {
 // Use the same execution endpoint as the managed daemon in isolated release acceptance.
 export { createAutomationControl } from './automationControl';
 export { acquireAutomationDaemonLock } from './automationBootstrap';
-export { discoverCodexModels } from '../codex/discoverModels';
+// Importing the app-server client also initializes configuration. The managed
+// home and Relay must be selected before that happens, including on Windows.
+export async function discoverCodexModels() {
+    const models = await import('../codex/discoverModels');
+    return models.discoverCodexModels();
+}
