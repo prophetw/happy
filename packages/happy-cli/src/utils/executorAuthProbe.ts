@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readProviderRuntimeEnvFile } from '@/daemon/providerRuntimeEnv';
 
@@ -22,6 +22,18 @@ export type CliReadOnlyRunner = (
     opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv },
 ) => CliReadOnlyResult;
 
+const CLI_PROBE_MAX_BUFFER_BYTES = 1024 * 1024;
+
+function resolveCliInvocation(binPath: string, args: string[]): { cmd: string; finalArgs: string[] } {
+    if (/\.(cjs|mjs|js)$/i.test(binPath)) {
+        return { cmd: process.execPath, finalArgs: [binPath, ...args] };
+    }
+    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+        return { cmd: process.env.ComSpec || 'cmd.exe', finalArgs: ['/d', '/s', '/c', binPath, ...args] };
+    }
+    return { cmd: binPath, finalArgs: args };
+}
+
 export function runCliReadOnly(
     binPath: string,
     args: string[] = [],
@@ -30,33 +42,36 @@ export function runCliReadOnly(
     const timeoutMs = opts.timeoutMs ?? 5000;
     const env = opts.env ?? process.env;
     try {
-        let cmd = binPath;
-        let finalArgs = args;
-        if (/\.(cjs|mjs|js)$/i.test(binPath)) {
-            cmd = process.execPath;
-            finalArgs = [binPath, ...args];
-        } else if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
-            cmd = process.env.ComSpec || 'cmd.exe';
-            finalArgs = ['/d', '/s', '/c', binPath, ...args];
-        }
-        const stdout = execFileSync(cmd, finalArgs, {
+        const { cmd, finalArgs } = resolveCliInvocation(binPath, args);
+        const res = spawnSync(cmd, finalArgs, {
             encoding: 'utf8',
             timeout: timeoutMs,
+            maxBuffer: CLI_PROBE_MAX_BUFFER_BYTES,
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
             env,
         });
-        return { ok: true, exitCode: 0, stdout: String(stdout ?? ''), stderr: '' };
+        const stdout = typeof res.stdout === 'string'
+            ? res.stdout
+            : (Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : '');
+        const stderr = typeof res.stderr === 'string'
+            ? res.stderr
+            : (Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : '');
+        if (!res.error && res.signal === null && res.status === 0) {
+            return { ok: true, exitCode: 0, stdout, stderr };
+        }
+        return {
+            ok: false,
+            exitCode: typeof res.status === 'number' && res.status !== 0 ? res.status : 1,
+            stdout,
+            stderr,
+        };
     } catch (err: any) {
         return {
             ok: false,
-            exitCode: typeof err?.status === 'number' ? err.status : 1,
-            stdout: typeof err?.stdout === 'string'
-                ? err.stdout
-                : (Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf8') : ''),
-            stderr: typeof err?.stderr === 'string'
-                ? err.stderr
-                : (Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf8') : ''),
+            exitCode: 1,
+            stdout: '',
+            stderr: err?.message || String(err),
         };
     }
 }
@@ -74,21 +89,13 @@ export function runCliReadOnlyAsync(
 ): Promise<CliReadOnlyResult> {
     const timeoutMs = opts.timeoutMs ?? 4000;
     const env = opts.env ?? process.env;
-    let cmd = binPath;
-    let finalArgs = args;
-    if (/\.(cjs|mjs|js)$/i.test(binPath)) {
-        cmd = process.execPath;
-        finalArgs = [binPath, ...args];
-    } else if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
-        cmd = process.env.ComSpec || 'cmd.exe';
-        finalArgs = ['/d', '/s', '/c', binPath, ...args];
-    }
+    const { cmd, finalArgs } = resolveCliInvocation(binPath, args);
     return new Promise((resolve) => {
         try {
             execFile(cmd, finalArgs, {
                 encoding: 'utf8',
                 timeout: timeoutMs,
-                maxBuffer: 1024 * 1024,
+                maxBuffer: CLI_PROBE_MAX_BUFFER_BYTES,
                 windowsHide: true,
                 env,
             }, (err, stdout, stderr) => {
@@ -99,7 +106,7 @@ export function runCliReadOnlyAsync(
                 const anyErr = err as any;
                 resolve({
                     ok: false,
-                    exitCode: typeof anyErr?.code === 'number' ? anyErr.code : 1,
+                    exitCode: typeof anyErr?.code === 'number' && anyErr.code !== 0 ? anyErr.code : 1,
                     stdout: String(stdout ?? ''),
                     stderr: String(stderr ?? ''),
                 });
@@ -215,32 +222,7 @@ export function probeClaudeOfficialAuth(
         'ANTHROPIC_BASE_URL',
     ]);
     const res = runner(claudeBin, ['auth', 'status'], { timeoutMs: 6000, env });
-    const raw = (res.stdout || res.stderr || '').trim();
-    const jsonStart = raw.indexOf('{');
-    const jsonEnd = raw.lastIndexOf('}');
-    if (jsonStart !== -1 && jsonEnd > jsonStart) {
-        try {
-            const parsed = JSON.parse(raw.slice(jsonStart, jsonEnd + 1)) as {
-                loggedIn?: unknown;
-                authMethod?: unknown;
-            };
-            if (typeof parsed.loggedIn === 'boolean') {
-                const method = typeof parsed.authMethod === 'string' && parsed.authMethod ? parsed.authMethod : 'unknown';
-                return {
-                    verified: true,
-                    loggedIn: parsed.loggedIn,
-                    authMode: parsed.loggedIn ? (/api.?key/i.test(method) ? 'api_key' : 'official_login') : 'none',
-                    authSource: parsed.loggedIn ? `official-cli-status:${method}` : 'official-cli-status:logged_out',
-                };
-            }
-        } catch { /* fall through to unverified */ }
-    }
-    return {
-        verified: false,
-        loggedIn: false,
-        authMode: 'none',
-        authSource: 'official-cli-status:unverified',
-    };
+    return parseClaudeOfficialAuthResult(res);
 }
 
 /**
@@ -254,30 +236,7 @@ export function probeCodexOfficialAuth(
     const runner = opts?.runner ?? runCliReadOnly;
     const env = cleanUserCliEnv(opts?.env ?? process.env, ['CODEX_HOME', 'OPENAI_API_KEY']);
     const res = runner(codexBin, ['login', 'status'], { timeoutMs: 6000, env });
-    const combined = `${res.stdout}\n${res.stderr}`.trim();
-    if (res.ok && /logged in/i.test(combined) && !/not logged in/i.test(combined)) {
-        const isApiKey = /api.?key/i.test(combined);
-        return {
-            verified: true,
-            loggedIn: true,
-            authMode: isApiKey ? 'api_key' : 'official_login',
-            authSource: isApiKey ? 'official-cli-status:api_key' : 'official-cli-status:subscription',
-        };
-    }
-    if (/not logged in/i.test(combined)) {
-        return {
-            verified: true,
-            loggedIn: false,
-            authMode: 'none',
-            authSource: 'official-cli-status:logged_out',
-        };
-    }
-    return {
-        verified: false,
-        loggedIn: false,
-        authMode: 'none',
-        authSource: 'official-cli-status:unverified',
-    };
+    return parseCodexOfficialAuthResult(res);
 }
 
 const authCache = new Map<string, { authenticated: boolean; expiresAt: number }>();

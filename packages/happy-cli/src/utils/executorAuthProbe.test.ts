@@ -1,11 +1,16 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
     clearExecutorAuthCache,
+    isExecutorOfficiallyAuthenticated,
     probeClaudeOfficialAuth,
+    probeClaudeOfficialAuthAsync,
     probeCodexOfficialAuth,
+    probeCodexOfficialAuthAsync,
+    runCliReadOnly,
+    runCliReadOnlyAsync,
     type CliReadOnlyRunner,
 } from './executorAuthProbe';
 import { probeLocalExecutors } from '@/daemon/modelProvidersHandler';
@@ -165,5 +170,112 @@ describe('4-level official CLI executor discovery & auth probe', () => {
             modelsCount: 2,
             executable: true,
         });
+    });
+
+    it('captures stderr on exit 0 and matches async semantics across real subprocesses', async () => {
+        const dir = makeTempDir();
+        const makeScript = (name: string, body: string) => {
+            const p = join(dir, name);
+            writeFileSync(p, body, 'utf8');
+            return p;
+        };
+
+        // Regression for codex-cli 0.177.1: `codex login status` exits 0 with stdout="" and stderr="Logged in using ChatGPT".
+        const codexStderrOk = makeScript('codex-stderr-ok.mjs', `
+            if (process.argv.slice(2).join(' ') !== 'login status') process.exit(2);
+            if ('CODEX_HOME' in process.env || 'OPENAI_API_KEY' in process.env) process.exit(3);
+            process.stderr.write('Logged in using ChatGPT\\n');
+        `);
+        const expectedSub = {
+            verified: true,
+            loggedIn: true,
+            authMode: 'official_login',
+            authSource: 'official-cli-status:subscription',
+        };
+        const pollutedEnv = { ...process.env, CODEX_HOME: '/tmp/should-be-stripped', OPENAI_API_KEY: 'sk-should-be-stripped' };
+        expect(probeCodexOfficialAuth(codexStderrOk, { env: pollutedEnv })).toEqual(expectedSub);
+        expect(await probeCodexOfficialAuthAsync(codexStderrOk, { env: pollutedEnv })).toEqual(expectedSub);
+        expect(isExecutorOfficiallyAuthenticated('codex', codexStderrOk, undefined, { env: {}, bypassCache: true })).toBe(true);
+
+        // Stdout success path
+        const codexStdoutOk = makeScript('codex-stdout-ok.mjs', `process.stdout.write('Logged in using an API key\\n');`);
+        const expectedApiKey = {
+            verified: true,
+            loggedIn: true,
+            authMode: 'api_key',
+            authSource: 'official-cli-status:api_key',
+        };
+        expect(probeCodexOfficialAuth(codexStdoutOk)).toEqual(expectedApiKey);
+        expect(await probeCodexOfficialAuthAsync(codexStdoutOk)).toEqual(expectedApiKey);
+
+        // Logged-out negative text (both non-zero exit and exit 0 must never authenticate)
+        const codexLoggedOutExit1 = makeScript('codex-logged-out-1.mjs', `process.stderr.write('Not logged in\\n'); process.exit(1);`);
+        const codexLoggedOutExit0 = makeScript('codex-logged-out-0.mjs', `process.stderr.write('Not logged in\\n');`);
+        const expectedLoggedOut = {
+            verified: true,
+            loggedIn: false,
+            authMode: 'none',
+            authSource: 'official-cli-status:logged_out',
+        };
+        for (const script of [codexLoggedOutExit1, codexLoggedOutExit0]) {
+            expect(probeCodexOfficialAuth(script)).toEqual(expectedLoggedOut);
+            expect(await probeCodexOfficialAuthAsync(script)).toEqual(expectedLoggedOut);
+            expect(isExecutorOfficiallyAuthenticated('codex', script, undefined, { env: {}, bypassCache: true })).toBe(false);
+        }
+
+        // Empty output, non-zero exit with positive text, and Claude stdout/stderr paths
+        const codexEmpty = makeScript('codex-empty.mjs', ``);
+        const codexNonZeroPositive = makeScript('codex-nonzero.mjs', `process.stderr.write('Logged in using ChatGPT\\n'); process.exit(2);`);
+        const expectedUnverified = {
+            verified: false,
+            loggedIn: false,
+            authMode: 'none',
+            authSource: 'official-cli-status:unverified',
+        };
+        for (const script of [codexEmpty, codexNonZeroPositive]) {
+            expect(probeCodexOfficialAuth(script)).toEqual(expectedUnverified);
+            expect(await probeCodexOfficialAuthAsync(script)).toEqual(expectedUnverified);
+        }
+
+        // Claude real subprocess regression + credential env stripping
+        const claudeOk = makeScript('claude-ok.mjs', `
+            if (process.argv.slice(2).join(' ') !== 'auth status') process.exit(2);
+            for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL']) {
+                if (k in process.env) process.exit(3);
+            }
+            process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: 'oauth_token' }) + '\\n');
+        `);
+        const claudeEnv = {
+            ...process.env,
+            ANTHROPIC_API_KEY: 'sk-strip',
+            ANTHROPIC_AUTH_TOKEN: 'tok-strip',
+            CLAUDE_CONFIG_DIR: '/tmp/strip',
+            ANTHROPIC_BASE_URL: 'https://strip.invalid',
+        };
+        const expectedClaude = {
+            verified: true,
+            loggedIn: true,
+            authMode: 'official_login',
+            authSource: 'official-cli-status:oauth_token',
+        };
+        expect(probeClaudeOfficialAuth(claudeOk, { env: claudeEnv })).toEqual(expectedClaude);
+        expect(await probeClaudeOfficialAuthAsync(claudeOk, { env: claudeEnv })).toEqual(expectedClaude);
+
+        // Timeout and maxBuffer limit parity between sync and async readers
+        const slowScript = makeScript('slow.mjs', `setTimeout(() => process.stderr.write('Logged in using ChatGPT\\n'), 5000);`);
+        const syncTimeout = runCliReadOnly(slowScript, [], { timeoutMs: 120 });
+        const asyncTimeout = await runCliReadOnlyAsync(slowScript, [], { timeoutMs: 120 });
+        expect(syncTimeout.ok).toBe(false);
+        expect(syncTimeout.exitCode).not.toBe(0);
+        expect(asyncTimeout.ok).toBe(false);
+        expect(asyncTimeout.exitCode).not.toBe(0);
+
+        const hugeScript = makeScript('huge.mjs', `process.stderr.write('x'.repeat(2 * 1024 * 1024));`);
+        const syncHuge = runCliReadOnly(hugeScript, [], { timeoutMs: 3000 });
+        const asyncHuge = await runCliReadOnlyAsync(hugeScript, [], { timeoutMs: 3000 });
+        expect(syncHuge.ok).toBe(false);
+        expect(syncHuge.exitCode).not.toBe(0);
+        expect(asyncHuge.ok).toBe(false);
+        expect(asyncHuge.exitCode).not.toBe(0);
     });
 });
