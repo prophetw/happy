@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import base64
 import fcntl
 import hashlib
 import importlib.util
@@ -204,6 +205,36 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_retention_proof_over_a_nonblocking_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reader = Path(tmp) / 'reader.mjs'
+            reader.write_text("""
+                // Loading a reader may initialize stdin and make the pipe nonblocking.
+                process.stdin.pause();
+                export class TaskQueue {
+                    transaction(fn) {
+                        return fn({tasks: [], workspaces: [{id:'w', fingerprint:'fixed'}],
+                            cancellations: [], schedulers: {}});
+                    }
+                }
+            """)
+            plan = json.dumps(dict(oldRestPath=str(reader), candidateRestPath=str(reader)))
+            probe = AUTOMATION_DIR / 'queue-check.mjs'
+            cmd = [NODE, '--input-type=module', '--eval', probe.read_text(), '--',
+                   probe.name, 'retention', tmp, plan]
+            for fingerprint in ('fixed', 'changed'):
+                bindings = dict(taskBindings=[], cancelBindings=[],
+                                workspaceBindings=[dict(id='w', fingerprint=fingerprint)])
+                # Include valid trailing JSON whitespace well beyond the pipe capacity.
+                body = base64.b64encode(json.dumps(bindings).encode() + b' ' * 512_000)
+                result = subprocess.run(cmd, input=body, capture_output=True, timeout=10)
+                if fingerprint == 'fixed':
+                    self.assertEqual(result.returncode, 0, result.stderr[:500])
+                    self.assertEqual(json.loads(result.stdout)['retainedWorkspaces'], 1)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b'ERR_ASSERTION', result.stderr)
+
     def test_dev_queue_probes_run_without_access_to_private_maintenance_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

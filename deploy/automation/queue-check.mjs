@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { pathToFileURL } from 'node:url';
 
 const [action, directory, planJSON, liveDirectory] = process.argv.slice(2);
@@ -24,8 +25,10 @@ const summarize = s => ({
 const machineExclusive = t => !terminalTask(t) && !['queued', 'waiting-resource'].includes(t.state)
     && t.resources.some(r => r.key === 'machine' && r.mode === 'exclusive');
 
+// A reader can initialize stdin as a nonblocking pipe. Drain the full proof
+// before locking the queue so large proofs never fail mid-read with EAGAIN.
+const baseline = action === 'retention' ? JSON.parse(Buffer.from(await text(process.stdin), 'base64').toString('utf8')) : null;
 // Keep both readers on the same generation while live scheduling continues.
-const baseline = action === 'retention' ? JSON.parse(Buffer.from(readFileSync(0, 'utf8'), 'base64').toString('utf8')) : null;
 const original = new Old(directory, plan.queuePolicy, { ...options, readOnly: true }).transaction((state, cold) => {
     if (action !== 'handoff') assert.deepEqual(read(Candidate, directory), state);
     if (baseline) {
