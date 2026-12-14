@@ -4,7 +4,7 @@ import { encodeBase64 } from '@/api/encryption';
 import { logger } from '@/ui/logger';
 import { nativeSleepSessionId } from './codexSleep';
 import { notifyDaemonSessionStarted, requestCodexSessionSleep } from './controlClient';
-import { idleSleepDelay, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from './sessionSleepPolicy';
+import { idleSleepDelay, nextSleepRetryDelayMs, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from './sessionSleepPolicy';
 import type { SessionSleep, SessionSleepBlock } from '@slopus/happy-wire';
 import { isWin32HostOrTest } from 'happy-agent/automation';
 import type { CodexSessionSleepRequest } from './types';
@@ -55,7 +55,7 @@ export function createTaskIdleSleep(
         agentStateVersion: response.agentStateVersion,
     };
     let lastInput = 0;
-    let checkpoint: { seq: number; nativeId: string; idleSince?: number } | undefined;
+    let checkpoint: { seq: number; nativeId: string; idleSince?: number; idleSinceWall?: number; retryAt?: number; retryCount: number } | undefined;
     let wakeConfirmed = wakeAfterSeq === undefined;
     let closing = false;
     let probe: Pick<SessionSleep, 'probedAt' | 'block' | 'idleSince' | 'dueAt'> = { block: 'awaiting-completed-turn' };
@@ -78,7 +78,7 @@ export function createTaskIdleSleep(
             stopped('pending-input');
         },
         completed(seq: number | undefined, nativeId: string | null | undefined) {
-            if (seq && seq === lastInput && nativeId && checkpoint?.seq !== seq) checkpoint = { seq, nativeId };
+            if (seq && seq === lastInput && nativeId && checkpoint?.seq !== seq) checkpoint = { seq, nativeId, retryCount: 0 };
         },
         settledWithoutCheckpoint(seq: number | undefined) {
             if ((seq === undefined || seq === lastInput) && !checkpoint) stopped('awaiting-completed-turn');
@@ -89,7 +89,13 @@ export function createTaskIdleSleep(
         },
         waitSignal(signal: AbortSignal) {
             if (!checkpoint) return signal;
-            const remaining = checkpoint.idleSince === undefined ? recheckDelay : checkpoint.idleSince + delay - performance.now();
+            const now = performance.now();
+            const target = checkpoint.idleSince === undefined
+                ? checkpoint.retryAt
+                : checkpoint.retryAt !== undefined
+                    ? Math.max(checkpoint.idleSince + delay, checkpoint.retryAt)
+                    : checkpoint.idleSince + delay;
+            const remaining = target === undefined ? recheckDelay : target - now;
             return AbortSignal.any([signal, AbortSignal.timeout(remaining > 0 ? Math.ceil(Math.min(remaining, recheckDelay)) : recheckDelay)]);
         },
         async wake(nativeId: string) {
@@ -128,42 +134,61 @@ export function createTaskIdleSleep(
                     && Object.keys(session.getAgentState()?.requests ?? {}).length === 0
                     && metadata?.lifecycleState === state && metadata.hostPid === process.pid && nativeSleepSessionId(metadata) === nativeId;
             };
-            if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
+            const activeBlock = (): SessionSleepBlock =>
+                Object.keys(session.getAgentState()?.requests ?? {}).length > 0 ? 'pending-approval'
+                : session.hasPendingAttachments() || saved !== checkpoint || seq !== lastInput ? 'pending-input'
+                : !isIdle() ? 'native-work' : 'unconfirmed-output';
+            const resetIdleBaseline = (block: SessionSleepBlock, probedAt = probe.probedAt) => {
                 saved.idleSince = undefined;
-                stopped(Object.keys(session.getAgentState()?.requests ?? {}).length > 0 ? 'pending-approval'
-                    : session.hasPendingAttachments() || saved !== checkpoint ? 'pending-input'
-                    : !isIdle() ? 'native-work' : 'unconfirmed-output');
+                saved.idleSinceWall = undefined;
+                saved.retryAt = undefined;
+                saved.retryCount = 0;
+                stopped(block, probedAt);
                 return false;
+            };
+            const scheduleRetry = (block: SessionSleepBlock, probedAt = probe.probedAt, transient = false) => {
+                const backoff = nextSleepRetryDelayMs(saved.retryCount, delay, transient);
+                saved.retryCount += 1;
+                saved.retryAt = performance.now() + backoff;
+                const dueAt = saved.idleSinceWall !== undefined ? Date.now() + backoff : undefined;
+                publish({ idleSince: saved.idleSinceWall, dueAt, probedAt, block });
+                return false;
+            };
+            if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
+                return resetIdleBaseline(activeBlock());
             }
             try {
                 const inspectNative = async () => {
                     const ready = await nativeReady(nativeId);
                     const probedAt = Date.now();
                     if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
-                        saved.idleSince = undefined;
-                        stopped('pending-input', probedAt);
-                        return false;
+                        return resetIdleBaseline(activeBlock(), probedAt);
                     }
                     if (ready === true) {
                         publish({ ...probe, probedAt, block: undefined });
                         return true;
                     }
-                    const block = ready === 'retry' ? 'process-check-unavailable'
+                    const block: SessionSleepBlock = ready === 'retry' ? 'process-check-unavailable'
                         : ready || 'native-session-unavailable';
-                    if (ready !== 'retry') saved.idleSince = undefined;
-                    if (saved.idleSince === undefined) stopped(block, probedAt);
-                    else publish({ ...probe, probedAt, block });
-                    return false;
+                    if (block === 'native-work') {
+                        return resetIdleBaseline('native-work', probedAt);
+                    }
+                    return scheduleRetry(block, probedAt, ready === 'retry');
                 };
                 if (saved.idleSince === undefined) {
-                    if (settings?.ordinary && (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false }) || !stillIdle('running'))) {
-                        stopped('relay-checkpoint');
-                        return false;
+                    if (settings?.ordinary) {
+                        if (saved.retryAt !== undefined && performance.now() < saved.retryAt) return false;
+                        if (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false })) {
+                            return scheduleRetry('relay-checkpoint');
+                        }
+                        if (!stillIdle('running')) return resetIdleBaseline(activeBlock());
+                        if (!await inspectNative()) return false;
                     }
-                    if (settings?.ordinary && !await inspectNative()) return false;
                     saved.idleSince = performance.now();
-                    const idleSince = Date.now();
-                    publish({ probedAt: probe.probedAt, idleSince, dueAt: idleSince + delay, block: undefined });
+                    saved.idleSinceWall = Date.now();
+                    saved.retryAt = undefined;
+                    saved.retryCount = 0;
+                    publish({ probedAt: probe.probedAt, idleSince: saved.idleSinceWall, dueAt: saved.idleSinceWall + delay, block: undefined });
                 }
                 if (!wakeConfirmed) {
                     if (wakeAfterSeq === undefined || seq <= wakeAfterSeq
@@ -172,22 +197,23 @@ export function createTaskIdleSleep(
                     if (result?.status !== 'ok') return false;
                     wakeConfirmed = true;
                 }
-                if (performance.now() - saved.idleSince < delay) return false;
+                const now = performance.now();
+                if (now - saved.idleSince < delay) return false;
+                if (saved.retryAt !== undefined && now < saved.retryAt) return false;
                 if (!await inspectNative()) return false;
-                if (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false }) || !stillIdle('running')) {
-                    saved.idleSince = undefined;
-                    stopped('relay-checkpoint');
-                    return false;
+                if (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false })) {
+                    return scheduleRetry('relay-checkpoint');
+                }
+                if (!stillIdle('running')) {
+                    return resetIdleBaseline(activeBlock());
                 }
             } catch (error) {
-                saved.idleSince = undefined;
-                stopped('process-check-unavailable');
                 logger.debug('[Task sleep] Idle checkpoint unavailable:', error);
-                return false;
+                return scheduleRetry('process-check-unavailable');
             }
 
             session.pauseMessageReception();
-            const resume = async () => {
+            const resume = async (block: SessionSleepBlock = 'handoff-declined') => {
                 const restore = (current: Metadata) => current.lifecycleState === 'sleeping'
                     ? { ...current, lifecycleState: 'running' as const, lifecycleStateSince: Date.now() } : current;
                 try {
@@ -199,9 +225,10 @@ export function createTaskIdleSleep(
                     void session.updateMetadata(restore).catch(() => {});
                 }
                 session.resumeMessageReception();
-                saved.idleSince = undefined;
-                stopped('handoff-declined');
-                return false;
+                if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
+                    return resetIdleBaseline(activeBlock());
+                }
+                return scheduleRetry(block);
             };
             try {
                 await session.updateMetadata(current => {
@@ -209,10 +236,11 @@ export function createTaskIdleSleep(
                     return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now(),
                         ...(current.sleep && { sleep: { ...current.sleep, sleepingAt: undefined, block: undefined } }) };
                 }, true);
-                if (!stillIdle('sleeping') || !await session.confirmSleepCheckpoint(seq, { waitForReceipts: false })
-                    || !stillIdle('sleeping')) return resume();
+                if (!stillIdle('sleeping')) return resume('pending-input');
+                if (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false })) return resume('relay-checkpoint');
+                if (!stillIdle('sleeping')) return resume('pending-input');
             } catch {
-                return resume();
+                return resume('relay-checkpoint');
             }
 
             const result = await requestCodexSessionSleep({
@@ -220,7 +248,7 @@ export function createTaskIdleSleep(
                 proof: encryption.encryptionKey, trigger: 'idle',
                 ...(settings?.ordinary && settings.resume ? { resume: settings.resume() } : {}),
             }).catch(() => ({ status: 'unknown' as const }));
-            if (result.status === 'rejected') return resume();
+            if (result.status === 'rejected') return resume('handoff-declined');
             closing = true;
             return true;
         },

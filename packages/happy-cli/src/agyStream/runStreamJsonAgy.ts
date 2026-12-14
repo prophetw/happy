@@ -494,6 +494,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   let pendingUsageStateRefresh: UsageLimitsRefresh | undefined;
 
   const syncUsageState = (quota?: AgyStatusLineQuota | null): Promise<void> | undefined => {
+    if (taskSleep?.closing) return undefined;
     const store = AgyQuotaStore.getInstance();
     const effectiveQuota = quota ?? store.getQuota();
     if (!hasAcpContextUsage && effectiveQuota?.contextWindow) {
@@ -754,7 +755,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           const processes = await taskBackendIdle(sleepScope, pid);
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-            return processes.reason === 'process-read' ? 'retry' : 'native-work';
+            return processes.reason === 'process-read' ? 'retry' : 'background-process';
           }
           return true;
         },

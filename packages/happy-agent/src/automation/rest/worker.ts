@@ -439,6 +439,12 @@ export class ScopedWorker {
         }
         return live;
     }
+    private dormantInterruptedTask(t: QueueTask, workspace: Workspace) {
+        return t.state === 'blocked' && t.reason === 'turn_interrupted_awaiting_user'
+            && !t.legacy && t.dispatched
+            && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id
+            && t.seq !== undefined && t.seq > 0 && Boolean(t.messageID) && Boolean(t.turnID);
+    }
     /** Check the bound workspace and grant before accepting a sleep checkpoint. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
         const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
@@ -448,20 +454,30 @@ export class ScopedWorker {
             const workspace = s.workspaces.find(w => w.id === workspaceID && w.sessionID === sessionID);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready') return;
             const tasks = s.tasks.filter(t => t.sessionID === sessionID);
-            if (tasks.some(t => !terminalTask(t))) return;
-            const completed = tasks.find(t => t.seq === afterSeq && t.processID === pid && t.state === 'completed' && t.dispatched
-                && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
-                && t.turnID && t.messageID && t.endedAt && t.finishedAt);
-            if (completed) return { workspace, completed };
+            const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
+            if (tasks.some(t => !terminalTask(t) && !this.dormantInterruptedTask(t, workspace))) return;
+            if (dormantInterrupted.length === 0) {
+                const completed = tasks.find(t => t.seq === afterSeq && t.processID === pid && t.state === 'completed' && t.dispatched
+                    && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
+                    && t.turnID && t.messageID && t.endedAt && t.finishedAt);
+                if (completed) return { workspace, completed, dormant: [] as string[] };
+            }
             const agent = String(obj(workspace.resolvedOptions).agent ?? '');
-            if (sleepAgents.has(agent) && !tasks.some(t => t.seq === afterSeq
-                || !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return { workspace, completed: undefined };
+            const minManualSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
+            if (sleepAgents.has(agent) && afterSeq > minManualSeq && !tasks.some(t => t.seq === afterSeq
+                || !t.legacy && t.dispatched && (!t.seq || !t.messageID))) {
+                return {
+                    workspace,
+                    completed: undefined,
+                    dormant: dormantInterrupted.map(t => `${t.id}:${t.state}:${t.reason ?? ''}:${t.turnID ?? ''}:${t.seq ?? ''}`),
+                };
+            }
             return undefined;
         }, true);
         if (reclaimFenced()) return false;
         const before = evidence();
         if (!before) return false;
-        const { workspace, completed } = before;
+        const { workspace, completed, dormant } = before;
         // Read the proof written while the old daemon still owned this runner.
         // A current PID and a completed receipt alone cannot establish its birth.
         // For inspect/text the proof records the runner's scratch directory.
@@ -510,6 +526,7 @@ export class ScopedWorker {
         return { grantID: workspace.grantID, manualThrough, stillIdle: () => {
             const current = evidence();
             return !!current && isDeepStrictEqual(current.workspace, workspace) && current.completed?.id === completed?.id
+                && isDeepStrictEqual(current.dormant, dormant)
                 && !reclaimFenced() && samePreviousOwner()
                 && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd)));
         } };
@@ -528,7 +545,19 @@ export class ScopedWorker {
             const workspace = s.workspaces.find(w => w.id === parked.workspaceID && w.sessionID === sessionID && w.grantID === parked.grantID);
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready' || workspace.retirement) return;
             const tasks = s.tasks.filter(t => t.sessionID === sessionID);
-            if (tasks.some(t => !terminalTask(t) || (!t.legacy && t.dispatched && (!t.seq || !t.messageID)))) return;
+            if (tasks.some(t => !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return;
+            const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
+            const dormantMaxSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
+            if (dormantInterrupted.length > 0 && afterSeq <= dormantMaxSeq) return;
+            const hasBlockingTask = tasks.some(t => {
+                if (terminalTask(t) || this.dormantInterruptedTask(t, workspace)) return false;
+                // Undispatched follow-up tasks blocked behind a dormant interrupted task cannot
+                // be claimed by the scheduler until the interrupted work item settles; allow
+                // authorized manual/Dot wake so the user can unblock them without deadlock.
+                if (dormantInterrupted.length > 0 && !t.dispatched && ['queued', 'waiting-resource'].includes(t.state)) return false;
+                return true;
+            });
+            if (hasBlockingTask) return;
             return workspace;
         }, true);
         const verifyLiveGrant = async (workspace: Workspace) => {
@@ -829,7 +858,9 @@ export class ScopedWorker {
         const queuedInput = lastInput > Math.max(lastStart, after);
         const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
         const laterTurnCompleted = turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput;
+        const sleeping = obj(local.metadata).lifecycleState === 'sleeping' && state.process !== 'running';
         const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
+            sleeping,
             laterTurnCompleted,
             turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
             idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,

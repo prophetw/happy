@@ -567,12 +567,13 @@ describe('background Codex sleep handoff', () => {
         await run;
     });
 
-    it.skipIf(process.platform !== 'linux')('restarts the 30-minute idle period when a task still has active child processes', async () => {
+    it.skipIf(process.platform !== 'linux')('preserves idle baseline and background-process blocker with bounded short-cycle backoff until child processes exit', async () => {
         const workspace = 'c'.repeat(64);
         vi.stubEnv('HAPPY_TASK_ID', workspace);
         vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
         vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
         vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
         const historyPath = join(fixtureDirectory, 'history.jsonl');
         mocks.readSleepReadyThread.mockImplementation(async (_threadId: string, checkProcesses?: () => Promise<{ idle: boolean }>) => {
             const probe = await checkProcesses?.();
@@ -587,14 +588,23 @@ describe('background Codex sleep handoff', () => {
         await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
         sendUserMessage('Run background job', 11);
         await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+        const initialIdleSince = (mocks.session.getMetadata() as { sleep?: { idleSince?: number } } | null)?.sleep?.idleSince;
+        expect(initialIdleSince).toBeDefined();
 
         await vi.advanceTimersByTimeAsync(30 * 60_000);
         await vi.waitFor(() => expect(mocks.taskRunnerProcessesIdle).toHaveBeenCalledTimes(1));
-        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect((mocks.session.getMetadata() as { sleep?: { block?: string; idleSince?: number } } | null)?.sleep).toMatchObject({
+            block: 'background-process',
+            idleSince: initialIdleSince,
+        }));
+
+        // Must NOT spam at 5s; keeps block visible without re-waiting 30 minutes.
+        await vi.advanceTimersByTimeAsync(5_000);
         expect(mocks.taskRunnerProcessesIdle).toHaveBeenCalledTimes(1);
         expect(mocks.requestSleep).not.toHaveBeenCalled();
 
-        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        // At +15s backoff: child process exited -> sleeps promptly without another 30m wait!
+        await vi.advanceTimersByTimeAsync(10_000);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledOnce());
         await run;
     });
@@ -916,8 +926,59 @@ describe('background Codex sleep handoff', () => {
         expect(mocks.session.sendSessionDeath).toHaveBeenCalledExactlyOnceWith(true);
     });
 
-    it.skipIf(process.platform !== 'linux')('records handoff-declined and restarts a full 30-minute cycle without 5-second thrashing when daemon rejects managed sleep', async () => {
+    it.skipIf(process.platform !== 'linux')('preserves handoff-declined and idleSince with bounded short-cycle backoff instead of wiping block after 5s and re-waiting 30 minutes', async () => {
         const workspace = '1'.repeat(64);
+        vi.stubEnv('HAPPY_TASK_ID', workspace);
+        vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.requestSleep
+            .mockResolvedValueOnce({ status: 'rejected', reason: 'not ready' })
+            .mockResolvedValueOnce({ status: 'rejected', reason: 'still not ready' })
+            .mockResolvedValueOnce({ status: 'accepted' });
+
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Manual follow-up', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+        const initialIdleSince = (mocks.session.getMetadata() as { sleep?: { idleSince?: number } } | null)?.sleep?.idleSince;
+        expect(initialIdleSince).toBeDefined();
+
+        // At 30m: first rejection -> keeps idleSince and block='handoff-declined'
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect((mocks.session.getMetadata() as { sleep?: { block?: string; idleSince?: number } } | null)?.sleep).toMatchObject({
+            block: 'handoff-declined',
+            idleSince: initialIdleSince,
+        }));
+
+        // At +5s (old bug wiped block & restarted 30m!): MUST keep block='handoff-declined' and NOT spam daemon!
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(mocks.requestSleep).toHaveBeenCalledTimes(1);
+        expect((mocks.session.getMetadata() as { sleep?: { block?: string; idleSince?: number } } | null)?.sleep).toMatchObject({
+            block: 'handoff-declined',
+            idleSince: initialIdleSince,
+        });
+
+        // At +15s from first failure: retries promptly (not 30m!), second rejection -> backs off to 30s
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect((mocks.session.getMetadata() as { sleep?: { block?: string; idleSince?: number } } | null)?.sleep).toMatchObject({
+            block: 'handoff-declined',
+            idleSince: initialIdleSince,
+        }));
+
+        // During 30s backoff: no retry yet; at +30s: recovers and sleeps immediately!
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(mocks.requestSleep).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(3));
+        await run;
+    });
+
+    it.skipIf(process.platform !== 'linux')('resets Codex idle baseline to a full 30 minutes when real user input arrives during backoff', async () => {
+        const workspace = '3'.repeat(64);
         vi.stubEnv('HAPPY_TASK_ID', workspace);
         vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
         vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
@@ -929,20 +990,22 @@ describe('background Codex sleep handoff', () => {
 
         const run = runCodex({ credentials, startedBy: 'daemon' });
         await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
-        sendUserMessage('Manual follow-up', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
-        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+        sendUserMessage('First turn', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledTimes(1));
 
         await vi.advanceTimersByTimeAsync(30 * 60_000);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(1));
-        expect((mocks.session.getMetadata() as { sleep?: { block?: string } } | null)?.sleep?.block).toBe('handoff-declined');
+        await vi.waitFor(() => expect((mocks.session.getMetadata() as { sleep?: { block?: string } } | null)?.sleep?.block).toBe('handoff-declined'));
 
-        // Must NOT spam /session-hibernate every 5 seconds after rejection.
-        await vi.advanceTimersByTimeAsync(60_000);
+        // New real user activity arrives during backoff -> MUST reset to a brand new 30-minute countdown!
+        sendUserMessage('Second turn', 12, { sentFrom: 'web', appendSystemPrompt: '# Options' });
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledTimes(2));
+
+        await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
         expect(mocks.requestSleep).toHaveBeenCalledTimes(1);
-
-        // Should retry cleanly after the next 30-minute idle window.
-        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        await vi.advanceTimersByTimeAsync(1);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledTimes(2));
+        expect(mocks.requestSleep).toHaveBeenLastCalledWith(expect.objectContaining({ afterSeq: 12 }));
         await run;
     });
 

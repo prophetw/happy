@@ -417,4 +417,221 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         await expect(authorized!.task.beforeLaunch(true)).rejects.toMatchObject({ code: 'WORKSPACE_RETIRED' });
         expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
     }, 20000);
+
+    it.each([
+        { agent: 'codex', permissionMode: 'yolo' },
+        { agent: 'claude', permissionMode: 'default' },
+        { agent: 'codebuddy', permissionMode: 'default' },
+        { agent: 'agy', permissionMode: 'default' },
+    ])('allows idle sleep and single manual/Dot wake after manual continuation past a dormant turn_interrupted_awaiting_user record for $agent', async ({ agent, permissionMode }) => {
+        const f = createClosedLoopFixture();
+        const created = await f.call('tasks.create', {
+            requestID: `create-dormant-${agent}`, machineID: 'machine', projectID: 'project',
+            title: `Dormant interrupted ${agent}`,
+            execution: { mode: 'legacy' },
+            options: { agent, permissionMode, ...(agent === 'agy' ? { model: 'Gemini 4 Neon (High)' } : {}) },
+        });
+        expect(created.ok, JSON.stringify(created)).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        const ws = f.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID)!;
+        const identity = f.recordProof(sessionID);
+
+        const appendRawRow = (row: { localId: string | null; content: unknown }) => {
+            const rows = f.messages(sessionID);
+            const seq = (rows.at(-1)?.seq ?? 0) + 1;
+            const full = { id: `m${seq}`, seq, ...row };
+            writeFileSync(join(f.root, 'sessions', sessionID, 'events'), [...rows, full].map(r => JSON.stringify(r)).join('\n') + '\n');
+            const s = f.sessions().find(item => item.id === sessionID)!;
+            s.seq = seq;
+            writeFileSync(join(f.root, 'sessions', sessionID, 'metadata'), JSON.stringify(s));
+            return seq;
+        };
+
+        // 1. Original Dot work item starts, then user clicks Stop -> blocked / turn_interrupted_awaiting_user.
+        const origReqID = `dot-interrupted-${agent}`;
+        const sent = await f.call('sessions.send', { sessionID, requestID: origReqID, text: `orig-${agent}.txt` });
+        expect(sent.ok).toBe(true);
+        await until(async () => {
+            await f.worker.tick();
+            return f.messages(sessionID).some(m => m.content?.content?.ev?.t === 'turn-start');
+        });
+        const oldTurnID = f.messages(sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn as string;
+        appendRawRow({
+            localId: null,
+            content: { role: 'session', content: { role: 'agent', turn: oldTurnID, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } },
+        });
+        await f.worker.tick();
+        const interruptedTask = f.worker.queue.tasks().find(t => t.requestID === origReqID)!;
+        expect(interruptedTask).toMatchObject({ state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID });
+
+        // 2. Without a later completed manual turn, confirmTaskIdle MUST reject (protects legitimate awaiting_user).
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, interruptedTask.seq!)).toBe(false);
+        f.setSessionState(sessionID, { lifecycleState: 'running', requests: {} });
+
+        // 3. User continues directly in ordinary Happy conversation (NO dotSendRequestId) and finishes + trailing usage envelopes.
+        const manualSeq = f.appendManualMessage(sessionID, `direct-manual-${agent}.txt`);
+        const manualTurnID = `manual-turn-${agent}`;
+        appendRawRow({
+            localId: null,
+            content: { role: 'session', content: { role: 'agent', turn: manualTurnID, time: Date.now(), ev: { t: 'turn-start' } } },
+        });
+        appendRawRow({
+            localId: null,
+            content: { role: 'session', content: { role: 'agent', turn: manualTurnID, time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } },
+        });
+        appendRawRow({
+            localId: null,
+            content: { role: 'session', content: { role: 'agent', time: Date.now(), ev: { t: 'service', text: '' }, usage: { input_tokens: 1000, output_tokens: 200 } } },
+        });
+        const tailSeq = appendRawRow({
+            localId: null,
+            content: { role: 'session', content: { role: 'agent', time: Date.now(), ev: { t: 'service', text: '' }, usage: { input_tokens: 1000, output_tokens: 200, context_window: 1000000 } } },
+        });
+        await f.worker.tick();
+
+        // Ordinary manual continuation MUST NOT settle, clear, or rebind the original Dot work item.
+        expect(f.worker.queue.tasks().find(t => t.requestID === origReqID)).toMatchObject({
+            state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID,
+        });
+
+        // 4. Pending approval or revoked grant MUST still reject confirmTaskIdle.
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: { 'perm-1': { tool: 'bash' } } });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq)).toBe(false);
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+        f.setGrant({ state: 'revoked' });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq)).toBe(false);
+        f.setGrant({ state: 'approved', expiresAt: Date.now() + 600000 });
+
+        // 5. Clean post-interruption manual completion MUST pass confirmTaskIdle without mutating origReqID.
+        const idle = await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq);
+        expect(idle).toBeTruthy();
+        expect(idle && idle.grantID).toBe('grant-a');
+        expect(idle && idle.manualThrough).toBe(tailSeq);
+        expect(idle && idle.stillIdle()).toBe(true);
+        expect(f.worker.queue.tasks().find(t => t.requestID === origReqID)).toMatchObject({
+            state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID,
+        });
+
+        // 6. Runner exits for sleep; scheduler reconcile while sleeping MUST preserve origReqID as blocked/turn_interrupted_awaiting_user!
+        try { process.kill(-identity.pid, 'SIGKILL'); } catch { /* already exited */ }
+        await until(() => f.state(sessionID) === 'stopped');
+        await f.worker.tick();
+        expect(f.worker.queue.tasks().find(t => t.requestID === origReqID)).toMatchObject({
+            state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID,
+        });
+
+        // 7. While sleeping: no new input, cross-account userID, or revoked grant MUST reject authorizeTaskManualWake.
+        const parked = { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' };
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, interruptedTask.seq!)).toBeNull();
+
+        // Even if a successor Dot task queues behind the dormant interrupted work item while sleeping, manual Dot continuation MUST still be able to wake!
+        const queuedSuccessor = await f.call('sessions.send', { sessionID, requestID: `dot-next-${agent}`, text: `next-${agent}.txt` });
+        expect(queuedSuccessor.ok).toBe(true);
+        await f.worker.tick();
+        expect(f.worker.queue.tasks().find(t => t.requestID === `dot-next-${agent}`)).toMatchObject({
+            state: 'waiting-resource', reason: 'session_turn', dispatched: false,
+        });
+
+        // 8. User sends explicit Dot continuation (with dotSendRequestId === origReqID) while sleeping -> single authorized wake -> rebinds & settles origReqID -> releases queued successor!
+        const wakeSeq = f.appendManualMessage(sessionID, `dot-continue-${agent}.txt`, {
+            localId: MANUAL_UUID_2,
+            meta: { sentFrom: 'web', dotSendRequestId: origReqID, dotTaskId: 'dot-card-1' },
+        });
+        expect(await f.worker.authorizeTaskManualWake(sessionID, { ...parked, userID: 'other-user' }, tailSeq)).toBeNull();
+        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq);
+        expect(authorized).not.toBeNull();
+        expect(authorized!.task.afterSeq).toBe(tailSeq);
+        await authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task));
+        writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
+        await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
+
+        // After wake finishes, origReqID is properly settled by explicit dotSendRequestId and no duplicate wake is authorized.
+        await until(async () => {
+            await f.worker.tick();
+            return f.worker.queue.tasks().find(t => t.requestID === origReqID)?.state === 'completed';
+        });
+        expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
+        const wokenPid = f.sessions().find(s => s.id === sessionID)!.metadata.hostPid;
+        expect(wokenPid).not.toBe(identity.pid);
+        try { process.kill(-wokenPid, 'SIGKILL'); } catch { /* ignore */ }
+    }, 25000);
+
+    it('rejects sleep when a queued successor or non-interrupted blocked task exists, and keeps dormant Dot card untouched across plain manual wake', async () => {
+        const f = createClosedLoopFixture();
+        const created = await f.call('tasks.create', {
+            requestID: 'create-guard-agy', machineID: 'machine', projectID: 'project',
+            title: 'Guard checks AGY',
+            execution: { mode: 'legacy' },
+            options: { agent: 'agy', model: 'Gemini 4 Neon (High)', permissionMode: 'default' },
+        });
+        expect(created.ok).toBe(true);
+        const sessionID = created.data.sessionID as string;
+        const ws = f.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID)!;
+        const identity = f.recordProof(sessionID);
+
+        const appendRawRow = (row: { localId: string | null; content: unknown }) => {
+            const rows = f.messages(sessionID);
+            const seq = (rows.at(-1)?.seq ?? 0) + 1;
+            const full = { id: `m${seq}`, seq, ...row };
+            writeFileSync(join(f.root, 'sessions', sessionID, 'events'), [...rows, full].map(r => JSON.stringify(r)).join('\n') + '\n');
+            const s = f.sessions().find(item => item.id === sessionID)!;
+            s.seq = seq;
+            writeFileSync(join(f.root, 'sessions', sessionID, 'metadata'), JSON.stringify(s));
+            return seq;
+        };
+
+        // 1. Original Dot work item interrupted -> blocked / turn_interrupted_awaiting_user.
+        await f.call('sessions.send', { sessionID, requestID: 'dot-orig-guard', text: 'orig.txt' });
+        await until(async () => {
+            await f.worker.tick();
+            return f.messages(sessionID).some(m => m.content?.content?.ev?.t === 'turn-start');
+        });
+        const oldTurnID = f.messages(sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn as string;
+        appendRawRow({ localId: null, content: { role: 'session', content: { role: 'agent', turn: oldTurnID, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } } });
+        await f.worker.tick();
+
+        // Manual continuation (no dotSendRequestId) completes cleanly.
+        const manualSeq = f.appendManualMessage(sessionID, 'plain-continue.txt');
+        appendRawRow({ localId: null, content: { role: 'session', content: { role: 'agent', turn: 'manual-1', time: Date.now(), ev: { t: 'turn-start' } } } });
+        const tailSeq = appendRawRow({ localId: null, content: { role: 'session', content: { role: 'agent', turn: 'manual-1', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } } });
+        await f.worker.tick();
+
+        // 2. Non-interrupted blocked reason (e.g. external_turn_running) MUST reject confirmTaskIdle.
+        const origTask = f.worker.queue.tasks().find(t => t.requestID === 'dot-orig-guard')!;
+        f.worker.queue.update(origTask.id, t => { t.reason = 'external_turn_running'; });
+        f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq)).toBe(false);
+        f.worker.queue.update(origTask.id, t => { t.reason = 'turn_interrupted_awaiting_user'; });
+
+        // 3. Queued successor task existing BEFORE sleep MUST reject confirmTaskIdle.
+        const queued = await f.call('sessions.send', { sessionID, requestID: 'dot-queued-before-sleep', text: 'queued.txt' });
+        expect(queued.ok).toBe(true);
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq)).toBe(false);
+        // Cancel the queued-only task so only the dormant interrupted record remains.
+        await f.worker.scheduler.cancel('grant-a', sessionID, 'cancel-queued-only', 'dot-queued-before-sleep', true);
+
+        // 4. Now confirmTaskIdle passes, session sleeps, and a PLAIN manual wake (no dotSendRequestId) wakes once WITHOUT hijacking dot-orig-guard!
+        const idle = await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, manualSeq);
+        expect(idle).toBeTruthy();
+        try { process.kill(-identity.pid, 'SIGKILL'); } catch { /* already exited */ }
+        await until(() => f.state(sessionID) === 'stopped');
+
+        const wakeSeq = f.appendManualMessage(sessionID, 'plain-wake.txt', { localId: MANUAL_UUID_2 });
+        const parked = { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' };
+        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq);
+        expect(authorized).not.toBeNull();
+        await authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task));
+        writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
+        await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
+        await f.worker.tick();
+
+        // Plain manual wake MUST NOT settle, clear, or rebind dot-orig-guard!
+        expect(f.worker.queue.tasks().find(t => t.requestID === 'dot-orig-guard')).toMatchObject({
+            state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID,
+        });
+        const wokenPid = f.sessions().find(s => s.id === sessionID)!.metadata.hostPid;
+        try { process.kill(-wokenPid, 'SIGKILL'); } catch { /* ignore */ }
+    }, 25000);
 });

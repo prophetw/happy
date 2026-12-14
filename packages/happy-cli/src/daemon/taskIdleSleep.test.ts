@@ -3,6 +3,8 @@ import type { ApiSessionClient } from '@/api/apiSession';
 import type { Metadata, Session } from '@/api/types';
 import { createTaskIdleSleep } from './taskIdleSleep';
 import { notifyDaemonSessionStarted, requestCodexSessionSleep } from './controlClient';
+import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { deriveWin32BootID, setWin32ProcessProviderForTests, type Win32ProcessRecord } from 'happy-agent/automation';
 
 vi.mock('./controlClient', () => ({
     notifyDaemonSessionStarted: vi.fn(),
@@ -135,7 +137,7 @@ describe('task idle handoff', () => {
         now += 30 * 60_000;
         vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
 
-        expect(await sleep.trySleep(() => true, async () => false)).toBe(false);
+        expect(await sleep.trySleep(() => true, async () => 'native-work')).toBe(false);
         now += 5_000;
         expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
         expect(requestCodexSessionSleep).not.toHaveBeenCalled();
@@ -178,5 +180,224 @@ describe('task idle handoff', () => {
         expect(metadata.sleep?.block).toBe('awaiting-completed-turn');
         now += 60 * 60_000;
         expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+    });
+
+    it('preserves idleSince and visible block with bounded short-cycle backoff on handoff-declined, background-process, native-session-unavailable, and relay-checkpoint, sleeping promptly once cleared', async () => {
+        let wall = 1797229625620;
+        vi.spyOn(Date, 'now').mockImplementation(() => wall);
+        const advance = (ms: number) => { now += ms; wall += ms; };
+
+        let metadata = { flavor: 'agy', agyConversationId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
+        const client = {
+            getMetadata: () => metadata,
+            getAgentState: vi.fn(() => ({})),
+            hasConfirmedOutbox: vi.fn(() => true),
+            hasPendingAttachments: vi.fn(() => false),
+            confirmSleepCheckpoint: vi.fn(async () => true),
+            pauseMessageReception: vi.fn(),
+            resumeMessageReception: vi.fn(),
+            activateWakePresence: vi.fn(),
+            updateMetadata: vi.fn(async (update: (m: Metadata) => Metadata) => { metadata = update(metadata); }),
+        };
+        const policy = { applicable: true, reason: 'managed-task' as const, idleMs: 30 * 60_000, block: 'awaiting-completed-turn' as const };
+        const sleep = createTaskIdleSleep(client as unknown as ApiSessionClient, {
+            id: 'cmxmnibak0w08jy1ywtjcqwol', seq: 390, encryptionKey: new Uint8Array(32), encryptionVariant: 'dataKey',
+            metadataVersion: 1, agentStateVersion: 0,
+        } as Session, undefined, { policy, ordinary: false });
+
+        sleep.received(385);
+        sleep.completed(385, 'conv-1');
+        const initialIdleSince = wall;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep).toMatchObject({ idleSince: initialIdleSince, dueAt: initialIdleSince + 30 * 60_000, block: undefined });
+
+        // 1. At 30m: daemon rejects handoff -> MUST keep original idleSince and keep block='handoff-declined' visible after 5s!
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'rejected', reason: 'declined' });
+        advance(30 * 60_000);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep?.block).toBe('handoff-declined');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+        expect(requestCodexSessionSleep).toHaveBeenCalledTimes(1);
+
+        // 5s later (the old bug wiped block and restarted 30m!): MUST NOT wipe block, MUST NOT call daemon yet!
+        advance(5_000);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep?.block).toBe('handoff-declined');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+        expect(requestCodexSessionSleep).toHaveBeenCalledTimes(1);
+
+        // At +15s from first failure: retries promptly (not 30m!), fails again -> backs off to 30s
+        advance(10_000);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(requestCodexSessionSleep).toHaveBeenCalledTimes(2);
+        expect(metadata.sleep?.block).toBe('handoff-declined');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+
+        // During 30s backoff: no spam!
+        advance(29_000);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(requestCodexSessionSleep).toHaveBeenCalledTimes(2);
+
+        // At +30s: background-process detected -> block switches to background-process, idleSince still preserved, backs off to 60s
+        advance(1_000);
+        expect(await sleep.trySleep(() => true, async () => 'background-process')).toBe(false);
+        expect(metadata.sleep?.block).toBe('background-process');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+        expect(requestCodexSessionSleep).toHaveBeenCalledTimes(2);
+
+        // At +60s: relay-checkpoint fails -> block switches to relay-checkpoint, backs off to 120s
+        advance(60_000);
+        client.confirmSleepCheckpoint.mockResolvedValueOnce(false);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep?.block).toBe('relay-checkpoint');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+
+        // At +120s: native-session-unavailable -> backs off to 300s cap
+        advance(120_000);
+        expect(await sleep.trySleep(() => true, async () => false)).toBe(false);
+        expect(metadata.sleep?.block).toBe('native-session-unavailable');
+        expect(metadata.sleep?.idleSince).toBe(initialIdleSince);
+
+        // Bounded at 300s (5m): across 4m59s no probe runs; at 5m once cleared it sleeps immediately without another 30m wait!
+        const probeFn = vi.fn(async () => true);
+        advance(299_000);
+        expect(await sleep.trySleep(() => true, probeFn)).toBe(false);
+        expect(probeFn).not.toHaveBeenCalled();
+
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+        advance(1_000);
+        expect(await sleep.trySleep(() => true, probeFn)).toBe(true);
+        expect(probeFn).toHaveBeenCalledTimes(1);
+        expect(sleep.closing).toBe(true);
+    });
+
+    it('resets idle baseline to a full 30 minutes when real activity (native-work, pending-approval, or new input) occurs during backoff', async () => {
+        let wall = 1797229625620;
+        vi.spyOn(Date, 'now').mockImplementation(() => wall);
+        const advance = (ms: number) => { now += ms; wall += ms; };
+
+        let metadata = { flavor: 'agy', agyConversationId: 'conv-1', lifecycleState: 'running', hostPid: process.pid } as Metadata;
+        let requests: Record<string, unknown> = {};
+        const client = {
+            getMetadata: () => metadata,
+            getAgentState: vi.fn(() => ({ requests })),
+            hasConfirmedOutbox: vi.fn(() => true),
+            hasPendingAttachments: vi.fn(() => false),
+            confirmSleepCheckpoint: vi.fn(async () => true),
+            pauseMessageReception: vi.fn(),
+            resumeMessageReception: vi.fn(),
+            activateWakePresence: vi.fn(),
+            updateMetadata: vi.fn(async (update: (m: Metadata) => Metadata) => { metadata = update(metadata); }),
+        };
+        const policy = { applicable: true, reason: 'managed-task' as const, idleMs: 30 * 60_000, block: 'awaiting-completed-turn' as const };
+        const sleep = createTaskIdleSleep(client as unknown as ApiSessionClient, {
+            id: 'session-reset', seq: 20, encryptionKey: new Uint8Array(32), encryptionVariant: 'dataKey',
+            metadataVersion: 1, agentStateVersion: 0,
+        } as Session, undefined, { policy, ordinary: false });
+
+        sleep.received(20);
+        sleep.completed(20, 'conv-1');
+        await sleep.trySleep(() => true, async () => true);
+        advance(30 * 60_000);
+        expect(await sleep.trySleep(() => true, async () => 'background-process')).toBe(false);
+        expect(metadata.sleep?.block).toBe('background-process');
+
+        // Real activity: pending approval appears during backoff -> MUST reset idleSince!
+        requests = { 'perm-1': { tool: 'bash' } };
+        advance(5_000);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep?.block).toBe('pending-approval');
+        expect(metadata.sleep?.idleSince).toBeUndefined();
+
+        // Approval clears -> MUST wait a brand new full 30 minutes (NOT sleep immediately)!
+        requests = {};
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(metadata.sleep?.idleSince).toBe(wall);
+        advance(30 * 60_000 - 1);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+        advance(1);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
+    });
+
+    it('backs off persistently failing process-read retries up to 5 minutes and works identically with Windows native lingering child probes', async () => {
+        let wall = 1797229625620;
+        vi.spyOn(Date, 'now').mockImplementation(() => wall);
+        const advance = (ms: number) => { now += ms; wall += ms; };
+
+        const workspace = 'a'.repeat(64);
+        const bootMs = 1765000000000;
+        const bootID = deriveWin32BootID(bootMs);
+        const ownerSid = 'S-1-5-21-111111111-222222222-333333333-1001';
+        const runnerPid = process.pid;
+        const backendPid = runnerPid + 50;
+        const childPid = runnerPid + 51;
+        const baseProcs: Win32ProcessRecord[] = [
+            { pid: runnerPid, parentPid: 1, creationTicks: '1000', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Happy\\node.exe', commandLine: 'node.exe happy.mjs agy' },
+            { pid: backendPid, parentPid: runnerPid, creationTicks: '1010', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Happy\\agy.exe', commandLine: 'agy.exe --output-format stream-json' },
+        ];
+        const busyProcs: Win32ProcessRecord[] = [
+            ...baseProcs,
+            { pid: childPid, parentPid: backendPid, creationTicks: '1020', bootID, ownerSid, logonSessionId: 1, executablePath: 'C:\\Java\\java.exe', commandLine: 'java.exe GradleDaemon' },
+        ];
+        let winProcs = busyProcs;
+        const makeSnap = () => ({ bootID, bootTimeMs: bootMs, currentOwnerSid: ownerSid, processes: new Map(winProcs.map(p => [p.pid, p])) });
+        setWin32ProcessProviderForTests({
+            querySnapshotSync: makeSnap,
+            querySnapshotAsync: async () => makeSnap(),
+        });
+
+        try {
+            let metadata = { flavor: 'agy', agyConversationId: 'conv-win', lifecycleState: 'running', hostPid: runnerPid } as Metadata;
+            const client = {
+                getMetadata: () => metadata,
+                getAgentState: vi.fn(() => ({})),
+                hasConfirmedOutbox: vi.fn(() => true),
+                hasPendingAttachments: vi.fn(() => false),
+                confirmSleepCheckpoint: vi.fn(async () => true),
+                pauseMessageReception: vi.fn(),
+                resumeMessageReception: vi.fn(),
+                activateWakePresence: vi.fn(),
+                updateMetadata: vi.fn(async (update: (m: Metadata) => Metadata) => { metadata = update(metadata); }),
+            };
+            const policy = { applicable: true, reason: 'managed-task' as const, idleMs: 30 * 60_000, block: 'awaiting-completed-turn' as const };
+            const sleep = createTaskIdleSleep(client as unknown as ApiSessionClient, {
+                id: 'win-session', seq: 10, encryptionKey: new Uint8Array(32), encryptionVariant: 'dataKey',
+                metadataVersion: 1, agentStateVersion: 0,
+            } as Session, undefined, { policy, ordinary: false });
+
+            sleep.received(10);
+            sleep.completed(10, 'conv-win');
+            const initialIdleSince = wall;
+            await sleep.trySleep(() => true, async () => true);
+
+            const probeWin = async () => {
+                const res = await taskBackendIdle(workspace, backendPid);
+                return res.idle ? true : res.reason === 'process-read' ? 'retry' : 'background-process';
+            };
+
+            // 1. At 30m: lingering Windows Gradle child blocks as background-process while preserving idleSince
+            advance(30 * 60_000);
+            expect(await sleep.trySleep(() => true, probeWin)).toBe(false);
+            expect(metadata.sleep).toMatchObject({ block: 'background-process', idleSince: initialIdleSince });
+
+            // 2. Persistent process-read retries back off (5s -> 15s -> 30s) without hammering
+            advance(15_000);
+            expect(await sleep.trySleep(() => true, async () => 'retry')).toBe(false);
+            expect(metadata.sleep).toMatchObject({ block: 'process-check-unavailable', idleSince: initialIdleSince });
+            advance(14_000); // second failure used 15s backoff from retryCount=1
+            expect(await sleep.trySleep(() => true, probeWin)).toBe(false);
+            expect(metadata.sleep?.block).toBe('process-check-unavailable');
+
+            // 3. Once the Windows lingering child exits, sleeps promptly on the backoff check!
+            winProcs = baseProcs;
+            vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+            advance(1_000);
+            expect(await sleep.trySleep(() => true, probeWin)).toBe(true);
+            expect(sleep.closing).toBe(true);
+        } finally {
+            setWin32ProcessProviderForTests(null);
+        }
     });
 });
