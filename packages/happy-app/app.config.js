@@ -1,7 +1,7 @@
 const { execFileSync } = require('node:child_process');
 
 const variant = process.env.APP_ENV || 'development';
-const name = {
+const name = process.env.EXPO_APP_NAME || {
     development: "Happy (dev)",
     preview: "Happy (preview)",
     production: "Happy"
@@ -12,6 +12,17 @@ const bundleId = {
     preview: process.env.EXPO_IOS_BUNDLE_ID_PREVIEW || "com.slopus.happy.preview",
     production: process.env.EXPO_IOS_BUNDLE_ID || "com.ex3ndr.happy"
 }[variant];
+const androidPackage = process.env.EXPO_ANDROID_PACKAGE || bundleId;
+const parsedAndroidVersionCode = process.env.EXPO_ANDROID_VERSION_CODE
+    ? Number.parseInt(process.env.EXPO_ANDROID_VERSION_CODE, 10)
+    : undefined;
+const androidVersionCode = Number.isInteger(parsedAndroidVersionCode) && parsedAndroidVersionCode > 0
+    ? parsedAndroidVersionCode
+    : undefined;
+const androidGoogleServicesFile = process.env.EXPO_ANDROID_DISABLE_GOOGLE_SERVICES === '1'
+    ? undefined
+    : (process.env.EXPO_ANDROID_GOOGLE_SERVICES_FILE || "./google-services.json");
+const updatesChannel = process.env.EXPO_UPDATES_CHANNEL || "production";
 // const stagingElevenLabsAgentId = 'agent_7801k2c0r5hjfraa1kdbytpvs6yt';
 const productionElevenLabsAgentId = 'agent_6701k211syvvegba4kt7m68nxjmw';
 const elevenLabsAgentId = {
@@ -112,8 +123,9 @@ export default {
                 "android.permission.READ_MEDIA_IMAGES",
                 "android.permission.READ_MEDIA_VIDEO",
             ],
-            package: bundleId,
-            googleServicesFile: "./google-services.json",
+            package: androidPackage,
+            ...(androidVersionCode ? { versionCode: androidVersionCode } : {}),
+            ...(androidGoogleServicesFile ? { googleServicesFile: androidGoogleServicesFile } : {}),
             intentFilters: variant === 'production' ? [
                 {
                     "action": "VIEW",
@@ -136,6 +148,9 @@ export default {
         },
         plugins: [
             require("./plugins/withEinkCompatibility.js"),
+            ...(process.env.HAPPY_ANDROID_RELEASE_SIGNING === '1'
+                ? [require("./plugins/withAndroidReleaseSigning.js")]
+                : []),
             [
                 "expo-router",
                 {
@@ -211,7 +226,7 @@ export default {
         updates: {
             url: process.env.EXPO_UPDATES_URL || "https://u.expo.dev/4558dd3d-cd5a-47cd-bad9-e591a241cc06",
             requestHeaders: {
-                "expo-channel-name": "production"
+                "expo-channel-name": updatesChannel
             }
         },
         experiments: {

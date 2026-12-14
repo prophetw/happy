@@ -47,6 +47,25 @@
         "SHARP_IGNORE_GLOBAL_LIBVIPS": "1"
       }
     },
+    "android-internal": {
+      "distribution": "internal",
+      "channel": "android-internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "APP_ENV": "preview",
+        "EXPO_OWNER": "prophetwayen",
+        "EAS_PROJECT_ID": "1d018bd8-34db-4b57-a0a9-61f24671153e",
+        "EXPO_UPDATES_URL": "https://u.expo.dev/1d018bd8-34db-4b57-a0a9-61f24671153e",
+        "EXPO_UPDATES_CHANNEL": "android-internal",
+        "EXPO_APP_NAME": "Happy 内测",
+        "EXPO_ANDROID_PACKAGE": "com.prophetwayen.happy.internal",
+        "EXPO_ANDROID_DISABLE_GOOGLE_SERVICES": "1",
+        "EXPO_PUBLIC_HAPPY_SERVER_URL": "https://szsp.suitbim.com.cn:7100/home-relay",
+        "SHARP_IGNORE_GLOBAL_LIBVIPS": "1"
+      }
+    },
     "production": {
       "autoIncrement": true,
       "channel": "production",
