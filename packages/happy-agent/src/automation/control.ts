@@ -1,8 +1,8 @@
 import { Journal, hash, type RecordEntry } from './journal';
-import { ControlError, type Transport } from './relay';
+import { ControlError, type MessagePage, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
-import { obj, projectMessage, readLatestTurn, readTurnResult } from './sessionRead';
+import { obj, projectMessage, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
 import { projectSessionSleep } from '@slopus/happy-wire';
 import { isAbsoluteSystemPath } from './rest/pathUtils';
 
@@ -73,8 +73,19 @@ function pendingCodexInputs(agentState: unknown) {
     return pending.length <= 500 ? pending : undefined;
 }
 
+function checkForwardPage(page: MessagePage, cursor: number, limit: number) {
+    if (page.messages.length > limit || (page.hasMore && !page.messages.length))
+        throw new ControlError('INVALID_RELAY_RESPONSE');
+    let previous = cursor;
+    for (const row of page.messages) {
+        if (!Number.isSafeInteger(row.seq) || row.seq <= previous) throw new ControlError('INVALID_RELAY_RESPONSE');
+        previous = row.seq;
+    }
+}
+
 export class AutomationControl {
-    constructor(private transport: Transport, private policy: Policy, private journal: Journal, private createAttempt?: RecordEntry['createAttempt']) {}
+    constructor(private transport: Transport, private policy: Policy, private journal: Journal, private createAttempt?: RecordEntry['createAttempt'],
+        private resultWindow?: TurnWindow) {}
     private allowedMachine(machineID: string) {
         const machine = this.policy.machines.find(m => m.id === machineID);
         if (!machine) throw new ControlError('FORBIDDEN');
@@ -179,6 +190,7 @@ export class AutomationControl {
         let cursor = selectCursor(session);
         for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
             const page = await this.transport.messages(session, cursor, 100);
+            checkForwardPage(page, cursor, 100);
             const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, true));
             const next = page.messages.at(-1)?.seq ?? cursor;
             onPage(projected, next, page.hasMore);
@@ -266,20 +278,23 @@ export class AutomationControl {
                 if (!read) throw new ControlError('COMPACT_READ_UNAVAILABLE');
                 const readBefore = (before: number, size: number) => read.call(this.transport, session, before, size);
                 if (requestedTurn) return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only',
-                    ...await readTurnResult(readBefore, requestedTurn, includeServiceErrors) };
+                    ...await readTurnResult(readBefore, requestedTurn, includeServiceErrors && !this.resultWindow?.closeout, this.resultWindow) };
                 const { turn, ...page } = await readLatestTurn(readBefore);
                 return { sessionID, ...await this.sessionStatus(session, true), turn: turn ?? { state: 'unknown' }, ...page };
             }
             const page = await this.transport.messages(session, cursor, limit);
+            checkForwardPage(page, cursor, limit);
             const schedulingCodexThread = forScheduling && method === 'sessions.status' && metadata.flavor === 'codex'
                 && typeof metadata.codexThreadId === 'string' ? metadata.codexThreadId : undefined;
             const messages = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread));
             if (requestedTurn) {
                 const evidence = messages.filter(m => 'turnID' in m && m.turnID === requestedTurn);
                 const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');
+                const atEnd = end && end.seq === this.resultWindow?.cursor;
                 return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only', ready: !!end,
                     outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
-                    nextCursor: page.messages.at(-1)?.seq ?? cursor, hasMore: page.hasMore };
+                    ...(evidence.some(m => 'truncated' in m && m.truncated) ? { truncated: true } : {}),
+                    nextCursor: atEnd ? end.seq : page.messages.at(-1)?.seq ?? cursor, hasMore: atEnd ? false : page.hasMore };
             }
             const turn = [...messages].reverse().find(m => m.kind === 'turn');
             return { sessionID, ...await this.sessionStatus(session, method === 'sessions.status'), turn: turn ?? { state: 'unknown' },

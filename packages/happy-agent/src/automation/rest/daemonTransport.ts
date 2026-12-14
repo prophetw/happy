@@ -47,9 +47,9 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         localSessionStopped: bindings.localSessionStopped,
         resumeSession: bindings.resumeSession,
         dispatchModels: bindings.dispatchModels,
-        sessions: async (cursor, limit = 100) => {
+        sessions: async (cursor, limit = 100, signal) => {
             if (cursor !== undefined && !/^cursor_v1_[A-Za-z0-9_-]+$/.test(cursor)) throw new ControlError('INVALID_CURSOR');
-            const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit } });
+            const { data } = await currentRelay().http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit }, signal });
             const known = new Map(bindings.sessions().map(s => [s.id, s]));
             const machineID = bindings.machine().id;
             return { nextCursor: data.nextCursor, sessions: data.sessions.flatMap(raw => {

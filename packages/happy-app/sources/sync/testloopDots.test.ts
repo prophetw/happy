@@ -165,6 +165,36 @@ const realWorkbench = (revision = 1) => ({ schemaVersion: 1, revision, asOf: '20
     dots: [{ id: dot.id, available: true, taskTotal: 1, tasks: [realSummary] }], detail: realDetail });
 
 describe('real Dots workbench reads', () => {
+    it('shows result collection only with a terminal signal for active work, preserving review and pause cards', () => {
+        const task = { ...realDetail.tasks[0], status: 'running', statusLabel: '执行中', needsReview: false,
+            reason: 'CONTROL_TIMEOUT', result: null, executionOutcome: null, sendRequestID: 'send', turnID: 'original',
+            timing: { endedAt: 123 } };
+        const collecting = '执行已结束，等待收齐结果';
+        const legacy = { ...task, recovery: '已记录执行终态，系统仍在收集原轮次的结果。' };
+        expect(testloopWorkStatus(legacy)).toBe(collecting);
+        expect(testloopWorkStatus({ ...task, resultCollecting: true })).toBe(collecting);
+        expect(testloopWorkStatus({ ...legacy, resultCollecting: false })).toBe('执行中');
+        expect(testloopWorkStatus({ ...task, executionOutcome: 'completed' })).toBe(collecting);
+        expect(testloopWorkStatus({ ...task, status: 'observing', statusLabel: undefined, executionOutcome: 'failed' })).toBe(collecting);
+        expect(testloopWorkStatus({ ...task, executionSessionId: null, executionOutcome: 'completed' })).toBe('执行中');
+        expect(testloopWorkStatus(task)).toBe('执行中');
+        expect(testloopWorkStatus({ ...legacy, status: 'paused', statusLabel: '已暂停' })).toBe('已暂停');
+        expect(testloopWorkStatus({ ...legacy, statusLabel: '结果已收齐，等待送达' })).toBe('结果已收齐，等待送达');
+        expect(testloopWorkStatus({ ...legacy, cancelPending: true })).toBe('取消中');
+        expect(testloopWorkStatus({ ...legacy, statusLabel: undefined, needsReview: true })).toBe('执行已结束，待验收');
+        expect(testloopWorkStatus({ ...legacy, statusLabel: collecting, observationError: 'hosted_task_observation_turn_not_owned' }))
+            .toBe('执行已结束，自动收集已暂停');
+    });
+
+    it('prefers the higher host record revision over late messages with a newer view time', () => {
+        const current = agent(snapshot({ workbench: { ...realWorkbench(2), recordRevision: 8 } }));
+        const older = agent(snapshot({ workbench: { ...realWorkbench(3), recordRevision: 7,
+            detail: { ...realDetail, taskTotal: 0, tasks: [] } } }), { id: 'late', createdAt: 99 });
+        const result = projectTestloopDotsMessages([older, current], workspaceId);
+        expect(result.snapshot?.workbench?.recordRevision).toBe(8);
+        expect(result.details[dot.id].data.taskTotal).toBe(1);
+    });
+
     it('emits a scoped inspect command without allowing model, project or authorization overrides', () => {
         const request = { schemaVersion: 1 as const, requestId, action: 'inspect' as const, dotId: dot.id };
         expect(JSON.parse(testloopDotsCommand(request).slice(6))).toEqual(request);

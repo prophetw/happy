@@ -167,6 +167,22 @@ export function statusHostedDot(raw: HostedDotBinding) {
         clearPending: present(join(b.directory, 'lifecycle-clear.json')),
         controls: state?.controls ?? [], pendingInputs: state?.inputs.filter(row => ['queued', ...uncertain].includes(row.status)).length ?? 0 };
 }
+/** A persisted queued row prevents republication. Native acceptance alone
+ * supplies the delivery timestamp. Return no input text or runner metadata. */
+export function readHostedDotEventReceipt(raw: HostedDotBinding & { epoch: number; eventId: string }) {
+    const b = binding({ directory: raw.directory, dotId: raw.dotId, sessionId: raw.sessionId });
+    const { epoch, eventId } = z.object({ epoch: integer, eventId: z.string().regex(/^task-[a-f0-9]{64}$/) }).parse(raw);
+    const config = configFor(b);
+    if (!config) return;
+    const state = journalFor(b, config);
+    if (state && epoch > state.epoch) return;
+    const live = state?.epoch === epoch && state.inputs.find(input =>
+        input.epoch === epoch && input.origin === 'task-result' && input.id === eventId);
+    const row = live || (present(join(b.directory, 'state-history.sqlite')) && hostedHistoryEvent(b.directory, epoch, eventId));
+    if (!row) return;
+    return { status: row.status, ...(row.acceptedAt ? { acceptedAt: row.acceptedAt } : {}) };
+}
+
 /** An archived event proves exact identity and prior native acceptance.
  * Return metadata only, even when the original context has been cleared. */
 export function readHostedDotEventEvidence(raw: HostedDotBinding & { epoch: number; eventId: string }) {

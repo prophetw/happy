@@ -265,6 +265,8 @@ Worker 重启后，旧 daemon 会话的 CLI `status.process` 仍可能是 `unkno
 | `GET /openapi.json` | 非秘密协议文档 |
 | `POST /worker/poll,check,result` | 内部 worker 签名通道，不映射为助手工具 |
 
+Worker 保留四个普通并发位。双方通过 `GET /compatibility` 协商 `readSlots=1` 后，繁忙时的签名 poll 可带 `readSlot=status`（仅状态和回执），再满时可带 `readSlot=receipt`（仅回执）。旧端继续走 `busy`。这些只读请求仍校验授权和会话归属。Worker 的能力协商与 poll 单次最多等 4 秒，未收到确认时不据此重发业务，结果提交沿用原超时。
+
 每个 grant 只绑定一个 user/client/worker/machine 和明确的项目集合；只允许固定方法，不支持通配符。默认为本 grant 创建的专用会话，既有会话必须逐 ID 明确选择且属于获准项目。网关与 worker 都检查范围，worker 还检查目录 realpath 和实际 session metadata。
 
 非秘密请求示例（鉴权由 connector 注入，不放入示例）：

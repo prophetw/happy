@@ -68,6 +68,8 @@ export const ObservationMemoryUsageSchema = base.extend({ action: z.literal('mem
     page: page(turnSummary.extend({ memoryRevision: z.number() })) });
 export const ObservationWorkSchema = base.extend({ action: z.literal('work'), work: z.object({ id, title: z.string(), instruction: z.string(),
     timing: workTiming.optional(), waitingSince: z.number().optional(), queueReason: z.string().optional(), recovery: z.string().nullable().optional(),
+    observationError: z.string().max(200).nullish(), notificationRetryAt: z.string().nullish(),
+    resultCollecting: z.boolean().nullish(), notificationState: z.string().max(80).nullish(),
     status: z.string(), statusLabel: z.string().min(1).max(80).optional(), dismissedAt: time.optional(), cancelPending: z.boolean().optional(), needsReview: z.boolean(), goalPhase: z.string().nullable(), businessVerification: z.string(),
     executionSessionId: z.string().nullable(), executionOutcome: z.string().nullable(), reason: z.string().nullable(), result: text,
     steps: z.array(z.object({ id: z.string(), title: z.string(), status: z.string() })), startedAt: time.nullable(), finishedAt: time.nullable(),

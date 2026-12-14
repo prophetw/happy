@@ -629,6 +629,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
     const noticeSeen = (key: string | undefined) => key === 'background' || key !== undefined && blockageNotices.has(key);
     const inbox = new HostedTaskInbox(config);
     let nextInboxScan = 0, nextHistoryMaintenance = 0;
+    let inboxFailure: unknown;
+    let preferResult = false;
     const queueTaskEvents = () => {
         if (Date.now() < nextInboxScan || retentionPaused()) return;
         nextInboxScan = Date.now() + 300;
@@ -640,6 +642,16 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         });
         if (result.removed || result.deferred || result.unreadable)
             savePrivate(join(dir, 'hosted-inbox-retention.json'), { version: 1, epoch: state.epoch, at: new Date().toISOString(), ...result });
+    };
+    const collectTaskEvents = () => {
+        if (stop || signal?.aborted || inboxFailure || eventError || state.status === 'blocked') return;
+        try { queueTaskEvents(); }
+        catch (error) {
+            // A bad inbox must fence dispatch without disconnecting a turn
+            // that was already accepted. Only the main loop handles failure.
+            inboxFailure = error;
+            wakeLoop();
+        }
     };
     const failureNotice = (id: string, text: string, ref?: string) => createEnvelope('agent', {
         t: 'service', kind: 'input-error', text, ...(ref === undefined ? {} : { ref }),
@@ -1053,7 +1065,13 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (state.status !== 'blocked') { state.status = 'ready'; state.error = null; } persist();
         publishStatus = true;
         refreshInputStatus();
-        session.keepAlive(false, 'remote'); heartbeat = setInterval(() => session?.keepAlive(Boolean(active), 'remote'), HEARTBEAT_MS);
+        session.keepAlive(false, 'remote');
+        heartbeat = setInterval(() => {
+            session?.keepAlive(Boolean(active), 'remote');
+            // A long Relay flush can hold the main loop while a turn streams.
+            // Only journal here. Dispatch still requires idle admission below.
+            if (active) collectTaskEvents();
+        }, HEARTBEAT_MS);
         delivery = new HostedOutputDelivery(state.outputs, rows => session!.sendSessionProtocolMessagesVerified(rows), persistAcknowledgements);
         delivery.durable();
         const updateDeliveryPressure = () => {
@@ -1167,8 +1185,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 } else if (taskServersDigest !== undefined && !retentionPaused() && (state.threadTurns ?? 0) >= threadRotateThresholds().maxTurns) {
                     await rotateNativeThreadIfNeeded();
                 }
-                queueTaskEvents();
             }
+            collectTaskEvents();
+            if (inboxFailure && (!active || eventError)) throw inboxFailure;
             if (eventError) throw new Error('hosted_event_persistence_failed');
             if (stop) break;
             if (transportLost) {
@@ -1213,8 +1232,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 if (deferredNativeRecovery && state.error !== 'hosted_pending_delivery_queue_full' && !stop && !signal?.aborted) {
                     await backend.recoverNativeThread(taskServers); deferredNativeRecovery = false; await metadata();
                 }
-                if (active && state.status !== 'blocked' && admission.permits(true)) {
-                    const row = state.inputs.find(r => r.status === 'queued' && r.delivery === 'steer');
+                if (!inboxFailure && active && state.status !== 'blocked' && admission.permits(true)) {
+                    const row = state.inputs.find(r => r.epoch === state.epoch && r.status === 'queued' && r.delivery === 'steer' && r.origin !== 'task-result');
                     const running = state.inputs.find(r => r.status === 'accepted');
                     if (row && !backend.supportsSteering) {
                         rejectInput(row, {
@@ -1255,8 +1274,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         refreshInputStatus();
                     }
                 }
-                if (!active && state.status !== 'blocked' && admission.permits(false)) {
-                    const row = state.inputs.find(r => r.status === 'queued' && (r.origin ?? 'user') === 'user') ?? state.inputs.find(r => r.status === 'queued');
+                if (!inboxFailure && !active && state.status !== 'blocked' && admission.permits(false)) {
+                    // Give users the first turn, then alternate while both
+                    // streams are waiting. Keep FIFO within each stream.
+                    const user = state.inputs.find(r => r.epoch === state.epoch && r.status === 'queued' && r.origin !== 'task-result');
+                    const result = state.inputs.find(r => r.epoch === state.epoch && r.status === 'queued' && r.origin === 'task-result');
+                    const row: HostedInput | undefined = preferResult ? result ?? user : user ?? result;
                     if (row) {
                         // A binding RPC can publish while flush() awaits Relay delivery.
                         // Refresh again at dispatch, then recheck after the async resume.
@@ -1319,6 +1342,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 continue;
                             }
                         }
+                        preferResult = row === user && !!result;
                         runningInput = row;
                         refreshInputStatus();
                         active = backend.startTurn({
@@ -1352,7 +1376,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     }
                 }
                 session.keepAlive(Boolean(active), 'remote');
-                if (!stop && !signal?.aborted) await waitLoop(state.inputs.some(r => r.status === 'queued') ? 0 : 150);
+                // New input and turn completion wake this timer immediately.
+                // A queued result alone must not spin while busy or paused.
+                if (!stop && !signal?.aborted) await waitLoop(150);
             } catch (error) {
                 if (state.error !== 'hosted_pending_delivery_queue_full') {
                     state.error = error instanceof Error && /^hosted_[a-z0-9_]+$/.test(error.message) ? error.message : 'hosted_relay_unavailable'; persist();

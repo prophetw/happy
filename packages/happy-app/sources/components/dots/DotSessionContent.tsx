@@ -17,7 +17,7 @@ import { formatMachineLabel } from '@/sync/machineLabel';
 import { sync } from '@/sync/sync';
 import type { Session } from '@/sync/storageTypes';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
-import { testloopWorkStatus, testloopWorkQueueReason, type TestloopDotsMetadata } from '@/sync/testloopDots';
+import { collectingWorkResult, testloopWorkStatus, testloopWorkQueueReason, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { kindLabel } from '@/sync/dotMemoryKinds';
 import { t } from '@/text';
 import { DotTaskReclaimNotice } from './DotTaskReclaimNotice';
@@ -93,10 +93,6 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const panelColors = dotPanelColors(theme);
     const realtime = useRealtimeStatus();
     useSessionVisibility(session.id, active && !retired, false, realtime);
-    const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId);
-    const pending = data.pendingFor(metadata.dotId);
-    const currentDots = React.useRef(data);
-    currentDots.current = data;
     const navigate = useNavigateToSession(), router=useRouter();
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const [width, setWidth] = React.useState(0), [tab, setTab] = React.useState<Tab>('chat');
@@ -129,6 +125,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
     const wide = width >= 920;
+    const workVisible = !retired && Boolean(taskId || (wide ? expanded && sideTab === 'work' : tab === 'work'));
+    const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId, workVisible);
+    const pending = data.pendingFor(metadata.dotId);
+    const currentDots = React.useRef(data);
+    currentDots.current = data;
     const compactPanel = Platform.OS === 'web' || Platform.OS === 'ios' || Platform.OS === 'android';
     const narrowIos = Platform.OS === 'ios' && !wide;
     const wideRef = React.useRef(wide);
@@ -660,6 +661,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     </>;
     const workTruncated = Boolean(detail && detail.taskTotal > detail.tasks.length);
     const workError = data.error || error;
+    const staleWorkNotice = data.stale && view && <Text accessibilityLiveRegion="polite" style={muted}>
+        工作状态可能已过期{Number.isFinite(Date.parse(view.asOf)) ? `，上次快照 ${new Date(view.asOf).toLocaleString()}` : ''}
+    </Text>;
     const deliveryToggle = detail?.pendingIntegration && detail.pendingIntegration.total > 0 && <>
         {action(showDeliveries ? '收起交付候选' : `查看交付候选 · ${detail.pendingIntegration.total}`, () => setShowDeliveries(value => !value), false, true)}
         {showDeliveries && deliveries}
@@ -751,6 +755,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}
                 {workError && <Text accessibilityRole="alert" style={body}>{workError}</Text>}
+                {workSelected && !selectedTask && staleWorkNotice}
                 {!selectedTask && workFeedback && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
                     accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
                 {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
@@ -829,6 +834,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </>)}
         {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
             <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            {staleWorkNotice}
+            {selectedTask.timing?.deliveredAt === undefined && selectedTask.notificationState !== 'accepted' &&
+                (selectedTask.notificationState === 'queued'
+                    ? <Text style={muted}>原 Dot 已入队，等待执行器接收</Text>
+                    : (selectedTask.notificationRetryAt || selectedTask.notificationState === 'pending') &&
+                        <Text style={muted}>尚未确认原 Dot 接收，等待通知重试</Text>)}
             {taskMachineID && <Text selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}</Text>}
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
@@ -897,11 +908,13 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {selectedTask.cancelUnavailable && <Text style={muted}>当前执行端暂不支持按轮取消已派发的任务。</Text>}
             {!narrowIos && selectedWorkFeedback}
             {selectedTask.reason && <Text style={muted}>状态原因：{testloopWorkQueueReason(selectedTask.reason)}</Text>}
-            {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID ? '下次状态检查' : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
+            {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID
+                ? Date.parse(selectedTask.nextWakeAt) < Date.now() ? '计划检查时间已过' : '下次状态检查'
+                : '最早执行时间'}：{new Date(selectedTask.nextWakeAt).toLocaleString()}</Text>}
             {selectedTask.steps.map(step => <Text key={step.id} style={body}>{step.title} · {step.status}</Text>)}
             {['delegate', 'goal'].includes(selectedTask.kind) && <Text style={muted}>{selectedTask.businessVerification === 'independent_agent_report' ? '已有独立执行会话提供的验收报告' : '业务验收尚未核验'}</Text>}
             {selectedTask.createRequestID || selectedTask.sendRequestID
-                ? active && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
+                ? active && !collectingWorkResult(selectedTask) && (selectedTask.executionSessionId || selectedTask.result) && <DotWorkReport key={selectedTask.id}
                     workspaceSessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId}
                     dotSessionId={session.id} taskId={selectedTask.id} finished={finishedWork.has(selectedTask.status)}
                     scope={memoryBinding} heading={heading} muted={muted} onOpenFilePreview={openTaskRoute} />

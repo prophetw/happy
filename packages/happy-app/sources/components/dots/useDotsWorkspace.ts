@@ -12,7 +12,7 @@ import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDots
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotProjectError, dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
-    isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
+    isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, needsWorkRefresh, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
 type ReceiptCheck = { checking: boolean; message: string };
 type CommandFeedback = { target: string | undefined; error?: string; notice?: string };
@@ -62,7 +62,7 @@ function mergeWorkGroupPage(snapshot: TestloopDotsSnapshot, previous: TestloopDo
 }
 
 /** The UI reads encrypted host receipts; sending a message is never a business success receipt. */
-export function useDotsWorkspace(sessionId: string, workspaceId: string, active: boolean, detailDotId?: string) {
+export function useDotsWorkspace(sessionId: string, workspaceId: string, active: boolean, detailDotId?: string, workVisible = false) {
     const auth = useAuth();
     const token = auth.credentials?.token, secret = auth.credentials?.secret, server = getServerUrl();
     const scope = React.useMemo(() => ({}), [token, secret, server, sessionId, workspaceId, detailDotId]);
@@ -165,7 +165,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const foreground = useAppIsActive();
     const readGeneration = React.useRef(0);
     useSessionVisibility(sessionId, active && ready, Boolean(detailDotId), realtime);
-    const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean } = {}): Promise<void> => {
+    const refreshDirectory = React.useCallback((options: { append?: DotWorkGroupPage; keepExpanded?: boolean; poll?: boolean } = {}): Promise<void> => {
         if (!validBinding() || !active) return Promise.resolve();
         const epoch = generation.current;
         if (inFlightRead.current?.epoch === epoch) return inFlightRead.current.promise;
@@ -174,8 +174,9 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const query = workRequest.query;
         const prior = workRequest.snapshot ?? readResults.get(readKey);
         const workView = options.append && query.filter ? { ...query, filter: { ...query.filter, page: options.append } } : query;
-        setRefreshing(true); setReadError(null);
-        const archiveSessionIds = Object.values(storage.getState().sessions).flatMap(session => {
+        if (!options.poll) setRefreshing(true);
+        // A visible work item needs one inspect, not a scan of every archived session.
+        const archiveSessionIds = options.poll ? [] : Object.values(storage.getState().sessions).flatMap(session => {
             const binding = readTestloopDotsMetadata(session.metadata);
             return binding?.kind === 'dot' && binding.workspaceId === workspaceId && binding.workspaceSessionId === sessionId
                 && !(session.active === false && session.metadata?.lifecycleState === 'archived') ? [session.id] : [];
@@ -196,7 +197,13 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     return readDotsWorkspace(sessionId, { ...request, requestId: randomUUID() });
                 });
                 if (!current()) return;
-                if (prior && isOlderDotsWorkspaceSnapshot(received, prior)) continue;
+                const latest = workRequest.snapshot ?? prior;
+                const projected = latestProjection.current.snapshot;
+                if ((latest && isOlderDotsWorkspaceSnapshot(received, latest))
+                    || (projected?.ok && isOlderDotsWorkspaceSnapshot(received, projected))) {
+                    if (detailDotId) setReadError('收到较早的工作台快照，已保留上次读取的内容。');
+                    continue;
+                }
                 for (const deletion of received.deletedDots ?? []) deletions.set(deletion.requestId, deletion);
                 // Each network page is bounded to 50 proofs; the local view combines verified pages.
                 const snapshot = mergeWorkGroupPage(
@@ -215,6 +222,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                     if (readResults.size > 16) readResults.delete(readResults.keys().next().value!);
                 }
                 workRequest.snapshot = snapshot;
+                setReadError(null);
                 setLive({ key: readKey, snapshot });
             }
         })().catch(() => {
@@ -368,11 +376,15 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     };
     const workDetail = detailDotId ? raw.details[detailDotId]?.data : undefined;
     const waitingForWorkCancel = workDetail?.selectedTask?.cancelPending || workDetail?.tasks.some(task => task.cancelPending);
+    const pollWork = waitingForWorkCancel || (workVisible && (workDetail?.selectedTask && needsWorkRefresh(workDetail.selectedTask)
+        || workDetail?.tasks.some(needsWorkRefresh)));
+    const asOf = detailDotId && raw.details[detailDotId]?.asOf;
+    const staleWork = Boolean(pollWork && asOf && Date.now() - Date.parse(asOf) > 30_000);
     useFocusEffect(React.useCallback(() => {
-        if (!ready || !active || !waitingForWorkCancel || socketStatus !== 'connected') return;
-        const timer = setInterval(() => void refreshDirectory(), receiptCheckInterval);
+        if (!ready || !active || !pollWork || !online) return;
+        const timer = setInterval(() => void refreshDirectory({ poll: true, keepExpanded: true }), receiptCheckInterval);
         return () => clearInterval(timer);
-    }, [ready, active, waitingForWorkCancel, socketStatus, refreshDirectory]));
+    }, [ready, active, pollWork, online, refreshDirectory]));
 
     const hasPending = waiting.length > 0;
     useFocusEffect(React.useCallback(() => {
@@ -546,6 +558,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     };
     return {
         ready, projection: ready ? raw : null, pendingCommands, pendingFor, refreshing: ready && refreshing,
+        stale: ready && (!online || readError !== null || staleWork),
         error: feedback.findLast(result => result.error)?.error ?? workspaceError, errorFor,
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
         archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,

@@ -14,7 +14,7 @@ vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
 vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server }));
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
-vi.mock('@/sync/storage', () => ({ storage: { getState: () => ({ sessions: {
+vi.mock('@/sync/storage', () => ({ useSocketStatus: () => ({ status: 'connected' }), storage: { getState: () => ({ sessions: {
     workspace: { metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId: '11111111-1111-4111-8111-111111111111' } } },
     dotSession: { metadata: { hostedDotThreadId: 'hosted-claude-thread-1', testloopDots: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111',
         workspaceSessionId: 'workspace', dotId: '22222222-2222-4222-8222-222222222222' } } },
@@ -92,6 +92,40 @@ async function render(mode: 'activity' | 'memory' | 'basis' = 'activity', extra:
     const click = async (name: string) => { expect(button(name), name).toBeTruthy(); await act(async () => button(name).props.onPress()); };
     return { renderer, props, button, click, text: () => JSON.stringify(renderer.toJSON()) };
 }
+
+it('refreshes visible activity work only, retaining the original task during transport failure', async () => {
+    vi.useFakeTimers();
+    try {
+        let reads = 0;
+        const normal = mocks.rpc.getMockImplementation()!;
+        mocks.rpc.mockImplementation(async (session, method, query) => {
+            if (query.action === 'activity') return { ok: true, data: { ...base, action: 'activity',
+                page: paged([{ ...event, kind: 'run', status: 'running', workId: turnId, turnId: null }]) } };
+            if (query.action !== 'work') return normal(session, method, query);
+            if (++reads === 2) throw new Error('offline');
+            const done = reads > 2;
+            return { ok: true, data: { ...base, asOf: new Date().toISOString(), action: 'work', work: {
+                id: turnId, title: '原工作', instruction: '样例', status: done ? 'completed' : 'running', needsReview: false,
+                goalPhase: null, businessVerification: 'unverified', reason: null, executionSessionId: 'session',
+                executionOutcome: 'completed', steps: [], startedAt: at, finishedAt: null, result: { text: '', truncated: false },
+            }, page: paged([]) } };
+        });
+        const f = await render('activity', { onBasis: vi.fn() });
+        const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        await tick();
+        expect(reads).toBe(0);
+        await f.click('查看工作经过');
+        expect(f.text()).toContain('执行已结束，等待收齐结果');
+        await tick();
+        expect(f.text()).toContain('工作状态可能已过期');
+        expect(f.text()).toContain('原工作');
+        await tick();
+        expect(f.text()).toContain('已完成');
+        expect(f.text()).not.toContain('工作状态可能已过期');
+        await tick();
+        expect(reads).toBe(3);
+    } finally { vi.useRealTimers(); }
+});
 
 it('explains an old dirty-directory wait without asking the user to clean their work', async () => {
     const normal = mocks.rpc.getMockImplementation()!;

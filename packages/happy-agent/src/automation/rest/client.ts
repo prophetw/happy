@@ -31,7 +31,11 @@ export class ProofClient implements ControlClient {
         this.url = controlUrl(baseUrl, options);
     }
     async request(method: string, route: string, body?: unknown, grantID = ''): Promise<any> {
-        return requestControl(this.url, this.options, method, route, body,
+        // Only these calls block the next signed poll. Leave job and receipt
+        // delivery on the regular deadline, including during a slow drain.
+        const presence = this.kind === 'worker' && (route === '/worker/poll' || route === '/compatibility');
+        const options = presence ? { ...this.options, timeoutMs: Math.min(this.options.timeoutMs ?? 4000, 4000) } : this.options;
+        return requestControl(this.url, options, method, route, body,
             path => proofHeaders(this.identity, this.kind, method, path, body, grantID, this.options.now?.()));
     }
 }

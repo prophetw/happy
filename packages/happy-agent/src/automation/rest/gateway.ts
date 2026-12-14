@@ -609,7 +609,7 @@ export function createGateway(options: GatewayOptions) {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, sendFence: 1, turnSteer: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, sendFence: 1, turnSteer: 1, readSlots: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });
@@ -675,7 +675,7 @@ export function createGateway(options: GatewayOptions) {
         if (body.projectScopes === 1) projectScopeWorkers.add(registration.id); else projectScopeWorkers.delete(registration.id);
         if (body.directoryScopes === 1 && registration.directorySelection) directoryScopeWorkers.add(registration.id); else directoryScopeWorkers.delete(registration.id);
         if (body.busy) return ok(null);
-        if (body.directoryScopes === 1) { const selection = directories.poll(registration.id); if (selection) return ok(selection); }
+        if (!body.readSlot && body.directoryScopes === 1) { const selection = directories.poll(registration.id); if (selection) return ok(selection); }
         for (const [id, job] of jobs) if (job.deadline + 120000 < now()) {
             clearTimeout(job.timer); jobs.delete(id);
             job.resolve(!job.delivered && job.intent ? unsent(job.intent) : unknown());
@@ -685,6 +685,8 @@ export function createGateway(options: GatewayOptions) {
         const steering = new Set<string>();
         const job = [...jobs.values()].find(j => {
             if (j.workerID !== registration.id || j.deadline <= now() || body.sendFence !== 1 && j.intent?.fingerprint.startsWith(fencedSend)) return false;
+            if (body.readSlot && j.command.method !== 'requests.get'
+                && !(body.readSlot === 'status' && j.command.method === 'sessions.status')) return false;
             if (j.command.method === 'sessions.send' && j.command.sendRequestID) {
                 const key = j.grantID + ':' + j.command.sendRequestID;
                 if (steering.has(key)) return false;

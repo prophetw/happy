@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { prepareHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot } from './hostedDotLifecycle';
+import { statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
 import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -39,6 +39,26 @@ function fixture() {
 function replace(file: string, value: unknown, mode = 0o600) {
     const tmp = file + '.' + randomUUID(); writeFileSync(tmp, JSON.stringify(value), { mode }); chmodSync(tmp, mode); renameSync(tmp, file);
 }
+it('queries only the exact bound notification, distinguishing durable reception from native acceptance', () => {
+    const f = fixture(), eventId = 'task-' + 'a'.repeat(64);
+    const key = { ...f.binding, eventId, epoch: 3 };
+    const save = (accepted: boolean) => saveHostedStorage(join(f.directory, 'state.json'), {
+        version: 1, binding: hash(f.config), epoch: 3, threadId: 't1', creating: false, afterSeq: 0,
+        status: 'ready', error: null, outputs: [], outputReceipts: [], controls: [],
+        inputs: [{ epoch: 3, id: eventId, origin: 'task-result', text: 'fixture private',
+            status: accepted ? 'completed' : 'queued', ...(accepted ? { acceptedAt: 42 } : {}) }],
+    });
+    try {
+        save(false);
+        expect(readHostedDotEventReceipt(key)).toEqual({ status: 'queued' });
+        expect(readHostedDotEventReceipt({ ...key, epoch: 4 })).toBeUndefined();
+        expect(readHostedDotEventReceipt({ ...key, eventId: 'task-' + 'b'.repeat(64) })).toBeUndefined();
+        expect(() => readHostedDotEventReceipt({ ...key, sessionId: 'wrong' })).toThrow();
+        save(true);
+        expect(readHostedDotEventReceipt(key)).toEqual({ status: 'completed', acceptedAt: 42 });
+    } finally { rmSync(f.directory, { recursive: true, force: true }); }
+});
+
 it('blocks an unverified AGY launch before creating the Dot directory', () => {
     const f = fixture();
     try {

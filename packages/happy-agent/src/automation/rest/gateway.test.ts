@@ -19,6 +19,37 @@ const base = '/happy-control/v1';
 const localOrigin = 'http://localhost:8989';
 const create = (r: any, grant: string, requestID = 'create1') => r.client.request('POST', '/tasks', { requestID, machineID: 'machineA', projectID: 'projectA' }, grant);
 
+it('serves another session status and receipt while four reports and a status are stalled', async () => {
+    const r = await setup({ timeoutMs: 2500, workerIntervalMs: 10 }), grant = await r.connect({ sessionIDs: ['existing'] });
+    await r.startWorker();
+    const created = await create(r, grant);
+    expect(created.ok).toBe(true);
+    const sid = created.data.sessionID;
+    r.complete('existing', 'old');
+    const original = r.transport.messagesBefore;
+    let waiting = 0;
+    let resume!: () => void;
+    const barrier = new Promise<void>(resolve => { resume = resolve; });
+    r.transport.messagesBefore = async (s: any, before: number, limit: number) => {
+        if (s.id === 'existing') { waiting++; await barrier; }
+        return original(s, before, limit);
+    };
+    const get = (url: string) => r.client.request('GET', url, undefined, grant);
+    const reports = Array.from({ length: 4 }, () => get('/sessions/existing/result?view=compact&turnID=old'));
+    try {
+        await expect.poll(() => waiting).toBe(4);
+        const status = await get('/sessions/' + sid + '/status?view=compact');
+        expect(status).toMatchObject({ ok: true, data: { sessionID: sid } });
+        reports.push(get('/sessions/existing/status?view=compact'));
+        await expect.poll(() => waiting).toBe(5);
+        expect(await get('/requests/create1')).toMatchObject({ ok: true, data: { sessionID: sid, state: 'confirmed' } });
+        expect(r.spawnCount).toBe(1);
+    } finally {
+        resume();
+        await Promise.all(reports);
+    }
+});
+
 it('creates and dispatches work through the real HTTP worker while preserving a dirty original checkout', async () => {
     const r = await setup(), grant = await r.connect();
     const git = (...args: string[]) => execFileSync('git', args, { cwd: r.project, stdio: 'ignore' });

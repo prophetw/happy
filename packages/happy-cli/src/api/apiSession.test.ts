@@ -443,6 +443,45 @@ describe('ApiSessionClient v3 messages API migration', () => {
         } finally { await client.close(); }
     });
 
+    it.each([
+        { source: 'automation', meta: { sentFrom: 'happy-automation' } },
+        { source: 'Dot send', meta: { dotSendRequestId: 'resume' } },
+        { source: 'resumed task', meta: {}, automationTask: true as const },
+        { source: 'manual chat', meta: {} },
+    ])('keeps the correct order and IDs after a disconnected POST with more than 50 queued events ($source)',
+        async ({ source, meta, automationTask }) => {
+            const client = new ApiSessionClient('fake-token', { ...session, metadata: { ...session.metadata, automationTask } });
+            let release!: () => void;
+            const gate = new Promise<void>(resolve => { release = resolve; });
+            mockAxiosPost.mockImplementationOnce(async () => {
+                await gate;
+                throw new Error('connection lost');
+            }).mockImplementation(async (_url, body) => ({ data: { messages: body.messages.map((row: any, n: number) =>
+                ({ localId: row.localId, seq: n + 1, id: 'receipt-' + n })) } }));
+            try {
+                emitSocketEvent('update', createNewMessageUpdate(1, encryptContent(session, {
+                    role: 'user', content: { type: 'text', text: 'work' }, meta,
+                })));
+                const base = { time: 1, role: 'agent', turn: 'task' } as const;
+                client.sendSessionProtocolMessage({ ...base, id: 'start', ev: { t: 'turn-start' } });
+                await waitForCheck(() => expect(mockAxiosPost).toHaveBeenCalledTimes(1));
+                for (let n = 0; n < 60; n++) {
+                    client.sendSessionProtocolMessage({ ...base, id: 'item-' + n, ev: { t: 'text', text: 'item-' + n } });
+                }
+                client.sendSessionProtocolMessage({ ...base, id: 'end', ev: { t: 'turn-end', status: 'completed' } });
+                const ids = (client as any).pendingOutbox.map((entry: any) => entry.localId);
+                release();
+                await waitForCheck(() => expect((client as any).pendingOutbox).toHaveLength(0));
+                const batches = mockAxiosPost.mock.calls.map(([, body]) => body.messages);
+                expect(batches.map(batch => batch.length)).toEqual([1, 50, 12]);
+                const manual = source === 'manual chat';
+                expect(batches[manual ? 2 : 1][0]).toEqual(batches[0][0]);
+                expect(batches.slice(1).flat().map(row => row.localId)).toEqual(manual ? [...ids.slice(-50), ...ids.slice(0, -50)] : ids);
+                expect(client.hasInput(1, 'msg-1')).toBe(source === 'automation');
+            } finally { release(); await client.close(); }
+        },
+    );
+
     it('delivers 50 hosted envelopes FIFO with one POST/readback and leaves the receive cursor untouched', async () => {
         const entries = Array.from({ length: 50 }, (_, n) => ({ localId: `stable-${n}`, envelope: { id: `item-${n}`, time: 1000, role: 'agent', turn: 'turn', ev: { t: 'text', text: '文🙂', textOffset: n } } as const }));
         const client = new ApiSessionClient('fake-token', session);

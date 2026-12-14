@@ -1,6 +1,6 @@
 import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
 import { hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
-import { workspaceCloseoutEvidence } from './workspaceCloseout';
+import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
@@ -45,6 +45,7 @@ type LegacyObservation = {
 };
 type TaskObservationCache = {
     binding: string; sessionSeq: number; cursor: number;
+    endedBeforeStart?: Set<string>;
     turnID?: string; outcome?: Observation['outcome'];
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
@@ -53,6 +54,7 @@ type TaskObservationCache = {
     boundInputSeq: number; boundTurnEndSeq: number;
 };
 type QueueObservation = { requestID: string; sessionID: string; deadline: number };
+const reportTimeoutMs = 8_000, reportRetryMs = 30_000;
 type TaskLaunch = 'check' | 'resume' | 'observe' | { dispatch: Dispatch };
 type TaskObserveContext = {
     selectCursor: (session: TransportSession) => number;
@@ -78,6 +80,8 @@ export class ScopedWorker {
     private readonly legacyReads = new Map<string, Promise<void>>();
     private readonly refinements = new Map<string, Promise<void>>();
     private readonly testCleanups = new Map<string, Promise<void>>();
+    private readonly reportReads = new Map<string, Promise<void>>();
+    private readonly reportRetryAt = new Map<string, number>();
     private legacyListing?: Promise<Promise<void>[]>;
     private haveLegacyInventory = false;
     constructor(private registration: WorkerRegistration, private transport: Transport, private directory: string,
@@ -365,6 +369,7 @@ export class ScopedWorker {
             refinements.push(work);
         }
         const observed = this.scheduler.reconcile(tasks, schedulers);
+        this.collectReports(tasks, byID, background);
         const canDispatch = tasks.some(t => t.state === 'queued' || t.state === 'waiting-resource' || (occupiesSlot(t) && !t.dispatched && t.state !== 'canceling'));
         const dispatch = () => canDispatch ? this.scheduler.dispatch(this.checking) : [];
         const waiting = background ? tasks.filter(t => t.state === 'queued' || t.state === 'waiting-resource') : [];
@@ -399,7 +404,8 @@ export class ScopedWorker {
     }
     async drain() {
         await this.legacyListing?.catch(() => {});
-        await Promise.allSettled([...this.legacyReads.values(), ...this.refinements.values(), ...this.testCleanups.values(), this.scheduler.drain()]);
+        await Promise.allSettled([...this.legacyReads.values(), ...this.refinements.values(), ...this.testCleanups.values(),
+            ...this.reportReads.values(), this.scheduler.drain()]);
     }
     private cleanTestCheckouts(tasks: QueueTask[], workspaces: Workspace[]) {
         const ready = workspaces.filter(w => w.execution.candidate?.kind === 'test' && !w.testCleanup && w.sessionID);
@@ -692,19 +698,69 @@ export class ScopedWorker {
         } finally { releaseWorkspaceLock(fd); }
     }
 
-    private async externalReport(t:QueueTask, session:TransportSession, turnID:string, sentSeq:number, outcome:string) {
-        if (!this.transport.messagesBefore) return;
-        const report = await readTurnResult((before,limit)=>this.transport.messagesBefore!(session,before,limit),turnID,false);
-        const text = report.messages.filter(m=>m.kind==='text' && m.seq>sentSeq && m.text.trim());
-        if (report.ready && !report.truncated && report.outcome===outcome && text.length)
-            return hash(canonicalBody({sessionID:t.sessionID,send:t.requestID,turnID,text}));
-        return undefined;
+    // The existing queue pins active worktree receipts. Missing digests can therefore
+    // be retried after restart without making either observation or requests.get wait.
+    private collectReports(tasks: QueueTask[], workspaces: Map<string, Workspace>,
+        background?: { signal: AbortSignal; onError: (error: unknown) => void }) {
+        if (!this.transport.messagesBefore || background?.signal.aborted || this.reportReads.size >= 2) return;
+        const now = this.now();
+        const pending = tasks.filter(t => {
+            const w = t.workspaceID && workspaces.get(t.workspaceID);
+            return w && w.admission && !w.closeoutHeld && !w.retirement && w.grantID === t.grantID && w.sessionID === t.sessionID
+                && t.workerID === this.registration.id && t.dispatched && terminalTask(t) && t.seq && t.turnID && t.cursor > t.seq && !t.reportDigest;
+        });
+        const ids = new Set(pending.map(t => t.id));
+        for (const id of this.reportRetryAt.keys()) if (!ids.has(id)) this.reportRetryAt.delete(id);
+        // Prefer new completions, then retry oldest attempts first, even when several reads time out.
+        pending.sort((a, b) => (this.reportRetryAt.get(a.id) ?? 0) - (this.reportRetryAt.get(b.id) ?? 0));
+        for (const t of pending) {
+            if (this.reportReads.size >= 2 || (this.reportRetryAt.get(t.id) ?? 0) > now) break;
+            if (this.reportReads.has(t.id)) continue;
+            const timeout = new AbortController();
+            const timer = setTimeout(() => timeout.abort(), reportTimeoutMs);
+            const signal = background ? AbortSignal.any([timeout.signal, background.signal]) : timeout.signal;
+            const stopped = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+            const read = this.externalReport(t, workspaces.get(t.workspaceID!)!, signal);
+            const work = Promise.race([read, stopped]).catch(error => {
+                if (error instanceof QueueLedgerError) background?.onError(error);
+            }).finally(() => {
+                clearTimeout(timer);
+                this.reportReads.delete(t.id);
+                this.reportRetryAt.set(t.id, this.now() + reportRetryMs);
+            });
+            this.reportReads.set(t.id, work);
+        }
+    }
+    private async externalReport(t: QueueTask, workspace: Workspace, signal: AbortSignal) {
+        const { sessionID, requestID, turnID, seq } = t;
+        if (!turnID || !seq) return;
+        const reply = await this.run({ id: t.id, workerID: t.workerID, grantID: t.grantID, deadline: this.now() + reportTimeoutMs,
+            command: { version: 1, method: 'sessions.result', sessionID, turnID, view: 'compact' } },
+            () => this.currentGrant(t), false, undefined, undefined, t, { workspace, signal });
+        if (signal.aborted || !reply.ok) return;
+        const report = reply.data as Awaited<ReturnType<typeof readTurnResult>>;
+        const outcome = t.reason === 'partial_success' ? 'partial' : t.state;
+        if (!report.ready || report.truncated || report.outcome !== outcome) return;
+        const text = report.messages.filter(m => m.kind === 'text' && m.seq > seq && m.text.trim());
+        if (!text.length) return;
+        const digest = hash(canonicalBody({ sessionID, send: requestID, turnID, text }));
+        const saved = this.queue.transaction(s => {
+            const row = s.tasks.find(r => r.id === t.id), w = s.workspaces.find(r => r.id === workspace.id);
+            if (!row || row.fingerprint !== t.fingerprint || row.authorization !== t.authorization || row.state !== t.state
+                || row.seq !== seq || row.turnID !== turnID || row.cursor !== t.cursor || row.workspaceID !== workspace.id || row.reportDigest
+                || !w || w.closeoutHeld || w.retirement || workspaceBinding(w) !== workspaceBinding(workspace)
+                || !isDeepStrictEqual(workspace.admission, w.admission)) return false;
+            row.reportDigest = digest;
+            return true;
+        });
+        if (saved) wakeWorkspaceReclaim(this.queue.directory, workspace.id);
     }
     private async observeTask(
         t: QueueTask,
         run: (t: QueueTask, command: Record<string, unknown>, launch?: TaskLaunch, observeContext?: TaskObserveContext) => Promise<any>,
     ): Promise<Observation> {
         let sentSeq = t.seq, messageID = t.messageID, turnID = t.turnID;
+        let endedBeforeStart = new Set<string>();
         let startedAt = t.startedAt, endedAt = t.endedAt;
         if (sentSeq === undefined && t.dispatched) {
             // Core requests.get reconciles the stable localId over every page.
@@ -735,6 +791,7 @@ export class ScopedWorker {
                 const cached = previous?.binding === cacheBinding && !(session.seq < previous.sessionSeq) && (sentSeq !== undefined || !t.dispatched)
                     ? previous : undefined;
                 turnID = cached ? cached.turnID : t.turnID;
+                endedBeforeStart = new Set(cached?.endedBeforeStart);
                 outcome = cached?.outcome;
                 startedAt = cached ? cached.startedAt : t.startedAt;
                 endedAt = cached ? cached.endedAt : t.endedAt;
@@ -763,6 +820,12 @@ export class ScopedWorker {
                         continue;
                     }
                     if (message.kind !== 'turn') continue;
+                    if (sentSeq !== undefined && !turnID && message.turnID) {
+                        // A backfilled start cannot belong to this send if its end
+                        // already arrived on a previous page or tick.
+                        if (message.state !== 'running') endedBeforeStart.add(message.turnID);
+                        else if (endedBeforeStart.has(message.turnID)) continue;
+                    }
                     if (message.state === 'running') lastStart = message.seq;
                     // An interrupted turn from the old process cannot occupy the resumed one.
                     if (message.seq > after) {
@@ -771,6 +834,8 @@ export class ScopedWorker {
                     }
                     if (sentSeq !== undefined && message.seq > sentSeq) {
                         if (!turnID) {
+                            // A delayed end from the preceding turn can arrive after this send.
+                            if (message.state !== 'running' || !message.turnID) continue;
                             turnID = message.turnID;
                         } else if (t.state !== 'canceling' && outcome === 'cancelled' && message.state === 'running'
                             && message.turnID && message.turnID !== turnID
@@ -814,6 +879,7 @@ export class ScopedWorker {
             this.taskObservations.delete(t.id);
             this.taskObservations.set(t.id, {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
+                endedBeforeStart: turnID ? undefined : endedBeforeStart,
                 latest, latestTurn, latestQuotaFailure, lastInput, lastStart, boundStart,
                 lastInputSeq, lastInputManual, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
             });
@@ -829,7 +895,10 @@ export class ScopedWorker {
         const queuedInput = lastInput > Math.max(lastStart, after);
         const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
         const laterTurnCompleted = turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput;
-        const result: Observation = { ...state, cursor: data.nextCursor, seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
+        // Pin the end of this send even if the same scan saw later turns.
+        // Unsent work still uses the entire observed tail to fence a restart.
+        const result: Observation = { ...state, cursor: terminalOutcome && boundTurnEndSeq ? boundTurnEndSeq : data.nextCursor,
+            seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt,
             laterTurnCompleted,
             turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
             idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
@@ -844,11 +913,6 @@ export class ScopedWorker {
             await verifyReviewCandidate(workspace);
             Object.assign(result, await workspaceResult(workspace));
             if (outcome === 'completed' && workspace.execution.handoff) result.checkoutDigest = await checkoutVersion(workspace.cwd);
-            if (workspace.admission && turnID && sentSeq !== undefined && !workspace.closeoutHeld) {
-                try {
-                    result.reportDigest = await this.externalReport(t,local,turnID,sentSeq,outcome);
-                } catch { /* Missing external output keeps closeout waiting while execution retains its real outcome. */ }
-            }
             const candidate = workspace.execution.candidate;
             if (candidate?.kind === 'test' && turnID && sentSeq !== undefined)
                 result.testResult = await this.observeTest(local, sentSeq, turnID, workspace.cwd, candidate.command);
@@ -887,14 +951,18 @@ export class ScopedWorker {
     }
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
     private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
-        launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask): Promise<any> {
+        launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask,
+        closeout?: { workspace: Workspace; signal: AbortSignal }): Promise<any> {
         const asserted = await authorize();
         const remoteRef = job.command.method === 'projects.remote-ref';
         const method = remoteRef ? 'tasks.create' : job.command.method as Connection['methods'][number];
         const historyOnly = !internal && ['sessions.status', 'sessions.logs', 'sessions.result', 'requests.get'].includes(method);
+        const signal = closeout?.signal ?? (historyOnly && method !== 'requests.get'
+            ? AbortSignal.timeout(Math.max(1, Math.min(15_000, job.deadline - this.now()))) : undefined);
         // Reuse a snapshot within one read, then revalidate before returning it.
         // Writes revalidate immediately before queue admission, Git preparation, send, create and cancel.
         const check = async (fresh = false, verifyPaths = !historyOnly) => {
+            if (signal?.aborted) throw new ApiError('JOB_UNAVAILABLE', 503);
             const live = fresh ? await authorize() : asserted;
             if (live.id !== job.grantID || live.id !== asserted.id || canonicalBody(live) !== canonicalBody(asserted)
                 || live.state !== 'approved' || live.userID !== this.registration.userID || live.workerID !== this.registration.id
@@ -942,21 +1010,6 @@ export class ScopedWorker {
             && Object.keys(job.command).every(key => ['version', 'method', 'requestID'].includes(key))) {
             const task = this.queue.taskByRequest(live.id, job.command.requestID);
             if (task) {
-                if (task.state==='completed' && !task.reportDigest && task.turnID && task.seq && live.methods.includes('sessions.result')) {
-                    const w=this.queue.workspaces(live.id).find(w=>w.id===task.workspaceID);
-                    if (w?.admission && !w.closeoutHeld && w.sessionID===task.sessionID) try {
-                        const session=await this.localSession(task.sessionID);
-                        const meta=session.metadata as {path?:string;machineId?:string}|null;
-                        if (meta?.machineId===live.machineID && meta.path===w.cwd) {
-                            const digest=await this.externalReport(task,session,task.turnID,task.seq,'completed');
-                            if (digest) {
-                                await check(true);
-                                this.queue.update(task.id,row=>{if(row.turnID===task.turnID && row.seq===task.seq) row.reportDigest=digest;});
-                                wakeWorkspaceReclaim(this.queue.directory,w.id);
-                            }
-                        }
-                    } catch { /* Recheck on the next receipt read. Execution remains independently readable. */ }
-                }
                 const supplement = await steering().lookup(job.command.requestID);
                 await check(true); return { version: 1, ok: true, data: supplement ?? this.queue.receipt(task, this.checking()) };
             }
@@ -978,7 +1031,16 @@ export class ScopedWorker {
             }
         }
         const command = { ...job.command };
-        let workspaces = this.queue.workspaces(live.id);
+        const readingTurn = command.method === 'sessions.result';
+        const snapshot = this.queue.transaction(s => ({
+            workspaces: s.workspaces.filter(w => w.grantID === live.id),
+            task: readingTurn ? target ?? s.tasks.find(t => t.grantID === live.id && t.workerID === live.workerID
+                && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched && terminalTask(t)) : undefined,
+        }), true);
+        let workspaces = snapshot.workspaces;
+        const pinned = snapshot.task;
+        const resultWindow = pinned?.seq && pinned.cursor > pinned.seq
+            ? { seq: pinned.seq, cursor: pinned.cursor, closeout: !!closeout } : undefined;
         const permittedDirectory = (directory: unknown) => projects.some(p => p.directory === directory) || workspaces.some(w => w.cwd === directory && projects.some(p => p.id === w.projectID && p.directory === w.root));
         // Bound projected JSON below the worker-result byte budget; cursor advances only over this page.
         if (['sessions.logs', 'sessions.status', 'sessions.result'].includes(String(command.method))) command.limit = Math.min(Number(command.limit ?? 100), 100);
@@ -999,7 +1061,8 @@ export class ScopedWorker {
         }
         const assertSession = (s: { metadata: unknown }) => {
             const m = s.metadata as Record<string, unknown> | null;
-            if (!m || m.machineId !== live.machineID || !permittedDirectory(m.path)) throw new ApiError('SCOPE_DENIED', 403);
+            if (!m || m.machineId !== live.machineID || !permittedDirectory(m.path)
+                || closeout && m.path !== closeout.workspace.cwd) throw new ApiError('SCOPE_DENIED', 403);
         };
         // IDs sent to relay/daemon are stable across token/key refresh and isolated per grant.
         const remoteID = (id: string) => hash(`${live.clientID}\n${live.id}\n${id}`);
@@ -1007,15 +1070,15 @@ export class ScopedWorker {
         const wrapped: Transport = {
             machines: async () => { await check(); return (await this.transport.machines()).filter(m => m.id === live.machineID); },
             sessions: async (cursor, limit) => {
-                await check(); const page = await this.transport.sessions(cursor, limit);
+                await check(); const page = await this.transport.sessions(cursor, limit, signal);
                 return { ...page, sessions: page.sessions.filter(s => { const m = s.metadata as any; return m?.machineId === live.machineID && permittedDirectory(m?.path); }) };
             },
-            messages: async (s, cursor, limit) => { await check(); assertSession(s); return this.transport.messages(s, cursor, limit); },
+            messages: async (s, cursor, limit) => { await check(); assertSession(s); return this.transport.messages(s, cursor, limit, signal); },
             messagesBefore: messagesBefore && (async (s, before, limit) => {
                 await check();
                 if (job.deadline < this.now()) throw new ControlError('JOB_UNAVAILABLE');
                 assertSession(s);
-                return messagesBefore(s, before, limit);
+                return messagesBefore(s, before, limit, signal);
             }),
             send: async (s, id, text) => {
                 if (typeof launch !== 'object') throw new ApiError('TASK_NOT_PREPARING', 409);
@@ -1192,7 +1255,7 @@ export class ScopedWorker {
             }
         }
         const attempt = capabilities.operations.includes('withdraw-create') ? job.createAttempt : undefined;
-        const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined);
+        const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined, resultWindow);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
         const readCore = async (input: unknown) => { const result=await core.handle(input); await check(true); return result; };
         if (internal && launch === 'observe') {
@@ -1461,6 +1524,7 @@ export class HTTPWorkerRunner {
     private directoryScopes = false;
     private sendFence = false;
     private turnSteer = false;
+    private readSlots = false;
     private compatibilityUntil = 0;
     constructor(private client: ProofClient, private registration: WorkerRegistration, transport: Transport, directory: string,
         private now = Date.now, canonicalDirectory?: (path: string) => string, queueDirectory?: string, remoteRefPins?: RemoteRefPins, lookupReclaimPolicy?: ReclaimPolicyLookup, admitWorkspace?: AdmitWorkspace) {
@@ -1495,17 +1559,23 @@ export class HTTPWorkerRunner {
             return checked(response);
         }, queueDirectory, undefined, remoteRefPins, lookupReclaimPolicy, admitWorkspace);
     }
-    private async poll(busy = false): Promise<Job | null> {
+    private async poll(inFlight = 0): Promise<Job | null> {
         if (this.projectScopes === undefined || this.compatibilityUntil <= this.now()) {
             const compatibility = await this.client.request('GET', '/compatibility');
             if (!compatibility.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
             this.projectScopes = compatibility.data?.projectScopes === 1;
             this.turnSteer = compatibility.data?.turnSteer === 1;
+            this.readSlots = compatibility.data?.readSlots === 1;
             this.directoryScopes = compatibility.data?.directoryScopes === 1 && !!this.registration.directorySelection;
             this.sendFence = compatibility.data?.sendFence === 1;
             this.compatibilityUntil = this.now() + 30000;
         }
-        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy, ...(this.projectScopes ? { projectScopes: 1 } : {}),
+        // Keep the four general slots. Reserve one status and one receipt read while
+        // reports are waiting on Relay. Older gateways still see the original busy bit.
+        const readSlot = this.readSlots && inFlight === 4 ? 'status' : this.readSlots && inFlight === 5 ? 'receipt' : undefined;
+        const busy = inFlight >= 4 && !readSlot;
+        const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy,
+            ...(readSlot ? { readSlot } : {}), ...(this.projectScopes ? { projectScopes: 1 } : {}),
             ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;
@@ -1566,7 +1636,7 @@ export class HTTPWorkerRunner {
             while (!signal.aborted) {
                 try {
                     // Keep presence and receipt queries alive during a slow spawn; bounded concurrency.
-                    const job = await this.poll(active.size >= 4);
+                    const job = await this.poll(active.size);
                     channelObserved = true; channelFailure = undefined;
                     // Observation/preparation must not starve gateway presence or receipt RPCs.
                     if (!signal.aborted && !schedulerWork && this.now() - lastScheduled >= 1000) {

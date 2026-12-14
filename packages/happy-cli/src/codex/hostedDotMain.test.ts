@@ -51,6 +51,7 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
 import { main, runHostedDot } from './hostedDotMain';
 import { CodexRpcError } from './codexAppServerClient';
 import { readHostedAdmission, requestHostedAdmission } from './hostedDotAdmission';
+import { HostedTaskInbox } from './hostedTaskInbox';
 it.each([['agy', 'agy_hosted_acp_unverified'], ['unknown-runner', 'hosted_runner_unsupported']])(
     'rejects the %s Hosted runner before launching or probing Codex', async (runner, code) => {
         const dir = mkdtempSync(join(tmpdir(), 'hosted-runner-check-'));
@@ -786,6 +787,65 @@ it('mounts scoped MCP servers at start, refreshes on the same thread and retains
         expect(f.state().threadId).toBe('native-thread'); expect(h.start).toHaveBeenCalledTimes(1); expect(h.send).toHaveBeenCalledTimes(1);
     } finally { await f.stop(); }
 });
+it('journals results while busy, waits for native acceptance and shares turns with queued users across retries', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.send.mockImplementation(async (text: string) => {
+        const id = 'turn-' + h.send.mock.calls.length;
+        emit('turn/started', { turn: { id } });
+        if (text === 'busy') await gate;
+        emit('turn/completed', { turn: { id, status: 'completed' } });
+    });
+    const f = fixture();
+    const results = () => (f.state() as HostedState).inputs.filter(input => input.origin === 'task-result');
+    const event = join(f.config.directory, 'events', 'task-' + 'a'.repeat(64) + '.json');
+    try {
+        h.rows.push(row(1, 'busy'));
+        await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(1));
+        f.event('a'); f.event('b');
+        h.rows.push(row(2, 'user-2'), row(3, 'user-3'), row(4, 'user-4'));
+        await vi.waitFor(() => expect(results()).toHaveLength(2), { timeout: 1800 });
+        expect(results().every(input => input.status === 'queued' && input.acceptedAt === undefined)).toBe(true);
+        expect(existsSync(event)).toBe(false);
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.steer).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(results().every(input => input.status === 'completed')).toBe(true), { timeout: 3000 });
+        await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(6));
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['busy', 'user-2', 'result event a', 'user-3', 'result event b', 'user-4']);
+        const accepted = results().map(input => input.acceptedAt);
+        expect(accepted.every(value => typeof value === 'number')).toBe(true);
+        await f.restart();
+        f.event('a');
+        await vi.waitFor(() => expect(existsSync(event)).toBe(false));
+        expect(results().map(input => input.acceptedAt)).toEqual(accepted);
+        expect(h.send).toHaveBeenCalledTimes(6);
+    } finally { release(); await f.stop(); }
+}, 10000);
+it('journals a result even when the busy turn is waiting on its Relay output receipt', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.flush.mockImplementationOnce(() => gate);
+    h.send.mockImplementation(async (text: string) => {
+        emit('turn/started', { turn: { id: text } });
+        await gate;
+        emit('turn/completed', { turn: { id: text, status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        h.rows.push(row(1, 'busy'));
+        await vi.waitFor(() => expect(h.flush).toHaveBeenCalled());
+        // Let the main loop join the outstanding delivery before publication.
+        await new Promise(resolve => setTimeout(resolve, 350));
+        f.event('a');
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('queued'), { timeout: 3000 });
+        expect(f.state().inputs[1].acceptedAt).toBeUndefined();
+        expect(h.send).toHaveBeenCalledTimes(1);
+        release();
+        await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'));
+        expect(h.send).toHaveBeenCalledTimes(2);
+    } finally { release(); await f.stop(); }
+});
 it('delivers an internal task event once on the original thread without inventing a Relay user sequence', async () => {
     h.send.mockImplementation(async () => { emit('turn/started', { turn: { id: 'event-turn' } }); emit('turn/completed', { turn: { id: 'event-turn', status: 'completed' } }); });
     const f = fixture();
@@ -868,6 +928,34 @@ it('rejects a task event bound to another Dot before starting a model turn', asy
         await vi.waitFor(() => expect(f.state().status).toBe('blocked'));
         expect(f.state().error).toBe('hosted_task_event_binding_changed'); expect(h.send).not.toHaveBeenCalled(); await failed;
     } finally { await expect(f.stop()).rejects.toThrow('hosted_task_event_binding_changed'); }
+});
+
+it('fences a mismatched inbox during a busy turn without disconnecting that turn', async () => {
+    const sweep = vi.spyOn(HostedTaskInbox.prototype, 'sweep');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.send.mockImplementationOnce(async () => {
+        emit('turn/started', { turn: { id: 'busy' } });
+        await gate;
+        emit('turn/completed', { turn: { id: 'busy', status: 'completed' } });
+    });
+    const f = fixture();
+    const failed = expect(f.running).rejects.toThrow('hosted_task_event_binding_changed');
+    try {
+        h.rows.push(row(1, 'busy'), row(2, 'queued'));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('accepted'));
+        f.event('c', 0, { sessionId: 'wrong-session' });
+        await vi.waitFor(() => expect(sweep.mock.results.some(result => result.type === 'throw')).toBe(true));
+        expect(h.disconnect).not.toHaveBeenCalled();
+        release();
+        await failed;
+        expect(f.state().inputs.map((input: any) => input.status)).toEqual(['completed', 'queued']);
+        expect(h.send).toHaveBeenCalledTimes(1);
+    } finally {
+        release();
+        sweep.mockRestore();
+        await expect(f.stop()).rejects.toThrow('hosted_task_event_binding_changed');
+    }
 });
 
 it('mounts the dedicated memory gateway on an existing thread without replacing history', async () => {

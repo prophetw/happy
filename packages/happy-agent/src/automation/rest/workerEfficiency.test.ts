@@ -219,7 +219,7 @@ it('reports changed channel failures and recovery immediately and survives a thr
     await vi.advanceTimersByTimeAsync(500); controller.abort(); await running;
 });
 
-function observeTaskFixture(sessionID = 'observed-session') {
+function observeTaskFixture(sessionID = 'observed-session', admitted = false) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'happy-observe-efficiency-')));
     roots.push(root);
     const registration: WorkerRegistration = {
@@ -258,9 +258,19 @@ function observeTaskFixture(sessionID = 'observed-session') {
         }),
         send: vi.fn(async () => { throw Error('unexpected_send'); }),
     };
-    const worker = new ScopedWorker(registration, transport, join(root, 'worker'),
-        async () => { throw Error('unexpected_job_auth'); }, Date.now, undefined, authorizeGrant, join(root, 'queue'));
+    const restart = () => new ScopedWorker(registration, transport, join(root, 'worker'),
+        async () => grant, () => Date.now(), undefined, authorizeGrant, join(root, 'queue'));
+    const worker = restart();
+    const workspaceID = hash('workspace');
+    if (admitted) worker.queue.transaction(s => s.workspaces.push({
+        id: workspaceID, grantID: grant.id, projectID: 'project', root, cwd: root, repository: root,
+        temporaryDirectory: root, port: 20001, fingerprint: hash(root), sessionID, stage: 'ready',
+        execution: { mode: 'worktree', resources: [], closeout: 'reclaim' },
+        admission: { machineID: 'machine', projectID: 'project', grantID: grant.id, createRequestID: 'create',
+            ownerID: 'owner', root: '/fixture', workspaceID, policy: hash('policy'), choice: 'reclaim' },
+    }));
     const task = worker.queue.enqueue({
+        workspaceID: admitted ? workspaceID : undefined,
         requestID: 'req-1', grantID: grant.id, workerID: registration.id, sessionID,
         authorization: hash(canonicalBody({
             id: grant.id, clientID: grant.clientID, userID: grant.userID, workerID: grant.workerID,
@@ -274,8 +284,201 @@ function observeTaskFixture(sessionID = 'observed-session') {
         current.dispatched = true;
         current.seq = 250;
     });
-    return { root, session, messages, authorizeGrant, transport, worker, task };
+    const read = (command: Record<string, unknown>, target = worker) => target.execute({
+        id: 'lookup', grantID: grant.id, workerID: registration.id, command: { version: 1, ...command }, deadline: Date.now() + 15000,
+    });
+    return { root, session, messages, authorizeGrant, transport, worker, task, read, restart, grant, registration };
 }
+
+it('binds only a new start after the original send, never a preceding end flushed late', async () => {
+    const f = observeTaskFixture();
+    f.messages.push(turn(251, 'old', 'completed'));
+    await f.worker.scheduler.tick();
+    expect(f.worker.queue.taskById(f.task.id)?.turnID).toBeUndefined();
+    f.messages.push(turn(252, 'old'), turn(253, 'original'), turn(254, 'original', 'completed'));
+    await f.worker.scheduler.tick();
+    expect(f.worker.queue.taskById(f.task.id)).toMatchObject({ state: 'completed', turnID: 'original' });
+});
+
+function reportFixture() {
+    const f = observeTaskFixture('report', true);
+    const answer = { ...text(252), content: { role: 'session', content: {
+        role: 'agent', turn: 'original', ev: { t: 'text', text: 'original report' } } } };
+    f.messages.push(turn(251, 'original'), answer, turn(253, 'original', 'completed'));
+    const before = vi.fn<NonNullable<Transport['messagesBefore']>>(async (_session, cursor, limit) => {
+        const rows = f.messages.filter(row => row.seq < cursor).reverse();
+        return { messages: rows.slice(0, limit), hasMore: rows.length > limit };
+    });
+    f.transport.messagesBefore = before;
+    const receipt = () => f.read({ method: 'requests.get', requestID: f.task.requestID });
+    return { ...f, before, receipt, answer };
+}
+
+it('commits completion and answers concurrent receipts while one background closeout read is stalled', async () => {
+    const f = reportFixture();
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const read = f.before.getMockImplementation()!;
+    f.before.mockImplementation(async (...args) => { await pause; return read(...args); });
+    try {
+        const observe = f.worker.scheduler.tick();
+        await vi.waitFor(() => expect(f.worker.queue.taskById(f.task.id)?.state).toBe('completed'), { timeout: 800 });
+        await observe;
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.before).toHaveBeenCalledTimes(1));
+        const replies = await Promise.all([f.receipt(), f.receipt()]);
+        for (const reply of replies) expect(reply).toMatchObject({ ok: true, data: { executionState: 'completed', turnID: 'original' } });
+        await f.worker.tick();
+        expect(f.before).toHaveBeenCalledTimes(1);
+        expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toBeUndefined();
+    } finally { release(); await f.worker.drain(); }
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(f.transport.send).not.toHaveBeenCalled();
+});
+
+it('backs off truncated reports, recovers after restart, and never signs an incomplete report', async () => {
+    const f = reportFixture();
+    f.answer.content.content.ev.text = '字'.repeat(16001);
+    await f.worker.scheduler.tick();
+    await f.worker.tick();
+    await f.worker.drain();
+    await Promise.all([f.receipt(), f.receipt()]);
+    await f.worker.tick();
+    expect(f.before).toHaveBeenCalledTimes(1);
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toBeUndefined();
+    expect(await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', after_seq: '250' }))
+        .toMatchObject({ ok: true, data: { truncated: true, hasMore: false, messages: [{}, { truncated: true }, {}] } });
+    f.answer.content.content.ev.text = 'recovered';
+    const resumed = f.restart();
+    await resumed.tick();
+    await resumed.drain();
+    expect(f.before).toHaveBeenCalledTimes(2);
+    expect(resumed.queue.taskById(f.task.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(f.transport.send).not.toHaveBeenCalled();
+});
+
+it('lets another session in the same batch finish and sign its report while the first is blocked', async () => {
+    const f = reportFixture();
+    const other = { ...f.session, id: 'quick' }, workspaceID = hash('quick-workspace');
+    f.registration.projects[0].sessionIDs.push(other.id);
+    f.grant.sessionIDs.push(other.id);
+    f.transport.sessions = async () => ({ sessions: [f.session, other], nextCursor: null });
+    f.transport.localSessions = () => [f.session, other];
+    f.worker.queue.transaction(s => {
+        const w = s.workspaces[0];
+        s.workspaces.push({ ...w, id: workspaceID, sessionID: other.id,
+            admission: { ...w.admission!, workspaceID, createRequestID: 'quick-create' } });
+    });
+    const quick = f.worker.queue.enqueue({ ...f.task, workspaceID, sessionID: other.id, requestID: 'req-2' });
+    f.worker.queue.update(quick.id, t => { t.dispatched = true; t.state = 'running'; t.seq = 250; });
+    const read = f.before.getMockImplementation()!;
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    f.before.mockImplementation(async (...args) => { if (args[0].id !== other.id) await pause; return read(...args); });
+    try {
+        await f.worker.scheduler.tick();
+        await f.worker.tick();
+        await vi.waitFor(() => expect(f.worker.queue.taskById(quick.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/));
+        expect(await f.receipt()).toMatchObject({ ok: true, data: { executionState: 'completed' } });
+        expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toBeUndefined();
+        expect(f.before).toHaveBeenCalledTimes(2);
+    } finally { release(); await f.worker.drain(); }
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it.each(['empty', 'duplicate', 'backward', 'overflow'])('rejects a %s forward result page before advancing its cursor', async kind => {
+    const f = reportFixture();
+    const rows = kind === 'empty' ? [] : kind === 'duplicate' ? [f.answer, f.answer]
+        : kind === 'backward' ? [f.answer, f.messages[0]] : f.messages;
+    f.transport.messages = async () => ({ messages: rows, hasMore: true });
+    expect(await f.read({ method: 'sessions.result', sessionID: 'report', turnID: 'original', after_seq: '250', limit: 2 }))
+        .toMatchObject({ ok: false, error: { code: 'INVALID_RELAY_RESPONSE' } });
+});
+
+it('aborts a stalled read after 8s, rejects a late reply and retries only after 30s', async () => {
+    const f = reportFixture();
+    await f.worker.scheduler.tick();
+    vi.useFakeTimers();
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const read = f.before.getMockImplementation()!;
+    f.before.mockImplementationOnce(async (...args) => { await pause; return read(...args); });
+    await f.worker.tick();
+    await vi.advanceTimersByTimeAsync(8000);
+    await f.worker.drain();
+    expect(f.before.mock.calls[0][3]?.aborted).toBe(true);
+    release();
+    await vi.advanceTimersByTimeAsync(29999);
+    await f.worker.tick();
+    expect(f.before).toHaveBeenCalledTimes(1);
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await f.worker.tick();
+    await f.worker.drain();
+    expect(f.before).toHaveBeenCalledTimes(2);
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it.each(['revocation', 'changed admission', 'missing start'] as const)('refuses to sign closeout after %s', async change => {
+    const f = reportFixture();
+    await f.worker.scheduler.tick();
+    const read = f.before.getMockImplementation()!;
+    f.before.mockImplementationOnce(async (...args) => {
+        if (change === 'revocation') f.grant.state = 'revoked';
+        if (change === 'changed admission') f.worker.queue.transaction(s => { s.workspaces[0].admission!.policy = hash('changed'); });
+        if (change === 'missing start') f.messages.shift();
+        return read(...args);
+    });
+    await f.worker.tick();
+    await f.worker.drain();
+    expect(f.before).toHaveBeenCalledTimes(1);
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toBeUndefined();
+    expect(f.worker.queue.taskById(f.task.id)?.state).toBe('completed');
+});
+
+it('assembles a long turn even with sparse Relay sequences and pages past the compact message limit', async () => {
+    const f = reportFixture();
+    // Relay's legacy socket path can allocate a seq before detecting a duplicate localId.
+    f.messages.splice(1, 2, ...Array.from({ length: 100 }, (_, i) =>
+        ({ ...f.answer, seq: 253 + i, id: 'reply-' + i })), turn(353, 'original', 'completed'));
+    await f.worker.scheduler.tick();
+    const query = { method: 'sessions.result', sessionID: 'report', turnID: 'original' };
+    expect(await f.read({ ...query, view: 'compact' })).toMatchObject({ ok: true, data: { ready: true, truncated: true } });
+    const first: any = await f.read({ ...query, after_seq: '250' });
+    expect(first.data).toMatchObject({ nextCursor: 351, hasMore: true, ready: false });
+    expect(first.data.messages).toHaveLength(100);
+    expect(await f.read({ ...query, after_seq: String(first.data.nextCursor) })).toMatchObject({ ok: true, data: {
+        nextCursor: 353, hasMore: false, ready: true, messages: [{ seq: 352, text: 'original report' }, { seq: 353, state: 'completed' }] } });
+    await f.worker.tick();
+    await f.worker.drain();
+    expect(f.worker.queue.taskById(f.task.id)?.reportDigest).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it('stops paging at the bound terminal even when a later round already ended in the same observation', async () => {
+    const f = reportFixture();
+    f.messages.push(turn(254, 'later'), turn(255, 'later', 'completed'));
+    await f.worker.scheduler.tick();
+    expect(f.worker.queue.taskById(f.task.id)).toMatchObject({ state: 'completed', turnID: 'original', cursor: 253 });
+    const query = { method: 'sessions.result', sessionID: 'report', turnID: 'original' };
+    expect(await f.read({ ...query, after_seq: '250', limit: 3 })).toMatchObject({
+        ok: true, data: { nextCursor: 253, hasMore: false, ready: true, outcome: 'completed' },
+    });
+    expect(await f.read({ ...query, view: 'compact' }, f.restart())).toMatchObject({
+        ok: true, data: { ready: true, truncated: false, messages: [{ seq: 251 }, { seq: 252 }, { seq: 253 }] },
+    });
+});
+
+it('recovers the authorized original turn outside the compact history window using its durable cursor', async () => {
+    const f = reportFixture();
+    await f.worker.scheduler.tick();
+    f.messages.push(...Array.from({ length: 6001 }, (_, i) => turn(254 + i, 'other')));
+    const query = { method: 'sessions.result', sessionID: 'report', turnID: 'original', view: 'compact' };
+    const reply = await f.read(query);
+    expect(reply).toMatchObject({ ok: true, data: { ready: true, truncated: false, turnID: 'original',
+        messages: [{ state: 'running' }, { text: 'original report' }, { state: 'completed' }] } });
+    expect(f.before.mock.calls.length).toBeLessThan(3);
+    expect(await f.read({ ...query, sessionID: 'unowned' })).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
+});
 
 it('starts observeTask at sentSeq, consumes only new tail messages, and minimizes authorize/sessions calls', async () => {
     const f = observeTaskFixture();

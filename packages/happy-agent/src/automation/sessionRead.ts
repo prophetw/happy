@@ -185,23 +185,33 @@ export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, include
 }
 
 type ReadBefore = (before: number, limit: number) => Promise<MessagePage>;
+/** The original send and its observed terminal cursor, supplied only by the trusted queue. */
+export type TurnWindow = { seq: number; cursor: number; closeout?: boolean };
 const relayPageSize = 500;
 const compactPageLimit = 12;
 // Match the App's latest-history cursor and the Relay's PostgreSQL int4 seq.
 const latestRelayCursor = 2_147_483_647;
 
-async function readRecent(readBefore: ReadBefore, visit: (row: Row) => boolean) {
-    let before = latestRelayCursor, nextCursor = 0;
-    for (let index = 0; index < compactPageLimit; index++) {
-        const page = await readBefore(before, relayPageSize);
+async function readRecent(readBefore: ReadBefore, visit: (row: Row) => boolean, window?: TurnWindow) {
+    let before = window ? Math.min(latestRelayCursor, window.cursor + 1) : latestRelayCursor, nextCursor = 0;
+    // A later turn may already have pushed this one outside the recent history.
+    // An authenticated window can page further, but never past the original send.
+    const pageLimit = window ? 4 * compactPageLimit : compactPageLimit;
+    for (let index = 0; index < pageLimit; index++) {
+        const limit = window ? Math.min(relayPageSize, before - window.seq - 1) : relayPageSize;
+        if (limit <= 0) break;
+        const page = await readBefore(before, limit);
         if (page.hasMore && !page.messages.length) throw new ControlError('INVALID_RELAY_RESPONSE');
         for (const row of page.messages) {
             if (!Number.isSafeInteger(row.seq) || row.seq <= 0 || row.seq >= before) throw new ControlError('INVALID_RELAY_RESPONSE');
+            // Legacy socket writes allocate a seq before localId deduplication. Gaps
+            // are legitimate, but crossing the original send cannot supply a start.
+            if (window && row.seq <= window.seq) return { nextCursor, limited: true };
             before = row.seq;
             if (!nextCursor) nextCursor = row.seq;
             if (visit(row)) return { nextCursor, limited: false };
         }
-        if (!page.hasMore) return { nextCursor, limited: false };
+        if (!page.hasMore) return { nextCursor, limited: !!window };
     }
     return { nextCursor, limited: true };
 }
@@ -230,7 +240,7 @@ function assembleText(item: TextItem, turnID: string) {
     return textMessage(item.first, turnID, parts.join(''), incomplete);
 }
 
-export async function readTurnResult(readBefore: ReadBefore, turnID: string, includeServiceErrors: boolean) {
+export async function readTurnResult(readBefore: ReadBefore, turnID: string, includeServiceErrors: boolean, window?: TurnWindow) {
     const markers: { start?: TurnMessage; end?: TurnMessage } = {};
     const items = new Map<string, TextItem>(), texts: TextMessage[] = [];
     let sourceBudget = 128_000;
@@ -281,20 +291,23 @@ export async function readTurnResult(readBefore: ReadBefore, turnID: string, inc
         if (snapshot) item.snapshot = text;
         else if (text) item.chunks.set(offset, text);
         return false;
-    });
+    }, window);
 
     if (!markers.end) {
         return { messages: markers.start ? [markers.start] : [], ready: false, outcome: 'unknown', nextCursor,
-            hasMore: false, truncated: limited };
+            hasMore: false, truncated: limited || !!window };
     }
     for (const item of items.values()) texts.push(assembleText(item, turnID));
     texts.sort((left, right) => right.seq - left.seq);
-    let resultBudget = 48_000, truncated = limited;
+    // The local digest can consume the complete bounded source without fitting the
+    // public compact response. Per-item truncation and incomplete offsets still fail.
+    let resultBudget = window?.closeout ? 128_000 : 48_000, truncated = limited || !markers.start;
+    const messageLimit = window?.closeout ? relayPageSize : 98;
     const messages: (TurnMessage | TextMessage)[] = [];
     for (const message of texts) {
         truncated ||= message.truncated;
         if (!message.text) continue;
-        if (messages.length >= 98 || message.text.length > resultBudget) {
+        if (messages.length >= messageLimit || message.text.length > resultBudget) {
             truncated = true;
             break;
         }

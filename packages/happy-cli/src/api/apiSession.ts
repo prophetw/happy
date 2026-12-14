@@ -733,6 +733,9 @@ export class ApiSessionClient extends EventEmitter {
     // The scheduler serializes ordinary automation prompts per session. Only
     // their actual Relay identities can authorize an active-turn supplement.
     private automationInput?: { seq: number; id: string };
+    // Dot sends can resume a new client without replaying the automation
+    // prompt. These markers affect ordering only.
+    private receivedDotInput = false;
 
     hasInput(seq: number, messageID: string): boolean {
         return this.automationInput?.seq === seq && this.automationInput.id === messageID;
@@ -741,8 +744,10 @@ export class ApiSessionClient extends EventEmitter {
     private routeIncomingMessage(message: unknown, seq?: number, messageID?: string) {
         const userResult = UserMessageSchema.safeParse(message);
         if (userResult.success) {
-            if (seq !== undefined && messageID && userResult.data.meta?.sentFrom === 'happy-automation') {
-                this.automationInput = { seq, id: messageID };
+            if (seq !== undefined && messageID) {
+                const meta = userResult.data.meta;
+                if (meta?.sentFrom === 'happy-automation') this.automationInput = { seq, id: messageID };
+                if (meta?.dotSendRequestId || meta?.dotTaskId) this.receivedDotInput = true;
             }
             const userMessage = seq === undefined ? userResult.data : { ...userResult.data, seq };
             if (this.pendingMessageCallback) {
@@ -882,14 +887,14 @@ export class ApiSessionClient extends EventEmitter {
     private static readonly MAX_OUTBOX_BATCH_SIZE = 50;
 
     private async flushOutbox() {
-        // Send latest messages first so the user sees recent activity immediately,
-        // then backfill older messages in subsequent batches.
         while (this.pendingOutbox.length > 0) {
             const generation = this.relayGeneration;
-            const ordered = this.pendingOutbox.filter(entry => entry.ordered);
+            // Relay assigns seq in POST order. A task's turn-end must never
+            // overtake its turn-start or text, even after a lost receipt.
+            const task = this.automationInput || this.receivedDotInput || this.metadata?.automationTask || this.metadata?.happyTask;
+            const ordered = task ? this.pendingOutbox : this.pendingOutbox.filter(entry => entry.ordered);
             const batchSize = Math.min(this.pendingOutbox.length, ApiSessionClient.MAX_OUTBOX_BATCH_SIZE);
-            // Only the new hosted lane is FIFO. Ordinary Happy retains its
-            // existing latest-first/backfill policy when this lane is unused.
+            // Manual chat keeps its existing latest-first/backfill policy.
             const batch = ordered.length ? ordered.slice(0, ApiSessionClient.MAX_OUTBOX_BATCH_SIZE) : this.pendingOutbox.slice(-batchSize);
 
             const response = await axios.post<V3PostSessionMessagesResponse>(

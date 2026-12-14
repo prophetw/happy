@@ -662,8 +662,22 @@ it.each(['web', 'ios'])('replaces old hosted fragments with one static report af
     expect(text()).toContain('本轮结束后显示完整回报');
     expect(text()).not.toContain('收到\\n的\\n输出');
     expect(mocks.rpc).not.toHaveBeenCalled();
+    Object.assign(task, { recovery: '已记录执行终态，系统仍在收集原轮次的结果。', reason: 'CONTROL_TIMEOUT',
+        timing: { startedAt: 100, endedAt: 1120 }, queueID: 'original', nextWakeAt: '2026-01-01T00:00:00Z' });
+    mocks.data.stale = true;
+    mocks.data.projection.details[dotId].asOf = '2026-01-01T00:00:00Z';
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    const modalText = () => JSON.stringify(renderer.root.findByType('Modal').findAllByType('Text').map((node: any) => node.props.children));
+    expect(modalText()).toContain('执行已结束，等待收齐结果');
+    expect(modalText()).toContain('工作状态可能已过期');
+    expect(modalText()).toContain('计划检查时间已过');
+    expect(modalText()).toContain('未知');
+    expect(modalText()).not.toContain('本轮结束后显示完整回报');
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    mocks.data.stale = false;
     task.status = 'completed';
     await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(modalText()).not.toContain('工作状态可能已过期');
     expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith('workspace-session', 'testloop-dots-read', expect.objectContaining({
         action: 'work-report', workspaceId, dotId, dotSessionId: 'dot-session', taskId: task.id }));
     expect(renderer.root.findByType('ReportMarkdown').props).toMatchObject({ markdown, preserveWhitespace: true });

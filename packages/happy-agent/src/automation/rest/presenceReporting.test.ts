@@ -55,6 +55,32 @@ it('drains a job claimed concurrently with shutdown without starting a scheduler
     expect(events).toEqual(['fence', 'claimed', 'drained']);
 });
 
+it('negotiates bounded observation slots and returns to the old busy bit on downgrade', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'happy-read-slots-'));
+    directories.push(directory);
+    let modern = false, clock = 0;
+    const polls: unknown[] = [];
+    const client = { request: async (_method: string, path: string, body?: unknown) => {
+        if (path === '/compatibility') return { ok: true, data: modern ? { readSlots: 1 } : {} };
+        polls.push(body);
+        return modern || !('readSlot' in (body as object))
+            ? { ok: true, data: null } : { ok: false, error: { code: 'INVALID_REQUEST' } };
+    } };
+    const registration = { id: 'worker', machineID: 'machine', projects: [] } as unknown as WorkerRegistration;
+    const runner = new HTTPWorkerRunner(client as never, registration, {} as never, directory, () => clock, undefined, join(directory, 'queue'));
+    const poll = (active: number) => runner['poll'](active);
+    await poll(4);
+    modern = true;
+    clock += 30000;
+    for (const active of [3, 4, 5, 6]) await poll(active);
+    modern = false;
+    await expect(poll(4)).rejects.toThrow('INVALID_REQUEST');
+    await poll(4);
+    const busy = { protocol: 1, busy: true }, free = { protocol: 1, busy: false };
+    expect(polls).toEqual([busy, free, { ...free, readSlot: 'status' }, { ...free, readSlot: 'receipt' },
+        busy, { ...free, readSlot: 'status' }, busy]);
+});
+
 it('reports a steady connection once instead of on every poll', async () => {
     expect(await drive(Array.from({ length: 12 }, (_, i) => ({ at: 1000 + i * 250 }))))
         .toEqual([{ state: 'connected', at: 1000 }]);

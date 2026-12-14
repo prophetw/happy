@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
     archive: vi.fn(), updateIdentity: vi.fn(), read: vi.fn(), loaded: false, token: 'token',
     rpc: vi.fn(), valuesOnDisk: new Map<string, string>(), encryptions: new Map<string, any>(), failStorage: false,
     extraSessions: {} as Record<string, any>,
-    foreground: true, active: true, realtime: 'connected', socket: 'connected',
+    foreground: true, active: true, realtime: 'connected', socket: 'connected', workVisible: false, detail: false,
 }));
 
 vi.mock('expo-crypto', () => ({ randomUUID: () => listId }));
@@ -68,7 +68,7 @@ vi.mock('@/sync/dotsWorkspaceRead', () => ({ readDotsWorkspace: mocks.read }));
 import { useDotsWorkspace } from './useDotsWorkspace';
 
 function Harness({ index = 0 }: { index?: number }) {
-    const value = useDotsWorkspace('workspace-session', workspaceId, mocks.active);
+    const value = useDotsWorkspace('workspace-session', workspaceId, mocks.active, mocks.detail ? dotId : undefined, mocks.workVisible);
     mocks.values[index] = value;
     return null;
 }
@@ -85,6 +85,7 @@ afterAll(() => vi.restoreAllMocks());
 let accountSequence = 0;
 beforeEach(() => {
     mocks.messages = [];
+    mocks.detail = false; mocks.workVisible = false;
     mocks.loaded = false; mocks.token = `token-${++accountSequence}`;
     mocks.valuesOnDisk.clear(); mocks.encryptions.clear(); mocks.failStorage = false;
     mocks.extraSessions = {};
@@ -490,6 +491,55 @@ it('deduplicates refreshes and ignores an old account response after credentials
     expect(mocks.values[0].projection.snapshot.dots).toEqual([]);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
+});
+
+it('polls only visible active detail, coalesces slow reads and marks old replies stale until a fresh terminal read', async () => {
+    vi.useFakeTimers();
+    mocks.detail = true;
+    const snapshot = (recordRevision: number, status = 'running', notificationRetryAt?: string) => ({
+        schemaVersion: 1, workspaceId, revision: 1, requestId: listId, ok: true, dots: [dot],
+        workbench: { schemaVersion: 1, revision: 1, recordRevision, asOf: new Date().toISOString(), dots: [],
+            detail: { dotId, tasks: [], selectedTask: { id: clearId, status, notificationRetryAt }, memory: null } },
+    });
+    const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    mocks.read.mockResolvedValue(snapshot(2));
+    const renderer = await render();
+    try {
+        await tick();
+        expect(mocks.read).toHaveBeenCalledTimes(1);
+        mocks.workVisible = true;
+        await update(renderer);
+        await act(async () => { await mocks.values[0].selectWorkTask(clearId); });
+        let resolve!: (value: unknown) => void;
+        mocks.read.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+        await tick();
+        await tick();
+        expect(mocks.read).toHaveBeenCalledTimes(3);
+        const request = mocks.read.mock.calls.at(-1)![1];
+        expect(request).toMatchObject({ action: 'inspect', dotId, workView: { taskId: clearId } });
+        expect(request.archiveSessionIds).toBeUndefined();
+        await act(async () => resolve(snapshot(1, 'completed')));
+        expect(mocks.values[0].stale).toBe(true);
+        expect(mocks.values[0].projection.details[dotId].data.selectedTask.status).toBe('running');
+        mocks.foreground = false; await update(renderer); await tick();
+        expect(mocks.read).toHaveBeenCalledTimes(3);
+        mocks.read.mockRejectedValueOnce(new Error('offline'));
+        mocks.foreground = true; await update(renderer);
+        expect(mocks.values[0].stale).toBe(true);
+        mocks.read.mockResolvedValue(snapshot(3, 'completed', new Date().toISOString()));
+        await tick();
+        expect(mocks.values[0].stale).toBe(false);
+        expect(mocks.values[0].projection.details[dotId].data.selectedTask.status).toBe('completed');
+        mocks.read.mockResolvedValue(snapshot(4, 'completed'));
+        await tick();
+        await tick();
+        expect(mocks.read).toHaveBeenCalledTimes(6);
+        expect(mocks.rpc).not.toHaveBeenCalled();
+        expect(mocks.sendMessage).not.toHaveBeenCalled();
+    } finally {
+        await act(async () => renderer.unmount());
+        vi.useRealTimers();
+    }
 });
 
 it('bounds timeout retries and refreshes only the read on reconnect and resume', async () => {

@@ -201,6 +201,8 @@ const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScop
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
     dispatchOptions: dispatchOptions.optional(), nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
     executionOutcome: z.string().max(80).nullable(), businessVerification: z.string().max(80),
+    observationError: z.string().max(200).nullish(), notificationRetryAt: z.string().nullish(),
+    resultCollecting: z.boolean().nullish(), notificationState: z.string().max(80).nullish(),
     steps: z.array(z.object({ id: z.string().max(100), title: z.string().max(500), status: z.string().max(80) })).max(10),
     result: z.string().max(1200).nullable(), resultTruncated: z.boolean() }).superRefine((task, context) => {
     const linked = task.continuation;
@@ -318,8 +320,7 @@ export function projectTestloopDotsMessages(messages: readonly WorkspaceMessage[
         const request = commandFromMessage(message);
         if (request) commands.push({ request, createdAt: message.createdAt, id: message.id });
     }
-    received.sort((left, right) => left.snapshot.revision - right.snapshot.revision
-        || (left.snapshot.workbench?.revision ?? -1) - (right.snapshot.workbench?.revision ?? -1) || compareMessages(left, right));
+    received.sort((left, right) => compareDotsWorkspaceSnapshot(left.snapshot, right.snapshot) || compareMessages(left, right));
     const receipts: Record<string, TestloopDotsSnapshot> = Object.create(null);
     const details: Record<string, { data: TestloopDotDetail; asOf: string }> = Object.create(null);
     for (const row of received) {
@@ -340,14 +341,16 @@ export function projectTestloopDotsMessages(messages: readonly WorkspaceMessage[
     return { snapshot: received.at(-1)?.snapshot ?? null, receipts, deletions, details, pendingRequests };
 }
 
-/** Reads update the directory and explicit deletion proofs, never an unrelated pending mutation. */
+function compareDotsWorkspaceSnapshot(left: TestloopDotsSnapshot, right: TestloopDotsSnapshot) {
+    const a = left.workbench, b = right.workbench;
+    return left.revision - right.revision
+        || (a?.recordRevision !== undefined && b?.recordRevision !== undefined ? a.recordRevision - b.recordRevision : 0)
+        || (a?.revision ?? -1) - (b?.revision ?? -1)
+        || (a?.asOf ?? '').localeCompare(b?.asOf ?? '');
+}
+
 export function isOlderDotsWorkspaceSnapshot(incoming: TestloopDotsSnapshot, current: TestloopDotsSnapshot) {
-    if (incoming.revision !== current.revision) return incoming.revision < current.revision;
-    const oldView = incoming.workbench, newView = current.workbench;
-    if (oldView?.recordRevision !== undefined && newView?.recordRevision !== undefined
-        && oldView.recordRevision !== newView.recordRevision) return oldView.recordRevision < newView.recordRevision;
-    if ((oldView?.revision ?? -1) !== (newView?.revision ?? -1)) return (oldView?.revision ?? -1) < (newView?.revision ?? -1);
-    return (oldView?.asOf ?? '') < (newView?.asOf ?? '');
+    return compareDotsWorkspaceSnapshot(incoming, current) < 0;
 }
 
 export function mergeDotsWorkspaceRead(history: ReturnType<typeof projectTestloopDotsMessages>, live?: TestloopDotsSnapshot) {
@@ -373,8 +376,34 @@ export function mergeDotsWorkspaceReceipt(history: ReturnType<typeof projectTest
     return { ...next, receipts: { ...next.receipts, [request.requestId]: receipt }, deletions };
 }
 
-export function testloopWorkStatus(task: { status: string; statusLabel?: string; cancelPending?: boolean; needsReview: boolean; goalPhase?: string | null; execution?: {closeoutChoice?:string} }) {
+type WorkStatus = { status: string; statusLabel?: string; cancelPending?: boolean; needsReview: boolean; goalPhase?: string | null;
+    execution?: { closeoutChoice?: string }; executionSessionId?: string | null; executionOutcome?: string | null;
+    recovery?: string | null; reason?: string | null; queueReason?: string | null; observationError?: string | null; resultCollecting?: boolean | null };
+
+const collectingLabel = '执行已结束，等待收齐结果';
+const changingWork = new Set(['preparing', 'creating', 'created', 'queued', 'waiting-resource', 'running', 'executing',
+    'observing', 'canceling', 'reviewing', 'repairing', 'sending', 'prepared']);
+export function needsWorkRefresh(task: Pick<TestloopDotWork, 'status' | 'dismissedAt' | 'observationError' | 'notificationRetryAt' | 'timing' | 'cancelPending' | 'notificationState'>) {
+    return !task.dismissedAt && !task.observationError && (task.cancelPending || changingWork.has(task.status)
+        || Boolean((task.notificationRetryAt || task.notificationState === 'queued' || task.notificationState === 'pending')
+            && task.timing?.deliveredAt === undefined && task.notificationState !== 'accepted'));
+}
+
+export function collectingWorkResult(task: WorkStatus) {
+    if (!['running', 'observing', 'executing'].includes(task.status) || task.cancelPending || task.needsReview
+        || task.goalPhase === 'reviewing' || task.goalPhase === 'repairing'
+        || [task.reason, task.queueReason].some(reason => reason === 'hosted_task_turn_interrupted' || reason === 'turn_interrupted_awaiting_user')) return false;
+    if (task.statusLabel && !['执行中', '执行状态待确认'].includes(task.statusLabel)) return task.statusLabel === collectingLabel;
+    if (task.resultCollecting != null) return task.resultCollecting;
+    // Older hosts retain a generic running label while explicitly collecting this turn.
+    // Elapsed times, transport errors and a later turn's completion are not receipts.
+    return task.recovery?.startsWith('已记录执行终态，系统仍在收集原轮次的结果') === true
+        || Boolean(task.executionSessionId && ['completed', 'failed', 'partial', 'cancelled'].includes(task.executionOutcome ?? ''));
+}
+
+export function testloopWorkStatus(task: WorkStatus) {
     if (task.cancelPending) return '取消中';
+    if (collectingWorkResult(task)) return task.observationError ? '执行已结束，自动收集已暂停' : collectingLabel;
     if (task.statusLabel) return task.statusLabel;
     const stopped: Record<string, string> = { paused: '已暂停', canceled: '已取消', failed: '执行失败', blocked: '遇到阻塞' };
     if (stopped[task.status]) return stopped[task.status];
@@ -417,6 +446,7 @@ export function testloopWorkQueueReason(reason: string): string {
         INSPECTION_SOURCE_UNAVAILABLE: '只读来源无法安全取得。',
         WORKER_UNAVAILABLE: '执行端暂时不可用，系统正在自动重试状态查询。',
         CONTROL_TIMEOUT: '状态查询超时，系统正在自动重试。',
+        CONTROL_CONNECTION_FAILED: '状态查询连接失败，系统正在自动重试。',
         CONTROL_READ_UNAVAILABLE: '状态查询暂时失败，系统正在自动重试。',
         CONTROL_DISPATCH_REJECTED: '派发条件或用户指令已经变化，需要重新确认；这次交办未发送。',
         NOT_FOUND: '尚未查到原请求回执，正在继续核对，不能据此重复派发。',

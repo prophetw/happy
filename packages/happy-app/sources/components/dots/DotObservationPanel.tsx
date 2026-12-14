@@ -5,10 +5,10 @@ import { useFocusEffect } from '@react-navigation/native';
 import { useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '@/auth/AuthContext';
-import { storage } from '@/sync/storage';
+import { storage, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { getServerUrl } from '@/sync/serverConfig';
-import { readTestloopDotsMetadata, testloopWorkStatus, testloopWorkQueueReason } from '@/sync/testloopDots';
+import { needsWorkRefresh, readTestloopDotsMetadata, testloopWorkStatus, testloopWorkQueueReason } from '@/sync/testloopDots';
 import { parseToken } from '@/utils/parseToken';
 import { useDotMemoryMove } from './useDotMemoryMove';
 import { ObservationOverviewSchema, ObservationResponseSchema, observationError, observationMemoryStatus, observationReasons,
@@ -92,17 +92,18 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
             && getServerUrl() === server && workspace?.kind === 'workspace' && workspace.workspaceId === workspaceId
             && dot?.kind === 'dot' && dot.dotId === dotId && dot.workspaceId === workspaceId && dot.workspaceSessionId === sessionId;
     }, [active, isAuthenticated, credentials?.token, credentials?.secret, server, sessionId, dotSessionId, workspaceId, dotId]);
-    const load = React.useCallback(async (query: ObservationRequest) => {
+    const load = React.useCallback(async (query: ObservationRequest, pollAsOf?: string) => {
         const version = ++epoch.current;
         if (!valid()) return;
         // Keep the previous page on screen while the next one arrives; `shown` already drops it
         // when the account, Dot or scope changes.
-        setBusy(true); setFailure(null); setShowDecision(false);
+        if (!pollAsOf) { setBusy(true); setFailure(null); setShowDecision(false); }
         try {
             await sync.ensureSessionReady(sessionId);
             if (version !== epoch.current || !valid()) return;
             const result = await requestDotObservation(sessionId, query, ObservationResponseSchema);
             if (version !== epoch.current || !valid()) return;
+            if (pollAsOf && Date.parse(result.asOf) < Date.parse(pollAsOf)) throw new Error('observation_snapshot_changed');
             let overview = summaryCache.current?.scope === scope ? summaryCache.current.value : null;
             // Older hosts do not attach `summary` to list replies, so fetch their overview once per
             // scope instead of on every filter, page and detail press.
@@ -111,10 +112,13 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
                 if (version !== epoch.current || !valid()) return;
                 summaryCache.current = { scope, value: overview };
             }
+            setFailure(null);
             setLoaded({ scope, overview, result, query });
         } catch (error) {
             if (version === epoch.current && valid()) {
-                if (mode === 'memory' || compactActivity) { summaryCache.current = null; setLoaded(null); }
+                const retry = pollAsOf && error instanceof Error && ['observation_transport_unconfirmed',
+                    'observation_timeout', 'observation_snapshot_changed'].includes(error.message);
+                if (!retry && (mode === 'memory' || compactActivity || pollAsOf)) { summaryCache.current = null; setLoaded(null); }
                 setFailure({ scope, query, message: observationError(error) });
             }
         }
@@ -136,6 +140,14 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
     const currentFailure = failure?.scope === scope && valid() ? failure : null;
     const error = currentFailure?.message;
     const result = shown?.result, overview = shown?.overview;
+    const { status: socketStatus } = useSocketStatus();
+    // Keep paginated history pinned to its original snapshot. Poll only the live first page.
+    const liveWork = result?.action === 'work' && result.page.offset === 0 && needsWorkRefresh(result.work);
+    useFocusEffect(React.useCallback(() => {
+        if (!shown || !liveWork || busy || socketStatus !== 'connected' || (currentFailure && currentFailure.query !== shown.query)) return;
+        const timer = setTimeout(() => void load(shown.query, shown.result.asOf), 5000);
+        return () => clearTimeout(timer);
+    }, [shown, liveWork, busy, socketStatus, currentFailure, load]));
     const facts: ObservationSummary | null = summaryOf(result) ?? overview ?? null;
     // JWT sub partitions opaque recovery metadata locally; the host independently authenticates the user.
     const localMoveScope = React.useMemo(() => {
@@ -462,6 +474,8 @@ export function DotObservationPanel({ sessionId, workspaceId, dotId, dotSessionI
         </>}
         {result?.action === 'work' && <>
             <Text style={{ ...body, fontWeight: '600', fontSize: 16 }}>{result.work.title} · {testloopWorkStatus(result.work)}</Text>
+            {liveWork && (error || socketStatus !== 'connected' || Date.now() - Date.parse(result.asOf) > 30_000) &&
+                <Text accessibilityLiveRegion="polite" style={muted}>工作状态可能已过期，上次快照 {date(result.asOf)}</Text>}
             {result.work.dismissedAt && <Text style={muted}>已移出待办</Text>}
             <Text selectable style={body}>{result.work.instruction}</Text>
             {result.work.businessVerification === 'independent_agent_report' && <Text style={muted}>已有独立执行会话提供验收报告</Text>}

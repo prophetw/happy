@@ -2,6 +2,14 @@
 
 本功能涉及 Happy Control gateway、机器 Worker/CLI、Dot 宿主和 App/Web。2026-11-10 的自主推进调整已按授权发布到本机 Worker、Control、Dot 宿主/恢复服务和私网 Web，功能源为 Happy `dcb5150a`、TestLoop `389a939`；手机 App 的本次提示更新尚未发布 OTA。任务派发本身不自动修改服务或调度配置，不随任务完成自动集成、push、部署或 OTA。
 
+## 原轮结果与 Dot 接收契约（2026-12-14）
+
+1. 用原 `requestID` 查 `requests.get`，校验 grant、`sessionID`、`turnID` 和输入 `seq`。以 `executionState` 及 `timing.endedAt` 记录执行终态。`submitted` 仅说明发送已受理。查询超时或连接失败时只重查原 ID。
+2. 只查该轮 `sessions.result`。compact 结果若 `truncated`，从原输入 `seq` 用 `after_seq` 正向恢复，保存每页的 `nextCursor`。检查游标前进、对应终态、`hasMore=false` 和文本完整性。单条文本仍截断或证据不全时不能签收尾摘要。Worker 单独补读有收尾授权的工作区报告，最多同时两项，同任务只读一次，单次 8 秒，失败后至少隔 30 秒再试，重启从账本补齐。
+3. TestLoop 结算写 `finishedAt`。工作台和活动详情支持可选 `resultCollecting`（布尔）、`observationError`、`notificationState`（pending、queued、accepted）、`notificationRetryAt`（时间字符串）。执行终态已确认且原轮未收齐时用 `resultCollecting=true`。旧宿主沿用 `statusLabel`、`executionSessionId`、`executionOutcome` 与 `recovery`。保留暂停、待验收、取消和自动收集暂停提示。客户端仅在前台对活动或待通知详情约每 5 秒刷新，较旧版本不覆盖新快照。
+4. 本地 lifecycle 模块可选导出 `readHostedDotEventReceipt({directory,dotId,sessionId,epoch,eventId})`，同步返回 `{status,acceptedAt?}` 或 `undefined`。严格匹配原 Dot、会话、代次和 `task-<64位小写十六进制>` 通知 ID。仅返回热记录或精确归档的元数据。绑定不匹配或存储损坏可抛错，调用方保留未知，禁止据此重派业务或更换事件 ID。旧模块沿用当前代输入日志和归档查询 `readHostedDotEventEvidence`。
+5. 原事件发布后可显示 pending。已持久接收的 queued、dispatching 等无时间记录可以防重，仍须等待原生接收。只有该事件的正整数毫秒 `acceptedAt` 才能写 `timing.deliveredAt` 和显示 accepted。不能用发布时间、`finishedAt` 或状态名称推算接收时间。拒收、未知和代次变化需保留原因，禁止把旧事件注入新代次。
+
 ## 受理契约
 
 `happy_create_task` 只创建真实执行会话，不接收交办正文。`happy_send` 用稳定 requestID 持久受理未来轮次，先返回 `state=queued`、queueID 和真实 sessionID；有消息序号后才返回 `submitted`。二者都不表示执行完成。同会话的交办严格按受理顺序发送，等待期间不会 steer 正在执行的轮次。create 会启动空闲会话进程，项目写额度只计算活跃交办。支持原生恢复的运行器在任务完成后可进入休眠。

@@ -25,7 +25,7 @@ export type TransportSession = DecryptedSession & {
 };
 export interface Transport {
     machines(): Promise<DecryptedMachine[]>;
-    sessions(cursor?: string, limit?: number): Promise<{ sessions: TransportSession[]; nextCursor: string | null }>;
+    sessions(cursor?: string, limit?: number, signal?: AbortSignal): Promise<{ sessions: TransportSession[]; nextCursor: string | null }>;
     /** In-process daemon inventory for scheduling. Remote command authorization still uses Relay metadata. */
     localSessions?(): TransportSession[];
     /** True only when the local process owner can prove the session has stopped. */
@@ -35,8 +35,8 @@ export interface Transport {
     /** Owner account's Dot dispatch visibility policy. Absent = offer everything. */
     dispatchModels?(requireFresh?: boolean): Promise<DotDispatchModelsPolicy | undefined>;
     rpc(machine: DecryptedMachine, input: Record<string, unknown>, grant?: Pick<Connection, 'options' | 'codebuddyLaunch'>): Promise<Record<string, unknown>>;
-    messages(session: DecryptedSession, cursor: number, limit: number): Promise<MessagePage>;
-    messagesBefore?(session: DecryptedSession, before: number, limit: number): Promise<MessagePage>;
+    messages(session: DecryptedSession, cursor: number, limit: number, signal?: AbortSignal): Promise<MessagePage>;
+    messagesBefore?(session: DecryptedSession, before: number, limit: number, signal?: AbortSignal): Promise<MessagePage>;
     /** Session-key RPC. A timeout is an uncertain delivery and cannot trigger a queued send. */
     steer?(session: DecryptedSession, input: Record<string, unknown>, beforeSend: () => Promise<void>): Promise<Record<string, unknown>>;
     send(session: DecryptedSession, requestID: string, text: string): Promise<{ id: string; seq: number }>;
@@ -56,8 +56,8 @@ export function relayTransport(serverUrl: string, creds: Credentials): Transport
             const { data } = await http.get<RawMachine[]>('/v1/machines');
             return data.map(m => decryptMachine(m, creds));
         },
-        async sessions(cursor, limit = 100) {
-            const { data } = await http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit } });
+        async sessions(cursor, limit = 100, signal) {
+            const { data } = await http.get<{ sessions: RawSession[]; nextCursor: string | null }>('/v2/sessions', { params: { cursor, limit }, signal });
             return { sessions: data.sessions.map(s => decryptSession(s, creds)), nextCursor: data.nextCursor };
         },
         async rpc(machine, input) {
@@ -92,15 +92,15 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
     const http = axios.create({ baseURL: serverUrl, timeout: 15000, maxRedirects: 0, headers: {
         Authorization: `Bearer ${token}`, 'X-Happy-Client': 'automation-worker/1',
     } });
-    async function read(session: DecryptedSession, cursor: { after_seq: number } | { before_seq: number }, limit: number) {
-        const { data } = await http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { ...cursor, limit } });
+    async function read(session: DecryptedSession, cursor: { after_seq: number } | { before_seq: number }, limit: number, signal?: AbortSignal) {
+        const { data } = await http.get<{ messages: RawMessage[]; hasMore: boolean }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, { params: { ...cursor, limit }, signal });
         return { hasMore: data.hasMore, messages: data.messages.map(m => ({
             id: m.id, seq: m.seq, localId: m.localId ?? null, content: decryptField(m.content.c, session.encryption),
         })) };
     }
     return {
-        messages: (session, cursor, limit) => read(session, { after_seq: cursor }, limit),
-        messagesBefore: (session, before, limit) => read(session, { before_seq: before }, limit),
+        messages: (session, cursor, limit, signal) => read(session, { after_seq: cursor }, limit, signal),
+        messagesBefore: (session, before, limit, signal) => read(session, { before_seq: before }, limit, signal),
         steer: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':dot-steer', input, beforeSend),
         async send(session, requestID, text) {
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {
