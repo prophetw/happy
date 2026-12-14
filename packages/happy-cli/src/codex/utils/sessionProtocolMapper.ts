@@ -25,6 +25,8 @@ export type CodexTurnState = {
     subagentTitles?: Map<string, string>;
     collabReceiverThreadIdsByCall?: Map<string, string[]>;
     collabToolByCall?: Map<string, string>;
+    callTurnIds?: Map<string, string>;
+    completedTurnIds?: Set<string>;
 };
 
 type CodexMapperResult = {
@@ -35,6 +37,8 @@ type CodexMapperResult = {
     subagentTitles: Map<string, string>;
     collabReceiverThreadIdsByCall: Map<string, string[]>;
     collabToolByCall: Map<string, string>;
+    callTurnIds: Map<string, string>;
+    completedTurnIds: Set<string>;
     envelopes: SessionEnvelope[];
 };
 
@@ -73,6 +77,34 @@ function getCollabReceiverThreadIdsByCall(state: CodexTurnState): Map<string, st
 
 function getCollabToolByCall(state: CodexTurnState): Map<string, string> {
     return state.collabToolByCall ?? new Map<string, string>();
+}
+
+function getCallTurnIds(state: CodexTurnState): Map<string, string> {
+    return state.callTurnIds ?? new Map<string, string>();
+}
+
+function getCompletedTurnIds(state: CodexTurnState): Set<string> {
+    return state.completedTurnIds ?? new Set<string>();
+}
+
+function recordCallTurn(callTurnIds: Map<string, string>, call: string, turnId: string | null | undefined): void {
+    if (!call || !turnId) return;
+    callTurnIds.delete(call);
+    callTurnIds.set(call, turnId);
+    if (callTurnIds.size > 500) {
+        const oldest = callTurnIds.keys().next().value;
+        if (oldest !== undefined) callTurnIds.delete(oldest);
+    }
+}
+
+function recordCompletedTurn(completedTurnIds: Set<string>, turnId: string | null | undefined): void {
+    if (!turnId) return;
+    completedTurnIds.delete(turnId);
+    completedTurnIds.add(turnId);
+    if (completedTurnIds.size > 128) {
+        const oldest = completedTurnIds.values().next().value;
+        if (oldest !== undefined) completedTurnIds.delete(oldest);
+    }
 }
 
 function deterministicSessionSubagentId(providerSubagent: string): string {
@@ -1038,10 +1070,11 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
     const text = subagent ? undefined : state.textStream?.map(message);
     if (text !== null && text !== undefined) {
         result.envelopes = text;
-        if (text.length && !state.currentTurnId && typeof message.turn_id === 'string') {
-            result.currentTurnId = message.turn_id;
+        const messageTurnId = typeof message.turn_id === 'string' ? message.turn_id : undefined;
+        if (text.length && !state.currentTurnId && messageTurnId && !result.completedTurnIds.has(messageTurnId)) {
+            result.currentTurnId = messageTurnId;
             result.envelopes.unshift(createEnvelope('agent', { t: 'turn-start' }, {
-                turn: message.turn_id, id: `${message.thread_id}:${message.turn_id}:start`,
+                turn: messageTurnId, id: `${message.thread_id}:${messageTurnId}:start`,
             }));
         }
     }
@@ -1071,16 +1104,41 @@ export function mapCodexMcpMessageToSessionEnvelopes(message: Record<string, unk
             }
         }
     }
-    ensureCodexEnvelopeTurn(result, subagent ? pickString(message.turn_id ?? message.turnId) : undefined);
+    const explicitTurn = pickString(message.turn_id ?? message.turnId);
+    const isCompletedMainTurn = !subagent && Boolean(explicitTurn && result.completedTurnIds.has(explicitTurn));
+    ensureCodexEnvelopeTurn(result, subagent ? explicitTurn : undefined, isCompletedMainTurn ? explicitTurn : undefined);
+    // Record call -> turn bindings for any newly opened main-thread tool-call-start (including synthesized turns).
+    for (const envelope of result.envelopes) {
+        if (!envelope.subagent && envelope.ev.t === 'tool-call-start' && envelope.turn) {
+            recordCallTurn(result.callTurnIds, envelope.ev.call, envelope.turn);
+        }
+    }
     return result;
 }
 
-function ensureCodexEnvelopeTurn(result: Pick<CodexMapperResult, 'currentTurnId' | 'envelopes'>, childTurn?: string): void {
+function ensureCodexEnvelopeTurn(
+    result: Pick<CodexMapperResult, 'currentTurnId' | 'envelopes'>,
+    childTurn?: string,
+    completedTurn?: string,
+): void {
+    // Late events from an already-completed main turn keep their original turn ID
+    // without reopening currentTurnId or synthesizing a new turn-start.
+    if (completedTurn) {
+        result.envelopes = result.envelopes.map((envelope) => envelope.role === 'agent'
+            && !envelope.subagent
+            && !envelope.turn
+            && !(envelope.ev.t === 'service' && !envelope.ev.text.trim() && envelope.usage)
+            ? { ...envelope, turn: completedTurn }
+            : envelope);
+        return;
+    }
     // Automatic main-thread continuations can emit content before task_started.
     // Child content keeps its sidechain turn when the main thread is idle.
+    // Late/orphan main-thread tool-call-end events must never synthesize a new unclosed turn.
     const requiresTurn = (envelope: SessionEnvelope) => envelope.role === 'agent'
         && !envelope.turn
-        && !(envelope.ev.t === 'service' && !envelope.ev.text.trim() && envelope.usage);
+        && !(envelope.ev.t === 'service' && !envelope.ev.text.trim() && envelope.usage)
+        && !(!envelope.subagent && envelope.ev.t === 'tool-call-end');
     if (!result.envelopes.some(requiresTurn)) return;
 
     if (!result.currentTurnId && result.envelopes.some(envelope => !envelope.subagent && requiresTurn(envelope))) {
@@ -1100,6 +1158,18 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
     const subagentTitles = getSubagentTitles(state);
     const collabReceiverThreadIdsByCall = getCollabReceiverThreadIdsByCall(state);
     const collabToolByCall = getCollabToolByCall(state);
+    const callTurnIds = getCallTurnIds(state);
+    const completedTurnIds = getCompletedTurnIds(state);
+    const baseState = {
+        startedSubagents,
+        activeSubagents,
+        providerSubagentToSessionSubagent,
+        subagentTitles,
+        collabReceiverThreadIdsByCall,
+        collabToolByCall,
+        callTurnIds,
+        completedTurnIds,
+    };
 
     if (type === 'task_started') {
         const turnId = typeof message.turn_id === 'string' ? message.turn_id : createId();
@@ -1111,12 +1181,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         collabToolByCall.clear();
         return {
             currentTurnId: turnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes: [turnStart],
         };
     }
@@ -1125,29 +1190,20 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         if (!state.currentTurnId) {
             return {
                 currentTurnId: null,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                subagentTitles,
-                collabReceiverThreadIdsByCall,
-                collabToolByCall,
+                ...baseState,
                 envelopes: [],
             };
         }
 
         state.textStream?.clear();
+        recordCompletedTurn(completedTurnIds, state.currentTurnId);
         const nativeId = typeof message.thread_id === 'string' ? `${message.thread_id}:${state.currentTurnId}:end` : undefined;
         const lifecycleOpts = { turn: state.currentTurnId } satisfies CreateEnvelopeOptions;
         collabReceiverThreadIdsByCall.clear();
         collabToolByCall.clear();
         return {
             currentTurnId: null,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes: [
                 ...emitSubagentStops(lifecycleOpts, startedSubagents, activeSubagents),
                 createEnvelope('agent', {
@@ -1162,12 +1218,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         const usage = pickTokenUsage(message);
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes: usage
                 // Deliberately NO turn id: app versions without the
                 // usage-only-service filter render any agent service envelope
@@ -1179,6 +1230,15 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
                 : [],
         };
     }
+
+    const explicitTurnId = pickString(message.turn_id ?? message.turnId);
+    const resolveMainToolEndTurn = (call: string): string | null => {
+        const recorded = call ? callTurnIds.get(call) : undefined;
+        if (call) callTurnIds.delete(call);
+        if (recorded) return recorded;
+        if (explicitTurnId) return explicitTurnId;
+        return state.currentTurnId;
+    };
 
     if (type === 'collab_agent_begin' || type === 'collab_agent_end') {
         const call = pickCallId(message);
@@ -1193,10 +1253,13 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
             subagentTitles,
         );
         const sender = resolveSessionSubagent(message, providerSubagentToSessionSubagent);
-        const turnOpts = buildEnvelopeOptions(state.currentTurnId, sender);
+        const turnIdForEvent = type === 'collab_agent_end' && !sender ? resolveMainToolEndTurn(call)
+            : (!sender && explicitTurnId && completedTurnIds.has(explicitTurnId)) ? explicitTurnId : state.currentTurnId;
+        const turnOpts = buildEnvelopeOptions(turnIdForEvent, sender);
         const envelopes: SessionEnvelope[] = [];
 
         if (type === 'collab_agent_begin') {
+            if (!sender && turnIdForEvent) recordCallTurn(callTurnIds, call, turnIdForEvent);
             envelopes.push(createEnvelope('agent', {
                 t: 'tool-call-start',
                 call,
@@ -1230,12 +1293,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
 
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
@@ -1245,12 +1303,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         if (!providerSubagent) {
             return {
                 currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                subagentTitles,
-                collabReceiverThreadIdsByCall,
-                collabToolByCall,
+                ...baseState,
                 envelopes: [],
             };
         }
@@ -1277,29 +1330,22 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
 
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
 
     const subagent = resolveSessionSubagent(message, providerSubagentToSessionSubagent);
-    const opts = buildEnvelopeOptions(state.currentTurnId, subagent);
+    const effectiveMainTurn = !subagent && explicitTurnId && completedTurnIds.has(explicitTurnId)
+        ? explicitTurnId
+        : state.currentTurnId;
+    const opts = buildEnvelopeOptions(effectiveMainTurn, subagent);
 
     if (type === 'agent_message') {
         if (typeof message.message !== 'string') {
             return {
                 currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                subagentTitles,
-                collabReceiverThreadIdsByCall,
-                collabToolByCall,
+                ...baseState,
                 envelopes: [],
             };
         }
@@ -1308,12 +1354,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         if (!visibleText) {
             return {
                 currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                subagentTitles,
-                collabReceiverThreadIdsByCall,
-                collabToolByCall,
+                ...baseState,
                 envelopes: [],
             };
         }
@@ -1323,12 +1364,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         envelopes.push(createEnvelope('agent', { t: 'text', text: visibleText }, opts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
@@ -1341,12 +1377,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         if (!text) {
             return {
                 currentTurnId: state.currentTurnId,
-                startedSubagents,
-                activeSubagents,
-                providerSubagentToSessionSubagent,
-                subagentTitles,
-                collabReceiverThreadIdsByCall,
-                collabToolByCall,
+                ...baseState,
                 envelopes: [],
             };
         }
@@ -1356,12 +1387,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         envelopes.push(createEnvelope('agent', { t: 'text', text, thinking: true }, opts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
@@ -1374,6 +1400,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         const server = typeof message.server === 'string' ? message.server : '';
         const tool = typeof message.tool === 'string' ? message.tool : '';
         const title = `${server}.${tool}`;
+        if (!subagent && effectiveMainTurn) recordCallTurn(callTurnIds, call, effectiveMainTurn);
 
         const envelopes: SessionEnvelope[] = [];
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, subagentTitles, envelopes);
@@ -1391,33 +1418,24 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         }, opts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
 
     if (type === 'mcp_tool_call_end') {
         const call = pickCallId(message);
+        const endOpts = !subagent ? buildEnvelopeOptions(resolveMainToolEndTurn(call)) : opts;
         const envelopes: SessionEnvelope[] = [];
-        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, subagentTitles, envelopes);
+        maybeEmitSubagentStart(subagent, endOpts, startedSubagents, activeSubagents, subagentTitles, envelopes);
         envelopes.push(createEnvelope('agent', {
             t: 'tool-call-end',
             call,
             ...mcpToolCallOutcome(message.result, message.error, message.status),
-        }, opts));
+        }, endOpts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
@@ -1425,6 +1443,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
     if (type === 'exec_command_begin') {
         const call = pickCallId(message);
         const { call_id: _callIdSnake, callId: _callIdCamel, type: _type, ...args } = message;
+        if (!subagent && effectiveMainTurn) recordCallTurn(callTurnIds, call, effectiveMainTurn);
 
         const command = summarizeCommand((args as Record<string, unknown>).command);
         const description = typeof (args as Record<string, unknown>).description === 'string'
@@ -1445,29 +1464,20 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         );
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
 
     if (type === 'exec_command_end') {
         const call = pickCallId(message);
+        const endOpts = !subagent ? buildEnvelopeOptions(resolveMainToolEndTurn(call)) : opts;
         const envelopes: SessionEnvelope[] = [];
-        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, subagentTitles, envelopes);
-        envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call, ...commandOutcome(message) }, opts));
+        maybeEmitSubagentStart(subagent, endOpts, startedSubagents, activeSubagents, subagentTitles, envelopes);
+        envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call, ...commandOutcome(message) }, endOpts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
@@ -1476,6 +1486,7 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         const call = pickCallId(message);
         const autoApproved = (message as { auto_approved?: unknown }).auto_approved;
         const changes = (message as { changes?: unknown }).changes;
+        if (!subagent && effectiveMainTurn) recordCallTurn(callTurnIds, call, effectiveMainTurn);
 
         const envelopes: SessionEnvelope[] = [];
         maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, subagentTitles, envelopes);
@@ -1494,41 +1505,27 @@ function mapCodexMcpMessageToSessionEnvelopesInner(message: Record<string, unkno
         );
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
 
     if (type === 'patch_apply_end') {
         const call = pickCallId(message);
+        const endOpts = !subagent ? buildEnvelopeOptions(resolveMainToolEndTurn(call)) : opts;
         const envelopes: SessionEnvelope[] = [];
-        maybeEmitSubagentStart(subagent, opts, startedSubagents, activeSubagents, subagentTitles, envelopes);
-        envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call }, opts));
+        maybeEmitSubagentStart(subagent, endOpts, startedSubagents, activeSubagents, subagentTitles, envelopes);
+        envelopes.push(createEnvelope('agent', { t: 'tool-call-end', call }, endOpts));
         return {
             currentTurnId: state.currentTurnId,
-            startedSubagents,
-            activeSubagents,
-            providerSubagentToSessionSubagent,
-            subagentTitles,
-            collabReceiverThreadIdsByCall,
-            collabToolByCall,
+            ...baseState,
             envelopes,
         };
     }
 
     return {
         currentTurnId: state.currentTurnId,
-        startedSubagents,
-        activeSubagents,
-        providerSubagentToSessionSubagent,
-        subagentTitles,
-        collabReceiverThreadIdsByCall,
-        collabToolByCall,
+        ...baseState,
         envelopes: [],
     };
 }
@@ -1537,17 +1534,24 @@ export function mapCodexProcessorMessageToSessionEnvelopes(
     message: ReasoningOutput | DiffToolCall | DiffToolResult,
     state: CodexTurnState,
 ): Pick<CodexMapperResult, 'currentTurnId' | 'envelopes'> {
+    const callTurnIds = getCallTurnIds(state);
     const result = {
         currentTurnId: state.currentTurnId,
-        envelopes: mapCodexProcessorMessageToSessionEnvelopesInner(message, state),
+        envelopes: mapCodexProcessorMessageToSessionEnvelopesInner(message, state, callTurnIds),
     };
     ensureCodexEnvelopeTurn(result);
+    for (const envelope of result.envelopes) {
+        if (!envelope.subagent && envelope.ev.t === 'tool-call-start' && envelope.turn) {
+            recordCallTurn(callTurnIds, envelope.ev.call, envelope.turn);
+        }
+    }
     return result;
 }
 
 function mapCodexProcessorMessageToSessionEnvelopesInner(
     message: ReasoningOutput | DiffToolCall | DiffToolResult,
     state: CodexTurnState,
+    callTurnIds: Map<string, string>,
 ): SessionEnvelope[] {
     const toolLikeMessage = message as LegacyToolLikeMessage;
     const opts = buildEnvelopeOptions(state.currentTurnId);
@@ -1561,6 +1565,7 @@ function mapCodexProcessorMessageToSessionEnvelopesInner(
     }
 
     if (message.type === 'tool-call') {
+        if (state.currentTurnId) recordCallTurn(callTurnIds, toolLikeMessage.callId, state.currentTurnId);
         const title = typeof (toolLikeMessage.input as { title?: unknown } | undefined)?.title === 'string'
             ? (toolLikeMessage.input as { title: string }).title
             : `${toolLikeMessage.name || 'Tool'} call`;
@@ -1578,6 +1583,9 @@ function mapCodexProcessorMessageToSessionEnvelopesInner(
     }
 
     if (message.type === 'tool-call-result') {
+        const recorded = toolLikeMessage.callId ? callTurnIds.get(toolLikeMessage.callId) : undefined;
+        if (toolLikeMessage.callId) callTurnIds.delete(toolLikeMessage.callId);
+        const endOpts = buildEnvelopeOptions(recorded ?? state.currentTurnId);
         const envelopes: SessionEnvelope[] = [];
         const content = toolLikeMessage.output?.content;
         if (typeof content === 'string' && content.trim().length > 0) {
@@ -1585,12 +1593,12 @@ function mapCodexProcessorMessageToSessionEnvelopesInner(
                 t: 'text',
                 text: content,
                 thinking: true,
-            }, opts));
+            }, endOpts));
         }
         envelopes.push(createEnvelope('agent', {
             t: 'tool-call-end',
             call: toolLikeMessage.callId,
-        }, opts));
+        }, endOpts));
         return envelopes;
     }
 

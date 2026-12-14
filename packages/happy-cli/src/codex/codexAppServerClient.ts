@@ -262,6 +262,7 @@ export class CodexAppServerClient {
     private completedTurnIds = new Set<string>();
     private rawFileChangesByItemId = new Map<string, LegacyPatchChanges>();
     private rawSubagentActivitySignaturesByItemId = new Map<string, Set<string>>();
+    private rawItemTurnIdByKey = new Map<string, string>();
     // Approval callIds currently awaiting an answer. One codex item can raise
     // several approval callbacks (approvalId exists to disambiguate them);
     // the bare scoped key is kept for the first so the app's permission ↔
@@ -338,13 +339,34 @@ export class CodexAppServerClient {
         return !threadId || !this._threadId || threadId === this._threadId;
     }
 
+    private rememberItemTurn(key: string, turnId: string | null): void {
+        if (!key || !turnId) return;
+        this.rawItemTurnIdByKey.delete(key);
+        this.rawItemTurnIdByKey.set(key, turnId);
+        if (this.rawItemTurnIdByKey.size > 500) {
+            const oldest = this.rawItemTurnIdByKey.keys().next().value;
+            if (oldest !== undefined) this.rawItemTurnIdByKey.delete(oldest);
+        }
+    }
+
+    private consumeItemTurn(key: string, explicitTurnId: string | null): string | null {
+        const recorded = key ? this.rawItemTurnIdByKey.get(key) ?? null : null;
+        if (key) this.rawItemTurnIdByKey.delete(key);
+        return explicitTurnId ?? recorded;
+    }
+
     private emitThreadEvent(params: any, event: EventMsg): void {
         const threadId = this.notificationThreadId(params);
-        this.eventHandler?.(threadId && this._threadId && threadId !== this._threadId ? {
-            ...event,
-            agent_thread_id: stringOrNull(event.agent_thread_id) ?? stringOrNull(event.agentThreadId) ?? threadId,
-            turn_id: stringOrNull(event.turn_id) ?? stringOrNull(event.turnId) ?? this.extractTurnId(params),
-        } : event);
+        const turnId = stringOrNull(event.turn_id) ?? stringOrNull(event.turnId) ?? this.extractTurnId(params);
+        if (threadId && this._threadId && threadId !== this._threadId) {
+            this.eventHandler?.({
+                ...event,
+                agent_thread_id: stringOrNull(event.agent_thread_id) ?? stringOrNull(event.agentThreadId) ?? threadId,
+                turn_id: turnId,
+            });
+            return;
+        }
+        this.eventHandler?.(turnId ? { ...event, turn_id: turnId } : event);
     }
 
     private isCurrentTurn(turnId: string | null): boolean {
@@ -526,10 +548,13 @@ export class CodexAppServerClient {
             // Scoped the same way as the approval request for this item, so
             // the app can attach the permission card to the tool call.
             const callId = itemId ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId) : '';
+            const turnId = this.extractTurnId(params) ?? (this.isSessionThreadNotification(params) ? this._turnId : null);
+            this.rememberItemTurn(callId, turnId);
             emitItemEvent({
                 type: 'exec_command_begin',
                 call_id: callId,
                 callId,
+                ...(turnId ? { turn_id: turnId } : {}),
                 command: item.command,
                 cwd: item.cwd,
                 description: item.command,
@@ -540,10 +565,12 @@ export class CodexAppServerClient {
         if (method === 'item/completed' && item.type === 'commandExecution') {
             const itemId = typeof item.id === 'string' ? item.id : '';
             const callId = itemId ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId) : '';
+            const turnId = this.consumeItemTurn(callId, this.extractTurnId(params));
             emitItemEvent({
                 type: 'exec_command_end',
                 call_id: callId,
                 callId,
+                ...(turnId ? { turn_id: turnId } : {}),
                 output: item.aggregatedOutput ?? '',
                 exit_code: item.exitCode ?? null,
                 duration_ms: item.durationMs ?? null,
@@ -565,20 +592,25 @@ export class CodexAppServerClient {
             }
 
             if (method === 'item/started') {
+                const turnId = this.extractTurnId(params) ?? (this.isSessionThreadNotification(params) ? this._turnId : null);
+                this.rememberItemTurn(itemKey, turnId);
                 emitItemEvent({
                     type: 'patch_apply_begin',
                     call_id: itemKey,
                     callId: itemKey,
+                    ...(turnId ? { turn_id: turnId } : {}),
                     changes: changes ?? {},
                 });
                 return true;
             }
 
             if (method === 'item/completed') {
+                const turnId = this.consumeItemTurn(itemKey, this.extractTurnId(params));
                 emitItemEvent({
                     type: 'patch_apply_end',
                     call_id: itemKey,
                     callId: itemKey,
+                    ...(turnId ? { turn_id: turnId } : {}),
                     status: item.status,
                 });
 
@@ -609,16 +641,21 @@ export class CodexAppServerClient {
             };
 
             if (method === 'item/started') {
+                const turnId = this.extractTurnId(params) ?? (this.isSessionThreadNotification(params) ? this._turnId : null);
+                this.rememberItemTurn(callId, turnId);
                 emitItemEvent({
                     type: 'collab_agent_begin',
+                    ...(turnId ? { turn_id: turnId } : {}),
                     ...payload,
                 });
                 return true;
             }
 
             if (method === 'item/completed') {
+                const turnId = this.consumeItemTurn(callId, this.extractTurnId(params));
                 emitItemEvent({
                     type: 'collab_agent_end',
+                    ...(turnId ? { turn_id: turnId } : {}),
                     ...payload,
                 });
                 return true;
@@ -685,12 +722,17 @@ export class CodexAppServerClient {
             const callId = itemId
                 ? formatScopedItemKey(stringOrNull(params?.threadId) ?? this._threadId, itemId)
                 : '';
+            const turnId = method === 'item/started'
+                ? (this.extractTurnId(params) ?? (this.isSessionThreadNotification(params) ? this._turnId : null))
+                : this.consumeItemTurn(callId, this.extractTurnId(params));
+            if (method === 'item/started') this.rememberItemTurn(callId, turnId);
             // Legacy MCP event names keep the structured result intact for the
             // session mapper, and token speed recognizes their begin/end pair.
             emitItemEvent({
                 type: method === 'item/started' ? 'mcp_tool_call_begin' : 'mcp_tool_call_end',
                 call_id: callId,
                 callId,
+                ...(turnId ? { turn_id: turnId } : {}),
                 server: item.server,
                 tool: item.tool,
                 arguments: item.arguments,
@@ -1395,7 +1437,9 @@ export class CodexAppServerClient {
         const result = await this.request('turn/start', params) as { turn?: { id?: string | null } };
         const turnId = result?.turn?.id;
         if (typeof turnId === 'string' && turnId.length > 0) {
-            this._turnId = turnId;
+            if (!this.completedTurnIds.has(turnId)) {
+                this._turnId = turnId;
+            }
             if (this.pendingTurnCompletion) {
                 this.pendingTurnCompletion.turnId = turnId;
             }
@@ -1489,6 +1533,7 @@ export class CodexAppServerClient {
         this.completedTurnIds.clear();
         this.rawFileChangesByItemId.clear();
         this.rawSubagentActivitySignaturesByItemId.clear();
+        this.rawItemTurnIdByKey.clear();
     }
 
     // ─── JSON-RPC transport ─────────────────────────────────────

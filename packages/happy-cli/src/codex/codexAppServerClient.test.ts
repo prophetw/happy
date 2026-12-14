@@ -2671,4 +2671,81 @@ describe('CodexAppServerClient sandbox integration', () => {
 
         await client.disconnect();
     });
+
+    it('preserves original turn_id on late main-thread item/completed after turn/completed usageLimitExceeded', async () => {
+        const events: Array<Record<string, unknown>> = [];
+        let stdoutRef: any;
+        const proc = createMockProcess({
+            pid: 3099,
+            onRequest: (msg, stdout) => {
+                stdoutRef = stdout;
+                if (msg.method === 'thread/start' && msg.id != null) {
+                    setTimeout(() => {
+                        pushJsonLine(stdout, {
+                            id: msg.id,
+                            result: {
+                                thread: { id: 'thread-late-1', path: '/tmp/thread-late-1' },
+                                model: 'gpt-test',
+                                modelProvider: 'openai',
+                                cwd: '/tmp/project',
+                                approvalPolicy: 'never',
+                                sandbox: { type: 'dangerFullAccess' },
+                                reasoningEffort: null,
+                            },
+                        });
+                    }, 0);
+                } else if (msg.method === 'turn/start' && msg.id != null) {
+                    setTimeout(() => {
+                        pushJsonLine(stdout, { id: msg.id, result: { turn: { id: 'turn-quota-orig' } } });
+                        pushJsonLine(stdout, { method: 'turn/started', params: { threadId: 'thread-late-1', turn: { id: 'turn-quota-orig' } } });
+                        pushJsonLine(stdout, {
+                            method: 'item/started',
+                            params: {
+                                threadId: 'thread-late-1',
+                                turnId: 'turn-quota-orig',
+                                item: { type: 'commandExecution', id: 'cmd-late', command: 'pnpm test', cwd: '/tmp/project' },
+                            },
+                        });
+                        pushJsonLine(stdout, {
+                            method: 'turn/completed',
+                            params: {
+                                threadId: 'thread-late-1',
+                                turn: { id: 'turn-quota-orig', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } },
+                            },
+                        });
+                    }, 0);
+                }
+            },
+        });
+        mockSpawn.mockImplementation(() => proc);
+
+        const { CodexAppServerClient } = await import('./codexAppServerClient');
+        const client = new CodexAppServerClient();
+        client.setEventHandler((event) => { events.push(event as Record<string, unknown>); });
+
+        await client.connect();
+        await client.startThread({ model: 'gpt-test', cwd: '/tmp/project', approvalPolicy: 'never', sandbox: 'danger-full-access' });
+        await client.sendTurnAndWait('run tests');
+
+        expect(client.turnId).toBeNull();
+        // Late main-thread item/completed arrives after turn/completed without turnId in params
+        pushJsonLine(stdoutRef, {
+            method: 'item/completed',
+            params: {
+                threadId: 'thread-late-1',
+                item: { type: 'commandExecution', id: 'cmd-late', command: 'pnpm test', cwd: '/tmp/project', aggregatedOutput: 'late ok', exitCode: 0, status: 'completed' },
+            },
+        });
+
+        await waitFor(() => events.some((event) => event.type === 'exec_command_end' && event.call_id === 'thread-late-1:cmd-late'));
+        const end = events.find((event) => event.type === 'exec_command_end' && event.call_id === 'thread-late-1:cmd-late');
+        expect(end).toMatchObject({
+            type: 'exec_command_end',
+            call_id: 'thread-late-1:cmd-late',
+            turn_id: 'turn-quota-orig',
+            output: 'late ok',
+        });
+        expect(client.turnId).toBeNull();
+        await client.disconnect();
+    });
 });

@@ -63,6 +63,9 @@ const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: i
     options: z.record(z.string(),z.json()).optional(), resolvedOptions: z.json().optional(), temporaryDirectory: absoluteSystemPath, port: z.number().int().min(20000).max(60000),
     candidateTree: objectID.optional(), testCleanup: z.enum(['removed', 'retained']).optional() }).strict();
 const cancellationSchema = z.object({ requestID: identifier, grantID: identifier, sessionID: identifier, sendRequestID: identifier.optional(), fingerprint: digest, taskIDs: z.array(digest).max(1000) }).strict();
+const queuedSupplementSchema = z.object({ requestID: identifier, text: z.string().min(1).max(100000), createdAt: z.number().nonnegative() }).strict();
+const queuedSupplementsSchema = z.array(queuedSupplementSchema).max(32);
+export type QueuedSupplement = z.infer<typeof queuedSupplementSchema>;
 const legacyStateSchema = z.object({ version: z.literal(1), maxConcurrency: z.number().int().min(1).max(4), nextOrder: z.number().int().nonnegative(),
     schedulers: z.record(z.string(),z.object({lastSeen:z.number().nonnegative()}).strict()), workspaces: z.array(workspaceSchema).max(40001), tasks: z.array(taskSchema).max(1000), cancellations: z.array(cancellationSchema).max(5000) }).strict();
 const activeTaskLimit = 1000;
@@ -99,6 +102,10 @@ const taskFingerprint = (t: Pick<QueueTask,'requestID'|'grantID'|'workerID'|'ses
 const sendFence = (taskID: string, attempt: SendAttempt, claim: string | null) =>
     claim === null ? null : hash(canonicalBody([taskID, claim, attempt.sessionID, attempt.digest]));
 export const terminalTask = (t: QueueTask) => ['completed', 'failed', 'cancelled'].includes(t.state);
+function composeDispatchText(baseText: string, supplements: readonly QueuedSupplement[]): string {
+    if (!supplements.length) return baseText;
+    return `${baseText}\n\n【补充要求】\n${supplements.map(item => item.text).join('\n\n')}`;
+}
 const queueDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function openQueuePayload(stored: unknown, key: Buffer) {
@@ -664,6 +671,68 @@ export class TaskQueue {
             s.tasks.push(task); return task;
         });
     }
+    private readQueuedSupplements(taskID: string): QueuedSupplement[] {
+        const raw = this.store.get<unknown>('queued-supplements:' + taskID);
+        if (raw === null) return [];
+        const parsed = queuedSupplementsSchema.safeParse(raw);
+        return parsed.success ? parsed.data : [];
+    }
+    private appendQueuedSupplementInTx(target: QueueTask, supplement: QueuedSupplement): void {
+        const existing = this.readQueuedSupplements(target.id);
+        const prior = existing.find(item => item.requestID === supplement.requestID);
+        if (prior) {
+            if (prior.text !== supplement.text) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            return;
+        }
+        const next = [...existing, supplement];
+        if (next.length > 32) throw new ApiError('QUEUE_CAPACITY_EXCEEDED', 503);
+        const composed = composeDispatchText(target.text, next);
+        if (composed.length > 100000) throw new ApiError('INVALID_REQUEST');
+        this.store.set('queued-supplements:' + target.id, next);
+    }
+    /** Atomically attach a supplement to an undispatched queued task without creating a duplicate QueueTask or mutating taskFingerprint. */
+    attachQueuedSupplement(
+        grantID: string,
+        targetRequestID: string,
+        supplement: QueuedSupplement,
+        expectedSessionID: string,
+        expectedAuthorization: string,
+    ): QueueTask | null {
+        const targetId = hash(`${grantID}\n${targetRequestID}`);
+        return this.transaction(s => {
+            const target = s.tasks.find(t => t.id === targetId);
+            if (!target || target.legacy || target.dispatched
+                || !['queued', 'waiting-resource'].includes(target.state)
+                || target.sessionID !== expectedSessionID || target.authorization !== expectedAuthorization) {
+                return null;
+            }
+            this.appendQueuedSupplementInTx(target, supplement);
+            return target;
+        });
+    }
+    /** Fold an already-enqueued overlapping steer_turn_unavailable supplement task into its undispatched target task before dispatch. */
+    consolidateQueuedSupplement(targetId: string, overlapId: string): { target: QueueTask; overlap: QueueTask } | null {
+        return this.transaction(s => {
+            const target = s.tasks.find(t => t.id === targetId);
+            const overlap = s.tasks.find(t => t.id === overlapId);
+            if (!target || !overlap || target.id === overlap.id || target.legacy || overlap.legacy
+                || target.grantID !== overlap.grantID || target.sessionID !== overlap.sessionID
+                || target.authorization !== overlap.authorization
+                || target.dispatched || !['queued', 'waiting-resource', 'preparing'].includes(target.state)
+                || overlap.dispatched || !['queued', 'waiting-resource'].includes(overlap.state)) {
+                return null;
+            }
+            this.appendQueuedSupplementInTx(target, { requestID: overlap.requestID, text: overlap.text, createdAt: overlap.createdAt });
+            overlap.state = 'cancelled';
+            overlap.reason = 'merged_into_target_send';
+            overlap.finishedAt = Date.now();
+            return { target, overlap };
+        });
+    }
+    dispatchText(task: Pick<QueueTask, 'id' | 'text'>): string {
+        const supplements = this.transaction(() => this.readQueuedSupplements(task.id), true);
+        return composeDispatchText(task.text, supplements);
+    }
     adoptLegacy(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
         return this.transaction((s, cold) => {
             const id = hash(`${input.grantID}\n${input.requestID}`), previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
@@ -971,6 +1040,10 @@ export class TaskQueue {
         else if (t.reason === 'authorization_revoked' && t.state === 'failed' && !t.dispatched) recovery = '项目连接授权已撤销或失效，本次未送达。';
         else if (t.state === 'canceling') recovery = cancelRecovery(t.reason);
         else if (t.reason === 'turn_interrupted_awaiting_user') recovery = '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
+        else if (t.reason === 'usage_limit_exceeded') recovery = '模型额度耗尽导致当前轮次失败，原会话与上下文已保留；补充额度后可继续或直接手动续跑。';
+        else if (t.reason === 'manual_turn_completed_review_required') recovery = '入队后会话已完成人工继续轮次，为防重复执行或部署已暂停自动派发；请核对人工轮结果后取消排队或重新安排。';
+        else if (t.reason === 'manual_turn_interrupted_review_required') recovery = '入队后会话中的人工继续轮次失败或中断，为防现场冲突已暂停自动派发；请核对后取消排队或重新安排。';
+        else if (t.reason === 'merged_into_target_send') recovery = '补充要求已合并至原排队交办，不重复派发。';
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';
         else if (t.reason?.startsWith('execution_unavailable:')) recovery = t.reason.endsWith(':UNSUPPORTED_VERSION')

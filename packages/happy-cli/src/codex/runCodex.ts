@@ -563,6 +563,8 @@ export async function runCodex(opts: {
     let codexSubagentTitles = new Map<string, string>();
     let codexCollabReceiverThreadIdsByCall = new Map<string, string[]>();
     let codexCollabToolByCall = new Map<string, string>();
+    let codexCallTurnIds = new Map<string, string>();
+    let codexCompletedTurnIds = new Set<string>();
     let activeTurnPermissionMode: PermissionMode | undefined = undefined;
     let wakeReady = wakeAfterSeq === undefined;
     let sleepHandoff = false;
@@ -820,14 +822,22 @@ export async function runCodex(opts: {
     // call in claudeRemoteLauncher for the full rationale.
     permissionHandler.reset('Previous CLI process exited before responding');
     reasoningProcessor = new ReasoningProcessor((message) => {
-        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
+        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, {
+            currentTurnId,
+            callTurnIds: codexCallTurnIds,
+            completedTurnIds: codexCompletedTurnIds,
+        });
         currentTurnId = mapped.currentTurnId;
         for (const envelope of mapped.envelopes) {
             session.sendSessionProtocolMessage(envelope);
         }
     });
     const diffProcessor = new DiffProcessor((message) => {
-        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, { currentTurnId });
+        const mapped = mapCodexProcessorMessageToSessionEnvelopes(message, {
+            currentTurnId,
+            callTurnIds: codexCallTurnIds,
+            completedTurnIds: codexCompletedTurnIds,
+        });
         currentTurnId = mapped.currentTurnId;
         for (const envelope of mapped.envelopes) {
             session.sendSessionProtocolMessage(envelope);
@@ -1090,6 +1100,8 @@ export async function runCodex(opts: {
                 subagentTitles: codexSubagentTitles,
                 collabReceiverThreadIdsByCall: codexCollabReceiverThreadIdsByCall,
                 collabToolByCall: codexCollabToolByCall,
+                callTurnIds: codexCallTurnIds,
+                completedTurnIds: codexCompletedTurnIds,
             });
             currentTurnId = mapped.currentTurnId;
             codexStartedSubagents = mapped.startedSubagents;
@@ -1098,6 +1110,8 @@ export async function runCodex(opts: {
             codexSubagentTitles = mapped.subagentTitles;
             codexCollabReceiverThreadIdsByCall = mapped.collabReceiverThreadIdsByCall;
             codexCollabToolByCall = mapped.collabToolByCall;
+            codexCallTurnIds = mapped.callTurnIds;
+            codexCompletedTurnIds = mapped.completedTurnIds;
             for (const envelope of mapped.envelopes) {
                 session.sendSessionProtocolMessage(envelope);
             }
@@ -1606,6 +1620,8 @@ export async function runCodex(opts: {
                 codexSubagentTitles = new Map<string, string>();
                 codexCollabReceiverThreadIdsByCall = new Map<string, string[]>();
                 codexCollabToolByCall = new Map<string, string>();
+                codexCallTurnIds = new Map<string, string>();
+                codexCompletedTurnIds = new Set<string>();
                 permissionHandler.reset();
                 reasoningProcessor.abort();
                 diffProcessor.reset();
