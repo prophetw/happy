@@ -8,6 +8,7 @@ import {
     deriveWin32BootID,
     formatWin32Cgroup,
     isWin32ProcessTreeExitedFromSnapshot,
+    parseWin32SnapshotJson,
     readHostProcess,
     setWin32ProcessProviderForTests,
     win32OwnerUidFromSid,
@@ -235,5 +236,43 @@ describe('win32Process native Windows identity & tree safety', () => {
         const busy = await scanWorkspaceProcesses('C:\\Work\\proj', { pids: [], groups: [], sessions: ['s1'] });
         expect(busy.confirmed).toBe(true);
         expect(busy.blockers).toContain('process_entrypoint_reference');
+    });
+
+    it('parseWin32SnapshotJson strips only the self-probe PowerShell helper and its childless conhost', () => {
+        const callerPid = 33500;
+        const payload = JSON.stringify({
+            sid: OWNER_SID,
+            bootMs: BOOT_MS_1,
+            probePid: 33104,
+            procs: [
+                {
+                    pid: callerPid, ppid: 33768, ct: '179722763217888', sid: OWNER_SID, sess: 1,
+                    exe: 'C:\\Happy\\runtime-win\\node.exe', cmd: 'node.exe index.mjs codex',
+                },
+                {
+                    pid: 33104, ppid: callerPid, ct: '179722763500000', sid: OWNER_SID, sess: 1,
+                    exe: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', cmd: 'powershell.exe -EncodedCommand ...',
+                },
+                {
+                    pid: 33105, ppid: 33104, ct: '179722763500010', sid: OWNER_SID, sess: 1,
+                    exe: 'C:\\Windows\\System32\\conhost.exe', cmd: 'conhost.exe 0x4',
+                },
+                {
+                    pid: 33200, ppid: callerPid, ct: '179722763400000', sid: OWNER_SID, sess: 1,
+                    exe: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', cmd: 'powershell.exe -Command Start-Sleep 60',
+                },
+                {
+                    pid: 32420, ppid: callerPid, ct: '179722763220000', sid: OWNER_SID, sess: 1,
+                    exe: 'C:\\Happy\\runtime-win\\codex\\bin\\codex.exe', cmd: 'codex app-server --listen stdio://',
+                },
+            ],
+        });
+        const snap = parseWin32SnapshotJson(payload, callerPid);
+        expect(snap).not.toBeNull();
+        expect(snap!.processes.has(33104)).toBe(false);
+        expect(snap!.processes.has(33105)).toBe(false);
+        // Unrelated user powershell.exe under callerPid and codex.exe must NEVER be stripped
+        expect(snap!.processes.has(33200)).toBe(true);
+        expect(snap!.processes.has(32420)).toBe(true);
     });
 });

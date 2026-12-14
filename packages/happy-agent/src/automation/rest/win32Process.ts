@@ -137,16 +137,24 @@ function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
         '  }',
         '  $out.Add([PSCustomObject]@{ pid=$pidInt; ppid=[int]$p.ParentProcessId; ct=[string]$ct; sid=$owner; sess=[int]$p.SessionId; exe=$exe; cmd=$cmd })',
         '}',
-        '@{ sid=$mySid; bootMs=$bootMs; procs=$out } | ConvertTo-Json -Compress -Depth 4',
+        '@{ sid=$mySid; bootMs=$bootMs; probePid=[int]$PID; procs=$out } | ConvertTo-Json -Compress -Depth 4',
     ].join('\n');
 }
 
-function parseSnapshotJson(rawStdout: string): Win32ProcessSnapshot | null {
+function isWin32SystemPowerShell(executablePath: string): boolean {
+    if (!executablePath) return false;
+    const norm = normalizeHostPath(executablePath, 'win32');
+    return norm.endsWith('\\system32\\windowspowershell\\v1.0\\powershell.exe')
+        || norm.endsWith('\\syswow64\\windowspowershell\\v1.0\\powershell.exe');
+}
+
+export function parseWin32SnapshotJson(rawStdout: string, callerPid: number = process.pid): Win32ProcessSnapshot | null {
     const trimmed = rawStdout.trim();
     if (!trimmed) return null;
     const parsed = JSON.parse(trimmed) as {
         sid?: unknown;
         bootMs?: unknown;
+        probePid?: unknown;
         procs?: unknown;
     };
     if (typeof parsed.sid !== 'string' || !parsed.sid.startsWith('S-')
@@ -181,6 +189,30 @@ function parseSnapshotJson(rawStdout: string): Win32ProcessSnapshot | null {
             commandLine: typeof row.cmd === 'string' ? row.cmd : '',
         });
     }
+    // Strip the transient PowerShell snapshot probe process itself (and any childless
+    // System32 conhost attached solely to it) so a runner calling snapshot does not
+    // mistake its own exited probe helper for an active task child.
+    const probePid = Number(parsed.probePid);
+    if (Number.isSafeInteger(probePid) && probePid > 0) {
+        const probeProc = processes.get(probePid);
+        if (probeProc
+            && probeProc.parentPid === callerPid
+            && (!probeProc.ownerSid || probeProc.ownerSid === currentOwnerSid)
+            && isWin32SystemPowerShell(probeProc.executablePath)) {
+            processes.delete(probePid);
+            for (const [childPid, child] of processes.entries()) {
+                if (child.parentPid !== probePid || !isWin32BundledConhost(child)) continue;
+                let hasGrandchild = false;
+                for (const other of processes.values()) {
+                    if (other.parentPid === childPid) {
+                        hasGrandchild = true;
+                        break;
+                    }
+                }
+                if (!hasGrandchild) processes.delete(childPid);
+            }
+        }
+    }
     return { bootID, bootTimeMs: parsed.bootMs, currentOwnerSid, processes };
 }
 
@@ -200,7 +232,7 @@ export function queryWin32ProcessSnapshotSync(options?: Win32SnapshotQueryOption
             maxBuffer: 16 * 1024 * 1024,
             windowsHide: true,
         });
-        return parseSnapshotJson(stdout);
+        return parseWin32SnapshotJson(stdout);
     } catch {
         return null;
     }
@@ -221,7 +253,7 @@ export function queryWin32ProcessSnapshotAsync(options?: Win32SnapshotQueryOptio
                 return;
             }
             try {
-                resolvePromise(parseSnapshotJson(stdout));
+                resolvePromise(parseWin32SnapshotJson(stdout));
             } catch {
                 resolvePromise(null);
             }

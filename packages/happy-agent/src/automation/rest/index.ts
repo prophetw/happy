@@ -48,6 +48,7 @@ export {
     isWin32ProcessTreeExitedSync,
     killWin32ProcessTree,
     normalizeHostPath,
+    parseWin32SnapshotJson,
     queryWin32ProcessSnapshotAsync,
     queryWin32ProcessSnapshotSync,
     readWin32ProcessIdentity,
