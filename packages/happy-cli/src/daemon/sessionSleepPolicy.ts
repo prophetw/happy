@@ -6,6 +6,14 @@ import { readAutomationCreateBinding } from './automationCreate';
 
 export const defaultIdleSleepMs = 30 * 60_000;
 export const sleepGenerationPattern = /^[a-f0-9]{32}$/;
+export const transientSleepRetryBackoffMs = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
+export const failureSleepRetryBackoffMs = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
+
+export function nextSleepRetryDelayMs(attempt: number, idleMs: number, transient: boolean): number {
+    const schedule = transient ? transientSleepRetryBackoffMs : failureSleepRetryBackoffMs;
+    const raw = schedule[Math.min(Math.max(0, attempt), schedule.length - 1)];
+    return Math.min(raw, Math.max(idleMs, 5_000));
+}
 
 export function idleSleepDelay(raw: string | undefined, allowDisabled = false): number {
     if (raw === undefined || !/^[0-9]+$/.test(raw)) return defaultIdleSleepMs;

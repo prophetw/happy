@@ -3,7 +3,7 @@ import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
-    archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean;
+    archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
@@ -99,6 +99,7 @@ export class TaskScheduler {
                     current.state = 'failed'; current.reason = observation.candidateError; current.finishedAt = Date.now();
                 } else if (observation.outcome && observation.outcome !== 'running' && !observation.externalRunning) {
                     const sessionCanContinue = observation.process === 'running'
+                        || observation.sleeping === true
                         || observation.process === 'unknown' && observation.dispatchable === true;
                     // Keep the workspace available after a quota failure until a follow-up has actually been accepted.
                     const queuedContinuation = observation.idleQuotaFailure && tasks.some(other => other.grantID === current.grantID
