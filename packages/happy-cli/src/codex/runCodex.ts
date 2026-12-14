@@ -15,7 +15,7 @@ import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
 import { createEnvelope } from '@slopus/happy-wire';
-import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose } from 'happy-agent/automation';
+import { acknowledgeWorkspaceIdleClose, isWin32HostOrTest, readWorkspaceIdleClose, sameHostPath } from 'happy-agent/automation';
 import { lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { execSync } from 'node:child_process';
@@ -26,7 +26,7 @@ import { configuration } from '@/configuration';
 import packageJson from '../../package.json';
 import { MessageQueue2, type PendingAttachment } from '@/utils/MessageQueue2';
 import { projectPath } from '@/projectPath';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
@@ -214,10 +214,10 @@ export async function runCodex(opts: {
         && !readAutomationCreateBinding() && process.env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH !== '1';
     const launchWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     const autoCloseWorkspace = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
-        && process.cwd().endsWith('/worktrees/' + launchWorkspace) ? launchWorkspace : undefined;
+        && sameHostPath(process.cwd(), join(dirname(dirname(process.cwd())), 'worktrees', launchWorkspace)) ? launchWorkspace : undefined;
     const taskSleepSupported = backgroundRunner && process.env.HAPPY_CODEX_TASK_SLEEP === '1'
         && !!launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
-        && process.platform === 'linux';
+        && (process.platform === 'linux' || isWin32HostOrTest());
     const sleepPolicy = sessionSleepPolicy(metadata, {
         managed: taskSleepSupported, nativeSupported: true, idleMs: idleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS, true),
     });
@@ -1262,7 +1262,15 @@ export async function runCodex(opts: {
             try {
                 const stat = await history.stat();
                 if (!stat.isFile() || stat.size === 0) throw new Error('Codex thread history is missing');
-                await history.sync();
+                if (process.platform === 'win32') {
+                    // Windows FlushFileBuffers returns EPERM on read-only handles; verify the
+                    // persisted JSONL ends on a complete newline record instead.
+                    const tail = Buffer.alloc(1);
+                    const { bytesRead } = await history.read(tail, 0, 1, stat.size - 1);
+                    if (bytesRead !== 1 || tail[0] !== 10) throw new Error('Codex thread history is incomplete');
+                } else {
+                    await history.sync();
+                }
             } finally {
                 await history.close();
             }

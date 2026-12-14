@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { MetadataStore } from './store';
 import { ApiError } from './schema';
 import type { TaskQueue, Workspace } from './taskQueue';
+import { sameHostPath } from './win32Process';
 
 export function isSleepWorkspace(w: Workspace) {
     const { mode, candidate, handoff } = w.execution;
@@ -14,8 +15,8 @@ export function isSleepWorkspace(w: Workspace) {
 
 const directoryIdentity = (path: string) => {
     const stat = lstatSync(path, { bigint: true });
-    if (!stat.isDirectory() || realpathSync(path) !== path) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
-    return [path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
+    if (!stat.isDirectory() || !sameHostPath(realpathSync(path), path)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+    return [process.platform === 'win32' ? path.toLowerCase() : path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
 };
 
 const binding = (w: Workspace) => JSON.stringify([w.fingerprint, w.execution.mode,

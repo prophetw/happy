@@ -1,22 +1,29 @@
 #!/usr/bin/env node
 /**
- * Happy Worker Bootstrap (runs inside WSL2 Linux ext4 private state directory)
+ * Happy Worker Bootstrap (Dual-Mode: Native Windows default OR optional WSL2 Linux ext4)
  *
  * Commands:
  *   init           --config <json>                           Generate independent Ed25519 identity + machineID and export worker-registration.json
  *   probe          --config <json>                           Probe executors (codex/claude/agy/codebuddy), auth state, pairing, project mapping, and Worker PID
  *   web-pair       --config <json> [--timeout-ms 180000]     Start standard Happy /v1/auth/request terminal pairing, print connectPath, wait for Web approval, register machine, auto-fetch userID/machineID
  *   enroll         --config <json>                           Submit Ed25519 proof-of-possession dynamic Worker registration to remote Control (requires Owner approval)
- *   set-model-key  --config <json> --key-file <0600 json>    Store user-supplied model API key / optional endpoint in WSL 0600 state (never bundled)
- *   pair           --config <json> --account-file <0600 json> Non-interactive isolated pairing helper
+ *   set-model-key  --config <json> --key-file <private json> Store user-supplied model API key / optional endpoint in private state (never bundled)
+ *   list-providers --config <json>                           List BYOK providers + local executor discovery
+ *   save-provider  --config <json> --payload-file <json>     Save provider profile & project runtime env
+ *   bind-provider  --config <json> --payload-file <json>     Bind/unbind provider for codex/claude
+ *   delete-provider --config <json> --payload-file <json>    Delete provider profile
+ *   test-provider  --config <json> --payload-file <json>     Protocol-matched provider connection test
+ *   pair           --config <json> --account-file <json>     Non-interactive isolated pairing helper
  *   run            --config <json>                           Start real Happy Automation Worker via packages/happy-cli/dist/daemon/automationMain.mjs
  */
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import tls from 'node:tls';
+import { delimiter, dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import {
@@ -30,11 +37,14 @@ import {
   testProviderConnection,
 } from './provider-runtime.mjs';
 
-process.umask(0o077);
+const IS_WIN = process.platform === 'win32';
+if (!IS_WIN) {
+  process.umask(0o077);
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = __dirname;
-const cliRequire = createRequire(join(runtimeRoot, 'packages/happy-cli/package.json'));
+const cliRequire = createRequire(join(runtimeRoot, 'packages', 'happy-cli', 'package.json'));
 
 const DEFAULT_METHODS = [
   'machines.list',
@@ -65,8 +75,15 @@ function logEvent(code, extra = {}) {
   process.stdout.write(JSON.stringify({ event: 'happy-win-worker', code, ts: new Date().toISOString(), ...extra }) + '\n');
 }
 
+function importLocalModule(absPath) {
+  return import(pathToFileURL(absPath).href);
+}
+
 async function writePrivate(filePath, content) {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  if (!IS_WIN) {
+    await chmod(dirname(filePath), 0o700).catch(() => {});
+  }
   const tmp = `${filePath}.${randomUUID()}.tmp`;
   const fd = await open(tmp, 'wx', 0o600);
   try {
@@ -79,17 +96,33 @@ async function writePrivate(filePath, content) {
 }
 
 async function readPrivateJson(filePath) {
+  if (IS_WIN) {
+    try {
+      if (lstatSync(filePath).isSymbolicLink()) {
+        throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+  }
   let fd;
   try {
-    fd = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const flags = constants.O_RDONLY | (IS_WIN ? 0 : constants.O_NOFOLLOW);
+    fd = await open(filePath, flags);
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;
   }
   try {
     const info = await fd.stat();
-    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+    if (!info.isFile()) {
       throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+    }
+    if (!IS_WIN) {
+      if (info.nlink !== 1 || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+        throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+      }
     }
     return JSON.parse(await fd.readFile('utf8'));
   } finally {
@@ -97,30 +130,126 @@ async function readPrivateJson(filePath) {
   }
 }
 
+let cachedWindowsUserSid = null;
+function getCurrentWindowsUserSid() {
+  if (cachedWindowsUserSid) return cachedWindowsUserSid;
+  const out = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+  }).trim();
+  const match = out.match(/S-\d+-\d+(?:-\d+)+/);
+  if (!match) throw new Error('WINDOWS_SID_UNAVAILABLE');
+  cachedWindowsUserSid = match[0];
+  return cachedWindowsUserSid;
+}
+
+function hardenWindowsPrivateDirectoryAcl(dirPath) {
+  if (!IS_WIN) return { hardened: false, method: 'posix-mode' };
+  const sid = getCurrentWindowsUserSid();
+  execFileSync('icacls.exe', [dirPath, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], {
+    encoding: 'utf8',
+    timeout: 10000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  return { hardened: true, method: 'ntfs-icacls', ownerSid: sid };
+}
+
+function verifyWindowsPrivateDirectoryAcl(dirPath) {
+  if (!IS_WIN) return { ok: true, method: 'posix-0700' };
+  try {
+    const out = execFileSync('icacls.exe', [dirPath], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const broadPattern = /(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users|\\Users:)/i;
+    const ok = !broadPattern.test(out);
+    return { ok, method: 'ntfs-icacls' };
+  } catch {
+    return { ok: false, method: 'ntfs-icacls-error' };
+  }
+}
+
 /**
  * When user explicitly provides a custom CA cert, merge it with system root CAs
- * into a 0600 bundle so BOTH Node.js (NODE_EXTRA_CA_CERTS) and Rust Codex (SSL_CERT_FILE)
+ * into a private bundle so BOTH Node.js (NODE_EXTRA_CA_CERTS) and Rust Codex (SSL_CERT_FILE)
  * verify TLS strictly against system + explicitly trusted custom CA. Never disables TLS verification.
  */
 async function configureCustomCa(cfg, stateDir) {
-  if (!cfg.wslCaCertPath) return null;
-  if (!existsSync(cfg.wslCaCertPath)) {
-    throw new Error(`CUSTOM_CA_NOT_FOUND:${cfg.wslCaCertPath}`);
+  const caPath = IS_WIN ? (cfg.caCertPath || '') : (cfg.wslCaCertPath || '');
+  if (!caPath) return null;
+  if (!existsSync(caPath)) {
+    throw new Error(`CUSTOM_CA_NOT_FOUND:${caPath}`);
   }
-  const customPem = readFileSync(cfg.wslCaCertPath, 'utf8');
+  const customPem = readFileSync(caPath, 'utf8');
   if (!customPem.includes('BEGIN CERTIFICATE')) {
     throw new Error('INVALID_CUSTOM_CA_PEM');
   }
-  const systemBundlePath = '/etc/ssl/certs/ca-certificates.crt';
-  const systemPem = existsSync(systemBundlePath) ? readFileSync(systemBundlePath, 'utf8') : '';
+  let systemPem = '';
+  if (IS_WIN) {
+    systemPem = Array.isArray(tls.rootCertificates) ? tls.rootCertificates.join('\n') : '';
+  } else {
+    const systemBundlePath = '/etc/ssl/certs/ca-certificates.crt';
+    systemPem = existsSync(systemBundlePath) ? readFileSync(systemBundlePath, 'utf8') : '';
+  }
   const mergedPath = join(stateDir, 'ca-bundle.pem');
   await writePrivate(mergedPath, `${systemPem.trimEnd()}\n${customPem.trim()}\n`);
-  process.env.NODE_EXTRA_CA_CERTS = cfg.wslCaCertPath;
+  process.env.NODE_EXTRA_CA_CERTS = caPath;
   process.env.SSL_CERT_FILE = mergedPath;
   return mergedPath;
 }
 
-function injectBundledPath() {
+function getWindowsRuntimeBase(cfg = {}) {
+  if (cfg.windowsRuntimeDir && existsSync(cfg.windowsRuntimeDir)) {
+    return cfg.windowsRuntimeDir;
+  }
+  const sibling = resolve(runtimeRoot, '..', 'runtime-win');
+  if (existsSync(sibling)) return sibling;
+  return dirname(process.execPath);
+}
+
+function injectBundledPath(cfg = {}) {
+  if (IS_WIN) {
+    const winRuntimeDir = getWindowsRuntimeBase(cfg);
+    const home = os.homedir() || process.env.USERPROFILE || '';
+    const front = [
+      dirname(process.execPath),
+      winRuntimeDir,
+      join(winRuntimeDir, 'codex', 'bin'),
+      join(winRuntimeDir, 'codex', 'codex-path'),
+      join(runtimeRoot, 'packages', 'happy-cli', 'bin'),
+    ].filter(p => p && existsSync(p));
+
+    const existing = (process.env.PATH || process.env.Path || '')
+      .split(';')
+      .map(s => s.trim())
+      .filter(Boolean);
+
+    const commonUserBins = [
+      process.env.APPDATA ? join(process.env.APPDATA, 'npm') : '',
+      home ? join(home, 'AppData', 'Roaming', 'npm') : '',
+      home ? join(home, '.local', 'bin') : '',
+      home ? join(home, '.cargo', 'bin') : '',
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'antigravity-cli') : '',
+    ].filter(p => p && existsSync(p));
+
+    const merged = [];
+    const seen = new Set();
+    for (const dir of [...front, ...existing, ...commonUserBins]) {
+      const key = dir.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(dir);
+    }
+    const joined = merged.join(delimiter);
+    process.env.PATH = joined;
+    process.env.Path = joined;
+    return;
+  }
+
   const bundledPaths = [
     join(runtimeRoot, 'node/bin'),
     join(runtimeRoot, 'codex/bin'),
@@ -131,6 +260,40 @@ function injectBundledPath() {
 }
 
 function resolveProjectPath(cfg) {
+  if (IS_WIN) {
+    const raw = String(cfg.windowsProjectDir || '').trim();
+    if (!raw) throw new Error('INVALID_WINDOWS_PROJECT_PATH:empty');
+    if (raw.startsWith('\\\\')) {
+      throw new Error(`UNSUPPORTED_UNC_PATH:${raw}`);
+    }
+    if (!/^[A-Za-z]:[\\/]/.test(raw)) {
+      throw new Error(`UNSUPPORTED_WINDOWS_PROJECT_PATH:${raw}`);
+    }
+    const resolved = resolve(raw);
+    if (!existsSync(resolved)) {
+      mkdirSync(resolved, { recursive: true });
+    }
+    const real = realpathSync(resolved);
+    const st = statSync(real);
+    if (!st.isDirectory()) throw new Error(`PROJECT_NOT_DIRECTORY:${real}`);
+    let writable = false;
+    try {
+      accessSync(real, constants.R_OK | constants.W_OK);
+      writable = true;
+    } catch {
+      writable = false;
+    }
+    return {
+      runtimeMode: 'windows',
+      windowsProjectDir: real,
+      effectiveProjectDir: real,
+      wslProjectDir: '',
+      mappedFromWindows: false,
+      isDrvFs: false,
+      writable,
+    };
+  }
+
   let candidate = cfg.wslProjectDir || '';
   let mappedFromWindows = false;
   if (!candidate && cfg.windowsProjectDir) {
@@ -165,7 +328,9 @@ function resolveProjectPath(cfg) {
   }
   const isDrvFs = /^\/mnt\/[a-z](\/|$)/.test(real);
   return {
+    runtimeMode: 'wsl2',
     windowsProjectDir: cfg.windowsProjectDir || '',
+    effectiveProjectDir: real,
     wslProjectDir: real,
     mappedFromWindows,
     isDrvFs,
@@ -174,7 +339,26 @@ function resolveProjectPath(cfg) {
   };
 }
 
-function ensurePrivateExt4StateDir(stateDir) {
+function ensurePrivateStateDir(cfg, { hardenAcl = false } = {}) {
+  if (IS_WIN) {
+    const raw = String(cfg.windowsStateDir || '').trim();
+    if (!raw || raw.startsWith('\\\\') || !/^[A-Za-z]:[\\/]/.test(raw)) {
+      throw new Error(`INVALID_WINDOWS_STATE_DIR:${raw}`);
+    }
+    const resolved = resolve(raw);
+    const existed = existsSync(resolved);
+    mkdirSync(resolved, { recursive: true });
+    if (lstatSync(resolved).isSymbolicLink()) {
+      throw new Error(`UNSAFE_STATE_DIR_SYMLINK:${resolved}`);
+    }
+    const real = realpathSync(resolved);
+    if (hardenAcl || !existed) {
+      hardenWindowsPrivateDirectoryAcl(real);
+    }
+    return real;
+  }
+
+  const stateDir = cfg.wslStateDir;
   if (!stateDir || !stateDir.startsWith('/')) {
     throw new Error(`INVALID_STATE_DIR:${stateDir}`);
   }
@@ -192,7 +376,9 @@ function ensurePrivateExt4StateDir(stateDir) {
 async function loadOrCreateIdentity(stateDir) {
   const credentialsDirectory = join(stateDir, 'credentials');
   await mkdir(credentialsDirectory, { recursive: true, mode: 0o700 });
-  await chmod(credentialsDirectory, 0o700);
+  if (!IS_WIN) {
+    await chmod(credentialsDirectory, 0o700);
+  }
   const identityFile = join(credentialsDirectory, 'identity.json');
   let identity = await readPrivateJson(identityFile);
   if (!identity) {
@@ -219,37 +405,183 @@ async function loadOrCreateIdentity(stateDir) {
     ...identity,
     secrets: {
       type: 'encrypted-pkcs8-credentials',
-      credentialsDirectory,
+      credentialsDirectory: realpathSync(credentialsDirectory),
       keys: {
-        worker: { encryptedPKCS8, passphraseCredential },
+        worker: { encryptedPKCS8: realpathSync(encryptedPKCS8), passphraseCredential },
       },
     },
   };
 }
 
-function whichBinary(name) {
+function findBinaryOnPath(name, skipPrefixes = []) {
+  if (IS_WIN) {
+    const dirs = (process.env.PATH || process.env.Path || '')
+      .split(';')
+      .map(s => s.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean);
+    const exts = extname(name) ? [''] : ['.exe', '.cmd', '.bat', '.com'];
+    const skipLower = skipPrefixes.map(p => p.toLowerCase());
+    for (const dir of dirs) {
+      if (skipLower.some(prefix => dir.toLowerCase().startsWith(prefix))) continue;
+      for (const ext of exts) {
+        const candidate = join(dir, `${name}${ext}`);
+        try {
+          if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+        } catch {}
+      }
+    }
+    return null;
+  }
   try {
-    return execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const out = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (!out) return null;
+    if (skipPrefixes.some(prefix => out.startsWith(prefix))) return null;
+    return out;
   } catch {
     return null;
   }
 }
 
-function probeVersion(binPath, args = ['--version']) {
+function runCliReadOnly(binPath, args = [], { timeoutMs = 5000, env = process.env } = {}) {
   try {
-    return execFileSync(binPath, args, { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(/\r?\n/)[0] || '';
-  } catch {
-    return '';
+    let cmd = binPath;
+    let finalArgs = args;
+    if (/\.(cjs|mjs|js)$/i.test(binPath)) {
+      cmd = process.execPath;
+      finalArgs = [binPath, ...args];
+    } else if (IS_WIN && /\.(cmd|bat)$/i.test(binPath)) {
+      cmd = process.env.ComSpec || 'cmd.exe';
+      finalArgs = ['/d', '/s', '/c', binPath, ...args];
+    }
+    const stdout = execFileSync(cmd, finalArgs, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env,
+    });
+    return { ok: true, exitCode: 0, stdout: String(stdout || ''), stderr: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: typeof err?.status === 'number' ? err.status : 1,
+      stdout: typeof err?.stdout === 'string' ? err.stdout : (Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf8') : ''),
+      stderr: typeof err?.stderr === 'string' ? err.stderr : (Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf8') : ''),
+    };
   }
 }
 
+function probeVersion(binPath, args = ['--version']) {
+  const res = runCliReadOnly(binPath, args, { timeoutMs: 5000 });
+  if (!res.ok) return '';
+  return res.stdout.trim().split(/\r?\n/)[0] || '';
+}
+
+function cleanUserCliEnv(unsetKeys = []) {
+  const next = { ...process.env };
+  for (const key of unsetKeys) delete next[key];
+  return next;
+}
+
+function probeClaudeOfficialAuth(claudeBin) {
+  const env = cleanUserCliEnv(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL']);
+  const res = runCliReadOnly(claudeBin, ['auth', 'status'], { timeoutMs: 6000, env });
+  const raw = (res.stdout || res.stderr || '').trim();
+  const jsonStart = raw.indexOf('{');
+  const jsonEnd = raw.lastIndexOf('}');
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart, jsonEnd + 1));
+      if (parsed && typeof parsed.loggedIn === 'boolean') {
+        const method = typeof parsed.authMethod === 'string' && parsed.authMethod ? parsed.authMethod : 'unknown';
+        return {
+          verified: true,
+          loggedIn: parsed.loggedIn,
+          authMode: parsed.loggedIn ? (/api.?key/i.test(method) ? 'api_key' : 'official_login') : 'none',
+          authSource: parsed.loggedIn ? `official-cli-status:${method}` : 'official-cli-status:logged_out',
+        };
+      }
+    } catch {}
+  }
+  return {
+    verified: false,
+    loggedIn: false,
+    authMode: 'none',
+    authSource: 'official-cli-status:unverified',
+  };
+}
+
+function probeCodexOfficialAuth(codexBin) {
+  const env = cleanUserCliEnv(['CODEX_HOME', 'OPENAI_API_KEY']);
+  const res = runCliReadOnly(codexBin, ['login', 'status'], { timeoutMs: 6000, env });
+  const combined = `${res.stdout}\n${res.stderr}`.trim();
+  if (res.ok && /logged in/i.test(combined) && !/not logged in/i.test(combined)) {
+    const isApiKey = /api.?key/i.test(combined);
+    return {
+      verified: true,
+      loggedIn: true,
+      authMode: isApiKey ? 'api_key' : 'official_login',
+      authSource: isApiKey ? 'official-cli-status:api_key' : 'official-cli-status:subscription',
+    };
+  }
+  if (/not logged in/i.test(combined)) {
+    return {
+      verified: true,
+      loggedIn: false,
+      authMode: 'none',
+      authSource: 'official-cli-status:logged_out',
+    };
+  }
+  return {
+    verified: false,
+    loggedIn: false,
+    authMode: 'none',
+    authSource: 'official-cli-status:unverified',
+  };
+}
+
+function parseAgyModelsText(output) {
+  if (!output || typeof output !== 'string') return [];
+  const cleaned = output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^error:/i.test(line)) return [];
+    if (/^(Fetching|Available|Usage:|Flags:|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])/.test(line)) continue;
+    let display = line;
+    if (line.includes('\t')) {
+      const parts = line.split('\t').map(s => s.trim()).filter(Boolean);
+      display = parts.length >= 2 ? parts[1] : parts[0];
+    } else {
+      const m = line.match(/^(\S+)\s{2,}(.+)$/);
+      if (m) display = m[2].trim();
+    }
+    if (display && !seen.has(display)) {
+      seen.add(display);
+      models.push(display);
+    }
+  }
+  return models;
+}
+
 async function probeExecutors(stateDir, cfg = {}) {
-  injectBundledPath();
-  const home = process.env.HOME || '';
+  injectBundledPath(cfg);
+  const winRuntimeDir = IS_WIN ? getWindowsRuntimeBase(cfg) : '';
   const providersState = await loadProvidersState(stateDir, cfg);
   const modelEnv = await readPrivateJson(join(stateDir, 'model.env.json'));
-  const codexBin = whichBinary('codex');
-  let claudeBin = whichBinary('claude');
+
+  const codexBin = findBinaryOnPath('codex');
+  const codexBundled = Boolean(
+    codexBin && (
+      codexBin.toLowerCase().startsWith(runtimeRoot.toLowerCase()) ||
+      (winRuntimeDir && codexBin.toLowerCase().startsWith(winRuntimeDir.toLowerCase()))
+    ),
+  );
+  const userCodexBin = findBinaryOnPath('codex', [runtimeRoot, ...(winRuntimeDir ? [winRuntimeDir] : [])]);
+
+  let claudeBin = findBinaryOnPath('claude');
   let claudeBundled = false;
   if (!claudeBin) {
     try {
@@ -261,8 +593,11 @@ async function probeExecutors(stateDir, cfg = {}) {
       }
     } catch {}
   }
-  const agyBin = whichBinary('agy');
-  const codebuddyBin = whichBinary('codebuddy');
+
+  const agyBin = (process.env.HAPPY_AGY_PATH && existsSync(process.env.HAPPY_AGY_PATH))
+    ? process.env.HAPPY_AGY_PATH
+    : findBinaryOnPath('agy');
+  const codebuddyBin = findBinaryOnPath('codebuddy');
 
   const boundCodex = providersState.bindings.codex
     ? providersState.profiles.find((p) => p.id === providersState.bindings.codex) || null
@@ -271,76 +606,259 @@ async function probeExecutors(stateDir, cfg = {}) {
     ? providersState.profiles.find((p) => p.id === providersState.bindings.claude) || null
     : null;
 
-  const codexAuth = Boolean(
-    boundCodex?.hasApiKey ||
-    modelEnv?.OPENAI_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    existsSync(join(stateDir, 'codex', 'auth.json')) ||
-    (home && existsSync(join(home, '.codex', 'auth.json')))
-  );
-  const claudeAuth = Boolean(
-    boundClaude?.hasApiKey ||
-    process.env.ANTHROPIC_API_KEY ||
-    process.env.ANTHROPIC_AUTH_TOKEN ||
-    (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))))
-  );
-  const agyAuth = Boolean(agyBin && home && existsSync(join(home, '.gemini')));
+  // Official read-only CLI status & provider checks (NEVER read, copy, or output user tokens/keys).
+  let codexAuth = false;
+  let codexAuthMode = 'none';
+  let codexAuthSource = 'missing';
+  let codexCanListModels = false;
+  let codexModels = [];
+  let codexCatalogStatus = 'unavailable';
+
+  if (boundCodex?.hasApiKey) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = `provider:${boundCodex.id}`;
+    codexModels = Array.isArray(boundCodex.models) && boundCodex.models.length
+      ? boundCodex.models.slice(0, 20)
+      : (boundCodex.defaultModel ? [boundCodex.defaultModel] : []);
+    codexCanListModels = codexModels.length > 0;
+    codexCatalogStatus = codexCanListModels ? 'available' : 'empty';
+  } else if (modelEnv?.OPENAI_API_KEY) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = 'worker-private-key';
+    codexModels = [modelEnv.model || cfg.model || 'gpt-6.1-sol'];
+    codexCanListModels = true;
+    codexCatalogStatus = 'available';
+  } else if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim()) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = 'env';
+  } else if (codexBin) {
+    const official = probeCodexOfficialAuth(codexBin);
+    codexAuth = official.loggedIn;
+    codexAuthMode = official.authMode;
+    codexAuthSource = official.authSource;
+  }
+
+  if (codexBin && codexAuth && !boundCodex?.hasApiKey && !modelEnv?.OPENAI_API_KEY) {
+    try {
+      const { discoverCodexModels } = await importLocalModule(
+        join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
+      );
+      const catalog = await Promise.race([
+        discoverCodexModels(),
+        delay(6000).then(() => null),
+      ]);
+      if (catalog && Array.isArray(catalog.options) && catalog.options.length > 0) {
+        codexModels = catalog.options.map(m => m.code).slice(0, 20);
+        codexCanListModels = true;
+        codexCatalogStatus = 'available';
+      } else {
+        codexCanListModels = false;
+        codexCatalogStatus = 'unavailable';
+      }
+    } catch {
+      codexCanListModels = false;
+      codexCatalogStatus = 'unavailable';
+    }
+  } else if (codexBin && !codexAuth) {
+    codexCatalogStatus = 'skipped_unauthenticated';
+  }
+
+  let claudeAuth = false;
+  let claudeAuthMode = 'none';
+  let claudeAuthSource = 'missing';
+  let claudeCanListModels = false;
+  let claudeModels = [];
+  let claudeCatalogStatus = 'unavailable';
+
+  if (boundClaude?.hasApiKey) {
+    claudeAuth = true;
+    claudeAuthMode = 'api_key';
+    claudeAuthSource = `provider:${boundClaude.id}`;
+    claudeModels = Array.isArray(boundClaude.models) && boundClaude.models.length
+      ? boundClaude.models.slice(0, 20)
+      : (boundClaude.defaultModel ? [boundClaude.defaultModel] : ['default']);
+    claudeCanListModels = true;
+    claudeCatalogStatus = 'available';
+  } else if ((process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
+    || (process.env.ANTHROPIC_AUTH_TOKEN && process.env.ANTHROPIC_AUTH_TOKEN.trim())) {
+    claudeAuth = true;
+    claudeAuthMode = 'api_key';
+    claudeAuthSource = 'env';
+    claudeCanListModels = true;
+    claudeModels = [process.env.ANTHROPIC_MODEL || 'default'];
+    claudeCatalogStatus = 'available';
+  } else if (claudeBin) {
+    const official = probeClaudeOfficialAuth(claudeBin);
+    claudeAuth = official.loggedIn;
+    claudeAuthMode = official.authMode;
+    claudeAuthSource = official.authSource;
+  }
+
+  if (claudeBin && claudeAuth && !boundClaude?.hasApiKey && claudeAuthSource !== 'env') {
+    try {
+      const sdk = await importLocalModule(
+        join(dirname(cliRequire.resolve('@anthropic-ai/claude-agent-sdk/package.json')), 'sdk.mjs'),
+      ).catch(() => null);
+      if (sdk && typeof sdk.resolveSettings === 'function') {
+        const res = await sdk.resolveSettings({ settingSources: ['user'] }).catch(() => null);
+        const eff = res?.effective || {};
+        const list = [
+          ...(Array.isArray(eff.availableModels) ? eff.availableModels : []),
+          ...(eff.model ? [eff.model] : []),
+        ].filter(Boolean);
+        claudeModels = [...new Set(list)].slice(0, 20);
+        claudeCanListModels = true;
+        claudeCatalogStatus = 'available';
+      } else {
+        claudeCanListModels = true;
+        claudeCatalogStatus = 'available';
+      }
+    } catch {
+      claudeCanListModels = true;
+      claudeCatalogStatus = 'available';
+    }
+  } else if (claudeBin && !claudeAuth) {
+    claudeCatalogStatus = 'skipped_unauthenticated';
+  }
+
+  let agyAuth = false;
+  let agyAuthSource = 'missing';
+  let agyCanListModels = false;
+  let agyModels = [];
+  let agyCatalogStatus = 'unavailable';
+  if (agyBin) {
+    const res = runCliReadOnly(agyBin, ['models'], { timeoutMs: 6000 });
+    const parsedModels = res.ok ? parseAgyModelsText(res.stdout) : [];
+    if (parsedModels.length > 0) {
+      agyAuth = true;
+      agyAuthSource = 'official-cli-models';
+      agyCanListModels = true;
+      agyModels = parsedModels.slice(0, 20);
+      agyCatalogStatus = 'available';
+    } else {
+      agyAuth = false;
+      agyAuthSource = 'official-cli-models:unavailable';
+      agyCanListModels = false;
+      agyCatalogStatus = 'unavailable';
+    }
+  }
+
+  let codebuddyAuth = false;
+  let codebuddyAuthSource = 'missing';
+  let codebuddyCanListModels = false;
+  let codebuddyModels = [];
+  let codebuddyCatalogStatus = 'unavailable';
+  if (codebuddyBin) {
+    const ver = probeVersion(codebuddyBin);
+    codebuddyAuthSource = ver ? 'official-cli-unverified' : 'missing';
+    codebuddyCatalogStatus = 'skipped_unauthenticated';
+  }
+
+  const codexVersion = codexBin ? probeVersion(codexBin) : null;
+  const claudeVersion = claudeBin && !claudeBundled ? probeVersion(claudeBin) : (claudeBundled ? 'sdk-bundled' : null);
+  const agyVersion = agyBin ? probeVersion(agyBin) : null;
+  const codebuddyVersion = codebuddyBin ? probeVersion(codebuddyBin) : null;
+
+  const codexExecutable = Boolean(codexBin && codexAuth && codexCanListModels);
+  const claudeExecutable = Boolean(claudeBin && claudeAuth && claudeCanListModels);
+  const agyExecutable = Boolean(agyBin && agyAuth && agyCanListModels);
+  const codebuddyExecutable = Boolean(codebuddyBin && codebuddyAuth && codebuddyCanListModels);
 
   return {
     codex: {
       installed: Boolean(codexBin),
-      bundled: Boolean(codexBin && codexBin.startsWith(runtimeRoot)),
+      bundled: codexBundled,
+      userInstalledPath: userCodexBin || null,
       path: codexBin || null,
-      version: codexBin ? probeVersion(codexBin) : null,
+      version: codexVersion || null,
       authenticated: codexAuth,
-      authMode: boundCodex?.hasApiKey ? 'api_key' : 'official_login',
+      canListModels: codexCanListModels,
+      modelsCount: codexModels.length,
+      models: codexModels,
+      modelCatalogStatus: codexCatalogStatus,
+      executable: codexExecutable,
+      unavailableReason: !codexBin
+        ? '未发现 Codex CLI 可执行文件'
+        : !codexAuth
+          ? (IS_WIN
+              ? '已内置/发现 Codex，但官方 codex login status 显示未登录（可运行 codex login 或在上方绑定 DeepSeek/OpenAI API Key）'
+              : '已内置 Codex，但 WSL2 内官方 codex login status 显示未登录（可在 WSL 运行 codex login 或绑定 API Key）')
+          : !codexCanListModels
+            ? '已认证 Codex，但无法读取模型列表（请检查 Codex 配置或网络状态）'
+            : null,
+      authMode: codexAuthMode,
       boundProviderId: boundCodex?.id || null,
       boundProviderName: boundCodex?.name || null,
       boundModel: boundCodex?.defaultModel || null,
       supportedProtocols: ['openai-responses'],
-      authSource: boundCodex?.hasApiKey
-        ? `provider:${boundCodex.id}`
-        : modelEnv?.OPENAI_API_KEY
-          ? 'worker-private-key'
-          : existsSync(join(stateDir, 'codex', 'auth.json'))
-            ? 'worker-codex-auth'
-            : process.env.OPENAI_API_KEY
-              ? 'env'
-              : (home && existsSync(join(home, '.codex', 'auth.json')))
-                ? 'wsl-codex-home'
-                : 'missing',
+      authSource: codexAuthSource,
     },
     claude: {
       installed: Boolean(claudeBin),
       bundled: claudeBundled,
       path: claudeBin || null,
-      version: claudeBin && !claudeBundled ? probeVersion(claudeBin) : (claudeBundled ? 'sdk-bundled' : null),
+      version: claudeVersion || null,
       authenticated: claudeAuth,
-      authMode: boundClaude?.hasApiKey ? 'api_key' : 'official_login',
+      canListModels: claudeCanListModels,
+      modelsCount: claudeModels.length,
+      models: claudeModels,
+      modelCatalogStatus: claudeCatalogStatus,
+      executable: claudeExecutable,
+      unavailableReason: !claudeBin
+        ? (IS_WIN
+            ? '未在当前 Windows 环境发现 Claude Code CLI（可先安装 claude 或使用内置 Codex）'
+            : '未在 WSL2 环境发现 Claude Code CLI（可先安装 claude 或使用内置 Codex）')
+        : !claudeAuth
+          ? '已发现 Claude Code CLI，但官方 claude auth status 显示未登录（可运行 claude auth login 或在上方绑定 Anthropic API Key）'
+          : !claudeCanListModels
+            ? '已认证 Claude Code，但模型配置不可用'
+            : null,
+      authMode: claudeAuthMode,
       boundProviderId: boundClaude?.id || null,
       boundProviderName: boundClaude?.name || null,
       boundModel: boundClaude?.defaultModel || null,
       supportedProtocols: ['anthropic-messages'],
-      authSource: boundClaude?.hasApiKey
-        ? `provider:${boundClaude.id}`
-        : (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
-          ? 'env'
-          : (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))))
-            ? 'wsl-claude-home'
-            : 'missing',
+      authSource: claudeAuthSource,
     },
     agy: {
       installed: Boolean(agyBin),
       path: agyBin || null,
-      version: agyBin ? probeVersion(agyBin) : null,
+      version: agyVersion || null,
       authenticated: agyAuth,
+      canListModels: agyCanListModels,
+      modelsCount: agyModels.length,
+      models: agyModels,
+      modelCatalogStatus: agyCatalogStatus,
+      executable: agyExecutable,
+      unavailableReason: !agyBin
+        ? (IS_WIN ? '未在当前 Windows 环境发现 AGY (Antigravity) CLI' : '未在 WSL2 环境发现 AGY CLI')
+        : !agyAuth
+          ? '已发现 AGY CLI，但官方 agy models 未返回可用模型（请先完成 agy 登录认证）'
+          : null,
+      authMode: agyAuth ? 'official_login' : 'none',
+      authSource: agyAuthSource,
       supportedProtocols: [],
     },
     codebuddy: {
       installed: Boolean(codebuddyBin),
       path: codebuddyBin || null,
-      version: codebuddyBin ? probeVersion(codebuddyBin) : null,
-      authenticated: false,
+      version: codebuddyVersion || null,
+      authenticated: codebuddyAuth,
+      canListModels: codebuddyCanListModels,
+      modelsCount: codebuddyModels.length,
+      models: codebuddyModels,
+      modelCatalogStatus: codebuddyCatalogStatus,
+      executable: codebuddyExecutable,
+      unavailableReason: !codebuddyBin
+        ? (IS_WIN ? '未在当前 Windows 环境发现 CodeBuddy CLI' : '未在 WSL2 环境发现 CodeBuddy CLI')
+        : !codebuddyAuth
+          ? '已发现 CodeBuddy CLI，但尚未通过官方状态确认登录态'
+          : null,
+      authMode: codebuddyAuth ? 'official_login' : 'none',
+      authSource: codebuddyAuthSource,
       supportedProtocols: [],
     },
   };
@@ -352,6 +870,18 @@ function isWorkerRunning(stateDir) {
   const raw = readFileSync(pidFile, 'utf8').trim();
   const pid = Number(raw);
   if (!Number.isInteger(pid) || pid <= 0) return { running: false, pid: null };
+  if (IS_WIN) {
+    const procFile = join(stateDir, 'worker.proc.json');
+    if (existsSync(procFile)) {
+      try {
+        const meta = JSON.parse(readFileSync(procFile, 'utf8'));
+        const bootTimeMs = Date.now() - os.uptime() * 1000;
+        if (typeof meta.startedAt === 'number' && meta.startedAt < bootTimeMs - 10_000) {
+          return { running: false, pid: null };
+        }
+      } catch {}
+    }
+  }
   try {
     process.kill(pid, 0);
     return { running: true, pid };
@@ -368,16 +898,19 @@ async function buildRegistration(cfg, identity, projectInfo, stateDir) {
   const sameMachine = previous?.id === cfg.workerID && previous.machineID === identity.machineID
     && previous.publicKey === identity.publicKey;
   const launchOptions = sameMachine ? previous.launchOptions : { version: 1, agentSource: 'machine', agents: [] };
+  const defaultName = IS_WIN
+    ? `Windows Native Worker (${cfg.instanceName || 'default'})`
+    : `Windows WSL2 Worker (${cfg.instanceName || 'default'})`;
   return {
     id: cfg.workerID,
     userID: cfg.userID || 'UNSET_USER_ID',
-    name: cfg.workerName || `Windows WSL2 Worker (${cfg.instanceName || 'trial'})`,
+    name: cfg.workerName || defaultName,
     publicKey: identity.publicKey,
     machineID: identity.machineID,
     projects: [
       {
         id: cfg.projectID || 'win-trial-project',
-        directory: projectInfo.wslProjectDir,
+        directory: projectInfo.effectiveProjectDir,
         sessionIDs: [],
       },
     ],
@@ -412,11 +945,18 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
   const paired = existsSync(join(stateDir, 'happy', 'access.key')) && Boolean(owner?.userID);
   const userID = owner?.userID || cfg.userID || 'UNSET_USER_ID';
   const registration = await buildRegistration({ ...cfg, userID }, identity, projectInfo, stateDir);
+  const aclStatus = verifyWindowsPrivateDirectoryAcl(stateDir);
+  const caPath = IS_WIN ? cfg.caCertPath : cfg.wslCaCertPath;
   const statusObj = {
     phase: proc.running ? 'running' : phase || (paired ? 'paired' : 'initialized'),
     updatedAt: new Date().toISOString(),
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
+    platform: process.platform,
     instanceName: cfg.instanceName || 'default',
-    wslStateDir: stateDir,
+    stateDir,
+    windowsStateDir: IS_WIN ? stateDir : '',
+    wslStateDir: IS_WIN ? '' : stateDir,
+    aclStatus,
     workerID: registration.id,
     machineID: registration.machineID,
     userID,
@@ -429,13 +969,27 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
     executors,
     providers: providersState,
     enrollment: enrollment || null,
-    customCaActive: Boolean(cfg.wslCaCertPath && existsSync(cfg.wslCaCertPath)),
+    customCaActive: Boolean(caPath && existsSync(caPath)),
+    capabilities: {
+      wslRequired: !IS_WIN,
+      nativeWindows: IS_WIN,
+      sessionSleep: {
+        supported: true,
+        method: IS_WIN ? 'win32-process-identity' : 'linux-proc',
+        reason: null,
+      },
+      crossRestartHandoff: {
+        supported: true,
+        method: IS_WIN ? 'win32-process-identity' : 'linux-proc',
+        reason: null,
+      },
+    },
   };
   return { registration, statusObj, owner, executors, providersState };
 }
 
 async function cmdInit(cfg) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg, { hardenAcl: true });
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
@@ -443,15 +997,18 @@ async function cmdInit(cfg) {
   await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
   await writeExportedFiles(cfg, registration, statusObj);
   logEvent('INITIALIZED', {
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     workerID: registration.id,
     machineID: registration.machineID,
+    effectiveProjectDir: projectInfo.effectiveProjectDir,
     wslProjectDir: projectInfo.wslProjectDir,
     isDrvFs: projectInfo.isDrvFs,
+    aclProtected: statusObj.aclStatus.ok,
   });
 }
 
 async function cmdProbe(cfg) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
   const { registration, statusObj } = await buildStatusSummary(cfg, stateDir, identity, projectInfo);
@@ -478,11 +1035,12 @@ async function configureModelRuntime(stateDir, cfg, { apiKey, model, modelApiBas
 
 function describeEffectStatus(stateDir, executors) {
   const proc = isWorkerRunning(stateDir);
+  const storageLabel = IS_WIN ? 'Windows 当前用户私有目录（NTFS ACL 保护）' : 'WSL2 私有目录（0600）';
   if (!proc.running) {
     return {
       mode: 'worker_stopped',
       workerRunning: false,
-      message: '配置已保存到 WSL2 私有目录（0600），启动 Worker 后生效。',
+      message: `配置已保存到 ${storageLabel}，启动 Worker 后生效。`,
     };
   }
   const hasRuntimeEnv = existsSync(runtimeEnvFilePath(stateDir));
@@ -491,19 +1049,20 @@ function describeEffectStatus(stateDir, executors) {
     workerRunning: true,
     pid: proc.pid,
     message: hasRuntimeEnv
-      ? '配置已保存并写入运行时投影：新发起的会话和派活将立即使用新配置，不会中断正在运行的任务。如新启用了之前未登记的执行器，可在空闲时重启 Worker 并刷新登记。'
+      ? `配置已保存至 ${storageLabel} 并写入运行时投影：新发起的会话和派活将立即使用新配置，不会中断正在运行的任务。`
       : '配置已保存：当前运行中的旧版 Worker 进程需在空闲时重启后生效。',
     claudeInstalled: Boolean(executors?.claude?.installed),
   };
 }
 
 async function cmdListProviders(cfg) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const state = await loadProvidersState(stateDir, cfg);
   const executors = await probeExecutors(stateDir, cfg);
   const effectStatus = describeEffectStatus(stateDir, executors);
   process.stdout.write(JSON.stringify({
     ok: true,
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     state,
     presets: MODEL_PROVIDER_PRESETS,
     executors,
@@ -513,7 +1072,7 @@ async function cmdListProviders(cfg) {
 
 async function cmdSaveProvider(cfg, payloadFile) {
   if (!payloadFile) throw new Error('PAYLOAD_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const payload = await readPrivateJson(payloadFile);
   const { state, profile } = await saveProviderProfile(stateDir, cfg, payload);
   const projectInfo = resolveProjectPath(cfg);
@@ -522,6 +1081,7 @@ async function cmdSaveProvider(cfg, payloadFile) {
   await writeExportedFiles(cfg, registration, statusObj);
   process.stdout.write(JSON.stringify({
     ok: true,
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     state,
     profile,
     executors,
@@ -531,7 +1091,7 @@ async function cmdSaveProvider(cfg, payloadFile) {
 
 async function cmdBindProvider(cfg, payloadFile) {
   if (!payloadFile) throw new Error('PAYLOAD_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const payload = await readPrivateJson(payloadFile);
   const { state } = await bindHarnessProvider(stateDir, cfg, payload);
   const projectInfo = resolveProjectPath(cfg);
@@ -540,6 +1100,7 @@ async function cmdBindProvider(cfg, payloadFile) {
   await writeExportedFiles(cfg, registration, statusObj);
   process.stdout.write(JSON.stringify({
     ok: true,
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     state,
     executors,
     effectStatus: describeEffectStatus(stateDir, executors),
@@ -548,7 +1109,7 @@ async function cmdBindProvider(cfg, payloadFile) {
 
 async function cmdDeleteProvider(cfg, payloadFile) {
   if (!payloadFile) throw new Error('PAYLOAD_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const payload = await readPrivateJson(payloadFile);
   if (!payload || typeof payload.id !== 'string' || !payload.id.trim()) throw new Error('PROVIDER_ID_REQUIRED');
   const { state } = await deleteProviderProfile(stateDir, cfg, payload.id.trim());
@@ -558,6 +1119,7 @@ async function cmdDeleteProvider(cfg, payloadFile) {
   await writeExportedFiles(cfg, registration, statusObj);
   process.stdout.write(JSON.stringify({
     ok: true,
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     state,
     executors,
     effectStatus: describeEffectStatus(stateDir, executors),
@@ -566,7 +1128,7 @@ async function cmdDeleteProvider(cfg, payloadFile) {
 
 async function cmdTestProvider(cfg, payloadFile) {
   if (!payloadFile) throw new Error('PAYLOAD_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const payload = await readPrivateJson(payloadFile);
   const result = await testProviderConnection(stateDir, cfg, payload);
@@ -575,7 +1137,7 @@ async function cmdTestProvider(cfg, payloadFile) {
 
 async function cmdSetModelKey(cfg, keyFile) {
   if (!keyFile) throw new Error('KEY_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   const data = await readPrivateJson(keyFile);
   if (!data || typeof data.apiKey !== 'string' || !data.apiKey.trim()) throw new Error('INVALID_MODEL_KEY_FILE');
   await configureModelRuntime(stateDir, cfg, {
@@ -595,7 +1157,7 @@ async function cmdSetModelKey(cfg, keyFile) {
  * and automationMetadataMain (--preflight) to automatically fetch userID & machineID.
  */
 async function cmdWebPair(cfg, timeoutMs = 180000) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
@@ -647,15 +1209,18 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
 
   const happyHomeDirectory = join(stateDir, 'happy');
   await mkdir(happyHomeDirectory, { recursive: true, mode: 0o700 });
-  process.env.HAPPY_HOME_DIR = happyHomeDirectory;
+  const canonicalHappyHome = realpathSync(happyHomeDirectory);
+  process.env.HAPPY_HOME_DIR = canonicalHappyHome;
   process.env.HAPPY_SERVER_URL = relayURL;
 
-  const { automationMetadataMain, registerSingleHostWorker } = await import(join(runtimeRoot, 'packages/happy-cli/dist/daemon/automationMain.mjs'));
+  const { automationMetadataMain, registerSingleHostWorker } = await importLocalModule(
+    join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
+  );
 
   if (decrypted.length === 32) {
     await registerSingleHostWorker({
       relayURL,
-      happyHomeDirectory,
+      happyHomeDirectory: canonicalHappyHome,
       token: authorized.token,
       secret: Buffer.from(decrypted),
       machineId: identity.machineID,
@@ -666,7 +1231,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
     const contentPublicKey = new Uint8Array(decrypted.subarray(1, 33));
     await registerSingleHostWorker({
       relayURL,
-      happyHomeDirectory,
+      happyHomeDirectory: canonicalHappyHome,
       token: authorized.token,
       contentPublicKey,
       machineId: identity.machineID,
@@ -692,7 +1257,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
  * Control holds it as `pending` until the Owner explicitly approves it in Happy Web.
  */
 async function cmdEnroll(cfg) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
@@ -705,7 +1270,9 @@ async function cmdEnroll(cfg) {
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const origin = new URL(endpoint).origin;
 
-  const { signWorkerRegistrationProof } = await import(join(runtimeRoot, 'packages/happy-agent/dist/automation/rest/index.mjs'));
+  const { signWorkerRegistrationProof } = await importLocalModule(
+    join(runtimeRoot, 'packages', 'happy-agent', 'dist', 'automation', 'rest', 'index.mjs'),
+  );
   const privateKey = createPrivateKey({
     key: identity.privateKey,
     format: 'pem',
@@ -744,7 +1311,7 @@ async function cmdEnroll(cfg) {
 
 async function cmdPair(cfg, accountFile) {
   if (!accountFile) throw new Error('ACCOUNT_FILE_REQUIRED');
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
@@ -754,14 +1321,17 @@ async function cmdPair(cfg, accountFile) {
   }
   const happyHomeDirectory = join(stateDir, 'happy');
   await mkdir(happyHomeDirectory, { recursive: true, mode: 0o700 });
+  const canonicalHappyHome = realpathSync(happyHomeDirectory);
   const relayURL = (cfg.relayURL || `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}`).replace(/\/+$/, '');
-  process.env.HAPPY_HOME_DIR = happyHomeDirectory;
+  process.env.HAPPY_HOME_DIR = canonicalHappyHome;
   process.env.HAPPY_SERVER_URL = relayURL;
 
-  const { registerSingleHostWorker } = await import(join(runtimeRoot, 'packages/happy-cli/dist/daemon/automationMain.mjs'));
+  const { registerSingleHostWorker } = await importLocalModule(
+    join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
+  );
   await registerSingleHostWorker({
     relayURL,
-    happyHomeDirectory,
+    happyHomeDirectory: canonicalHappyHome,
     token: account.token,
     secret: Buffer.from(account.secret, 'base64'),
     machineId: identity.machineID,
@@ -785,9 +1355,9 @@ async function cmdPair(cfg, accountFile) {
 }
 
 async function cmdRun(cfg) {
-  const stateDir = ensurePrivateExt4StateDir(cfg.wslStateDir);
+  const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
-  injectBundledPath();
+  injectBundledPath(cfg);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
   const owner = await readPrivateJson(join(stateDir, 'owner.json'));
@@ -795,7 +1365,7 @@ async function cmdRun(cfg) {
   if (!userID || userID === 'UNSET_USER_ID') {
     throw new Error('WORKER_NOT_PAIRED_USER_ID_MISSING');
   }
-  const happyHomeDirectory = join(stateDir, 'happy');
+  const happyHomeDirectory = realpathSync(join(stateDir, 'happy'));
   if (!existsSync(join(happyHomeDirectory, 'access.key'))) {
     throw new Error('WORKER_NOT_PAIRED_ACCESS_KEY_MISSING');
   }
@@ -808,12 +1378,27 @@ async function cmdRun(cfg) {
   process.env.HAPPY_HOME_DIR = happyHomeDirectory;
   process.env.HAPPY_SERVER_URL = relayURL;
   process.env.HAPPY_PROVIDER_RUNTIME_ENV_FILE = runtimeEnvFilePath(stateDir);
+  process.env.HAPPY_PROVIDER_STATE_DIR = stateDir;
 
   for (const agentKey of ['codex', 'claude']) {
     const entry = runtimeEnv.byAgent?.[agentKey];
     if (!entry) continue;
     for (const key of entry.unset || []) delete process.env[key];
     for (const [key, val] of Object.entries(entry.set || {})) process.env[key] = val;
+  }
+
+  if (IS_WIN) {
+    const existing = isWorkerRunning(stateDir);
+    if (existing.running && existing.pid && existing.pid !== process.pid) {
+      throw new Error(`WORKER_ALREADY_RUNNING:${existing.pid}`);
+    }
+    await writePrivate(join(stateDir, 'worker.pid'), `${process.pid}\n`);
+    await writePrivate(join(stateDir, 'worker.proc.json'), JSON.stringify({
+      pid: process.pid,
+      startedAt: Date.now(),
+      runtimeMode: 'windows',
+      execPath: process.execPath,
+    }, null, 2) + '\n');
   }
 
   const workerConfigPath = join(stateDir, 'worker.json');
@@ -834,16 +1419,140 @@ async function cmdRun(cfg) {
   statusObj.workerProcess = { running: true, pid: process.pid };
   await writeExportedFiles(cfg, registration, statusObj);
   logEvent('WORKER_STARTING', {
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     pid: process.pid,
     workerID: registration.id,
     machineID: registration.machineID,
     endpoint,
+    effectiveProjectDir: projectInfo.effectiveProjectDir,
     wslProjectDir: projectInfo.wslProjectDir,
     hasSslCertFile: Boolean(process.env.SSL_CERT_FILE),
   });
 
-  const { automationWorkerMain } = await import(join(runtimeRoot, 'packages/happy-cli/dist/daemon/automationMain.mjs'));
-  await automationWorkerMain(['--config', workerConfigPath], runtimeEnv.byAgent?.codex?.defaultModel || cfg.model || 'gpt-6.1-sol');
+  const { automationWorkerMain } = await importLocalModule(
+    join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
+  );
+  try {
+    await automationWorkerMain(['--config', workerConfigPath], runtimeEnv.byAgent?.codex?.defaultModel || cfg.model || 'gpt-6.1-sol');
+  } finally {
+    if (IS_WIN) {
+      try {
+        const curPid = existsSync(join(stateDir, 'worker.pid')) ? Number(readFileSync(join(stateDir, 'worker.pid'), 'utf8').trim()) : null;
+        if (curPid === process.pid) {
+          rmSync(join(stateDir, 'worker.pid'), { force: true });
+          rmSync(join(stateDir, 'worker.proc.json'), { force: true });
+        }
+      } catch {}
+    }
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cmdWorkerStatus(cfg) {
+  const stateDir = ensurePrivateStateDir(cfg);
+  const proc = isWorkerRunning(stateDir);
+  if (proc.running && proc.pid) {
+    process.stdout.write(`RUNNING:${proc.pid}\n`);
+  } else {
+    process.stdout.write('STOPPED\n');
+  }
+}
+
+async function cmdStopWorker(cfg) {
+  const stateDir = ensurePrivateStateDir(cfg);
+  const proc = isWorkerRunning(stateDir);
+  const pidsToStop = new Set();
+  if (proc.running && proc.pid) pidsToStop.add(proc.pid);
+
+  // Also check daemon.state.json for graceful HTTP /stop and daemon PID
+  let daemonPort = null;
+  const daemonStateFile = join(stateDir, 'happy', 'daemon.state.json');
+  if (existsSync(daemonStateFile)) {
+    try {
+      const ds = JSON.parse(readFileSync(daemonStateFile, 'utf8'));
+      if (Number.isInteger(ds?.httpPort) && ds.httpPort > 0 && ds.httpPort <= 65535) {
+        daemonPort = ds.httpPort;
+      }
+      if (Number.isInteger(ds?.pid) && ds.pid > 0 && isPidAlive(ds.pid)) {
+        pidsToStop.add(ds.pid);
+      }
+    } catch {}
+  }
+
+  if (pidsToStop.size === 0) {
+    rmSync(join(stateDir, 'worker.pid'), { force: true });
+    rmSync(join(stateDir, 'worker.proc.json'), { force: true });
+    process.stdout.write('ALREADY_STOPPED\n');
+    return;
+  }
+
+  if (daemonPort) {
+    try {
+      await fetch(`http://127.0.0.1:${daemonPort}/stop`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {}
+  }
+
+  const waitDead = async (ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      let anyAlive = false;
+      for (const pid of pidsToStop) {
+        if (isPidAlive(pid)) { anyAlive = true; break; }
+      }
+      if (!anyAlive) return true;
+      await delay(200);
+    }
+    return false;
+  };
+
+  // Wait generously for graceful HTTP /stop so detached child task runners stay alive for safe handoff.
+  if (!(await waitDead(12000))) {
+    for (const pid of pidsToStop) {
+      if (!isPidAlive(pid)) continue;
+      if (IS_WIN) {
+        try {
+          // Intentionally omit /T so force-stopping the Worker/daemon does not kill surviving detached sessions.
+          execFileSync('taskkill.exe', ['/PID', String(pid), '/F'], {
+            stdio: 'ignore',
+            timeout: 8000,
+            windowsHide: true,
+          });
+        } catch {}
+      } else {
+        try { process.kill(pid, 'SIGTERM'); } catch {}
+      }
+    }
+    if (!(await waitDead(3000)) && !IS_WIN) {
+      for (const pid of pidsToStop) {
+        if (isPidAlive(pid)) {
+          try { process.kill(pid, 'SIGKILL'); } catch {}
+        }
+      }
+      await waitDead(1500);
+    }
+  }
+
+  rmSync(join(stateDir, 'worker.pid'), { force: true });
+  rmSync(join(stateDir, 'worker.proc.json'), { force: true });
+  try {
+    const projectInfo = resolveProjectPath(cfg);
+    const identity = await loadOrCreateIdentity(stateDir);
+    const { registration, statusObj } = await buildStatusSummary(cfg, stateDir, identity, projectInfo, 'stopped');
+    await writeExportedFiles(cfg, registration, statusObj);
+  } catch {}
+  process.stdout.write('STOPPED\n');
 }
 
 const { cmd, flags } = parseArgs(process.argv.slice(2));
@@ -862,7 +1571,9 @@ try {
   else if (cmd === 'test-provider') await cmdTestProvider(cfg, flags['payload-file']);
   else if (cmd === 'pair') await cmdPair(cfg, flags['account-file']);
   else if (cmd === 'run') await cmdRun(cfg);
-  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run> --config <path>');
+  else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
+  else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
+  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker> --config <path>');
 } catch (err) {
   logEvent('ERROR', { message: err?.message || String(err) });
   process.stderr.write((err?.stack || String(err)) + '\n');

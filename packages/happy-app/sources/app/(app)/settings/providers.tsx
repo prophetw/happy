@@ -22,6 +22,7 @@ import {
     describeProtocolCompatibility,
     fetchProvidersForTarget,
     getCompatibleHarnessesForProtocol,
+    getLocalLauncherRuntimeMode,
     getModelProviderPreset,
     isProtocolCompatibleWithHarness,
     parseModelListInput,
@@ -363,14 +364,25 @@ function describeExecutorStatus(
     boundProfileId: string | null,
 ): { tone: ProviderStatusTone; label: string } {
     if (!exec) return { tone: 'neutral', label: '状态未知' };
-    if (!exec.installed) return { tone: 'warning', label: '未安装' };
-    if (boundProfileId) return { tone: 'success', label: '已绑定' };
-    if (exec.authenticated) {
-        if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
-        if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 官方账号' };
-        return { tone: 'success', label: '已认证' };
+    if (!exec.installed) return { tone: 'warning', label: '未发现' };
+    if (!exec.authenticated) return { tone: 'warning', label: '已发现 · 未认证' };
+    if (exec.canListModels === false) return { tone: 'warning', label: '已认证 · 无法列模型' };
+    if (exec.executable === false) return { tone: 'warning', label: '已认证 · 暂不可执行' };
+    if (boundProfileId) return { tone: 'success', label: '已绑定 · 可执行' };
+    if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
+    if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 本机账号' };
+    return { tone: 'success', label: '已认证 · 可执行' };
+}
+
+function describeModelCatalogSummary(exec: ModelProvidersResponse['executors']['codex'] | undefined): string {
+    if (!exec || !exec.installed) return '未探测';
+    if (exec.modelCatalogStatus === 'skipped_unauthenticated' || !exec.authenticated) return '未认证跳过';
+    if (exec.canListModels === true) {
+        if (typeof exec.modelsCount === 'number' && exec.modelsCount > 0) return `可列 ${exec.modelsCount} 个模型`;
+        return '可用（默认模型）';
     }
-    return { tone: 'warning', label: '未认证' };
+    if (exec.canListModels === false || exec.modelCatalogStatus === 'unavailable') return '不可获取';
+    return '待探测';
 }
 
 function describeSavedProfileStatus(
@@ -391,6 +403,7 @@ export default function ModelProvidersSettingsScreen() {
     const auth = useAuth();
     const allMachines = useAllMachines({ includeOffline: true });
     const localLauncherSupported = React.useMemo(() => canUseLocalProvidersApi(), []);
+    const localRuntimeMode = React.useMemo(() => getLocalLauncherRuntimeMode(), []);
 
     const targetOptions = React.useMemo<TargetOption[]>(() => {
         const list: TargetOption[] = [];
@@ -416,18 +429,19 @@ export default function ModelProvidersSettingsScreen() {
             }
         }
         if (localLauncherSupported) {
+            const isWsl = localRuntimeMode === 'wsl2';
             list.push({
                 key: 'local-launcher',
                 target: { kind: 'local-launcher' },
-                label: '本机 Windows 启动器 (127.0.0.1)',
-                host: '127.0.0.1 (WSL2 Worker)',
-                platform: 'windows-wsl2',
+                label: isWsl ? '本机 Windows 启动器 · WSL2 模式 (127.0.0.1)' : '本机 Windows 启动器 · 原生模式 (127.0.0.1)',
+                host: isWsl ? '127.0.0.1 (WSL2 Worker)' : '127.0.0.1 (Windows 原生 Worker)',
+                platform: isWsl ? 'windows-wsl2' : 'win32',
                 version: 'local',
                 online: true,
             });
         }
         return list;
-    }, [auth.isAuthenticated, allMachines, localLauncherSupported]);
+    }, [auth.isAuthenticated, allMachines, localLauncherSupported, localRuntimeMode]);
 
     const [selectedTargetKey, setSelectedTargetKey] = React.useState<string>('');
 
@@ -667,6 +681,8 @@ export default function ModelProvidersSettingsScreen() {
     const bindings = payload?.state.bindings ?? { codex: null, claude: null };
     const codexExec = payload?.executors.codex;
     const claudeExec = payload?.executors.claude;
+    const agyExec = payload?.executors.agy;
+    const codebuddyExec = payload?.executors.codebuddy;
 
     return (
         <>
@@ -819,8 +835,14 @@ export default function ModelProvidersSettingsScreen() {
                                                         当前方式：
                                                         {boundProfile
                                                             ? `自带 API Key → ${boundProfile.name}（模型 ${boundProfile.defaultModel}，密钥 ${boundProfile.apiKeyHint ?? '已配置'}）`
-                                                            : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未登录'}）${exec?.authenticated ? '，无需自带 Key' : '，可在目标机登录或绑定下方 API Key 配置'}`}
+                                                            : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未认证'}）${exec?.authenticated ? '，无需自带 Key' : '，可在目标机登录或绑定下方 API Key 配置'}`}
                                                     </Text>
+                                                    <Text style={styles.monoText}>
+                                                        能力分层：CLI {exec?.installed ? '已发现' : '未发现'} · 认证 {exec?.authenticated ? '已通过' : '未认证'} · 模型目录 {describeModelCatalogSummary(exec)} · 执行 {exec?.executable ? '就绪' : '不可用'}
+                                                    </Text>
+                                                    {exec?.unavailableReason && (
+                                                        <Text style={styles.bodyText}>不可用原因：{exec.unavailableReason}</Text>
+                                                    )}
                                                     {!exec?.installed && harness === 'claude' && (
                                                         <View style={styles.warningBox}>
                                                             <Text style={styles.bodyText}>
@@ -858,6 +880,30 @@ export default function ModelProvidersSettingsScreen() {
                                                 </View>
                                             );
                                         })}
+                                        {(agyExec || codebuddyExec) && (
+                                            <View style={styles.box} testID="provider-extra-executors">
+                                                <Text style={styles.subTitle}>其他自动发现执行器（复用本机登录态，不读取明文密钥）</Text>
+                                                {([
+                                                    ['agy', 'AGY (Antigravity CLI)', agyExec],
+                                                    ['codebuddy', 'CodeBuddy CLI', codebuddyExec],
+                                                ] as const).map(([key, title, exec]) => {
+                                                    if (!exec) return null;
+                                                    const st = describeExecutorStatus(exec, null);
+                                                    return (
+                                                        <View key={key} style={styles.rowBetween}>
+                                                            <View style={styles.titleWrap}>
+                                                                <Text style={styles.bodyText}>
+                                                                    {title}：{exec.installed ? `已发现${exec.version ? ` (${exec.version})` : ''}` : '未发现'}
+                                                                    {` · 模型目录：${describeModelCatalogSummary(exec)}`}
+                                                                    {exec.unavailableReason ? ` · ${exec.unavailableReason}` : ''}
+                                                                </Text>
+                                                            </View>
+                                                            <ProviderStatusBadge tone={st.tone} label={st.label} testID={`provider-executor-status-${key}`} />
+                                                        </View>
+                                                    );
+                                                })}
+                                            </View>
+                                        )}
                                         <View style={styles.row}>
                                             <Pressable style={styles.secondaryBtn} disabled={loading} onPress={() => void reload()}>
                                                 <Text style={styles.secondaryBtnText}>刷新执行器与配置探测</Text>

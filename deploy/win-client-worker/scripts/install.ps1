@@ -1,4 +1,6 @@
 ﻿param(
+    [ValidateSet("", "windows", "wsl2")]
+    [string]$RuntimeMode = "",
     [string]$InstallDir = "",
     [string]$InstanceName = "default",
     [int]$Port = 18765,
@@ -8,9 +10,14 @@
     [string]$IosTestFlightUrl = "",
     [string]$ProjectDir = "",
     [string]$WslDistro = "",
+    [string]$WslRuntimeArchive = "",
+    [string]$WslRuntimeUrl = "",
     [string]$CaCertPath = "",
     [string]$WorkerID = "",
     [string]$WorkerName = "",
+    [switch]$DownloadWslRuntime,
+    [switch]$AllowLoopbackHttpComponent,
+    [switch]$NonInteractive,
     [switch]$NoOpenBrowser,
     [switch]$NoDesktopShortcut,
     [switch]$SkipStart,
@@ -19,6 +26,7 @@
 
 $ErrorActionPreference = "Stop"
 
+$explicitRuntimeMode      = $PSBoundParameters.ContainsKey("RuntimeMode") -and -not [string]::IsNullOrWhiteSpace($RuntimeMode)
 $explicitInstallDir       = $PSBoundParameters.ContainsKey("InstallDir") -and -not [string]::IsNullOrWhiteSpace($InstallDir)
 $explicitInstanceName     = $PSBoundParameters.ContainsKey("InstanceName") -and -not [string]::IsNullOrWhiteSpace($InstanceName)
 $explicitPort             = $PSBoundParameters.ContainsKey("Port")
@@ -31,6 +39,10 @@ $explicitWslDistro        = $PSBoundParameters.ContainsKey("WslDistro") -and -no
 $explicitCaCertPath       = $PSBoundParameters.ContainsKey("CaCertPath")
 $explicitWorkerID         = $PSBoundParameters.ContainsKey("WorkerID") -and -not [string]::IsNullOrWhiteSpace($WorkerID)
 $explicitWorkerName       = $PSBoundParameters.ContainsKey("WorkerName") -and -not [string]::IsNullOrWhiteSpace($WorkerName)
+
+$inputRedirected = $false
+try { $inputRedirected = [Console]::IsInputRedirected } catch { $inputRedirected = $true }
+$isNonInteractive = [bool]($NonInteractive -or ($env:HAPPY_NON_INTERACTIVE -eq "1") -or $inputRedirected)
 
 function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
     $enc = New-Object System.Text.UTF8Encoding($false)
@@ -49,6 +61,22 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
         Remove-Item -Force $tmp -ErrorAction SilentlyContinue
         throw
     }
+}
+
+function Assert-CanonicalWindowsDir([string]$WinPath, [string]$Label) {
+    $trimmed = if ($WinPath) { $WinPath.Trim() } else { "" }
+    if (-not $trimmed) { throw "$Label must not be empty." }
+    if ($trimmed.StartsWith("\\")) {
+        throw "Unsupported Windows UNC path for $Label (drive-letter local path required, e.g. D:\my-project): $WinPath"
+    }
+    if ($trimmed -notmatch '^[A-Za-z]:[\\/]') {
+        throw "Unsupported Windows path for $Label (drive-letter local path required): $WinPath"
+    }
+    $full = [System.IO.Path]::GetFullPath($trimmed).TrimEnd('\')
+    if ($full -match '^[A-Za-z]:$') {
+        throw "$Label cannot be a drive root ($full\); please select a subdirectory."
+    }
+    return $full
 }
 
 function Convert-ToWslPath([string]$WinPath) {
@@ -130,6 +158,7 @@ function Get-NormalizedDirPrefix([string]$DirPath) {
 function Inspect-TargetInstallProcesses([string]$TargetInstallDir) {
     $dirPrefix = Get-NormalizedDirPrefix $TargetInstallDir
     $serverScript = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "launcher\server.mjs"))
+    $workerScript = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "worker-win\worker-bootstrap.mjs"))
     $configFile = [System.IO.Path]::GetFullPath((Join-Path $TargetInstallDir "config.json"))
     $pidFile = Join-Path $TargetInstallDir "launcher.pid"
     $recordedPid = $null
@@ -141,6 +170,7 @@ function Inspect-TargetInstallProcesses([string]$TargetInstallDir) {
     }
 
     $launcherProcs = @()
+    $workerProcs = @()
     $otherDirProcs = @()
     $allProcs = @()
     try {
@@ -158,27 +188,30 @@ function Inspect-TargetInstallProcesses([string]$TargetInstallDir) {
             ($cmd.IndexOf($serverScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
             (($cmd.IndexOf("server.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
         )
+        $cmdTargetsWorker = (
+            ($cmd.IndexOf($workerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            (($cmd.IndexOf("worker-bootstrap.mjs", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($cmd.IndexOf($configFile, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))
+        )
         $isRecordedLauncher = ($null -ne $recordedPid -and [int]$proc.ProcessId -eq $recordedPid -and ($exeUnderDir -or $cmdTargetsLauncher))
 
+        $entry = [PSCustomObject]@{
+            ProcessId      = [int]$proc.ProcessId
+            Name           = [string]$proc.Name
+            ExecutablePath = $exe
+            CommandLine    = $cmd
+        }
         if ($isRecordedLauncher -or ($cmdTargetsLauncher -and ($exeUnderDir -or ($proc.Name -ieq "node.exe")))) {
-            $launcherProcs += [PSCustomObject]@{
-                ProcessId      = [int]$proc.ProcessId
-                Name           = [string]$proc.Name
-                ExecutablePath = $exe
-                CommandLine    = $cmd
-            }
+            $launcherProcs += $entry
+        } elseif ($cmdTargetsWorker -and ($exeUnderDir -or ($proc.Name -ieq "node.exe"))) {
+            $workerProcs += $entry
         } elseif ($exeUnderDir) {
-            $otherDirProcs += [PSCustomObject]@{
-                ProcessId      = [int]$proc.ProcessId
-                Name           = [string]$proc.Name
-                ExecutablePath = $exe
-                CommandLine    = $cmd
-            }
+            $otherDirProcs += $entry
         }
     }
 
     return [PSCustomObject]@{
         LauncherProcesses = @($launcherProcs)
+        WorkerProcesses   = @($workerProcs)
         OtherDirProcesses = @($otherDirProcs)
         RecordedPid       = $recordedPid
     }
@@ -200,6 +233,8 @@ function Test-FileUnlockedForWrite([string]$FilePath) {
 function Get-LockedInstallFiles([string]$TargetInstallDir) {
     $candidates = @(
         (Join-Path $TargetInstallDir "runtime-win\node.exe"),
+        (Join-Path $TargetInstallDir "runtime-win\codex\bin\codex.exe"),
+        (Join-Path $TargetInstallDir "worker-win\worker-bootstrap.mjs"),
         (Join-Path $TargetInstallDir "launcher\server.mjs"),
         (Join-Path $TargetInstallDir "config.json"),
         (Join-Path $TargetInstallDir "VERSION"),
@@ -216,7 +251,6 @@ function Get-LockedInstallFiles([string]$TargetInstallDir) {
 
 function Copy-TreeSafe([string]$Src, [string]$Dst) {
     New-Item -ItemType Directory -Path $Dst -Force | Out-Null
-    # robocopy handles paths > MAX_PATH (260 chars); bound retries/wait so locked files fail fast instead of hanging.
     $output = & robocopy.exe $Src $Dst /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP 2>&1
     $rc = $LASTEXITCODE
     if ($rc -ge 8) {
@@ -225,9 +259,228 @@ function Copy-TreeSafe([string]$Src, [string]$Dst) {
     }
 }
 
-function Copy-BackupTree([string]$Src, [string]$Dst) {
-    if (-not (Test-Path $Src)) { return }
-    Copy-TreeSafe $Src $Dst
+function Harden-WindowsPrivateDirAcl([string]$DirPath) {
+    New-Item -ItemType Directory -Path $DirPath -Force | Out-Null
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (-not $sid) { throw "Could not resolve current Windows user SID for ACL protection." }
+    $aclOut = & icacls.exe $DirPath /inheritance:r /grant:r "*${sid}:(OI)(CI)F" /T /C 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply NTFS private ACL on '$DirPath': $aclOut"
+    }
+    return $sid
+}
+
+function Run-NodeWithOptionalCa([string]$NodeExe, [string[]]$NodeArgs, [string]$CaPath) {
+    $hadOld = Test-Path Env:NODE_EXTRA_CA_CERTS
+    $oldVal = if ($hadOld) { $env:NODE_EXTRA_CA_CERTS } else { $null }
+    $oldEap = $ErrorActionPreference
+    try {
+        if ($CaPath) { $env:NODE_EXTRA_CA_CERTS = $CaPath }
+        $ErrorActionPreference = "Continue"
+        $out = & $NodeExe @NodeArgs 2>&1
+        $rc = $LASTEXITCODE
+        $text = (($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
+        return [PSCustomObject]@{ ExitCode = $rc; Output = $text }
+    } finally {
+        $ErrorActionPreference = $oldEap
+        if ($hadOld) { $env:NODE_EXTRA_CA_CERTS = $oldVal }
+        else { Remove-Item Env:NODE_EXTRA_CA_CERTS -ErrorAction SilentlyContinue }
+    }
+}
+
+function Check-WslAvailability([bool]$SimulateMissing, [string]$RequestedDistro) {
+    $wslCmd = if ($SimulateMissing) { $null } else { Get-Command wsl.exe -ErrorAction SilentlyContinue }
+    if (-not $wslCmd) {
+        return [PSCustomObject]@{
+            Available = $false
+            Reason    = "NO_WSL_EXE"
+            Message   = "wsl.exe was not found on this machine."
+            Distro    = ""
+        }
+    }
+    $rawDistros = & wsl.exe --list --quiet 2>$null
+    $distros = @($rawDistros | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -and $_ -notlike "docker-desktop*" })
+    if ($distros.Count -eq 0) {
+        return [PSCustomObject]@{
+            Available = $false
+            Reason    = "NO_LINUX_DISTRO"
+            Message   = "WSL2 is installed, but no usable Linux distribution (other than docker-desktop) was found."
+            Distro    = ""
+        }
+    }
+    if ($RequestedDistro) {
+        if ($distros -notcontains $RequestedDistro) {
+            return [PSCustomObject]@{
+                Available = $false
+                Reason    = "DISTRO_NOT_FOUND"
+                Message   = "Requested WSL2 distribution '$RequestedDistro' was not found. Available: $($distros -join ', ')."
+                Distro    = ""
+            }
+        }
+        return [PSCustomObject]@{ Available = $true; Reason = ""; Message = ""; Distro = $RequestedDistro }
+    }
+    return [PSCustomObject]@{ Available = $true; Reason = ""; Message = ""; Distro = $distros[0] }
+}
+
+function Test-PinnedFileHash([string]$FilePath, [string]$ExpectedSha256, [long]$ExpectedSize) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return [PSCustomObject]@{ Ok = $false; Code = "NOT_FOUND"; ActualSha256 = ""; ActualSize = 0L }
+    }
+    $item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+    $actualSize = [long]$item.Length
+    $actualSha = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ExpectedSize -gt 0 -and $actualSize -ne $ExpectedSize) {
+        return [PSCustomObject]@{ Ok = $false; Code = "SIZE_MISMATCH"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+    }
+    if ($actualSha -ne $ExpectedSha256.ToLowerInvariant()) {
+        return [PSCustomObject]@{ Ok = $false; Code = "CHECKSUM_MISMATCH"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+    }
+    return [PSCustomObject]@{ Ok = $true; Code = "OK"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+}
+
+function Resolve-WslRuntimeComponent(
+    [string]$PkgRoot,
+    [object]$DefaultsObj,
+    [string]$ExplicitArchive,
+    [string]$ExplicitUrl,
+    [bool]$AllowDownloadDefault,
+    [bool]$AllowLoopbackHttp,
+    [bool]$NonInteractiveMode,
+    [string]$BundledNodeExe,
+    [string]$CaCert
+) {
+    $comp = if ($DefaultsObj -and $DefaultsObj.wsl2Component) { $DefaultsObj.wsl2Component } else { $null }
+    $pinnedFilename = if ($comp -and $comp.filename) { [string]$comp.filename } else { "worker-runtime-linux-x64.tar.gz" }
+    $pinnedSha256 = if ($comp -and $comp.sha256) { ([string]$comp.sha256).Trim().ToLowerInvariant() } else { "" }
+    $pinnedSize = if ($comp -and $null -ne $comp.sizeBytes) { [long]$comp.sizeBytes } else { 0L }
+    $pinnedUrl = if ($comp -and $comp.downloadUrl) { ([string]$comp.downloadUrl).Trim() } else { "" }
+    $trustedOrigins = @()
+    if ($comp -and $comp.trustedOrigins) {
+        $trustedOrigins = @($comp.trustedOrigins | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    }
+    if (-not $pinnedSha256 -or $pinnedSha256 -notmatch '^[a-f0-9]{64}$') {
+        throw "Invalid or missing pinned SHA-256 for WSL2 optional component in defaults.json."
+    }
+
+    while ($true) {
+        # 1. Local offline archive resolution (explicit flag -> package dir -> parent dir -> legacy name)
+        $localCandidate = ""
+        if (-not [string]::IsNullOrWhiteSpace($ExplicitArchive)) {
+            $localCandidate = [System.IO.Path]::GetFullPath($ExplicitArchive.Trim())
+            if (-not (Test-Path -LiteralPath $localCandidate -PathType Leaf)) {
+                [Console]::Error.WriteLine("[WSL2_COMPONENT_MISSING] Specified -WslRuntimeArchive not found: $localCandidate")
+                return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+            }
+        } else {
+            $parentDir = Split-Path -Parent $PkgRoot
+            $searchPaths = @((Join-Path $PkgRoot $pinnedFilename))
+            if ($parentDir) {
+                $searchPaths += (Join-Path $parentDir $pinnedFilename)
+            }
+            $searchPaths += (Join-Path $PkgRoot "worker-runtime-linux-x64.tar.gz")
+            foreach ($cand in $searchPaths) {
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    $localCandidate = $cand
+                    break
+                }
+            }
+        }
+
+        if ($localCandidate) {
+            Write-Host "  - Verifying local WSL2 component SHA-256: $localCandidate"
+            $check = Test-PinnedFileHash $localCandidate $pinnedSha256 $pinnedSize
+            if ($check.Ok) {
+                Write-Host "  - WSL2 component verified (SHA-256=$($check.ActualSha256.Substring(0,16))..., $($check.ActualSize) bytes)"
+                return [PSCustomObject]@{ Status = "ok"; ArchivePath = $localCandidate; CleanupTemp = $false; ExitCode = 0 }
+            }
+            [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Refusing corrupted or version-mismatched WSL2 component: $localCandidate")
+            [Console]::Error.WriteLine("  Expected SHA-256: $pinnedSha256 (size=$pinnedSize)")
+            [Console]::Error.WriteLine("  Actual   SHA-256: $($check.ActualSha256) (size=$($check.ActualSize), code=$($check.Code))")
+            if (-not $NonInteractiveMode) {
+                $ans = (Read-Host "Component invalid. [W] Switch to Native Windows mode / [A] Abort? [W/a]").Trim().ToLowerInvariant()
+                if ($ans -eq "" -or $ans -eq "w" -or $ans -eq "windows") {
+                    return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+                }
+            }
+            return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+        }
+
+        # 2. On-demand download ONLY when explicit -WslRuntimeUrl OR pinned HTTPS URL + explicit consent
+        $targetUrl = ""
+        $trustedOrigin = ""
+        if (-not [string]::IsNullOrWhiteSpace($ExplicitUrl)) {
+            $targetUrl = $ExplicitUrl.Trim()
+        } elseif ($pinnedUrl) {
+            if ($AllowDownloadDefault) {
+                $targetUrl = $pinnedUrl
+                if ($trustedOrigins.Count -gt 0) { $trustedOrigin = $trustedOrigins[0] }
+            } elseif (-not $NonInteractiveMode) {
+                $dlConsent = (Read-Host "Optional WSL2 component '$pinnedFilename' not found locally. Download from '$pinnedUrl' and verify SHA-256? [y/N]").Trim().ToLowerInvariant()
+                if ($dlConsent -eq "y" -or $dlConsent -eq "yes") {
+                    $targetUrl = $pinnedUrl
+                    if ($trustedOrigins.Count -gt 0) { $trustedOrigin = $trustedOrigins[0] }
+                }
+            }
+        }
+
+        if ($targetUrl) {
+            $downloader = Join-Path $PkgRoot "scripts\download-component.mjs"
+            if (-not (Test-Path -LiteralPath $downloader -PathType Leaf)) {
+                throw "Missing component downloader script at '$downloader'."
+            }
+            $tempDest = Join-Path ([System.IO.Path]::GetTempPath()) "happy-wsl2-$PID-$([Guid]::NewGuid().ToString('N').Substring(0,8))-$pinnedFilename"
+            Write-Host "  - Downloading optional WSL2 component on demand from: $targetUrl"
+            $dlArgs = @(
+                $downloader,
+                "--url", $targetUrl,
+                "--out", $tempDest,
+                "--expected-sha256", $pinnedSha256
+            )
+            if ($pinnedSize -gt 0) { $dlArgs += @("--expected-size", [string]$pinnedSize) }
+            if ($trustedOrigin) { $dlArgs += @("--trusted-origin", $trustedOrigin) }
+            if ($AllowLoopbackHttp) { $dlArgs += "--allow-loopback-http" }
+            $dlRes = Run-NodeWithOptionalCa $BundledNodeExe $dlArgs $CaCert
+            if ($dlRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $tempDest -PathType Leaf)) {
+                $recheck = Test-PinnedFileHash $tempDest $pinnedSha256 $pinnedSize
+                if ($recheck.Ok) {
+                    Write-Host "  - Downloaded WSL2 component verified (SHA-256=$($recheck.ActualSha256.Substring(0,16))..., $($recheck.ActualSize) bytes)"
+                    return [PSCustomObject]@{ Status = "ok"; ArchivePath = $tempDest; CleanupTemp = $true; ExitCode = 0 }
+                }
+                Remove-Item -Force $tempDest -ErrorAction SilentlyContinue
+                [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Post-download verification failed for '$targetUrl'.")
+            } else {
+                Remove-Item -Force $tempDest -ErrorAction SilentlyContinue
+                if ($dlRes.ExitCode -eq 11) {
+                    [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Downloaded WSL2 component failed SHA-256 / size check and was deleted: $($dlRes.Output)")
+                } else {
+                    [Console]::Error.WriteLine("[WSL2_COMPONENT_DOWNLOAD_FAILED] Could not download optional WSL2 component: $($dlRes.Output)")
+                }
+            }
+            if (-not $NonInteractiveMode) {
+                $retryAns = (Read-Host "WSL2 component download/verification failed. [R]etry / [W] Switch to Native Windows / [A] Abort? [r/w/A]").Trim().ToLowerInvariant()
+                if ($retryAns -eq "r" -or $retryAns -eq "retry") { continue }
+                if ($retryAns -eq "w" -or $retryAns -eq "windows") {
+                    return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+                }
+            }
+            return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+        }
+
+        # 3. Missing component with no offline file and no explicit download URL/consent
+        [Console]::Error.WriteLine("[WSL2_COMPONENT_MISSING] Optional WSL2 Linux runtime component is not bundled in the slim Native Windows ZIP.")
+        [Console]::Error.WriteLine("  Expected file   : $pinnedFilename")
+        [Console]::Error.WriteLine("  Pinned SHA-256  : $pinnedSha256")
+        [Console]::Error.WriteLine("  Offline option  : Place '$pinnedFilename' next to the unzipped 'happy-win' folder or pass -WslRuntimeArchive <path>")
+        [Console]::Error.WriteLine("  On-demand option: Pass -WslRuntimeUrl <https-url> (SHA-256 verified before unpack)")
+        [Console]::Error.WriteLine("  Native option   : Re-run with -RuntimeMode windows (default, full offline, no WSL2 required)")
+        if (-not $NonInteractiveMode) {
+            $ans = (Read-Host "Switch explicitly to Native Windows mode (no WSL2 component needed)? [Y/n]").Trim().ToLowerInvariant()
+            if ($ans -eq "" -or $ans -eq "y" -or $ans -eq "yes") {
+                return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+            }
+        }
+        return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+    }
 }
 
 $PackageRoot = Split-Path -Parent $PSScriptRoot
@@ -237,14 +490,14 @@ if (-not $explicitInstallDir) {
 }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 
-# Read optional defaults.json (non-secret defaultRelayUrl / defaultRemoteOrigin / mobileDownloads only)
+# Read optional defaults.json (non-secret defaultRelayUrl / mobileDownloads only)
 $defaultsPath = Join-Path $PackageRoot "defaults.json"
 $pkgDefaults = $null
 if (Test-Path $defaultsPath) {
     try { $pkgDefaults = Get-Content -Raw -Encoding UTF8 $defaultsPath | ConvertFrom-Json } catch {}
 }
 
-# Detect & validate existing installation config BEFORE modifying anything
+# Detect existing installation config if reinstalling into the same directory
 $configPath = Join-Path $InstallDir "config.json"
 $hasExistingConfig = Test-Path -LiteralPath $configPath -PathType Leaf
 $existingConfig = $null
@@ -256,11 +509,147 @@ if ($hasExistingConfig) {
             throw "config.json root must be a JSON object."
         }
     } catch {
-        throw "Refusing to overwrite unreadable existing config '$configPath': $($_.Exception.Message). Please inspect or back up config.json before upgrading."
+        throw "Refusing to overwrite unreadable existing config '$configPath': $($_.Exception.Message)"
     }
 }
 
-# Resolve effective instance name (preserve existing unless explicitly overridden)
+$existingMode = ""
+if ($hasExistingConfig) {
+    if ($existingConfig.runtimeMode -eq "windows" -or $existingConfig.runtimeMode -eq "wsl2") {
+        $existingMode = [string]$existingConfig.runtimeMode
+    } elseif ($existingConfig.wslDistro -and $existingConfig.wslRuntimeDir) {
+        $existingMode = "wsl2"
+    }
+}
+
+# Step 0: Resolve RuntimeMode (default = windows; interactive lets user choose with 1 preselected)
+$resolvedRuntimeMode = ""
+if ($explicitRuntimeMode) {
+    $resolvedRuntimeMode = $RuntimeMode.ToLowerInvariant()
+} elseif ($existingMode) {
+    $resolvedRuntimeMode = $existingMode
+} elseif (-not $isNonInteractive) {
+    Write-Host ""
+    Write-Host "Select Happy Worker runtime environment:"
+    Write-Host "  [1] Native Windows (Default, Recommended - no WSL2 or preinstalled Node.js required)"
+    Write-Host "  [2] WSL2 Linux     (Optional - requires existing WSL2 + Linux distribution)"
+    while ($true) {
+        $choice = (Read-Host "Choose runtime [1/2, Enter=1]").Trim()
+        if ($choice -eq "" -or $choice -eq "1" -or $choice.ToLowerInvariant() -eq "windows") {
+            $resolvedRuntimeMode = "windows"
+            break
+        } elseif ($choice -eq "2" -or $choice.ToLowerInvariant() -eq "wsl2") {
+            $resolvedRuntimeMode = "wsl2"
+            break
+        }
+        Write-Host "Invalid input '$choice'. Please enter 1 (Native Windows) or 2 (WSL2 Linux)."
+    }
+} else {
+    $resolvedRuntimeMode = "windows"
+}
+
+if ($existingMode -and $existingMode -ne $resolvedRuntimeMode) {
+    Write-Warning "Switching runtime mode for instance '$InstallDir': $existingMode -> $resolvedRuntimeMode."
+    Write-Warning "Each runtime mode uses its own private state and local executor environment; existing mode processes will be stopped cleanly to prevent concurrent conflicts."
+}
+
+# Only check WSL2 prerequisites when WSL2 mode is explicitly chosen
+$resolvedWslDistro = ""
+if ($resolvedRuntimeMode -eq "wsl2") {
+    $requestedDistro = ""
+    if ($explicitWslDistro) {
+        $requestedDistro = $WslDistro.Trim()
+    } elseif ($hasExistingConfig -and $existingConfig.wslDistro -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.wslDistro)) {
+        $requestedDistro = ([string]$existingConfig.wslDistro).Trim()
+    }
+    $wslCheck = Check-WslAvailability $SimulateMissingWsl $requestedDistro
+    if (-not $wslCheck.Available) {
+        [Console]::Error.WriteLine("[WSL2_UNAVAILABLE] $($wslCheck.Message)")
+        [Console]::Error.WriteLine("Happy installer will NOT auto-enable WSL2, request admin rights, or silently fall back.")
+        if (-not $isNonInteractive) {
+            $fallbackAnswer = (Read-Host "Switch to Native Windows mode (no WSL2 required) and continue? [Y/n]").Trim().ToLowerInvariant()
+            if ($fallbackAnswer -eq "" -or $fallbackAnswer -eq "y" -or $fallbackAnswer -eq "yes") {
+                $resolvedRuntimeMode = "windows"
+                Write-Host "Switched explicitly to Native Windows mode."
+            } else {
+                [Console]::Error.WriteLine("Cancelled. To use WSL2 mode, manually install a Linux distro (e.g. 'wsl --install -d Ubuntu-24.04') or re-run with -RuntimeMode windows.")
+                exit 2
+            }
+        } else {
+            [Console]::Error.WriteLine("Non-interactive WSL2 install aborted. Use '-RuntimeMode windows' (default, no WSL2 needed) or install WSL2 manually first.")
+            exit 2
+        }
+    } else {
+        $resolvedWslDistro = $wslCheck.Distro
+    }
+}
+
+Write-Host "[1/6] Checking prerequisites for runtime mode '$resolvedRuntimeMode' (per-user, no admin required)..."
+$bundledNode = Join-Path $PackageRoot "runtime-win\node.exe"
+if (-not (Test-Path -LiteralPath $bundledNode -PathType Leaf)) {
+    throw "Bundled Windows Node.js missing at '$bundledNode'. Complete package is required."
+}
+$nodeVersion = (& $bundledNode -v).Trim()
+Write-Host "  - Runtime Mode  : $resolvedRuntimeMode"
+Write-Host "  - Bundled Node  : $bundledNode ($nodeVersion) - no system Node.js required"
+
+# Pre-resolve custom CA path early so on-demand optional WSL2 component download honors it too
+$earlyCaPath = ""
+if ($explicitCaCertPath) {
+    $earlyCaPath = $CaCertPath.Trim()
+} elseif ($hasExistingConfig -and $null -ne $existingConfig.caCertPath) {
+    $earlyCaPath = ([string]$existingConfig.caCertPath).Trim()
+}
+if ($earlyCaPath) {
+    $earlyCaPath = [System.IO.Path]::GetFullPath($earlyCaPath)
+    if (-not (Test-Path -LiteralPath $earlyCaPath -PathType Leaf)) {
+        throw "Custom CA certificate file not found: $earlyCaPath"
+    }
+}
+
+# For WSL2 mode, resolve and SHA-256 verify the optional WSL2 runtime component BEFORE mutating any files or services
+$verifiedWslRuntimeArchive = ""
+$cleanupTempWslArchive = $false
+if ($resolvedRuntimeMode -eq "wsl2") {
+    Write-Host "  - WSL2 Distro   : $resolvedWslDistro"
+    $compResult = Resolve-WslRuntimeComponent `
+        -PkgRoot $PackageRoot `
+        -DefaultsObj $pkgDefaults `
+        -ExplicitArchive $WslRuntimeArchive `
+        -ExplicitUrl $WslRuntimeUrl `
+        -AllowDownloadDefault ([bool]$DownloadWslRuntime) `
+        -AllowLoopbackHttp ([bool]$AllowLoopbackHttpComponent) `
+        -NonInteractiveMode $isNonInteractive `
+        -BundledNodeExe $bundledNode `
+        -CaCert $earlyCaPath
+    if ($compResult.Status -eq "switch_windows") {
+        $resolvedRuntimeMode = "windows"
+        $resolvedWslDistro = ""
+        Write-Host "  - Switched explicitly to Native Windows mode."
+    } elseif ($compResult.Status -ne "ok") {
+        exit ([int]$compResult.ExitCode)
+    } else {
+        $verifiedWslRuntimeArchive = [string]$compResult.ArchivePath
+        $cleanupTempWslArchive = [bool]$compResult.CleanupTemp
+    }
+}
+
+if ($resolvedRuntimeMode -eq "windows") {
+    $bundledWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
+    $bundledWorkerDir = Join-Path $PackageRoot "worker-win"
+    $bundledBootstrap = Join-Path $bundledWorkerDir "worker-bootstrap.mjs"
+    if (-not (Test-Path -LiteralPath $bundledWorkerTar -PathType Leaf) -and -not (Test-Path -LiteralPath $bundledBootstrap -PathType Leaf)) {
+        throw "Bundled Windows Worker runtime missing (expected worker-runtime-win-x64.tar.gz or worker-win\worker-bootstrap.mjs)."
+    }
+    $bundledCodex = Join-Path $PackageRoot "runtime-win\codex\bin\codex.exe"
+    if (Test-Path -LiteralPath $bundledCodex -PathType Leaf) {
+        Write-Host "  - Bundled Codex : $bundledCodex (portable Windows x64)"
+    } else {
+        Write-Warning "Bundled Windows codex.exe not found at '$bundledCodex'; only locally installed CLIs will be available."
+    }
+}
+
+# Resolve effective instance name
 if ($explicitInstanceName) {
     $SafeInstance = ($InstanceName -replace '[^A-Za-z0-9._-]', '_')
 } elseif ($hasExistingConfig -and $existingConfig.instanceName -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.instanceName)) {
@@ -269,7 +658,7 @@ if ($explicitInstanceName) {
     $SafeInstance = $initialSafeInstance
 }
 
-# Resolve effective Port (preserve existing unless explicitly overridden)
+# Resolve Port
 $preferredPort = $Port
 if (-not $explicitPort -and $hasExistingConfig -and $null -ne $existingConfig.port) {
     $parsedExistingPort = 0
@@ -281,33 +670,38 @@ if ($preferredPort -lt 1024 -or $preferredPort -gt 65535) {
     throw "Port must be an integer between 1024 and 65535 (got $preferredPort)."
 }
 
-# Resolve effective ProjectDir (preserve existing unless explicitly overridden)
+# Resolve ProjectDir
 if ($explicitProjectDir) {
-    $ProjectDir = [System.IO.Path]::GetFullPath($ProjectDir)
+    $ProjectDir = Assert-CanonicalWindowsDir $ProjectDir "ProjectDir"
 } elseif ($hasExistingConfig -and $existingConfig.windowsProjectDir -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.windowsProjectDir)) {
-    $ProjectDir = [System.IO.Path]::GetFullPath([string]$existingConfig.windowsProjectDir)
+    $ProjectDir = Assert-CanonicalWindowsDir ([string]$existingConfig.windowsProjectDir) "ProjectDir"
 } else {
-    $ProjectDir = [System.IO.Path]::GetFullPath((Join-Path $InstallDir "workspace"))
+    $ProjectDir = Assert-CanonicalWindowsDir (Join-Path $InstallDir "workspace") "ProjectDir"
 }
-# Validate Windows->WSL project path up-front before touching disk
-$wslProjectDir = Convert-ToWslPath $ProjectDir
 
-# Resolve WorkerID & WorkerName (preserve existing unless explicitly overridden)
+$wslProjectDir = ""
+if ($resolvedRuntimeMode -eq "wsl2") {
+    $wslProjectDir = Convert-ToWslPath $ProjectDir
+}
+
+# Resolve WorkerID & WorkerName
 $hostSanitized = ($env:COMPUTERNAME.ToLowerInvariant() -replace '[^a-z0-9_-]', '-')
 if ($explicitWorkerID) {
     $resolvedWorkerID = $WorkerID.Trim()
-} elseif ($hasExistingConfig -and $existingConfig.workerID -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.workerID)) {
+} elseif ($hasExistingConfig -and $existingMode -eq $resolvedRuntimeMode -and $existingConfig.workerID -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.workerID)) {
     $resolvedWorkerID = ([string]$existingConfig.workerID).Trim()
 } else {
-    $resolvedWorkerID = "win-$hostSanitized-$SafeInstance"
+    $prefix = if ($resolvedRuntimeMode -eq "wsl2") { "wsl" } else { "win" }
+    $resolvedWorkerID = "$prefix-$hostSanitized-$SafeInstance"
     if ($resolvedWorkerID.Length -gt 64) { $resolvedWorkerID = $resolvedWorkerID.Substring(0, 64) }
 }
 if ($explicitWorkerName) {
     $resolvedWorkerName = $WorkerName.Trim()
-} elseif ($hasExistingConfig -and $existingConfig.workerName -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.workerName)) {
+} elseif ($hasExistingConfig -and $existingMode -eq $resolvedRuntimeMode -and $existingConfig.workerName -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.workerName)) {
     $resolvedWorkerName = ([string]$existingConfig.workerName).Trim()
 } else {
-    $resolvedWorkerName = "Windows WSL2 Worker ($env:COMPUTERNAME/$SafeInstance)"
+    $modeTag = if ($resolvedRuntimeMode -eq "wsl2") { "WSL2" } else { "Native" }
+    $resolvedWorkerName = "Windows $modeTag Worker ($env:COMPUTERNAME/$SafeInstance)"
 }
 
 $resolvedProjectID = if ($hasExistingConfig -and $existingConfig.projectID -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.projectID)) {
@@ -318,7 +712,7 @@ $resolvedModel = if ($hasExistingConfig -and $existingConfig.model -and -not [st
     ([string]$existingConfig.model).Trim()
 } else { "gpt-6.1-sol" }
 
-# Resolve CaCertPath (preserve existing unless explicitly overridden; explicit "" clears)
+# Resolve CaCertPath
 if ($explicitCaCertPath) {
     $resolvedCaCertPath = $CaCertPath.Trim()
 } elseif ($hasExistingConfig -and $null -ne $existingConfig.caCertPath) {
@@ -332,10 +726,12 @@ if ($resolvedCaCertPath) {
     if (-not (Test-Path -LiteralPath $resolvedCaCertPath -PathType Leaf)) {
         throw "Custom CA certificate file not found: $resolvedCaCertPath"
     }
-    $wslCaCertPath = Convert-ToWslPath $resolvedCaCertPath
+    if ($resolvedRuntimeMode -eq "wsl2") {
+        $wslCaCertPath = Convert-ToWslPath $resolvedCaCertPath
+    }
 }
 
-# Resolve Relay / Control URLs (explicit flags > existing config > package defaults)
+# Resolve Relay / Control URLs
 $baseRelayPath = if ($hasExistingConfig -and $existingConfig.relayPath) {
     Normalize-PathPrefix ([string]$existingConfig.relayPath) "/home-relay"
 } elseif ($pkgDefaults -and $pkgDefaults.relayPath) {
@@ -385,7 +781,7 @@ if ($explicitRelayUrl -and $explicitRemoteOrigin) {
     $cleanRelayUrl = $parsedDefault.relayURL
 }
 
-# Resolve mobileDownloads (explicit > existing > package defaults > official)
+# Resolve mobileDownloads
 $existingMob = if ($hasExistingConfig -and $existingConfig.mobileDownloads) { $existingConfig.mobileDownloads } else { $null }
 $resolvedAndroidStoreUrl = if ($existingMob -and $existingMob.androidStoreUrl) {
     [string]$existingMob.androidStoreUrl
@@ -415,116 +811,75 @@ $resolvedIosTestFlightUrl = if ($explicitIosTestFlightUrl) {
     [string]$pkgDefaults.mobileDownloads.iosTestFlightUrl
 } else { "" }
 
-Write-Host "[1/6] Checking Windows prerequisites (per-user, no admin required)..."
-$bundledNode = Join-Path $PackageRoot "runtime-win\node.exe"
-$nodeSource = ""
-if (Test-Path $bundledNode) {
-    $nodeSource = $bundledNode
-    $nodeVersion = (& $bundledNode -v).Trim()
-    Write-Host "  - Windows Node.js: Bundled ($bundledNode, $nodeVersion) - no system Node required"
-} else {
-    $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
-    if (-not $nodeCmd) {
-        throw "Windows Node.js not found (neither bundled runtime-win\node.exe nor node.exe in PATH)."
+# Resolve WSL paths only if in WSL2 mode
+$wslOpsSh = ""
+$wslBase = ""
+$wslRuntimeDir = ""
+$wslStateDir = ""
+if ($resolvedRuntimeMode -eq "wsl2") {
+    $wslOpsSh = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
+    $wslHome = (& wsl.exe -d $resolvedWslDistro --exec /bin/bash $wslOpsSh home).Trim()
+    if (-not $wslHome -or -not $wslHome.StartsWith('/')) {
+        throw "Failed to resolve Linux HOME inside WSL2 distro '$resolvedWslDistro'."
     }
-    $nodeSource = $nodeCmd.Source
-    $nodeVersion = (& $nodeCmd.Source -v).Trim()
-    Write-Host "  - Windows Node.js: System ($nodeSource, $nodeVersion)"
+    $wslBase = "$wslHome/.local/share/happy-win-client/$SafeInstance"
+    $wslRuntimeDir = "$wslBase/runtime"
+    $wslStateDir = "$wslBase/state"
 }
 
-$wslCmd = if ($SimulateMissingWsl) { $null } else { Get-Command wsl.exe -ErrorAction SilentlyContinue }
-if (-not $wslCmd) {
-    [Console]::Error.WriteLine("[WSL2 REQUIRED]")
-    [Console]::Error.WriteLine("Happy Worker depends on Linux/POSIX semantics and runs inside WSL2 (without modifying system settings automatically).")
-    [Console]::Error.WriteLine("No usable WSL2 installation was detected. To continue, please explicitly run in an Administrator PowerShell and reboot once:")
-    [Console]::Error.WriteLine("  wsl --install -d Ubuntu-24.04")
-    [Console]::Error.WriteLine("Then re-run Install-Happy-Windows.cmd (no administrator rights needed for installation).")
-    exit 2
-}
-
-if (-not $explicitWslDistro) {
-    if ($hasExistingConfig -and $existingConfig.wslDistro -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.wslDistro)) {
-        $WslDistro = ([string]$existingConfig.wslDistro).Trim()
-    } else {
-        $rawDistros = & wsl.exe --list --quiet 2>$null
-        $distros = @($rawDistros | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -and $_ -notlike "docker-desktop*" })
-        if ($distros.Count -eq 0) {
-            [Console]::Error.WriteLine("[WSL2 DISTRO REQUIRED]")
-            [Console]::Error.WriteLine("WSL2 is present, but no Linux distribution (other than docker-desktop) is installed.")
-            [Console]::Error.WriteLine("Please explicitly install one (e.g. 'wsl --install -d Ubuntu-24.04'), complete initial Linux user setup, and re-run Install-Happy-Windows.cmd.")
-            exit 2
-        }
-        $WslDistro = $distros[0]
-    }
-}
-Write-Host "  - Target WSL2 distro: $WslDistro"
-
-$wslOpsSh = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
-$wslHome = (& wsl.exe -d $WslDistro --exec /bin/bash $wslOpsSh home).Trim()
-if (-not $wslHome -or -not $wslHome.StartsWith('/')) {
-    throw "Failed to resolve Linux HOME inside WSL2 distro '$WslDistro'."
-}
-$wslBase = if ($hasExistingConfig -and -not $explicitInstanceName -and $existingConfig.wslBaseDir -and ([string]$existingConfig.wslBaseDir).StartsWith('/')) {
-    [string]$existingConfig.wslBaseDir
-} else {
-    "$wslHome/.local/share/happy-win-client/$SafeInstance"
-}
-$wslRuntimeDir = "$wslBase/runtime"
-$wslStateDir = "$wslBase/state"
-
-# Safe upgrade handover: detect target-only processes & locked files BEFORE touching any install files
-$wasLauncherRunning = $false
+# Stop any running processes of the same target install directory cleanly before mutating files
 $wasWorkerRunning = $false
 $installDirExists = Test-Path -LiteralPath $InstallDir -PathType Container
 if ($installDirExists) {
     $procInfo = Inspect-TargetInstallProcesses $InstallDir
     if ($procInfo.OtherDirProcesses.Count -gt 0) {
         [Console]::Error.WriteLine("[INSTALL_BLOCKED_PROCESS_IN_USE]")
-        [Console]::Error.WriteLine("Refusing to overwrite '$InstallDir' because non-launcher process(es) are running from this directory:")
+        [Console]::Error.WriteLine("Refusing to overwrite '$InstallDir' because unrelated process(es) are running from this directory:")
         foreach ($op in $procInfo.OtherDirProcesses) {
-            [Console]::Error.WriteLine("  PID=$($op.ProcessId) Name=$($op.Name) Exe=$($op.ExecutablePath) Cmd=$($op.CommandLine)")
+            [Console]::Error.WriteLine("  PID=$($op.ProcessId) Name=$($op.Name) Exe=$($op.ExecutablePath)")
         }
-        [Console]::Error.WriteLine("No files were modified. Please close the process(es) above and re-run Install-Happy-Windows.cmd.")
         exit 3
     }
 
-    $wStatusRaw = (& wsl.exe -d $WslDistro --exec /bin/bash $wslOpsSh worker-status $wslStateDir 2>$null | Out-String).Trim()
-    if ($wStatusRaw -like "RUNNING:*") {
-        $wasWorkerRunning = $true
+    # Stop existing worker in whichever mode was previously active so two modes never run together
+    if ($existingMode -eq "wsl2" -and $existingConfig.wslDistro -and $existingConfig.wslStateDir) {
+        $prevWslOps = Convert-ToWslPath (Join-Path $PackageRoot "scripts\wsl-ops.sh")
+        $prevWStatus = (& wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps worker-status ([string]$existingConfig.wslStateDir) 2>$null | Out-String).Trim()
+        if ($prevWStatus -like "RUNNING:*") {
+            $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
+            & wsl.exe -d ([string]$existingConfig.wslDistro) --exec /bin/bash $prevWslOps stop-worker ([string]$existingConfig.wslStateDir) 2>&1 | Out-Null
+            Write-Host "  - Stopped existing WSL2 Worker for '$SafeInstance'"
+        }
+    } elseif ($procInfo.WorkerProcesses.Count -gt 0 -or (Test-Path (Join-Path $InstallDir "state\worker.pid"))) {
+        $existingNode = Join-Path $InstallDir "runtime-win\node.exe"
+        $existingBoot = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
+        if ((Test-Path $existingNode) -and (Test-Path $existingBoot) -and (Test-Path $configPath)) {
+            $stRes = Run-NodeWithOptionalCa $existingNode @($existingBoot, "worker-status", "--config", $configPath) ""
+            if ($stRes.Output -like "RUNNING:*") {
+                $wasWorkerRunning = ($existingMode -eq $resolvedRuntimeMode)
+                Run-NodeWithOptionalCa $existingNode @($existingBoot, "stop-worker", "--config", $configPath) "" | Out-Null
+                Write-Host "  - Stopped existing Native Windows Worker for '$SafeInstance'"
+            }
+        }
+        foreach ($wp in $procInfo.WorkerProcesses) {
+            try { & taskkill.exe /PID $wp.ProcessId /T /F 2>&1 | Out-Null } catch {}
+        }
     }
-    $wasLauncherRunning = ($procInfo.LauncherProcesses.Count -gt 0)
 
-    if ($wasLauncherRunning -or $wasWorkerRunning) {
-        Write-Host "  - Existing running target instance '$SafeInstance' detected (launcher=$wasLauncherRunning, worker=$wasWorkerRunning); stopping target instance safely before upgrade..."
+    if ($procInfo.LauncherProcesses.Count -gt 0) {
         foreach ($lp in $procInfo.LauncherProcesses) {
-            try {
-                Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue
-                Write-Host "    Stopped target Happy Web Launcher (PID $($lp.ProcessId))"
-            } catch {}
+            try { Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
         }
-        if ($wasLauncherRunning) {
-            $waitDeadline = (Get-Date).AddSeconds(8)
-            while ((Get-Date) -lt $waitDeadline) {
-                $remaining = @((Inspect-TargetInstallProcesses $InstallDir).LauncherProcesses)
-                if ($remaining.Count -eq 0) { break }
-                Start-Sleep -Milliseconds 200
-            }
-            $stillRunning = @((Inspect-TargetInstallProcesses $InstallDir).LauncherProcesses)
-            if ($stillRunning.Count -gt 0) {
-                [Console]::Error.WriteLine("[INSTALL_BLOCKED_STOP_TIMEOUT]")
-                [Console]::Error.WriteLine("Target launcher process in '$InstallDir' did not exit within 8 seconds (PIDs: $(($stillRunning | ForEach-Object { $_.ProcessId }) -join ', ')).")
-                [Console]::Error.WriteLine("No files were modified. Please run Stop-Happy.cmd or close the process manually, then re-run Install-Happy-Windows.cmd.")
-                exit 3
-            }
-            Remove-Item -Force (Join-Path $InstallDir "launcher.pid") -ErrorAction SilentlyContinue
+        $waitDeadline = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $waitDeadline) {
+            $rem = @((Inspect-TargetInstallProcesses $InstallDir).LauncherProcesses)
+            if ($rem.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 200
         }
-        if ($wasWorkerRunning) {
-            $stopWOut = (& wsl.exe -d $WslDistro --exec /bin/bash $wslOpsSh stop-worker $wslStateDir 2>&1 | Out-String).Trim()
-            Write-Host "    Stopped target WSL2 Worker: $stopWOut"
-        }
+        Remove-Item -Force (Join-Path $InstallDir "launcher.pid") -ErrorAction SilentlyContinue
+        Write-Host "  - Stopped existing Happy Web Launcher for '$SafeInstance'"
     }
 
-    # Verify target files are genuinely unlocked BEFORE overwriting anything
     $lockedFiles = @()
     $lockDeadline = (Get-Date).AddSeconds(3)
     do {
@@ -535,30 +890,15 @@ if ($installDirExists) {
 
     if ($lockedFiles.Count -gt 0) {
         [Console]::Error.WriteLine("[INSTALL_BLOCKED_FILE_LOCKED]")
-        [Console]::Error.WriteLine("Cannot safely upgrade '$InstallDir' because required file(s) are locked by another process:")
-        foreach ($lf in $lockedFiles) {
-            [Console]::Error.WriteLine("  LOCKED: $lf")
-        }
-        if (($wasLauncherRunning -or $wasWorkerRunning) -and (Test-Path (Join-Path $InstallDir "scripts\start.ps1"))) {
-            Write-Warning "Attempting to restore previously running instance '$SafeInstance' because upgrade aborted before any file changes..."
-            try {
-                & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -StartWorker:$wasWorkerRunning | Out-Null
-            } catch {
-                Write-Warning "Could not automatically restart previous instance: $($_.Exception.Message)"
-            }
-        }
-        [Console]::Error.WriteLine("No files were modified. Close any application holding the locked file(s) above (or run Stop-Happy.cmd) and re-run Install-Happy-Windows.cmd.")
+        foreach ($lf in $lockedFiles) { [Console]::Error.WriteLine("  LOCKED: $lf") }
         exit 3
     }
 }
 
-# Pick preferred or next available free loopback port
+# Pick free loopback port
 $chosenPort = $preferredPort
 if (-not (Test-LoopbackPortAvailable $preferredPort)) {
     if ($explicitPort) {
-        if (($wasLauncherRunning -or $wasWorkerRunning) -and (Test-Path (Join-Path $InstallDir "scripts\start.ps1"))) {
-            try { & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -StartWorker:$wasWorkerRunning | Out-Null } catch {}
-        }
         throw "Requested loopback port $preferredPort is already in use by another process."
     }
     $chosenPort = Find-FreeLoopbackPort ($preferredPort + 1)
@@ -567,146 +907,150 @@ if (-not (Test-LoopbackPortAvailable $preferredPort)) {
     Write-Host "  - Local loopback port: $chosenPort"
 }
 
-if ($hasExistingConfig) {
-    Write-Host "  - Upgrade mode: preserving existing settings from config.json unless explicitly overridden"
-}
-
 Write-Host "[2/6] Installing Happy Client files to $InstallDir..."
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ProjectDir -Force | Out-Null
 
-# Create rollback backup of existing files before mutating $InstallDir
-$rollbackDir = $null
-if ($installDirExists -and $hasExistingConfig) {
-    $rollbackDir = Join-Path ([System.IO.Path]::GetDirectoryName($InstallDir)) (".happy-upgrade-bak-$SafeInstance-$PID")
-    if (Test-Path $rollbackDir) { Remove-Item -Recurse -Force $rollbackDir -ErrorAction SilentlyContinue }
-    New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-    foreach ($folder in @("web", "launcher", "scripts", "runtime-win")) {
-        $existingSub = Join-Path $InstallDir $folder
-        if (Test-Path $existingSub) {
-            Copy-BackupTree $existingSub (Join-Path $rollbackDir $folder)
-        }
-    }
-    foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json", "config.json")) {
-        $existingFile = Join-Path $InstallDir $file
-        if (Test-Path $existingFile) {
-            Copy-Item -Force $existingFile (Join-Path $rollbackDir $file)
-        }
-    }
-    # Keep a persistent pre-upgrade config backup inside $InstallDir
-    Copy-Item -Force $configPath (Join-Path $InstallDir "config.json.bak")
+$foldersToCopy = @("web", "launcher", "scripts", "runtime-win")
+$winWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
+$useWinWorkerTar = ($resolvedRuntimeMode -eq "windows") -and (Test-Path -LiteralPath $winWorkerTar -PathType Leaf)
+if ($resolvedRuntimeMode -eq "windows" -and -not $useWinWorkerTar) {
+    $foldersToCopy += "worker-win"
+}
+foreach ($folder in $foldersToCopy) {
+    $src = Join-Path $PackageRoot $folder
+    if (-not (Test-Path $src)) { continue }
+    $dst = Join-Path $InstallDir $folder
+    Copy-TreeSafe $src $dst
+}
+foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json")) {
+    $src = Join-Path $PackageRoot $file
+    if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir $file) }
 }
 
-try {
-    foreach ($folder in @("web", "launcher", "scripts", "runtime-win")) {
-        $src = Join-Path $PackageRoot $folder
-        if (-not (Test-Path $src)) { continue }
-        $dst = Join-Path $InstallDir $folder
-        Copy-TreeSafe $src $dst
-    }
-    foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json")) {
-        $src = Join-Path $PackageRoot $file
-        if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir $file) }
-    }
+$winRuntimeDir = Join-Path $InstallDir "runtime-win"
+$winWorkerDir  = Join-Path $InstallDir "worker-win"
+$winStateDir   = Join-Path $InstallDir "state"
 
-    Write-Host "[3/6] Unpacking self-contained Linux x64 Worker runtime into WSL2 ext4 ($wslRuntimeDir)..."
-    $runtimeArchiveWin = Join-Path $PackageRoot "worker-runtime-linux-x64.tar.gz"
-    if (-not (Test-Path $runtimeArchiveWin)) {
-        throw "Missing worker-runtime-linux-x64.tar.gz in package directory: $PackageRoot"
-    }
-    $runtimeArchiveWsl = Convert-ToWslPath $runtimeArchiveWin
-    & wsl.exe -d $WslDistro --exec /bin/bash $wslOpsSh unpack $wslBase $wslStateDir $wslRuntimeDir $runtimeArchiveWsl
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to unpack Worker runtime inside WSL2 ($WslDistro)."
-    }
-
-    Write-Host "[4/6] Writing local configuration (no credentials stored in package)..."
-    $configObj = [ordered]@{
-        version                = 1
-        instanceName           = $SafeInstance
-        port                   = $chosenPort
-        remoteOrigin           = $cleanOrigin
-        relayPath              = $resolvedRelayPath
-        controlPath            = $resolvedControlPath
-        proxyMode              = "local-proxy"
-        caCertPath             = $resolvedCaCertPath
-        wslCaCertPath          = $wslCaCertPath
-        wslDistro              = $WslDistro
-        wslBaseDir             = $wslBase
-        wslRuntimeDir          = $wslRuntimeDir
-        wslStateDir            = $wslStateDir
-        workerID               = $resolvedWorkerID
-        workerName             = $resolvedWorkerName
-        projectID              = $resolvedProjectID
-        windowsProjectDir      = $ProjectDir
-        wslProjectDir          = $wslProjectDir
-        relayURL               = $cleanRelayUrl
-        controlEndpoint        = if ($cleanOrigin) { "$cleanOrigin$resolvedControlPath/v1" } else { "" }
-        mobileDownloads        = [ordered]@{
-            androidStoreUrl  = $resolvedAndroidStoreUrl
-            androidApkUrl    = $resolvedAndroidApkUrl
-            iosStoreUrl      = $resolvedIosStoreUrl
-            iosTestFlightUrl = $resolvedIosTestFlightUrl
+if ($resolvedRuntimeMode -eq "windows") {
+    if ($useWinWorkerTar) {
+        Write-Host "[3/6] Extracting zero-symlink Native Windows Worker runtime & hardening NTFS ACL..."
+        if (Test-Path $winWorkerDir) { Remove-Item -Recurse -Force $winWorkerDir -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Path $winWorkerDir -Force | Out-Null
+        $tarOut = & tar.exe -xzf $winWorkerTar -C $winWorkerDir 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract worker-runtime-win-x64.tar.gz to '$winWorkerDir': $tarOut"
         }
-        exportRegistrationPath = Convert-ToWslPath (Join-Path $InstallDir "worker-registration.json")
-        exportStatusPath       = Convert-ToWslPath (Join-Path $InstallDir "worker-status.json")
-        exportEnrollmentPath   = Convert-ToWslPath (Join-Path $InstallDir "worker-enrollment.json")
-        model                  = $resolvedModel
+    } else {
+        Write-Host "[3/6] Hardening private Windows Worker state directory with NTFS ACL (current user SID only)..."
     }
-    Write-Utf8NoBomAtomic $configPath ($configObj | ConvertTo-Json -Depth 6)
+    $ownerSid = Harden-WindowsPrivateDirAcl $winStateDir
+    Write-Host "  - Protected state dir: $winStateDir (owner SID=$ownerSid)"
+} else {
+    Write-Host "[3/6] Unpacking SHA-256 verified optional Linux x64 Worker runtime into WSL2 ext4 ($wslRuntimeDir)..."
+    if (-not $verifiedWslRuntimeArchive -or -not (Test-Path -LiteralPath $verifiedWslRuntimeArchive -PathType Leaf)) {
+        throw "Verified WSL2 runtime component archive is missing: $verifiedWslRuntimeArchive"
+    }
+    try {
+        $runtimeArchiveWsl = Convert-ToWslPath $verifiedWslRuntimeArchive
+        & wsl.exe -d $resolvedWslDistro --exec /bin/bash $wslOpsSh unpack $wslBase $wslStateDir $wslRuntimeDir $runtimeArchiveWsl
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to unpack Worker runtime inside WSL2 ($resolvedWslDistro)."
+        }
+    } finally {
+        if ($cleanupTempWslArchive -and $verifiedWslRuntimeArchive) {
+            Remove-Item -Force $verifiedWslRuntimeArchive -ErrorAction SilentlyContinue
+        }
+    }
+}
 
+Write-Host "[4/6] Writing local configuration (no credentials stored in package)..."
+$exportReg = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path $InstallDir "worker-registration.json") } else { Join-Path $InstallDir "worker-registration.json" }
+$exportSt  = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path $InstallDir "worker-status.json") } else { Join-Path $InstallDir "worker-status.json" }
+$exportEnr = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path $InstallDir "worker-enrollment.json") } else { Join-Path $InstallDir "worker-enrollment.json" }
+
+$configObj = [ordered]@{
+    version                = 2
+    runtimeMode            = $resolvedRuntimeMode
+    instanceName           = $SafeInstance
+    port                   = $chosenPort
+    remoteOrigin           = $cleanOrigin
+    relayPath              = $resolvedRelayPath
+    controlPath            = $resolvedControlPath
+    proxyMode              = "local-proxy"
+    caCertPath             = $resolvedCaCertPath
+    windowsRuntimeDir      = $winRuntimeDir
+    windowsWorkerDir       = if ($resolvedRuntimeMode -eq "windows") { $winWorkerDir } else { "" }
+    windowsStateDir        = if ($resolvedRuntimeMode -eq "windows") { $winStateDir } else { "" }
+    wslCaCertPath          = $wslCaCertPath
+    wslDistro              = $resolvedWslDistro
+    wslBaseDir             = $wslBase
+    wslRuntimeDir          = $wslRuntimeDir
+    wslStateDir            = $wslStateDir
+    workerID               = $resolvedWorkerID
+    workerName             = $resolvedWorkerName
+    projectID              = $resolvedProjectID
+    windowsProjectDir      = $ProjectDir
+    wslProjectDir          = $wslProjectDir
+    relayURL               = $cleanRelayUrl
+    controlEndpoint        = if ($cleanOrigin) { "$cleanOrigin$resolvedControlPath/v1" } else { "" }
+    mobileDownloads        = [ordered]@{
+        androidStoreUrl  = $resolvedAndroidStoreUrl
+        androidApkUrl    = $resolvedAndroidApkUrl
+        iosStoreUrl      = $resolvedIosStoreUrl
+        iosTestFlightUrl = $resolvedIosTestFlightUrl
+    }
+    exportRegistrationPath = $exportReg
+    exportStatusPath       = $exportSt
+    exportEnrollmentPath   = $exportEnr
+    model                  = $resolvedModel
+}
+Write-Utf8NoBomAtomic $configPath ($configObj | ConvertTo-Json -Depth 6)
+
+if ($resolvedRuntimeMode -eq "windows") {
+    Write-Host "[5/6] Initializing isolated Worker Ed25519 identity in native Windows private state..."
+    $installedNode = Join-Path $winRuntimeDir "node.exe"
+    $installedBoot = Join-Path $winWorkerDir "worker-bootstrap.mjs"
+    $initRes = Run-NodeWithOptionalCa $installedNode @($installedBoot, "init", "--config", $configPath) $resolvedCaCertPath
+    if ($initRes.ExitCode -ne 0) {
+        throw "Native Windows Worker identity init failed: $($initRes.Output)"
+    }
+    Write-Host "  $($initRes.Output)"
+} else {
     Write-Host "[5/6] Initializing isolated Worker Ed25519 identity inside WSL2 ext4..."
     $wslConfigPath = Convert-ToWslPath $configPath
     if ($wslCaCertPath) {
-        $initOut = & wsl.exe -d $WslDistro -- env "NODE_EXTRA_CA_CERTS=$wslCaCertPath" "$wslRuntimeDir/node/bin/node" "$wslRuntimeDir/worker-bootstrap.mjs" init --config "$wslConfigPath" 2>&1
+        $initOut = & wsl.exe -d $resolvedWslDistro -- env "NODE_EXTRA_CA_CERTS=$wslCaCertPath" "$wslRuntimeDir/node/bin/node" "$wslRuntimeDir/worker-bootstrap.mjs" init --config "$wslConfigPath" 2>&1
     } else {
-        $initOut = & wsl.exe -d $WslDistro -- "$wslRuntimeDir/node/bin/node" "$wslRuntimeDir/worker-bootstrap.mjs" init --config "$wslConfigPath" 2>&1
+        $initOut = & wsl.exe -d $resolvedWslDistro -- "$wslRuntimeDir/node/bin/node" "$wslRuntimeDir/worker-bootstrap.mjs" init --config "$wslConfigPath" 2>&1
     }
     if ($LASTEXITCODE -ne 0) {
-        throw "Worker identity init failed: $initOut"
+        throw "WSL2 Worker identity init failed: $initOut"
     }
     Write-Host "  $initOut"
-
-    Write-Host "[6/6] Creating Windows launch & management entrypoints..."
-    $startCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-    $stopCmd  = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\stop.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-    $statusCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\status.ps1`" -InstallDir `"%~dp0.`" %*`r`nif `"%HAPPY_NON_INTERACTIVE%`"==""`" pause`r`n"
-    $openWebCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser`r`n"
-    $uninstallCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\uninstall.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir "Start-Happy.cmd") $startCmd
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir "Stop-Happy.cmd") $stopCmd
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir "Status-Happy.cmd") $statusCmd
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Web.cmd") $openWebCmd
-    Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
-} catch {
-    $upgradeErr = $_
-    if ($rollbackDir -and (Test-Path $rollbackDir)) {
-        Write-Warning "Upgrade failed ($($upgradeErr.Exception.Message)); rolling back '$InstallDir' from pre-upgrade backup..."
-        try {
-            foreach ($folder in @("web", "launcher", "scripts", "runtime-win")) {
-                $bakSub = Join-Path $rollbackDir $folder
-                if (Test-Path $bakSub) { Copy-TreeSafe $bakSub (Join-Path $InstallDir $folder) }
-            }
-            foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json", "config.json")) {
-                $bakFile = Join-Path $rollbackDir $file
-                if (Test-Path $bakFile) { Copy-Item -Force $bakFile (Join-Path $InstallDir $file) }
-            }
-            if ($wasLauncherRunning -or $wasWorkerRunning) {
-                & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -StartWorker:$wasWorkerRunning | Out-Null
-            }
-        } catch {
-            Write-Warning "Rollback encountered an error: $($_.Exception.Message)"
-        } finally {
-            Remove-Item -Recurse -Force $rollbackDir -ErrorAction SilentlyContinue
-        }
-    }
-    throw $upgradeErr
 }
 
-if ($rollbackDir -and (Test-Path $rollbackDir)) {
-    Remove-Item -Recurse -Force $rollbackDir -ErrorAction SilentlyContinue
+Write-Host "[6/6] Creating Windows launch, CLI, and management entrypoints..."
+$startCmd     = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
+$stopCmd      = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\stop.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
+$restartCmd   = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\restart.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
+$statusCmd    = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\status.ps1`" -InstallDir `"%~dp0.`" %*`r`nif `"%HAPPY_NON_INTERACTIVE%`"==""`" pause`r`n"
+$openWebCmd   = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser`r`n"
+$uninstallCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\uninstall.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
+
+if ($resolvedRuntimeMode -eq "windows") {
+    $happyCliCmd = "@echo off`r`nsetlocal`r`nif `"%HAPPY_HOME_DIR%`"==""`" set `"HAPPY_HOME_DIR=%~dp0state\happy`"`r`nset `"PATH=%~dp0runtime-win;%~dp0runtime-win\codex\bin;%~dp0runtime-win\codex\codex-path;%PATH%`"`r`n`"%~dp0runtime-win\node.exe`" `"%~dp0worker-win\packages\happy-cli\bin\happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+} else {
+    $happyCliCmd = "@echo off`r`nsetlocal`r`nwsl.exe -d `"$resolvedWslDistro`" -- env `"HAPPY_HOME_DIR=$wslStateDir/happy`" `"$wslRuntimeDir/node/bin/node`" `"$wslRuntimeDir/packages/happy-cli/bin/happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
 }
+
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Start-Happy.cmd") $startCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Stop-Happy.cmd") $stopCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Restart-Happy.cmd") $restartCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Status-Happy.cmd") $statusCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Web.cmd") $openWebCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "happy.cmd") $happyCliCmd
 
 if (-not $NoDesktopShortcut) {
     try {
@@ -730,12 +1074,19 @@ if (-not $SkipStart) {
 
 Write-Host ""
 Write-Host "Installation complete!"
+Write-Host "  RuntimeMode : $resolvedRuntimeMode"
 Write-Host "  InstallDir  : $InstallDir"
 Write-Host "  Port        : $chosenPort"
 Write-Host "  Web URL     : http://127.0.0.1:$chosenPort/"
 Write-Host "  ConnectMob  : http://127.0.0.1:$chosenPort/connect-mobile"
 Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/client-setup"
 Write-Host "  Relay URL   : $(if ($cleanRelayUrl) { $cleanRelayUrl } else { '<unconfigured>' })"
-Write-Host "  ProjectDir  : $ProjectDir  <->  $wslProjectDir"
-Write-Host "  WSL State   : $wslStateDir (ext4, 0700)"
+Write-Host "  CLI Entry   : $(Join-Path $InstallDir 'happy.cmd')"
+if ($resolvedRuntimeMode -eq "windows") {
+    Write-Host "  ProjectDir  : $ProjectDir (Native Windows)"
+    Write-Host "  StateDir    : $winStateDir (NTFS ACL protected)"
+} else {
+    Write-Host "  ProjectDir  : $ProjectDir  <->  $wslProjectDir"
+    Write-Host "  WSL State   : $wslStateDir (ext4, 0700)"
+}
 Write-Host "  Registration: $(Join-Path $InstallDir 'worker-registration.json')"

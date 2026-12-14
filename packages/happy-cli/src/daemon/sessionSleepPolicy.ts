@@ -1,4 +1,5 @@
 import { sessionSleepSchema, type SessionSleep } from '@slopus/happy-wire';
+import { isWin32HostOrTest } from 'happy-agent/automation';
 import type { Metadata } from '@/api/types';
 import { sessionAttentionVisibility } from '@/api/sessionAttention';
 import { readAutomationCreateBinding } from './automationCreate';
@@ -31,7 +32,7 @@ export function sessionSleepPolicy(
     if (!managed && (!isOrdinarySleepSession(metadata) || process.env.HAPPY_TASK_ID || process.env.HAPPY_TASK_ROOT
         || process.env.HAPPY_TASK_TITLE || readAutomationCreateBinding())) return ineligible('managed-policy');
     if (process.env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH === '1') return ineligible('custom-launch');
-    if (process.platform !== 'linux') return ineligible('unsupported-host');
+    if (process.platform !== 'linux' && !isWin32HostOrTest()) return ineligible('unsupported-host');
     if (idleMs === 0) return ineligible('disabled');
     return { applicable: true, reason: managed ? 'managed-task' : 'background-session', idleMs, block: 'awaiting-completed-turn' };
 }

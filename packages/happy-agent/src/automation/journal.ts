@@ -42,7 +42,9 @@ export class Journal<Entry extends RecordEntry = RecordEntry> {
         const fd = openSync(target, 'wx', 0o600);
         try { writeFileSync(fd, JSON.stringify(entry)); fsyncSync(fd); } finally { closeSync(fd); }
         if (!exclusive) renameSync(target, this.path(entry.requestID));
-        const dir = openSync(this.directory, 'r');
-        try { fsyncSync(dir); } finally { closeSync(dir); }
+        if (process.platform !== 'win32') {
+            const dir = openSync(this.directory, 'r');
+            try { fsyncSync(dir); } finally { closeSync(dir); }
+        }
     }
 }

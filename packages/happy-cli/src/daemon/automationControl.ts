@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
-import { createWorkspaceFailure, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
+import { createWorkspaceFailure, isAbsoluteSystemPath, isWin32ProcessTreeExitedSync, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
 import type { AutomationCreateBinding, AutomationCreateCode, AutomationCreateLaunch } from './automationCreate';
 import type { StopBinding } from './automationHandoff';
@@ -54,14 +54,17 @@ type Dependencies = {
 
 /** Only a daemon-owned child and ESRCH for both parent/group can prove stopped. */
 export function observeOwnedProcess(
-    processInfo: { pid: number; owned: boolean; stopping: boolean } | undefined,
+    processInfo: { pid: number; owned: boolean; stopping: boolean; win32TreeStopped?: boolean } | undefined,
     probe: (pid: number, signal: 0) => unknown = process.kill,
     platform: string = process.platform,
 ): 'running' | 'stopping' | 'stopped' | 'unknown' {
     if (!processInfo?.owned || !Number.isSafeInteger(processInfo.pid) || processInfo.pid <= 0) return 'unknown';
     try { probe(processInfo.pid, 0); return processInfo.stopping ? 'stopping' : 'running'; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown'; }
-    if (platform === 'win32') return 'unknown';
+    if (platform === 'win32') {
+        if (processInfo.win32TreeStopped === true) return 'stopped';
+        return isWin32ProcessTreeExitedSync([processInfo.pid]) ? 'stopped' : 'unknown';
+    }
     try { probe(-processInfo.pid, 0); return 'stopping'; }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'stopped' : 'unknown'; }
 }
@@ -126,8 +129,10 @@ export function createAutomationControl(deps: Dependencies) {
         try { writeFileSync(fd, JSON.stringify(receipt)); fsyncSync(fd); }
         finally { closeSync(fd); }
         if (!exclusive) renameSync(target, path(receipt.requestID));
-        const dir = openSync(deps.directory, 'r');
-        try { fsyncSync(dir); } finally { closeSync(dir); }
+        if (process.platform !== 'win32') {
+            const dir = openSync(deps.directory, 'r');
+            try { fsyncSync(dir); } finally { closeSync(dir); }
+        }
     };
     const view = ({ launchID, launchPid, stopTarget, stopEvidence, ...receipt }: Receipt) => {
         const interrupted = receipt.state === 'pending' && !inFlight.has(receipt.requestID);
@@ -214,7 +219,7 @@ export function createAutomationControl(deps: Dependencies) {
             const withdrawing = req.operation === 'withdraw-create';
             const operation = withdrawing ? 'create' : req.operation;
             if (operation !== 'create' && operation !== 'cancel') throw new Error('INVALID_REQUEST');
-            const directory = operation === 'create' && typeof req.directory === 'string' && req.directory.startsWith('/') && req.directory.length <= 4096
+            const directory = operation === 'create' && isAbsoluteSystemPath(req.directory)
                 ? req.directory : undefined;
             const sessionID = operation === 'cancel' ? identifier(req.sessionID) : undefined;
             if (operation === 'create' && !directory) throw new Error('INVALID_REQUEST');
@@ -235,7 +240,7 @@ export function createAutomationControl(deps: Dependencies) {
             if (environment && (typeof environment !== 'object' || Array.isArray(environment) || Object.entries(environment).some(([k,v]) => !['TMPDIR','TMP','TEMP','HAPPY_TASK_ID','HAPPY_TASK_PORT','HAPPY_TASK_ROOT','HAPPY_TASK_TITLE','HAPPY_TASK_RESTRICTION','HAPPY_CODEX_TASK_SLEEP'].includes(k) || typeof v !== 'string' || v.length > 4096))) throw new Error('INVALID_REQUEST');
             const taskTitle = environment?.HAPPY_TASK_TITLE as string | undefined, taskRoot = environment?.HAPPY_TASK_ROOT as string | undefined;
             if ((taskTitle !== undefined || taskRoot !== undefined)
-                && (!taskTitle || taskTitle.trim() !== taskTitle || taskTitle.length > 200 || !taskRoot?.startsWith('/') || !environment?.HAPPY_TASK_ID)) throw new Error('INVALID_REQUEST');
+                && (!taskTitle || taskTitle.trim() !== taskTitle || taskTitle.length > 200 || !isAbsoluteSystemPath(taskRoot) || !environment?.HAPPY_TASK_ID)) throw new Error('INVALID_REQUEST');
             const restriction = environment?.HAPPY_TASK_RESTRICTION;
             if (restriction !== undefined && ((restriction !== 'text' && restriction !== 'inspect')
                 || operation !== 'create' || launch.agent !== 'codex' || launch.permissionMode !== 'read-only'))
@@ -247,7 +252,7 @@ export function createAutomationControl(deps: Dependencies) {
             const titleDigest = withdrawing ? attempt?.titleDigest : taskTitle && digest(taskTitle);
             const root = withdrawing ? req.withdrawRoot : taskRoot;
             if (attempt && (titleDigest !== attempt.titleDigest || (!!titleDigest !== !!root)
-                || root !== undefined && (typeof root !== 'string' || !root.startsWith('/')))) return {version:1,errorCode:'REQUEST_ID_CONFLICT'};
+                || root !== undefined && !isAbsoluteSystemPath(root))) return {version:1,errorCode:'REQUEST_ID_CONFLICT'};
             const launchBinding = 'withdrawn:'+digest(JSON.stringify([directory, requested, titleDigest, root,
                 environment?.HAPPY_TASK_ID, environment?.HAPPY_TASK_PORT, environment?.TMPDIR, environment?.TMP, environment?.TEMP, ...(restriction === undefined ? [] : [restriction])]));
             if (withdrawing) {

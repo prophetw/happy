@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { posix } from 'node:path';
 import { hash } from '../journal';
 import { methods } from '../control';
 import { executionSchema } from './execution';
 import { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, codeBuddyLaunchApprovalSchema, type CodeBuddyLaunchApproval } from './options';
+import { isCanonicalDirectoryPath } from './pathUtils';
 
 export const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const method = z.enum(methods);
@@ -21,13 +21,17 @@ export const multiProjectScopeSchema = scopeSchema.omit({ projectID: true }).ext
     scopeVersion: z.literal(2),
     projectIDs: z.array(identifier).min(2).max(MAX_SCOPE_PROJECTS).refine(ids => new Set(ids).size === ids.length),
 }).strict();
-export const directoryPath = z.string().min(2).max(4096).refine(p => p.startsWith('/') && !/[\\\x00-\x1f\x7f]/.test(p) && posix.normalize(p) === p && !p.endsWith('/'));
+export const directoryPath = z.string().min(2).max(4096).refine(isCanonicalDirectoryPath);
 export const directorySelectionSchema = z.object({ roots: z.array(directoryPath).min(1).max(32).refine(a => new Set(a).size === a.length) }).strict();
 export const selectedProjectSchema = z.object({ id: identifier, directory: directoryPath }).strict();
 export const selectedProjectsSchema = z.array(selectedProjectSchema).min(1).max(MAX_SCOPE_PROJECTS).refine(a => new Set(a.map(p => p.id)).size === a.length && new Set(a.map(p => p.directory)).size === a.length);
 export const directoryScopeSchema = multiProjectScopeSchema.extend({ scopeVersion: z.literal(3), projectIDs: z.array(identifier).min(1).max(MAX_SCOPE_PROJECTS).refine(a => new Set(a).size === a.length), projects: selectedProjectsSchema, sessionIDs: z.array(identifier).max(0).default([]) }).strict();
 export const serviceScopeSchema = z.union([scopeSchema, multiProjectScopeSchema, directoryScopeSchema]);
-export function beneathRoot(directory: string, root: string) { return directoryPath.safeParse(directory).success && directoryPath.safeParse(root).success && directory.startsWith(root + '/'); }
+export function beneathRoot(directory: string, root: string) {
+    if (!directoryPath.safeParse(directory).success || !directoryPath.safeParse(root).success) return false;
+    if (root.startsWith('/')) return directory.startsWith(root + '/');
+    return directory.toLowerCase().startsWith((root + '\\').toLowerCase());
+}
 export function directoryAllowed(directory: string, roots: string[]) { return !roots.includes(directory) && roots.some(root => beneathRoot(directory, root)); }
 export function directoryProjectID(directory: string) { return 'dir_' + hash(directory); }
 export const externalIdentitySchema = z.object({ issuer: z.string().url().max(2048), subject: z.string().min(1).max(256), tenant: z.string().min(1).max(256), oauthClientID: z.string().min(1).max(256) }).strict();

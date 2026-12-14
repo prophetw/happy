@@ -7,7 +7,7 @@ import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TurnSteering } from './turnSteer';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
-import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
+import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { retiredTextError, restrictedExecution, type TestEvidence } from './execution';
 import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
@@ -24,7 +24,8 @@ import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
-import { SessionProcessProofs, readLinuxProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { SessionProcessProofs, readHostProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { sameHostPath } from './win32Process';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
@@ -73,6 +74,7 @@ export class ScopedWorker {
     private readonly legacyObservations = new Map<string, LegacyObservation>();
     private readonly taskObservations = new Map<string, TaskObservationCache>();
     private readonly legacyChecks = new Map<string, LegacyCheck>();
+    private readonly recentRunningProofs = new Map<string, { pid: number; path: string; at: number }>();
     private readonly legacyReads = new Map<string, Promise<void>>();
     private readonly refinements = new Map<string, Promise<void>>();
     private readonly testCleanups = new Map<string, Promise<void>>();
@@ -188,7 +190,25 @@ export class ScopedWorker {
         const target = session.daemonProcessID === undefined ? session : {
             id: session.id, metadata: { ...(session.metadata as object), hostPid: session.daemonProcessID },
         };
-        if (process === 'running') this.processProofs.recordRunning(target, process);
+        if (process === 'running') {
+            const meta = target.metadata as { hostPid?: unknown; path?: unknown } | null;
+            const pid = Number(meta?.hostPid);
+            const dir = typeof meta?.path === 'string' ? meta.path : '';
+            const nowMs = this.now();
+            const recent = this.recentRunningProofs.get(target.id);
+            const skipRedundantWin32Poll = process === 'running' && globalThis.process.platform === 'win32'
+                && recent !== undefined && recent.pid === pid && sameHostPath(recent.path, dir)
+                && nowMs >= recent.at && nowMs - recent.at < 15_000;
+            if (!skipRedundantWin32Poll) {
+                if (this.processProofs.recordRunning(target, process) && Number.isSafeInteger(pid) && pid > 0 && dir) {
+                    this.recentRunningProofs.set(target.id, { pid, path: dir, at: nowMs });
+                } else {
+                    this.recentRunningProofs.delete(target.id);
+                }
+            }
+        } else {
+            this.recentRunningProofs.delete(target.id);
+        }
         const sessionOwnerVerified = process === 'running' || this.processProofs.verify(target);
         return { sessionOwnerVerified, dispatchable: process === 'unknown' && sessionOwnerVerified };
     }
@@ -236,7 +256,7 @@ export class ScopedWorker {
             if (typeof directory !== 'string' || !statSync(directory).isDirectory()) throw new Error();
             const workspace = registered === undefined ? this.queue.transaction(s => s.workspaces.find(w => w.sessionID === session.id), true) : registered;
             if (workspace) {
-                if (workspace.cwd !== directory) throw new Error();
+                if (!sameHostPath(workspace.cwd, directory)) throw new Error();
                 verifyWorkspace(workspace);
                 return workspaceResources(workspace, session.id, true);
             }
@@ -253,7 +273,7 @@ export class ScopedWorker {
                 this.queue.refineWorkspaceResources(task, workspaceResources(workspace, task.sessionID));
             } else if (!task.workspaceID) {
                 const grant = await this.currentGrant(task), session = await this.localSession(task.sessionID);
-                const project = checkBoundProjects(grant, this.registration, this.now()).find(p => p.directory === (session.metadata as any)?.path);
+                const project = checkBoundProjects(grant, this.registration, this.now()).find(p => sameHostPath(p.directory, String((session.metadata as any)?.path ?? '')));
                 if (!project || task.processID && task.processID !== (session.metadata as any)?.hostPid) return;
                 const binding = { repository: canonicalRepository(project.directory), root: project.directory, cwd: project.directory, execution: { mode: 'legacy' as const, resources: [] } };
                 this.queue.refineWorkspaceResources(task, workspaceResources(binding, task.sessionID), binding);
@@ -467,7 +487,7 @@ export class ScopedWorker {
         if (!completed) {
             const session = await this.localSession(sessionID);
             const metadata = obj(session.metadata);
-            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd || metadata.hostPid !== pid
+            if (metadata.machineId !== this.registration.machineID || typeof metadata.path !== 'string' || !sameHostPath(metadata.path, workspace.cwd) || metadata.hostPid !== pid
                 || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
                 || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
                 || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspaceID)
@@ -479,7 +499,7 @@ export class ScopedWorker {
                 if (!this.processProofs.recordRunning(session, status.process)) return false;
             }
             manualOwner = savedOwner() ?? undefined;
-            if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readLinuxProcess(pid))) return false;
+            if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd))) return false;
             manualThrough = await readManualCompletedTurn(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit));
             if (manualThrough === undefined || manualThrough < session.seq) return false;
             // Recheck authorization after the Relay read, without creating a
@@ -491,7 +511,7 @@ export class ScopedWorker {
             const current = evidence();
             return !!current && isDeepStrictEqual(current.workspace, workspace) && current.completed?.id === completed?.id
                 && !reclaimFenced() && samePreviousOwner()
-                && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readLinuxProcess(pid)));
+                && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd)));
         } };
     }
     /** Verify grant, workspace, executor policy and real post-checkpoint manual input before waking a parked task. */
@@ -538,7 +558,7 @@ export class ScopedWorker {
             if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return null;
             const session = await this.localSession(sessionID);
             const metadata = obj(session.metadata);
-            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd
+            if (metadata.machineId !== this.registration.machineID || typeof metadata.path !== 'string' || !sameHostPath(metadata.path, workspace.cwd)
                 || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
                 || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
                 || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspace.id)
@@ -669,7 +689,7 @@ export class ScopedWorker {
                 delete row.permanentReclaim;
             });
             return receipt;
-        } finally { closeSync(fd); }
+        } finally { releaseWorkspaceLock(fd); }
     }
 
     private async externalReport(t:QueueTask, session:TransportSession, turnID:string, sentSeq:number, outcome:string) {
@@ -1197,7 +1217,7 @@ export class ScopedWorker {
             if (this.dispatchSessionState(session, allowed.data?.process ?? 'unknown').process !== 'stopped') return reply({});
             const directory = (session.metadata as { path: string }).path;
             const w = workspaces.find(w => w.sessionID === sessionID);
-            if (w && w.cwd !== directory) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+            if (w && !sameHostPath(w.cwd, directory)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
             const preparingTask = () => {
                 const task = this.queue.transaction(state => state.tasks.find(t => t.id === job.id), true);
                 if (task?.state !== 'preparing' || task.dispatched || task.sessionID !== sessionID || task.workspaceID !== w?.id)

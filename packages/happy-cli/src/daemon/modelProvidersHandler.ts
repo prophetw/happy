@@ -2,6 +2,7 @@ import { constants, existsSync } from 'node:fs';
 import { chmod, mkdir, open, rename } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import { dirname, join } from 'node:path';
 import {
     MODEL_PROVIDER_PRESETS,
@@ -24,6 +25,18 @@ import {
     type ProviderManagedHarness,
 } from '@slopus/happy-wire/modelProviders';
 import { resolveClaudeCodeExecutable } from '../claude/sdk/claudeExecutable';
+import { findWindowsExecutable } from '../utils/detectCLI';
+import { findAgyBin } from '../agy/constants';
+import { discoverClaudeModels } from '../claude/utils/discoverModels';
+import { discoverCodexModels } from '../codex/discoverModels';
+import { discoverAgyModels } from '../agyStream/discoverModels';
+import {
+    probeClaudeOfficialAuthAsync,
+    probeCodexOfficialAuthAsync,
+    runCliReadOnlyAsync,
+    type CliReadOnlyRunner,
+    type OfficialCliAuthProbeResult,
+} from '../utils/executorAuthProbe';
 
 interface StoredSecretEntry {
     apiKey: string;
@@ -41,7 +54,13 @@ export interface DaemonExecutorProbe {
     path: string | null;
     version: string | null;
     authenticated: boolean;
-    authMode: 'api_key' | 'official_login';
+    canListModels: boolean;
+    modelsCount: number;
+    models: string[];
+    modelCatalogStatus: 'available' | 'empty' | 'unavailable' | 'skipped_unauthenticated';
+    executable: boolean;
+    unavailableReason: string | null;
+    authMode: 'api_key' | 'official_login' | 'none';
     boundProviderId: string | null;
     boundProviderName: string | null;
     boundModel: string | null;
@@ -391,33 +410,96 @@ export async function applyDaemonProviderRuntime(
 }
 
 function whichBinary(name: string): string | null {
+    if (process.platform === 'win32') {
+        return findWindowsExecutable(name)?.file ?? null;
+    }
     try {
-        const cmd = process.platform === 'win32' ? 'where' : 'which';
-        const out = execFileSync(cmd, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
+        const out = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
         return out.split(/\r?\n/)[0] || null;
     } catch {
         return null;
     }
 }
 
-function probeVersion(binPath: string): string | null {
-    try {
-        const out = execFileSync(binPath, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim();
-        return out.split(/\r?\n/)[0] || null;
-    } catch {
-        return null;
+const CLI_PROBE_CACHE_TTL_MS = 30_000;
+const versionProbeCache = new Map<string, { value: string | null; expiresAt: number }>();
+const officialAuthCache = new Map<string, { value: OfficialCliAuthProbeResult; expiresAt: number }>();
+const agyModelsProbeCache = new Map<string, { value: string[]; expiresAt: number }>();
+
+async function probeVersionAsync(binPath: string, runner?: CliReadOnlyRunner): Promise<string | null> {
+    if (runner) {
+        const res = runner(binPath, ['--version'], { timeoutMs: 3000 });
+        return res.ok ? (res.stdout.trim().split(/\r?\n/)[0] || null) : null;
     }
+    const cached = versionProbeCache.get(binPath);
+    if (cached && Date.now() < cached.expiresAt) return cached.value;
+    const res = await runCliReadOnlyAsync(binPath, ['--version'], { timeoutMs: 3000 });
+    const value = res.ok ? (res.stdout.trim().split(/\r?\n/)[0] || null) : null;
+    versionProbeCache.set(binPath, { value, expiresAt: Date.now() + 60_000 });
+    return value;
 }
 
-function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
+async function cachedOfficialAuth(
+    agent: 'claude' | 'codex',
+    binPath: string,
+    opts: { env: NodeJS.ProcessEnv; runner?: CliReadOnlyRunner },
+): Promise<OfficialCliAuthProbeResult> {
+    if (opts.runner) {
+        return agent === 'claude'
+            ? probeClaudeOfficialAuthAsync(binPath, opts)
+            : probeCodexOfficialAuthAsync(binPath, opts);
+    }
+    const key = `${agent}:${binPath}`;
+    const hit = officialAuthCache.get(key);
+    if (hit && Date.now() < hit.expiresAt) return hit.value;
+    const value = agent === 'claude'
+        ? await probeClaudeOfficialAuthAsync(binPath, opts)
+        : await probeCodexOfficialAuthAsync(binPath, opts);
+    officialAuthCache.set(key, { value, expiresAt: Date.now() + CLI_PROBE_CACHE_TTL_MS });
+    return value;
+}
+
+async function cachedAgyModels(
+    agyBin: string,
+    discoverFn?: (bin: string) => Promise<Array<{ code: string }>>,
+): Promise<string[]> {
+    if (discoverFn) {
+        return (await discoverFn(agyBin)).map((m) => m.code).slice(0, 20);
+    }
+    const hit = agyModelsProbeCache.get(agyBin);
+    if (hit && Date.now() < hit.expiresAt) return hit.value;
+    const discovered = await discoverAgyModels({ bin: agyBin, fallback: 'none', timeoutMs: 2500 }).catch(() => []);
+    const value = discovered.map((m) => m.code).slice(0, 20);
+    agyModelsProbeCache.set(agyBin, { value, expiresAt: Date.now() + CLI_PROBE_CACHE_TTL_MS });
+    return value;
+}
+
+export interface ExecutorProbeHooks {
+    runner?: CliReadOnlyRunner;
+    env?: NodeJS.ProcessEnv;
+    discoverCodexModelsFn?: () => Promise<{ options: Array<{ code: string }> } | null>;
+    discoverClaudeModelsFn?: () => Promise<{ options: Array<{ code: string }>; currentCode: string | null } | null>;
+    discoverAgyModelsFn?: (bin: string) => Promise<Array<{ code: string }>>;
+    whichBinaryFn?: (name: string) => string | null;
+}
+
+export async function probeLocalExecutors(
+    stateDir: string,
+    state: ModelProvidersState,
+    hooks?: ExecutorProbeHooks,
+): Promise<{
     codex: DaemonExecutorProbe;
     claude: DaemonExecutorProbe;
-} {
-    const home = process.env.HOME || '';
-    const codexBin = whichBinary('codex');
-    let claudeBin = whichBinary('claude');
+    agy: DaemonExecutorProbe;
+    codebuddy: DaemonExecutorProbe;
+}> {
+    const env = hooks?.env ?? process.env;
+    const runner = hooks?.runner;
+    const findBin = hooks?.whichBinaryFn ?? whichBinary;
+    const codexBin = findBin('codex');
+    let claudeBin = findBin('claude');
     let claudeBundled = false;
-    if (!claudeBin) {
+    if (!claudeBin && !hooks?.whichBinaryFn) {
         try {
             const resolved = resolveClaudeCodeExecutable();
             if (resolved && existsSync(resolved)) {
@@ -426,6 +508,8 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
             }
         } catch {}
     }
+    const agyBin = hooks?.whichBinaryFn ? findBin('agy') : (findAgyBin() ?? findBin('agy'));
+    const codebuddyBin = findBin('codebuddy');
 
     const boundCodex = state.bindings.codex
         ? state.profiles.find((p) => p.id === state.bindings.codex) ?? null
@@ -434,58 +518,244 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
         ? state.profiles.find((p) => p.id === state.bindings.claude) ?? null
         : null;
 
-    const codexAuth = Boolean(
-        boundCodex?.hasApiKey
-        || process.env.OPENAI_API_KEY
-        || existsSync(join(stateDir, 'codex', 'auth.json'))
-        || (home && existsSync(join(home, '.codex', 'auth.json'))),
-    );
-    const claudeAuth = Boolean(
-        boundClaude?.hasApiKey
-        || process.env.ANTHROPIC_API_KEY
-        || process.env.ANTHROPIC_AUTH_TOKEN
-        || (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json')))),
-    );
+    const probeCodex = async (): Promise<DaemonExecutorProbe> => {
+        let codexAuth = false;
+        let codexAuthMode: 'api_key' | 'official_login' | 'none' = 'none';
+        let codexAuthSource = 'missing';
+        let codexCanListModels = false;
+        let codexModels: string[] = [];
+        let codexCatalogStatus: DaemonExecutorProbe['modelCatalogStatus'] = 'unavailable';
 
-    return {
-        codex: {
+        const versionPromise = codexBin ? probeVersionAsync(codexBin, runner) : Promise.resolve(null);
+
+        if (boundCodex?.hasApiKey) {
+            codexAuth = true;
+            codexAuthMode = 'api_key';
+            codexAuthSource = `provider:${boundCodex.id}`;
+            codexModels = (boundCodex.models?.length ? boundCodex.models : [boundCodex.defaultModel]).filter(Boolean).slice(0, 20);
+            codexCanListModels = codexModels.length > 0;
+            codexCatalogStatus = codexCanListModels ? 'available' : 'empty';
+        } else if (env.OPENAI_API_KEY && env.OPENAI_API_KEY.trim()) {
+            codexAuth = true;
+            codexAuthMode = 'api_key';
+            codexAuthSource = 'env';
+        } else if (codexBin) {
+            const official = await cachedOfficialAuth('codex', codexBin, { env, runner });
+            codexAuth = official.loggedIn;
+            codexAuthMode = official.authMode;
+            codexAuthSource = official.authSource;
+        }
+
+        if (codexBin && codexAuth && !boundCodex?.hasApiKey) {
+            try {
+                const discover = hooks?.discoverCodexModelsFn ?? (() => Promise.race([
+                    discoverCodexModels(),
+                    new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+                ]));
+                const catalog = await discover();
+                if (catalog && catalog.options.length > 0) {
+                    codexModels = catalog.options.map((m) => m.code).slice(0, 20);
+                    codexCanListModels = true;
+                    codexCatalogStatus = 'available';
+                } else {
+                    codexCanListModels = false;
+                    codexCatalogStatus = 'unavailable';
+                }
+            } catch {
+                codexCanListModels = false;
+                codexCatalogStatus = 'unavailable';
+            }
+        } else if (codexBin && !codexAuth) {
+            codexCatalogStatus = 'skipped_unauthenticated';
+        }
+
+        const version = await versionPromise;
+        const executable = Boolean(codexBin && codexAuth && codexCanListModels);
+        return {
             installed: Boolean(codexBin),
             path: codexBin,
-            version: codexBin ? probeVersion(codexBin) : null,
+            version,
             authenticated: codexAuth,
-            authMode: boundCodex?.hasApiKey ? 'api_key' : 'official_login',
+            canListModels: codexCanListModels,
+            modelsCount: codexModels.length,
+            models: codexModels,
+            modelCatalogStatus: codexCatalogStatus,
+            executable,
+            unavailableReason: !codexBin
+                ? '未发现 Codex CLI'
+                : !codexAuth
+                    ? '已发现 Codex CLI，但官方 codex login status 显示未登录（可运行 codex login 或绑定 API Key）'
+                    : !codexCanListModels
+                        ? '已认证 Codex，但无法读取模型列表'
+                        : null,
+            authMode: codexAuthMode,
             boundProviderId: boundCodex?.id ?? null,
             boundProviderName: boundCodex?.name ?? null,
             boundModel: boundCodex?.defaultModel ?? null,
             supportedProtocols: ['openai-responses'],
-            authSource: boundCodex?.hasApiKey
-                ? `provider:${boundCodex.id}`
-                : process.env.OPENAI_API_KEY
-                    ? 'env'
-                    : (home && existsSync(join(home, '.codex', 'auth.json')))
-                        ? 'codex-home'
-                        : 'missing',
-        },
-        claude: {
+            authSource: codexAuthSource,
+        };
+    };
+
+    const probeClaude = async (): Promise<DaemonExecutorProbe> => {
+        let claudeAuth = false;
+        let claudeAuthMode: 'api_key' | 'official_login' | 'none' = 'none';
+        let claudeAuthSource = 'missing';
+        let claudeCanListModels = false;
+        let claudeModels: string[] = [];
+        let claudeCatalogStatus: DaemonExecutorProbe['modelCatalogStatus'] = 'unavailable';
+
+        const versionPromise = claudeBin && !claudeBundled
+            ? probeVersionAsync(claudeBin, runner)
+            : Promise.resolve(claudeBundled ? 'sdk-bundled' : null);
+
+        if (boundClaude?.hasApiKey) {
+            claudeAuth = true;
+            claudeAuthMode = 'api_key';
+            claudeAuthSource = `provider:${boundClaude.id}`;
+            claudeModels = (boundClaude.models?.length ? boundClaude.models : [boundClaude.defaultModel]).filter(Boolean).slice(0, 20);
+            claudeCanListModels = true;
+            claudeCatalogStatus = claudeModels.length > 0 ? 'available' : 'empty';
+        } else if ((env.ANTHROPIC_API_KEY && env.ANTHROPIC_API_KEY.trim())
+            || (env.ANTHROPIC_AUTH_TOKEN && env.ANTHROPIC_AUTH_TOKEN.trim())) {
+            claudeAuth = true;
+            claudeAuthMode = 'api_key';
+            claudeAuthSource = 'env';
+            claudeCanListModels = true;
+            claudeModels = [env.ANTHROPIC_MODEL || 'default'];
+            claudeCatalogStatus = 'available';
+        } else if (claudeBin) {
+            const official = await cachedOfficialAuth('claude', claudeBin, { env, runner });
+            claudeAuth = official.loggedIn;
+            claudeAuthMode = official.authMode;
+            claudeAuthSource = official.authSource;
+        }
+
+        if (claudeBin && claudeAuth && !boundClaude?.hasApiKey && claudeAuthSource !== 'env') {
+            try {
+                const catalog = await (hooks?.discoverClaudeModelsFn ?? discoverClaudeModels)();
+                if (catalog) {
+                    claudeModels = [
+                        ...(catalog.currentCode ? [catalog.currentCode] : []),
+                        ...catalog.options.map((m) => m.code),
+                    ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i).slice(0, 20);
+                }
+                claudeCanListModels = true;
+                claudeCatalogStatus = 'available';
+            } catch {
+                claudeCanListModels = true;
+                claudeCatalogStatus = 'available';
+            }
+        } else if (claudeBin && !claudeAuth) {
+            claudeCatalogStatus = 'skipped_unauthenticated';
+        }
+
+        const version = await versionPromise;
+        const executable = Boolean(claudeBin && claudeAuth && claudeCanListModels);
+        return {
             installed: Boolean(claudeBin),
             bundled: claudeBundled,
             path: claudeBin,
-            version: claudeBin && !claudeBundled ? probeVersion(claudeBin) : (claudeBundled ? 'sdk-bundled' : null),
+            version,
             authenticated: claudeAuth,
-            authMode: boundClaude?.hasApiKey ? 'api_key' : 'official_login',
+            canListModels: claudeCanListModels,
+            modelsCount: claudeModels.length,
+            models: claudeModels,
+            modelCatalogStatus: claudeCatalogStatus,
+            executable,
+            unavailableReason: !claudeBin
+                ? '未在当前环境发现 Claude Code CLI'
+                : !claudeAuth
+                    ? '已发现 Claude Code CLI，但官方 claude auth status 显示未登录（可运行 claude auth login 或绑定 Anthropic API Key）'
+                    : !claudeCanListModels
+                        ? '已认证 Claude Code，但模型配置不可用'
+                        : null,
+            authMode: claudeAuthMode,
             boundProviderId: boundClaude?.id ?? null,
             boundProviderName: boundClaude?.name ?? null,
             boundModel: boundClaude?.defaultModel ?? null,
             supportedProtocols: ['anthropic-messages'],
-            authSource: boundClaude?.hasApiKey
-                ? `provider:${boundClaude.id}`
-                : (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
-                    ? 'env'
-                    : (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))))
-                        ? 'claude-home'
-                        : 'missing',
-        },
+            authSource: claudeAuthSource,
+        };
     };
+
+    const probeAgy = async (): Promise<DaemonExecutorProbe> => {
+        if (!agyBin) {
+            return {
+                installed: false,
+                path: null,
+                version: null,
+                authenticated: false,
+                canListModels: false,
+                modelsCount: 0,
+                models: [],
+                modelCatalogStatus: 'unavailable',
+                executable: false,
+                unavailableReason: '未在当前环境发现 AGY (Antigravity) CLI',
+                authMode: 'none',
+                boundProviderId: null,
+                boundProviderName: null,
+                boundModel: null,
+                supportedProtocols: [],
+                authSource: 'missing',
+            };
+        }
+        const [version, models] = await Promise.all([
+            probeVersionAsync(agyBin, runner),
+            cachedAgyModels(agyBin, hooks?.discoverAgyModelsFn).catch(() => [] as string[]),
+        ]);
+        const agyAuth = models.length > 0;
+        return {
+            installed: true,
+            path: agyBin,
+            version,
+            authenticated: agyAuth,
+            canListModels: agyAuth,
+            modelsCount: models.length,
+            models,
+            modelCatalogStatus: agyAuth ? 'available' : 'unavailable',
+            executable: agyAuth,
+            unavailableReason: agyAuth ? null : '已发现 AGY CLI，但官方 agy models 未返回可用模型（请先完成 agy 登录认证）',
+            authMode: agyAuth ? 'official_login' : 'none',
+            boundProviderId: null,
+            boundProviderName: null,
+            boundModel: null,
+            supportedProtocols: [],
+            authSource: agyAuth ? 'official-cli-models' : 'official-cli-models:unavailable',
+        };
+    };
+
+    const probeCodeBuddy = async (): Promise<DaemonExecutorProbe> => {
+        const version = codebuddyBin ? await probeVersionAsync(codebuddyBin, runner) : null;
+        return {
+            installed: Boolean(codebuddyBin),
+            path: codebuddyBin || null,
+            version,
+            authenticated: false,
+            canListModels: false,
+            modelsCount: 0,
+            models: [],
+            modelCatalogStatus: codebuddyBin ? 'skipped_unauthenticated' : 'unavailable',
+            executable: false,
+            unavailableReason: !codebuddyBin
+                ? '未在当前环境发现 CodeBuddy CLI'
+                : '已发现 CodeBuddy CLI，但尚未通过官方状态确认登录态',
+            authMode: 'none',
+            boundProviderId: null,
+            boundProviderName: null,
+            boundModel: null,
+            supportedProtocols: [],
+            authSource: codebuddyBin ? 'official-cli-unverified' : 'missing',
+        };
+    };
+
+    const [codex, claude, agy, codebuddy] = await Promise.all([
+        probeCodex(),
+        probeClaude(),
+        probeAgy(),
+        probeCodeBuddy(),
+    ]);
+    return { codex, claude, agy, codebuddy };
 }
 
 function classifyHttpFailure(status: number, bodyText: string): { code: string; detail: string } {
@@ -816,19 +1086,21 @@ export function createModelProvidersRpcHandler(deps: {
     getRunningSessionCount?: () => number;
     onProvidersUpdated?: () => void;
     fetchImpl?: typeof fetch;
+    probeHooks?: ExecutorProbeHooks;
 }) {
     const defaultCodexModel = deps.codexDefaultModel || 'gpt-6.1-sol';
 
-    const buildEffectStatus = (executors: { codex: DaemonExecutorProbe; claude: DaemonExecutorProbe }): DaemonProviderEffectStatus => {
+    const buildEffectStatus = (executors: { codex: DaemonExecutorProbe; claude: DaemonExecutorProbe; agy?: DaemonExecutorProbe; codebuddy?: DaemonExecutorProbe }): DaemonProviderEffectStatus => {
         const runningSessionCount = deps.getRunningSessionCount?.() ?? 0;
+        const privDesc = process.platform === 'win32' ? '受当前用户 ACL 保护的私有目录' : '私有目录（0600）';
         return {
             mode: 'immediate_for_new_sessions',
             workerRunning: true,
             pid: process.pid,
             runningSessionCount,
             message: runningSessionCount > 0
-                ? `配置已保存至执行机私有目录（0600）：新发起的会话和派活立即使用新配置；当前 ${runningSessionCount} 个正在运行的任务不受影响。`
-                : '配置已保存至执行机私有目录（0600）：新发起的会话和派活立即使用新配置。',
+                ? `配置已保存至执行机${privDesc}：新发起的会话和派活立即使用新配置；当前 ${runningSessionCount} 个正在运行的任务不受影响。`
+                : `配置已保存至执行机${privDesc}：新发起的会话和派活立即使用新配置。`,
             claudeInstalled: executors.claude.installed,
         };
     };
@@ -842,9 +1114,10 @@ export function createModelProvidersRpcHandler(deps: {
         try {
             if (req.action === 'list') {
                 const state = await loadDaemonProvidersState(deps.stateDir, defaultCodexModel);
-                const executors = probeLocalExecutors(deps.stateDir, state);
+                const executors = await probeLocalExecutors(deps.stateDir, state, deps.probeHooks);
                 return {
                     ok: true,
+                    runtimeMode: process.platform === 'win32' ? 'windows' : 'wsl2',
                     state,
                     presets: MODEL_PROVIDER_PRESETS,
                     executors,
@@ -855,9 +1128,10 @@ export function createModelProvidersRpcHandler(deps: {
             if (req.action === 'save') {
                 const { state, profile } = await saveDaemonProviderProfile(deps.stateDir, defaultCodexModel, req.payload);
                 deps.onProvidersUpdated?.();
-                const executors = probeLocalExecutors(deps.stateDir, state);
+                const executors = await probeLocalExecutors(deps.stateDir, state, deps.probeHooks);
                 return {
                     ok: true,
+                    runtimeMode: process.platform === 'win32' ? 'windows' : 'wsl2',
                     state,
                     profile,
                     executors,
@@ -900,9 +1174,10 @@ export function createModelProvidersRpcHandler(deps: {
                 await writePrivate(providersFilePath(deps.stateDir), JSON.stringify(nextState, null, 2) + '\n');
                 await applyDaemonProviderRuntime(deps.stateDir, nextState, secrets);
                 deps.onProvidersUpdated?.();
-                const executors = probeLocalExecutors(deps.stateDir, nextState);
+                const executors = await probeLocalExecutors(deps.stateDir, nextState, deps.probeHooks);
                 return {
                     ok: true,
+                    runtimeMode: process.platform === 'win32' ? 'windows' : 'wsl2',
                     state: nextState,
                     executors,
                     effectStatus: buildEffectStatus(executors),
@@ -930,9 +1205,10 @@ export function createModelProvidersRpcHandler(deps: {
                 await writePrivate(providersFilePath(deps.stateDir), JSON.stringify(nextState, null, 2) + '\n');
                 await applyDaemonProviderRuntime(deps.stateDir, nextState, secrets);
                 deps.onProvidersUpdated?.();
-                const executors = probeLocalExecutors(deps.stateDir, nextState);
+                const executors = await probeLocalExecutors(deps.stateDir, nextState, deps.probeHooks);
                 return {
                     ok: true,
+                    runtimeMode: process.platform === 'win32' ? 'windows' : 'wsl2',
                     state: nextState,
                     executors,
                     effectStatus: buildEffectStatus(executors),

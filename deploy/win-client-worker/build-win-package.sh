@@ -11,6 +11,8 @@ DEFAULT_ORIGIN="${HAPPY_WIN_DEFAULT_ORIGIN:-}"
 ANDROID_APK_URL="${HAPPY_WIN_ANDROID_APK_URL:-}"
 IOS_TESTFLIGHT_URL="${HAPPY_WIN_IOS_TESTFLIGHT_URL:-}"
 BUNDLE_WIN_NODE="${HAPPY_WIN_BUNDLE_WIN_NODE:-1}"
+BUNDLE_WIN_CODEX="${HAPPY_WIN_BUNDLE_WIN_CODEX:-1}"
+WSL_RUNTIME_URL="${HAPPY_WIN_WSL_RUNTIME_URL:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -36,6 +38,14 @@ while [[ $# -gt 0 ]]; do
             BUNDLE_WIN_NODE=0
             shift
             ;;
+        --no-win-codex)
+            BUNDLE_WIN_CODEX=0
+            shift
+            ;;
+        --wsl-runtime-url)
+            WSL_RUNTIME_URL="$2"
+            shift 2
+            ;;
         --output-dir)
             OUTPUT_DIR="$2"
             shift 2
@@ -55,8 +65,9 @@ TESTLOOP_SHA="unknown"
 if [[ -d "$TESTLOOP_ROOT/.git" ]]; then
     TESTLOOP_SHA="$(git -C "$TESTLOOP_ROOT" rev-parse HEAD)"
 fi
-VERSION="0.3.0-win-trial+${HAPPY_SHORT}"
+VERSION="0.5.0-win-native+${HAPPY_SHORT}"
 PKG_NAME="happy-client-worker-${VERSION}-win-x64"
+WSL_COMPONENT_NAME="happy-worker-wsl2-runtime-${VERSION}-linux-x64.tar.gz"
 
 REGISTRY="https://registry.npmmirror.com"
 export NPM_CONFIG_REGISTRY="$REGISTRY"
@@ -68,11 +79,17 @@ NODE_VER="$("$NODE_BIN" -v)"
 WIN_NODE_VER="v22.22.0"
 WIN_NODE_ZIP_SHA256="c97fa376d2becdc8863fcd3ca2dd9a83a9f3468ee7ccf7a6d076ec66a645c77a"
 WIN_NODE_MIRROR="https://mirrors.aliyun.com/nodejs-release/${WIN_NODE_VER}/node-${WIN_NODE_VER}-win-x64.zip"
+CODEX_LINUX_INTEGRITY="1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg=="
+CODEX_WIN_INTEGRITY="17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g=="
+CACHE_DIR="/tmp/happy-win-pkg-cache"
+mkdir -p "$CACHE_DIR"
 
 echo "[win-pkg] Happy SHA      : $HAPPY_SHA"
 echo "[win-pkg] TestLoop SHA   : $TESTLOOP_SHA"
-echo "[win-pkg] Bundled Linux  : $NODE_BIN ($NODE_VER)"
-echo "[win-pkg] Bundle WinNode : $BUNDLE_WIN_NODE ($WIN_NODE_VER via mirrors.aliyun.com)"
+echo "[win-pkg] Package Version: $VERSION"
+echo "[win-pkg] Bundled WinNode: $BUNDLE_WIN_NODE ($WIN_NODE_VER via mirrors.aliyun.com)"
+echo "[win-pkg] Bundled WinCdx : $BUNDLE_WIN_CODEX (0.173.0-win32-x64 via npmmirror)"
+echo "[win-pkg] Bundled Linux  : $NODE_BIN ($NODE_VER, optional WSL2 mode)"
 echo "[win-pkg] Default Relay  : ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-<generic-empty>}}"
 echo "[win-pkg] Output dir     : $OUTPUT_DIR"
 
@@ -81,9 +98,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cd "$HAPPY_ROOT"
 
-echo "[win-pkg] 1/7 Building happy-wire, happy-agent, happy-cli in isolated stage..."
-pnpm --filter @slopus/happy-wire build
-
+echo "[win-pkg] 1/8 Building happy-wire, happy-agent, happy-cli in isolated stage..."
 mkdir -p "$STAGE/build/packages"
 cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$STAGE/build/"
 for package in happy-wire happy-agent happy-cli; do
@@ -101,7 +116,7 @@ printf 'registry=%s\n' "$REGISTRY" > "$STAGE/build/.npmrc"
     pnpm --filter happy build
 )
 
-echo "[win-pkg] 2/7 Staging slim production dependencies (excluding unused happy-terminal/prisma/musl duplicates)..."
+echo "[win-pkg] 2/8 Staging slim production dependencies..."
 mkdir -p "$STAGE/deps"
 cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$STAGE/deps/"
 for package in happy-cli happy-agent happy-wire; do
@@ -115,13 +130,69 @@ printf 'registry=%s\nnode-linker=isolated\nshamefully-hoist=false\nhoist=false\n
         --filter happy... --filter happy-agent...
 )
 
-echo "[win-pkg] 3/7 Assembling slim Linux x64 Worker runtime tarball & verifying imports..."
+mkdir -p "$STAGE/pkg"
+
+echo "[win-pkg] 3/8 Assembling zero-symlink Native Windows x64 Worker runtime tarball (worker-runtime-win-x64.tar.gz)..."
+WIN_WORKER_DIR="$STAGE/worker-win"
+mkdir -p "$WIN_WORKER_DIR"
+node "$SCRIPT_DIR/stage-worker-deps.mjs" --mode=win-flat \
+    "$STAGE/deps" "$WIN_WORKER_DIR" happy-cli happy-agent happy-wire
+
+cp -a "$STAGE/build/packages/happy-agent/"{dist,bin,skills} "$WIN_WORKER_DIR/packages/happy-agent/"
+cp -a "$STAGE/build/packages/happy-wire/dist" "$WIN_WORKER_DIR/packages/happy-wire/"
+cp -a "$STAGE/build/packages/happy-cli/"{dist,bin,scripts} "$WIN_WORKER_DIR/packages/happy-cli/"
+
+# Materialize workspace dependencies into worker-win/node_modules as real directories (zero symlinks)
+mkdir -p "$WIN_WORKER_DIR/node_modules/@slopus/happy-wire" "$WIN_WORKER_DIR/node_modules/happy-agent"
+cp "$WIN_WORKER_DIR/packages/happy-wire/package.json" "$WIN_WORKER_DIR/node_modules/@slopus/happy-wire/"
+cp -a "$WIN_WORKER_DIR/packages/happy-wire/dist" "$WIN_WORKER_DIR/node_modules/@slopus/happy-wire/"
+cp "$WIN_WORKER_DIR/packages/happy-agent/package.json" "$WIN_WORKER_DIR/node_modules/happy-agent/"
+cp -a "$WIN_WORKER_DIR/packages/happy-agent/"{dist,bin,skills} "$WIN_WORKER_DIR/node_modules/happy-agent/"
+
+# Pre-unpack Windows x64 CLI native helper tools (difft.exe, rg.exe, ripgrep.node)
+mkdir -p "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked"
+tar -xzf packages/happy-cli/tools/archives/difftastic-x64-win32.tar.gz -C "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked"
+tar -xzf packages/happy-cli/tools/archives/ripgrep-x64-win32.tar.gz -C "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked"
+cp packages/happy-cli/tools/archives/*-LICENSE "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/"
+test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/difft.exe"
+test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/rg.exe"
+test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/ripgrep.node"
+
+cp "$SCRIPT_DIR/worker/worker-bootstrap.mjs" "$WIN_WORKER_DIR/worker-bootstrap.mjs"
+cp "$SCRIPT_DIR/worker/provider-runtime.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"
+cp "$HAPPY_ROOT/deploy/dot-single-host/model-catalog.mjs" "$WIN_WORKER_DIR/model-catalog.mjs"
+
+# Strict zero-symlink verification for native Windows extraction compatibility
+WIN_SYMLINKS="$(find "$WIN_WORKER_DIR" -type l | wc -l)"
+if [[ "$WIN_SYMLINKS" != "0" ]]; then
+    echo "[win-pkg] ERROR: Found $WIN_SYMLINKS symlinks inside worker-win/ (breaks standard Windows ZIP extraction)!" >&2
+    find "$WIN_WORKER_DIR" -type l | head -n 20 >&2
+    exit 1
+fi
+
+# Smoke test zero-symlink worker-win imports cleanly
+"$NODE_BIN" --check "$WIN_WORKER_DIR/worker-bootstrap.mjs"
+"$NODE_BIN" --check "$WIN_WORKER_DIR/provider-runtime.mjs"
+"$NODE_BIN" -e "
+import('$WIN_WORKER_DIR/packages/happy-cli/dist/daemon/automationMain.mjs').then(async m => {
+  if (typeof m.automationWorkerMain !== 'function' || typeof m.automationMetadataMain !== 'function') throw new Error('missing exports');
+  const a = await import('$WIN_WORKER_DIR/packages/happy-agent/dist/automation/rest/index.mjs');
+  if (typeof a.signWorkerRegistrationProof !== 'function') throw new Error('missing signWorkerRegistrationProof');
+  console.log('WIN_FLAT_RUNTIME_IMPORT_OK');
+});
+"
+"$NODE_BIN" "$WIN_WORKER_DIR/packages/happy-cli/bin/happy.mjs" --version
+echo "[win-pkg] Native Windows worker uncompressed size: $(du -sh "$WIN_WORKER_DIR" | awk '{print $1}')"
+tar -czf "$STAGE/pkg/worker-runtime-win-x64.tar.gz" -C "$WIN_WORKER_DIR" .
+ls -lh "$STAGE/pkg/worker-runtime-win-x64.tar.gz"
+
+echo "[win-pkg] 4/8 Assembling optional Linux x64 Worker runtime tarball (WSL2 mode)..."
 RUNTIME_DIR="$STAGE/runtime"
-mkdir -p "$RUNTIME_DIR/node/bin" "$RUNTIME_DIR/codex" "$STAGE/codex-download"
+mkdir -p "$RUNTIME_DIR/node/bin" "$RUNTIME_DIR/codex"
 cp "$NODE_BIN" "$RUNTIME_DIR/node/bin/node"
 chmod 0755 "$RUNTIME_DIR/node/bin/node"
 
-node "$SCRIPT_DIR/stage-worker-deps.mjs" \
+node "$SCRIPT_DIR/stage-worker-deps.mjs" --mode=linux-pnpm \
     "$STAGE/deps" "$RUNTIME_DIR" happy-cli happy-agent happy-wire
 
 cp -a "$STAGE/build/packages/happy-agent/"{dist,bin,skills} "$RUNTIME_DIR/packages/happy-agent/"
@@ -132,16 +203,18 @@ cp packages/happy-cli/tools/archives/{*-x64-linux.tar.gz,*-LICENSE} "$RUNTIME_DI
 node "$RUNTIME_DIR/packages/happy-cli/scripts/unpack-tools.cjs"
 rm -rf "$RUNTIME_DIR/packages/happy-cli/tools/archives"
 
-# Bundle static Linux x64 Codex CLI binary (same pinned version & SHA-512; zero credentials)
-npm pack --quiet --pack-destination "$STAGE/codex-download" '@openai/codex@0.173.0-linux-x64'
-CODEX_ARCHIVE="$STAGE/codex-download/openai-codex-0.173.0-linux-x64.tgz"
-CODEX_INTEGRITY="$(openssl dgst -sha512 -binary "$CODEX_ARCHIVE" | openssl base64 -A)"
-if [[ "$CODEX_INTEGRITY" != '1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg==' ]]; then
-    echo "[win-pkg] Unexpected @openai/codex integrity: $CODEX_INTEGRITY" >&2
-    exit 1
+CODEX_LINUX_ARCHIVE="$CACHE_DIR/openai-codex-0.173.0-linux-x64.tgz"
+if [[ ! -f "$CODEX_LINUX_ARCHIVE" ]] || [[ "$(openssl dgst -sha512 -binary "$CODEX_LINUX_ARCHIVE" | openssl base64 -A)" != "$CODEX_LINUX_INTEGRITY" ]]; then
+    mkdir -p "$STAGE/codex-linux-dl"
+    npm pack --quiet --pack-destination "$STAGE/codex-linux-dl" '@openai/codex@0.173.0-linux-x64'
+    GOT_LINUX_INT="$(openssl dgst -sha512 -binary "$STAGE/codex-linux-dl/openai-codex-0.173.0-linux-x64.tgz" | openssl base64 -A)"
+    if [[ "$GOT_LINUX_INT" != "$CODEX_LINUX_INTEGRITY" ]]; then
+        echo "[win-pkg] Unexpected @openai/codex linux integrity: $GOT_LINUX_INT" >&2
+        exit 1
+    fi
+    mv "$STAGE/codex-linux-dl/openai-codex-0.173.0-linux-x64.tgz" "$CODEX_LINUX_ARCHIVE"
 fi
-tar -xzf "$CODEX_ARCHIVE" -C "$RUNTIME_DIR/codex" --strip-components=3 package/vendor/x86_64-unknown-linux-musl
-rm -rf "$STAGE/codex-download"
+tar -xzf "$CODEX_LINUX_ARCHIVE" -C "$RUNTIME_DIR/codex" --strip-components=3 package/vendor/x86_64-unknown-linux-musl
 
 cp "$SCRIPT_DIR/worker/worker-bootstrap.mjs" "$RUNTIME_DIR/worker-bootstrap.mjs"
 cp "$SCRIPT_DIR/worker/provider-runtime.mjs" "$RUNTIME_DIR/provider-runtime.mjs"
@@ -149,28 +222,20 @@ cp "$HAPPY_ROOT/deploy/dot-single-host/model-catalog.mjs" "$RUNTIME_DIR/model-ca
 chmod 0755 "$RUNTIME_DIR/worker-bootstrap.mjs"
 chmod -R a+rX "$RUNTIME_DIR"
 
-# Smoke test the slimmed runtime imports cleanly with the bundled Linux Node
-"$RUNTIME_DIR/node/bin/node" --check "$RUNTIME_DIR/worker-bootstrap.mjs"
-"$RUNTIME_DIR/node/bin/node" --check "$RUNTIME_DIR/provider-runtime.mjs"
 "$RUNTIME_DIR/node/bin/node" -e "
 import('$RUNTIME_DIR/packages/happy-cli/dist/daemon/automationMain.mjs').then(async m => {
-  if (typeof m.automationWorkerMain !== 'function' || typeof m.automationMetadataMain !== 'function') throw new Error('missing exports');
-  const a = await import('$RUNTIME_DIR/packages/happy-agent/dist/automation/rest/index.mjs');
-  if (typeof a.signWorkerRegistrationProof !== 'function') throw new Error('missing signWorkerRegistrationProof');
-  console.log('SLIM_RUNTIME_IMPORT_OK');
+  if (typeof m.automationWorkerMain !== 'function') throw new Error('missing exports');
+  console.log('WSL2_RUNTIME_IMPORT_OK');
 });
 "
+tar -czf "$STAGE/$WSL_COMPONENT_NAME" -C "$RUNTIME_DIR" .
+WSL_COMPONENT_SHA256="$(sha256sum "$STAGE/$WSL_COMPONENT_NAME" | awk '{print $1}')"
+WSL_COMPONENT_BYTES="$(stat -c '%s' "$STAGE/$WSL_COMPONENT_NAME")"
+echo "[win-pkg] Standalone optional WSL2 component: $WSL_COMPONENT_NAME ($(du -sh "$STAGE/$WSL_COMPONENT_NAME" | awk '{print $1}'), sha256=${WSL_COMPONENT_SHA256:0:16}...)"
 
-echo "[win-pkg] Slim runtime uncompressed breakdown:"
-du -sh "$RUNTIME_DIR"/* | sort -hr
-
-mkdir -p "$STAGE/pkg"
-tar -czf "$STAGE/pkg/worker-runtime-linux-x64.tar.gz" -C "$RUNTIME_DIR" .
-
-echo "[win-pkg] 4/7 Fetching & SHA-256 verifying portable Windows x64 node.exe (Aliyun mirror)..."
+echo "[win-pkg] 5/8 Fetching & verifying portable Windows x64 node.exe + codex.exe..."
+mkdir -p "$STAGE/pkg/runtime-win"
 if [[ "$BUNDLE_WIN_NODE" == "1" ]]; then
-    CACHE_DIR="/tmp/happy-win-node-cache"
-    mkdir -p "$CACHE_DIR"
     WIN_NODE_ZIP="$CACHE_DIR/node-${WIN_NODE_VER}-win-x64.zip"
     if [[ ! -f "$WIN_NODE_ZIP" ]] || [[ "$(sha256sum "$WIN_NODE_ZIP" | awk '{print $1}')" != "$WIN_NODE_ZIP_SHA256" ]]; then
         curl -fsSL --retry 3 "$WIN_NODE_MIRROR" -o "${WIN_NODE_ZIP}.tmp"
@@ -182,13 +247,30 @@ if [[ "$BUNDLE_WIN_NODE" == "1" ]]; then
         fi
         mv "${WIN_NODE_ZIP}.tmp" "$WIN_NODE_ZIP"
     fi
-    mkdir -p "$STAGE/pkg/runtime-win"
     unzip -p "$WIN_NODE_ZIP" "node-${WIN_NODE_VER}-win-x64/node.exe" > "$STAGE/pkg/runtime-win/node.exe"
     test -s "$STAGE/pkg/runtime-win/node.exe"
     ls -lh "$STAGE/pkg/runtime-win/node.exe"
 fi
 
-echo "[win-pkg] 5/7 Exporting Happy Web client static bundle (root baseUrl, no secrets)..."
+if [[ "$BUNDLE_WIN_CODEX" == "1" ]]; then
+    CODEX_WIN_ARCHIVE="$CACHE_DIR/openai-codex-0.173.0-win32-x64.tgz"
+    if [[ ! -f "$CODEX_WIN_ARCHIVE" ]] || [[ "$(openssl dgst -sha512 -binary "$CODEX_WIN_ARCHIVE" | openssl base64 -A)" != "$CODEX_WIN_INTEGRITY" ]]; then
+        mkdir -p "$STAGE/codex-win-dl"
+        npm pack --quiet --pack-destination "$STAGE/codex-win-dl" '@openai/codex@0.173.0-win32-x64'
+        GOT_WIN_INT="$(openssl dgst -sha512 -binary "$STAGE/codex-win-dl/openai-codex-0.173.0-win32-x64.tgz" | openssl base64 -A)"
+        if [[ "$GOT_WIN_INT" != "$CODEX_WIN_INTEGRITY" ]]; then
+            echo "[win-pkg] Unexpected @openai/codex win32 integrity: $GOT_WIN_INT" >&2
+            exit 1
+        fi
+        mv "$STAGE/codex-win-dl/openai-codex-0.173.0-win32-x64.tgz" "$CODEX_WIN_ARCHIVE"
+    fi
+    mkdir -p "$STAGE/pkg/runtime-win/codex"
+    tar -xzf "$CODEX_WIN_ARCHIVE" -C "$STAGE/pkg/runtime-win/codex" --strip-components=3 package/vendor/x86_64-pc-windows-msvc
+    test -s "$STAGE/pkg/runtime-win/codex/bin/codex.exe"
+    ls -lh "$STAGE/pkg/runtime-win/codex/bin/codex.exe"
+fi
+
+echo "[win-pkg] 6/8 Exporting Happy Web client static bundle (root baseUrl, no secrets)..."
 if [[ -n "${HAPPY_WIN_WEB_EXPORT:-}" && -s "${HAPPY_WIN_WEB_EXPORT}/index.html" ]]; then
     cp -a "$HAPPY_WIN_WEB_EXPORT" "$STAGE/pkg/web"
 else
@@ -197,11 +279,13 @@ else
 fi
 test -s "$STAGE/pkg/web/index.html"
 
-echo "[win-pkg] 6/7 Assembling Windows launcher, scripts, defaults, metadata, and zero-secret check..."
+echo "[win-pkg] 7/8 Assembling launcher, scripts, defaults, metadata, and zero-secret check..."
 mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/launcher/server.mjs"
 cp "$SCRIPT_DIR/scripts/"*.ps1 "$STAGE/pkg/scripts/"
+cp "$SCRIPT_DIR/scripts/download-component.mjs" "$STAGE/pkg/scripts/download-component.mjs"
+"$NODE_BIN" --check "$STAGE/pkg/scripts/download-component.mjs"
 cp "$SCRIPT_DIR/scripts/wsl-ops.sh" "$STAGE/pkg/scripts/wsl-ops.sh"
 chmod +x "$STAGE/pkg/scripts/wsl-ops.sh"
 bash -n "$STAGE/pkg/scripts/wsl-ops.sh"
@@ -236,7 +320,17 @@ if (target) {
   if (cleanedPath) relayPath = cleanedPath;
   defaultRelayUrl = `${defaultRemoteOrigin}${relayPath}`;
 }
+const wslComponentVersion = (process.argv[6] || "").trim();
+const wslComponentFilename = (process.argv[7] || "").trim();
+const wslComponentSha256 = (process.argv[8] || "").trim().toLowerCase();
+const wslComponentSizeBytes = Number(process.argv[9] || 0);
+const wslComponentUrl = checkHttps("wslRuntimeUrl", (process.argv[10] || "").trim());
+const wslTrustedOrigins = wslComponentUrl ? [new URL(wslComponentUrl).origin] : [];
+if (!/^[a-f0-9]{64}$/.test(wslComponentSha256)) {
+  throw new Error("Invalid WSL2 component SHA-256 digest");
+}
 fs.writeFileSync(process.argv[5], JSON.stringify({
+  defaultRuntimeMode: "windows",
   defaultRelayUrl,
   defaultRemoteOrigin,
   relayPath,
@@ -247,24 +341,47 @@ fs.writeFileSync(process.argv[5], JSON.stringify({
     iosStoreUrl: "https://apps.apple.com/us/app/happy-claude-code-client/id6748571505",
     iosTestFlightUrl: checkHttps("iosTestFlightUrl", iosTestFlightUrl),
   },
+  wsl2Component: {
+    version: wslComponentVersion,
+    filename: wslComponentFilename,
+    sha256: wslComponentSha256,
+    sizeBytes: wslComponentSizeBytes,
+    downloadUrl: wslComponentUrl,
+    trustedOrigins: wslTrustedOrigins,
+  },
 }, null, 2) + "\n");
-' "$DEFAULT_RELAY_URL" "$DEFAULT_ORIGIN" "$ANDROID_APK_URL" "$IOS_TESTFLIGHT_URL" "$STAGE/pkg/defaults.json"
+' "$DEFAULT_RELAY_URL" "$DEFAULT_ORIGIN" "$ANDROID_APK_URL" "$IOS_TESTFLIGHT_URL" "$STAGE/pkg/defaults.json" \
+  "$VERSION" "$WSL_COMPONENT_NAME" "$WSL_COMPONENT_SHA256" "$WSL_COMPONENT_BYTES" "$WSL_RUNTIME_URL"
 
 cat > "$STAGE/pkg/VERSION" <<EOF
 ${VERSION}
 Happy ${HAPPY_SHA}
 TestLoop ${TESTLOOP_SHA}
-BundledLinuxNode ${NODE_VER}
+DefaultRuntimeMode windows
+SupportedRuntimeModes windows,wsl2
 BundledWinNode $([[ "$BUNDLE_WIN_NODE" == "1" ]] && echo "$WIN_NODE_VER" || echo "none")
-BundledCodex 0.173.0-linux-x64
+BundledWinCodex $([[ "$BUNDLE_WIN_CODEX" == "1" ]] && echo "0.173.0-win32-x64" || echo "none")
+Wsl2OptionalComponent ${WSL_COMPONENT_NAME}
+Wsl2OptionalComponentSha256 ${WSL_COMPONENT_SHA256}
+Wsl2OptionalComponentBytes ${WSL_COMPONENT_BYTES}
+Wsl2LinuxNode ${NODE_VER}
+Wsl2LinuxCodex 0.173.0-linux-x64
 DefaultRelay ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-generic}}
 BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-# Zero-secret sanity guard (no private keys, service tokens, API keys, or local hostnames)
+# Zero-secret sanity guard
 if grep -rnE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p" \
-    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web/index.html" "$STAGE/pkg/defaults.json"; then
+    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web/index.html" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
     echo "[win-pkg] ERROR: Sensitive or hardcoded live credential marker detected in package!" >&2
+    exit 1
+fi
+
+# Verify zero symlinks across the entire staged Windows payload
+ALL_SYMLINKS="$(find "$STAGE/pkg" -type l | wc -l)"
+if [[ "$ALL_SYMLINKS" != "0" ]]; then
+    echo "[win-pkg] ERROR: Found $ALL_SYMLINKS symlinks inside staged ZIP payload!" >&2
+    find "$STAGE/pkg" -type l | head -n 20 >&2
     exit 1
 fi
 
@@ -273,21 +390,33 @@ fi
     find . -maxdepth 3 -type f ! -name 'SHA256SUMS' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS
 )
 
-echo "[win-pkg] 7/7 Creating distributable Windows ZIP archive + SHA-256..."
+echo "[win-pkg] Package top-level uncompressed breakdown:"
+du -sh "$STAGE/pkg"/* | sort -hr
+
+echo "[win-pkg] 8/8 Creating slim default Windows ZIP + standalone optional WSL2 component + SHA-256 manifests..."
 mkdir -p "$OUTPUT_DIR"
 ZIP_DEST="$OUTPUT_DIR/${PKG_NAME}.zip"
-rm -f "$ZIP_DEST" "${ZIP_DEST}.sha256"
+WSL_COMP_DEST="$OUTPUT_DIR/${WSL_COMPONENT_NAME}"
+rm -f "$ZIP_DEST" "${ZIP_DEST}.sha256" "$WSL_COMP_DEST" "${WSL_COMP_DEST}.sha256" "$OUTPUT_DIR/ARTIFACTS.sha256"
+cp "$STAGE/pkg/SHA256SUMS" "$OUTPUT_DIR/SHA256SUMS"
+cp "$STAGE/pkg/README-WINDOWS.md" "$OUTPUT_DIR/README-WINDOWS.md"
+cp "$STAGE/pkg/VERSION" "$OUTPUT_DIR/VERSION"
+mv "$STAGE/$WSL_COMPONENT_NAME" "$WSL_COMP_DEST"
+
 mkdir -p "$STAGE/archive_root"
-mv "$STAGE/pkg" "$STAGE/archive_root/${PKG_NAME}"
+# Keep internal ZIP root folder short ('happy-win') so Windows Explorer / Expand-Archive stay well under MAX_PATH (260 chars)
+mv "$STAGE/pkg" "$STAGE/archive_root/happy-win"
 (
     cd "$STAGE/archive_root"
-    zip -q -r "$ZIP_DEST" "${PKG_NAME}"
+    zip -q -r "$ZIP_DEST" "happy-win"
 )
 (
     cd "$OUTPUT_DIR"
     sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256"
+    sha256sum "${WSL_COMPONENT_NAME}" > "${WSL_COMPONENT_NAME}.sha256"
+    sha256sum "${PKG_NAME}.zip" "${WSL_COMPONENT_NAME}" > "ARTIFACTS.sha256"
 )
 
 echo "[win-pkg] DONE:"
-ls -lh "$ZIP_DEST" "${ZIP_DEST}.sha256"
-cat "${ZIP_DEST}.sha256"
+ls -lh "$ZIP_DEST" "${ZIP_DEST}.sha256" "$WSL_COMP_DEST" "${WSL_COMP_DEST}.sha256"
+cat "$OUTPUT_DIR/ARTIFACTS.sha256"

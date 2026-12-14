@@ -2,9 +2,10 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { MetadataStore } from './store';
-import { readLinuxProcess, retirementProcessProof } from './sessionProcessProofs';
+import { readHostProcess, retirementProcessProof } from './sessionProcessProofs';
 import type { QueueTask, Workspace } from './taskQueue';
 import { wakeWorkspaceReclaim } from './workspaceReclaimRequests';
+import { sameHostPath } from './win32Process';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -20,9 +21,9 @@ const storePath = (queueDirectory:string) => join(queueDirectory,'workspace-idle
 export function requestWorkspaceIdleClose(directory: string, machineID: string, w: Workspace, task: QueueTask, now: number) {
     const proof = retirementProcessProof(join(directory,'session-process-proofs'),machineID,task.sessionID,w);
     if (!proof || !task.seq || !task.turnID) return false;
-    const live = readLinuxProcess(proof.pid);
+    const live = readHostProcess(proof.pid, w.cwd);
     if (!live || live.bootID!==proof.bootID || live.startTicks!==proof.startTicks || live.uid!==proof.uid
-        || live.cwd!==w.cwd || live.cgroup!==proof.cgroup || live.processGroup!==proof.processGroup) return false;
+        || !sameHostPath(live.cwd,w.cwd) || live.cgroup!==proof.cgroup || live.processGroup!==proof.processGroup) return false;
     const store = new MetadataStore(storePath(directory),8192);
     const prior = requestSchema.safeParse(store.get(w.id));
     if (prior.success && prior.data.startTicks===live.startTicks && prior.data.pid===live.pid
@@ -40,12 +41,12 @@ export function requestWorkspaceIdleClose(directory: string, machineID: string, 
 /** Run by the dedicated execution process. A request cannot signal another process. */
 export function readWorkspaceIdleClose(cwd: string, workspaceID: string | undefined, sessionID: string, sequence: number | undefined) {
     if (!workspaceID || !digest.safeParse(workspaceID).success || !sequence
-        || cwd !== join(dirname(dirname(cwd)),'worktrees',workspaceID)) return;
+        || !sameHostPath(cwd, join(dirname(dirname(cwd)),'worktrees',workspaceID))) return;
     const directory = storePath(dirname(dirname(cwd)));
     if (!existsSync(directory)) return;
     const value = requestSchema.safeParse(new MetadataStore(directory,8192,false).get(workspaceID));
     if (!value.success) return;
-    const r = value.data, identity = readLinuxProcess(process.pid);
+    const r = value.data, identity = readHostProcess(process.pid, cwd);
     if (!identity || r.workspaceID!==workspaceID || r.sessionID!==sessionID || r.sequence!==sequence
         || r.pid!==process.pid || r.bootID!==identity.bootID || r.startTicks!==identity.startTicks || r.expiresAt<Date.now()) return;
     return {directory,request:r};

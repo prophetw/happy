@@ -182,9 +182,12 @@ export async function discoverAgyModels(
 
   return new Promise<DiscoveredModel[]>((resolve) => {
     try {
+      const useWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin) && !opts.execFileFn;
+      const targetCmd = useWinCmd ? (process.env.ComSpec || 'cmd.exe') : bin;
+      const targetArgs = useWinCmd ? ['/d', '/s', '/c', bin, 'models'] : ['models'];
       execFileFn(
-        bin,
-        ['models'],
+        targetCmd,
+        targetArgs,
         {
           timeout: timeoutMs,
           encoding: 'utf8',

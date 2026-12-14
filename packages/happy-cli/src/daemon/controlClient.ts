@@ -84,9 +84,10 @@ export async function notifyDaemonSessionStarted(
   let result: { error?: string } | any;
   let attempts = 0;
 
+  const sessionStartedTimeoutMs = process.platform === 'win32' ? 15_000 : undefined;
   while (true) {
     attempts++;
-    result = await daemonPost('/session-started', payload);
+    result = await daemonPost('/session-started', payload, sessionStartedTimeoutMs);
     if (!result?.error) {
       if (wakeAfterSeq !== undefined && (result?.status !== 'ok' || result.wakeAfterSeq !== wakeAfterSeq)) {
         result = { error: 'The daemon did not acknowledge the Codex wake checkpoint' };
@@ -108,8 +109,9 @@ export async function requestCodexSessionSleep(input: CodexSessionSleepRequest):
   CodexSessionSleepDecision | { status: 'unknown'; reason?: string }
 > {
   let reason: string | undefined;
+  const hibernateTimeoutMs = process.platform === 'win32' ? 20_000 : undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await daemonPost('/session-hibernate', input);
+    const result = await daemonPost('/session-hibernate', input, hibernateTimeoutMs);
     if (result?.status === 'accepted') return result;
     const refused = result?.status === 'rejected' || result?.notSent || [400, 404, 503].includes(result?.httpStatus);
     reason = result?.reason ?? result?.error ?? 'Unrecognized sleep acknowledgment';

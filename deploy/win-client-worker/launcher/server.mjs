@@ -13,6 +13,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -122,6 +123,14 @@ function resolveMobileDownloads(cfg, pkgDefaults) {
   };
 }
 
+function resolveRuntimeMode(cfg) {
+  if (cfg?.runtimeMode === 'windows') return 'windows';
+  if (cfg?.runtimeMode === 'wsl2') return 'wsl2';
+  // Legacy / Linux test fixture fallback: only treat as wsl2 if wslDistro + wslRuntimeDir are explicitly populated
+  if (cfg?.wslDistro && cfg?.wslRuntimeDir) return 'wsl2';
+  return 'windows';
+}
+
 function defaultConfig() {
   const pkgDefaults = readPackageDefaults();
   const parsedDefault = pkgDefaults.defaultRelayUrl
@@ -135,7 +144,8 @@ function defaultConfig() {
       };
   const controlPath = normalizePathPrefix(pkgDefaults.controlPath || '/happy-control') || '/happy-control';
   return {
-    version: 1,
+    version: 2,
+    runtimeMode: 'windows',
     instanceName: args.instance || 'default',
     port: Number.isInteger(args.port) && args.port >= 1024 && args.port <= 65535 ? args.port : 18765,
     remoteOrigin: parsedDefault.remoteOrigin,
@@ -143,8 +153,11 @@ function defaultConfig() {
     controlPath,
     proxyMode: 'local-proxy',
     caCertPath: '',
+    windowsRuntimeDir: '',
+    windowsWorkerDir: '',
+    windowsStateDir: '',
     wslCaCertPath: '',
-    wslDistro: 'Ubuntu-24.04',
+    wslDistro: '',
     wslBaseDir: '',
     wslRuntimeDir: '',
     wslStateDir: '',
@@ -180,7 +193,11 @@ function readConfig() {
     if (!fs.existsSync(configPath)) return base;
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     if (parsed && typeof parsed === 'object') {
-      return { ...base, ...parsed };
+      const merged = { ...base, ...parsed };
+      if (!parsed.runtimeMode) {
+        merged.runtimeMode = (parsed.wslDistro && parsed.wslRuntimeDir) ? 'wsl2' : 'windows';
+      }
+      return merged;
     }
   } catch (err) {
     process.stderr.write(`[launcher] failed to read config ${configPath}: ${err.message}\n`);
@@ -299,9 +316,14 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
     : (patch.port !== undefined && Number.isInteger(Number(patch.port)) ? Number(patch.port) : prev.port);
   const nextProxyMode = patch.proxyMode !== undefined ? patch.proxyMode : prev.proxyMode;
 
+  const resolvedMode = patch.runtimeMode === 'windows' || patch.runtimeMode === 'wsl2'
+    ? patch.runtimeMode
+    : resolveRuntimeMode(prev);
+
   return {
     ...prev,
-    version: 1,
+    version: prev.version || 2,
+    runtimeMode: resolvedMode,
     instanceName: String(patch.instanceName || prev.instanceName || 'default').replace(/[^a-zA-Z0-9._-]/g, '_'),
     port: resolvedPort,
     remoteOrigin,
@@ -309,9 +331,9 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
     controlPath,
     proxyMode: nextProxyMode === 'direct' ? 'direct' : 'local-proxy',
     caCertPath,
-    wslCaCertPath,
+    wslCaCertPath: resolvedMode === 'wsl2' ? wslCaCertPath : (prev.wslCaCertPath || ''),
     windowsProjectDir,
-    wslProjectDir,
+    wslProjectDir: resolvedMode === 'wsl2' ? wslProjectDir : (prev.wslProjectDir || ''),
     ...(typeof patch.workerName === 'string' && patch.workerName.trim() ? { workerName: patch.workerName.trim() } : {}),
     relayURL: remoteOrigin ? `${remoteOrigin}${relayPath}` : '',
     controlEndpoint: remoteOrigin ? `${remoteOrigin}${controlPath}/v1` : '',
@@ -387,7 +409,61 @@ function isLocalLinuxRuntime(cfg) {
   return process.platform === 'linux' && cfg.wslDistro === '__local__';
 }
 
-function runWslBootstrap(cfg, bootstrapArgs, timeoutMs = 20000) {
+function resolveWinNodeExe(cfg) {
+  const candidates = [
+    cfg.windowsRuntimeDir ? path.join(cfg.windowsRuntimeDir, 'node.exe') : '',
+    path.join(defaultInstallRoot, 'runtime-win', 'node.exe'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return process.execPath;
+}
+
+function resolveWinBootstrapScript(cfg) {
+  const candidates = [
+    cfg.windowsWorkerDir ? path.join(cfg.windowsWorkerDir, 'worker-bootstrap.mjs') : '',
+    path.join(defaultInstallRoot, 'worker-win', 'worker-bootstrap.mjs'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('WINDOWS_WORKER_RUNTIME_NOT_FOUND');
+}
+
+function buildWinBootstrapEnv(cfg) {
+  const env = { ...process.env };
+  if (cfg.caCertPath && fs.existsSync(cfg.caCertPath)) {
+    env.NODE_EXTRA_CA_CERTS = cfg.caCertPath;
+  }
+  return env;
+}
+
+function runWorkerBootstrap(cfg, bootstrapArgs, timeoutMs = 20000) {
+  const mode = resolveRuntimeMode(cfg);
+  if (mode === 'windows') {
+    return new Promise((resolve, reject) => {
+      let nodeBin;
+      let script;
+      try {
+        nodeBin = resolveWinNodeExe(cfg);
+        script = resolveWinBootstrapScript(cfg);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      const env = buildWinBootstrapEnv(cfg);
+      execFile(
+        nodeBin,
+        [script, ...bootstrapArgs, '--config', configPath],
+        { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env, windowsHide: true },
+        (err, stdout, stderr) => {
+          if (err) reject(new Error((stderr || stdout || err.message).trim().slice(0, 1200)));
+          else resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+        },
+      );
+    });
+  }
   return new Promise((resolve, reject) => {
     if (!cfg.wslDistro || !cfg.wslRuntimeDir) {
       reject(new Error('WSL_NOT_CONFIGURED'));
@@ -431,14 +507,41 @@ function startWebPairing(cfg, localOrigin) {
       try { pairChild.kill(); } catch {}
       pairChild = null;
     }
-    const wslCfg = toWslPath(configPath);
-    const nodeBin = `${cfg.wslRuntimeDir}/node/bin/node`;
-    const script = `${cfg.wslRuntimeDir}/worker-bootstrap.mjs`;
-    const envArgs = cfg.wslCaCertPath ? ['env', `NODE_EXTRA_CA_CERTS=${cfg.wslCaCertPath}`] : [];
-    const child = spawn('wsl.exe', ['-d', cfg.wslDistro, '--', ...envArgs, nodeBin, script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const mode = resolveRuntimeMode(cfg);
+    let child;
+    if (mode === 'windows') {
+      let nodeBin;
+      let script;
+      try {
+        nodeBin = resolveWinNodeExe(cfg);
+        script = resolveWinBootstrapScript(cfg);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      child = spawn(nodeBin, [script, 'web-pair', '--config', configPath, '--timeout-ms', '180000'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: buildWinBootstrapEnv(cfg),
+        windowsHide: true,
+      });
+    } else if (isLocalLinuxRuntime(cfg)) {
+      const wslCfg = toWslPath(configPath);
+      const script = `${cfg.wslRuntimeDir}/worker-bootstrap.mjs`;
+      const env = { ...process.env, ...(cfg.wslCaCertPath ? { NODE_EXTRA_CA_CERTS: cfg.wslCaCertPath } : {}) };
+      child = spawn(process.execPath, [script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      });
+    } else {
+      const wslCfg = toWslPath(configPath);
+      const nodeBin = `${cfg.wslRuntimeDir}/node/bin/node`;
+      const script = `${cfg.wslRuntimeDir}/worker-bootstrap.mjs`;
+      const envArgs = cfg.wslCaCertPath ? ['env', `NODE_EXTRA_CA_CERTS=${cfg.wslCaCertPath}`] : [];
+      child = spawn('wsl.exe', ['-d', cfg.wslDistro, '--', ...envArgs, nodeBin, script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    }
     pairChild = child;
     pairState = { status: 'starting', connectUrl: '', mobileUrl: '', userID: '', machineID: '', error: '', updatedAt: new Date().toISOString() };
 
@@ -502,7 +605,62 @@ function wslOpsScriptPath() {
   return toWslPath(path.join(defaultInstallRoot, 'scripts', 'wsl-ops.sh'));
 }
 
-function startWslWorkerProcess(cfg) {
+async function startWorkerProcess(cfg) {
+  const mode = resolveRuntimeMode(cfg);
+  if (mode === 'windows') {
+    const statusRes = await runWorkerBootstrap(cfg, ['worker-status'], 10000).catch(() => ({ stdout: '' }));
+    if (statusRes.stdout.startsWith('RUNNING:')) {
+      return `ALREADY_${statusRes.stdout}`;
+    }
+    const nodeBin = resolveWinNodeExe(cfg);
+    const script = resolveWinBootstrapScript(cfg);
+    const logsDir = path.join(path.dirname(configPath), 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const logPath = path.join(logsDir, 'worker.log');
+    const logFd = fs.openSync(logPath, 'a');
+    let child;
+    try {
+      child = spawn(nodeBin, [script, 'run', '--config', configPath], {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        env: buildWinBootstrapEnv(cfg),
+        windowsHide: true,
+      });
+    } finally {
+      fs.closeSync(logFd);
+    }
+    child.unref();
+
+    const stateDir = cfg.windowsStateDir || path.join(path.dirname(configPath), 'state');
+    const pidFile = path.join(stateDir, 'worker.pid');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 200));
+      if (fs.existsSync(pidFile)) {
+        const pidText = fs.readFileSync(pidFile, 'utf8').trim();
+        const pid = Number(pidText);
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0);
+            return `STARTED:${pid}`;
+          } catch {}
+        }
+      }
+      if (child.exitCode !== null) {
+        const tail = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-800).trim() : '';
+        throw new Error(`WORKER_START_FAILED(exit=${child.exitCode}): ${tail}`);
+      }
+    }
+    try {
+      if (child.pid) {
+        process.kill(child.pid, 0);
+        return `STARTED:${child.pid}`;
+      }
+    } catch {}
+    const tail = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-800).trim() : '';
+    throw new Error(`WORKER_START_TIMEOUT: ${tail}`);
+  }
+
   return new Promise((resolve, reject) => {
     const wslCfg = toWslPath(configPath);
     const opsSh = wslOpsScriptPath();
@@ -520,7 +678,12 @@ function startWslWorkerProcess(cfg) {
   });
 }
 
-function stopWslWorkerProcess(cfg) {
+async function stopWorkerProcess(cfg) {
+  const mode = resolveRuntimeMode(cfg);
+  if (mode === 'windows') {
+    const { stdout } = await runWorkerBootstrap(cfg, ['stop-worker'], 25000);
+    return stdout || 'STOPPED';
+  }
   return new Promise((resolve, reject) => {
     const opsSh = wslOpsScriptPath();
     if (isLocalLinuxRuntime(cfg)) {
@@ -537,7 +700,31 @@ function stopWslWorkerProcess(cfg) {
   });
 }
 
-function saveModelKeyInWsl(cfg, payload) {
+async function restartWorkerProcess(cfg) {
+  await stopWorkerProcess(cfg).catch(() => {});
+  return startWorkerProcess(cfg);
+}
+
+async function withWinPrivatePayloadFile(cfg, payload, fn) {
+  const stateDir = cfg.windowsStateDir || path.join(path.dirname(configPath), 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const tmpFile = path.join(stateDir, `.tmp-payload-${process.pid}-${randomUUID()}.json`);
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(payload ?? {}), { encoding: 'utf8', mode: 0o600 });
+    return await fn(tmpFile);
+  } finally {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
+  }
+}
+
+async function saveModelKey(cfg, payload) {
+  const mode = resolveRuntimeMode(cfg);
+  if (mode === 'windows') {
+    return withWinPrivatePayloadFile(cfg, payload, async (tmpFile) => {
+      const { stdout } = await runWorkerBootstrap(cfg, ['set-model-key', '--key-file', tmpFile], 20000);
+      return stdout;
+    });
+  }
   return new Promise((resolve, reject) => {
     const wslCfg = toWslPath(configPath);
     const opsSh = wslOpsScriptPath();
@@ -570,7 +757,23 @@ function parseBootstrapJsonOutput(stdout, fallbackMsg = 'INVALID_BOOTSTRAP_OUTPU
   }
 }
 
-function runProviderCmdInWsl(cfg, subcmd, payload, timeoutMs = 20000) {
+async function runProviderCmd(cfg, subcmd, payload, timeoutMs = 20000) {
+  const mode = resolveRuntimeMode(cfg);
+  if (mode === 'windows') {
+    return withWinPrivatePayloadFile(cfg, payload, async (tmpFile) => {
+      try {
+        const { stdout } = await runWorkerBootstrap(cfg, [subcmd, '--payload-file', tmpFile], timeoutMs);
+        return parseBootstrapJsonOutput(stdout);
+      } catch (err) {
+        let errMsg = err?.message || String(err);
+        try {
+          const parsed = parseBootstrapJsonOutput(errMsg);
+          if (parsed?.message) errMsg = parsed.message;
+        } catch {}
+        throw new Error(errMsg.slice(0, 600));
+      }
+    });
+  }
   return new Promise((resolve, reject) => {
     if (!cfg.wslDistro || !cfg.wslRuntimeDir) {
       reject(new Error('WSL_NOT_CONFIGURED'));
@@ -603,8 +806,8 @@ function runProviderCmdInWsl(cfg, subcmd, payload, timeoutMs = 20000) {
   });
 }
 
-async function listProvidersInWsl(cfg) {
-  const { stdout } = await runWslBootstrap(cfg, ['list-providers'], 15000);
+async function listProviders(cfg) {
+  const { stdout } = await runWorkerBootstrap(cfg, ['list-providers'], 15000);
   return parseBootstrapJsonOutput(stdout);
 }
 
@@ -675,6 +878,10 @@ function renderSetupHtml(cfg, localOrigin) {
   const hasPreset = Boolean(pkgDefaults.defaultRelayUrl || pkgDefaults.defaultRemoteOrigin);
   const downloads = resolveMobileDownloads(cfg, pkgDefaults);
   const effectiveRelayInput = cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : '');
+  const runtimeMode = resolveRuntimeMode(cfg);
+  const isWslMode = runtimeMode === 'wsl2';
+  const modeDisplay = isWslMode ? `WSL2 Linux (${cfg.wslDistro || 'WSL2'})` : 'Windows 原生（默认，无需 WSL2）';
+  const storageDisplay = isWslMode ? 'WSL2 0600 私有目录' : 'Windows 当前用户私有目录（NTFS ACL 保护）';
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -704,8 +911,8 @@ function renderSetupHtml(cfg, localOrigin) {
 </head>
 <body>
 <div class="wrap">
-  <h1>Happy Windows 客户端与 WSL2 Worker</h1>
-  <div class="sub">仅提供 Happy 客户端与执行机能力（不部署 TestLoop 全家桶）。本地入口：<code>${esc(localOrigin)}/</code> · 实例：<code>${esc(cfg.instanceName)}</code>${hasPreset ? ' · 含首版默认 Relay（可随时覆盖）' : ' · 通用包（需填 Relay 地址）'}</div>
+  <h1>Happy Windows 客户端与 Worker 控制台</h1>
+  <div class="sub">运行环境：<span class="badge ok">${esc(modeDisplay)}</span> · 本地入口：<code>${esc(localOrigin)}/</code> · 实例：<code>${esc(cfg.instanceName)}</code>${hasPreset ? ' · 含默认 Relay（可随时覆盖）' : ' · 通用包（需填 Relay 地址）'}</div>
 
   <div class="card">
     <div class="row" style="justify-content: space-between;">
@@ -717,6 +924,7 @@ function renderSetupHtml(cfg, localOrigin) {
         <button onclick="enrollWorker()">3. 申请登记到远端 Control</button>
         <a class="btn secondary" href="/settings/automation">4. 去 Happy Web 审批</a>
         <button class="secondary" onclick="workerAction('start')">启动 Worker</button>
+        <button class="secondary" onclick="workerAction('restart')">重启 Worker</button>
         <button class="danger" onclick="workerAction('stop')">停止 Worker</button>
         <button class="secondary" onclick="refreshStatus(true)">刷新探测</button>
       </div>
@@ -737,7 +945,7 @@ function renderSetupHtml(cfg, localOrigin) {
     <strong>Relay 地址、授权目录与移动端入口（不内置任何凭证）</strong>
     <label>远端 Happy Relay 地址（支持端口与路径前缀/尾斜杠，例如 https://szsp.suitbim.com.cn:7100/home-relay/）</label>
     <input id="relayUrl" value="${esc(effectiveRelayInput)}" placeholder="https://your-remote-happy-gateway:7100/home-relay/" />
-    <label>授权项目 Windows 目录（仅授予你明确选择的目录，自动映射至 WSL2）</label>
+    <label>授权项目 Windows 目录（仅授予你明确选择的目录${isWslMode ? '，自动映射至 WSL2' : '，原生 Windows 路径直接授权'}）</label>
     <input id="windowsProjectDir" value="${esc(cfg.windowsProjectDir)}" placeholder="例如 D:\\happy-win-trial-workspace" />
     <label>自定义 CA 证书路径（仅私有/测试 HTTPS 需要；留空则仅信任系统 CA）</label>
     <input id="caCertPath" value="${esc(cfg.caCertPath)}" placeholder="留空表示使用系统受信 CA" />
@@ -759,7 +967,7 @@ function renderSetupHtml(cfg, localOrigin) {
 
   <div class="card">
     <div class="row" style="justify-content:space-between;">
-      <strong>大模型供应商与凭证（复用 Happy Web「设置 → 大模型供应商」；Key 仅存 WSL2 0600 私有目录，绝不打包）</strong>
+      <strong>大模型供应商与凭证（复用 Happy Web「设置 → 大模型供应商」；Key 仅存 ${esc(storageDisplay)}，绝不打包）</strong>
       <a class="btn secondary" href="/settings/providers">在 Happy Web 管理完整供应商设置</a>
     </div>
     <div id="providerSummary" class="msg" style="margin-bottom:8px;">正在加载供应商配置...</div>
@@ -768,7 +976,7 @@ function renderSetupHtml(cfg, localOrigin) {
         <label>供应商预设（DeepSeek 选预设后仅需填 API Key）</label>
         <select id="providerPreset" onchange="applyProviderPreset()">
           <option value="deepseek-codex">DeepSeek (Codex / OpenAI Responses · Windows 内置开箱即用)</option>
-          <option value="deepseek-claude">DeepSeek (Claude Code / Anthropic Messages · 需 WSL 已装 claude)</option>
+          <option value="deepseek-claude">DeepSeek (Claude Code / Anthropic Messages · 需已装 claude)</option>
           <option value="openai">OpenAI (Codex / OpenAI Responses)</option>
           <option value="anthropic">Anthropic (Claude Code / Messages)</option>
           <option value="custom">自定义供应商 / 兼容网关</option>
@@ -808,11 +1016,11 @@ function renderSetupHtml(cfg, localOrigin) {
     </div>
     <div style="margin-top:12px;" class="row">
       <button class="secondary" onclick="testProviderSetup()">测试连接</button>
-      <button onclick="saveProviderSetup()">保存到 WSL 私有凭证</button>
+      <button onclick="saveProviderSetup()">保存到私有凭证</button>
       <span id="modelMsg" class="msg" style="margin:0;"></span>
     </div>
     <div class="msg" style="color:#94a3b8;font-size:12px;">
-      订阅说明：ChatGPT Plus/Pro（WSL 内运行 <code>codex login</code>）与 Claude Pro/Max（运行 <code>claude auth login</code>）均不包含 API 用量，且不能配合自定义 Base URL 使用；DeepSeek 无消费付费订阅，仅通过 <code>platform.deepseek.com</code> 预付余额 API Key 使用。
+      订阅说明：ChatGPT Plus/Pro（当前环境运行 <code>codex login</code>）与 Claude Pro/Max（运行 <code>claude auth login</code>）均不包含 API 用量，且不能配合自定义 Base URL 使用；DeepSeek 无消费付费订阅，仅通过 <code>platform.deepseek.com</code> 预付余额 API Key 使用。不会跨 Windows/WSL 搬运或读取明文密钥。
     </div>
   </div>
 
@@ -873,6 +1081,19 @@ async function refreshStatus(liveProbe = false) {
     const st = data.worker?.status || {};
     const ex = st.executors || {};
     const rows = [];
+    const mode = data.runtimeMode || st.runtimeMode || 'windows';
+    const isWsl = mode === 'wsl2';
+    const aclOk = st.aclStatus ? st.aclStatus.ok !== false : true;
+    const capNotes = [];
+    if (st.capabilities?.sessionSleep?.supported === false) capNotes.push('休眠接管暂不支持');
+    if (st.capabilities?.crossRestartHandoff?.supported === false) capNotes.push('跨重启子会话接管暂不支持');
+    rows.push(makeCheckRow(
+      '0. 运行环境与私有状态保护',
+      (isWsl ? ('WSL2 Linux (' + (data.config.wslDistro || '-') + ') · ' + (st.wslStateDir || data.config.wslStateDir || '-')) : ('Windows 原生（零 WSL2 依赖） · ' + (st.windowsStateDir || data.config.windowsStateDir || '-')))
+        + (capNotes.length ? (' · 能力标注：' + capNotes.join('，')) : ''),
+      aclOk ? (isWsl ? 'WSL2' : 'Windows 原生') : 'ACL 异常',
+      aclOk ? 'ok' : 'err'
+    ));
     const relayOk = rp.configured && rp.relay?.ok;
     const ctrlOk = rp.configured && rp.control?.ok;
     rows.push(makeCheckRow(
@@ -885,9 +1106,11 @@ async function refreshStatus(liveProbe = false) {
     ));
     const pm = st.projectMapping || {};
     rows.push(makeCheckRow(
-      '2. 授权目录映射',
-      (pm.windowsProjectDir || data.config.windowsProjectDir || '-') + ' ↔ ' + (pm.wslProjectDir || data.config.wslProjectDir || '-') + (pm.isDrvFs ? ' (DrvFs)' : ''),
-      pm.writable === false ? '不可写' : '已映射',
+      isWsl ? '2. 授权目录映射' : '2. 授权项目目录（原生 Windows）',
+      isWsl
+        ? ((pm.windowsProjectDir || data.config.windowsProjectDir || '-') + ' ↔ ' + (pm.wslProjectDir || data.config.wslProjectDir || '-') + (pm.isDrvFs ? ' (DrvFs)' : ''))
+        : (pm.effectiveProjectDir || pm.windowsProjectDir || data.config.windowsProjectDir || '-'),
+      pm.writable === false ? '不可写' : '已授权',
       pm.writable === false ? 'err' : 'ok'
     ));
     rows.push(makeCheckRow(
@@ -905,19 +1128,29 @@ async function refreshStatus(liveProbe = false) {
       enr?.state === 'approved' ? 'ok' : 'warn',
       enr?.state === 'pending' ? { label: '去批准', href: '/settings/automation' } : { label: '申请登记', onClick: enrollWorker }
     ));
-    const codexInfo = ex.codex ? ('codex=' + (ex.codex.installed ? (ex.codex.version || '已装') : '缺失') + (ex.codex.authenticated ? '(已认证:' + ex.codex.authSource + ')' : '(未认证)')) : '尚未探测';
-    const claudeInfo = ex.claude ? ('claude=' + (ex.claude.installed ? (ex.claude.authenticated ? '已装已认证' : '已装未认证') : '未装')) : '';
-    const agyInfo = ex.agy ? ('agy=' + (ex.agy.installed ? (ex.agy.authenticated ? '已装已认证' : '已装未认证') : '未装')) : '';
-    const anyAuth = Boolean(ex.codex?.authenticated || ex.claude?.authenticated || ex.agy?.authenticated);
+    const formatExec = (name, info) => {
+      if (!info) return name + ': 尚未探测';
+      if (!info.installed) return name + ': 未发现' + (info.unavailableReason ? ' (' + info.unavailableReason + ')' : '');
+      const authText = info.authenticated ? ('已认证:' + (info.authSource || info.authMode || 'ok')) : '未认证';
+      const execText = info.executable ? '可执行' : ('不可执行' + (info.unavailableReason ? ': ' + info.unavailableReason : ''));
+      return name + ': 已发现' + (info.bundled ? '[内置]' : '') + (info.version ? '(' + info.version + ')' : '') + ' · ' + authText + ' · ' + execText;
+    };
+    const execLines = [
+      formatExec('codex', ex.codex),
+      formatExec('claude', ex.claude),
+      formatExec('agy', ex.agy),
+      formatExec('codebuddy', ex.codebuddy),
+    ];
+    const anyExecutable = Boolean(ex.codex?.executable || ex.claude?.executable || ex.agy?.executable || ex.codebuddy?.executable);
     rows.push(makeCheckRow(
-      '5. 模型执行器与凭证探测',
-      [codexInfo, claudeInfo, agyInfo].filter(Boolean).join(' · '),
-      anyAuth ? '就绪' : '待登录/填 Key',
-      anyAuth ? 'ok' : 'warn'
+      '5. 当前环境执行器发现与凭证复用（不跨环境搬运密钥）',
+      execLines.join(' | '),
+      anyExecutable ? '有可执行项' : '待登录/填 Key',
+      anyExecutable ? 'ok' : 'warn'
     ));
     const running = Boolean(st.workerProcess?.running);
     rows.push(makeCheckRow(
-      '6. WSL2 Worker 进程',
+      isWsl ? '6. WSL2 Worker 进程' : '6. Windows 原生 Worker 进程',
       running ? ('运行中 PID=' + st.workerProcess.pid + (st.customCaActive ? ' · 已启用自定义 CA (Node+Codex)' : '')) : '未运行',
       running ? '运行中' : '已停止',
       running ? 'ok' : 'warn',
@@ -1027,7 +1260,7 @@ function updateProviderCompatNote() {
   } else if (proto === 'anthropic-messages') {
     note.textContent = ex.claude?.installed
       ? '协议匹配：可直连本机 Claude Code；Codex CLI 无法直连此协议。'
-      : '协议匹配：仅可直连 Claude Code，但当前 WSL2 未检测到 claude。可先安装 Claude Code，或改用 DeepSeek (Codex / OpenAI Responses) 立即使用内置 Codex。';
+      : '协议匹配：仅可直连 Claude Code，但当前环境未检测到 claude。可先安装 Claude Code，或改用 DeepSeek (Codex / OpenAI Responses) 立即使用内置 Codex。';
   } else {
     note.textContent = '警告：OpenAI Chat Completions (/v1/chat/completions) 无法直连 Codex 或 Claude Code（不做静默降级）；仅用于连通测试或前置外部转换网关。';
     document.getElementById('providerBindHarness').value = 'none';
@@ -1074,7 +1307,7 @@ async function loadProvidersSummary() {
 async function testProviderSetup() {
   const msg = document.getElementById('modelMsg');
   const draft = collectProviderDraft();
-  msg.textContent = '正在从 WSL2 执行环境按协议发起连接测试...';
+  msg.textContent = '正在从当前 Worker 执行环境按协议发起连接测试...';
   const res = await fetch('/api/local/providers/test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1093,7 +1326,7 @@ async function testProviderSetup() {
 async function saveProviderSetup() {
   const msg = document.getElementById('modelMsg');
   const draft = collectProviderDraft();
-  msg.textContent = '正在写入 WSL2 0600 私有目录...';
+  msg.textContent = '正在写入本机私有凭证目录...';
   const res = await fetch('/api/local/providers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1102,7 +1335,7 @@ async function saveProviderSetup() {
   const data = await res.json();
   if (res.ok && data.ok) {
     document.getElementById('apiKey').value = '';
-    msg.textContent = '✅ ' + (data.effectStatus?.message || '已保存至 WSL2 0600 私有目录。');
+    msg.textContent = '✅ ' + (data.effectStatus?.message || '已保存至本机私有凭证目录。');
     loadProvidersSummary();
     refreshStatus(true);
   } else {
@@ -1146,6 +1379,7 @@ function injectHappyConfig(htmlBuffer, cfg, localOrigin) {
     ...(publicRelayUrl ? { publicRelayUrl } : {}),
     mobileDownloads,
     localProvidersApi: true,
+    runtimeMode: resolveRuntimeMode(cfg),
   };
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
   const snippet = `<script>window.__HAPPY_CONFIG__=${serialized};</script>`;
@@ -1274,6 +1508,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       service: 'happy-windows-client-launcher',
+      runtimeMode: resolveRuntimeMode(cfg),
       instanceName: cfg.instanceName,
       port: listenPort,
       localOrigin,
@@ -1287,7 +1522,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/local/status' && req.method === 'GET') {
     if (parsed.searchParams.get('probe') === '1') {
-      await runWslBootstrap(cfg, ['probe'], 15000).catch(() => {});
+      await runWorkerBootstrap(cfg, ['probe'], 15000).catch(() => {});
     }
     const [remoteProbe, worker] = await Promise.all([
       probeRemote(cfg),
@@ -1295,6 +1530,7 @@ const server = http.createServer(async (req, res) => {
     ]);
     sendJson(res, 200, {
       ok: true,
+      runtimeMode: resolveRuntimeMode(cfg),
       localOrigin,
       config: cfg,
       effectiveWebRelayUrl: computeWebRelayUrl(cfg, localOrigin),
@@ -1312,7 +1548,7 @@ const server = http.createServer(async (req, res) => {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
       const updated = writeConfig(body, { port: listenPort });
-      await runWslBootstrap(updated, ['probe'], 15000).catch(() => {});
+      await runWorkerBootstrap(updated, ['probe'], 15000).catch(() => {});
       sendJson(res, 200, { ok: true, config: updated });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
@@ -1339,7 +1575,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/worker/enroll' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
-      await runWslBootstrap(cfg, ['enroll'], 25000);
+      await runWorkerBootstrap(cfg, ['enroll'], 25000);
       const { enrollment } = readWorkerSummaryFiles();
       sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });
     } catch (err) {
@@ -1351,7 +1587,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/worker/start' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
-      const output = await startWslWorkerProcess(cfg);
+      const output = await startWorkerProcess(cfg);
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
@@ -1362,7 +1598,18 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/worker/stop' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
-      const output = await stopWslWorkerProcess(cfg);
+      const output = await stopWorkerProcess(cfg);
+      sendJson(res, 200, { ok: true, output });
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === '/api/local/worker/restart' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      const output = await restartWorkerProcess(cfg);
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
@@ -1372,7 +1619,7 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/local/providers' && req.method === 'GET') {
     try {
-      const data = await listProvidersInWsl(cfg);
+      const data = await listProviders(cfg);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err.message });
@@ -1384,7 +1631,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
-      const data = await runProviderCmdInWsl(cfg, 'save-provider', body, 25000);
+      const data = await runProviderCmd(cfg, 'save-provider', body, 25000);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
@@ -1396,7 +1643,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
-      const data = await runProviderCmdInWsl(cfg, 'bind-provider', body, 20000);
+      const data = await runProviderCmd(cfg, 'bind-provider', body, 20000);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
@@ -1408,7 +1655,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
-      const data = await runProviderCmdInWsl(cfg, 'delete-provider', body, 20000);
+      const data = await runProviderCmd(cfg, 'delete-provider', body, 20000);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
@@ -1420,7 +1667,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
-      const data = await runProviderCmdInWsl(cfg, 'test-provider', body, 25000);
+      const data = await runProviderCmd(cfg, 'test-provider', body, 25000);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, code: 'TEST_FAILED', message: err.message, error: err.message });
@@ -1433,7 +1680,7 @@ const server = http.createServer(async (req, res) => {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req);
       if (!body.apiKey || typeof body.apiKey !== 'string') throw new Error('API_KEY_REQUIRED');
-      await saveModelKeyInWsl(cfg, {
+      await saveModelKey(cfg, {
         apiKey: body.apiKey.trim(),
         model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : cfg.model,
         modelApiBase: typeof body.modelApiBase === 'string' ? body.modelApiBase.trim() : '',

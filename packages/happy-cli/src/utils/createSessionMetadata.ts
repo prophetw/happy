@@ -11,6 +11,7 @@ import os from 'node:os';
 import { execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
+import { isAbsoluteSystemPath } from 'happy-agent/automation';
 import type { AgentState, Metadata } from '@/api/types';
 import { configuration } from '@/configuration';
 import { readAutomationCreateBinding } from '@/daemon/automationCreate';
@@ -59,7 +60,7 @@ export interface SessionMetadataResult {
 export function happyTaskMetadataFromEnvironment(env: NodeJS.ProcessEnv = process.env): Metadata['happyTask'] {
     const taskId = env.HAPPY_TASK_ID, originPath = env.HAPPY_TASK_ROOT, displayTitle = env.HAPPY_TASK_TITLE?.trim();
     if (!taskId || !/^[A-Za-z0-9_-]{1,128}$/.test(taskId)
-        || !originPath || !originPath.startsWith('/') || originPath.length > 4096
+        || !isAbsoluteSystemPath(originPath)
         || !displayTitle || displayTitle.length > 200) return undefined;
     return { schemaVersion: 1, taskId, origin: { path: originPath }, displayTitle };
 }

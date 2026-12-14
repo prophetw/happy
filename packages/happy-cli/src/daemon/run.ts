@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
@@ -6,7 +7,20 @@ import { cleanupAutomationDaemon } from './automationShutdown';
 import { createAutomationControl, observeOwnedProcess, observePersistedProcess, observeSavedProcessExit } from './automationControl';
 import { existingAutomationAuth, bundleReplacementAction, acquireAutomationDaemonLock, clearOwnedAutomationState, releaseOwnedAutomationLock, verifyManagedStartupMachine } from './automationBootstrap';
 import { startDaemonAutomation, type DaemonAutomationOptions } from './automationWorker';
-import { ApiError, readLinuxProcess, managedWorkspaceCacheEnvironment, withManagedWorkspaceLaunch, type TaskResumeContext } from 'happy-agent/automation';
+import {
+  ApiError,
+  Win32LaunchBindingsStore,
+  formatWin32Cgroup,
+  isWin32HostOrTest,
+  isWin32ProcessTreeExitedSync,
+  managedWorkspaceCacheEnvironment,
+  queryWin32ProcessSnapshotSync,
+  readHostProcess,
+  sameHostPath,
+  win32BindingsDirectory,
+  withManagedWorkspaceLaunch,
+  type TaskResumeContext,
+} from 'happy-agent/automation';
 import os from 'os';
 import * as tmp from 'tmp';
 import axios from 'axios';
@@ -222,6 +236,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const pidToTrackedSession = new Map<number, TrackedSession>();
     const bootTimeMs = machineBootTimeMs(os.uptime(), Date.now());
     const stoppingPids = new Set<number>();
+    const win32StoppedPids = new Set<number>();
+    const win32StoppedSessionIds = new Set<string>();
     const registeringPids = new Set<number>();
     const sleepingSessions = new Map<string, SleepingSession>();
     const sleepPollIds = new Set<string>();
@@ -230,6 +246,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const sleepRelayUrl = configuration.serverUrl;
     const pollingSleep = new Set<string>();
     const automationUserID = options.automation?.registration.userID;
+    const win32LaunchBindings = isWin32HostOrTest()
+      ? new Win32LaunchBindingsStore(win32BindingsDirectory(configuration.happyHomeDir))
+      : undefined;
     let confirmTaskIdle: Awaited<ReturnType<typeof startDaemonAutomation>>['confirmTaskIdle'] | undefined;
     let authorizeTaskManualWake: Awaited<ReturnType<typeof startDaemonAutomation>>['authorizeTaskManualWake'] | undefined;
     let requestWakeCheck: (id: string) => void = () => {};
@@ -353,7 +372,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (existingSession?.handoff) {
         // A duplicate webhook must not replace a handed-off launch timestamp or its authority.
         return existingSession.handoff.valid() && existingSession.happySessionId === sessionId
-          && sessionMetadata.machineId === machineId && sessionMetadata.path === existingSession.handoff.identity.cwd
+          && sessionMetadata.machineId === machineId && sameHostPath(sessionMetadata.path, existingSession.handoff.identity.cwd)
           && !!encryption && !!existingSession.encryption && sameSessionKey(encryption.encryptionKey, existingSession.encryption.encryptionKey);
       }
 
@@ -374,8 +393,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           };
           if (options.automation && existingSession?.childProcess?.pid === pid && existingSession.taskWorkspaceID
               && existingSession.startedBy === 'daemon' && sessionMetadata.machineId === machineId) {
-            const identity = readLinuxProcess(pid);
-            if (identity?.processGroup === pid && identity.cwd === sessionMetadata.path) {
+            const identity = readHostProcess(pid, sessionMetadata.path);
+            if (identity?.processGroup === pid && sameHostPath(identity.cwd, sessionMetadata.path)) {
               record.taskOwner = { workerID: options.automation.registration.id, workspaceID: existingSession.taskWorkspaceID, identity };
             }
           }
@@ -831,7 +850,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         try { automationCreate?.report(code); }
         catch { logger.warn(`[DAEMON RUN] Could not persist automation create evidence: ${code}`); }
       };
-      const sleepGeneration = process.platform === 'linux' && !automationCreate && !env.HAPPY_TASK_ID
+      const sleepGeneration = (process.platform === 'linux' || isWin32HostOrTest()) && !automationCreate && !env.HAPPY_TASK_ID
         && !env.HAPPY_SESSION_SLEEP_CUSTOM_LAUNCH && ['claude', 'codex', 'codebuddy', 'agy'].includes(args[0])
         ? codexWake?.session.codexSleep.dispatchGeneration ?? randomBytes(16).toString('hex') : undefined;
       if (shutdownRequested) {
@@ -879,6 +898,38 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       };
 
       pidToTrackedSession.set(happyProcess.pid, trackedSession);
+      if (win32LaunchBindings) {
+        try {
+          const snap = queryWin32ProcessSnapshotSync({ targetPids: [happyProcess.pid], includeAllProcesses: false });
+          const proc = snap?.processes.get(happyProcess.pid);
+          if (snap && proc && proc.ownerSid === snap.currentOwnerSid && proc.executablePath) {
+            const flavor = ['codex', 'claude', 'agy', 'codebuddy'].includes(args[0])
+              ? (args[0] as 'codex' | 'claude' | 'agy' | 'codebuddy')
+              : undefined;
+            win32LaunchBindings.record({
+              version: 1,
+              pid: happyProcess.pid,
+              startTicks: proc.creationTicks,
+              bootID: snap.bootID,
+              ownerSid: proc.ownerSid,
+              executablePath: proc.executablePath,
+              cgroup: formatWin32Cgroup(proc.ownerSid, proc.logonSessionId, proc.executablePath),
+              cwd,
+              machineId,
+              ...(options.automation?.registration.id ? { workerID: options.automation.registration.id } : {}),
+              ...(env.HAPPY_TASK_ID && /^[a-f0-9]{64}$/.test(env.HAPPY_TASK_ID) ? { workspaceID: env.HAPPY_TASK_ID } : {}),
+              ...(sleepGeneration ? { sleepGeneration } : {}),
+              ...(flavor ? { flavor } : {}),
+              ...(env.HAPPY_CODEX_TASK_SLEEP === '1' || env.HAPPY_TASK_IDLE_SLEEP === '1' ? { taskSleep: true } : {}),
+              ...(env.HAPPY_TASK_RESTRICTION ? { restricted: true } : {}),
+              ...(automationCreate ? { automationCreate: automationCreate.binding } : {}),
+              recordedAt: Date.now(),
+            });
+          }
+        } catch {
+          logger.warn(`[DAEMON RUN] Could not record Windows launch binding for PID ${happyProcess.pid}`);
+        }
+      }
       if (automationCreate) {
         automationCreateByPid.set(happyProcess.pid, automationCreate.binding);
         // Bind the callback to the actual OS spawn even if the daemon restarts.
@@ -1042,7 +1093,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (typeof savedAt !== 'number' || !Number.isFinite(savedAt) || savedAt <= 0) return false;
       if (savedAt < bootTimeMs) return true;
       if (!Number.isSafeInteger(pid) || !pid || pid <= 0) return false;
-      if (process.platform === 'win32') return !isPidAlive(pid);
+      if (process.platform === 'win32' || isWin32HostOrTest()) {
+        return isWin32ProcessTreeExitedSync([pid], {
+          ownerPid: dispatch ? undefined : pid,
+          ownerStartTicks: dispatch ? undefined : sleep.ownerStartTicks,
+        });
+      }
       return observePersistedProcess({
         savedAt, metadata: { ...session.metadata, hostPid: pid },
       }, machineId, bootTimeMs) === 'stopped';
@@ -1103,7 +1159,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           && launch.metadata.hostPid === pid && launch.savedAt === saved.savedAt && launch.savedAt >= bootTimeMs;
       };
       if (!tracked) {
-        if (trigger !== 'idle' || process.platform !== 'linux') return rejected;
+        if (trigger !== 'idle' || (process.platform !== 'linux' && !isWin32HostOrTest())) return rejected;
         try {
           previous = readPersistedSession(sessionId, { strict: true });
           if (!previous || !sameSessionKey(decodeBase64(previous.encryptionKey), requestKey)) return rejected;
@@ -1112,7 +1168,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           }
           if (!generation) {
             if (!confirmTaskIdle || !userID) return rejected;
-            previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path, previous.metadata.flavor);
+            previousProcess = readPreviousCodexTaskProcess(pid, previous.metadata.path, previous.metadata.flavor, win32LaunchBindings);
             if (!previousProcess) return declinePrevious('previous-runner-identity');
           }
         } catch {
@@ -1125,7 +1181,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       const workspaceID = tracked?.taskWorkspaceID ?? previousProcess?.workspaceID;
       if ((tracked && (tracked.startedBy !== 'daemon' || tracked.tmuxSessionId || tracked.happySessionId !== sessionId))
         || (!workspaceID && automationCreateByPid.has(pid))
-        || (workspaceID && (trigger !== 'idle' || !confirmTaskIdle || !userID || process.platform !== 'linux'))
+        || (workspaceID && (trigger !== 'idle' || !confirmTaskIdle || !userID || (process.platform !== 'linux' && !isWin32HostOrTest())))
         || !encryption || !sessionSleepOwner(local, machineId, pid, workspaceID)
         || (!workspaceID && local.flavor !== 'codex' && (!generation || trigger !== 'idle'))
         || (resume && (!generation || workspaceID))
@@ -1134,7 +1190,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return previous ? declinePrevious('previous-runner-session-binding') : rejected;
       }
       if (generation && !workspaceID) {
-        ordinaryProcess = readOrdinarySleepProcess(pid, local.path, generation);
+        ordinaryProcess = readOrdinarySleepProcess(pid, local.path, generation, win32LaunchBindings);
         if (!ordinaryProcess) return rejected;
       }
       let ownerStartTicks = ordinaryProcess ? Number(ordinaryProcess.startTicks)
@@ -1167,7 +1223,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (tracked?.handoff) {
             if (!tracked.handoff.valid()) return rejected;
             ownerStartTicks = Number(tracked.handoff.identity.startTicks);
-          } else if (tracked && (local.flavor === 'codex' || local.flavor === 'agy')) {
+          } else if (tracked && (local.flavor === 'codex' || local.flavor === 'agy' || isWin32HostOrTest())) {
             if (tracked.childProcess?.exitCode !== null || tracked.childProcess.signalCode !== null) return rejected;
             ownerStartTicks = await taskRunnerStartTicks(pid);
             if (ownerStartTicks === undefined) return rejected;
@@ -1178,9 +1234,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         page = await readCodexSleepPage(sleepRelayUrl, credentials.token, sessionId, afterSeq - 1, 1, encryption);
         if (tracked?.handoff && !tracked.handoff.valid()) return rejected;
         if (tracked && !tracked.handoff && !ordinaryProcess && ownerStartTicks !== undefined && await taskRunnerStartTicks(pid) !== ownerStartTicks) return rejected;
-        if (ordinaryProcess && !isDeepStrictEqual(readOrdinarySleepProcess(pid, local.path, generation), ordinaryProcess)) return rejected;
+        if (ordinaryProcess && !isDeepStrictEqual(readOrdinarySleepProcess(pid, local.path, generation, win32LaunchBindings), ordinaryProcess)) return rejected;
         if (previous && (!previousLaunchMatches(previous)
-          || (previousProcess && !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor), previousProcess)))) {
+          || (previousProcess && !isDeepStrictEqual(readPreviousCodexTaskProcess(pid, local.path, local.flavor, win32LaunchBindings), previousProcess)))) {
           return declinePrevious('previous-runner-identity-changed');
         }
         if (idleTask && !idleTask.stillIdle()) return previous ? declinePrevious('previous-runner-task-changed') : rejected;
@@ -1349,7 +1405,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           // The worker scopes the current decrypted Relay row. The persisted
           // launch record must identify the same machine, directory and provider.
           if (metadata.machineId !== machineId || task.metadata.machineId !== machineId
-              || metadata.path !== task.directory || task.metadata.path !== task.directory
+              || !sameHostPath(metadata.path, task.directory) || !sameHostPath(task.metadata.path, task.directory)
               || (metadata.flavor && task.metadata.flavor && metadata.flavor !== task.metadata.flavor)) {
             throw new Error('Automation session binding changed before resume.');
           }
@@ -1442,7 +1498,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (sleeping && flavor === 'agy' && !launch.args.includes('--engine')) launch.args.push('--engine', 'stream-json');
 
         if (task) {
-          if (metadata.machineId !== machineId || launch.cwd !== task.directory || !launch.args.includes('--resume')
+          if (metadata.machineId !== machineId || !sameHostPath(launch.cwd, task.directory) || !launch.args.includes('--resume')
               || (task.options && launch.args[0] !== task.options.agent)) {
             throw new Error('Automation resume requires the original directory and native agent session.');
           }
@@ -1677,7 +1733,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           }
           if (session.taskWorkspaceID && session.childProcess && session.happySessionId) {
             const owner = readPersistedSession(session.happySessionId)?.taskOwner;
-            if (owner && !isDeepStrictEqual(owner.identity, readLinuxProcess(pid))) return false;
+            if (owner && !isDeepStrictEqual(owner.identity, readHostProcess(pid, owner.identity.cwd))) return false;
           }
           stoppingPids.add(pid);
           pidToSpawnFailure.get(pid)?.(`Session ${sessionId} was stopped before connecting.`);
@@ -1701,9 +1757,28 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 logger.debug(`[DAEMON RUN] Group kill failed for session ${sessionId}, falling back:`, error);
               }
             }
-            // Windows has no process groups to signal, and a group kill can
-            // still fail if the child already exited or never led a group.
-            // Either way the parent is worth killing on its own.
+            // Windows has no process groups to signal; use taskkill /T /F so
+            // grandchildren (e.g. codex.exe / claude.exe) are stopped with the parent.
+            if (!signalled && process.platform === 'win32') {
+              try {
+                const tk = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+                const targetSessionId = session.happySessionId || sessionId;
+                tk.once('close', (code) => {
+                  if ((code === 0 || code === 128) && !isPidAlive(pid)) {
+                    win32StoppedPids.add(pid);
+                    if (targetSessionId) win32StoppedSessionIds.add(targetSessionId);
+                    if (pidToTrackedSession.has(pid)) onChildExited(pid);
+                  }
+                });
+                tk.once('error', () => {
+                  try { session.childProcess?.kill('SIGTERM'); } catch {}
+                });
+                signalled = true;
+                logger.debug(`[DAEMON RUN] Sent Windows taskkill /T /F to session ${sessionId} (PID ${pid})`);
+              } catch (error) {
+                logger.debug(`[DAEMON RUN] Windows taskkill spawn failed for session ${sessionId}, falling back:`, error);
+              }
+            }
             if (!signalled) {
               try {
                 if (!session.childProcess.kill('SIGTERM')) {
@@ -1846,6 +1921,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (!tracked || tracked.startedBy === 'persisted' || tracked.handoff && !tracked.handoff.valid()) {
         const saved = readPersistedSessionProcess(sessionID);
         if (tracked?.handoff && (!saved || stopBinding(saved, sessionID).target !== tracked.handoff.registration.target)) return 'unknown';
+        if (process.platform === 'win32' && win32StoppedSessionIds.has(sessionID) && (!saved || !isPidAlive(saved.metadata.hostPid))) {
+          return 'stopped';
+        }
         return observePersistedProcess(saved, machineId, bootTimeMs);
       }
       if (registeringPids.has(tracked.pid)) return 'unknown';
@@ -1853,6 +1931,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         pid: tracked.pid,
         owned: tracked.startedBy === 'daemon' && !!(tracked.childProcess || tracked.handoff),
         stopping: stoppingPids.has(tracked.pid),
+        win32TreeStopped: win32StoppedPids.has(tracked.pid),
       });
     };
 
@@ -1906,6 +1985,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       stateDir: providerStateDir,
       codexDefaultModel: options.automation?.codexDefaultModel,
       getRunningSessionCount: () => getCurrentChildren().length,
+      onProvidersUpdated: () => apiMachine.invalidateCatalogProbes(),
     });
     const machineHandlers = {
       automationControl: (input: unknown) => localAutomationControl(input),
@@ -1959,6 +2039,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             latest: () => readPersistedSessionProcess(id),
             confirmLegacy: (binding, ownerPID) => localAutomationControl.confirmedLaunch(binding, ownerPID, id)
               && worker.processProofs.verify({ id, metadata: session.metadata }, true),
+            win32Bindings: win32LaunchBindings,
           });
           if (!handoff) continue;
           pidToTrackedSession.set(pid, { ...tracked, pid, startedBy: 'daemon', taskWorkspaceID: workspace.id, handoff });

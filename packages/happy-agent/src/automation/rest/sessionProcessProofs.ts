@@ -5,6 +5,12 @@ import { MetadataStore } from './store';
 import { canonicalRepository } from './taskWorkspaces';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
+import {
+    getCurrentWin32OwnerUidSync,
+    isWin32HostOrTest,
+    readWin32ProcessIdentity,
+    sameHostPath,
+} from './win32Process';
 
 const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const absolute = z.string().min(1).max(4096).refine(isAbsolute);
@@ -77,16 +83,30 @@ export function readLinuxProcess(pid: number): LinuxProcessIdentity | null {
         return LinuxProcessIdentitySchema.parse({ pid, uid, bootID, startTicks: after[19], cwd, cgroup, processGroup: Number(after[2]) });
     } catch { return null; }
 }
+export function currentProcessOwnerUid(): number | undefined {
+    if (isWin32HostOrTest()) return getCurrentWin32OwnerUidSync();
+    return process.getuid?.();
+}
+
+/** Platform-aware live process identity: Linux /proc or Windows Win32_Process + Owner SID + LastBootUpTime. */
+export function readHostProcess(pid: number, expectedCwd?: string): LinuxProcessIdentity | null {
+    if (isWin32HostOrTest()) {
+        const win = readWin32ProcessIdentity(pid, expectedCwd);
+        return win ? LinuxProcessIdentitySchema.parse(win) : null;
+    }
+    return readLinuxProcess(pid);
+}
+
 const sameIdentity = (a: LinuxProcessIdentity, b: LinuxProcessIdentity) =>
-    a.pid === b.pid && a.uid === b.uid && a.bootID === b.bootID && a.startTicks === b.startTicks && a.cwd === b.cwd && a.cgroup === b.cgroup
+    a.pid === b.pid && a.uid === b.uid && a.bootID === b.bootID && a.startTicks === b.startTicks && sameHostPath(a.cwd, b.cwd) && a.cgroup === b.cgroup
         && (a.processGroup === undefined || b.processGroup === undefined || a.processGroup === b.processGroup);
 
 /** Read a bound launch identity. Only an independently known newer boot makes the old group unnecessary. */
-export function retirementProcessProof(directory: string, machineID: string, sessionID: string, workspace: {cwd:string;repository:string}, currentBoot?: string) {
+export function retirementProcessProof(directory: string, machineID: string, sessionID: string, workspace: {cwd:string;repository:string}, currentBoot?: string): LinuxProcessIdentity | null {
     try {
         const proof=proofSchema.parse(new MetadataStore(directory,1024*1024,false).get(`session:${sessionID}`));
-        if(proof.machineID!==machineID||proof.sessionID!==sessionID||proof.directory!==workspace.cwd||proof.repository!==workspace.repository
-            ||proof.identity.uid!==process.getuid?.()
+        if(proof.machineID!==machineID||proof.sessionID!==sessionID||!sameHostPath(proof.directory,workspace.cwd)||!sameHostPath(proof.repository,workspace.repository)
+            ||proof.identity.uid!==currentProcessOwnerUid()
             ||!proof.identity.processGroup&&(!currentBoot||proof.identity.bootID===currentBoot))return null;
         return proof.identity;
     } catch {return null;}
@@ -95,20 +115,20 @@ export function retirementProcessProof(directory: string, machineID: string, ses
 /** Machine-local corroboration, never a grant, running-status override, or kill right. */
 export class SessionProcessProofs {
     private readonly store: MetadataStore;
-    private readonly inspect: (pid: number) => LinuxProcessIdentity | null;
+    private readonly inspect: (pid: number, expectedCwd?: string) => LinuxProcessIdentity | null;
     constructor(readonly directory: string, readonly machineID: string,
-        options: { inspect?: (pid: number) => LinuxProcessIdentity | null } = {}) {
+        options: { inspect?: (pid: number, expectedCwd?: string) => LinuxProcessIdentity | null } = {}) {
         identifier.parse(machineID);
         this.store = new MetadataStore(directory);
-        this.inspect = options.inspect ?? readLinuxProcess;
+        this.inspect = options.inspect ?? readHostProcess;
     }
     private target(session: Session) {
         identifier.parse(session.id);
         const metadata = session.metadata as { machineId?: unknown; hostPid?: unknown; path?: unknown } | null;
         if (!metadata || metadata.machineId !== this.machineID || !Number.isSafeInteger(metadata.hostPid) || Number(metadata.hostPid) <= 0
-            || typeof metadata.path !== 'string' || !isAbsolute(metadata.path) || realpathSync(metadata.path) !== metadata.path || !statSync(metadata.path).isDirectory()) return null;
-        const identity = this.inspect(Number(metadata.hostPid));
-        if (!identity || !LinuxProcessIdentitySchema.safeParse(identity).success || identity.pid !== metadata.hostPid || identity.uid !== process.getuid?.() || identity.cwd !== metadata.path) return null;
+            || typeof metadata.path !== 'string' || !isAbsolute(metadata.path) || !sameHostPath(realpathSync(metadata.path), metadata.path) || !statSync(metadata.path).isDirectory()) return null;
+        const identity = this.inspect(Number(metadata.hostPid), metadata.path);
+        if (!identity || !LinuxProcessIdentitySchema.safeParse(identity).success || identity.pid !== metadata.hostPid || identity.uid !== currentProcessOwnerUid() || !sameHostPath(identity.cwd, metadata.path)) return null;
         return { identity, directory: metadata.path, repository: canonicalRepository(metadata.path) };
     }
     private record(session: Session, source: 'rpc-running' | 'operator-verified', expected?: LinuxProcessIdentity): boolean {
@@ -117,12 +137,16 @@ export class SessionProcessProofs {
             if (!target || expected && !sameIdentity(target.identity, LinuxProcessIdentitySchema.parse(expected))) return false;
             const key = `session:${session.id}`, prior = this.store.get<unknown>(key);
             if (prior !== null && !proofSchema.safeParse(prior).success) return false;
-            const current = this.inspect(target.identity.pid);
-            if (!current || !sameIdentity(current, target.identity)) return false;
+            // Real Windows readHostProcess already performs an internal atomic double-read
+            // inside querySingleWin32ProcessTwiceSync; avoid spawning a redundant second PowerShell.
+            if (!(process.platform === 'win32' && this.inspect === readHostProcess)) {
+                const current = this.inspect(target.identity.pid, target.directory);
+                if (!current || !sameIdentity(current, target.identity)) return false;
+            }
             if (prior !== null) {
                 const saved = proofSchema.parse(prior);
-                if (saved.machineID === this.machineID && saved.sessionID === session.id && saved.directory === target.directory
-                    && saved.repository === target.repository && sameIdentity(saved.identity, target.identity)
+                if (saved.machineID === this.machineID && saved.sessionID === session.id && sameHostPath(saved.directory, target.directory)
+                    && sameHostPath(saved.repository, target.repository) && sameIdentity(saved.identity, target.identity)
                     && (saved.identity.processGroup !== undefined || target.identity.processGroup === undefined)) return true;
             }
             this.store.set(key, proofSchema.parse({ version: 1, machineID: this.machineID, sessionID: session.id, ...target, recordedAt: Date.now(), source }));
@@ -141,8 +165,8 @@ export class SessionProcessProofs {
             const proof = proofSchema.parse(this.store.get(`session:${session.id}`));
             const target = this.target(session);
             if (!target) return false;
-            return (!requireRunningSource || proof.source === 'rpc-running') && proof.machineID === this.machineID && proof.sessionID === session.id && proof.directory === target.directory
-                && proof.repository === target.repository && sameIdentity(proof.identity, target.identity);
+            return (!requireRunningSource || proof.source === 'rpc-running') && proof.machineID === this.machineID && proof.sessionID === session.id && sameHostPath(proof.directory, target.directory)
+                && sameHostPath(proof.repository, target.repository) && sameIdentity(proof.identity, target.identity);
         } catch { return false; }
     }
 }
