@@ -24,7 +24,8 @@ import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
-import { SessionProcessProofs, readLinuxProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { SessionProcessProofs, readHostProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { sameHostPath } from './win32Process';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
@@ -467,7 +468,7 @@ export class ScopedWorker {
         if (!completed) {
             const session = await this.localSession(sessionID);
             const metadata = obj(session.metadata);
-            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd || metadata.hostPid !== pid
+            if (metadata.machineId !== this.registration.machineID || typeof metadata.path !== 'string' || !sameHostPath(metadata.path, workspace.cwd) || metadata.hostPid !== pid
                 || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
                 || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
                 || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspaceID)
@@ -479,7 +480,7 @@ export class ScopedWorker {
                 if (!this.processProofs.recordRunning(session, status.process)) return false;
             }
             manualOwner = savedOwner() ?? undefined;
-            if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readLinuxProcess(pid))) return false;
+            if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd))) return false;
             manualThrough = await readManualCompletedTurn(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit));
             if (manualThrough === undefined || manualThrough < session.seq) return false;
             // Recheck authorization after the Relay read, without creating a
@@ -491,7 +492,7 @@ export class ScopedWorker {
             const current = evidence();
             return !!current && isDeepStrictEqual(current.workspace, workspace) && current.completed?.id === completed?.id
                 && !reclaimFenced() && samePreviousOwner()
-                && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readLinuxProcess(pid)));
+                && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd)));
         } };
     }
     /** Verify grant, workspace, executor policy and real post-checkpoint manual input before waking a parked task. */
@@ -538,7 +539,7 @@ export class ScopedWorker {
             if (!verifyTaskSleepDirectory(this.queue, workspace) || !await verifyTaskInspection(this.queue, workspace)) return null;
             const session = await this.localSession(sessionID);
             const metadata = obj(session.metadata);
-            if (metadata.machineId !== this.registration.machineID || metadata.path !== workspace.cwd
+            if (metadata.machineId !== this.registration.machineID || typeof metadata.path !== 'string' || !sameHostPath(metadata.path, workspace.cwd)
                 || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
                 || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
                 || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspace.id)

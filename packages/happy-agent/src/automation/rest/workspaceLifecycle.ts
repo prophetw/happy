@@ -16,7 +16,8 @@ import { releaseWorkspaceLock, workspaceGit, workspaceLock } from './taskWorkspa
 import { checkoutEvidence, testIntegratedCandidate, gitWorkspaces, integrationProof, remoteDeliveryRefs, ensureTargetCommit, type GitWorkspace } from './workspaceDeliveryEvidence';
 import { githubDelivery, githubDeliveryPolicySchema, githubRemoteMatches } from './workspaceGithubDelivery';
 import { recoverWorkspaceIdentity } from './workspaceIdentity';
-import { readLinuxProcess, retirementProcessProof } from './sessionProcessProofs';
+import { readHostProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
+import { getWin32BootIDSync, isWin32HostOrTest } from './win32Process';
 import { scanWorkspaceProcesses, type Activity, type ProcessScope } from './workspaceProcessScan';
 import { reclaimDueNow, reclaimRecord, rememberReclaimCreation, saveReclaimStatus, type ReclaimStatus } from './workspaceReclaimState';
 import { proveReclaimTarget, readReclaimTarget, type ReclaimTarget } from './workspaceReclaimGit';
@@ -51,18 +52,19 @@ function error(code: string): never { throw new ApiError(code,409); }
  */
 export async function linuxWorkspaceActivity(workspace:Workspace,tasks:Pick<QueueTask,'processID'|'sessionID'>[],queueDirectory?:string,machineID?:string,
     scan: (cwd: string, scope: ProcessScope) => Promise<Activity> = scanWorkspaceProcesses, unbound=false):Promise<Activity> {
-    if (process.platform !== 'linux') return { confirmed: false, blockers: ['activity_platform_unconfirmed'], fingerprint: '' };
+    if (process.platform !== 'linux' && !isWin32HostOrTest()) return { confirmed: false, blockers: ['activity_platform_unconfirmed'], fingerprint: '' };
     try {
         const knownPids=new Set<number>(), groups=new Set<number>();
-        const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+        const boot = isWin32HostOrTest() ? getWin32BootIDSync() : readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+        if (!boot) return { confirmed: false, blockers: ['activity_visibility_unconfirmed'], fingerprint: '' };
         const sessions=new Set([...tasks.map(t=>t.sessionID),...(workspace.sessionID?[workspace.sessionID]:[])]);
         for(const sessionID of sessions) {
-            const proof=queueDirectory&&machineID?retirementProcessProof(join(queueDirectory,'session-process-proofs'),machineID,sessionID,workspace,boot):null;
+            const proof: LinuxProcessIdentity | null = queueDirectory&&machineID?retirementProcessProof(join(queueDirectory,'session-process-proofs'),machineID,sessionID,workspace,boot):null;
             if(!proof)return {confirmed:false,blockers:['session_mapping_unconfirmed'],fingerprint:''};
             // A ledger PID and a group number can both be reused. Workspace
             // paths, file descriptors and session arguments are scanned independently.
             if(proof.bootID!==boot)continue;
-            const live=readLinuxProcess(proof.pid);
+            const live=readHostProcess(proof.pid, workspace.cwd);
             if(live?.bootID===boot&&live.startTicks===proof.startTicks) {
                 knownPids.add(proof.pid);
             }

@@ -1,5 +1,15 @@
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import {
+    collectWin32Descendants,
+    isWin32BundledConhost,
+    isWin32HostOrTest,
+    isWin32ProcessTreeExitedAsync,
+    normalizeHostPath,
+    queryWin32ProcessSnapshotAsync,
+    sameHostPath,
+    type Win32ProcessRecord,
+} from 'happy-agent/automation';
 
 const readProcessStat = async (path: string) => {
     const row = await readFile(path + '/stat', 'utf8');
@@ -81,8 +91,304 @@ async function stillSame(process: Process) {
     return now?.start === process.start && now.parent === process.parent && now.group === process.group;
 }
 
+function splitWin32CommandLine(commandLine: string): string[] {
+    const args: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < commandLine.length; i++) {
+        const ch = commandLine[i];
+        if (ch === '"') {
+            inQuotes = !inQuotes;
+            continue;
+        }
+        if (!inQuotes && /\s/.test(ch)) {
+            if (current.length > 0) {
+                args.push(current);
+                current = '';
+            }
+            continue;
+        }
+        current += ch;
+    }
+    if (current.length > 0) args.push(current);
+    return args;
+}
+
 function isStdioAppServer(args: string[]) {
     return args[1] === 'app-server' && args[2] === '--listen' && args[3] === 'stdio://';
+}
+
+function isWin32StdioAppServer(proc: Win32ProcessRecord): boolean {
+    const exeName = basename(proc.executablePath.replace(/\\/g, '/')).toLowerCase();
+    if (exeName !== 'codex.exe' && exeName !== 'codex') return false;
+    const args = splitWin32CommandLine(proc.commandLine);
+    return isStdioAppServer(args);
+}
+
+function isWin32NodeExe(proc: Win32ProcessRecord): boolean {
+    const exeName = basename(proc.executablePath.replace(/\\/g, '/')).toLowerCase();
+    return exeName === 'node.exe' || exeName === 'node';
+}
+
+function isWin32BridgeProcess(proc: Win32ProcessRecord, bridgeEntrypoint: string, bridgeUrl?: string): boolean {
+    if (!isWin32NodeExe(proc) || !proc.commandLine) return false;
+    const cmdNorm = normalizeHostPath(proc.commandLine, 'win32');
+    const entryNorm = normalizeHostPath(bridgeEntrypoint, 'win32');
+    const entrySlash = bridgeEntrypoint.replace(/\\/g, '/').toLowerCase();
+    const hasEntry = cmdNorm.includes(entryNorm) || proc.commandLine.toLowerCase().includes(entrySlash);
+    if (!hasEntry) return false;
+    if (!bridgeUrl) return true;
+    return proc.commandLine.includes(bridgeUrl);
+}
+
+async function isWin32BundledCodeModeHost(childExe: string, serverExe: string): Promise<boolean> {
+    if (!childExe || !serverExe) return false;
+    const normChild = normalizeHostPath(childExe, 'win32');
+    const serverNorm = serverExe.replace(/\//g, '\\');
+    const bin = serverNorm.slice(0, serverNorm.lastIndexOf('\\'));
+    const root = bin.slice(0, bin.lastIndexOf('\\'));
+    const binName = bin.slice(bin.lastIndexOf('\\') + 1).toLowerCase();
+    const sibling = normChild === normalizeHostPath(`${bin}\\codex-code-mode-host.exe`, 'win32');
+    const resource = binName === 'bin' && normChild === normalizeHostPath(`${root}\\codex-resources\\codex-code-mode-host.exe`, 'win32');
+    const npmVendor = sibling && binName === 'bin'
+        && /\\node_modules\\@openai\\codex(?:-[^\\]+)?\\vendor\\[^\\]+\\bin\\codex\.exe$/i.test(serverNorm);
+    if (!npmVendor) {
+        if (!(resource || (sibling && binName === 'bin'))) return false;
+        try {
+            const manifest = JSON.parse(await readFile(join(root, 'codex-package.json'), 'utf8'));
+            if (manifest.layoutVersion !== 1 || !['bin/codex', 'bin/codex.exe'].includes(manifest.entrypoint)) return false;
+        } catch {
+            // Standalone portable Windows vendor layout without codex-package.json:
+            // still require verified sibling/codex-resources file on disk when real host.
+            if (process.platform === 'win32') {
+                const installed = await stat(childExe).catch(() => null);
+                if (!installed?.isFile()) return false;
+            }
+        }
+    }
+    if (process.platform === 'win32') {
+        const installed = await stat(childExe).catch(() => null);
+        if (!installed?.isFile()) return false;
+    }
+    return true;
+}
+
+async function win32TaskRunnerProcessesIdle(
+    transportPID: number, scope: RunnerScope, bridgeEntrypoint: string, bridgeUrl?: string,
+): Promise<ProcessProbe> {
+    const runnerPID = process.pid;
+    let pid = transportPID;
+    try {
+        const snapshot = await queryWin32ProcessSnapshotAsync({
+            targetPids: [runnerPID, transportPID],
+            includeAllProcesses: true,
+        });
+        if (!snapshot) return blocked('process-read', runnerPID);
+        const runner = snapshot.processes.get(runnerPID);
+        const transport = snapshot.processes.get(transportPID);
+        if (!runner || !transport
+            || runner.ownerSid !== snapshot.currentOwnerSid
+            || transport.ownerSid !== snapshot.currentOwnerSid
+            || transport.parentPid !== runnerPID) {
+            return blocked('transport-owner', transportPID);
+        }
+        const runnerTicks = Number(runner.creationTicks);
+        const transportTicks = Number(transport.creationTicks);
+        if (!Number.isSafeInteger(runnerTicks) || !Number.isSafeInteger(transportTicks) || transportTicks < runnerTicks) {
+            return blocked('transport-owner', transportPID);
+        }
+
+        const descendants = collectWin32Descendants(snapshot, runnerPID, runnerTicks);
+        const childrenByParent = new Map<number, Win32ProcessRecord[]>();
+        for (const proc of snapshot.processes.values()) {
+            let list = childrenByParent.get(proc.parentPid);
+            if (!list) {
+                list = [];
+                childrenByParent.set(proc.parentPid, list);
+            }
+            list.push(proc);
+        }
+
+        const servers: Win32ProcessRecord[] = [];
+        if (isWin32StdioAppServer(transport)) {
+            servers.push(transport);
+        }
+        const allowedOwners = new Set<number>([runnerPID, transportPID]);
+        const bridges: Win32ProcessRecord[] = [];
+        const codeModeHosts: Win32ProcessRecord[] = [];
+        const deferred: Win32ProcessRecord[] = [];
+
+        // Pass 1: classify direct app-server and bridge processes first so we know valid server/conhost parents.
+        for (const child of descendants) {
+            if (child.pid === transportPID) continue;
+            if (child.ownerSid && child.ownerSid !== snapshot.currentOwnerSid) {
+                return blocked('runner-group', child.pid);
+            }
+            if (child.parentPid === transportPID && isWin32StdioAppServer(child) && Number(child.creationTicks) >= transportTicks) {
+                servers.push(child);
+                allowedOwners.add(child.pid);
+                continue;
+            }
+            if (isWin32BridgeProcess(child, bridgeEntrypoint, bridgeUrl)
+                && (child.parentPid === runnerPID || child.parentPid === transportPID || servers.some(s => s.pid === child.parentPid))) {
+                bridges.push(child);
+                allowedOwners.add(child.pid);
+                continue;
+            }
+            deferred.push(child);
+        }
+
+        // Pass 2: validate remaining descendants (only childless bundled code-mode-host or childless System32 conhost).
+        const serverByPid = new Map(servers.map(s => [s.pid, s]));
+        let codeModeHost: number | undefined;
+        for (const child of deferred) {
+            pid = child.pid;
+            if (isWin32BridgeProcess(child, bridgeEntrypoint, bridgeUrl) && serverByPid.has(child.parentPid)) {
+                bridges.push(child);
+                allowedOwners.add(child.pid);
+                continue;
+            }
+            const childSubprocs = childrenByParent.get(child.pid) ?? [];
+            if (isWin32BundledConhost(child) && allowedOwners.has(child.parentPid) && childSubprocs.length === 0) {
+                continue;
+            }
+            const parentServer = serverByPid.get(child.parentPid);
+            if (parentServer
+                && Number(child.creationTicks) >= Number(parentServer.creationTicks)
+                && await isWin32BundledCodeModeHost(child.executablePath, parentServer.executablePath)) {
+                if (childSubprocs.length > 0) {
+                    return blocked('detached-task-process', childSubprocs[0].pid);
+                }
+                codeModeHost ??= child.pid;
+                codeModeHosts.push(child);
+                continue;
+            }
+            return blocked(child.parentPid === runnerPID || child.parentPid === transportPID ? 'runner-group' : 'detached-task-process', child.pid);
+        }
+
+        // Check for any outside/reparented processes created at or after runner start that reference this scope or bridge.
+        const descendantSet = new Set<number>([runnerPID, ...descendants.map(d => d.pid)]);
+        const scopeToken = (typeof scope === 'string' ? scope : scope.generation).toLowerCase();
+        for (const proc of snapshot.processes.values()) {
+            if (descendantSet.has(proc.pid)) continue;
+            if (proc.ownerSid && proc.ownerSid !== snapshot.currentOwnerSid) continue;
+            const ticks = Number(proc.creationTicks);
+            if (!Number.isSafeInteger(ticks) || ticks < runnerTicks) continue;
+            const cmdLower = proc.commandLine.toLowerCase();
+            if ((scopeToken && cmdLower.includes(scopeToken)) || (bridgeUrl && cmdLower.includes(bridgeUrl.toLowerCase()))) {
+                return blocked('detached-task-process', proc.pid);
+            }
+        }
+
+        // Re-verify runner, transport, servers and code-mode hosts did not change mid-scan.
+        const verifyPids = [runnerPID, transportPID, ...servers.map(s => s.pid), ...codeModeHosts.map(h => h.pid)];
+        const after = await queryWin32ProcessSnapshotAsync({ targetPids: verifyPids, includeAllProcesses: false });
+        if (!after || after.bootID !== snapshot.bootID) return blocked('process-read', transportPID);
+        const runnerAfter = after.processes.get(runnerPID);
+        const transportAfter = after.processes.get(transportPID);
+        if (!runnerAfter || !transportAfter
+            || runnerAfter.creationTicks !== runner.creationTicks
+            || transportAfter.creationTicks !== transport.creationTicks
+            || transportAfter.parentPid !== runnerPID) {
+            return blocked('transport-owner', transportPID);
+        }
+        for (const server of servers) {
+            const serverAfter = after.processes.get(server.pid);
+            if (!serverAfter || serverAfter.creationTicks !== server.creationTicks
+                || !sameHostPath(serverAfter.executablePath, server.executablePath, 'win32')) {
+                return blocked('app-server-changed', server.pid);
+            }
+        }
+        for (const host of codeModeHosts) {
+            const hostAfter = after.processes.get(host.pid);
+            if (!hostAfter || hostAfter.creationTicks !== host.creationTicks) {
+                return blocked('detached-task-process', host.pid);
+            }
+        }
+        return {
+            idle: true,
+            codeModeHost,
+            ...(codeModeHosts.length > 0 ? { codeModeHostsChildless: true as const } : {}),
+        };
+    } catch {
+        return blocked('process-read', pid);
+    }
+}
+
+async function win32TaskBackendIdle(
+    scope: RunnerScope,
+    backend: number | string,
+    bridge?: { entrypoint: string; url: string },
+): Promise<ProcessProbe> {
+    const runnerPID = process.pid;
+    let pid = typeof backend === 'number' ? backend : runnerPID;
+    try {
+        const snapshot = await queryWin32ProcessSnapshotAsync({
+            targetPids: typeof backend === 'number' ? [runnerPID, backend] : [runnerPID],
+            includeAllProcesses: true,
+        });
+        if (!snapshot) return blocked('process-read', runnerPID);
+        const runner = snapshot.processes.get(runnerPID);
+        if (!runner || runner.ownerSid !== snapshot.currentOwnerSid) return blocked('process-read', runnerPID);
+        const runnerTicks = Number(runner.creationTicks);
+        if (!Number.isSafeInteger(runnerTicks)) return blocked('process-read', runnerPID);
+
+        const descendants = collectWin32Descendants(snapshot, runnerPID, runnerTicks);
+        const childrenByParent = new Map<number, Win32ProcessRecord[]>();
+        for (const proc of snapshot.processes.values()) {
+            let list = childrenByParent.get(proc.parentPid);
+            if (!list) {
+                list = [];
+                childrenByParent.set(proc.parentPid, list);
+            }
+            list.push(proc);
+        }
+
+        let backendProc: Win32ProcessRecord | undefined;
+        for (const child of descendants) {
+            if (child.parentPid !== runnerPID) continue;
+            const matches = typeof backend === 'number'
+                ? child.pid === backend
+                : Boolean(child.executablePath && sameHostPath(child.executablePath, backend, 'win32'));
+            if (matches) {
+                backendProc = child;
+                break;
+            }
+        }
+        if (!backendProc || (backendProc.ownerSid && backendProc.ownerSid !== snapshot.currentOwnerSid)) {
+            return blocked('transport-missing', pid);
+        }
+
+        const allowedOwners = new Set<number>([runnerPID, backendProc.pid]);
+        for (const child of descendants) {
+            if (child.pid === backendProc.pid) continue;
+            pid = child.pid;
+            if (bridge && child.parentPid === backendProc.pid && isWin32BridgeProcess(child, bridge.entrypoint, bridge.url)) {
+                allowedOwners.add(child.pid);
+                continue;
+            }
+            const subprocs = childrenByParent.get(child.pid) ?? [];
+            if (isWin32BundledConhost(child) && allowedOwners.has(child.parentPid) && subprocs.length === 0) {
+                continue;
+            }
+            return blocked('runner-group', child.pid);
+        }
+
+        const descendantSet = new Set<number>([runnerPID, ...descendants.map(d => d.pid)]);
+        const scopeToken = (typeof scope === 'string' ? scope : scope.generation).toLowerCase();
+        for (const proc of snapshot.processes.values()) {
+            if (descendantSet.has(proc.pid)) continue;
+            if (proc.ownerSid && proc.ownerSid !== snapshot.currentOwnerSid) continue;
+            const ticks = Number(proc.creationTicks);
+            if (!Number.isSafeInteger(ticks) || ticks < runnerTicks) continue;
+            if (scopeToken && proc.commandLine.toLowerCase().includes(scopeToken)) {
+                return blocked('detached-task-process', proc.pid);
+            }
+        }
+        return { idle: true };
+    } catch {
+        return blocked('process-read', pid);
+    }
 }
 
 async function isBundledCodeModeHost(pid: number, serverExe: string) {
@@ -115,6 +421,9 @@ const blocked = (reason: string, pid?: number): ProcessProbe => ({ idle: false, 
 export async function taskRunnerProcessesIdle(
     transportPID: number, scope: RunnerScope, bridgeEntrypoint: string, bridgeUrl?: string,
 ): Promise<ProcessProbe> {
+    if (isWin32HostOrTest()) {
+        return win32TaskRunnerProcessesIdle(transportPID, scope, bridgeEntrypoint, bridgeUrl);
+    }
     const runnerPID = process.pid;
     const uid = process.getuid?.();
     if (process.platform !== 'linux' || uid === undefined) return blocked('unsupported');
@@ -221,6 +530,9 @@ export async function taskRunnerProcessesIdle(
 }
 
 export function taskBackendIdle(scope: RunnerScope, backend: number | string, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
+    if (isWin32HostOrTest()) {
+        return win32TaskBackendIdle(scope, backend, bridge);
+    }
     return taskProcessesIdle(scope, (pid, path) => typeof backend === 'number'
         ? Promise.resolve(pid === backend)
         : readlink(path + '/exe').then(executable => executable === backend), bridge && typeof backend === 'number' ? { ...bridge, parent: backend } : undefined);
@@ -278,6 +590,13 @@ async function taskProcessesIdle(
 // A backend can outlive its Happy parent if the runner crashes. A stale
 // process group is still an owner even when the leader's PID has disappeared.
 export async function taskRunnerStartTicks(pid: number) {
+    if (isWin32HostOrTest()) {
+        const snapshot = await queryWin32ProcessSnapshotAsync({ targetPids: [pid], includeAllProcesses: false });
+        const proc = snapshot?.processes.get(pid);
+        if (!snapshot || !proc || proc.parentPid !== process.pid || proc.ownerSid !== snapshot.currentOwnerSid) return undefined;
+        const ticks = Number(proc.creationTicks);
+        return ticks > 0 && Number.isSafeInteger(ticks) ? ticks : undefined;
+    }
     const runner = await readLiveProcess(pid);
     return runner?.group === pid && runner.parent === process.pid ? runner.start : undefined;
 }
@@ -286,6 +605,15 @@ export async function taskBackendExited(
     group: number | readonly number[],
     task?: { workspaceID: string; ownerStartTicks: number } | { generation: string; ownerStartTicks?: number },
 ) {
+    if (isWin32HostOrTest()) {
+        const groups = typeof group === 'number' ? [group] : [...group];
+        const scopeMarkers = task ? ['generation' in task ? task.generation : task.workspaceID] : [];
+        return isWin32ProcessTreeExitedAsync(groups, {
+            ownerPid: groups.length > 0 ? groups[0] : undefined,
+            ownerStartTicks: task?.ownerStartTicks,
+            scopeMarkers,
+        });
+    }
     if (process.platform !== 'linux') return false;
     const groups = typeof group === 'number' ? [group] : group;
     const marker = task && scopeMarker('generation' in task ? task : task.workspaceID);

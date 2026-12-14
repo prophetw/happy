@@ -6,13 +6,14 @@ import { nativeSleepSessionId } from './codexSleep';
 import { notifyDaemonSessionStarted, requestCodexSessionSleep } from './controlClient';
 import { idleSleepDelay, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from './sessionSleepPolicy';
 import type { SessionSleep, SessionSleepBlock } from '@slopus/happy-wire';
+import { isWin32HostOrTest } from 'happy-agent/automation';
 import type { CodexSessionSleepRequest } from './types';
 
 const recheckDelay = 5_000;
 
 export function taskIdleSleepWorkspace(startedBy: string | undefined): string | undefined {
     const task = process.env.HAPPY_TASK_ID;
-    if (startedBy === 'daemon' && process.platform === 'linux' && process.env.HAPPY_TASK_IDLE_SLEEP === '1'
+    if (startedBy === 'daemon' && (process.platform === 'linux' || isWin32HostOrTest()) && process.env.HAPPY_TASK_IDLE_SLEEP === '1'
         && !process.env.HAPPY_TASK_RESTRICTION && task && /^[a-f0-9]{64}$/.test(task)) return task;
     return undefined;
 }

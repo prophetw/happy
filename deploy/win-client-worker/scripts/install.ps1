@@ -10,9 +10,13 @@
     [string]$IosTestFlightUrl = "",
     [string]$ProjectDir = "",
     [string]$WslDistro = "",
+    [string]$WslRuntimeArchive = "",
+    [string]$WslRuntimeUrl = "",
     [string]$CaCertPath = "",
     [string]$WorkerID = "",
     [string]$WorkerName = "",
+    [switch]$DownloadWslRuntime,
+    [switch]$AllowLoopbackHttpComponent,
     [switch]$NonInteractive,
     [switch]$NoOpenBrowser,
     [switch]$NoDesktopShortcut,
@@ -313,6 +317,167 @@ function Check-WslAvailability([bool]$SimulateMissing, [string]$RequestedDistro)
     return [PSCustomObject]@{ Available = $true; Reason = ""; Message = ""; Distro = $distros[0] }
 }
 
+function Test-PinnedFileHash([string]$FilePath, [string]$ExpectedSha256, [long]$ExpectedSize) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return [PSCustomObject]@{ Ok = $false; Code = "NOT_FOUND"; ActualSha256 = ""; ActualSize = 0L }
+    }
+    $item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+    $actualSize = [long]$item.Length
+    $actualSha = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ExpectedSize -gt 0 -and $actualSize -ne $ExpectedSize) {
+        return [PSCustomObject]@{ Ok = $false; Code = "SIZE_MISMATCH"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+    }
+    if ($actualSha -ne $ExpectedSha256.ToLowerInvariant()) {
+        return [PSCustomObject]@{ Ok = $false; Code = "CHECKSUM_MISMATCH"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+    }
+    return [PSCustomObject]@{ Ok = $true; Code = "OK"; ActualSha256 = $actualSha; ActualSize = $actualSize }
+}
+
+function Resolve-WslRuntimeComponent(
+    [string]$PkgRoot,
+    [object]$DefaultsObj,
+    [string]$ExplicitArchive,
+    [string]$ExplicitUrl,
+    [bool]$AllowDownloadDefault,
+    [bool]$AllowLoopbackHttp,
+    [bool]$NonInteractiveMode,
+    [string]$BundledNodeExe,
+    [string]$CaCert
+) {
+    $comp = if ($DefaultsObj -and $DefaultsObj.wsl2Component) { $DefaultsObj.wsl2Component } else { $null }
+    $pinnedFilename = if ($comp -and $comp.filename) { [string]$comp.filename } else { "worker-runtime-linux-x64.tar.gz" }
+    $pinnedSha256 = if ($comp -and $comp.sha256) { ([string]$comp.sha256).Trim().ToLowerInvariant() } else { "" }
+    $pinnedSize = if ($comp -and $null -ne $comp.sizeBytes) { [long]$comp.sizeBytes } else { 0L }
+    $pinnedUrl = if ($comp -and $comp.downloadUrl) { ([string]$comp.downloadUrl).Trim() } else { "" }
+    $trustedOrigins = @()
+    if ($comp -and $comp.trustedOrigins) {
+        $trustedOrigins = @($comp.trustedOrigins | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    }
+    if (-not $pinnedSha256 -or $pinnedSha256 -notmatch '^[a-f0-9]{64}$') {
+        throw "Invalid or missing pinned SHA-256 for WSL2 optional component in defaults.json."
+    }
+
+    while ($true) {
+        # 1. Local offline archive resolution (explicit flag -> package dir -> parent dir -> legacy name)
+        $localCandidate = ""
+        if (-not [string]::IsNullOrWhiteSpace($ExplicitArchive)) {
+            $localCandidate = [System.IO.Path]::GetFullPath($ExplicitArchive.Trim())
+            if (-not (Test-Path -LiteralPath $localCandidate -PathType Leaf)) {
+                [Console]::Error.WriteLine("[WSL2_COMPONENT_MISSING] Specified -WslRuntimeArchive not found: $localCandidate")
+                return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+            }
+        } else {
+            $parentDir = Split-Path -Parent $PkgRoot
+            $searchPaths = @(
+                (Join-Path $PkgRoot $pinnedFilename),
+                (if ($parentDir) { Join-Path $parentDir $pinnedFilename } else { "" }),
+                (Join-Path $PkgRoot "worker-runtime-linux-x64.tar.gz")
+            ) | Where-Object { $_ }
+            foreach ($cand in $searchPaths) {
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    $localCandidate = $cand
+                    break
+                }
+            }
+        }
+
+        if ($localCandidate) {
+            Write-Host "  - Verifying local WSL2 component SHA-256: $localCandidate"
+            $check = Test-PinnedFileHash $localCandidate $pinnedSha256 $pinnedSize
+            if ($check.Ok) {
+                Write-Host "  - WSL2 component verified (SHA-256=$($check.ActualSha256.Substring(0,16))..., $($check.ActualSize) bytes)"
+                return [PSCustomObject]@{ Status = "ok"; ArchivePath = $localCandidate; CleanupTemp = $false; ExitCode = 0 }
+            }
+            [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Refusing corrupted or version-mismatched WSL2 component: $localCandidate")
+            [Console]::Error.WriteLine("  Expected SHA-256: $pinnedSha256 (size=$pinnedSize)")
+            [Console]::Error.WriteLine("  Actual   SHA-256: $($check.ActualSha256) (size=$($check.ActualSize), code=$($check.Code))")
+            if (-not $NonInteractiveMode) {
+                $ans = (Read-Host "Component invalid. [W] Switch to Native Windows mode / [A] Abort? [W/a]").Trim().ToLowerInvariant()
+                if ($ans -eq "" -or $ans -eq "w" -or $ans -eq "windows") {
+                    return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+                }
+            }
+            return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+        }
+
+        # 2. On-demand download ONLY when explicit -WslRuntimeUrl OR pinned HTTPS URL + explicit consent
+        $targetUrl = ""
+        $trustedOrigin = ""
+        if (-not [string]::IsNullOrWhiteSpace($ExplicitUrl)) {
+            $targetUrl = $ExplicitUrl.Trim()
+        } elseif ($pinnedUrl) {
+            if ($AllowDownloadDefault) {
+                $targetUrl = $pinnedUrl
+                if ($trustedOrigins.Count -gt 0) { $trustedOrigin = $trustedOrigins[0] }
+            } elseif (-not $NonInteractiveMode) {
+                $dlConsent = (Read-Host "Optional WSL2 component '$pinnedFilename' not found locally. Download from '$pinnedUrl' and verify SHA-256? [y/N]").Trim().ToLowerInvariant()
+                if ($dlConsent -eq "y" -or $dlConsent -eq "yes") {
+                    $targetUrl = $pinnedUrl
+                    if ($trustedOrigins.Count -gt 0) { $trustedOrigin = $trustedOrigins[0] }
+                }
+            }
+        }
+
+        if ($targetUrl) {
+            $downloader = Join-Path $PkgRoot "scripts\download-component.mjs"
+            if (-not (Test-Path -LiteralPath $downloader -PathType Leaf)) {
+                throw "Missing component downloader script at '$downloader'."
+            }
+            $tempDest = Join-Path ([System.IO.Path]::GetTempPath()) "happy-wsl2-$PID-$([Guid]::NewGuid().ToString('N').Substring(0,8))-$pinnedFilename"
+            Write-Host "  - Downloading optional WSL2 component on demand from: $targetUrl"
+            $dlArgs = @(
+                $downloader,
+                "--url", $targetUrl,
+                "--out", $tempDest,
+                "--expected-sha256", $pinnedSha256
+            )
+            if ($pinnedSize -gt 0) { $dlArgs += @("--expected-size", [string]$pinnedSize) }
+            if ($trustedOrigin) { $dlArgs += @("--trusted-origin", $trustedOrigin) }
+            if ($AllowLoopbackHttp) { $dlArgs += "--allow-loopback-http" }
+            $dlRes = Run-NodeWithOptionalCa $BundledNodeExe $dlArgs $CaCert
+            if ($dlRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $tempDest -PathType Leaf)) {
+                $recheck = Test-PinnedFileHash $tempDest $pinnedSha256 $pinnedSize
+                if ($recheck.Ok) {
+                    Write-Host "  - Downloaded WSL2 component verified (SHA-256=$($recheck.ActualSha256.Substring(0,16))..., $($recheck.ActualSize) bytes)"
+                    return [PSCustomObject]@{ Status = "ok"; ArchivePath = $tempDest; CleanupTemp = $true; ExitCode = 0 }
+                }
+                Remove-Item -Force $tempDest -ErrorAction SilentlyContinue
+                [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Post-download verification failed for '$targetUrl'.")
+            } else {
+                Remove-Item -Force $tempDest -ErrorAction SilentlyContinue
+                if ($dlRes.ExitCode -eq 11) {
+                    [Console]::Error.WriteLine("[WSL2_COMPONENT_CHECKSUM_MISMATCH] Downloaded WSL2 component failed SHA-256 / size check and was deleted: $($dlRes.Output)")
+                } else {
+                    [Console]::Error.WriteLine("[WSL2_COMPONENT_DOWNLOAD_FAILED] Could not download optional WSL2 component: $($dlRes.Output)")
+                }
+            }
+            if (-not $NonInteractiveMode) {
+                $retryAns = (Read-Host "WSL2 component download/verification failed. [R]etry / [W] Switch to Native Windows / [A] Abort? [r/w/A]").Trim().ToLowerInvariant()
+                if ($retryAns -eq "r" -or $retryAns -eq "retry") { continue }
+                if ($retryAns -eq "w" -or $retryAns -eq "windows") {
+                    return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+                }
+            }
+            return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+        }
+
+        # 3. Missing component with no offline file and no explicit download URL/consent
+        [Console]::Error.WriteLine("[WSL2_COMPONENT_MISSING] Optional WSL2 Linux runtime component is not bundled in the slim Native Windows ZIP.")
+        [Console]::Error.WriteLine("  Expected file   : $pinnedFilename")
+        [Console]::Error.WriteLine("  Pinned SHA-256  : $pinnedSha256")
+        [Console]::Error.WriteLine("  Offline option  : Place '$pinnedFilename' next to the unzipped 'happy-win' folder or pass -WslRuntimeArchive <path>")
+        [Console]::Error.WriteLine("  On-demand option: Pass -WslRuntimeUrl <https-url> (SHA-256 verified before unpack)")
+        [Console]::Error.WriteLine("  Native option   : Re-run with -RuntimeMode windows (default, full offline, no WSL2 required)")
+        if (-not $NonInteractiveMode) {
+            $ans = (Read-Host "Switch explicitly to Native Windows mode (no WSL2 component needed)? [Y/n]").Trim().ToLowerInvariant()
+            if ($ans -eq "" -or $ans -eq "y" -or $ans -eq "yes") {
+                return [PSCustomObject]@{ Status = "switch_windows"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 0 }
+            }
+        }
+        return [PSCustomObject]@{ Status = "abort"; ArchivePath = ""; CleanupTemp = $false; ExitCode = 4 }
+    }
+}
+
 $PackageRoot = Split-Path -Parent $PSScriptRoot
 $initialSafeInstance = ($InstanceName -replace '[^A-Za-z0-9._-]', '_')
 if (-not $explicitInstallDir) {
@@ -423,6 +588,47 @@ $nodeVersion = (& $bundledNode -v).Trim()
 Write-Host "  - Runtime Mode  : $resolvedRuntimeMode"
 Write-Host "  - Bundled Node  : $bundledNode ($nodeVersion) - no system Node.js required"
 
+# Pre-resolve custom CA path early so on-demand optional WSL2 component download honors it too
+$earlyCaPath = ""
+if ($explicitCaCertPath) {
+    $earlyCaPath = $CaCertPath.Trim()
+} elseif ($hasExistingConfig -and $null -ne $existingConfig.caCertPath) {
+    $earlyCaPath = ([string]$existingConfig.caCertPath).Trim()
+}
+if ($earlyCaPath) {
+    $earlyCaPath = [System.IO.Path]::GetFullPath($earlyCaPath)
+    if (-not (Test-Path -LiteralPath $earlyCaPath -PathType Leaf)) {
+        throw "Custom CA certificate file not found: $earlyCaPath"
+    }
+}
+
+# For WSL2 mode, resolve and SHA-256 verify the optional WSL2 runtime component BEFORE mutating any files or services
+$verifiedWslRuntimeArchive = ""
+$cleanupTempWslArchive = $false
+if ($resolvedRuntimeMode -eq "wsl2") {
+    Write-Host "  - WSL2 Distro   : $resolvedWslDistro"
+    $compResult = Resolve-WslRuntimeComponent `
+        -PkgRoot $PackageRoot `
+        -DefaultsObj $pkgDefaults `
+        -ExplicitArchive $WslRuntimeArchive `
+        -ExplicitUrl $WslRuntimeUrl `
+        -AllowDownloadDefault ([bool]$DownloadWslRuntime) `
+        -AllowLoopbackHttp ([bool]$AllowLoopbackHttpComponent) `
+        -NonInteractiveMode $isNonInteractive `
+        -BundledNodeExe $bundledNode `
+        -CaCert $earlyCaPath
+    if ($compResult.Status -eq "switch_windows") {
+        $resolvedRuntimeMode = "windows"
+        $resolvedWslDistro = ""
+        Write-Host "  - Switched explicitly to Native Windows mode."
+    } elseif ($compResult.Status -ne "ok") {
+        exit ([int]$compResult.ExitCode)
+    } else {
+        $verifiedWslRuntimeArchive = [string]$compResult.ArchivePath
+        $cleanupTempWslArchive = [bool]$compResult.CleanupTemp
+    }
+}
+
 if ($resolvedRuntimeMode -eq "windows") {
     $bundledWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
     $bundledWorkerDir = Join-Path $PackageRoot "worker-win"
@@ -436,8 +642,6 @@ if ($resolvedRuntimeMode -eq "windows") {
     } else {
         Write-Warning "Bundled Windows codex.exe not found at '$bundledCodex'; only locally installed CLIs will be available."
     }
-} else {
-    Write-Host "  - WSL2 Distro   : $resolvedWslDistro"
 }
 
 # Resolve effective instance name
@@ -738,15 +942,20 @@ if ($resolvedRuntimeMode -eq "windows") {
     $ownerSid = Harden-WindowsPrivateDirAcl $winStateDir
     Write-Host "  - Protected state dir: $winStateDir (owner SID=$ownerSid)"
 } else {
-    Write-Host "[3/6] Unpacking self-contained Linux x64 Worker runtime into WSL2 ext4 ($wslRuntimeDir)..."
-    $runtimeArchiveWin = Join-Path $PackageRoot "worker-runtime-linux-x64.tar.gz"
-    if (-not (Test-Path $runtimeArchiveWin)) {
-        throw "Missing worker-runtime-linux-x64.tar.gz in package directory: $PackageRoot"
+    Write-Host "[3/6] Unpacking SHA-256 verified optional Linux x64 Worker runtime into WSL2 ext4 ($wslRuntimeDir)..."
+    if (-not $verifiedWslRuntimeArchive -or -not (Test-Path -LiteralPath $verifiedWslRuntimeArchive -PathType Leaf)) {
+        throw "Verified WSL2 runtime component archive is missing: $verifiedWslRuntimeArchive"
     }
-    $runtimeArchiveWsl = Convert-ToWslPath $runtimeArchiveWin
-    & wsl.exe -d $resolvedWslDistro --exec /bin/bash $wslOpsSh unpack $wslBase $wslStateDir $wslRuntimeDir $runtimeArchiveWsl
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to unpack Worker runtime inside WSL2 ($resolvedWslDistro)."
+    try {
+        $runtimeArchiveWsl = Convert-ToWslPath $verifiedWslRuntimeArchive
+        & wsl.exe -d $resolvedWslDistro --exec /bin/bash $wslOpsSh unpack $wslBase $wslStateDir $wslRuntimeDir $runtimeArchiveWsl
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to unpack Worker runtime inside WSL2 ($resolvedWslDistro)."
+        }
+    } finally {
+        if ($cleanupTempWslArchive -and $verifiedWslRuntimeArchive) {
+            Remove-Item -Force $verifiedWslRuntimeArchive -ErrorAction SilentlyContinue
+        }
     }
 }
 

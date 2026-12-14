@@ -12,6 +12,7 @@ ANDROID_APK_URL="${HAPPY_WIN_ANDROID_APK_URL:-}"
 IOS_TESTFLIGHT_URL="${HAPPY_WIN_IOS_TESTFLIGHT_URL:-}"
 BUNDLE_WIN_NODE="${HAPPY_WIN_BUNDLE_WIN_NODE:-1}"
 BUNDLE_WIN_CODEX="${HAPPY_WIN_BUNDLE_WIN_CODEX:-1}"
+WSL_RUNTIME_URL="${HAPPY_WIN_WSL_RUNTIME_URL:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -41,6 +42,10 @@ while [[ $# -gt 0 ]]; do
             BUNDLE_WIN_CODEX=0
             shift
             ;;
+        --wsl-runtime-url)
+            WSL_RUNTIME_URL="$2"
+            shift 2
+            ;;
         --output-dir)
             OUTPUT_DIR="$2"
             shift 2
@@ -60,8 +65,9 @@ TESTLOOP_SHA="unknown"
 if [[ -d "$TESTLOOP_ROOT/.git" ]]; then
     TESTLOOP_SHA="$(git -C "$TESTLOOP_ROOT" rev-parse HEAD)"
 fi
-VERSION="0.4.0-win-native+${HAPPY_SHORT}"
+VERSION="0.5.0-win-native+${HAPPY_SHORT}"
 PKG_NAME="happy-client-worker-${VERSION}-win-x64"
+WSL_COMPONENT_NAME="happy-worker-wsl2-runtime-${VERSION}-linux-x64.tar.gz"
 
 REGISTRY="https://registry.npmmirror.com"
 export NPM_CONFIG_REGISTRY="$REGISTRY"
@@ -222,7 +228,10 @@ import('$RUNTIME_DIR/packages/happy-cli/dist/daemon/automationMain.mjs').then(as
   console.log('WSL2_RUNTIME_IMPORT_OK');
 });
 "
-tar -czf "$STAGE/pkg/worker-runtime-linux-x64.tar.gz" -C "$RUNTIME_DIR" .
+tar -czf "$STAGE/$WSL_COMPONENT_NAME" -C "$RUNTIME_DIR" .
+WSL_COMPONENT_SHA256="$(sha256sum "$STAGE/$WSL_COMPONENT_NAME" | awk '{print $1}')"
+WSL_COMPONENT_BYTES="$(stat -c '%s' "$STAGE/$WSL_COMPONENT_NAME")"
+echo "[win-pkg] Standalone optional WSL2 component: $WSL_COMPONENT_NAME ($(du -sh "$STAGE/$WSL_COMPONENT_NAME" | awk '{print $1}'), sha256=${WSL_COMPONENT_SHA256:0:16}...)"
 
 echo "[win-pkg] 5/8 Fetching & verifying portable Windows x64 node.exe + codex.exe..."
 mkdir -p "$STAGE/pkg/runtime-win"
@@ -275,6 +284,8 @@ mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/launcher/server.mjs"
 cp "$SCRIPT_DIR/scripts/"*.ps1 "$STAGE/pkg/scripts/"
+cp "$SCRIPT_DIR/scripts/download-component.mjs" "$STAGE/pkg/scripts/download-component.mjs"
+"$NODE_BIN" --check "$STAGE/pkg/scripts/download-component.mjs"
 cp "$SCRIPT_DIR/scripts/wsl-ops.sh" "$STAGE/pkg/scripts/wsl-ops.sh"
 chmod +x "$STAGE/pkg/scripts/wsl-ops.sh"
 bash -n "$STAGE/pkg/scripts/wsl-ops.sh"
@@ -309,6 +320,15 @@ if (target) {
   if (cleanedPath) relayPath = cleanedPath;
   defaultRelayUrl = `${defaultRemoteOrigin}${relayPath}`;
 }
+const wslComponentVersion = (process.argv[6] || "").trim();
+const wslComponentFilename = (process.argv[7] || "").trim();
+const wslComponentSha256 = (process.argv[8] || "").trim().toLowerCase();
+const wslComponentSizeBytes = Number(process.argv[9] || 0);
+const wslComponentUrl = checkHttps("wslRuntimeUrl", (process.argv[10] || "").trim());
+const wslTrustedOrigins = wslComponentUrl ? [new URL(wslComponentUrl).origin] : [];
+if (!/^[a-f0-9]{64}$/.test(wslComponentSha256)) {
+  throw new Error("Invalid WSL2 component SHA-256 digest");
+}
 fs.writeFileSync(process.argv[5], JSON.stringify({
   defaultRuntimeMode: "windows",
   defaultRelayUrl,
@@ -321,8 +341,17 @@ fs.writeFileSync(process.argv[5], JSON.stringify({
     iosStoreUrl: "https://apps.apple.com/us/app/happy-claude-code-client/id6748571505",
     iosTestFlightUrl: checkHttps("iosTestFlightUrl", iosTestFlightUrl),
   },
+  wsl2Component: {
+    version: wslComponentVersion,
+    filename: wslComponentFilename,
+    sha256: wslComponentSha256,
+    sizeBytes: wslComponentSizeBytes,
+    downloadUrl: wslComponentUrl,
+    trustedOrigins: wslTrustedOrigins,
+  },
 }, null, 2) + "\n");
-' "$DEFAULT_RELAY_URL" "$DEFAULT_ORIGIN" "$ANDROID_APK_URL" "$IOS_TESTFLIGHT_URL" "$STAGE/pkg/defaults.json"
+' "$DEFAULT_RELAY_URL" "$DEFAULT_ORIGIN" "$ANDROID_APK_URL" "$IOS_TESTFLIGHT_URL" "$STAGE/pkg/defaults.json" \
+  "$VERSION" "$WSL_COMPONENT_NAME" "$WSL_COMPONENT_SHA256" "$WSL_COMPONENT_BYTES" "$WSL_RUNTIME_URL"
 
 cat > "$STAGE/pkg/VERSION" <<EOF
 ${VERSION}
@@ -332,8 +361,11 @@ DefaultRuntimeMode windows
 SupportedRuntimeModes windows,wsl2
 BundledWinNode $([[ "$BUNDLE_WIN_NODE" == "1" ]] && echo "$WIN_NODE_VER" || echo "none")
 BundledWinCodex $([[ "$BUNDLE_WIN_CODEX" == "1" ]] && echo "0.173.0-win32-x64" || echo "none")
-BundledLinuxNode ${NODE_VER}
-BundledLinuxCodex 0.173.0-linux-x64
+Wsl2OptionalComponent ${WSL_COMPONENT_NAME}
+Wsl2OptionalComponentSha256 ${WSL_COMPONENT_SHA256}
+Wsl2OptionalComponentBytes ${WSL_COMPONENT_BYTES}
+Wsl2LinuxNode ${NODE_VER}
+Wsl2LinuxCodex 0.173.0-linux-x64
 DefaultRelay ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-generic}}
 BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -361,13 +393,15 @@ fi
 echo "[win-pkg] Package top-level uncompressed breakdown:"
 du -sh "$STAGE/pkg"/* | sort -hr
 
-echo "[win-pkg] 8/8 Creating distributable Windows ZIP archive + SHA-256 + manifest..."
+echo "[win-pkg] 8/8 Creating slim default Windows ZIP + standalone optional WSL2 component + SHA-256 manifests..."
 mkdir -p "$OUTPUT_DIR"
 ZIP_DEST="$OUTPUT_DIR/${PKG_NAME}.zip"
-rm -f "$ZIP_DEST" "${ZIP_DEST}.sha256"
+WSL_COMP_DEST="$OUTPUT_DIR/${WSL_COMPONENT_NAME}"
+rm -f "$ZIP_DEST" "${ZIP_DEST}.sha256" "$WSL_COMP_DEST" "${WSL_COMP_DEST}.sha256" "$OUTPUT_DIR/ARTIFACTS.sha256"
 cp "$STAGE/pkg/SHA256SUMS" "$OUTPUT_DIR/SHA256SUMS"
 cp "$STAGE/pkg/README-WINDOWS.md" "$OUTPUT_DIR/README-WINDOWS.md"
 cp "$STAGE/pkg/VERSION" "$OUTPUT_DIR/VERSION"
+mv "$STAGE/$WSL_COMPONENT_NAME" "$WSL_COMP_DEST"
 
 mkdir -p "$STAGE/archive_root"
 # Keep internal ZIP root folder short ('happy-win') so Windows Explorer / Expand-Archive stay well under MAX_PATH (260 chars)
@@ -379,8 +413,10 @@ mv "$STAGE/pkg" "$STAGE/archive_root/happy-win"
 (
     cd "$OUTPUT_DIR"
     sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256"
+    sha256sum "${WSL_COMPONENT_NAME}" > "${WSL_COMPONENT_NAME}.sha256"
+    sha256sum "${PKG_NAME}.zip" "${WSL_COMPONENT_NAME}" > "ARTIFACTS.sha256"
 )
 
 echo "[win-pkg] DONE:"
-ls -lh "$ZIP_DEST" "${ZIP_DEST}.sha256"
-cat "${ZIP_DEST}.sha256"
+ls -lh "$ZIP_DEST" "${ZIP_DEST}.sha256" "$WSL_COMP_DEST" "${WSL_COMP_DEST}.sha256"
+cat "$OUTPUT_DIR/ARTIFACTS.sha256"

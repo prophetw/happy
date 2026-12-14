@@ -7,7 +7,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import { FileEventMessageSchema, UserMessageSchema, type Metadata } from '@/api/types';
 import type { SessionEncryptionData } from './types';
-import { readLinuxProcess } from 'happy-agent/automation';
+import {
+    currentProcessOwnerUid,
+    isWin32HostOrTest,
+    readHostProcess,
+    readLinuxProcess,
+    sameHostPath,
+    type Win32LaunchBindingsStore,
+} from 'happy-agent/automation';
 import { isOrdinarySleepSession, sleepGenerationPattern } from './sessionSleepPolicy';
 
 type SleepState = {
@@ -31,8 +38,25 @@ export function sameSessionKey(expected: Uint8Array, received: Uint8Array): bool
 const PREVIOUS_TASK_SLEEP_FLAVORS = new Set(['codex', 'claude', 'agy', 'codebuddy']);
 
 /** A task marker scopes the lookup. Only the worker's saved identity can corroborate it. */
-export function readPreviousCodexTaskProcess(pid: number, cwd: string, flavor: Metadata['flavor'] = 'codex') {
+export function readPreviousCodexTaskProcess(
+    pid: number,
+    cwd: string,
+    flavor: Metadata['flavor'] = 'codex',
+    win32Bindings?: Win32LaunchBindingsStore,
+) {
     if (!flavor || !PREVIOUS_TASK_SLEEP_FLAVORS.has(flavor)) return;
+    if (isWin32HostOrTest()) {
+        if (!win32Bindings) return;
+        const identity = readHostProcess(pid, cwd);
+        if (!identity || identity.uid !== currentProcessOwnerUid() || identity.processGroup !== pid || !sameHostPath(identity.cwd, cwd)) return;
+        const binding = win32Bindings.read(pid, identity.startTicks);
+        if (!binding || !binding.workspaceID || !/^[a-f0-9]{64}$/.test(binding.workspaceID)
+            || binding.bootID !== identity.bootID || binding.cgroup !== identity.cgroup
+            || !sameHostPath(binding.cwd, cwd) || binding.flavor !== flavor || binding.taskSleep !== true
+            || (flavor !== 'codex' && binding.restricted === true)
+            || !isDeepStrictEqual(readHostProcess(pid, cwd), identity)) return;
+        return { workspaceID: binding.workspaceID, identity };
+    }
     const identity = readLinuxProcess(pid);
     if (!identity || identity.uid !== process.getuid?.() || identity.processGroup !== pid || identity.cwd !== cwd) return;
     try {
@@ -63,8 +87,24 @@ export function nativeSleepSessionId(metadata: Metadata): string | undefined {
 }
 
 /** The PID and inherited marker must match the launch that this daemon recorded. */
-export function readOrdinarySleepProcess(pid: number, cwd: string, generation: string | undefined) {
+export function readOrdinarySleepProcess(
+    pid: number,
+    cwd: string,
+    generation: string | undefined,
+    win32Bindings?: Win32LaunchBindingsStore,
+) {
     if (!generation || !sleepGenerationPattern.test(generation)) return;
+    if (isWin32HostOrTest()) {
+        if (!win32Bindings) return;
+        const identity = readHostProcess(pid, cwd);
+        if (!identity || identity.uid !== currentProcessOwnerUid() || identity.processGroup !== pid || !sameHostPath(identity.cwd, cwd)) return;
+        const binding = win32Bindings.read(pid, identity.startTicks);
+        if (!binding || binding.sleepGeneration !== generation
+            || binding.bootID !== identity.bootID || binding.cgroup !== identity.cgroup
+            || !sameHostPath(binding.cwd, cwd)
+            || !isDeepStrictEqual(readHostProcess(pid, cwd), identity)) return;
+        return identity;
+    }
     try {
         const identity = readLinuxProcess(pid);
         if (!identity || identity.uid !== process.getuid?.() || identity.processGroup !== pid || identity.cwd !== cwd) return;
@@ -94,7 +134,7 @@ export function matchesSleepOwner(
 ): boolean {
     return sessionSleepOwner(candidate, machineId, pid, workspaceID) && candidate.flavor === expected.flavor
         && (expected.flavor !== 'agy' || savedAgyEngine(candidate) === savedAgyEngine(expected))
-        && nativeSleepSessionId(candidate) === threadId && resolve(candidate.path) === resolve(expected.path)
+        && nativeSleepSessionId(candidate) === threadId && sameHostPath(resolve(candidate.path), resolve(expected.path))
         && candidate.happyTaskRestriction === expected.happyTaskRestriction
         && candidate.happyTask?.taskId === expected.happyTask?.taskId
         && candidate.happyTask?.origin.path === expected.happyTask?.origin.path

@@ -20,6 +20,8 @@ import { encodeBase64, decodeBase64, encrypt, decrypt } from './encryption';
 import { backoff } from '@/utils/time';
 import { RpcHandlerManager } from './rpc/RpcHandlerManager';
 import { detectCLIAvailability, CLIAvailability, type DispatchExecutables } from '@/utils/detectCLI';
+import { clearExecutorAuthCache, extractBinaryPathFromStatKey, isExecutorOfficiallyAuthenticated } from '@/utils/executorAuthProbe';
+import { readDynamicProviderCatalogOverrides, resolveProviderRuntimeEnvPath } from '@/daemon/providerRuntimeEnv';
 import { detectResumeSupport, type ResumeSupport } from '@/resume/localHappyAgentAuth';
 import { discoverClaudeModels } from '@/claude/utils/discoverModels';
 import { discoverCodexModels } from '@/codex/discoverModels';
@@ -796,6 +798,23 @@ export class ApiMachineClient {
         };
     }
 
+    /** Invalidate cached executor auth and model catalog probes after a provider update. */
+    invalidateCatalogProbes() {
+        clearExecutorAuthCache();
+        this.dispatchProbes.clear();
+        this.lastKnownCLIAvailability = null;
+        if (this.socket?.connected && !this.shutdownRequested) {
+            this.sendKeepAlive();
+        }
+    }
+
+    private isRealBinaryAuthenticated(agent: 'claude' | 'codex', binaryStatKey: string | undefined): boolean {
+        const binPath = extractBinaryPathFromStatKey(binaryStatKey);
+        if (!binPath) return true; // Keep mocked / unit-test paths without real binaries unchanged.
+        const runtimeEnvPath = resolveProviderRuntimeEnvPath(configuration.happyHomeDir);
+        return isExecutorOfficiallyAuthenticated(agent, binPath, runtimeEnvPath);
+    }
+
     private sendKeepAlive() {
         const payload = {
             machineId: this.machine.id,
@@ -808,7 +827,12 @@ export class ApiMachineClient {
 
         // Re-detect CLI availability and push metadata update if changed
         const binaries: DispatchExecutables = {};
-        const newAvailability = detectCLIAvailability(binaries);
+        const rawAvailability = detectCLIAvailability(binaries);
+        const newAvailability: CLIAvailability = {
+            ...rawAvailability,
+            claude: rawAvailability.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
+            codex: rawAvailability.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
+        };
         void this.refreshCatalogs(newAvailability, binaries);
         const prev = this.lastKnownCLIAvailability;
         const newResumeSupport = detectResumeSupport();
@@ -865,7 +889,12 @@ export class ApiMachineClient {
     async getAutomationMetadata(): Promise<AutomationMetadata | null> {
         if (this.shutdownRequested || !this.machine.metadata) return null;
         const binaries: DispatchExecutables = {};
-        const available = detectCLIAvailability(binaries, 'dispatch');
+        const rawAvailable = detectCLIAvailability(binaries, 'dispatch');
+        const available: CLIAvailability = {
+            ...rawAvailable,
+            claude: rawAvailable.claude && this.isRealBinaryAuthenticated('claude', binaries.claude),
+            codex: rawAvailable.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
+        };
         const refresh = this.refreshCatalogs(available, binaries);
         // A slow ACP startup must not block other executors or time out Control.
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -924,15 +953,48 @@ export class ApiMachineClient {
             });
             await probe.pending;
         };
+        const providerOverrides = readDynamicProviderCatalogOverrides(resolveProviderRuntimeEnvPath(configuration.happyHomeDir));
         await Promise.all([
             refresh('claude', async () => {
                 const catalog = await discoverClaudeModels();
-                return catalog ? { claudeModels: { ...catalog, detectedAt: Date.now() } } : undefined;
+                const bound = providerOverrides?.claude;
+                if (!catalog && !bound) return undefined;
+                const baseOptions = catalog?.options ?? [];
+                const mergedOptions = [...baseOptions];
+                for (const modelCode of bound?.models ?? []) {
+                    if (modelCode && modelCode !== 'default' && !mergedOptions.some(o => o.code === modelCode)) {
+                        mergedOptions.unshift({ code: modelCode, value: modelCode, description: 'Configured provider model' });
+                    }
+                }
+                const currentCode = bound?.defaultModel ?? catalog?.currentCode ?? null;
+                return { claudeModels: { options: mergedOptions, currentCode, detectedAt: Date.now() } };
             }),
             refresh('codex', async () => {
-                const catalog = await discoverCodexModels();
-                return catalog.options.length ? { codexModels: { ...catalog,
-                    ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}), detectedAt: Date.now() } } : undefined;
+                const bound = providerOverrides?.codex;
+                const catalog = await discoverCodexModels().catch(err => {
+                    if (bound?.models?.length) return { options: [], currentCode: null };
+                    throw err;
+                });
+                const mergedOptions = [...catalog.options];
+                for (const modelCode of [...(bound?.models ?? [])].reverse()) {
+                    if (modelCode && !mergedOptions.some(o => o.code === modelCode)) {
+                        mergedOptions.unshift({
+                            code: modelCode,
+                            value: modelCode,
+                            description: 'Configured provider model',
+                            thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                            defaultThinkingLevel: 'low',
+                        });
+                    }
+                }
+                if (!mergedOptions.length) return undefined;
+                const currentCode = bound?.defaultModel ?? catalog.currentCode;
+                return { codexModels: {
+                    options: mergedOptions,
+                    currentCode,
+                    ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}),
+                    detectedAt: Date.now(),
+                } };
             }),
             refresh('agy', async () => {
                 const models = await discoverAgyModels({ fallback: 'none' });

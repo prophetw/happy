@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { collectWin32Descendants, isWin32HostOrTest, normalizeHostPath, queryWin32ProcessSnapshotAsync } from './win32Process';
 
 export type Activity = { confirmed: boolean; blockers: string[]; fingerprint: string };
 export type ProcessScope = { pids: number[]; groups: number[]; sessions: string[] };
@@ -9,8 +10,55 @@ const inside = (path: string, root: string) => path === root || path.startsWith(
 const decodeMountPath = (path: string) => path.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
 const vanished = (error: unknown) => ['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '');
 
-/** Shared by local CLI inspection and the socket-activated Linux probe. */
+/** Shared by local CLI inspection and the socket-activated Linux probe (plus native Windows Win32_Process scan). */
 export async function scanWorkspaceProcesses(cwd: string, scope: ProcessScope, extra: string[] = []): Promise<Activity> {
+    if (isWin32HostOrTest()) {
+        const snapshot = await queryWin32ProcessSnapshotAsync({
+            targetPids: [...scope.pids, ...scope.groups],
+            includeAllProcesses: true,
+        });
+        if (!snapshot) {
+            return { confirmed: false, blockers: ['process_visibility_unconfirmed'], fingerprint: '' };
+        }
+        const blockers = new Set<string>();
+        const identities: string[] = [];
+        const pids = new Set(scope.pids);
+        const groups = new Set(scope.groups);
+        const sessions = new Set(scope.sessions.filter(Boolean));
+        const normalizedPaths = [cwd, ...extra].filter(Boolean).map(p => normalizeHostPath(p, 'win32'));
+        const slashPaths = [cwd, ...extra].filter(Boolean).map(p => p.replace(/\\/g, '/').toLowerCase());
+        const targetTreePids = new Set<number>([...pids, ...groups]);
+        for (const rootPid of [...targetTreePids]) {
+            if (!snapshot.processes.has(rootPid)) continue;
+            for (const desc of collectWin32Descendants(snapshot, rootPid)) {
+                targetTreePids.add(desc.pid);
+            }
+        }
+        for (const proc of snapshot.processes.values()) {
+            if (targetTreePids.has(proc.pid) || targetTreePids.has(proc.parentPid)) {
+                blockers.add('live_session_or_process');
+            }
+            const cmdLower = proc.commandLine.toLowerCase();
+            const exeLower = proc.executablePath ? normalizeHostPath(proc.executablePath, 'win32') : '';
+            if (normalizedPaths.some(p => exeLower === p || exeLower.startsWith(p + '\\'))
+                || normalizedPaths.some(p => cmdLower.includes(p))
+                || slashPaths.some(p => cmdLower.includes(p))) {
+                blockers.add('process_entrypoint_reference');
+            }
+            for (const sess of sessions) {
+                if (cmdLower.includes(sess.toLowerCase())) {
+                    blockers.add('live_session_or_process');
+                    break;
+                }
+            }
+            identities.push(`${proc.pid}:${proc.creationTicks}:${exeLower}`);
+        }
+        return {
+            confirmed: true,
+            blockers: [...blockers].sort(),
+            fingerprint: createHash('sha256').update(JSON.stringify(identities.sort())).digest('hex'),
+        };
+    }
     const names = readdirSync('/proc').filter(name => /^\d+$/.test(name));
     if (names.length > 32768) throw new Error('process scan limit');
     const blockers = new Set<string>(), mounts = new Set<string>(), identities: string[] = [];

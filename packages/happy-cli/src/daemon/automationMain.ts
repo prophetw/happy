@@ -84,3 +84,4 @@ export async function registerSingleHostWorker(input: {
 // Use the same execution endpoint as the managed daemon in isolated release acceptance.
 export { createAutomationControl } from './automationControl';
 export { acquireAutomationDaemonLock } from './automationBootstrap';
+export { discoverCodexModels } from '../codex/discoverModels';

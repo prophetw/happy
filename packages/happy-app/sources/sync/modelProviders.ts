@@ -59,6 +59,10 @@ export interface ExecutorProbeInfo {
     path?: string | null;
     version?: string | null;
     authenticated: boolean;
+    canListModels?: boolean;
+    modelsCount?: number;
+    models?: string[];
+    modelCatalogStatus?: 'available' | 'empty' | 'unavailable' | 'skipped_unauthenticated';
     executable?: boolean;
     unavailableReason?: string | null;
     authMode?: 'api_key' | 'official_login' | 'none';
@@ -184,6 +188,10 @@ function formatMachineRpcError(err: unknown): Error {
 const executorSchema = z.object({
     installed: z.boolean(),
     authenticated: z.boolean(),
+    canListModels: z.boolean().optional(),
+    modelsCount: z.number().int().nonnegative().optional(),
+    models: z.array(z.string()).optional(),
+    modelCatalogStatus: z.enum(['available', 'empty', 'unavailable', 'skipped_unauthenticated']).optional(),
     executable: z.boolean().optional(),
     unavailableReason: z.string().nullish(),
     version: z.string().nullish(),

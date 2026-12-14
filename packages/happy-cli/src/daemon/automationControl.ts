@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
-import { createWorkspaceFailure, isAbsoluteSystemPath, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
+import { createWorkspaceFailure, isAbsoluteSystemPath, isWin32ProcessTreeExitedSync, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
 import type { AutomationCreateBinding, AutomationCreateCode, AutomationCreateLaunch } from './automationCreate';
 import type { StopBinding } from './automationHandoff';
@@ -61,7 +61,10 @@ export function observeOwnedProcess(
     if (!processInfo?.owned || !Number.isSafeInteger(processInfo.pid) || processInfo.pid <= 0) return 'unknown';
     try { probe(processInfo.pid, 0); return processInfo.stopping ? 'stopping' : 'running'; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown'; }
-    if (platform === 'win32') return processInfo.win32TreeStopped === true ? 'stopped' : 'unknown';
+    if (platform === 'win32') {
+        if (processInfo.win32TreeStopped === true) return 'stopped';
+        return isWin32ProcessTreeExitedSync([processInfo.pid]) ? 'stopped' : 'unknown';
+    }
     try { probe(-processInfo.pid, 0); return 'stopping'; }
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'stopped' : 'unknown'; }
 }

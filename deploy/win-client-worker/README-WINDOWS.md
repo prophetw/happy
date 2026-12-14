@@ -2,33 +2,37 @@
 
 本安装包为独立 Windows 桌面客户端与执行机（Worker）分发包，仅提供 Happy Web 本地入口、Happy CLI 与自动化 Worker，不部署服务器组件或 TestLoop 全家桶，也不内置任何账号密钥或模型 API Key。
 
-## 1. 运行环境选择（默认 Windows 原生，可选 WSL2）
+## 1. 运行环境与分包结构（默认原生 Windows 精简包 + 可选 WSL2 组件）
 
 安装时支持两种运行环境，**默认并预选 Windows 原生模式**：
 
-| 运行模式 | 默认状态 | 系统前置依赖 | 私有状态保护 | 适用场景 |
-| --- | --- | --- | --- | --- |
-| **Windows 原生 (`windows`)** | **默认（交互预选 / 静默默认）** | **无需 WSL2，无需预装 Node.js，无需管理员权限** | `<InstallDir>\state`（NTFS ACL 仅当前用户 SID 可访问） | 绝大多数 Windows 用户开箱即用 |
-| **WSL2 Linux (`wsl2`)** | 可选 | 需已安装 WSL2 及 Linux 发行版（如 Ubuntu-24.04），无需管理员权限 | WSL2 ext4 `~/.local/share/happy-win-client/<instance>/state`（`0700`/`0600`） | 需要复用 WSL2 Linux 工具链与已有 Linux CLI 环境的用户 |
+| 分发产物 | 用途 | 系统前置依赖 | 私有状态保护 |
+| --- | --- | --- | --- |
+| **默认主包** `happy-client-worker-<ver>-win-x64.zip` | **Windows 原生模式完整离线包**（内置便携 Windows Node.js `v22.22.0` + 便携 Windows Codex `0.173.0-win32-x64` + 零符号链接 Windows Worker + Happy Web） | **无需 WSL2，无需预装 Node.js，无需管理员权限** | `<InstallDir>\state`（NTFS ACL 仅当前用户 SID 可访问） |
+| **可选 WSL2 组件** `happy-worker-wsl2-runtime-<ver>-linux-x64.tar.gz` | 仅当安装时显式选择 `wsl2` 模式所需（与主包版本及 `defaults.json` 内置 SHA-256 严格绑定） | 需已安装 WSL2 及 Linux 发行版（如 Ubuntu-24.04），无需管理员权限 | WSL2 ext4 `~/.local/share/happy-win-client/<instance>/state`（`0700`/`0600`） |
 
-> 安全约束：安装脚本**不会**自动开启或安装 WSL2，**不会**索取管理员权限修改系统，也不会在显式选择 `wsl2` 且缺失环境时静默回退（交互模式会明确询问是否改选原生 Windows；静默模式返回退出码 `2` 并给出指引）。
+> 安全约束：
+> - 安装脚本**不会**自动开启或安装 WSL2，**不会**索取管理员权限，**不会**默认联网下载，也不会在 WSL2 缺失或可选组件缺失/损坏时静默回退到原生 Windows（交互模式仅在用户明确确认后切换；静默模式返回退出码 `2` 或 `4`）。
+> - 无论使用本地离线 WSL2 组件还是通过 `-WslRuntimeUrl` 按需下载，均在解包前对 `defaults.json` 固定的 64 位 SHA-256 摘要与字节大小做强制校验；校验失败或下载异常时立即删除临时文件并拒绝安装。
 
 ## 2. 安装与命令行参数
 
-1. 解压 ZIP 到任意普通用户目录（支持无管理员权限与未开启开发者模式，原生目录不含符号链接）。
-2. 双击 `Install-Happy-Windows.cmd`：
-   - 交互提示中直接回车（或输入 `1`）安装 **Windows 原生模式**；输入 `2` 安装 **WSL2 Linux 模式**。
-3. 静默 / 参数化安装示例（PowerShell）：
+1. 解压默认主包 ZIP 到任意普通用户目录（支持无管理员权限与未开启开发者模式，不含符号链接）。
+2. 如需**离线安装 WSL2 模式**，将同版本可选组件 `happy-worker-wsl2-runtime-<ver>-linux-x64.tar.gz` 放在解压后的 `happy-win` 目录同级（或通过 `-WslRuntimeArchive <路径>` 指定）。
+3. 双击 `Install-Happy-Windows.cmd`，或使用 PowerShell 参数化安装：
 
 ```powershell
-# 静默安装（默认 Windows 原生模式，默认 Relay 为 https://szsp.suitbim.com.cn:7100/home-relay/）
+# 1) 静默安装（默认 Windows 原生模式，完全离线，默认 Relay 为 https://szsp.suitbim.com.cn:7100/home-relay/）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -NonInteractive -NoOpenBrowser
 
-# 显式指定 Windows 原生模式与自定义实例/端口/项目目录
+# 2) 显式指定 Windows 原生模式与自定义实例/端口/项目目录
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -RuntimeMode windows -InstanceName mywin -Port 18765 -ProjectDir D:\my-project
 
-# 显式选择 WSL2 模式（仅此时检查 WSL2 与 Linux 发行版）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -RuntimeMode wsl2 -WslDistro Ubuntu-24.04 -ProjectDir D:\my-project
+# 3) 显式选择 WSL2 模式（使用本地离线可选组件，强制 SHA-256 校验）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -RuntimeMode wsl2 -WslDistro Ubuntu-24.04 -WslRuntimeArchive C:\Downloads\happy-worker-wsl2-runtime-<ver>-linux-x64.tar.gz -ProjectDir D:\my-project
+
+# 4) 显式选择 WSL2 模式并从受信 HTTPS 源按需下载（下载后按固定 SHA-256 校验）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -RuntimeMode wsl2 -WslDistro Ubuntu-24.04 -WslRuntimeUrl https://<trusted-host>/happy-worker-wsl2-runtime-<ver>-linux-x64.tar.gz -ProjectDir D:\my-project
 ```
 
 默认内置 Relay：`https://szsp.suitbim.com.cn:7100/home-relay/`（安装时可用 `-RelayUrl` 覆盖，或在本地控制台 `/client-setup` 随时修改）。
@@ -39,34 +43,34 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -R
 
 - `Open-Happy-Web.cmd`：启动并打开本地 Happy Web (`http://127.0.0.1:<port>/`)
 - `Start-Happy.cmd`：启动本地 Web 启动器（加 `-StartWorker` 同时拉起 Worker）
-- `Stop-Happy.cmd`：优雅停止本地启动器与 Worker（原生模式先发 Daemon `/stop`，超时再用 `taskkill /T /F` 清理进程树）
+- `Stop-Happy.cmd`：优雅停止本地启动器与 Worker（原生模式先发 Daemon `/stop`，不误杀独立子会话，支持跨重启安全接管）
 - `Restart-Happy.cmd`：平滑重启启动器与运行中的 Worker
 - `Status-Happy.cmd`：查看当前 `RuntimeMode`、启动器与 Worker 状态
 - `happy.cmd`：内置便携 Happy CLI 入口（原生模式直接使用内置 `runtime-win\node.exe`，无需系统 Node.js）
 - `Uninstall-Happy.cmd`：停止并卸载当前实例（默认保留私有状态目录；加 `-RemoveState` 或 `-RemoveWslState` 一并清除状态）
 
-## 4. 配对、审批与安全模型
+## 4. Windows 原生空闲休眠、唤醒与跨重启安全接管
+
+Windows 原生模式现已支持原生进程身份校验、空闲休眠、单次唤醒与跨 Worker/Daemon 重启安全接管：
+
+- **进程归属与防 PID 重用**：基于 Windows `Win32_Process`（`ProcessId`、`ParentProcessId`、`CreationDate`、`ExecutablePath`、`GetOwnerSid`）与 `Win32_OperatingSystem.LastBootUpTime` 派生 `bootID`，结合当前用户 NTFS ACL 私有状态目录中的 `(pid, startTicks)` 启动绑定，严格防范 PID 重用、跨用户冒充、工作区变更与权限收窄，并区分**服务重启**（同 `bootID` 可验证并安全接管）与**整机重启**（`bootID` 变化则拒绝复用旧 PID）。
+- **真正空闲检测与默认策略**：保留默认 **30 分钟** 空闲休眠策略（可通过 `HAPPY_CODEX_IDLE_SLEEP_MS` / `HAPPY_TASK_IDLE_SLEEP_MS` 调整），检查进程树确认无活跃子命令、无待审批请求与未确认输出后才交接休眠检查点（持久化至 `sessions.json` 并与 Relay 校验），绝不以强杀活跃任务代替休眠。
+- **单次唤醒与跨重启接管**：休眠期间或任务在途重启 Worker/Daemon 后，新守护进程自动恢复休眠检查点或安全接管既有任务进程；人工回复或 Dot 新消息按原授权、原工作区与原执行器单次唤醒，重复唤醒幂等、越权唤醒拒绝。
+
+## 5. 执行器自动发现与已有登录态安全复用
+
+Worker 仅在**当前所选运行环境**内自动探测本地执行器（`codex`、`claude`、`agy`、`codebuddy`），**绝不直接读取、拷贝、输出或上传用户密钥/令牌，不跨环境搬运凭据，不修改用户已有登录配置，也不触发付费调用**：
+
+- **4 级能力区分**：在本地状态接口与 Happy Web / 移动端 `设置 → 大模型供应商` 中明确区分：
+  1. `CLI 存在 (installed)`（含路径、版本、内置标记）
+  2. `认证/配置状态 (authenticated)`（优先识别绑定的 BYOK API Key / 环境变量；否则仅通过官方只读状态命令 `claude auth status`、`codex login status`、`agy models` 验证，不再因空目录存在误报已认证）
+  3. `模型列表可读 (canListModels / modelsCount)`
+  4. `实际可执行 (executable)` 及明确的 `unavailableReason`
+- **双端下拉一致**：同一台配对机器上，电脑 Web 与移动端共享同一套机器元数据与目录刷新逻辑；未登录的 CLI 不会在活跃派活/新建会话下拉中误显示为就绪，配置或登录后实时刷新。
+
+## 6. 配对、审批与安全边界
 
 1. 打开 `http://127.0.0.1:<port>/` 登录 Happy 账号；
 2. 打开 `http://127.0.0.1:<port>/client-setup` 点击 **「一键配对本机 Worker」** 并在 Happy Web 批准设备绑定；
 3. 点击 **「申请登记到远端 Control」**，随后前往 `/settings/automation` 核对 Worker Ed25519 指纹并批准；
 4. 点击 **「启动 Worker」**，即可开始接收经授权项目目录的任务执行。
-
-安全边界：
-- 仅授权你显式指定的本地盘符目录（拒绝 UNC `\\` 路径、盘符根目录与符号链接逃逸）；
-- 私有身份密钥、配对凭证与自带 API Key 仅存储在当前运行环境的私有状态目录内（Windows 模式由 NTFS `icacls` 限定仅当前用户 SID；WSL2 模式存放在 ext4 `0700/0600` 目录）；
-- 防重复启动锁保证同一实例不会并发启动多个 Worker 或在 Windows/WSL2 两套模式间同时占用。
-
-## 5. 执行器自动发现与已有登录态复用
-
-安装并启动后，Worker 仅在**当前所选运行环境**内自动探测本地执行器（`codex`、`claude`、`agy`、`codebuddy`），**不会跨 Windows/WSL 搬运凭据，也不读取或打印用户明文密钥/令牌**：
-
-- **内置 Codex**：Windows 原生模式自带便携 `runtime-win\codex\bin\codex.exe`（`0.173.0-win32-x64`），WSL2 模式自带 `0.173.0-linux-x64`。
-- **已有 CLI 与认证复用**：自动识别当前环境 PATH 及常见用户安装目录（如 `%APPDATA%\npm`、`%USERPROFILE%\.local\bin`、`%LOCALAPPDATA%\Programs\antigravity-cli`）中的 `codex` / `claude` / `agy` / `codebuddy`，通过配置文件/登录态存在性区分 **已发现 / 已认证 / 实际可执行 / 不可用原因**。
-- **自带 API Key（BYOK）**：可在 Happy Web `设置 → 大模型供应商` 或 `/client-setup` 中配置 DeepSeek、OpenAI、Anthropic 或兼容网关 Key（仅写入本机私有目录，不回传明文到 Relay）。
-
-## 6. Windows 原生模式已知能力边界
-
-- **Linux `/proc` 会话休眠接管 (`sessionSleep`)**：Windows 原生模式不支持，已在状态探测中明确标注为不支持（不影响正常任务执行、取消与结果回传）。
-- **跨重启子会话热接管 (`crossRestartHandoff`)**：Windows 原生模式不支持，重启时采用优雅停止与重新启动。
-- 若明确需要上述 Linux 特性或依赖 Linux 容器/工具链，可在安装时显式选择 `-RuntimeMode wsl2`。

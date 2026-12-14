@@ -442,26 +442,132 @@ function findBinaryOnPath(name, skipPrefixes = []) {
   }
 }
 
-function probeVersion(binPath, args = ['--version']) {
+function runCliReadOnly(binPath, args = [], { timeoutMs = 5000, env = process.env } = {}) {
   try {
-    const useWinCmd = IS_WIN && /\.(cmd|bat)$/i.test(binPath);
-    const cmd = useWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath;
-    const finalArgs = useWinCmd ? ['/d', '/s', '/c', binPath, ...args] : args;
-    return execFileSync(cmd, finalArgs, {
+    let cmd = binPath;
+    let finalArgs = args;
+    if (/\.(cjs|mjs|js)$/i.test(binPath)) {
+      cmd = process.execPath;
+      finalArgs = [binPath, ...args];
+    } else if (IS_WIN && /\.(cmd|bat)$/i.test(binPath)) {
+      cmd = process.env.ComSpec || 'cmd.exe';
+      finalArgs = ['/d', '/s', '/c', binPath, ...args];
+    }
+    const stdout = execFileSync(cmd, finalArgs, {
       encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-    }).trim().split(/\r?\n/)[0] || '';
-  } catch {
-    return '';
+      env,
+    });
+    return { ok: true, exitCode: 0, stdout: String(stdout || ''), stderr: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: typeof err?.status === 'number' ? err.status : 1,
+      stdout: typeof err?.stdout === 'string' ? err.stdout : (Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf8') : ''),
+      stderr: typeof err?.stderr === 'string' ? err.stderr : (Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf8') : ''),
+    };
   }
+}
+
+function probeVersion(binPath, args = ['--version']) {
+  const res = runCliReadOnly(binPath, args, { timeoutMs: 5000 });
+  if (!res.ok) return '';
+  return res.stdout.trim().split(/\r?\n/)[0] || '';
+}
+
+function cleanUserCliEnv(unsetKeys = []) {
+  const next = { ...process.env };
+  for (const key of unsetKeys) delete next[key];
+  return next;
+}
+
+function probeClaudeOfficialAuth(claudeBin) {
+  const env = cleanUserCliEnv(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL']);
+  const res = runCliReadOnly(claudeBin, ['auth', 'status'], { timeoutMs: 6000, env });
+  const raw = (res.stdout || res.stderr || '').trim();
+  const jsonStart = raw.indexOf('{');
+  const jsonEnd = raw.lastIndexOf('}');
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart, jsonEnd + 1));
+      if (parsed && typeof parsed.loggedIn === 'boolean') {
+        const method = typeof parsed.authMethod === 'string' && parsed.authMethod ? parsed.authMethod : 'unknown';
+        return {
+          verified: true,
+          loggedIn: parsed.loggedIn,
+          authMode: parsed.loggedIn ? (/api.?key/i.test(method) ? 'api_key' : 'official_login') : 'none',
+          authSource: parsed.loggedIn ? `official-cli-status:${method}` : 'official-cli-status:logged_out',
+        };
+      }
+    } catch {}
+  }
+  return {
+    verified: false,
+    loggedIn: false,
+    authMode: 'none',
+    authSource: 'official-cli-status:unverified',
+  };
+}
+
+function probeCodexOfficialAuth(codexBin) {
+  const env = cleanUserCliEnv(['CODEX_HOME', 'OPENAI_API_KEY']);
+  const res = runCliReadOnly(codexBin, ['login', 'status'], { timeoutMs: 6000, env });
+  const combined = `${res.stdout}\n${res.stderr}`.trim();
+  if (res.ok && /logged in/i.test(combined) && !/not logged in/i.test(combined)) {
+    const isApiKey = /api.?key/i.test(combined);
+    return {
+      verified: true,
+      loggedIn: true,
+      authMode: isApiKey ? 'api_key' : 'official_login',
+      authSource: isApiKey ? 'official-cli-status:api_key' : 'official-cli-status:subscription',
+    };
+  }
+  if (/not logged in/i.test(combined)) {
+    return {
+      verified: true,
+      loggedIn: false,
+      authMode: 'none',
+      authSource: 'official-cli-status:logged_out',
+    };
+  }
+  return {
+    verified: false,
+    loggedIn: false,
+    authMode: 'none',
+    authSource: 'official-cli-status:unverified',
+  };
+}
+
+function parseAgyModelsText(output) {
+  if (!output || typeof output !== 'string') return [];
+  const cleaned = output.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '');
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^error:/i.test(line)) return [];
+    if (/^(Fetching|Available|Usage:|Flags:|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])/.test(line)) continue;
+    let display = line;
+    if (line.includes('\t')) {
+      const parts = line.split('\t').map(s => s.trim()).filter(Boolean);
+      display = parts.length >= 2 ? parts[1] : parts[0];
+    } else {
+      const m = line.match(/^(\S+)\s{2,}(.+)$/);
+      if (m) display = m[2].trim();
+    }
+    if (display && !seen.has(display)) {
+      seen.add(display);
+      models.push(display);
+    }
+  }
+  return models;
 }
 
 async function probeExecutors(stateDir, cfg = {}) {
   injectBundledPath(cfg);
-  const home = os.homedir() || (IS_WIN ? (process.env.USERPROFILE || '') : (process.env.HOME || ''));
-  const envPrefix = IS_WIN ? 'win' : 'wsl';
   const winRuntimeDir = IS_WIN ? getWindowsRuntimeBase(cfg) : '';
   const providersState = await loadProvidersState(stateDir, cfg);
   const modelEnv = await readPrivateJson(join(stateDir, 'model.env.json'));
@@ -500,54 +606,166 @@ async function probeExecutors(stateDir, cfg = {}) {
     ? providersState.profiles.find((p) => p.id === providersState.bindings.claude) || null
     : null;
 
-  // Existence-only credential presence checks (NEVER read, copy, or output user tokens/keys).
-  const hasWorkerCodexAuth = existsSync(join(stateDir, 'codex', 'auth.json'));
-  const hasUserCodexAuth = Boolean(home && existsSync(join(home, '.codex', 'auth.json')));
-  const codexAuthSource = boundCodex?.hasApiKey
-    ? `provider:${boundCodex.id}`
-    : modelEnv?.OPENAI_API_KEY
-      ? 'worker-private-key'
-      : hasWorkerCodexAuth
-        ? 'worker-codex-auth'
-        : process.env.OPENAI_API_KEY
-          ? 'env'
-          : hasUserCodexAuth
-            ? `${envPrefix}-codex-home`
-            : 'missing';
-  const codexAuth = codexAuthSource !== 'missing';
+  // Official read-only CLI status & provider checks (NEVER read, copy, or output user tokens/keys).
+  let codexAuth = false;
+  let codexAuthMode = 'none';
+  let codexAuthSource = 'missing';
+  let codexCanListModels = false;
+  let codexModels = [];
+  let codexCatalogStatus = 'unavailable';
 
-  const hasUserClaudeAuth = Boolean(
-    home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))),
-  );
-  const claudeAuthSource = boundClaude?.hasApiKey
-    ? `provider:${boundClaude.id}`
-    : (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
-      ? 'env'
-      : hasUserClaudeAuth
-        ? `${envPrefix}-claude-home`
-        : 'missing';
-  const claudeAuth = claudeAuthSource !== 'missing';
+  if (boundCodex?.hasApiKey) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = `provider:${boundCodex.id}`;
+    codexModels = Array.isArray(boundCodex.models) && boundCodex.models.length
+      ? boundCodex.models.slice(0, 20)
+      : (boundCodex.defaultModel ? [boundCodex.defaultModel] : []);
+    codexCanListModels = codexModels.length > 0;
+    codexCatalogStatus = codexCanListModels ? 'available' : 'empty';
+  } else if (modelEnv?.OPENAI_API_KEY) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = 'worker-private-key';
+    codexModels = [modelEnv.model || cfg.model || 'gpt-6.1-sol'];
+    codexCanListModels = true;
+    codexCatalogStatus = 'available';
+  } else if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim()) {
+    codexAuth = true;
+    codexAuthMode = 'api_key';
+    codexAuthSource = 'env';
+  } else if (codexBin) {
+    const official = probeCodexOfficialAuth(codexBin);
+    codexAuth = official.loggedIn;
+    codexAuthMode = official.authMode;
+    codexAuthSource = official.authSource;
+  }
 
-  const hasUserAgyAuth = Boolean(
-    home && (
-      existsSync(join(home, '.gemini', 'antigravity-cli')) ||
-      existsSync(join(home, '.gemini', 'oauth_creds.json')) ||
-      existsSync(join(home, '.gemini'))
-    ),
-  );
-  const agyAuthSource = hasUserAgyAuth ? `${envPrefix}-agy-home` : 'missing';
-  const agyAuth = Boolean(agyBin && hasUserAgyAuth);
+  if (codexBin && codexAuth && !boundCodex?.hasApiKey && !modelEnv?.OPENAI_API_KEY) {
+    try {
+      const { discoverCodexModels } = await importLocalModule(
+        join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
+      );
+      const catalog = await Promise.race([
+        discoverCodexModels(),
+        delay(6000).then(() => null),
+      ]);
+      if (catalog && Array.isArray(catalog.options) && catalog.options.length > 0) {
+        codexModels = catalog.options.map(m => m.code).slice(0, 20);
+        codexCanListModels = true;
+        codexCatalogStatus = 'available';
+      } else {
+        codexCanListModels = false;
+        codexCatalogStatus = 'unavailable';
+      }
+    } catch {
+      codexCanListModels = false;
+      codexCatalogStatus = 'unavailable';
+    }
+  } else if (codexBin && !codexAuth) {
+    codexCatalogStatus = 'skipped_unauthenticated';
+  }
 
-  const hasUserCodeBuddyAuth = Boolean(
-    home && (existsSync(join(home, '.codebuddy')) || existsSync(join(home, '.config', 'codebuddy'))),
-  );
-  const codebuddyAuthSource = hasUserCodeBuddyAuth ? `${envPrefix}-codebuddy-home` : 'missing';
-  const codebuddyAuth = Boolean(codebuddyBin && hasUserCodeBuddyAuth);
+  let claudeAuth = false;
+  let claudeAuthMode = 'none';
+  let claudeAuthSource = 'missing';
+  let claudeCanListModels = false;
+  let claudeModels = [];
+  let claudeCatalogStatus = 'unavailable';
+
+  if (boundClaude?.hasApiKey) {
+    claudeAuth = true;
+    claudeAuthMode = 'api_key';
+    claudeAuthSource = `provider:${boundClaude.id}`;
+    claudeModels = Array.isArray(boundClaude.models) && boundClaude.models.length
+      ? boundClaude.models.slice(0, 20)
+      : (boundClaude.defaultModel ? [boundClaude.defaultModel] : ['default']);
+    claudeCanListModels = true;
+    claudeCatalogStatus = 'available';
+  } else if ((process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
+    || (process.env.ANTHROPIC_AUTH_TOKEN && process.env.ANTHROPIC_AUTH_TOKEN.trim())) {
+    claudeAuth = true;
+    claudeAuthMode = 'api_key';
+    claudeAuthSource = 'env';
+    claudeCanListModels = true;
+    claudeModels = [process.env.ANTHROPIC_MODEL || 'default'];
+    claudeCatalogStatus = 'available';
+  } else if (claudeBin) {
+    const official = probeClaudeOfficialAuth(claudeBin);
+    claudeAuth = official.loggedIn;
+    claudeAuthMode = official.authMode;
+    claudeAuthSource = official.authSource;
+  }
+
+  if (claudeBin && claudeAuth && !boundClaude?.hasApiKey && claudeAuthSource !== 'env') {
+    try {
+      const sdk = await importLocalModule(
+        join(dirname(cliRequire.resolve('@anthropic-ai/claude-agent-sdk/package.json')), 'sdk.mjs'),
+      ).catch(() => null);
+      if (sdk && typeof sdk.resolveSettings === 'function') {
+        const res = await sdk.resolveSettings({ settingSources: ['user'] }).catch(() => null);
+        const eff = res?.effective || {};
+        const list = [
+          ...(Array.isArray(eff.availableModels) ? eff.availableModels : []),
+          ...(eff.model ? [eff.model] : []),
+        ].filter(Boolean);
+        claudeModels = [...new Set(list)].slice(0, 20);
+        claudeCanListModels = true;
+        claudeCatalogStatus = 'available';
+      } else {
+        claudeCanListModels = true;
+        claudeCatalogStatus = 'available';
+      }
+    } catch {
+      claudeCanListModels = true;
+      claudeCatalogStatus = 'available';
+    }
+  } else if (claudeBin && !claudeAuth) {
+    claudeCatalogStatus = 'skipped_unauthenticated';
+  }
+
+  let agyAuth = false;
+  let agyAuthSource = 'missing';
+  let agyCanListModels = false;
+  let agyModels = [];
+  let agyCatalogStatus = 'unavailable';
+  if (agyBin) {
+    const res = runCliReadOnly(agyBin, ['models'], { timeoutMs: 6000 });
+    const parsedModels = res.ok ? parseAgyModelsText(res.stdout) : [];
+    if (parsedModels.length > 0) {
+      agyAuth = true;
+      agyAuthSource = 'official-cli-models';
+      agyCanListModels = true;
+      agyModels = parsedModels.slice(0, 20);
+      agyCatalogStatus = 'available';
+    } else {
+      agyAuth = false;
+      agyAuthSource = 'official-cli-models:unavailable';
+      agyCanListModels = false;
+      agyCatalogStatus = 'unavailable';
+    }
+  }
+
+  let codebuddyAuth = false;
+  let codebuddyAuthSource = 'missing';
+  let codebuddyCanListModels = false;
+  let codebuddyModels = [];
+  let codebuddyCatalogStatus = 'unavailable';
+  if (codebuddyBin) {
+    const ver = probeVersion(codebuddyBin);
+    codebuddyAuthSource = ver ? 'official-cli-unverified' : 'missing';
+    codebuddyCatalogStatus = 'skipped_unauthenticated';
+  }
 
   const codexVersion = codexBin ? probeVersion(codexBin) : null;
   const claudeVersion = claudeBin && !claudeBundled ? probeVersion(claudeBin) : (claudeBundled ? 'sdk-bundled' : null);
   const agyVersion = agyBin ? probeVersion(agyBin) : null;
   const codebuddyVersion = codebuddyBin ? probeVersion(codebuddyBin) : null;
+
+  const codexExecutable = Boolean(codexBin && codexAuth && codexCanListModels);
+  const claudeExecutable = Boolean(claudeBin && claudeAuth && claudeCanListModels);
+  const agyExecutable = Boolean(agyBin && agyAuth && agyCanListModels);
+  const codebuddyExecutable = Boolean(codebuddyBin && codebuddyAuth && codebuddyCanListModels);
 
   return {
     codex: {
@@ -557,15 +775,21 @@ async function probeExecutors(stateDir, cfg = {}) {
       path: codexBin || null,
       version: codexVersion || null,
       authenticated: codexAuth,
-      executable: Boolean(codexBin && codexAuth),
+      canListModels: codexCanListModels,
+      modelsCount: codexModels.length,
+      models: codexModels,
+      modelCatalogStatus: codexCatalogStatus,
+      executable: codexExecutable,
       unavailableReason: !codexBin
         ? '未发现 Codex CLI 可执行文件'
         : !codexAuth
           ? (IS_WIN
-              ? '已内置 Codex，但未登录（可运行 codex login 或在上方绑定 DeepSeek/OpenAI API Key）'
-              : '已内置 Codex，但 WSL2 内未登录（可在 WSL 运行 codex login 或绑定 API Key）')
-          : null,
-      authMode: boundCodex?.hasApiKey ? 'api_key' : (codexAuth ? 'official_login' : 'none'),
+              ? '已内置/发现 Codex，但官方 codex login status 显示未登录（可运行 codex login 或在上方绑定 DeepSeek/OpenAI API Key）'
+              : '已内置 Codex，但 WSL2 内官方 codex login status 显示未登录（可在 WSL 运行 codex login 或绑定 API Key）')
+          : !codexCanListModels
+            ? '已认证 Codex，但无法读取模型列表（请检查 Codex 配置或网络状态）'
+            : null,
+      authMode: codexAuthMode,
       boundProviderId: boundCodex?.id || null,
       boundProviderName: boundCodex?.name || null,
       boundModel: boundCodex?.defaultModel || null,
@@ -578,15 +802,21 @@ async function probeExecutors(stateDir, cfg = {}) {
       path: claudeBin || null,
       version: claudeVersion || null,
       authenticated: claudeAuth,
-      executable: Boolean(claudeBin && claudeAuth),
+      canListModels: claudeCanListModels,
+      modelsCount: claudeModels.length,
+      models: claudeModels,
+      modelCatalogStatus: claudeCatalogStatus,
+      executable: claudeExecutable,
       unavailableReason: !claudeBin
         ? (IS_WIN
             ? '未在当前 Windows 环境发现 Claude Code CLI（可先安装 claude 或使用内置 Codex）'
             : '未在 WSL2 环境发现 Claude Code CLI（可先安装 claude 或使用内置 Codex）')
         : !claudeAuth
-          ? '已发现 Claude Code CLI，但未检测到本机登录态或绑定的 Anthropic API Key'
-          : null,
-      authMode: boundClaude?.hasApiKey ? 'api_key' : (claudeAuth ? 'official_login' : 'none'),
+          ? '已发现 Claude Code CLI，但官方 claude auth status 显示未登录（可运行 claude auth login 或在上方绑定 Anthropic API Key）'
+          : !claudeCanListModels
+            ? '已认证 Claude Code，但模型配置不可用'
+            : null,
+      authMode: claudeAuthMode,
       boundProviderId: boundClaude?.id || null,
       boundProviderName: boundClaude?.name || null,
       boundModel: boundClaude?.defaultModel || null,
@@ -598,11 +828,15 @@ async function probeExecutors(stateDir, cfg = {}) {
       path: agyBin || null,
       version: agyVersion || null,
       authenticated: agyAuth,
-      executable: Boolean(agyBin && agyAuth),
+      canListModels: agyCanListModels,
+      modelsCount: agyModels.length,
+      models: agyModels,
+      modelCatalogStatus: agyCatalogStatus,
+      executable: agyExecutable,
       unavailableReason: !agyBin
         ? (IS_WIN ? '未在当前 Windows 环境发现 AGY (Antigravity) CLI' : '未在 WSL2 环境发现 AGY CLI')
         : !agyAuth
-          ? '已发现 AGY CLI，但未检测到本机登录配置（~/.gemini）'
+          ? '已发现 AGY CLI，但官方 agy models 未返回可用模型（请先完成 agy 登录认证）'
           : null,
       authMode: agyAuth ? 'official_login' : 'none',
       authSource: agyAuthSource,
@@ -613,11 +847,15 @@ async function probeExecutors(stateDir, cfg = {}) {
       path: codebuddyBin || null,
       version: codebuddyVersion || null,
       authenticated: codebuddyAuth,
-      executable: Boolean(codebuddyBin && codebuddyAuth),
+      canListModels: codebuddyCanListModels,
+      modelsCount: codebuddyModels.length,
+      models: codebuddyModels,
+      modelCatalogStatus: codebuddyCatalogStatus,
+      executable: codebuddyExecutable,
       unavailableReason: !codebuddyBin
         ? (IS_WIN ? '未在当前 Windows 环境发现 CodeBuddy CLI' : '未在 WSL2 环境发现 CodeBuddy CLI')
         : !codebuddyAuth
-          ? '已发现 CodeBuddy CLI，但未检测到本机登录配置'
+          ? '已发现 CodeBuddy CLI，但尚未通过官方状态确认登录态'
           : null,
       authMode: codebuddyAuth ? 'official_login' : 'none',
       authSource: codebuddyAuthSource,
@@ -735,12 +973,16 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
     capabilities: {
       wslRequired: !IS_WIN,
       nativeWindows: IS_WIN,
-      sessionSleep: IS_WIN
-        ? { supported: false, reason: 'Windows 原生模式暂不支持 Linux /proc 休眠接管（不影响常规执行）' }
-        : { supported: true, reason: null },
-      crossRestartHandoff: IS_WIN
-        ? { supported: false, reason: 'Windows 原生模式暂不支持跨重启接管既有子会话（重启用优雅停止）' }
-        : { supported: true, reason: null },
+      sessionSleep: {
+        supported: true,
+        method: IS_WIN ? 'win32-process-identity' : 'linux-proc',
+        reason: null,
+      },
+      crossRestartHandoff: {
+        supported: true,
+        method: IS_WIN ? 'win32-process-identity' : 'linux-proc',
+        reason: null,
+      },
     },
   };
   return { registration, statusObj, owner, executors, providersState };
@@ -1275,12 +1517,14 @@ async function cmdStopWorker(cfg) {
     return false;
   };
 
-  if (!(await waitDead(6000))) {
+  // Wait generously for graceful HTTP /stop so detached child task runners stay alive for safe handoff.
+  if (!(await waitDead(12000))) {
     for (const pid of pidsToStop) {
       if (!isPidAlive(pid)) continue;
       if (IS_WIN) {
         try {
-          execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+          // Intentionally omit /T so force-stopping the Worker/daemon does not kill surviving detached sessions.
+          execFileSync('taskkill.exe', ['/PID', String(pid), '/F'], {
             stdio: 'ignore',
             timeout: 8000,
             windowsHide: true,

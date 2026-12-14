@@ -365,14 +365,24 @@ function describeExecutorStatus(
 ): { tone: ProviderStatusTone; label: string } {
     if (!exec) return { tone: 'neutral', label: '状态未知' };
     if (!exec.installed) return { tone: 'warning', label: '未发现' };
-    if (exec.executable === false) return { tone: 'warning', label: exec.authenticated ? '已认证 · 暂不可执行' : '已发现 · 未认证' };
+    if (!exec.authenticated) return { tone: 'warning', label: '已发现 · 未认证' };
+    if (exec.canListModels === false) return { tone: 'warning', label: '已认证 · 无法列模型' };
+    if (exec.executable === false) return { tone: 'warning', label: '已认证 · 暂不可执行' };
     if (boundProfileId) return { tone: 'success', label: '已绑定 · 可执行' };
-    if (exec.authenticated) {
-        if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
-        if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 本机账号' };
-        return { tone: 'success', label: '已认证 · 可执行' };
+    if (exec.authSource === 'env') return { tone: 'success', label: '已认证 · 环境变量' };
+    if (exec.authSource && exec.authSource !== 'missing') return { tone: 'success', label: '已认证 · 本机账号' };
+    return { tone: 'success', label: '已认证 · 可执行' };
+}
+
+function describeModelCatalogSummary(exec: ModelProvidersResponse['executors']['codex'] | undefined): string {
+    if (!exec || !exec.installed) return '未探测';
+    if (exec.modelCatalogStatus === 'skipped_unauthenticated' || !exec.authenticated) return '未认证跳过';
+    if (exec.canListModels === true) {
+        if (typeof exec.modelsCount === 'number' && exec.modelsCount > 0) return `可列 ${exec.modelsCount} 个模型`;
+        return '可用（默认模型）';
     }
-    return { tone: 'warning', label: '已发现 · 未认证' };
+    if (exec.canListModels === false || exec.modelCatalogStatus === 'unavailable') return '不可获取';
+    return '待探测';
 }
 
 function describeSavedProfileStatus(
@@ -827,6 +837,9 @@ export default function ModelProvidersSettingsScreen() {
                                                             ? `自带 API Key → ${boundProfile.name}（模型 ${boundProfile.defaultModel}，密钥 ${boundProfile.apiKeyHint ?? '已配置'}）`
                                                             : `本机官方账号登录 / 环境默认（状态：${exec?.authenticated ? `已认证 ${exec.authSource ?? ''}` : '未认证'}）${exec?.authenticated ? '，无需自带 Key' : '，可在目标机登录或绑定下方 API Key 配置'}`}
                                                     </Text>
+                                                    <Text style={styles.monoText}>
+                                                        能力分层：CLI {exec?.installed ? '已发现' : '未发现'} · 认证 {exec?.authenticated ? '已通过' : '未认证'} · 模型目录 {describeModelCatalogSummary(exec)} · 执行 {exec?.executable ? '就绪' : '不可用'}
+                                                    </Text>
                                                     {exec?.unavailableReason && (
                                                         <Text style={styles.bodyText}>不可用原因：{exec.unavailableReason}</Text>
                                                     )}
@@ -881,6 +894,7 @@ export default function ModelProvidersSettingsScreen() {
                                                             <View style={styles.titleWrap}>
                                                                 <Text style={styles.bodyText}>
                                                                     {title}：{exec.installed ? `已发现${exec.version ? ` (${exec.version})` : ''}` : '未发现'}
+                                                                    {` · 模型目录：${describeModelCatalogSummary(exec)}`}
                                                                     {exec.unavailableReason ? ` · ${exec.unavailableReason}` : ''}
                                                                 </Text>
                                                             </View>
