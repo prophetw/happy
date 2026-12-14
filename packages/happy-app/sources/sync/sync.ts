@@ -83,7 +83,7 @@ import { loadSessionAvatar } from './sessionAvatars';
 import { SessionAvatarHydrator } from './SessionAvatarHydrator';
 import { sessionAvatarDescriptorSchema, sessionAvatarRevisionSchema, sameSessionAvatar } from './sessionAvatarTypes';
 import { releaseSpawnedSession } from './spawnRequestId';
-import { fetchSessionDirectory, type SessionHydrationRecord } from './sessionDirectory';
+import { fetchSessionById, fetchSessionDirectory, SessionDirectoryHttpError, type SessionHydrationRecord } from './sessionDirectory';
 import { readTestloopDotsMetadata } from './testloopDots';
 import { isSleepingSession } from './sessionArchive';
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
@@ -994,7 +994,101 @@ class Sync {
             }
         }
         if (!isReady()) {
+            // Sessions outside the recent top-150 v1 list still hydrate by ID.
+            await this.inspectSessionById(sessionId);
+        }
+        if (!isReady()) {
             throw new Error('The message was not sent: this session has not finished syncing. Please try again.');
+        }
+    }
+
+    /**
+     * Authoritatively inspect and hydrate a single session by ID within the
+     * current account scope, even when it falls outside the recent top-150 list.
+     * Never treats list misses, ambiguous 404s, or transient failures as missing.
+     */
+    public inspectSessionById = async (
+        sessionId: string,
+        signal?: AbortSignal,
+    ): Promise<'ready' | 'missing' | 'unauthorized' | 'unloaded' | 'network_error'> => {
+        const isReady = () => !!(storage.getState().sessions[sessionId]?.metadata
+            && this.encryption?.getSessionEncryption(sessionId)
+            && this.encryption?.getSessionBlobKey(sessionId));
+        if (isReady()) return 'ready';
+        if (!this.credentials || !this.encryption) return 'unauthorized';
+        if (signal?.aborted) return 'network_error';
+
+        const encryption = this.encryption;
+        const token = this.credentials.token;
+        const serverUrl = getServerUrl();
+        const isCurrent = () => !signal?.aborted && this.encryption === encryption
+            && this.credentials?.token === token && getServerUrl() === serverUrl;
+        const headers = {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'X-Happy-Client': getHappyClientId(),
+        };
+
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+        let pageTimer: ReturnType<typeof setTimeout> | undefined;
+        const armTimer = (ms: number) => {
+            clearTimeout(pageTimer);
+            pageTimer = setTimeout(() => controller.abort(), ms);
+        };
+        const overallTimer = setTimeout(() => controller.abort(), 60_000);
+
+        const hydrateSingle = async (record: SessionHydrationRecord): Promise<'ready' | 'unloaded' | 'network_error'> => {
+            try {
+                await this.fetchSessions(sessionId, controller.signal, async () => [record]);
+            } catch {
+                return isCurrent() ? 'unloaded' : 'network_error';
+            }
+            if (!isCurrent()) return 'network_error';
+            return isReady() ? 'ready' : 'unloaded';
+        };
+
+        try {
+            armTimer(8000);
+            const lookup = await fetchSessionById({ serverUrl, headers, sessionId, signal: controller.signal, isCurrent });
+            if (!isCurrent()) return 'network_error';
+            if (lookup.status === 'found') return await hydrateSingle(lookup.session);
+            if (lookup.status === 'missing') return 'missing';
+            if (lookup.status === 'unauthorized') return 'unauthorized';
+            if (lookup.status === 'network_error') return 'network_error';
+
+            // Older relays return an ambiguous 404 for GET /v1/sessions/:id.
+            // Fall back to the authoritative paginated v2 directory for this account,
+            // stopping early as soon as the target session appears.
+            let matched: SessionHydrationRecord | undefined;
+            armTimer(12_000);
+            try {
+                await fetchSessionDirectory({
+                    serverUrl,
+                    headers,
+                    signal: controller.signal,
+                    isCurrent,
+                    onPage: pageSessions => {
+                        armTimer(12_000);
+                        matched = pageSessions.find(row => row.id === sessionId);
+                        return matched !== undefined;
+                    },
+                });
+            } catch (error) {
+                if (error instanceof SessionDirectoryHttpError && (error.status === 401 || error.status === 403)) {
+                    return 'unauthorized';
+                }
+                return 'network_error';
+            }
+            if (!isCurrent()) return 'network_error';
+            if (!matched) return 'missing';
+            return await hydrateSingle(matched);
+        } finally {
+            clearTimeout(pageTimer);
+            clearTimeout(overallTimer);
+            signal?.removeEventListener('abort', onAbort);
+            controller.abort();
         }
     }
 
@@ -1725,15 +1819,25 @@ class Sync {
         const cancel = (message: string) => { controller.abort(); rejectAbort(new Error(message)); };
         const onAbort = () => cancel('Dots directory request canceled');
         signal?.addEventListener('abort', onAbort, { once: true });
-        const timeout = setTimeout(() => cancel('Timed out fetching Dots directory'), 12000);
+        let inactivityTimeout: ReturnType<typeof setTimeout> | undefined;
+        const armInactivityTimeout = () => {
+            clearTimeout(inactivityTimeout);
+            inactivityTimeout = setTimeout(() => cancel('Timed out fetching Dots directory'), 12000);
+        };
+        armInactivityTimeout();
+        const overallTimeout = setTimeout(() => cancel('Timed out fetching Dots directory'), 60000);
         try {
             await Promise.race([
                 this.fetchSessions(undefined, controller.signal, (serverUrl, headers, requestSignal, isCurrent) =>
-                    fetchSessionDirectory({ serverUrl, headers, signal: requestSignal, isCurrent })),
+                    fetchSessionDirectory({
+                        serverUrl, headers, signal: requestSignal, isCurrent,
+                        onPage: () => { armInactivityTimeout(); },
+                    })),
                 interrupted,
             ]);
         } finally {
-            clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); controller.abort();
+            clearTimeout(inactivityTimeout); clearTimeout(overallTimeout);
+            signal?.removeEventListener('abort', onAbort); controller.abort();
         }
     }
 

@@ -10,8 +10,11 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
     delete(key: string) { if (mocks.failStorage) throw new Error('disk full'); mocks.values.delete(key); }
 } }));
 
-import { loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand,
-    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, requestDotWorkAction, requestDotSupplement } from './dotsWorkspaceCommand';
+import { discardDotsWorkspaceCommand, DotsWorkspaceCommandRejectedError, isPreEnqueueDotsRejection,
+    loadAbandonedDotsCommandIds, loadDotsWorkspaceCommandStates, loadReconciledDotArchives,
+    saveDotsWorkspaceCommand, saveReconciledDotArchive, settleDotsWorkspaceCommand,
+    subscribeDotsWorkspaceCommand, requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt,
+    requestDotWorkAction, requestDotSupplement } from './dotsWorkspaceCommand';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const requestId = '22222222-2222-4222-8222-222222222222';
@@ -216,4 +219,58 @@ it('shares and restores the terminal receipt without allowing a stale receipt to
     await settleDotsWorkspaceCommand(scope(), command, applied);
     await expect(loadDotsWorkspaceCommandStates(scope())).resolves.toEqual([{ command: next }]);
     off(); offForeign();
+});
+
+it('discards an unsettled v1/v2/dot-edit command with tombstone without touching settled or newer records', async () => {
+    const bound = scope();
+    const listener = vi.fn();
+    const off = subscribeDotsWorkspaceCommand(bound, listener);
+    const edit = {
+        schemaVersion: 1 as const, action: 'update' as const, dotId, dotSessionId: dot.sessionId,
+        requestId: otherRequest, expectedEditVersion: 'sha256:' + '3'.repeat(64), name: '改名',
+    };
+    await saveDotsWorkspaceCommand(bound, edit);
+    await expect(discardDotsWorkspaceCommand(bound, edit)).resolves.toBe(true);
+    await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toEqual([]);
+    await expect(loadAbandonedDotsCommandIds(bound)).resolves.toEqual(new Set([otherRequest]));
+    await expect(loadAbandonedDotsCommandIds(scope('account-b'))).resolves.toEqual(new Set());
+    // Re-discarding is an idempotent no-op
+    await expect(discardDotsWorkspaceCommand(bound, edit)).resolves.toBe(false);
+
+    // Legacy v1 key can also be discarded safely
+    const legacy = { schemaVersion: 1 as const, requestId, action: 'clear' as const, dotId };
+    const legacyKey = JSON.stringify([bound.encryption.anonID, bound.serverUrl, bound.sessionId, workspaceId]);
+    mocks.values.set(legacyKey, await bound.encryption.encryptRaw({
+        schemaVersion: 1, serverUrl: bound.serverUrl, sessionId: bound.sessionId, workspaceId, command: legacy,
+    }));
+    await expect(discardDotsWorkspaceCommand(bound, legacy)).resolves.toBe(true);
+    await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toEqual([]);
+    await expect(loadAbandonedDotsCommandIds(bound)).resolves.toEqual(new Set([otherRequest, requestId]));
+
+    // Settled command cannot be discarded
+    await saveDotsWorkspaceCommand(bound, command);
+    await settleDotsWorkspaceCommand(bound, command, applied);
+    await expect(discardDotsWorkspaceCommand(bound, command)).resolves.toBe(false);
+    expect((await loadDotsWorkspaceCommandStates(bound)).length).toBe(1);
+    off();
+});
+
+it('persists reconciled archive markers per account/scope idempotently and classifies pre-enqueue rejections', async () => {
+    const bound = scope();
+    const listener = vi.fn();
+    const off = subscribeDotsWorkspaceCommand(bound, listener);
+    const rec = { dotId, dotSessionId: 'old-dot-session', requestId, outcome: 'archived' as const };
+    await saveReconciledDotArchive(bound, rec);
+    await saveReconciledDotArchive(bound, rec);
+    expect(listener).toHaveBeenCalledTimes(1);
+    await expect(loadReconciledDotArchives(bound)).resolves.toEqual([rec]);
+    await expect(loadReconciledDotArchives(scope('account-b'))).resolves.toEqual([]);
+
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'assistant_dots_invalid_command' });
+    await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, command))
+        .rejects.toSatisfy((err: unknown) => err instanceof DotsWorkspaceCommandRejectedError && isPreEnqueueDotsRejection(err));
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'assistant_dots_operation_failed' });
+    await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, command))
+        .rejects.toSatisfy((err: unknown) => err instanceof DotsWorkspaceCommandRejectedError && !isPreEnqueueDotsRejection(err));
+    off();
 });

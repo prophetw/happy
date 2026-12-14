@@ -263,8 +263,18 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const editUnchanged = !!editing && editName.trim() === editing.name && editInstruction.trim() === editing.instruction && !chatSettingsChanged && !launchChanged && !workerInstructionChanged && !projects.changed;
     const formPending = data.pendingFor(editing?.id);
     const formError = data.errorFor(editing?.id) || openError;
+    const archiveIssues = data.archiveIssues ?? [];
     const archiveError = data.archiveError;
     const workspaceError = data.error || openError;
+    const confirmAbandonPending = async (requestId: string, label: string) => {
+        const confirmed = await GlobalModal.confirm(
+            `放弃「${label}」的本地等待记录？`,
+            '宿主尚未登记这条请求。放弃只会清理本机等待记录，不会重发原操作，也不会改动宿主已有设置。放弃前会再核对一次回执；若宿主已处理，将按最新结果同步。',
+            { confirmText: '放弃等待', destructive: true },
+        );
+        if (!confirmed) return;
+        await data.abandonPending?.(requestId);
+    };
     const nativeOptionsFor = (targetAgent: DotConversationAgent) => (
         snapshot?.agentModelOptions?.[targetAgent]
         ?? (targetAgent === 'codex' ? (snapshot?.modelOptions ?? []) : [])
@@ -342,7 +352,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 <Pressable accessibilityRole="button" onPress={preferences.reload}><Text style={s.muted}>重试读取设置</Text></Pressable>
             </DotsErrorBanner>}
             {workspaceError && <DotsErrorBanner message={workspaceError} />}
-            {archiveError && <DotsErrorBanner message={archiveError}>
+            {archiveIssues.length > 0 ? archiveIssues.map(issue => <DotsErrorBanner key={issue.dotId} message={issue.message}>
+                {issue.canRetry && <Pressable accessibilityRole="button"
+                    accessibilityLabel={archiveIssues.length === 1 ? '重试本地归档' : `重试「${issue.label}」的本地归档`}
+                    disabled={issue.pending} onPress={() => data.retryArchive(issue.dotId)}
+                    style={{ alignSelf: 'flex-start', minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
+                        borderWidth: 1, borderColor: theme.colors.box.error.border, justifyContent: 'center', alignItems: 'center' }}>
+                    <Text style={{ color: theme.colors.box.error.text, fontWeight: '600' }}>{issue.pending ? '正在归档…' : '重试本地归档'}</Text></Pressable>}
+            </DotsErrorBanner>) : archiveError && <DotsErrorBanner message={archiveError}>
                 <Pressable accessibilityRole="button" accessibilityLabel="重试本地归档" disabled={data.archivePending} onPress={() => data.retryArchive()}
                     style={{ alignSelf: 'flex-start', minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8,
                         borderWidth: 1, borderColor: theme.colors.box.error.border, justifyContent: 'center', alignItems: 'center' }}>
@@ -350,7 +367,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             </DotsErrorBanner>}
             {data.notice && <Text accessibilityLiveRegion="polite" style={s.muted}>{data.notice}</Text>}
             {data.refreshing && <View style={s.row}><ActivityIndicator /><Text style={s.muted}>正在刷新{snapshot ? '，当前显示上次读取的内容' : ' Dots 列表'}…</Text></View>}
-            {data.pendingCommands.map(({ request, message, checking }) => {
+            {data.pendingCommands.map(({ request, message, checking, canAbandon }) => {
                 const name = 'dotId' in request ? snapshot?.dots.find(dot => dot.id === request.dotId)?.name ?? 'Dot' : request.name;
                 const operation = { create: '创建', update: '更新', clear: '清空对话', delete: '删除' }[request.action];
                 const label = `${operation}「${name}」`;
@@ -358,6 +375,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text accessibilityLiveRegion="polite" style={s.muted}>{label}。{message}</Text>
                     <Pressable accessibilityRole="button" accessibilityLabel={`核对${label}的回执`} disabled={checking}
                         onPress={() => void data.checkReceipt(request.requestId)} style={s.button}><Text style={s.muted}>核对回执</Text></Pressable>
+                    {canAbandon && <Pressable accessibilityRole="button" accessibilityLabel={`放弃${label}的本地等待`} disabled={checking}
+                        onPress={() => void confirmAbandonPending(request.requestId, label)} style={s.button}><Text style={s.muted}>放弃等待</Text></Pressable>}
                 </View>;
             })}
             <View style={{ flexDirection: compact ? 'column' : 'row', gap: 30, alignItems: 'flex-start' }}>
@@ -448,8 +467,12 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {data.refreshing && <View style={s.row}><ActivityIndicator /><Text style={s.muted}>正在刷新{snapshot ? '，当前显示上次读取的内容' : ' Dots 列表'}…</Text></View>}
                     {formPending && <View style={{ gap: 10 }}>
                         <Text accessibilityLiveRegion="polite" style={s.muted}>{formPending.message}</Text>
-                        <Pressable accessibilityRole="button" accessibilityLabel="核对编辑表单的回执" disabled={formPending.checking}
-                            onPress={() => void data.checkReceipt(formPending.request.requestId)} style={s.button}><Text style={s.muted}>核对回执</Text></Pressable>
+                        <View style={s.row}>
+                            <Pressable accessibilityRole="button" accessibilityLabel="核对编辑表单的回执" disabled={formPending.checking}
+                                onPress={() => void data.checkReceipt(formPending.request.requestId)} style={s.button}><Text style={s.muted}>核对回执</Text></Pressable>
+                            {formPending.canAbandon && <Pressable accessibilityRole="button" accessibilityLabel="放弃编辑表单的本地等待" disabled={formPending.checking}
+                                onPress={() => void confirmAbandonPending(formPending.request.requestId, editing ? `更新「${editing.name}」` : '创建 Dot')} style={s.button}><Text style={s.muted}>放弃等待</Text></Pressable>}
+                        </View>
                     </View>}
                     {formError && <DotsErrorBanner message={formError} />}
                     <Pressable accessibilityRole="button" accessibilityLabel={editing ? '保存 Dot' : '创建 Dot'} disabled={!canSubmit} onPress={() => void saveForm()}

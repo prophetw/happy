@@ -58,16 +58,56 @@ describe('bounded v2 session directory', () => {
         await expect(fetchSessionDirectory(options())).rejects.toThrow('did not advance');
     });
 
-    it('has a ten-page, two-thousand-record limit', async () => {
+    it('reads beyond 2,000 sessions across more than 10 pages until hasNext is false', async () => {
+        const totalPages = 12;
+        const lastPageSize = 50;
         let count = 0;
         const fetcher = vi.fn(async () => {
-            const sessions = Array.from({ length: 200 }, (_, index) => wire(`p${count}-${index}`));
+            const isLast = count === totalPages - 1;
+            const length = isLast ? lastPageSize : 200;
+            const sessions = Array.from({ length }, (_, index) => wire(`p${String(count).padStart(2, '0')}-${index}`));
             count++;
-            return Response.json({ sessions, hasNext: true, nextCursor: `cursor_v1_${sessions.at(-1)!.id}` });
+            return Response.json({
+                sessions,
+                hasNext: !isLast,
+                nextCursor: isLast ? null : `cursor_v1_${sessions.at(-1)!.id}`,
+            });
         });
         vi.stubGlobal('fetch', fetcher);
-        await expect(fetchSessionDirectory(options())).rejects.toThrow('page limit');
+        const rows = await fetchSessionDirectory(options());
+        expect(rows).toHaveLength((totalPages - 1) * 200 + lastPageSize);
+        expect(fetcher).toHaveBeenCalledTimes(totalPages);
+        expect(rows[0].id).toBe('p00-0');
+        expect(rows.at(-1)?.id).toBe('p11-49');
+    });
+
+    it('reads exactly 2,000 sessions ending cleanly on page 10', async () => {
+        let count = 0;
+        const fetcher = vi.fn(async () => {
+            const isLast = count === 9;
+            const sessions = Array.from({ length: 200 }, (_, index) => wire(`exact-${count}-${index}`));
+            count++;
+            return Response.json({
+                sessions,
+                hasNext: !isLast,
+                nextCursor: isLast ? null : `cursor_v1_${sessions.at(-1)!.id}`,
+            });
+        });
+        vi.stubGlobal('fetch', fetcher);
+        const rows = await fetchSessionDirectory(options());
+        expect(rows).toHaveLength(2000);
         expect(fetcher).toHaveBeenCalledTimes(10);
+    });
+
+    it('rejects a cyclic cursor across non-adjacent pages and recovers cleanly on retry', async () => {
+        const fetcher = vi.fn()
+            .mockResolvedValueOnce(Response.json({ sessions: [wire('p1')], hasNext: true, nextCursor: 'cursor_v1_p1' }))
+            .mockResolvedValueOnce(Response.json({ sessions: [wire('p2')], hasNext: true, nextCursor: 'cursor_v1_p2' }))
+            .mockResolvedValueOnce(Response.json({ sessions: [wire('p1')], hasNext: true, nextCursor: 'cursor_v1_p1' }))
+            .mockResolvedValueOnce(Response.json(complete([wire('fresh')])));
+        vi.stubGlobal('fetch', fetcher);
+        await expect(fetchSessionDirectory(options())).rejects.toThrow('did not advance');
+        await expect(fetchSessionDirectory(options())).resolves.toMatchObject([{ id: 'fresh', lastMessage: null }]);
     });
 
     it('rejects oversized stream responses', async () => {

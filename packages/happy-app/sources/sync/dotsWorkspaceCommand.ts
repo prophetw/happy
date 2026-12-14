@@ -25,17 +25,59 @@ const scopeKey = (scope: DotsWorkspaceCommandScope) => JSON.stringify([
 ]);
 // Old clients abort workspace loading on any unrecognised command in their key range.
 const editPrefix = 'dot-edit:';
+const archivePrefix = 'dot-archived:';
+const abandonedPrefix = 'dot-abandoned:';
 const targetKey = (scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand) => {
     const prefix = command.action === 'update' && (command.expectedEditVersion || 'renewProject' in command) ? editPrefix : '';
     return `${prefix}${scopeKey(scope)}:${dotsWorkspaceCommandTarget(command) ?? 'create'}`;
 };
+const archiveKey = (scope: DotsWorkspaceCommandScope, dotId: string, dotSessionId: string) =>
+    `${archivePrefix}${scopeKey(scope)}:${dotId}:${dotSessionId}`;
+const abandonedKey = (scope: DotsWorkspaceCommandScope, requestId: string) =>
+    `${abandonedPrefix}${scopeKey(scope)}:${requestId}`;
 const bindingSchema = z.object({ serverUrl: z.string(), sessionId: z.string(), workspaceId: z.string().uuid() });
 const stateSchema = z.object({ command: storedDotsRequestSchema, result: resultSchema.optional() });
 const storedSchema = z.discriminatedUnion('schemaVersion', [
     bindingSchema.merge(stateSchema).extend({ schemaVersion: z.literal(1) }),
     bindingSchema.merge(stateSchema).extend({ schemaVersion: z.literal(2), accountId: z.string() }),
 ]);
+const archiveRecordSchema = bindingSchema.extend({
+    schemaVersion: z.literal(1),
+    accountId: z.string(),
+    dotId: z.string().uuid(),
+    dotSessionId: z.string().min(1).max(200),
+    requestId: z.string().uuid(),
+    outcome: z.enum(['archived', 'missing']),
+});
+const abandonedRecordSchema = bindingSchema.extend({
+    schemaVersion: z.literal(1),
+    accountId: z.string(),
+    requestId: z.string().uuid(),
+});
 export type DotsWorkspaceCommandState = { command: DotsWorkspaceCommand; result?: DotsWorkspaceCommandResult };
+export type ReconciledDotArchive = { dotId: string; dotSessionId: string; requestId: string; outcome: 'archived' | 'missing' };
+
+const PRE_ENQUEUE_REJECTION_CODES = new Set([
+    'assistant_dots_invalid_command',
+    'workspace_invalid_request',
+    'workspace_not_authorized',
+    'assistant_dots_workspace_not_authorized',
+    'dot_project_setup_required',
+    'agy_hosted_acp_unverified',
+    'assistant_dots_request_limit',
+]);
+
+export class DotsWorkspaceCommandRejectedError extends Error {
+    readonly code: string;
+    constructor(code: string) {
+        super(code);
+        this.code = code;
+    }
+}
+
+export function isPreEnqueueDotsRejection(error: unknown): error is DotsWorkspaceCommandRejectedError {
+    return error instanceof DotsWorkspaceCommandRejectedError && PRE_ENQUEUE_REJECTION_CODES.has(error.code);
+}
 function locked<T>(scope: DotsWorkspaceCommandScope, action: () => Promise<T>): Promise<T> {
     const key = scopeKey(scope);
     let lock = locks.get(key);
@@ -125,6 +167,115 @@ export async function settleDotsWorkspaceCommand(scope: DotsWorkspaceCommandScop
         if (JSON.stringify(previous.command) !== JSON.stringify(checkedCommand(command, true))) throw new Error('dots_command_request_conflict');
         await saveState(scope, { command: previous.command, result });
     });
+}
+
+/**
+ * Remove a host-unknown pending intent after explicit user confirmation.
+ * Verifies the exact unsettled requestId inside the scope lock so a concurrent
+ * settlement or newer command is never clobbered, and records a tombstone so
+ * legacy workspace chat history will not re-import the discarded intent.
+ */
+export async function discardDotsWorkspaceCommand(scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand): Promise<boolean> {
+    const checked = checkedCommand(command, true);
+    return locked(scope, async () => {
+        const candidates = [targetKey(scope, checked), scopeKey(scope)];
+        let matchedKey: string | null = null;
+        for (const candidate of candidates) {
+            const state = await loadState(scope, candidate);
+            if (state && !state.result && state.command.requestId === checked.requestId) {
+                matchedKey = candidate;
+                break;
+            }
+        }
+        if (!matchedKey) return false;
+        const encryptedTombstone = await scope.encryption.encryptRaw({
+            schemaVersion: 1,
+            accountId: scope.encryption.anonID,
+            serverUrl: scope.serverUrl,
+            sessionId: scope.sessionId,
+            workspaceId: scope.workspaceId,
+            requestId: checked.requestId,
+        });
+        pending.set(abandonedKey(scope, checked.requestId), encryptedTombstone);
+        pending.delete(matchedKey);
+        for (const listener of listeners.get(scopeKey(scope)) ?? []) listener();
+        return true;
+    });
+}
+
+export async function loadAbandonedDotsCommandIds(scope: DotsWorkspaceCommandScope): Promise<Set<string>> {
+    const prefix = `${abandonedPrefix}${scopeKey(scope)}:`;
+    const keys = pending.getAllKeys().filter(stored => stored.startsWith(prefix));
+    const ids = new Set<string>();
+    for (const stored of keys) {
+        try {
+            const raw = pending.getString(stored);
+            if (!raw) continue;
+            const parsed = abandonedRecordSchema.parse(await scope.encryption.decryptRaw(raw));
+            if (parsed.accountId !== scope.encryption.anonID || parsed.serverUrl !== scope.serverUrl
+                || parsed.sessionId !== scope.sessionId || parsed.workspaceId !== scope.workspaceId
+                || stored !== abandonedKey(scope, parsed.requestId)) continue;
+            ids.add(parsed.requestId);
+        } catch {
+            // Ignore unreadable tombstones rather than blocking workspace load.
+        }
+    }
+    return ids;
+}
+
+export async function saveReconciledDotArchive(scope: DotsWorkspaceCommandScope, record: ReconciledDotArchive): Promise<void> {
+    return locked(scope, async () => {
+        const key = archiveKey(scope, record.dotId, record.dotSessionId);
+        const existingRaw = pending.getString(key);
+        if (existingRaw) {
+            try {
+                const parsed = archiveRecordSchema.parse(await scope.encryption.decryptRaw(existingRaw));
+                if (parsed.accountId === scope.encryption.anonID && parsed.serverUrl === scope.serverUrl
+                    && parsed.sessionId === scope.sessionId && parsed.workspaceId === scope.workspaceId
+                    && parsed.dotId === record.dotId && parsed.dotSessionId === record.dotSessionId
+                    && parsed.requestId === record.requestId && parsed.outcome === record.outcome) {
+                    return;
+                }
+            } catch {
+                // Overwrite corrupt marker below.
+            }
+        }
+        const encrypted = await scope.encryption.encryptRaw({
+            schemaVersion: 1,
+            accountId: scope.encryption.anonID,
+            serverUrl: scope.serverUrl,
+            sessionId: scope.sessionId,
+            workspaceId: scope.workspaceId,
+            ...record,
+        });
+        pending.set(key, encrypted);
+        for (const listener of listeners.get(scopeKey(scope)) ?? []) listener();
+    });
+}
+
+export async function loadReconciledDotArchives(scope: DotsWorkspaceCommandScope): Promise<ReconciledDotArchive[]> {
+    const prefix = `${archivePrefix}${scopeKey(scope)}:`;
+    const keys = pending.getAllKeys().filter(stored => stored.startsWith(prefix));
+    const results: ReconciledDotArchive[] = [];
+    for (const stored of keys) {
+        try {
+            const raw = pending.getString(stored);
+            if (!raw) continue;
+            const parsed = archiveRecordSchema.parse(await scope.encryption.decryptRaw(raw));
+            if (parsed.accountId !== scope.encryption.anonID || parsed.serverUrl !== scope.serverUrl
+                || parsed.sessionId !== scope.sessionId || parsed.workspaceId !== scope.workspaceId
+                || stored !== archiveKey(scope, parsed.dotId, parsed.dotSessionId)) continue;
+            results.push({
+                dotId: parsed.dotId,
+                dotSessionId: parsed.dotSessionId,
+                requestId: parsed.requestId,
+                outcome: parsed.outcome,
+            });
+        } catch {
+            // Ignore corrupt archive markers; live reconciliation will re-verify safely.
+        }
+    }
+    return results;
 }
 
 function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, command: DotsWorkspaceCommand): DotsWorkspaceCommandResult {
@@ -231,7 +382,7 @@ async function commandRPC(sessionId: string, workspaceId: string, command: DotsW
         : apiSocket.sessionRPC(sessionId, 'testloop-dots-command', payload));
     const envelope = resultEnvelope.safeParse(reply);
     if (!envelope.success) throw new Error('dots_command_invalid_response');
-    if (!envelope.data.ok) throw new Error(envelope.data.error);
+    if (!envelope.data.ok) throw new DotsWorkspaceCommandRejectedError(envelope.data.error);
     return checkedResult(envelope.data.data, workspaceId, command);
 }
 

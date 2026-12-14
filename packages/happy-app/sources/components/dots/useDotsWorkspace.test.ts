@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     archive: vi.fn(), updateIdentity: vi.fn(), read: vi.fn(), loaded: false, token: 'token',
     rpc: vi.fn(), valuesOnDisk: new Map<string, string>(), encryptions: new Map<string, any>(), failStorage: false,
     extraSessions: {} as Record<string, any>,
+    inspectSessionById: undefined as ((id: string) => Promise<any>) | undefined,
     foreground: true, active: true, realtime: 'connected', socket: 'connected', workVisible: false, detail: false,
 }));
 
@@ -60,6 +61,7 @@ vi.mock('@/sync/sync', () => ({ sync: {
     },
     getCredentials: () => ({ token: mocks.token, secret: 'secret' }),
     sendMessage: mocks.sendMessage, ensureSessionReady: mocks.ensureSessionReady,
+    get inspectSessionById() { return mocks.inspectSessionById; },
 } }));
 vi.mock('@/sync/ops', () => ({ sessionArchiveTestloopDot: mocks.archive, sessionUpdateDotIdentity: mocks.updateIdentity }));
 
@@ -89,6 +91,7 @@ beforeEach(() => {
     mocks.loaded = false; mocks.token = `token-${++accountSequence}`;
     mocks.valuesOnDisk.clear(); mocks.encryptions.clear(); mocks.failStorage = false;
     mocks.extraSessions = {};
+    mocks.inspectSessionById = undefined;
     mocks.foreground = true; mocks.active = true; mocks.realtime = 'disconnected'; mocks.socket = 'connected';
     mocks.rpc.mockReset().mockImplementation(async (_session, _method, request) => ({ ok: true, data: {
         schemaVersion: 1, workspaceId, requestId: request.command.requestId, status: 'queued', error: null,
@@ -568,4 +571,194 @@ it('ignores a late directory reply belonging to the previous connection', async 
     await act(async () => finish({ schemaVersion: 1, workspaceId, revision: 999, requestId: listId, ok: true, dots: [dot] }));
     expect(mocks.values[0].projection.snapshot.dots).toHaveLength(0);
     await act(async () => renderer.unmount());
+});
+
+it('reproduces and fixes stale delete receipts for already-archived or authoritatively-missing sessions without false archive errors', async () => {
+    const oldDotId = '88888888-8888-4888-8888-888888888888';
+    const oldDeleteReq = { schemaVersion: 1 as const, requestId: deleteId, action: 'delete' as const, dotId: oldDotId };
+    const scopeKey = JSON.stringify([mocks.token, 'https://test.invalid', 'workspace-session', workspaceId]);
+    // Seed a settled delete receipt in browser localStorage for a deleted Dot whose session is outside top-150 (not in storage.sessions)
+    mocks.valuesOnDisk.set(`${scopeKey}:${oldDotId}`, JSON.stringify({
+        schemaVersion: 2, accountId: mocks.token, serverUrl: 'https://test.invalid', sessionId: 'workspace-session', workspaceId,
+        command: oldDeleteReq,
+        result: {
+            schemaVersion: 1, workspaceId, requestId: deleteId, status: 'applied', error: null,
+            snapshot: { schemaVersion: 1, workspaceId, revision: 2, requestId: deleteId, ok: true, dots: [dot],
+                deletedDot: { id: oldDotId, sessionId: 'missing-session-on-relay' } },
+        },
+    }));
+    mocks.read.mockResolvedValue({ schemaVersion: 1, workspaceId, revision: 5, requestId: listId, ok: true, dots: [dot] });
+    // Authoritative missing session on Relay (e.g. deleted 2026-11-22)
+    (mocks as any).inspectSessionById = vi.fn().mockResolvedValue('missing');
+    let renderer = await render();
+    expect(mocks.values[0].archiveError).toBeNull();
+    expect(mocks.values[0].archiveIssues).toEqual([]);
+    expect(mocks.archive).not.toHaveBeenCalled();
+    // Remounting should not re-query the authoritatively reconciled deletion
+    await act(async () => renderer.unmount());
+    renderer = await render();
+    expect((mocks as any).inspectSessionById).toHaveBeenCalledTimes(1);
+    expect(mocks.values[0].archiveError).toBeNull();
+    await act(async () => renderer.unmount());
+});
+
+it('distinguishes pre-enqueue rejection, unknown with bounded backoff + explicit abandon, and late receipts', async () => {
+    vi.useFakeTimers();
+    try {
+        const updateReq = { schemaVersion: 1 as const, requestId: clearId, action: 'update' as const, dotId, name: 'E2E 独立测试 Dot', instruction: '测试职责' };
+        // 1. Pre-enqueue host rejection settles immediately instead of getting stuck in pendingCommands
+        mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'assistant_dots_invalid_command' });
+        let renderer = await render();
+        await act(async () => { await mocks.values[0].submit(updateReq); });
+        expect(mocks.values[0].pendingCommands).toEqual([]);
+        expect(mocks.values[0].errorFor(dotId)).toContain('assistant_dots_invalid_command');
+
+        // 2. Transport failure followed by host status=unknown stops infinite 5s polling and allows safe explicit abandon
+        const secondUpdate = { ...updateReq, requestId: deleteId };
+        mocks.rpc.mockRejectedValueOnce(new Error('transport lost'));
+        mocks.rpc.mockResolvedValue({ ok: true, data: { schemaVersion: 1, workspaceId, requestId: deleteId, status: 'unknown', error: null } });
+        await act(async () => { await mocks.values[0].submit(secondUpdate); });
+        expect(mocks.values[0].pendingFor(dotId)?.status).toBe('unknown');
+        expect(mocks.values[0].pendingFor(dotId)?.canAbandon).toBe(true);
+        const receiptReadsBefore = mocks.rpc.mock.calls.filter(([, m]) => m === 'testloop-dots-read').length;
+        // Advance 2 minutes: bounded backoff must stop instead of polling 24 times!
+        await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+        const receiptReadsAfter = mocks.rpc.mock.calls.filter(([, m]) => m === 'testloop-dots-read').length;
+        expect(receiptReadsAfter - receiptReadsBefore).toBeLessThanOrEqual(3);
+
+        // Explicit abandon re-checks receipt first; if still unknown, clears local wait and refreshes directory
+        const abandonResult = await act(async () => mocks.values[0].abandonPending(deleteId));
+        expect(abandonResult).toEqual({ ok: true, outcome: 'abandoned' });
+        expect(mocks.values[0].pendingCommands).toEqual([]);
+
+        // Reload stays clean
+        await act(async () => renderer.unmount());
+        renderer = await render();
+        expect(mocks.values[0].pendingCommands).toEqual([]);
+        await act(async () => renderer.unmount());
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it('differentiates all archive reconciliation outcomes per Dot and never archives a mismatched or active Dot', async () => {
+    const deletedA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const deletedB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const deletedC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const reqA = '12121212-1212-4121-8121-121212121212';
+    const reqB = '23232323-2323-4232-8232-232323232323';
+    const reqC = '34343434-3434-4343-8343-343434343434';
+    const scopeKey = JSON.stringify([mocks.token, 'https://test.invalid', 'workspace-session', workspaceId]);
+    const seedDeleted = (id: string, reqId: string, sid: string) => {
+        mocks.valuesOnDisk.set(`${scopeKey}:${id}`, JSON.stringify({
+            schemaVersion: 2, accountId: mocks.token, serverUrl: 'https://test.invalid', sessionId: 'workspace-session', workspaceId,
+            command: { schemaVersion: 1, requestId: reqId, action: 'delete', dotId: id },
+            result: {
+                schemaVersion: 1, workspaceId, requestId: reqId, status: 'applied', error: null,
+                snapshot: { schemaVersion: 1, workspaceId, revision: 2, requestId: reqId, ok: true, dots: [dot], deletedDot: { id, sessionId: sid } },
+            },
+        }));
+    };
+    seedDeleted(deletedA, reqA, 'sess-archived-beyond-150');
+    seedDeleted(deletedB, reqB, 'sess-network-flaky');
+    seedDeleted(deletedC, reqC, 'sess-wrong-binding');
+
+    // sess-wrong-binding points to active dotId, NOT deletedC!
+    mocks.extraSessions['sess-wrong-binding'] = {
+        id: 'sess-wrong-binding', active: true,
+        metadata: { lifecycleState: 'running', summary: { text: '另一个活跃 Dot' }, testloopDots: {
+            schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace-session', dotId,
+        } },
+    };
+
+    let flakyCalls = 0;
+    mocks.inspectSessionById = vi.fn(async (sid: string) => {
+        if (sid === 'sess-archived-beyond-150') {
+            mocks.extraSessions[sid] = {
+                id: sid, active: false,
+                metadata: { lifecycleState: 'archived', summary: { text: '历史已归档 Dot' }, testloopDots: {
+                    schemaVersion: 1, kind: 'dot', workspaceId, workspaceSessionId: 'workspace-session', dotId: deletedA,
+                } },
+            };
+            return 'ready';
+        }
+        if (sid === 'sess-network-flaky') {
+            flakyCalls++;
+            if (flakyCalls === 1) return 'network_error';
+            return 'unauthorized';
+        }
+        if (sid === 'sess-wrong-binding') return 'ready';
+        return 'unloaded';
+    });
+
+    mocks.read.mockResolvedValue({ schemaVersion: 1, workspaceId, revision: 5, requestId: listId, ok: true, dots: [dot] });
+    const renderer = await render();
+
+    // deletedA already archived -> no issue, no archive write!
+    // deletedB network_error -> retryable issue
+    // deletedC binding_mismatch -> non-retryable issue, NEVER archived!
+    expect(mocks.archive).not.toHaveBeenCalled();
+    expect(mocks.values[0].archiveIssues.find((i: any) => i.dotId === deletedA)).toBeUndefined();
+    const issueB = mocks.values[0].archiveIssues.find((i: any) => i.dotId === deletedB);
+    expect(issueB).toMatchObject({ dotId: deletedB, reason: 'network_error', canRetry: true });
+    expect(issueB.message).toContain(deletedB.slice(0, 8));
+    const issueC = mocks.values[0].archiveIssues.find((i: any) => i.dotId === deletedC);
+    expect(issueC).toMatchObject({ dotId: deletedC, reason: 'binding_mismatch', canRetry: false });
+    expect(issueC.message).not.toContain('另一个活跃 Dot');
+
+    // Retrying deletedB moves to unauthorized; retrying deletedC is blocked by canRetry: false
+    await act(async () => { mocks.values[0].retryArchive(deletedB); });
+    await act(async () => { mocks.values[0].retryArchive(deletedC); });
+    expect(mocks.values[0].archiveIssues.find((i: any) => i.dotId === deletedB)).toMatchObject({ reason: 'unauthorized', canRetry: true });
+    expect(mocks.archive).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});
+
+it('handles late applied receipt, queued receipt, network failure, and legacy chat recovery during abandonPending', async () => {
+    const updateReq = {
+        schemaVersion: 1 as const, requestId: clearId, action: 'update' as const, dotId,
+        dotSessionId: dot.sessionId, expectedEditVersion: 'sha256:' + 'a'.repeat(64), name: '并发编辑',
+    };
+    mocks.rpc.mockRejectedValueOnce(new Error('lost'));
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, workspaceId, requestId: clearId, status: 'unknown', error: null } });
+    const renderer = await render();
+    await act(async () => { await mocks.values[0].submit(updateReq); });
+    expect(mocks.values[0].pendingFor(dotId)?.canAbandon).toBe(true);
+
+    // 1. Network error during final check fails closed and preserves local record
+    mocks.rpc.mockRejectedValueOnce(new Error('offline'));
+    const offlineOutcome = await act(async () => mocks.values[0].abandonPending(clearId));
+    expect(offlineOutcome).toMatchObject({ ok: false, outcome: 'unconfirmed' });
+    expect(mocks.values[0].pendingFor(dotId)?.request.requestId).toBe(clearId);
+    expect(mocks.values[0].pendingFor(dotId)?.canAbandon).toBe(false);
+
+    // 2. Manual check returns unknown again -> late receipt arrives during abandon -> settles instead of discarding!
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, workspaceId, requestId: clearId, status: 'unknown', error: null } });
+    await act(async () => { await mocks.values[0].checkReceipt(clearId); });
+    expect(mocks.values[0].pendingFor(dotId)?.canAbandon).toBe(true);
+    mocks.rpc.mockResolvedValueOnce({
+        ok: true, data: {
+            schemaVersion: 1, workspaceId, requestId: clearId, status: 'rejected', error: 'dot_edit_version_conflict',
+        },
+    });
+    const settledOutcome = await act(async () => mocks.values[0].abandonPending(clearId));
+    expect(settledOutcome).toMatchObject({ ok: false, outcome: 'settled' });
+    expect(mocks.values[0].pendingCommands).toEqual([]);
+    expect(mocks.values[0].errorFor(dotId)).toContain('其他设备已更新这个 Dot');
+    await act(async () => renderer.unmount());
+
+    // 3. Legacy chat pending request abandoned stays gone after reload
+    mocks.valuesOnDisk.clear();
+    mocks.loaded = true;
+    mocks.messages = [command(deleteRequest)];
+    mocks.rpc.mockResolvedValue({ ok: true, data: { schemaVersion: 1, workspaceId, requestId: deleteId, status: 'unknown', error: null } });
+    let legacyRenderer = await render();
+    expect(mocks.values[0].pendingFor(dotId)?.canAbandon).toBe(true);
+    const legacyAbandon = await act(async () => await mocks.values[0].abandonPending(deleteId));
+    expect(legacyAbandon).toEqual({ ok: true, outcome: 'abandoned' });
+    expect(mocks.values[0].pendingCommands).toEqual([]);
+    await act(async () => legacyRenderer.unmount());
+    legacyRenderer = await render();
+    expect(mocks.values[0].pendingCommands).toEqual([]);
+    await act(async () => legacyRenderer.unmount());
 });

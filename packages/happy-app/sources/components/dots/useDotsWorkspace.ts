@@ -8,17 +8,69 @@ import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
 import { readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
     type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
-import { isTerminalDotsWorkspaceResult, loadDotsWorkspaceCommandStates, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction, type DotWorkAction,
-    saveDotsWorkspaceCommand, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand, type DotsWorkspaceCommandState } from '@/sync/dotsWorkspaceCommand';
+import { discardDotsWorkspaceCommand, isPreEnqueueDotsRejection, isTerminalDotsWorkspaceResult, loadAbandonedDotsCommandIds,
+    loadDotsWorkspaceCommandStates, loadReconciledDotArchives, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction,
+    saveDotsWorkspaceCommand, saveReconciledDotArchive, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand,
+    type DotsWorkspaceCommandState, type DotWorkAction, type ReconciledDotArchive } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotProjectError, dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
     isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, needsWorkRefresh, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
-type ReceiptCheck = { checking: boolean; message: string };
+export type PendingReceiptStatus = 'pending' | 'queued' | 'processing' | 'unknown' | 'unconfirmed';
+export type DotArchiveIssueReason = 'binding_mismatch' | 'unauthorized' | 'unloaded' | 'network_error' | 'archive_failed';
+export type DotArchiveIssue = {
+    dotId: string;
+    sessionId: string;
+    requestId: string;
+    label: string;
+    reason: DotArchiveIssueReason;
+    message: string;
+    canRetry: boolean;
+    pending: boolean;
+};
+export type AbandonPendingResult =
+    | { ok: true; outcome: 'abandoned' }
+    | { ok: false; outcome: 'settled' | 'in_progress' | 'unconfirmed' | 'not_allowed'; message?: string };
+
+type ReceiptCheck = {
+    checking: boolean;
+    status: PendingReceiptStatus;
+    message: string;
+    autoAttempts: number;
+    exhausted: boolean;
+    nextRetryAt: number | null;
+};
 type CommandFeedback = { target: string | undefined; error?: string; notice?: string };
 type Deletion = { requestId: string; revision: number; id: string; sessionId: string };
 const emptyJournal: DotsWorkspaceCommandState[] = [];
-const receiptCheckInterval = 5000;
+const emptyReconciledArchives: ReconciledDotArchive[] = [];
+const emptyAbandonedIds = new Set<string>();
+const workPollInterval = 5000;
+const RECEIPT_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000] as const;
+const UNKNOWN_BACKOFF_MS = [5_000, 15_000] as const;
+
+class ArchiveReconcileError extends Error {
+    readonly reason: DotArchiveIssueReason | 'workspace_binding_changed';
+    constructor(reason: DotArchiveIssueReason | 'workspace_binding_changed') {
+        super(reason);
+        this.reason = reason;
+    }
+}
+
+function archiveIssueMessage(label: string, reason: DotArchiveIssueReason): string {
+    switch (reason) {
+        case 'unauthorized':
+            return `已删除的 Dot「${label}」本地会话归档未能核实：当前账号无权访问该会话，历史记录未改动。`;
+        case 'network_error':
+            return `已删除的 Dot「${label}」本地会话归档未能完成：网络或服务暂不可用，历史记录仍保留，可重试本地归档。`;
+        case 'unloaded':
+            return `已删除的 Dot「${label}」本地会话尚未加载完成或无法解密，未能完成本地归档；历史记录仍保留，可重试本地归档。`;
+        case 'binding_mismatch':
+            return `已删除的 Dot「${label}」对应会话绑定与当前记录不一致，已停止自动归档以免误影响其他 Dot。`;
+        case 'archive_failed':
+            return `宿主已删除 Dot「${label}」，但本地会话归档尚未完成；历史记录仍保留，可单独重试本地归档。`;
+    }
+}
 
 // Cache only bounded views, keyed by credentials, relay, workspace and detail.
 const readResults = new Map<string, TestloopDotsSnapshot>();
@@ -74,8 +126,15 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const encryption = sync.encryption;
     const commandScope = React.useMemo(() => encryption?.anonID ? { encryption, serverUrl: server, sessionId, workspaceId } : null,
         [encryption, server, sessionId, workspaceId]);
-    const [journal, setJournal] = React.useState<{ scope: typeof commandScope; states: DotsWorkspaceCommandState[] } | null>(null);
+    const [journal, setJournal] = React.useState<{
+        scope: typeof commandScope;
+        states: DotsWorkspaceCommandState[];
+        reconciledArchives: ReconciledDotArchive[];
+        abandonedIds: Set<string>;
+    } | null>(null);
     const states = journal && journal.scope === commandScope ? journal.states : emptyJournal;
+    const reconciledArchives = journal && journal.scope === commandScope ? journal.reconciledArchives : emptyReconciledArchives;
+    const abandonedIds = journal && journal.scope === commandScope ? journal.abandonedIds : emptyAbandonedIds;
     const journalRead = React.useRef(0);
     const [live, setLive] = React.useState<{ key: string; snapshot: TestloopDotsSnapshot } | null>(null);
     const workOffsets = React.useMemo(() => ({ activeOffset: 0, historyOffset: 0 }), [readKey]);
@@ -94,15 +153,20 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const inFlightRead = React.useRef<{ epoch: number; promise: Promise<void> } | null>(null);
     const [error, setError] = React.useState<string | null>(null);
     const [checks, setChecks] = React.useState<Record<string, ReceiptCheck>>({});
-    const [archiveErrors, setArchiveErrors] = React.useState<Record<string, string>>({});
+    const checksRef = React.useRef(checks);
+    checksRef.current = checks;
+    const [archiveIssuesByDot, setArchiveIssuesByDot] = React.useState<Record<string, Omit<DotArchiveIssue, 'pending'>>>({});
     const [archivePendingIds, setArchivePendingIds] = React.useState<string[]>([]);
     const generation = React.useRef(0), recovered = React.useRef(false), mounted = React.useRef(true);
     const receiptChecks = React.useMemo(() => new Map<string, Promise<void>>(), [scope]);
     // Feedback is for operations observed by this view. Historical receipts still update the directory.
     const observed = React.useMemo(() => new Set<string>(), [scope]);
     const mirroredUpdates = React.useMemo(() => new Set<string>(), [scope]);
+    const attemptedArchivesInView = React.useMemo(() => new Set<string>(), [scope]);
     const latestProjection = React.useRef(raw);
     latestProjection.current = raw;
+    const reconciledArchivesRef = React.useRef(reconciledArchives);
+    reconciledArchivesRef.current = reconciledArchives;
     React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
     const sameAccount = React.useCallback(() => !!token && auth.isAuthenticated
         && sync.getCredentials()?.token === token && sync.getCredentials()?.secret === secret && getServerUrl() === server,
@@ -115,8 +179,14 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const restoreJournal = React.useCallback(async () => {
         if (!commandScope) throw new Error('dots_command_encryption_unavailable');
         const version = ++journalRead.current;
-        const loaded = await loadDotsWorkspaceCommandStates(commandScope);
-        if (version === journalRead.current && mounted.current && validBinding()) setJournal({ scope: commandScope, states: loaded });
+        const [loadedStates, loadedArchives, loadedAbandoned] = await Promise.all([
+            loadDotsWorkspaceCommandStates(commandScope),
+            loadReconciledDotArchives(commandScope),
+            loadAbandonedDotsCommandIds(commandScope),
+        ]);
+        if (version === journalRead.current && mounted.current && validBinding()) {
+            setJournal({ scope: commandScope, states: loadedStates, reconciledArchives: loadedArchives, abandonedIds: loadedAbandoned });
+        }
     }, [commandScope, validBinding]);
     React.useEffect(() => commandScope ? subscribeDotsWorkspaceCommand(commandScope, () => {
         void restoreJournal().catch(() => {
@@ -128,7 +198,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const epoch = ++generation.current;
         recovered.current = false;
         inFlightRead.current = null; setRefreshing(false); setReadError(null);
-        setReadyScope(null); setChecks({}); setError(null); setArchiveErrors({});
+        setReadyScope(null); setChecks({}); setError(null); setArchiveIssuesByDot({});
         if (active && sameAccount()) void sync.ensureSessionReady(sessionId).then(async () => {
             if (epoch !== generation.current || !mounted.current) return;
             if (!validBinding()) throw new Error('workspace_binding_changed');
@@ -234,30 +304,66 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         return promise;
     }, [sessionId, workspaceId, detailDotId, readKey, active, validBinding, workOffsets, workRequest]);
 
-    const checkCommand = React.useCallback((command: DotsWorkspaceCommand): Promise<void> => {
+    const checkCommand = React.useCallback((command: DotsWorkspaceCommand, options?: { manual?: boolean; attempt?: number }): Promise<void> => {
         if (!commandScope || !validBinding()) return Promise.resolve();
         const { requestId } = command;
         const existing = receiptChecks.get(requestId);
         if (existing) return existing;
         const epoch = generation.current;
-        const report = (message: string, checking = false) => {
-            if (mounted.current && generation.current === epoch && validBinding())
-                setChecks(previous => ({ ...previous, [requestId]: { checking, message } }));
+        const attemptNumber = options?.manual ? 0 : (options?.attempt ?? 0);
+        const setCheck = (next: ReceiptCheck | null) => {
+            if (!mounted.current || generation.current !== epoch || !validBinding()) return;
+            setChecks(previous => {
+                if (!next) {
+                    if (!(requestId in previous)) return previous;
+                    const copy = { ...previous }; delete copy[requestId]; return copy;
+                }
+                return { ...previous, [requestId]: next };
+            });
         };
-        report('正在核对原请求回执…', true);
+        const previousStatus = checksRef.current[requestId]?.status ?? 'pending';
+        setCheck({
+            checking: true,
+            status: previousStatus,
+            message: '正在核对原请求回执…',
+            autoAttempts: attemptNumber,
+            exhausted: false,
+            nextRetryAt: null,
+        });
         const attempt = (async () => {
             try {
                 const result = await readDotsWorkspaceCommandReceipt(sessionId, workspaceId, command);
                 if (!validBinding()) return;
                 if (isTerminalDotsWorkspaceResult(result)) {
                     await settleDotsWorkspaceCommand(commandScope, command, result);
+                    setCheck(null);
                     if (mounted.current && generation.current === epoch && validBinding()) void refreshDirectory();
                 } else {
-                    report(result.status === 'unknown' ? '宿主尚未找到原请求，已保留请求编号。'
-                        : '宿主已登记原请求，仍在处理中。');
+                    const status: PendingReceiptStatus = result.status === 'unknown' ? 'unknown'
+                        : result.status === 'processing' ? 'processing' : 'queued';
+                    const schedule = status === 'unknown' ? UNKNOWN_BACKOFF_MS : RECEIPT_BACKOFF_MS;
+                    const exhausted = attemptNumber >= schedule.length;
+                    const nextRetryAt = exhausted ? null : Date.now() + schedule[attemptNumber];
+                    const message = status === 'unknown'
+                        ? (exhausted
+                            ? '宿主尚未找到原请求，已保留请求编号；自动核对已暂停，可手动核对回执或放弃等待。'
+                            : '宿主尚未找到原请求，已保留请求编号。')
+                        : (exhausted
+                            ? '宿主已登记原请求，仍在处理中；自动核对已暂停，可手动核对回执。'
+                            : '宿主已登记原请求，仍在处理中。');
+                    setCheck({ checking: false, status, message, autoAttempts: attemptNumber, exhausted, nextRetryAt });
                 }
             } catch {
-                report('暂时无法核对回执，已保留原请求。可检查连接与宿主版本后再核对。');
+                const exhausted = attemptNumber >= RECEIPT_BACKOFF_MS.length;
+                const nextRetryAt = exhausted ? null : Date.now() + RECEIPT_BACKOFF_MS[attemptNumber];
+                setCheck({
+                    checking: false,
+                    status: 'unconfirmed',
+                    message: '暂时无法核对回执，已保留原请求。可检查连接与宿主版本后再核对。',
+                    autoAttempts: attemptNumber,
+                    exhausted,
+                    nextRetryAt,
+                });
             } finally {
                 receiptChecks.delete(requestId);
             }
@@ -270,12 +376,74 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const latestWaiting = React.useRef(waiting);
     latestWaiting.current = waiting;
     const checkPending = React.useCallback(async () => {
-        await Promise.all(latestWaiting.current.map(checkCommand));
+        await Promise.all(latestWaiting.current.map(command => checkCommand(command, { manual: true })));
     }, [checkCommand]);
     const checkReceipt = (requestId: string) => {
         const command = latestWaiting.current.find(item => item.requestId === requestId);
-        return command ? checkCommand(command) : Promise.resolve();
+        return command ? checkCommand(command, { manual: true }) : Promise.resolve();
     };
+    const abandonPending = React.useCallback(async (requestId: string): Promise<AbandonPendingResult> => {
+        if (!commandScope || !validBinding()) return { ok: false, outcome: 'not_allowed' };
+        const command = latestWaiting.current.find(item => item.requestId === requestId);
+        const currentCheck = checksRef.current[requestId];
+        if (!command || currentCheck?.status !== 'unknown' || currentCheck.checking) {
+            return { ok: false, outcome: 'not_allowed' };
+        }
+        const inFlight = receiptChecks.get(requestId);
+        if (inFlight) await inFlight;
+        if (!validBinding()) return { ok: false, outcome: 'not_allowed' };
+        const refreshed = latestWaiting.current.find(item => item.requestId === requestId);
+        if (!refreshed) return { ok: false, outcome: 'settled' };
+        const epoch = generation.current;
+        const setCheck = (next: ReceiptCheck | null) => {
+            if (!mounted.current || generation.current !== epoch || !validBinding()) return;
+            setChecks(previous => {
+                if (!next) {
+                    if (!(requestId in previous)) return previous;
+                    const copy = { ...previous }; delete copy[requestId]; return copy;
+                }
+                return { ...previous, [requestId]: next };
+            });
+        };
+        setCheck({ ...currentCheck, checking: true, message: '正在与宿主最终核对原请求…', nextRetryAt: null });
+        try {
+            const result = await readDotsWorkspaceCommandReceipt(sessionId, workspaceId, refreshed);
+            if (!validBinding()) return { ok: false, outcome: 'not_allowed' };
+            if (isTerminalDotsWorkspaceResult(result)) {
+                await settleDotsWorkspaceCommand(commandScope, refreshed, result);
+                setCheck(null);
+                if (mounted.current && generation.current === epoch && validBinding()) void refreshDirectory();
+                return { ok: false, outcome: 'settled', message: '核对到宿主已返回最终回执，已按最新结果更新。' };
+            }
+            if (result.status !== 'unknown') {
+                const status: PendingReceiptStatus = result.status === 'processing' ? 'processing' : 'queued';
+                setCheck({
+                    checking: false,
+                    status,
+                    message: '宿主已登记原请求，仍在处理中。',
+                    autoAttempts: 0,
+                    exhausted: false,
+                    nextRetryAt: Date.now() + RECEIPT_BACKOFF_MS[0],
+                });
+                return { ok: false, outcome: 'in_progress', message: '宿主已登记原请求，仍在处理中，不能放弃。' };
+            }
+            const discarded = await discardDotsWorkspaceCommand(commandScope, refreshed);
+            if (discarded && validBinding()) await restoreJournal().catch(() => {});
+            setCheck(null);
+            if (mounted.current && generation.current === epoch && validBinding()) void refreshDirectory();
+            return discarded ? { ok: true, outcome: 'abandoned' } : { ok: false, outcome: 'settled' };
+        } catch {
+            setCheck({
+                checking: false,
+                status: 'unconfirmed',
+                message: '暂时无法连接宿主核实原请求，未清理本地记录，请恢复连接后重试。',
+                autoAttempts: 0,
+                exhausted: false,
+                nextRetryAt: Date.now() + RECEIPT_BACKOFF_MS[0],
+            });
+            return { ok: false, outcome: 'unconfirmed', message: '暂时无法连接宿主核实原请求，未清理本地记录，请恢复连接后重试。' };
+        }
+    }, [commandScope, validBinding, receiptChecks, sessionId, workspaceId, refreshDirectory, restoreJournal]);
 
     const submit = React.useCallback(async (request: DotsWorkspaceCommand): Promise<boolean> => {
         if (!ready || !commandScope || !validBinding() || !active) return false;
@@ -302,10 +470,21 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 if (current()) void refreshDirectory();
                 return true;
             }
-        } catch {
-            // A transport failure leaves the original request journaled.
+        } catch (cause) {
+            if (isPreEnqueueDotsRejection(cause) && validBinding()) {
+                await settleDotsWorkspaceCommand(commandScope, request, {
+                    schemaVersion: 1,
+                    workspaceId,
+                    requestId: request.requestId,
+                    status: 'rejected',
+                    error: cause.code,
+                }).catch(() => {});
+                if (current()) void refreshDirectory();
+                return true;
+            }
+            // A transport or ambiguous failure leaves the original request journaled.
         }
-        if (current()) void checkCommand(request);
+        if (current()) void checkCommand(request, { manual: true });
         return true;
     }, [ready, commandScope, validBinding, active, observed, sessionId, workspaceId, refreshDirectory, checkCommand]);
 
@@ -382,19 +561,36 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const staleWork = Boolean(pollWork && asOf && Date.now() - Date.parse(asOf) > 30_000);
     useFocusEffect(React.useCallback(() => {
         if (!ready || !active || !pollWork || !online) return;
-        const timer = setInterval(() => void refreshDirectory({ poll: true, keepExpanded: true }), receiptCheckInterval);
+        const timer = setInterval(() => void refreshDirectory({ poll: true, keepExpanded: true }), workPollInterval);
         return () => clearInterval(timer);
     }, [ready, active, pollWork, online, refreshDirectory]));
 
-    const hasPending = waiting.length > 0;
     useFocusEffect(React.useCallback(() => {
         if (ready && active && socketStatus === 'connected') void checkPending();
     }, [ready, active, socketStatus, checkPending]));
-    useFocusEffect(React.useCallback(() => {
-        if (!ready || !active || !hasPending || socketStatus !== 'connected') return;
-        const timer = setInterval(() => void checkPending(), receiptCheckInterval);
-        return () => clearInterval(timer);
-    }, [ready, active, hasPending, socketStatus, checkPending]));
+
+    // Bounded backoff scheduler for pending receipts: never polls forever at 5s.
+    React.useEffect(() => {
+        if (!ready || !active || socketStatus !== 'connected' || !waiting.length) return;
+        const due: { command: DotsWorkspaceCommand; at: number; nextAttempt: number }[] = [];
+        for (const command of waiting) {
+            const check = checks[command.requestId];
+            if (!check || check.checking || check.exhausted || check.nextRetryAt === null) continue;
+            due.push({ command, at: check.nextRetryAt, nextAttempt: check.autoAttempts + 1 });
+        }
+        if (!due.length) return;
+        const earliest = Math.min(...due.map(item => item.at));
+        const waitMs = Math.max(0, earliest - Date.now());
+        const timer = setTimeout(() => {
+            const now = Date.now();
+            for (const item of due) {
+                if (item.at <= now + 50) {
+                    void checkCommand(item.command, { manual: false, attempt: item.nextAttempt });
+                }
+            }
+        }, waitMs);
+        return () => clearTimeout(timer);
+    }, [ready, active, socketStatus, waiting, checks, checkCommand]);
 
     React.useEffect(() => {
         if (!ready || !active || !isLoaded || recovered.current || !commandScope) return;
@@ -402,16 +598,17 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         const occupied = new Set(states.map(state => dotsWorkspaceCommandTarget(state.command)));
         // Legacy chat commands are already sent. Recover the latest unanswered intent per target.
         for (const request of [...history.pendingRequests].reverse()) {
+            if (abandonedIds.has(request.requestId)) continue;
             const target = dotsWorkspaceCommandTarget(request);
             if (occupied.has(target)) continue;
             occupied.add(target);
             void saveDotsWorkspaceCommand(commandScope, request).then(saved => {
-                if (saved) void checkCommand(request);
+                if (saved) void checkCommand(request, { manual: true });
             }).catch(() => {
                 if (mounted.current && validBinding()) setError('旧请求恢复记录尚未保存在本机，请检查设备存储后重试。');
             });
         }
-    }, [ready, active, isLoaded, history.pendingRequests, commandScope, states, validBinding, checkCommand]);
+    }, [ready, active, isLoaded, history.pendingRequests, commandScope, states, abandonedIds, validBinding, checkCommand]);
 
     React.useEffect(() => {
         if (!ready || !active) return;
@@ -427,32 +624,98 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         if (!ready || !active || !snapshot?.ok) return;
         for (const id of retiredDotSessionIds(snapshot, Object.values(storage.getState().sessions))) sync.forgetDeletedDotSession(id);
     }, [ready, active, raw.snapshot, workspaceId]);
-    const reconcileArchive = React.useCallback(async (deletion: Deletion) => {
+    const resolveDeletedDotLabel = React.useCallback((deletion: Deletion): string => {
+        const local = storage.getState().sessions[deletion.sessionId];
+        const localBinding = readTestloopDotsMetadata(local?.metadata);
+        if (localBinding?.kind === 'dot' && localBinding.dotId === deletion.id
+            && localBinding.workspaceId === workspaceId && localBinding.workspaceSessionId === sessionId) {
+            const text = local?.metadata?.summary?.text;
+            if (typeof text === 'string' && text.trim()) return text.trim();
+        }
+        const historicalName = latestProjection.current.dotNames?.[deletion.id];
+        if (typeof historicalName === 'string' && historicalName.trim()) return historicalName.trim();
+        return `${deletion.id.slice(0, 8)}（会话 ${deletion.sessionId.slice(0, 12)}）`;
+    }, [sessionId, workspaceId]);
+
+    const reconcileArchive = React.useCallback(async (deletion: Deletion, options?: { force?: boolean }) => {
         if (!validBinding()) return;
+        const matchesBinding = (binding: ReturnType<typeof readTestloopDotsMetadata>) =>
+            binding?.kind === 'dot' && binding.dotId === deletion.id
+            && binding.workspaceId === workspaceId && binding.workspaceSessionId === sessionId;
+        const alreadyMarked = reconciledArchivesRef.current.some(
+            item => item.dotId === deletion.id && item.dotSessionId === deletion.sessionId
+        );
+        if (!options?.force && attemptedArchivesInView.has(deletion.requestId)) return;
         const existing = storage.getState().sessions[deletion.sessionId];
-        if (existing?.active === false && existing.metadata?.lifecycleState === 'archived') {
-            setArchiveErrors(previous => {
+        const existingArchived = existing?.active === false && existing.metadata?.lifecycleState === 'archived';
+        if (existing && existingArchived && matchesBinding(readTestloopDotsMetadata(existing.metadata))) {
+            attemptedArchivesInView.add(deletion.requestId);
+            setArchiveIssuesByDot(previous => {
                 if (!(deletion.id in previous)) return previous;
                 const next = { ...previous }; delete next[deletion.id]; return next;
             });
+            if (!alreadyMarked && commandScope) {
+                void saveReconciledDotArchive(commandScope, {
+                    dotId: deletion.id, dotSessionId: deletion.sessionId, requestId: deletion.requestId, outcome: 'archived',
+                }).catch(() => {});
+            }
             return;
         }
+        // Already authoritatively reconciled as archived or missing on Relay; skip unless local state contradicts it or user explicitly retries.
+        if (!options?.force && alreadyMarked && !existing) {
+            attemptedArchivesInView.add(deletion.requestId);
+            return;
+        }
+        attemptedArchivesInView.add(deletion.requestId);
 
         const archiveKey = JSON.stringify([server, token, secret, sessionId, workspaceId, deletion.id]);
         let attempt = archiveAttempts.get(archiveKey);
         if (!attempt) {
             attempt = (async () => {
-                await sync.ensureSessionReady(deletion.sessionId);
-                if (!validBinding()) throw new Error('workspace_binding_changed');
-                const binding = readTestloopDotsMetadata(storage.getState().sessions[deletion.sessionId]?.metadata);
-                if (binding?.kind !== 'dot' || binding.dotId !== deletion.id || binding.workspaceId !== workspaceId
-                    || binding.workspaceSessionId !== sessionId) throw new Error('dot_binding_changed');
+                const inspectStatus = typeof sync.inspectSessionById === 'function'
+                    ? await sync.inspectSessionById(deletion.sessionId)
+                    : await sync.ensureSessionReady(deletion.sessionId).then(() => 'ready' as const, () => 'unloaded' as const);
+                if (!validBinding()) throw new ArchiveReconcileError('workspace_binding_changed');
+                if (inspectStatus === 'missing') {
+                    const current = latestProjection.current.snapshot;
+                    if (current?.ok && current.revision >= deletion.revision
+                        && !current.dots.some(dot => dot.id === deletion.id || dot.sessionId === deletion.sessionId)
+                        && commandScope) {
+                        await saveReconciledDotArchive(commandScope, {
+                            dotId: deletion.id, dotSessionId: deletion.sessionId, requestId: deletion.requestId, outcome: 'missing',
+                        }).catch(() => {});
+                    }
+                    return;
+                }
+                if (inspectStatus === 'unauthorized' || inspectStatus === 'network_error' || inspectStatus === 'unloaded') {
+                    throw new ArchiveReconcileError(inspectStatus);
+                }
+                const hydrated = storage.getState().sessions[deletion.sessionId];
+                const binding = readTestloopDotsMetadata(hydrated?.metadata);
+                if (!matchesBinding(binding)) throw new ArchiveReconcileError('binding_mismatch');
                 // A newer projection may have revived the same id. Never archive
                 // a live binding on the strength of an older deletion receipt.
                 const current = latestProjection.current.snapshot;
                 if (!current?.ok || current.revision < deletion.revision
                     || current.dots.some(dot => dot.id === deletion.id || dot.sessionId === deletion.sessionId)) return;
-                await sessionArchiveTestloopDot(deletion.sessionId, deletion.id);
+                if (hydrated?.active === false && hydrated.metadata?.lifecycleState === 'archived') {
+                    if (commandScope) {
+                        await saveReconciledDotArchive(commandScope, {
+                            dotId: deletion.id, dotSessionId: deletion.sessionId, requestId: deletion.requestId, outcome: 'archived',
+                        }).catch(() => {});
+                    }
+                    return;
+                }
+                try {
+                    await sessionArchiveTestloopDot(deletion.sessionId, deletion.id);
+                } catch {
+                    throw new ArchiveReconcileError('archive_failed');
+                }
+                if (commandScope && validBinding()) {
+                    await saveReconciledDotArchive(commandScope, {
+                        dotId: deletion.id, dotSessionId: deletion.sessionId, requestId: deletion.requestId, outcome: 'archived',
+                    }).catch(() => {});
+                }
             })();
             archiveAttempts.set(archiveKey, attempt);
             const running = attempt;
@@ -463,26 +726,40 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
             });
         }
         setArchivePendingIds(previous => previous.includes(deletion.id) ? previous : [...previous, deletion.id]);
-        setArchiveErrors(previous => {
+        setArchiveIssuesByDot(previous => {
             if (!(deletion.id in previous)) return previous;
             const next = { ...previous }; delete next[deletion.id]; return next;
         });
         try {
             await attempt;
             if (!mounted.current || !validBinding()) return;
-            setArchiveErrors(previous => {
+            setArchiveIssuesByDot(previous => {
                 if (!(deletion.id in previous)) return previous;
                 const next = { ...previous }; delete next[deletion.id]; return next;
             });
-        } catch {
+        } catch (cause) {
+            if (cause instanceof ArchiveReconcileError && cause.reason === 'workspace_binding_changed') return;
             if (mounted.current && validBinding()) {
-                setArchiveErrors(previous => ({ ...previous,
-                    [deletion.id]: '宿主已删除 Dot，但本地会话归档尚未完成；历史记录仍保留，可单独重试本地归档。' }));
+                const reason: DotArchiveIssueReason = cause instanceof ArchiveReconcileError && cause.reason !== 'workspace_binding_changed'
+                    ? cause.reason : 'archive_failed';
+                const label = resolveDeletedDotLabel(deletion);
+                setArchiveIssuesByDot(previous => ({
+                    ...previous,
+                    [deletion.id]: {
+                        dotId: deletion.id,
+                        sessionId: deletion.sessionId,
+                        requestId: deletion.requestId,
+                        label,
+                        reason,
+                        message: archiveIssueMessage(label, reason),
+                        canRetry: reason !== 'binding_mismatch',
+                    },
+                }));
             }
         } finally {
             if (mounted.current && validBinding()) setArchivePendingIds(previous => previous.filter(id => id !== deletion.id));
         }
-    }, [sessionId, workspaceId, validBinding, server, token, secret]);
+    }, [sessionId, workspaceId, validBinding, server, token, secret, commandScope, resolveDeletedDotLabel, attemptedArchivesInView]);
 
     React.useEffect(() => {
         if (!ready || !active) return;
@@ -491,10 +768,12 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     const retryArchive = React.useCallback((dotId?: string) => {
         for (const deletion of confirmedDeletions) {
             if (dotId && deletion.id !== dotId) continue;
-            if (!dotId && !archiveErrors[deletion.id]) continue;
-            void reconcileArchive(deletion);
+            const issue = archiveIssuesByDot[deletion.id];
+            if (!dotId && !issue) continue;
+            if (issue && !issue.canRetry) continue;
+            void reconcileArchive(deletion, { force: true });
         }
-    }, [confirmedDeletions, archiveErrors, reconcileArchive]);
+    }, [confirmedDeletions, archiveIssuesByDot, reconcileArchive]);
     React.useEffect(() => {
         if (!ready || !active) return;
         for (const { command, result } of states) {
@@ -521,11 +800,21 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     }, [active, ready, states, observed, mirroredUpdates, validBinding, sessionId, workspaceId]);
 
     const visible = (command: DotsWorkspaceCommand) => !detailDotId || dotsWorkspaceCommandTarget(command) === detailDotId;
-    const pendingCommands = ready ? waiting.filter(visible).map(request => ({
-        request, checking: checks[request.requestId]?.checking ?? false,
-        message: checks[request.requestId]?.message ?? '正在等待后台回执，可核对原请求。',
-    })) : [];
+    const pendingCommands = ready ? waiting.filter(visible).map(request => {
+        const check = checks[request.requestId];
+        return {
+            request,
+            checking: check?.checking ?? false,
+            status: check?.status ?? ('pending' as PendingReceiptStatus),
+            exhausted: check?.exhausted ?? false,
+            canAbandon: check?.status === 'unknown' && !(check?.checking ?? false),
+            message: check?.message ?? '正在等待后台回执，可核对原请求。',
+        };
+    }) : [];
     const pendingFor = (dotId?: string) => pendingCommands.find(({ request }) => dotsWorkspaceCommandTarget(request) === dotId);
+    const archiveIssues: DotArchiveIssue[] = ready
+        ? Object.values(archiveIssuesByDot).map(issue => ({ ...issue, pending: archivePendingIds.includes(issue.dotId) }))
+        : [];
 
     const feedback = ready ? states.flatMap<CommandFeedback>(({ command, result }) => {
         if (!result || !visible(command) || !observed.has(command.requestId)
@@ -561,10 +850,11 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         stale: ready && (!online || readError !== null || staleWork),
         error: feedback.findLast(result => result.error)?.error ?? workspaceError, errorFor,
         notice: feedback.findLast(result => result.notice)?.notice ?? null,
-        archiveError: ready ? Object.values(archiveErrors)[0] ?? null : null,
+        archiveError: archiveIssues[0]?.message ?? null,
+        archiveIssues,
         archivePending: ready && archivePendingIds.length > 0,
         resultFor: (requestId: string) => ready ? states.find(state => state.command.requestId === requestId && visible(state.command))?.result : undefined,
-        submit, refresh, checkReceipt, retryArchive, loadDispatchOptions, loadProjectOptions, resolveProject,
+        submit, refresh, checkReceipt, abandonPending, retryArchive, loadDispatchOptions, loadProjectOptions, resolveProject,
         actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
     };
 }

@@ -84,6 +84,64 @@ export function sessionRoutes(app: Fastify) {
         });
     });
 
+    // Single session lookup by ID (authoritative within the authenticated account, beyond the top-150 recent list)
+    app.get('/v1/sessions/:sessionId', {
+        schema: {
+            params: z.object({
+                sessionId: z.string().min(1).max(200)
+            })
+        },
+        preHandler: app.authenticate,
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+
+        const session = await db.session.findUnique({
+            where: { id: sessionId, accountId: userId },
+            select: {
+                id: true,
+                seq: true,
+                createdAt: true,
+                updatedAt: true,
+                metadata: true,
+                metadataVersion: true,
+                agentState: true,
+                agentStateVersion: true,
+                dataEncryptionKey: true,
+                projectId: true,
+                avatarRef: true,
+                avatarPreview: true,
+                avatarVersion: true,
+                active: true,
+                lastActiveAt: true,
+            }
+        });
+
+        if (!session) {
+            return reply.code(404).send({ error: 'Session not found', code: 'session_not_found' });
+        }
+
+        return reply.send({
+            session: {
+                id: session.id,
+                seq: session.seq,
+                createdAt: session.createdAt.getTime(),
+                updatedAt: session.updatedAt.getTime(),
+                active: session.active,
+                activeAt: session.lastActiveAt.getTime(),
+                metadata: session.metadata,
+                metadataVersion: session.metadataVersion,
+                agentState: session.agentState,
+                agentStateVersion: session.agentStateVersion,
+                dataEncryptionKey: session.dataEncryptionKey ? Buffer.from(session.dataEncryptionKey).toString('base64') : null,
+                projectId: session.projectId,
+                avatar: sessionAvatar(session),
+                avatarVersion: session.avatarVersion,
+                lastMessage: null
+            }
+        });
+    });
+
     // V2 Sessions API - Active sessions only
     app.get('/v2/sessions/active', {
         preHandler: app.authenticate,

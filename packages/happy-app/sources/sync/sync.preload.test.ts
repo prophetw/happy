@@ -437,6 +437,53 @@ describe('Dots directory Sync integration', () => {
         expect(fetcher.mock.calls[0][0]).toBe('https://example.invalid/v1/sessions');
         expect(mocks.state.sessions['old-manager'].metadata).toEqual(workspaceMetadata);
     });
+
+    it('inspects sessions beyond top-150 by ID and distinguishes ready, missing, ambiguous 404 fallback, unauthorized, unloaded, and network errors', async () => {
+        engine.encryption.getSessionBlobKey = vi.fn((id: string) => id === 'broken-key' ? null : new Uint8Array([9]));
+        const archivedMeta = { lifecycleState: 'archived', testloopDots: { schemaVersion: 1, kind: 'dot', workspaceId: '11111111-1111-4111-8111-111111111111', workspaceSessionId: 'old-manager', dotId: '22222222-2222-4222-8222-222222222222' } };
+
+        // 1. Direct GET /v1/sessions/:id -> found & ready
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({ session: row('beyond-150', archivedMeta) })));
+        await expect(engine.inspectSessionById('beyond-150')).resolves.toBe('ready');
+        expect(mocks.state.sessions['beyond-150']).toMatchObject({ id: 'beyond-150', active: false, metadata: archivedMeta });
+
+        // 2. Authoritative 404 { code: 'session_not_found' } -> missing
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Session not found', code: 'session_not_found' }, { status: 404 })));
+        await expect(engine.inspectSessionById('gone-session')).resolves.toBe('missing');
+
+        // 3. Ambiguous 404 (legacy server without GET /v1/sessions/:id) -> falls back to paginated /v2/sessions
+        const fallbackFound = vi.fn()
+            .mockResolvedValueOnce(Response.json({ message: 'Route GET:/v1/sessions/legacy-old not found', statusCode: 404 }, { status: 404 }))
+            .mockResolvedValueOnce(Response.json({ sessions: [row('newer-1')], hasNext: true, nextCursor: 'cursor_v1_newer-1' }))
+            .mockResolvedValueOnce(Response.json({ sessions: [row('legacy-old', archivedMeta)], hasNext: true, nextCursor: 'cursor_v1_legacy-old' }));
+        vi.stubGlobal('fetch', fallbackFound);
+        await expect(engine.inspectSessionById('legacy-old')).resolves.toBe('ready');
+        // Stopped early on page 2 without fetching page 3, and only decrypted the matched session
+        expect(fallbackFound).toHaveBeenCalledTimes(3);
+        expect(mocks.state.sessions['legacy-old']).toMatchObject({ id: 'legacy-old', metadata: archivedMeta });
+
+        // 4. Ambiguous 404 + full v2 scan completes without target -> authoritative missing
+        const fallbackMissing = vi.fn()
+            .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+            .mockResolvedValueOnce(Response.json({ sessions: [row('other-1')], hasNext: false, nextCursor: null }));
+        vi.stubGlobal('fetch', fallbackMissing);
+        await expect(engine.inspectSessionById('legacy-missing')).resolves.toBe('missing');
+
+        // 5. Ambiguous 404 + v2 fails with 503 -> network_error (NEVER treated as missing)
+        const fallbackFail = vi.fn()
+            .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+            .mockResolvedValueOnce(new Response('down', { status: 503 }));
+        vi.stubGlobal('fetch', fallbackFail);
+        await expect(engine.inspectSessionById('legacy-error')).resolves.toBe('network_error');
+
+        // 6. Unauthorized (401/403)
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('denied', { status: 403 })));
+        await expect(engine.inspectSessionById('denied-session')).resolves.toBe('unauthorized');
+
+        // 7. Found but missing blob key / undecryptable -> unloaded (NEVER ready or missing)
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({ session: row('broken-key', archivedMeta) })));
+        await expect(engine.inspectSessionById('broken-key')).resolves.toBe('unloaded');
+    });
 });
 
 describe('chat preload sync integration', () => {

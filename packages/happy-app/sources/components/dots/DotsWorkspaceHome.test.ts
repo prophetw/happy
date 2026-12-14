@@ -863,3 +863,65 @@ it('keeps identical happy projects separate by machine when showing names and sa
     expect(mocks.submit.mock.lastCall?.[0].projectSelection).toEqual({ revision, projects: [{ machineID: machineIDs[1], projectID: 'happy' }] });
     await act(async () => renderer.unmount());
 });
+
+it('renders per-Dot archive issues distinctly from active Dot pending commands and supports confirmed abandon for unknown receipts', async () => {
+    const retryArchive = vi.fn();
+    const checkReceipt = vi.fn();
+    const abandonPending = vi.fn(async () => ({ ok: true, outcome: 'abandoned' as const }));
+    const archivedDotId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mismatchedDotId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    mocks.data = {
+        retryArchive,
+        checkReceipt,
+        abandonPending,
+        archiveIssues: [
+            {
+                dotId: archivedDotId, sessionId: 'old-s1', requestId: 'r1', label: '历史测试 Dot',
+                reason: 'network_error', message: '已删除的 Dot「历史测试 Dot」本地会话归档未能完成：网络或服务暂不可用，历史记录仍保留，可重试本地归档。',
+                canRetry: true, pending: false,
+            },
+            {
+                dotId: mismatchedDotId, sessionId: 'old-s2', requestId: 'r2', label: '错绑 Dot',
+                reason: 'binding_mismatch', message: '已删除的 Dot「错绑 Dot」对应会话绑定与当前记录不一致，已停止自动归档以免误影响其他 Dot。',
+                canRetry: false, pending: false,
+            },
+        ],
+        pendingCommands: [
+            {
+                request: { schemaVersion: 1, requestId: 'req-unknown', action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction },
+                checking: false, status: 'unknown', exhausted: true, canAbandon: true,
+                message: '宿主尚未找到原请求，已保留请求编号；自动核对已暂停，可手动核对回执或放弃等待。',
+            },
+        ],
+        pending: {
+            request: { schemaVersion: 1, requestId: 'req-unknown', action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction },
+            checking: false, status: 'unknown', exhausted: true, canAbandon: true,
+            message: '宿主尚未找到原请求，已保留请求编号；自动核对已暂停，可手动核对回执或放弃等待。',
+        },
+    };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => {
+        renderer = create(React.createElement(DotsWorkspacePanel, {
+            session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true,
+        }));
+    });
+    const allText = texts(renderer).join('\n');
+    expect(allText).toContain('历史测试 Dot');
+    expect(allText).toContain('错绑 Dot');
+    expect(allText).toContain('更新「写作助理」');
+    // Retry button exists only for retryable Dot and passes its specific dotId
+    await press(button(renderer, '重试「历史测试 Dot」的本地归档'));
+    expect(retryArchive).toHaveBeenCalledExactlyOnceWith(archivedDotId);
+    expect(button(renderer, '重试「错绑 Dot」的本地归档')).toBeUndefined();
+
+    // Abandon button triggers confirmation modal then calls abandonPending
+    mocks.confirm.mockResolvedValueOnce(true);
+    await press(button(renderer, '放弃更新「写作助理」的本地等待'));
+    expect(mocks.confirm).toHaveBeenCalledOnce();
+    expect(abandonPending).toHaveBeenCalledExactlyOnceWith('req-unknown');
+
+    // Also exposed inside the edit modal so user can unblock editing directly
+    await press(button(renderer, '管理 写作助理'));
+    expect(button(renderer, '放弃编辑表单的本地等待')).toBeDefined();
+    await act(async () => renderer.unmount());
+});

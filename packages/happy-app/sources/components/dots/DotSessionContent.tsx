@@ -758,7 +758,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {workSelected && !selectedTask && staleWorkNotice}
                 {!selectedTask && workFeedback && <Text accessibilityRole={workFeedback.error ? 'alert' : undefined}
                     accessibilityLiveRegion="polite" style={muted}>{workFeedback.text}</Text>}
-                {pending && action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
+                {pending && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    {action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
+                    {pending.canAbandon && action('放弃等待', () => {
+                        void GlobalModal.confirm(
+                            '放弃这条本地等待记录？',
+                            '宿主尚未登记这条请求。放弃只会清理本机等待记录，不会重发原操作。放弃前会再核对一次回执；若宿主已处理，将按最新结果同步。',
+                            { confirmText: '放弃等待', destructive: true },
+                        ).then(confirmed => confirmed ? data.abandonPending?.(pending.request.requestId) : undefined);
+                    }, pending.checking)}
+                </View>}
             </>}
             {aboutSelected ? aboutPanel : todoSelected ? todoPanel : compactPanel && panelTab === 'activity' ? <>
                 {own ? observationPanel('activity') : !workError && <Text accessibilityLiveRegion="polite" style={muted}>正在读取此 Dot 的活动…</Text>}
@@ -805,7 +814,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         <Text accessibilityRole="header" style={body}>旧对话已删除</Text>
         {pending && <>
             <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>
-            {action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {action('核对回执', () => void data.checkReceipt(pending.request.requestId), pending.checking)}
+                {pending.canAbandon && action('放弃等待', () => {
+                    void GlobalModal.confirm(
+                        '放弃这条本地等待记录？',
+                        '宿主尚未登记这条请求。放弃只会清理本机等待记录，不会重发原操作。放弃前会再核对一次回执；若宿主已处理，将按最新结果同步。',
+                        { confirmText: '放弃等待', destructive: true },
+                    ).then(confirmed => confirmed ? data.abandonPending?.(pending.request.requestId) : undefined);
+                }, pending.checking)}
+            </View>
         </>}
         {(data.error || error) && <Text accessibilityRole="alert" style={body}>{data.error || error}</Text>}
     </View>;

@@ -323,12 +323,17 @@ export function projectTestloopDotsMessages(messages: readonly WorkspaceMessage[
     received.sort((left, right) => compareDotsWorkspaceSnapshot(left.snapshot, right.snapshot) || compareMessages(left, right));
     const receipts: Record<string, TestloopDotsSnapshot> = Object.create(null);
     const details: Record<string, { data: TestloopDotDetail; asOf: string }> = Object.create(null);
+    const dotNames: Record<string, string> = Object.create(null);
     for (const row of received) {
+        for (const item of row.snapshot.dots) dotNames[item.id] = item.name;
         const view = row.snapshot.workbench;
         if (row.snapshot.ok && view?.detail) details[view.detail.dotId] = { data: view.detail, asOf: view.asOf };
     }
     for (const row of [...received].sort(compareMessages)) receipts[row.snapshot.requestId] = row.snapshot;
     commands.sort(compareMessages);
+    for (const row of commands) {
+        if (row.request.action === 'update' && row.request.name) dotNames[row.request.dotId] = row.request.name;
+    }
     const requests = new Map(commands.map(row => [row.request.requestId, row.request]));
     const deletions: Record<string, { requestId: string; revision: number; id: string; sessionId: string }> = Object.create(null);
     for (const [receiptId, receipt] of Object.entries(receipts)) {
@@ -338,7 +343,7 @@ export function projectTestloopDotsMessages(messages: readonly WorkspaceMessage[
     }
     const pendingRequests = [...requests.values()].filter((request): request is DotsWorkspaceCommand =>
         isDotsWorkspaceCommand(request) && !receipts[request.requestId]);
-    return { snapshot: received.at(-1)?.snapshot ?? null, receipts, deletions, details, pendingRequests };
+    return { snapshot: received.at(-1)?.snapshot ?? null, receipts, deletions, details, dotNames, pendingRequests };
 }
 
 function compareDotsWorkspaceSnapshot(left: TestloopDotsSnapshot, right: TestloopDotsSnapshot) {
@@ -355,14 +360,16 @@ export function isOlderDotsWorkspaceSnapshot(incoming: TestloopDotsSnapshot, cur
 
 export function mergeDotsWorkspaceRead(history: ReturnType<typeof projectTestloopDotsMessages>, live?: TestloopDotsSnapshot) {
     if (!live?.ok) return history;
+    const dotNames = { ...history.dotNames };
+    for (const item of live.dots) dotNames[item.id] = item.name;
     if (live.deletedDots?.length) history = { ...history, deletions: { ...history.deletions,
         ...Object.fromEntries(live.deletedDots.map(deletion => [deletion.requestId, deletion])) } };
     const prior = history.snapshot;
-    if (prior && isOlderDotsWorkspaceSnapshot(live, prior)) return history;
+    if (prior && isOlderDotsWorkspaceSnapshot(live, prior)) return { ...history, dotNames };
     const details = { ...history.details };
     const view = live.workbench;
     if (view?.detail) details[view.detail.dotId] = { data: view.detail, asOf: view.asOf };
-    return { ...history, snapshot: live, details };
+    return { ...history, snapshot: live, details, dotNames };
 }
 
 /** A validated terminal RPC receipt replaces waiting for a synthetic chat reply. */
