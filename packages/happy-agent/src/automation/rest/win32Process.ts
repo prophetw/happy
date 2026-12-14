@@ -37,12 +37,14 @@ export interface Win32ProcessProvider {
 
 let testProvider: Win32ProcessProvider | null = null;
 let cachedBootID: string | null = null;
+let cachedBootTimeMs: number | null = null;
 let cachedOwnerSid: string | null = null;
 
 /** Test-only injection for exercising Windows native identity/tree logic on any OS. */
 export function setWin32ProcessProviderForTests(provider: Win32ProcessProvider | null) {
     testProvider = provider;
     cachedBootID = null;
+    cachedBootTimeMs = null;
     cachedOwnerSid = null;
 }
 
@@ -95,12 +97,18 @@ function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
         ? targetPids.map(p => `ProcessId=${p}`).join(' OR ')
         : '';
 
+    const needHostHeader = cachedBootTimeMs === null || cachedOwnerSid === null;
     return [
         "$ErrorActionPreference='SilentlyContinue'",
-        '$mySid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-        '$os=Get-CimInstance Win32_OperatingSystem',
-        "if (-not $mySid -or -not $os -or -not $os.LastBootUpTime) { exit 2 }",
-        "$bootMs=[int64][Math]::Floor(($os.LastBootUpTime.ToUniversalTime() - [datetime]'1970-01-01Z').TotalMilliseconds)",
+        ...(needHostHeader ? [
+            '$mySid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+            '$os=Get-CimInstance Win32_OperatingSystem',
+            "if (-not $mySid -or -not $os -or -not $os.LastBootUpTime) { exit 2 }",
+            "$bootMs=[int64][Math]::Floor(($os.LastBootUpTime.ToUniversalTime() - [datetime]'1970-01-01Z').TotalMilliseconds)",
+        ] : [
+            `$mySid='${cachedOwnerSid}'`,
+            `$bootMs=[int64]${cachedBootTimeMs}`,
+        ]),
         `$targetSet=New-Object 'System.Collections.Generic.HashSet[int]'`,
         `foreach ($tp in ${pidArrayLiteral}) { [void]$targetSet.Add([int]$tp) }`,
         `$minTicks=[int64]${minTicks}`,
@@ -164,6 +172,7 @@ export function parseWin32SnapshotJson(rawStdout: string, callerPid: number = pr
     const bootID = deriveWin32BootID(parsed.bootMs);
     const currentOwnerSid = parsed.sid.toUpperCase();
     cachedBootID = bootID;
+    cachedBootTimeMs = parsed.bootMs;
     cachedOwnerSid = currentOwnerSid;
     const rawProcs = Array.isArray(parsed.procs) ? parsed.procs : (parsed.procs ? [parsed.procs] : []);
     const processes = new Map<number, Win32ProcessRecord>();
@@ -510,12 +519,18 @@ export function canonicalizeDirectoryForIdentity(cwd: string): string | null {
 
 function querySingleWin32ProcessTwiceSync(pid: number): Win32ProcessSnapshot | null {
     if (process.platform !== 'win32') return null;
+    const needHostHeader = cachedBootTimeMs === null || cachedOwnerSid === null;
     const script = [
         "$ErrorActionPreference='SilentlyContinue'",
-        '$mySid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-        '$os=Get-CimInstance Win32_OperatingSystem',
-        "if (-not $mySid -or -not $os -or -not $os.LastBootUpTime) { exit 2 }",
-        "$bootMs=[int64][Math]::Floor(($os.LastBootUpTime.ToUniversalTime() - [datetime]'1970-01-01Z').TotalMilliseconds)",
+        ...(needHostHeader ? [
+            '$mySid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+            '$os=Get-CimInstance Win32_OperatingSystem',
+            "if (-not $mySid -or -not $os -or -not $os.LastBootUpTime) { exit 2 }",
+            "$bootMs=[int64][Math]::Floor(($os.LastBootUpTime.ToUniversalTime() - [datetime]'1970-01-01Z').TotalMilliseconds)",
+        ] : [
+            `$mySid='${cachedOwnerSid}'`,
+            `$bootMs=[int64]${cachedBootTimeMs}`,
+        ]),
         `$p1=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object -First 1`,
         'if (-not $p1 -or -not $p1.CreationDate -or -not $p1.ExecutablePath) { exit 3 }',
         '$r1=Invoke-CimMethod -InputObject $p1 -MethodName GetOwnerSid',

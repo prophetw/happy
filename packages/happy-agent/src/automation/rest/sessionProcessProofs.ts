@@ -137,8 +137,12 @@ export class SessionProcessProofs {
             if (!target || expected && !sameIdentity(target.identity, LinuxProcessIdentitySchema.parse(expected))) return false;
             const key = `session:${session.id}`, prior = this.store.get<unknown>(key);
             if (prior !== null && !proofSchema.safeParse(prior).success) return false;
-            const current = this.inspect(target.identity.pid, target.directory);
-            if (!current || !sameIdentity(current, target.identity)) return false;
+            // Real Windows readHostProcess already performs an internal atomic double-read
+            // inside querySingleWin32ProcessTwiceSync; avoid spawning a redundant second PowerShell.
+            if (!(process.platform === 'win32' && this.inspect === readHostProcess)) {
+                const current = this.inspect(target.identity.pid, target.directory);
+                if (!current || !sameIdentity(current, target.identity)) return false;
+            }
             if (prior !== null) {
                 const saved = proofSchema.parse(prior);
                 if (saved.machineID === this.machineID && saved.sessionID === session.id && sameHostPath(saved.directory, target.directory)

@@ -74,6 +74,7 @@ export class ScopedWorker {
     private readonly legacyObservations = new Map<string, LegacyObservation>();
     private readonly taskObservations = new Map<string, TaskObservationCache>();
     private readonly legacyChecks = new Map<string, LegacyCheck>();
+    private readonly recentRunningProofs = new Map<string, { pid: number; path: string; at: number }>();
     private readonly legacyReads = new Map<string, Promise<void>>();
     private readonly refinements = new Map<string, Promise<void>>();
     private readonly testCleanups = new Map<string, Promise<void>>();
@@ -189,7 +190,25 @@ export class ScopedWorker {
         const target = session.daemonProcessID === undefined ? session : {
             id: session.id, metadata: { ...(session.metadata as object), hostPid: session.daemonProcessID },
         };
-        if (process === 'running') this.processProofs.recordRunning(target, process);
+        if (process === 'running') {
+            const meta = target.metadata as { hostPid?: unknown; path?: unknown } | null;
+            const pid = Number(meta?.hostPid);
+            const dir = typeof meta?.path === 'string' ? meta.path : '';
+            const nowMs = this.now();
+            const recent = this.recentRunningProofs.get(target.id);
+            const skipRedundantWin32Poll = process === 'running' && globalThis.process.platform === 'win32'
+                && recent !== undefined && recent.pid === pid && sameHostPath(recent.path, dir)
+                && nowMs >= recent.at && nowMs - recent.at < 15_000;
+            if (!skipRedundantWin32Poll) {
+                if (this.processProofs.recordRunning(target, process) && Number.isSafeInteger(pid) && pid > 0 && dir) {
+                    this.recentRunningProofs.set(target.id, { pid, path: dir, at: nowMs });
+                } else {
+                    this.recentRunningProofs.delete(target.id);
+                }
+            }
+        } else {
+            this.recentRunningProofs.delete(target.id);
+        }
         const sessionOwnerVerified = process === 'running' || this.processProofs.verify(target);
         return { sessionOwnerVerified, dispatchable: process === 'unknown' && sessionOwnerVerified };
     }
@@ -237,7 +256,7 @@ export class ScopedWorker {
             if (typeof directory !== 'string' || !statSync(directory).isDirectory()) throw new Error();
             const workspace = registered === undefined ? this.queue.transaction(s => s.workspaces.find(w => w.sessionID === session.id), true) : registered;
             if (workspace) {
-                if (workspace.cwd !== directory) throw new Error();
+                if (!sameHostPath(workspace.cwd, directory)) throw new Error();
                 verifyWorkspace(workspace);
                 return workspaceResources(workspace, session.id, true);
             }
@@ -254,7 +273,7 @@ export class ScopedWorker {
                 this.queue.refineWorkspaceResources(task, workspaceResources(workspace, task.sessionID));
             } else if (!task.workspaceID) {
                 const grant = await this.currentGrant(task), session = await this.localSession(task.sessionID);
-                const project = checkBoundProjects(grant, this.registration, this.now()).find(p => p.directory === (session.metadata as any)?.path);
+                const project = checkBoundProjects(grant, this.registration, this.now()).find(p => sameHostPath(p.directory, String((session.metadata as any)?.path ?? '')));
                 if (!project || task.processID && task.processID !== (session.metadata as any)?.hostPid) return;
                 const binding = { repository: canonicalRepository(project.directory), root: project.directory, cwd: project.directory, execution: { mode: 'legacy' as const, resources: [] } };
                 this.queue.refineWorkspaceResources(task, workspaceResources(binding, task.sessionID), binding);
@@ -1198,7 +1217,7 @@ export class ScopedWorker {
             if (this.dispatchSessionState(session, allowed.data?.process ?? 'unknown').process !== 'stopped') return reply({});
             const directory = (session.metadata as { path: string }).path;
             const w = workspaces.find(w => w.sessionID === sessionID);
-            if (w && w.cwd !== directory) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
+            if (w && !sameHostPath(w.cwd, directory)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
             const preparingTask = () => {
                 const task = this.queue.transaction(state => state.tasks.find(t => t.id === job.id), true);
                 if (task?.state !== 'preparing' || task.dispatched || task.sessionID !== sessionID || task.workspaceID !== w?.id)

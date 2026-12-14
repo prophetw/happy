@@ -84,9 +84,10 @@ export async function notifyDaemonSessionStarted(
   let result: { error?: string } | any;
   let attempts = 0;
 
+  const sessionStartedTimeoutMs = process.platform === 'win32' ? 15_000 : undefined;
   while (true) {
     attempts++;
-    result = await daemonPost('/session-started', payload);
+    result = await daemonPost('/session-started', payload, sessionStartedTimeoutMs);
     if (!result?.error) {
       if (wakeAfterSeq !== undefined && (result?.status !== 'ok' || result.wakeAfterSeq !== wakeAfterSeq)) {
         result = { error: 'The daemon did not acknowledge the Codex wake checkpoint' };
