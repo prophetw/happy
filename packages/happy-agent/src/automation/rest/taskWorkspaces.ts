@@ -3,12 +3,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync, lstatSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve, relative } from 'node:path';
-import { userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { promisify } from 'node:util';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { ApiError } from './schema';
-import { privateDirectory } from './privateFs';
+import { acquireWin32FileLock, privateDirectory } from './privateFs';
 import { cooperativeCheckoutResource, TaskQueue, type Workspace, type Resource } from './taskQueue';
 import { rememberWorkspaceIdentity } from './workspaceIdentity';
 import { reclaimRecord, rememberReclaimCreation } from './workspaceReclaimState';
@@ -40,10 +40,10 @@ export async function workspaceGit(cwd: string, args: string[], lockFD?: number,
     options: { isolatedConfig?: boolean; input?: string; onStdout?: () => void } = {}): Promise<string> {
     return new Promise((resolve, reject) => {
         const stdio = [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] as ('ignore' | 'pipe' | number)[];
-        if (lockFD !== undefined) stdio.push(lockFD);
+        if (lockFD !== undefined && process.platform !== 'win32') stdio.push(lockFD);
         const child = spawn('git', ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','gc.auto=0','-c','maintenance.auto=false','-C',cwd,...args], { stdio,
-            detached: true, env: {...gitEnvironment(),...(indexFile?{GIT_INDEX_FILE:indexFile}:{}),
-                ...(options.isolatedConfig ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } : {})} });
+            detached: process.platform !== 'win32', windowsHide: true, env: {...gitEnvironment(),...(indexFile?{GIT_INDEX_FILE:indexFile}:{}),
+                ...(options.isolatedConfig ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } : {})} });
         child.stdin?.on('error', () => { /* Process exit is handled below. */ });
         child.stdin?.end(options.input);
         let output = '', bytes = 0, timedOut = false;
@@ -54,16 +54,39 @@ export async function workspaceGit(cwd: string, args: string[], lockFD?: number,
             if (bytes <= 1024*1024) output += data;
         });
         child.stderr?.on('data', data => { bytes += data.length; });
-        const stop=(signal:NodeJS.Signals)=>{if(child.pid)try{process.kill(-child.pid,signal);}catch {/* Already exited. */}};
+        const stop=(signal:NodeJS.Signals)=>{if(child.pid)try{if(process.platform==='win32')child.kill(signal);else process.kill(-child.pid,signal);}catch {/* Already exited. */}};
         const timer = setTimeout(() => { timedOut = true;stop('SIGTERM');killTimer=setTimeout(()=>stop('SIGKILL'),750); },timeoutMs);
         const clearTimers=()=>{clearTimeout(timer);clearTimeout(killTimer);};
         child.once('error', () => { clearTimers(); reject(new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503)); });
         child.once('close', code => { clearTimers(); code === 0 && !timedOut && bytes <= 1024*1024 ? resolve(output.trim()) : reject(new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503)); });
     });
 }
+const win32WorkspaceLocks = new Map<number, () => void>();
+let nextWin32WorkspaceLockId = -1;
+
+export function releaseWorkspaceLock(fd: number): void {
+    const winRelease = win32WorkspaceLocks.get(fd);
+    if (winRelease) {
+        win32WorkspaceLocks.delete(fd);
+        winRelease();
+        return;
+    }
+    closeSync(fd);
+}
+
 export async function workspaceLock(directory: string, id: string, shared = false): Promise<number> {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new ApiError('WORKTREE_NOT_MANAGED');
     const locks = join(directory,'workspace-locks'); privateDirectory(locks,true);
+    if (process.platform === 'win32') {
+        try {
+            const release = await acquireWin32FileLock(join(locks, `${id}.win`), 30000);
+            const handle = nextWin32WorkspaceLockId--;
+            win32WorkspaceLocks.set(handle, release);
+            return handle;
+        } catch {
+            throw new ApiError('WORKTREE_PREPARATION_UNCONFIRMED', 503);
+        }
+    }
     const fd = openSync(join(locks,id),constants.O_CREAT|constants.O_RDWR|constants.O_NOFOLLOW,0o600);
     try {
         const stat=fstatSync(fd);if(!stat.isFile()||stat.nlink!==1||stat.uid!==process.getuid?.()||(stat.mode&0o077))throw new ApiError('WORKTREE_PREPARATION_UNCONFIRMED',503);
@@ -83,7 +106,7 @@ const workerLease = new AsyncLocalStorage<LaunchLease>();
 async function useLaunchLease<T>(lease: LaunchLease, action: () => Promise<T>) {
     lease.users++;
     try { return await action(); }
-    finally { if (--lease.users === 0) closeSync(lease.fd); }
+    finally { if (--lease.users === 0) releaseWorkspaceLock(lease.fd); }
 }
 /** A project checkout can have several Dot workspaces. Fence only this physical directory during a local fast-forward. */
 export const checkoutAccessID = (directory:string) => hash('checkout-access:v1:'+directory);
@@ -103,7 +126,7 @@ export async function withWorkspaceAccess<T>(queue: TaskQueue, id: string, actio
         const directory=w.execution.mode==='inspect' && w.execution.source==='checkout' ? w.root : w.cwd;
         if (directory!==w.root && w.execution.candidate?.kind!=='checkout') return run();
         const checkout = await workspaceLock(queue.directory,checkoutAccessID(directory),true);
-        try { return await run(); } finally { closeSync(checkout); }
+        try { return await run(); } finally { releaseWorkspaceLock(checkout); }
     });
 }
 
@@ -183,7 +206,7 @@ export async function finishTestCheckout(queue: TaskQueue, workspace: Workspace)
             await gitAsync(current.root, ['worktree', 'remove', '--', current.cwd], fd);
         } catch { save('retained'); return; }
         save('removed');
-    } finally { closeSync(fd); }
+    } finally { releaseWorkspaceLock(fd); }
 }
 
 /** Coordinate direct Happy starts/resumes with the Owner's final Git action. */
@@ -191,7 +214,7 @@ export async function withManagedWorkspaceLaunch<T>(directory: string, launch: (
     machines = join(userInfo().homedir,'.local/state/happy-control/machines')):Promise<T> {
     let target = resolve(directory);
     try { target=realpathSync(target); } catch { /* A reclaimed path still needs its fence checked. */ }
-    const [machine, kind, id] = relative(machines,target).split('/');
+    const [machine, kind, id] = relative(machines,target).split(/[\\/]/);
     if (kind!=='worktrees' || !/^[a-f0-9]{64}$/.test(machine) || !/^[a-f0-9]{64}$/.test(id)) return launch();
     const queueDirectory=resolve(machines,machine);
     if (!existsSync(queueDirectory)) return launch();
@@ -263,7 +286,8 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             const port=20000+s.workspaces.length;if(port>60000)throw new ApiError('TASK_PORT_RANGE_EXHAUSTED');
             // Ordinary checkout sessions use the Linux system temp directory. Preserve the
             // recorded path for retries and for older Worker/daemon readers.
-            const temporaryDirectory = execution.mode === 'legacy' && !execution.handoff ? '/tmp' : join(queue.directory, 'temporary', id);
+            const systemTmp = process.platform === 'win32' ? realpathSync(tmpdir()) : '/tmp';
+            const temporaryDirectory = execution.mode === 'legacy' && !execution.handoff ? systemTmp : join(queue.directory, 'temporary', id);
             let cwd = input.root;
             if (execution.mode === 'worktree' || candidate?.kind === 'test') cwd = join(queue.directory, 'worktrees', id);
             if (candidate?.kind === 'commit' || restrictedExecution(execution.mode)) cwd = temporaryDirectory;
@@ -279,7 +303,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                 cwd = w.cwd;
             }
             const value: Workspace={id,fingerprint,...(execution.mode === 'worktree' ? {createRequestID:input.requestID} : {}),grantID:input.grantID,projectID:input.projectID,root:input.root,repository,
-                ...(queue.access.machineID ? { managedBy: { machineID: queue.access.machineID, uid: process.getuid!() } } : {}),
+                ...(queue.access.machineID ? { managedBy: { machineID: queue.access.machineID, uid: process.getuid ? process.getuid() : 0 } } : {}),
                 ...(execution.mode === 'worktree' && !candidate && execution.closeout !== 'keep' ? { permanentReclaim: true as const } : {}),
                 cwd,branch:execution.mode === 'worktree' ? `dot-task/${id}` : undefined,baseCommit,execution,candidateTree,
                 options:input.options as Record<string,unknown>|undefined,temporaryDirectory,port,stage:'preparing',preparationPID:process.pid};
@@ -334,7 +358,8 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
                     && row.split('\n').includes('HEAD '+workspace!.baseCommit) && row.split('\n').includes('branch refs/heads/'+workspace!.branch)))
                     throw new ApiError('WORKTREE_BINDING_CHANGED',409);
             }
-            if (workspace.execution.mode !== 'legacy' || workspace.temporaryDirectory !== '/tmp')
+            const systemTmpCheck = process.platform === 'win32' ? realpathSync(tmpdir()) : '/tmp';
+            if (workspace.execution.mode !== 'legacy' || (workspace.temporaryDirectory !== '/tmp' && workspace.temporaryDirectory !== systemTmpCheck))
                 privateDirectory(workspace.temporaryDirectory,true);
             // A partially checked out/conflicting directory is retained. Never reset/force it.
             await verifyReviewCandidate(workspace);
@@ -348,7 +373,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         queue.transaction(s=>{const w=s.workspaces.find(w=>w.id===id)!;w.preparationError=e instanceof ApiError ? e.code : 'WORKTREE_PREPARATION_UNCONFIRMED';});
         if (e instanceof ApiError && ['CANDIDATE_CHANGED', 'CANDIDATE_UNAVAILABLE'].includes(e.code)) queue.releaseCandidate(workspace);
         throw e;
-    } finally {closeSync(fd);}
+    } finally {releaseWorkspaceLock(fd);}
 }
 /** The workspace must stay the same checkout of the same repository, started from the
  * recorded baseline. A task may create, rename or switch to any branch of that repository

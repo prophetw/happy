@@ -6,8 +6,9 @@ import { launchOptionsPolicySchema } from './options';
 import { concurrencyLimit } from './concurrency';
 import { ApiError, directorySelectionSchema, identifier, method, type WorkerRegistration } from './schema';
 import { MetadataStore } from './store';
+import { absoluteSystemPath } from './pathUtils';
 
-const absolute = z.string().startsWith('/').max(4096);
+const absolute = absoluteSystemPath;
 const publicKeyPem = z.string().startsWith('-----BEGIN PUBLIC KEY-----').max(4096);
 
 export const dynamicWorkerInputSchema = z.object({

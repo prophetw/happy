@@ -21,6 +21,7 @@
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn as crossSpawn } from 'cross-spawn';
 import type { PermissionMode } from '@/api/types';
 import type {
   AgentBackend,
@@ -122,7 +123,7 @@ export class AgyBackend implements AgentBackend {
     this.requireOriginalConversation = opts.requireOriginalConversation === true;
     this.printTimeout = opts.printTimeout ?? AGY_PRINT_TIMEOUT;
     this.log = opts.log ?? (() => {});
-    this.spawnFn = opts.spawnFn ?? spawn;
+    this.spawnFn = opts.spawnFn ?? (process.platform === 'win32' ? (crossSpawn as unknown as SpawnFn) : spawn);
     this.maxRetries = opts.maxRetries ?? 3;
     this.onStepUpdate = opts.onStepUpdate;
 

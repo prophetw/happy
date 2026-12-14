@@ -5,8 +5,9 @@ import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { MetadataStore } from './store';
-import { privateDirectory, privateRead } from './privateFs';
+import { privateDirectory, privateRead, acquireWin32FileLockSync, syncDirectory } from './privateFs';
 import { ApiError, QueueLedgerError } from './schema';
+import { absoluteSystemPath } from './pathUtils';
 import { hash, type Journal } from '../journal';
 import type { SendAttempt } from './gateway';
 import { canonicalBody } from './auth';
@@ -54,12 +55,12 @@ const taskSchema = z.object({ id: digest, requestID: identifier, grantID: identi
     reportDigest: digest.optional(), notBefore: z.number().nonnegative().optional(), resultCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(), worktreeDirty: z.boolean().optional(), ownerPID: z.number().int().positive().optional(), processID: z.number().int().positive().optional(), legacy: z.boolean().optional(), createdAt: z.number().nonnegative(), finishedAt: z.number().nonnegative().optional(),
     checkoutDigest: checkoutDigest.optional(), reviewReleased: z.boolean().optional(), testResult: testEvidenceSchema.optional(),
     resourceAt: z.number().int().positive().optional(), startedAt: z.number().int().positive().optional(), endedAt: z.number().int().positive().optional() }).strict();
-const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: identifier, root: z.string().startsWith('/'), cwd: z.string().startsWith('/'), repository: z.string().startsWith('/'),
+const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: identifier, root: absoluteSystemPath, cwd: absoluteSystemPath, repository: absoluteSystemPath,
     permanentReclaim: z.literal(true).optional(), createRequestID: identifier.optional(), closeoutOperations:z.array(z.strictObject({id:identifier,fingerprint:digest})).max(64).optional(), admission: workspaceAdmissionSchema.optional(), closeoutHeld: z.boolean().optional(),
     managedBy: z.object({ machineID: identifier, uid: z.number().int().nonnegative() }).strict().optional(),
     retirement: z.object({ operationID: identifier, phase: z.enum(['retiring','retired']), retainedRef: z.string().max(256), retainedCommit: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict().optional(),
     stage: z.enum(['preparing','ready']).optional(), preparationPID: z.number().int().positive().optional(), preparationError: z.string().optional(), branch: z.string().optional(), baseCommit: z.string().optional(), execution: storedExecutionSchema, fingerprint: digest, sessionID: identifier.optional(),
-    options: z.record(z.string(),z.json()).optional(), resolvedOptions: z.json().optional(), temporaryDirectory: z.string().startsWith('/'), port: z.number().int().min(20000).max(60000),
+    options: z.record(z.string(),z.json()).optional(), resolvedOptions: z.json().optional(), temporaryDirectory: absoluteSystemPath, port: z.number().int().min(20000).max(60000),
     candidateTree: objectID.optional(), testCleanup: z.enum(['removed', 'retained']).optional() }).strict();
 const cancellationSchema = z.object({ requestID: identifier, grantID: identifier, sessionID: identifier, sendRequestID: identifier.optional(), fingerprint: digest, taskIDs: z.array(digest).max(1000) }).strict();
 const legacyStateSchema = z.object({ version: z.literal(1), maxConcurrency: z.number().int().min(1).max(4), nextOrder: z.number().int().nonnegative(),
@@ -377,13 +378,23 @@ export class TaskQueue {
         if(this.access.readOnly&&!readOnly)throw new ApiError('QUEUE_READ_ONLY',503);
         readOnly ||= Boolean(this.access.readOnly);
         privateDirectory(this.directory);
-        const fd = openSync(join(this.directory, '.queue-lock'), (readOnly ? constants.O_RDONLY : constants.O_CREAT | constants.O_RDWR) | constants.O_NOFOLLOW, 0o600);
+        let fd: number | undefined;
+        let releaseWinLock: (() => void) | undefined;
         let payloadKey: Buffer | undefined;
         try {
-            const stat = fstatSync(fd);
-            if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new ApiError('QUEUE_UNAVAILABLE', 503);
-            // No async work in this critical section. Contention waits in the kernel, with a bound.
-            if (spawnSync('flock', [readOnly ? '--shared' : '--exclusive', '--timeout', '5', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd], timeout: 6000 }).status !== 0) throw new ApiError('QUEUE_UNAVAILABLE', 503);
+            if (process.platform === 'win32') {
+                try {
+                    releaseWinLock = acquireWin32FileLockSync(join(this.directory, '.queue-lock.win'), 5000);
+                } catch {
+                    throw new ApiError('QUEUE_UNAVAILABLE', 503);
+                }
+            } else {
+                fd = openSync(join(this.directory, '.queue-lock'), (readOnly ? constants.O_RDONLY : constants.O_CREAT | constants.O_RDWR) | constants.O_NOFOLLOW, 0o600);
+                const stat = fstatSync(fd);
+                if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new ApiError('QUEUE_UNAVAILABLE', 503);
+                // No async work in this critical section. Contention waits in the kernel, with a bound.
+                if (spawnSync('flock', [readOnly ? '--shared' : '--exclusive', '--timeout', '5', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd], timeout: 6000 }).status !== 0) throw new ApiError('QUEUE_UNAVAILABLE', 503);
+            }
             let stored: unknown;
             try { stored = this.store.get('queue'); }
             catch (error) {
@@ -394,7 +405,7 @@ export class TaskQueue {
             if (!stored && lstatSync(join(this.directory, hash('queue') + '.json'), { throwIfNoEntry: false }))
                 throw new QueueLedgerError('envelope');
             if (readOnly && !stored) throw new ApiError('QUEUE_NOT_INITIALIZED',503);
-            if(!stored&&readdirSync(this.directory).some(name=>name!=='.queue-lock'))throw new ApiError('QUEUE_RECOVERY_REQUIRED',503);
+            if(!stored&&readdirSync(this.directory).some(name=>name!=='.queue-lock'&&name!=='.queue-lock.win'))throw new ApiError('QUEUE_RECOVERY_REQUIRED',503);
             const key = payloadKey = this.payloadKey(!stored);
             const sealed = stored && typeof stored === 'object' && 'sealed' in stored && typeof (stored as { sealed?: unknown }).sealed === 'string'
                 ? (stored as { sealed: string }).sealed : undefined;
@@ -517,7 +528,8 @@ export class TaskQueue {
             return structuredClone(result);
         } finally {
             payloadKey?.fill(0);
-            closeSync(fd);
+            if (fd !== undefined) closeSync(fd);
+            releaseWinLock?.();
         }
     }
     private payloadKey(create: boolean) {
@@ -534,10 +546,10 @@ export class TaskQueue {
             if (e instanceof ApiError && e.code === 'PRIVATE_MATERIAL_UNAVAILABLE') throw new QueueLedgerError('key', e.code);
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
             if (!create) throw new QueueLedgerError('key', 'QUEUE_KEY_MISSING');
-            // Called under the machine flock. Key and authenticated ciphertext must be backed up together.
-            const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,0o600), key = randomBytes(32);
+            // Called under the machine lock. Key and authenticated ciphertext must be backed up together.
+            const fd = openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW), 0o600), key = randomBytes(32);
             try { writeFileSync(fd,key); fsyncSync(fd); } finally { closeSync(fd); }
-            const directory = openSync(this.directory,'r'); try { fsyncSync(directory); } finally { closeSync(directory); }
+            syncDirectory(this.directory);
             return key;
         }
     }

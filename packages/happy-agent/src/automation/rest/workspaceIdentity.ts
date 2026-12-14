@@ -5,13 +5,14 @@ import { hash } from '../journal';
 import { canonicalBody } from './auth';
 import { MetadataStore } from './store';
 import { ApiError } from './schema';
+import { absoluteSystemPath } from './pathUtils';
 import type { TaskQueue, Workspace } from './taskQueue';
 
 type Scope = Pick<Workspace,'grantID'|'projectID'|'root'>;
 const schema=z.object({
     workspaceID:z.string().regex(/^[a-f0-9]{64}$/),
     scope:z.string().regex(/^[a-f0-9]{64}$/),
-    repository:z.string().startsWith('/'), directory:z.string().startsWith('/'), branch:z.string(),
+    repository:absoluteSystemPath, directory:absoluteSystemPath, branch:z.string(),
     baseCommit:z.string().regex(/^[a-f0-9]{40,64}$/),
 }).strict();
 export type WorkspaceIdentity=z.infer<typeof schema>;

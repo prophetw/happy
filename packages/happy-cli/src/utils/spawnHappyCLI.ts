@@ -101,7 +101,7 @@ export function spawnHappyCLI(args: string[], options: SpawnOptions = {}): Child
     throw new Error(errorMessage);
   }
   
-  const runtime = isBun() ? 'bun' : 'node';
+  const runtime = isBun() ? 'bun' : (existsSync(process.execPath) ? process.execPath : 'node');
   // Use cross-spawn so `node` resolves to `node.exe` on Windows.
   // Since Node's CVE-2024-27980 hardening, child_process.spawn('node', ...)
   // on Windows no longer falls back to appending `.exe`, producing ENOENT

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
 import fs from 'fs/promises';
@@ -222,6 +223,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const pidToTrackedSession = new Map<number, TrackedSession>();
     const bootTimeMs = machineBootTimeMs(os.uptime(), Date.now());
     const stoppingPids = new Set<number>();
+    const win32StoppedPids = new Set<number>();
+    const win32StoppedSessionIds = new Set<string>();
     const registeringPids = new Set<number>();
     const sleepingSessions = new Map<string, SleepingSession>();
     const sleepPollIds = new Set<string>();
@@ -1701,9 +1704,28 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 logger.debug(`[DAEMON RUN] Group kill failed for session ${sessionId}, falling back:`, error);
               }
             }
-            // Windows has no process groups to signal, and a group kill can
-            // still fail if the child already exited or never led a group.
-            // Either way the parent is worth killing on its own.
+            // Windows has no process groups to signal; use taskkill /T /F so
+            // grandchildren (e.g. codex.exe / claude.exe) are stopped with the parent.
+            if (!signalled && process.platform === 'win32') {
+              try {
+                const tk = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+                const targetSessionId = session.happySessionId || sessionId;
+                tk.once('close', (code) => {
+                  if ((code === 0 || code === 128) && !isPidAlive(pid)) {
+                    win32StoppedPids.add(pid);
+                    if (targetSessionId) win32StoppedSessionIds.add(targetSessionId);
+                    if (pidToTrackedSession.has(pid)) onChildExited(pid);
+                  }
+                });
+                tk.once('error', () => {
+                  try { session.childProcess?.kill('SIGTERM'); } catch {}
+                });
+                signalled = true;
+                logger.debug(`[DAEMON RUN] Sent Windows taskkill /T /F to session ${sessionId} (PID ${pid})`);
+              } catch (error) {
+                logger.debug(`[DAEMON RUN] Windows taskkill spawn failed for session ${sessionId}, falling back:`, error);
+              }
+            }
             if (!signalled) {
               try {
                 if (!session.childProcess.kill('SIGTERM')) {
@@ -1846,6 +1868,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (!tracked || tracked.startedBy === 'persisted' || tracked.handoff && !tracked.handoff.valid()) {
         const saved = readPersistedSessionProcess(sessionID);
         if (tracked?.handoff && (!saved || stopBinding(saved, sessionID).target !== tracked.handoff.registration.target)) return 'unknown';
+        if (process.platform === 'win32' && win32StoppedSessionIds.has(sessionID) && (!saved || !isPidAlive(saved.metadata.hostPid))) {
+          return 'stopped';
+        }
         return observePersistedProcess(saved, machineId, bootTimeMs);
       }
       if (registeringPids.has(tracked.pid)) return 'unknown';
@@ -1853,6 +1878,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         pid: tracked.pid,
         owned: tracked.startedBy === 'daemon' && !!(tracked.childProcess || tracked.handoff),
         stopping: stoppingPids.has(tracked.pid),
+        win32TreeStopped: win32StoppedPids.has(tracked.pid),
       });
     };
 

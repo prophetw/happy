@@ -1,4 +1,4 @@
-import { constants, existsSync } from 'node:fs';
+import { constants, existsSync, lstatSync } from 'node:fs';
 import { chmod, mkdir, open, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -241,6 +241,9 @@ export function describeTestError(code, httpStatus = null, detail = '') {
 
 async function writePrivate(filePath, content) {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    await chmod(dirname(filePath), 0o700).catch(() => {});
+  }
   const tmp = `${filePath}.${randomUUID()}.tmp`;
   const fd = await open(tmp, 'wx', 0o600);
   try {
@@ -253,17 +256,33 @@ async function writePrivate(filePath, content) {
 }
 
 async function readPrivateJson(filePath) {
+  if (process.platform === 'win32') {
+    try {
+      if (lstatSync(filePath).isSymbolicLink()) {
+        throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+  }
   let fd;
   try {
-    fd = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const flags = constants.O_RDONLY | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW ?? 0));
+    fd = await open(filePath, flags);
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;
   }
   try {
     const info = await fd.stat();
-    if (!info.isFile() || info.nlink !== 1 || (typeof process.getuid === 'function' && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0) {
+    if (!info.isFile()) {
       throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+    }
+    if (process.platform !== 'win32') {
+      if (info.nlink !== 1 || (typeof process.getuid === 'function' && info.uid !== process.getuid()) || (info.mode & 0o077) !== 0) {
+        throw new Error(`UNSAFE_PRIVATE_FILE:${filePath}`);
+      }
     }
     return JSON.parse(await fd.readFile('utf8'));
   } finally {
@@ -425,7 +444,7 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
     const { profile, apiKey } = codexBound;
     const codexHome = join(stateDir, 'codex');
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    await chmod(codexHome, 0o700);
+    if (process.platform !== 'win32') await chmod(codexHome, 0o700).catch(() => {});
     await writePrivate(join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: apiKey }) + '\n');
     const modelCatalogFile = join(codexHome, 'models.json');
     await writePrivate(modelCatalogFile, JSON.stringify(buildMultiModelResponsesCatalog(profile.models), null, 2) + '\n');
@@ -487,7 +506,7 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
     const { profile, apiKey } = claudeBound;
     const claudeHome = join(stateDir, 'claude-api');
     await mkdir(claudeHome, { recursive: true, mode: 0o700 });
-    await chmod(claudeHome, 0o700);
+    if (process.platform !== 'win32') await chmod(claudeHome, 0o700).catch(() => {});
     const baseCheck = validateProviderBaseUrl(profile.baseUrl, 'anthropic-messages');
     if (!baseCheck.ok) throw new Error(baseCheck.code);
 

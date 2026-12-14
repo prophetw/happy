@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { findAgyBin } from '@/agy/constants';
 import { findDshBin } from '@/dsh/constants';
-import { detectCLIAvailability } from './detectCLI';
+import { detectCLIAvailability, findWindowsExecutable } from './detectCLI';
 
 vi.mock('@/agy/constants', () => ({ findAgyBin: vi.fn() }));
 vi.mock('@/dsh/constants', () => ({ findDshBin: vi.fn() }));
@@ -62,5 +62,25 @@ describe.skipIf(process.platform === 'win32')('POSIX CLI availability detection'
     mockedFindDshBin.mockReturnValue('/home/person/.local/bin/dsh');
 
     expect(detectCLIAvailability().dsh).toBe(true);
+  });
+});
+
+describe('Windows pure-Node executable discovery', () => {
+  it('finds .exe/.cmd/.bat binaries in search directories and ignores subdirectories', () => {
+    const dir = mkdtempSync(join(os.tmpdir(), 'happy-detect-win-'));
+    try {
+      mkdirSync(join(dir, 'claude.exe'));
+      const cmdPath = join(dir, 'claude.cmd');
+      writeFileSync(cmdPath, '@echo off\r\n');
+      const exePath = join(dir, 'codex.exe');
+      writeFileSync(exePath, 'MZ');
+
+      const env = { PATH: dir, PATHEXT: '.EXE;.CMD;.BAT;.COM' };
+      expect(findWindowsExecutable('codex', env)?.file).toBe(exePath);
+      expect(findWindowsExecutable('claude', env)?.file).toBe(cmdPath);
+      expect(findWindowsExecutable('missing-cli', env)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

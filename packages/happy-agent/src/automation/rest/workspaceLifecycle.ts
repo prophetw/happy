@@ -12,7 +12,7 @@ import { ApiError } from './schema';
 import { MetadataStore } from './store';
 import { privateDirectory, privateRead } from './privateFs';
 import { TaskQueue, matchesCheckout, terminalTask, holdsReviewCheckout, type Workspace, type QueueTask } from './taskQueue';
-import { workspaceGit, workspaceLock } from './taskWorkspaces';
+import { releaseWorkspaceLock, workspaceGit, workspaceLock } from './taskWorkspaces';
 import { checkoutEvidence, testIntegratedCandidate, gitWorkspaces, integrationProof, remoteDeliveryRefs, ensureTargetCommit, type GitWorkspace } from './workspaceDeliveryEvidence';
 import { githubDelivery, githubDeliveryPolicySchema, githubRemoteMatches } from './workspaceGithubDelivery';
 import { recoverWorkspaceIdentity } from './workspaceIdentity';
@@ -975,7 +975,7 @@ export class WorkspaceLifecycle {
     }
     private async locked<T>(workspaceID:string,action:(fd:number)=>Promise<T>) {
         const fd=await workspaceLock(this.queue.directory,workspaceID);
-        try {return await action(fd);} finally {closeSync(fd);}
+        try {return await action(fd);} finally {releaseWorkspaceLock(fd);}
     }
     private requestedReclaimProjection(w:Workspace) {
         const record=readReclaimRequest(this.queue.directory,w.id);

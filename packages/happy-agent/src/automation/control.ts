@@ -4,6 +4,7 @@ import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
 import { obj, projectMessage, readLatestTurn, readTurnResult } from './sessionRead';
 import { projectSessionSleep } from '@slopus/happy-wire';
+import { isAbsoluteSystemPath } from './rest/pathUtils';
 
 export { projectMessage, redact, redactValue } from './sessionRead';
 
@@ -45,7 +46,7 @@ export function validatePolicy(v: unknown): Policy {
     const p = obj(v);
     if (p.version !== 1 || typeof p.serverUrl !== 'string' || !Array.isArray(p.methods) || !p.methods.every(m => methods.includes(m))
         || !Array.isArray(p.sessionIDs) || !p.sessionIDs.every(s => typeof s === 'string')
-        || !Array.isArray(p.machines) || !p.machines.every(m => typeof m?.id === 'string' && Array.isArray(m.directories) && m.directories.every((d: unknown) => typeof d === 'string' && d.startsWith('/')))) throw new ControlError('INVALID_POLICY');
+        || !Array.isArray(p.machines) || !p.machines.every(m => typeof m?.id === 'string' && Array.isArray(m.directories) && m.directories.every((d: unknown) => isAbsoluteSystemPath(d)))) throw new ControlError('INVALID_POLICY');
     const url = new URL(p.serverUrl);
     if (url.username || url.password || url.search || url.hash || !['https:', 'http:'].includes(url.protocol)) throw new ControlError('INVALID_POLICY');
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new ControlError('INVALID_POLICY');

@@ -9,7 +9,7 @@
 
 import os from 'node:os';
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 
 /** Default command name for the agy binary (looked up on PATH). */
@@ -32,12 +32,27 @@ export function findAgyBin(): string | undefined {
     return override;
   }
 
+  if (process.platform === 'win32') {
+    const dirs = [
+      ...((process.env.PATH || process.env.Path || '').split(';').map(d => d.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean)),
+      join(os.homedir(), '.local', 'bin'),
+      ...(process.env.APPDATA ? [join(process.env.APPDATA, 'npm')] : []),
+      ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'Programs', 'antigravity-cli')] : []),
+    ];
+    for (const dir of dirs) {
+      for (const ext of ['.exe', '.cmd', '.bat', '']) {
+        const candidate = join(dir, `${AGY_BIN}${ext}`);
+        try {
+          if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+        } catch { /* continue */ }
+      }
+    }
+    return undefined;
+  }
+
   // Already on PATH? Then the bare name is enough (and respects PATH ordering).
   try {
-    const probe = process.platform === 'win32'
-      ? `where ${AGY_BIN}`
-      : `command -v ${AGY_BIN}`;
-    execSync(probe, { stdio: 'ignore', windowsHide: true });
+    execSync(`command -v ${AGY_BIN}`, { stdio: 'ignore', windowsHide: true });
     return AGY_BIN;
   } catch {
     // not on PATH — fall through to the known install location

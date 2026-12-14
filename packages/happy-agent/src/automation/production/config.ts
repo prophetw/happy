@@ -4,9 +4,10 @@ import { launchOptionsPolicySchema } from '../rest/options';
 import { privateRead } from '../rest/privateFs';
 import { concurrencyLimit } from '../rest/concurrency';
 import { remoteRefPinsSchema } from '../rest/remoteRefSchema';
+import { absoluteSystemPath } from '../rest/pathUtils';
 
 const https = z.string().url().refine(s => { const u = new URL(s); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash; }, 'HTTPS endpoint required');
-const absolute = z.string().startsWith('/').max(4096);
+const absolute = absoluteSystemPath;
 const publicKey = z.string().startsWith('-----BEGIN PUBLIC KEY-----').max(4096);
 export const registrationSchema = z.object({ id: identifier, userID: identifier, name: z.string().min(1).max(128), publicKey, externalIdentity: externalIdentitySchema.optional() }).strict();
 export const workerRegistrationSchema = registrationSchema.extend({ machineID: identifier, directorySelection: directorySelectionSchema.optional(), projects: z.array(z.object({ id: identifier, directory: absolute, sessionIDs: z.array(identifier).max(100) }).strict()).min(1), methods: z.array(method).min(1), protocol: z.literal(1),

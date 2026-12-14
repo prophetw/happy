@@ -2,6 +2,7 @@ import { constants, existsSync } from 'node:fs';
 import { chmod, mkdir, open, rename } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import { dirname, join } from 'node:path';
 import {
     MODEL_PROVIDER_PRESETS,
@@ -24,6 +25,8 @@ import {
     type ProviderManagedHarness,
 } from '@slopus/happy-wire/modelProviders';
 import { resolveClaudeCodeExecutable } from '../claude/sdk/claudeExecutable';
+import { findWindowsExecutable } from '../utils/detectCLI';
+import { findAgyBin } from '../agy/constants';
 
 interface StoredSecretEntry {
     apiKey: string;
@@ -41,7 +44,9 @@ export interface DaemonExecutorProbe {
     path: string | null;
     version: string | null;
     authenticated: boolean;
-    authMode: 'api_key' | 'official_login';
+    executable: boolean;
+    unavailableReason: string | null;
+    authMode: 'api_key' | 'official_login' | 'none';
     boundProviderId: string | null;
     boundProviderName: string | null;
     boundModel: string | null;
@@ -391,9 +396,11 @@ export async function applyDaemonProviderRuntime(
 }
 
 function whichBinary(name: string): string | null {
+    if (process.platform === 'win32') {
+        return findWindowsExecutable(name)?.file ?? null;
+    }
     try {
-        const cmd = process.platform === 'win32' ? 'where' : 'which';
-        const out = execFileSync(cmd, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
+        const out = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
         return out.split(/\r?\n/)[0] || null;
     } catch {
         return null;
@@ -402,7 +409,10 @@ function whichBinary(name: string): string | null {
 
 function probeVersion(binPath: string): string | null {
     try {
-        const out = execFileSync(binPath, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim();
+        const useWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath);
+        const cmd = useWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath;
+        const args = useWinCmd ? ['/d', '/s', '/c', binPath, '--version'] : ['--version'];
+        const out = execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, windowsHide: true }).trim();
         return out.split(/\r?\n/)[0] || null;
     } catch {
         return null;
@@ -412,8 +422,12 @@ function probeVersion(binPath: string): string | null {
 function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
     codex: DaemonExecutorProbe;
     claude: DaemonExecutorProbe;
+    agy: DaemonExecutorProbe;
+    codebuddy: DaemonExecutorProbe;
 } {
-    const home = process.env.HOME || '';
+    const isWin = process.platform === 'win32';
+    const envPrefix = isWin ? 'win' : 'wsl';
+    const home = os.homedir() || process.env.USERPROFILE || process.env.HOME || '';
     const codexBin = whichBinary('codex');
     let claudeBin = whichBinary('claude');
     let claudeBundled = false;
@@ -426,6 +440,8 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
             }
         } catch {}
     }
+    const agyBin = findAgyBin() ?? whichBinary('agy');
+    const codebuddyBin = whichBinary('codebuddy');
 
     const boundCodex = state.bindings.codex
         ? state.profiles.find((p) => p.id === state.bindings.codex) ?? null
@@ -434,18 +450,52 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
         ? state.profiles.find((p) => p.id === state.bindings.claude) ?? null
         : null;
 
-    const codexAuth = Boolean(
-        boundCodex?.hasApiKey
-        || process.env.OPENAI_API_KEY
-        || existsSync(join(stateDir, 'codex', 'auth.json'))
-        || (home && existsSync(join(home, '.codex', 'auth.json'))),
+    // Existence-only auth checks: never read or output user tokens/secrets.
+    const hasWorkerCodexAuth = existsSync(join(stateDir, 'codex', 'auth.json'));
+    const hasHomeCodexAuth = Boolean(home && existsSync(join(home, '.codex', 'auth.json')));
+    const codexAuthSource = boundCodex?.hasApiKey
+        ? `provider:${boundCodex.id}`
+        : hasWorkerCodexAuth
+            ? 'worker-codex-auth'
+            : process.env.OPENAI_API_KEY
+                ? 'env'
+                : hasHomeCodexAuth
+                    ? `${envPrefix}-codex-home`
+                    : 'missing';
+    const codexAuth = codexAuthSource !== 'missing';
+
+    const hasHomeClaudeAuth = Boolean(
+        home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))),
     );
-    const claudeAuth = Boolean(
-        boundClaude?.hasApiKey
-        || process.env.ANTHROPIC_API_KEY
-        || process.env.ANTHROPIC_AUTH_TOKEN
-        || (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json')))),
+    const claudeAuthSource = boundClaude?.hasApiKey
+        ? `provider:${boundClaude.id}`
+        : (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
+            ? 'env'
+            : hasHomeClaudeAuth
+                ? `${envPrefix}-claude-home`
+                : 'missing';
+    const claudeAuth = claudeAuthSource !== 'missing';
+
+    const hasHomeAgyAuth = Boolean(
+        home && (
+            existsSync(join(home, '.gemini', 'antigravity-cli'))
+            || existsSync(join(home, '.gemini', 'oauth_creds.json'))
+            || existsSync(join(home, '.gemini'))
+        ),
     );
+    const agyAuthSource = hasHomeAgyAuth ? `${envPrefix}-agy-home` : 'missing';
+    const agyAuth = Boolean(agyBin && hasHomeAgyAuth);
+
+    const hasHomeCodeBuddyAuth = Boolean(
+        home && (existsSync(join(home, '.codebuddy')) || existsSync(join(home, '.config', 'codebuddy'))),
+    );
+    const codebuddyAuthSource = hasHomeCodeBuddyAuth ? `${envPrefix}-codebuddy-home` : 'missing';
+    const codebuddyAuth = Boolean(codebuddyBin && hasHomeCodeBuddyAuth);
+
+    const codexExecutable = Boolean(codexBin && codexAuth);
+    const claudeExecutable = Boolean(claudeBin && claudeAuth);
+    const agyExecutable = Boolean(agyBin && agyAuth);
+    const codebuddyExecutable = Boolean(codebuddyBin && codebuddyAuth);
 
     return {
         codex: {
@@ -453,18 +503,18 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
             path: codexBin,
             version: codexBin ? probeVersion(codexBin) : null,
             authenticated: codexAuth,
-            authMode: boundCodex?.hasApiKey ? 'api_key' : 'official_login',
+            executable: codexExecutable,
+            unavailableReason: !codexBin
+                ? '未发现 Codex CLI'
+                : !codexAuth
+                    ? '已发现 Codex CLI，但未检测到登录态或绑定的 API Key'
+                    : null,
+            authMode: boundCodex?.hasApiKey ? 'api_key' : (codexAuth ? 'official_login' : 'none'),
             boundProviderId: boundCodex?.id ?? null,
             boundProviderName: boundCodex?.name ?? null,
             boundModel: boundCodex?.defaultModel ?? null,
             supportedProtocols: ['openai-responses'],
-            authSource: boundCodex?.hasApiKey
-                ? `provider:${boundCodex.id}`
-                : process.env.OPENAI_API_KEY
-                    ? 'env'
-                    : (home && existsSync(join(home, '.codex', 'auth.json')))
-                        ? 'codex-home'
-                        : 'missing',
+            authSource: codexAuthSource,
         },
         claude: {
             installed: Boolean(claudeBin),
@@ -472,18 +522,54 @@ function probeLocalExecutors(stateDir: string, state: ModelProvidersState): {
             path: claudeBin,
             version: claudeBin && !claudeBundled ? probeVersion(claudeBin) : (claudeBundled ? 'sdk-bundled' : null),
             authenticated: claudeAuth,
-            authMode: boundClaude?.hasApiKey ? 'api_key' : 'official_login',
+            executable: claudeExecutable,
+            unavailableReason: !claudeBin
+                ? '未在当前环境发现 Claude Code CLI'
+                : !claudeAuth
+                    ? '已发现 Claude Code CLI，但未检测到登录态或绑定的 API Key'
+                    : null,
+            authMode: boundClaude?.hasApiKey ? 'api_key' : (claudeAuth ? 'official_login' : 'none'),
             boundProviderId: boundClaude?.id ?? null,
             boundProviderName: boundClaude?.name ?? null,
             boundModel: boundClaude?.defaultModel ?? null,
             supportedProtocols: ['anthropic-messages'],
-            authSource: boundClaude?.hasApiKey
-                ? `provider:${boundClaude.id}`
-                : (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)
-                    ? 'env'
-                    : (home && (existsSync(join(home, '.claude', '.credentials.json')) || existsSync(join(home, '.claude.json'))))
-                        ? 'claude-home'
-                        : 'missing',
+            authSource: claudeAuthSource,
+        },
+        agy: {
+            installed: Boolean(agyBin),
+            path: agyBin || null,
+            version: agyBin ? probeVersion(agyBin) : null,
+            authenticated: agyAuth,
+            executable: agyExecutable,
+            unavailableReason: !agyBin
+                ? '未在当前环境发现 AGY (Antigravity) CLI'
+                : !agyAuth
+                    ? '已发现 AGY CLI，但未检测到本机登录配置目录'
+                    : null,
+            authMode: agyAuth ? 'official_login' : 'none',
+            boundProviderId: null,
+            boundProviderName: null,
+            boundModel: null,
+            supportedProtocols: [],
+            authSource: agyAuthSource,
+        },
+        codebuddy: {
+            installed: Boolean(codebuddyBin),
+            path: codebuddyBin || null,
+            version: codebuddyBin ? probeVersion(codebuddyBin) : null,
+            authenticated: codebuddyAuth,
+            executable: codebuddyExecutable,
+            unavailableReason: !codebuddyBin
+                ? '未在当前环境发现 CodeBuddy CLI'
+                : !codebuddyAuth
+                    ? '已发现 CodeBuddy CLI，但未检测到本机登录配置目录'
+                    : null,
+            authMode: codebuddyAuth ? 'official_login' : 'none',
+            boundProviderId: null,
+            boundProviderName: null,
+            boundModel: null,
+            supportedProtocols: [],
+            authSource: codebuddyAuthSource,
         },
     };
 }
@@ -819,16 +905,17 @@ export function createModelProvidersRpcHandler(deps: {
 }) {
     const defaultCodexModel = deps.codexDefaultModel || 'gpt-6.1-sol';
 
-    const buildEffectStatus = (executors: { codex: DaemonExecutorProbe; claude: DaemonExecutorProbe }): DaemonProviderEffectStatus => {
+    const buildEffectStatus = (executors: { codex: DaemonExecutorProbe; claude: DaemonExecutorProbe; agy?: DaemonExecutorProbe; codebuddy?: DaemonExecutorProbe }): DaemonProviderEffectStatus => {
         const runningSessionCount = deps.getRunningSessionCount?.() ?? 0;
+        const privDesc = process.platform === 'win32' ? '受当前用户 ACL 保护的私有目录' : '私有目录（0600）';
         return {
             mode: 'immediate_for_new_sessions',
             workerRunning: true,
             pid: process.pid,
             runningSessionCount,
             message: runningSessionCount > 0
-                ? `配置已保存至执行机私有目录（0600）：新发起的会话和派活立即使用新配置；当前 ${runningSessionCount} 个正在运行的任务不受影响。`
-                : '配置已保存至执行机私有目录（0600）：新发起的会话和派活立即使用新配置。',
+                ? `配置已保存至执行机${privDesc}：新发起的会话和派活立即使用新配置；当前 ${runningSessionCount} 个正在运行的任务不受影响。`
+                : `配置已保存至执行机${privDesc}：新发起的会话和派活立即使用新配置。`,
             claudeInstalled: executors.claude.installed,
         };
     };

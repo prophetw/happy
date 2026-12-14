@@ -7,7 +7,7 @@ import { userInfo } from 'node:os';
 import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TurnSteering } from './turnSteer';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
-import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
+import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
 import { retiredTextError, restrictedExecution, type TestEvidence } from './execution';
 import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
@@ -669,7 +669,7 @@ export class ScopedWorker {
                 delete row.permanentReclaim;
             });
             return receipt;
-        } finally { closeSync(fd); }
+        } finally { releaseWorkspaceLock(fd); }
     }
 
     private async externalReport(t:QueueTask, session:TransportSession, turnID:string, sentSeq:number, outcome:string) {

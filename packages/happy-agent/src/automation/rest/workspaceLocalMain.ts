@@ -5,7 +5,7 @@ import { hash } from '../journal';
 import { privateDirectory } from './privateFs';
 import { ApiError } from './schema';
 import { holdsReviewCheckout, matchesCheckout, terminalTask, type TaskQueue, type Workspace } from './taskQueue';
-import { checkoutAccessID, workspaceGit as git, workspaceLock } from './taskWorkspaces';
+import { checkoutAccessID, releaseWorkspaceLock, workspaceGit as git, workspaceLock } from './taskWorkspaces';
 import { ensureTargetCommit, gitWorkspaces, integrationProof, remoteDeliveryRefs, type DeliveryTarget } from './workspaceDeliveryEvidence';
 import { withTargetObjects } from './workspaceReclaimGit';
 import type { Activity } from './workspaceProcessScan';
@@ -235,7 +235,7 @@ export async function deliverFromLocalMain(queue:TaskQueue,w:Workspace,policy:Ta
         Object.assign(value,{state:value.previousLocal?'fast-forwarded':'current',remoteProof:confirmedProof});
         return confirmed;
     } finally {
-        if (fd!==undefined) closeSync(fd);
+        if (fd!==undefined) releaseWorkspaceLock(fd);
         if (attempt && value.localCommit===attempt.commit && value.remoteCommit===attempt.base && attempt.commit!==attempt.base
             && !value.reasons.includes('local_integration_pending_push'))
             value.reasons.push('local_integration_pending_push');
@@ -341,7 +341,7 @@ export async function reconcileLocalMain(queue:TaskQueue,w:Workspace,policy:Targ
         const reason=e instanceof ApiError ? e.code : e instanceof Error && knownReasons.has(e.message)?e.message:'local_state_unconfirmed';
         value.reasons.push(reason);
     } finally {
-        if (fd!==undefined) closeSync(fd);
+        if (fd!==undefined) releaseWorkspaceLock(fd);
         value.reasons=[...new Set(value.reasons)];
         value.observedAt=now();
         save(value);

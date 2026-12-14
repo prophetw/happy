@@ -59,7 +59,9 @@ export interface ExecutorProbeInfo {
     path?: string | null;
     version?: string | null;
     authenticated: boolean;
-    authMode?: 'api_key' | 'official_login';
+    executable?: boolean;
+    unavailableReason?: string | null;
+    authMode?: 'api_key' | 'official_login' | 'none';
     boundProviderId?: string | null;
     boundProviderName?: string | null;
     boundModel?: string | null;
@@ -78,6 +80,7 @@ export interface ProviderEffectStatus {
 
 export interface LocalProvidersResponse {
     ok: boolean;
+    runtimeMode?: 'windows' | 'wsl2';
     state: ModelProvidersState;
     presets?: ModelProviderPreset[];
     executors: {
@@ -137,6 +140,15 @@ export function canUseLocalProvidersApi(): boolean {
     );
 }
 
+export function getLocalLauncherRuntimeMode(): 'windows' | 'wsl2' {
+    if (typeof window === 'undefined') return 'windows';
+    const cfg = (globalThis as { __HAPPY_CONFIG__?: unknown }).__HAPPY_CONFIG__;
+    if (cfg && typeof cfg === 'object' && (cfg as { runtimeMode?: unknown }).runtimeMode === 'wsl2') {
+        return 'wsl2';
+    }
+    return 'windows';
+}
+
 export function parseModelListInput(raw: string): { ok: true; models: string[]; defaultModel: string } | { ok: false; error: string } {
     const parts = raw
         .split(/[\n,，]+/)
@@ -172,6 +184,8 @@ function formatMachineRpcError(err: unknown): Error {
 const executorSchema = z.object({
     installed: z.boolean(),
     authenticated: z.boolean(),
+    executable: z.boolean().optional(),
+    unavailableReason: z.string().nullish(),
     version: z.string().nullish(),
     authSource: z.string().optional(),
     bundled: z.boolean().optional(),
@@ -179,13 +193,19 @@ const executorSchema = z.object({
 
 const providerResponseSchema = z.object({
     ok: z.literal(true),
+    runtimeMode: z.enum(['windows', 'wsl2']).optional(),
     // The shared storage schema defaults missing profiles to an empty list.
     // A partial RPC response must not look like a successfully loaded empty state.
     state: modelProvidersStateSchema.extend({
         profiles: modelProvidersStateSchema.shape.profiles.removeDefault(),
         bindings: modelProvidersStateSchema.shape.bindings.removeDefault(),
     }),
-    executors: z.object({ codex: executorSchema, claude: executorSchema }),
+    executors: z.object({
+        codex: executorSchema,
+        claude: executorSchema,
+        agy: executorSchema.optional(),
+        codebuddy: executorSchema.optional(),
+    }),
     effectStatus: z.object({
         mode: z.enum(['worker_stopped', 'immediate_for_new_sessions', 'restart_recommended']),
         workerRunning: z.boolean(),

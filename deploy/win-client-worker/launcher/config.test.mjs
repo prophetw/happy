@@ -194,4 +194,54 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('defaults runtimeMode to native windows, injects runtimeMode into __HAPPY_CONFIG__, and preserves it across config updates', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'happy-launcher-winmode-'));
+    try {
+      const installDir = join(root, 'install');
+      const webDir = join(installDir, 'web');
+      const configPath = join(installDir, 'config.json');
+      mkdirSync(webDir, { recursive: true });
+      writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><head></head><body>ok</body></html>');
+      const freePort = await getFreePort();
+      writeFileSync(configPath, JSON.stringify({
+        version: 2,
+        runtimeMode: 'windows',
+        instanceName: 'win-native-test',
+        port: freePort,
+        remoteOrigin: 'https://relay.example.com:7100',
+        relayPath: '/home-relay',
+        controlPath: '/happy-control',
+        relayURL: 'https://relay.example.com:7100/home-relay',
+        windowsProjectDir: 'D:\\native-proj',
+      }, null, 2) + '\n');
+
+      const launcher = await startLauncher({ configPath, webDir, port: freePort });
+      try {
+        const health = await (await fetch(`${launcher.origin}/api/local/health`)).json();
+        expect(health.ok).toBe(true);
+        expect(health.runtimeMode).toBe('windows');
+
+        const indexHtml = await (await fetch(`${launcher.origin}/`)).text();
+        expect(indexHtml).toContain('"runtimeMode":"windows"');
+
+        const setupHtml = await (await fetch(`${launcher.origin}/client-setup`)).text();
+        expect(setupHtml).toContain('Windows 原生');
+        expect(setupHtml).toContain("workerAction('restart')");
+
+        const upd = await (await fetch(`${launcher.origin}/api/local/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: launcher.origin },
+          body: JSON.stringify({ windowsProjectDir: 'D:\\native-proj-2' }),
+        })).json();
+        expect(upd.ok).toBe(true);
+        expect(upd.config.runtimeMode).toBe('windows');
+        expect(upd.config.windowsProjectDir).toBe('D:\\native-proj-2');
+      } finally {
+        await launcher.stop();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
