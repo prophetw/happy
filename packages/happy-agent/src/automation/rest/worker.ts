@@ -1,5 +1,5 @@
 import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
-import { hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
+import { findToolStartTurnsBefore, hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
 import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
@@ -49,9 +49,21 @@ type TaskObservationCache = {
     turnID?: string; outcome?: Observation['outcome'];
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
-    latestQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
+    latestQuotaFailure: boolean; boundQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
     lastInputSeq: number; lastInputManual: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
+    startedCallTurn: Map<string, string>;
+    endedTurns: Set<string>;
+    prevEndedState?: Observation['outcome'];
+    prevEndedTurn?: string;
+    prevEndedQuotaFailure: boolean;
+    inputSinceLastTurnEnd: boolean;
+    latestTurnStartSeq: number;
+    latestTurnHadUserInput: boolean;
+    latestTurnHasOwnWork: boolean;
+    latestTurnLateCloseoutCalls: number;
+    unmappedLateCloseoutCalls: Set<string>;
+    manualTurnAfterAdmit?: { turnID: string; state: Observation['outcome'] };
 };
 type QueueObservation = { requestID: string; sessionID: string; deadline: number };
 const reportTimeoutMs = 8_000, reportRetryMs = 30_000;
@@ -137,6 +149,11 @@ export class ScopedWorker {
                     });
                 }
             },
+            consolidateQueuedSupplements: async t => {
+                if (t.legacy || t.dispatched) return;
+                const grant = await this.currentGrant(t);
+                TurnSteering.consolidateLegacyOverlaps(this.queue, grant.clientID, t);
+            },
             observe: async t => {
                 if (!t.legacy) return this.observeTask(t, run);
                 const session = this.transport.localSessions?.().find(s => s.id === t.sessionID);
@@ -158,7 +175,7 @@ export class ScopedWorker {
                 return result.data.sessionID;
             }),
             prepareAndSend: async (t, dispatch) => {
-                const result = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID, requestID: t.requestID, text: t.text }, { dispatch });
+                const result = await run(t, { version: 1, method: 'sessions.send', sessionID: t.sessionID, requestID: t.requestID, text: this.queue.dispatchText(t) }, { dispatch });
                 if (!result.ok || result.data?.state !== 'submitted' || typeof result.data.seq !== 'number') throw new ApiError(result.error?.code ?? 'DISPATCH_UNKNOWN', 503);
                 return { seq: result.data.seq, id: result.data.messageID };
             },
@@ -798,9 +815,16 @@ export class ScopedWorker {
         }
         const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
-        let latestQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
+        let latestQuotaFailure = false, boundQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
         let lastInputSeq = 0, lastInputManual = false, lastInputDotSendRequestId: string | undefined;
         let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
+        let startedCallTurn = new Map<string, string>();
+        let endedTurns = new Set<string>();
+        let prevEndedState: Observation['outcome'], prevEndedTurn: string | undefined, prevEndedQuotaFailure = false;
+        let inputSinceLastTurnEnd = false;
+        let latestTurnStartSeq = 0, latestTurnHadUserInput = false, latestTurnHasOwnWork = false, latestTurnLateCloseoutCalls = 0;
+        let unmappedLateCloseoutCalls = new Set<string>();
+        let manualTurnAfterAdmit: { turnID: string; state: Observation['outcome'] } | undefined;
         let cursor = after, cacheBinding = '', sessionSeq = 0;
         // Reduce only unread pages from the validated cursor; a turn-end beyond page one
         // is authoritative and a historical running event is never treated as a live lease.
@@ -827,6 +851,7 @@ export class ScopedWorker {
                 latest = cached?.latest;
                 latestTurn = cached?.latestTurn;
                 latestQuotaFailure = cached?.latestQuotaFailure ?? false;
+                boundQuotaFailure = cached?.boundQuotaFailure ?? false;
                 lastInput = cached?.lastInput ?? 0;
                 lastStart = cached?.lastStart ?? 0;
                 boundStart = cached?.boundStart ?? 0;
@@ -835,6 +860,18 @@ export class ScopedWorker {
                 lastInputDotSendRequestId = cached?.lastInputDotSendRequestId;
                 boundInputSeq = cached?.boundInputSeq ?? (sentSeq ?? 0);
                 boundTurnEndSeq = cached?.boundTurnEndSeq ?? 0;
+                startedCallTurn = new Map(cached?.startedCallTurn);
+                endedTurns = new Set(cached?.endedTurns);
+                prevEndedState = cached?.prevEndedState;
+                prevEndedTurn = cached?.prevEndedTurn;
+                prevEndedQuotaFailure = cached?.prevEndedQuotaFailure ?? false;
+                inputSinceLastTurnEnd = cached?.inputSinceLastTurnEnd ?? false;
+                latestTurnStartSeq = cached?.latestTurnStartSeq ?? 0;
+                latestTurnHadUserInput = cached?.latestTurnHadUserInput ?? false;
+                latestTurnHasOwnWork = cached?.latestTurnHasOwnWork ?? false;
+                latestTurnLateCloseoutCalls = cached?.latestTurnLateCloseoutCalls ?? 0;
+                unmappedLateCloseoutCalls = new Set(cached?.unmappedLateCloseoutCalls);
+                manualTurnAfterAdmit = cached?.manualTurnAfterAdmit ? { ...cached.manualTurnAfterAdmit } : undefined;
                 turnContinued = false;
                 cursor = cached ? cached.cursor : after;
                 return cursor;
@@ -846,6 +883,35 @@ export class ScopedWorker {
                         lastInputSeq = message.seq;
                         lastInputManual = message.manual === true;
                         lastInputDotSendRequestId = message.dotSendRequestId;
+                        inputSinceLastTurnEnd = true;
+                        continue;
+                    }
+                    if (message.kind === 'tool-start') {
+                        if (typeof message.call === 'string' && message.call && typeof message.turnID === 'string' && message.turnID) {
+                            startedCallTurn.delete(message.call);
+                            startedCallTurn.set(message.call, message.turnID);
+                            if (startedCallTurn.size > 1000) startedCallTurn.delete(startedCallTurn.keys().next().value!);
+                        }
+                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) latestTurnHasOwnWork = true;
+                        continue;
+                    }
+                    if (message.kind === 'tool-end') {
+                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) {
+                            const originTurn = typeof message.call === 'string' ? startedCallTurn.get(message.call) : undefined;
+                            if (originTurn && originTurn !== latestTurn && endedTurns.has(originTurn)) {
+                                latestTurnLateCloseoutCalls++;
+                            } else if (originTurn && originTurn === latestTurn) {
+                                latestTurnHasOwnWork = true;
+                            } else if (typeof message.call === 'string' && message.call && after > 0) {
+                                unmappedLateCloseoutCalls.add(message.call);
+                            } else {
+                                latestTurnHasOwnWork = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if (message.kind === 'text' || message.kind === 'turn-activity') {
+                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) latestTurnHasOwnWork = true;
                         continue;
                     }
                     if (message.kind !== 'turn') continue;
@@ -856,25 +922,63 @@ export class ScopedWorker {
                         else if (endedBeforeStart.has(message.turnID)) continue;
                     }
                     if (message.state === 'running') lastStart = message.seq;
+                    else if (message.turnID) {
+                        endedTurns.add(message.turnID);
+                        if (endedTurns.size > 256) endedTurns.delete(endedTurns.values().next().value!);
+                    }
                     // An interrupted turn from the old process cannot occupy the resumed one.
                     if (message.seq > after) {
-                        latest = message.state; latestTurn = message.turnID;
-                        latestQuotaFailure = message.nativeQuotaFailure === true;
+                        if (message.state === 'running') {
+                            latest = message.state;
+                            latestTurn = message.turnID;
+                            latestQuotaFailure = false;
+                            latestTurnStartSeq = message.seq;
+                            latestTurnHadUserInput = inputSinceLastTurnEnd;
+                            latestTurnHasOwnWork = false;
+                            latestTurnLateCloseoutCalls = 0;
+                            unmappedLateCloseoutCalls.clear();
+                            if (!t.dispatched) {
+                                if (lastInputManual && !lastInputDotSendRequestId && inputSinceLastTurnEnd && message.turnID
+                                    && (message.time !== undefined ? message.time >= t.createdAt : false)) {
+                                    manualTurnAfterAdmit = { turnID: message.turnID, state: 'running' };
+                                } else if (inputSinceLastTurnEnd) {
+                                    manualTurnAfterAdmit = undefined;
+                                }
+                            }
+                        } else {
+                            latest = message.state;
+                            latestTurn = message.turnID;
+                            latestQuotaFailure = message.nativeQuotaFailure === true;
+                            prevEndedState = message.state;
+                            prevEndedTurn = message.turnID;
+                            prevEndedQuotaFailure = message.nativeQuotaFailure === true;
+                            inputSinceLastTurnEnd = false;
+                            latestTurnStartSeq = 0;
+                            latestTurnHadUserInput = false;
+                            latestTurnHasOwnWork = false;
+                            latestTurnLateCloseoutCalls = 0;
+                            unmappedLateCloseoutCalls.clear();
+                            if (manualTurnAfterAdmit && message.turnID === manualTurnAfterAdmit.turnID) {
+                                manualTurnAfterAdmit = { turnID: message.turnID, state: message.state };
+                            }
+                        }
                     }
                     if (sentSeq !== undefined && message.seq > sentSeq) {
                         if (!turnID) {
                             // A delayed end from the preceding turn can arrive after this send.
                             if (message.state !== 'running' || !message.turnID) continue;
                             turnID = message.turnID;
-                        } else if (t.state !== 'canceling' && outcome === 'cancelled' && message.state === 'running'
+                        } else if (t.state !== 'canceling' && (outcome === 'cancelled' || outcome === 'failed' && boundQuotaFailure)
+                            && message.state === 'running'
                             && message.turnID && message.turnID !== turnID
                             && message.seq > boundTurnEndSeq
                             && lastInputSeq > boundInputSeq && lastInputSeq < message.seq
                             && lastInputManual && lastInputDotSendRequestId === t.requestID) {
-                            // Confirmed continuation from the same Dot work item after an interrupted turn.
+                            // Confirmed continuation from the same Dot work item after an interrupted or quota-failed turn.
                             turnID = message.turnID;
                             boundInputSeq = lastInputSeq;
                             outcome = 'running';
+                            boundQuotaFailure = false;
                             startedAt = message.time;
                             endedAt = undefined;
                             boundStart = message.seq;
@@ -891,6 +995,9 @@ export class ScopedWorker {
                             } else if (['completed','partial','failed','cancelled'].includes(message.state)) {
                                 endedAt ??= message.time;
                                 boundTurnEndSeq = message.seq;
+                                if (message.state === 'failed' && (message.nativeQuotaFailure === true || message.errorCode === 'usageLimitExceeded')) {
+                                    boundQuotaFailure = true;
+                                }
                             }
                         }
                     }
@@ -902,6 +1009,25 @@ export class ScopedWorker {
         const data = reply.data;
         const process = data.process;
         const local = data.session as TransportSession;
+        if (latest === 'running' && latestTurn && !latestTurnHadUserInput && !latestTurnHasOwnWork
+            && unmappedLateCloseoutCalls.size > 0 && latestTurnStartSeq > 1 && this.transport.messagesBefore) {
+            const resolved = await findToolStartTurnsBefore(
+                [...unmappedLateCloseoutCalls],
+                (before, limit) => this.transport.messagesBefore!(local, before, limit),
+                latestTurnStartSeq,
+            );
+            for (const call of unmappedLateCloseoutCalls) {
+                const originTurn = resolved.callTurns.get(call);
+                if (originTurn && originTurn !== latestTurn && (endedTurns.has(originTurn) || resolved.endedTurns.has(originTurn))) {
+                    startedCallTurn.set(call, originTurn);
+                    endedTurns.add(originTurn);
+                    latestTurnLateCloseoutCalls++;
+                } else {
+                    latestTurnHasOwnWork = true;
+                }
+            }
+            unmappedLateCloseoutCalls.clear();
+        }
         const terminalOutcome = outcome !== undefined && ['completed', 'partial', 'failed', 'cancelled'].includes(outcome);
         if (terminalOutcome) this.taskObservations.delete(t.id);
         else if (!t.dispatched || sentSeq !== undefined) {
@@ -909,8 +1035,11 @@ export class ScopedWorker {
             this.taskObservations.set(t.id, {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 endedBeforeStart: turnID ? undefined : endedBeforeStart,
-                latest, latestTurn, latestQuotaFailure, lastInput, lastStart, boundStart,
+                latest, latestTurn, latestQuotaFailure, boundQuotaFailure, lastInput, lastStart, boundStart,
                 lastInputSeq, lastInputManual, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
+                startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
+                inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnHadUserInput, latestTurnHasOwnWork,
+                latestTurnLateCloseoutCalls, unmappedLateCloseoutCalls, manualTurnAfterAdmit,
             });
             if (this.taskObservations.size > 1000) this.taskObservations.delete(this.taskObservations.keys().next().value!);
         }
@@ -923,18 +1052,38 @@ export class ScopedWorker {
         const state = t.dispatched ? { process } : this.dispatchSessionState(local, process);
         const queuedInput = lastInput > Math.max(lastStart, after);
         const awaitingInput = queuedInput || data.waitingForPermission || data.pendingInputs?.some((input: { blocking: boolean }) => input.blocking);
-        const laterTurnCompleted = turnID !== undefined && latestTurn !== undefined && latestTurn !== turnID && latest === 'completed' && !queuedInput;
+        // Reliable structural proof of a legacy CLI synthetic turn caused exclusively by a late tool-call-end
+        // from an earlier ended turn (never inferred from timeout, ID format, or empty pendingInputs alone).
+        const staleSyntheticTurn = latest === 'running'
+            && latestTurn !== undefined
+            && endedTurns.size > 0
+            && !latestTurnHadUserInput
+            && !latestTurnHasOwnWork
+            && latestTurnLateCloseoutCalls > 0
+            && !awaitingInput;
+        const effectiveLatest = staleSyntheticTurn ? prevEndedState : latest;
+        const effectiveLatestTurn = staleSyntheticTurn ? prevEndedTurn : latestTurn;
+        const effectiveLatestQuotaFailure = staleSyntheticTurn ? prevEndedQuotaFailure : latestQuotaFailure;
+        const effectiveLastStart = staleSyntheticTurn && boundStart > 0 ? boundStart : lastStart;
+        const laterTurnCompleted = turnID !== undefined && effectiveLatestTurn !== undefined && effectiveLatestTurn !== turnID && effectiveLatest === 'completed' && !queuedInput;
         const sleeping = obj(local.metadata).lifecycleState === 'sleeping' && state.process !== 'running';
+        const manualTurnCompletedAfterAdmission = !t.dispatched && manualTurnAfterAdmit?.state === 'completed' && effectiveLatest !== 'running';
+        const manualTurnInterruptedAfterAdmission = !t.dispatched
+            && (manualTurnAfterAdmit?.state === 'failed' || manualTurnAfterAdmit?.state === 'cancelled')
+            && effectiveLatest !== 'running';
         // Pin the end of this send even if the same scan saw later turns.
         // Unsent work still uses the entire observed tail to fence a restart.
         const result: Observation = { ...state, cursor: terminalOutcome && boundTurnEndSeq ? boundTurnEndSeq : data.nextCursor,
             seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt, sleeping,
             laterTurnCompleted,
+            quotaLimitExceeded: boundQuotaFailure,
+            manualTurnCompletedAfterAdmission,
+            manualTurnInterruptedAfterAdmission,
             turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
-            idleQuotaFailure: latestQuotaFailure && latestTurn === turnID && boundStart > 0 && boundStart === lastStart && !awaitingInput,
+            idleQuotaFailure: effectiveLatestQuotaFailure && effectiveLatestTurn === turnID && boundStart > 0 && boundStart === effectiveLastStart && !awaitingInput,
             // A confirmed process exit ends its ownership of all turns seen through this cursor.
             externalRunning: process !== 'stopped'
-                && (latestQuotaFailure && !!awaitingInput || latest === 'running' && (!t.dispatched || latestTurn !== turnID)),
+                && (effectiveLatestQuotaFailure && !!awaitingInput || effectiveLatest === 'running' && (!t.dispatched || effectiveLatestTurn !== turnID)),
             ...this.schedulingProof(local, state.process) };
         if (!workspace) return result;
         if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);

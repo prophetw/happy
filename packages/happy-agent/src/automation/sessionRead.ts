@@ -53,7 +53,9 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
     const state = event.t === 'turn-start' ? 'running' : event.t === 'turn-end' && isTerminal(event.status) ? event.status : undefined;
     if (state === undefined) return;
     const time = Number.isSafeInteger(body.time) && Number(body.time) > 0 ? Number(body.time) : undefined;
-    return { ...position(row), kind: 'turn' as const, turnID, time, state };
+    const errorCode = event.t === 'turn-end' && typeof event.errorCode === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(event.errorCode)
+        ? event.errorCode : undefined;
+    return { ...position(row), kind: 'turn' as const, turnID, time, state, ...(errorCode ? { errorCode } : {}) };
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
 
@@ -148,8 +150,14 @@ const serviceError = (event: Record<string, unknown>, includeServiceErrors: bool
     includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
 
 // Deliberate projection, not recursive serialization of decrypted records.
-export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, includeServiceErrors = false, schedulingCodexThread?: string, includeUserInputs = false) {
-    if ((schedulingCodexThread || includeUserInputs) && obj(row.content).role === 'user') {
+export function projectMessage(
+    row: Pick<Row, 'id' | 'seq' | 'content'>,
+    includeServiceErrors = false,
+    schedulingCodexThread?: string,
+    includeUserInputs = false,
+    includeSchedulingEvidence = false,
+) {
+    if ((schedulingCodexThread || includeUserInputs || includeSchedulingEvidence) && obj(row.content).role === 'user') {
         const meta = obj(obj(row.content).meta);
         const manual = meta.sentFrom !== 'happy-automation';
         const dotSendRequestId = typeof meta.dotSendRequestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(meta.dotSendRequestId)
@@ -173,6 +181,18 @@ export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, include
             return nativeQuotaFailure ? { ...turn, nativeQuotaFailure: true as const } : turn;
         }
         const { event, turnID } = entry;
+        if (includeSchedulingEvidence) {
+            if (event.t === 'tool-call-start' && typeof event.call === 'string' && event.call) {
+                return { ...position(row), kind: 'tool-start' as const, turnID, call: event.call };
+            }
+            if (event.t === 'tool-call-end' && typeof event.call === 'string' && event.call) {
+                return { ...position(row), kind: 'tool-end' as const, turnID, call: event.call };
+            }
+            if (event.t === 'text' && event.thinking === true || event.t === 'start' || event.t === 'stop' || event.t === 'file'
+                || event.t === 'service' && typeof event.text === 'string' && event.text.trim().length > 0) {
+                return { ...position(row), kind: 'turn-activity' as const, turnID };
+            }
+        }
         if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) {
             return textMessage(position(row), turnID, event.text);
         }
@@ -182,6 +202,37 @@ export function projectMessage(row: Pick<Row, 'id' | 'seq' | 'content'>, include
         return { ...position(row), kind: 'text' as const, text: redact(body.text).slice(0, textLimit) };
     }
     return { ...position(row), kind: 'omitted' as const };
+}
+
+/** Bounded backward lookup to prove whether tool calls closed in a candidate synthetic turn started in an earlier ended turn. */
+export async function findToolStartTurnsBefore(
+    calls: readonly string[],
+    readBefore: ReadBefore,
+    beforeSeq: number,
+): Promise<{ callTurns: Map<string, string>; endedTurns: Set<string> }> {
+    const remaining = new Set(calls);
+    const callTurns = new Map<string, string>();
+    const endedTurns = new Set<string>();
+    if (!remaining.size || beforeSeq <= 1) return { callTurns, endedTurns };
+    let before = beforeSeq;
+    for (let pageIndex = 0; pageIndex < 4 && before > 1 && remaining.size > 0; pageIndex++) {
+        const page = await readBefore(before, Math.min(relayPageSize, before - 1));
+        if (!page.messages.length) break;
+        for (const row of page.messages) {
+            if (!Number.isSafeInteger(row.seq) || row.seq <= 0 || row.seq >= before) break;
+            before = row.seq;
+            const entry = sessionEvent(row.content);
+            if (!entry) continue;
+            const turn = turnMessage(row, entry);
+            if (turn && turn.state !== 'running' && turn.turnID) endedTurns.add(turn.turnID);
+            if (entry.event.t === 'tool-call-start' && typeof entry.event.call === 'string' && remaining.has(entry.event.call) && entry.turnID) {
+                callTurns.set(entry.event.call, entry.turnID);
+                remaining.delete(entry.event.call);
+            }
+        }
+        if (!page.hasMore) break;
+    }
+    return { callTurns, endedTurns };
 }
 
 type ReadBefore = (before: number, limit: number) => Promise<MessagePage>;

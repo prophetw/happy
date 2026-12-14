@@ -1156,3 +1156,125 @@ describe('mapCodexThreadToSessionEnvelopes', () => {
         }
     });
 });
+
+describe('late main-thread tool completion after turn failure', () => {
+    it('binds late exec_command_end to its original failed turn without synthesizing a new turn-start', () => {
+        const started = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_started', thread_id: 'thread-1', turn_id: 'turn-quota-1' },
+            { currentTurnId: null },
+        );
+        const toolBegin = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'exec_command_begin', call_id: 'thread-1:call-42', command: 'pnpm test', cwd: '/repo' },
+            started,
+        );
+        const failed = mapCodexMcpMessageToSessionEnvelopes(
+            {
+                type: 'task_complete',
+                thread_id: 'thread-1',
+                turn_id: 'turn-quota-1',
+                status: 'failed',
+                error: { codexErrorInfo: 'usageLimitExceeded' },
+            },
+            toolBegin,
+        );
+        expect(failed.currentTurnId).toBeNull();
+        expect(failed.envelopes.at(-1)?.ev).toMatchObject({
+            t: 'turn-end',
+            status: 'failed',
+            errorCode: 'usageLimitExceeded',
+        });
+
+        // Late main-thread exec_command_end arrives ~10s after turn-end without turn_id
+        const lateEnd = mapCodexMcpMessageToSessionEnvelopes(
+            {
+                type: 'exec_command_end',
+                call_id: 'thread-1:call-42',
+                output: 'late stdout',
+                exit_code: 0,
+            },
+            failed,
+        );
+
+        expect(lateEnd.currentTurnId).toBeNull();
+        expect(lateEnd.envelopes.map((e) => e.ev.t)).toEqual(['tool-call-end']);
+        expect(lateEnd.envelopes[0]).toMatchObject({
+            turn: 'turn-quota-1',
+            ev: { t: 'tool-call-end', call: 'thread-1:call-42', result: 'late stdout' },
+        });
+    });
+
+    it('keeps a late tool-call-end bound to the original turn even after a new turn has started', () => {
+        const s1 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_started', thread_id: 'thread-1', turn_id: 'turn-old' },
+            { currentTurnId: null },
+        );
+        const s2 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'exec_command_begin', call_id: 'thread-1:call-old', command: 'sleep 10' },
+            s1,
+        );
+        const s3 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_complete', thread_id: 'thread-1', turn_id: 'turn-old', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } },
+            s2,
+        );
+        const s4 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_started', thread_id: 'thread-1', turn_id: 'turn-new' },
+            s3,
+        );
+        const lateEnd = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'exec_command_end', call_id: 'thread-1:call-old', output: 'done late', exit_code: 0 },
+            s4,
+        );
+
+        expect(lateEnd.currentTurnId).toBe('turn-new');
+        expect(lateEnd.envelopes.map((e) => e.ev.t)).toEqual(['tool-call-end']);
+        expect(lateEnd.envelopes[0]).toMatchObject({
+            turn: 'turn-old',
+            ev: { t: 'tool-call-end', call: 'thread-1:call-old', result: 'done late' },
+        });
+    });
+
+    it('does not synthesize a turn-start for orphan tool-call-end events when idle, while preserving real auto-continuation and subagents', () => {
+        const orphan = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'exec_command_end', call_id: 'thread-1:unknown-call', output: 'orphan', exit_code: 0 },
+            { currentTurnId: null },
+        );
+        expect(orphan.currentTurnId).toBeNull();
+        expect(orphan.envelopes.map((e) => e.ev.t)).toEqual(['tool-call-end']);
+        expect(orphan.envelopes[0]?.turn).toBeUndefined();
+
+        // Real main-thread automatic continuation still synthesizes a turn-start
+        const autoCont = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'agent_message', message: 'Continuing automatically' },
+            orphan,
+        );
+        expect(autoCont.currentTurnId).toEqual(expect.any(String));
+        expect(autoCont.envelopes.map((e) => e.ev.t)).toEqual(['turn-start', 'text']);
+
+        // Subagent events while main thread is idle keep their own sidechain turn without opening main turn
+        const subagentIdle = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'exec_command_end', agent_thread_id: 'sub-thread-1', turn_id: 'sub-turn-1', call_id: 'sub-call-1', output: 'sub-ok', exit_code: 0 },
+            { currentTurnId: null },
+        );
+        expect(subagentIdle.currentTurnId).toBeNull();
+        expect(subagentIdle.envelopes.some((e) => e.ev.t === 'turn-start')).toBe(false);
+        expect(subagentIdle.envelopes.find((e) => e.ev.t === 'tool-call-end')?.turn).toBe('sub-turn-1');
+    });
+
+    it('does not reopen a completed turn when a late event explicitly carries that completed turn_id', () => {
+        const s1 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_started', thread_id: 'thread-1', turn_id: 'turn-done' },
+            { currentTurnId: null },
+        );
+        const s2 = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'task_complete', thread_id: 'thread-1', turn_id: 'turn-done', status: 'failed' },
+            s1,
+        );
+        const latePatchEnd = mapCodexMcpMessageToSessionEnvelopes(
+            { type: 'patch_apply_end', call_id: 'thread-1:patch-1', turn_id: 'turn-done', status: 'completed' },
+            s2,
+        );
+        expect(latePatchEnd.currentTurnId).toBeNull();
+        expect(latePatchEnd.envelopes.map((e) => e.ev.t)).toEqual(['tool-call-end']);
+        expect(latePatchEnd.envelopes[0]?.turn).toBe('turn-done');
+    });
+});

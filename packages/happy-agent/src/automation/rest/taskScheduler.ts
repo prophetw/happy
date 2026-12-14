@@ -5,6 +5,9 @@ import type { TestEvidence } from './execution';
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
+    quotaLimitExceeded?: boolean;
+    manualTurnCompletedAfterAdmission?: boolean;
+    manualTurnInterruptedAfterAdmission?: boolean;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 type Sent = { seq: number; id: string };
@@ -13,6 +16,7 @@ class DispatchSkipped extends Error {}
 export type QueueExecutor = {
     authorize: (task: QueueTask) => Promise<void>;
     observe: (task: QueueTask) => Promise<Observation>;
+    consolidateQueuedSupplements?: (task: QueueTask) => Promise<void> | void;
     resume?: (task: QueueTask) => Promise<string | undefined>;
     stop: (task: QueueTask) => Promise<void | 'unconfirmed' | 'target-unverified'>;
     stopped?: (task: QueueTask) => Promise<boolean>;
@@ -109,11 +113,15 @@ export class TaskScheduler {
                     if (observation.outcome === 'cancelled' && sessionCanContinue) {
                         current.state = 'blocked'; current.reason = 'turn_interrupted_awaiting_user';
                     } else if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
-                        current.state = 'blocked'; current.reason = 'turn_ended_process_unconfirmed';
+                        current.state = 'blocked';
+                        current.reason = observation.outcome === 'failed' && observation.quotaLimitExceeded && sessionCanContinue
+                            ? 'usage_limit_exceeded'
+                            : 'turn_ended_process_unconfirmed';
                     } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;
                         current.finishedAt = Date.now();
-                        current.reason = observation.outcome === 'partial' ? 'partial_success' : recoveredFailure ? 'turn_failed' : undefined;
+                        current.reason = observation.outcome === 'partial' ? 'partial_success'
+                            : recoveredFailure ? (observation.quotaLimitExceeded ? 'usage_limit_exceeded' : 'turn_failed') : undefined;
                         current.checkoutDigest = observation.checkoutDigest; current.testResult = observation.testResult;
                     }
                 } else if (observation.externalRunning && !current.legacy) {
@@ -153,9 +161,21 @@ export class TaskScheduler {
     private async send(task: QueueTask, checking: () => readonly LegacyCheck[]) {
         try {
             await this.executor.authorize(task);
+            await this.executor.consolidateQueuedSupplements?.(task);
             let before = await this.executor.observe(task);
             if (this.fenced) throw new DispatchSkipped();
             if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
+            if (!before.externalRunning && (before.manualTurnCompletedAfterAdmission || before.manualTurnInterruptedAfterAdmission)) {
+                this.queue.update(task.id, t => {
+                    if (t.state !== 'preparing' || t.dispatched) return;
+                    t.state = 'blocked';
+                    t.reason = before.manualTurnCompletedAfterAdmission
+                        ? 'manual_turn_completed_review_required'
+                        : 'manual_turn_interrupted_review_required';
+                    delete t.notBefore;
+                });
+                return;
+            }
             if (before.process === 'stopped') {
                 if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
                 // The exited process owns all turns through this cursor. Keep that

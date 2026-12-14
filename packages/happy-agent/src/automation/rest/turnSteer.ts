@@ -11,6 +11,7 @@ import { withWorkspaceAccess } from './taskWorkspaces';
 type Entry = RecordEntry & {
     sessionID: string; sendRequestID: string; targetTurnID?: string; authorization: string;
     state: 'sending' | 'delivered' | 'queued' | 'pending' | 'failed'; reason?: string;
+    mergedIntoTaskID?: string;
 };
 
 /** The machine ledger is shared across Worker handoffs. Keep supplemental
@@ -27,18 +28,58 @@ export class TurnSteering {
     private receipt(entry: Entry) {
         const { requestID, sessionID, sendRequestID, targetTurnID, reason: deliveryReason } = entry;
         const base = { requestID, sessionID, sendRequestID, targetTurnID, deliveryReason };
-        // The queue commit may have succeeded just before a process crash.
-        if (entry.state === 'queued' || entry.state === 'pending') {
-            const task = this.queue.taskByRequest(this.grant.id, requestID);
-            if (task) {
-                if (task.sessionID !== sessionID || task.authorization !== entry.authorization)
+        // Preserve the original queueID for pre-existing steer_turn_unavailable tasks consolidated
+        // after admission so legacy TestLoop collectors settle them cleanly without binding errors.
+        const existingTask = entry.state === 'queued' || entry.state === 'pending'
+            ? this.queue.taskByRequest(this.grant.id, requestID) : undefined;
+        if (existingTask?.reason === 'merged_into_target_send') {
+            if (existingTask.sessionID !== sessionID || existingTask.authorization !== entry.authorization)
+                throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            return { ...base, ...this.queue.receipt(existingTask, this.checking()), deliveryState: 'queued', deliveryReason: 'merged_into_target_send' };
+        }
+        if (entry.state === 'queued' && entry.reason === 'merged_into_queued_send') {
+            const target = this.queue.taskByRequest(this.grant.id, sendRequestID);
+            if (target) {
+                if (target.sessionID !== sessionID || target.authorization !== entry.authorization)
                     throw new ApiError('REQUEST_ID_CONFLICT', 409);
-                return { ...base, ...this.queue.receipt(task, this.checking()), deliveryState: 'queued' };
+                return { ...base, ...this.queue.receipt(target, this.checking()), requestID, deliveryState: 'queued', deliveryReason: 'merged_into_queued_send' };
             }
+        }
+        // The queue commit may have succeeded just before a process crash.
+        if (existingTask) {
+            if (existingTask.sessionID !== sessionID || existingTask.authorization !== entry.authorization)
+                throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            return { ...base, ...this.queue.receipt(existingTask, this.checking()), deliveryState: 'queued' };
         }
         if (entry.state === 'delivered') return { ...base, state: 'confirmed', deliveryState: 'delivered', turnID: targetTurnID };
         if (entry.state === 'failed') return { ...base, state: 'failed', deliveryState: 'failed' };
         return { ...base, state: 'unknown', deliveryState: 'pending', deliveryReason: 'steer_unconfirmed' };
+    }
+
+    /** Consolidate any pre-existing undispatched steer_turn_unavailable queued tasks targeting targetTask. */
+    static consolidateLegacyOverlaps(
+        queue: TaskQueue,
+        grantClientID: string,
+        targetTask: { id: string; grantID: string; sessionID: string; requestID: string; authorization: string },
+    ): void {
+        const journal = new Journal<Entry>(join(queue.directory, 'turn-steer', hash(grantClientID + '\n' + targetTask.grantID)));
+        const candidates = queue.hotTasks().filter(other =>
+            other.id !== targetTask.id
+            && !other.legacy
+            && !other.dispatched
+            && other.grantID === targetTask.grantID
+            && other.sessionID === targetTask.sessionID
+            && other.authorization === targetTask.authorization
+            && ['queued', 'waiting-resource'].includes(other.state));
+        for (const other of candidates) {
+            const entry = journal.get(other.requestID);
+            if (!entry || entry.sessionID !== targetTask.sessionID || entry.authorization !== targetTask.authorization
+                || entry.sendRequestID !== targetTask.requestID || entry.reason !== 'steer_turn_unavailable') continue;
+            const merged = queue.consolidateQueuedSupplement(targetTask.id, other.id);
+            if (merged) {
+                journal.save({ ...entry, state: 'queued', reason: 'merged_into_queued_send', mergedIntoTaskID: targetTask.id });
+            }
+        }
     }
 
     private save(entry: Entry, state: Entry['state'], reason?: string) {
@@ -94,9 +135,13 @@ export class TurnSteering {
             entry.targetTurnID = turnID;
         }
         let session: TransportSession | undefined;
+        let foldIntoQueued = false;
         if (entry.state !== 'failed') {
             if (body.delivery === 'queue') entry.reason = 'requested_queue';
-            else {
+            else if (target && !target.dispatched && ['queued', 'waiting-resource'].includes(target.state)
+                && !entry.targetTurnID && !entry.seq) {
+                foldIntoQueued = true;
+            } else {
                 session = await this.session(sessionID);
                 const metadata = obj(session.metadata);
                 const agent = obj(workspace?.resolvedOptions).agent;
@@ -117,6 +162,21 @@ export class TurnSteering {
             return this.receipt(previous);
         }
         if (!target || entry.state === 'failed') return this.receipt(entry);
+        if (foldIntoQueued) {
+            const folded = this.queue.attachQueuedSupplement(
+                this.grant.id,
+                sendRequestID,
+                { requestID, text, createdAt: Date.now() },
+                sessionID,
+                this.authorization,
+            );
+            if (folded) {
+                return this.save({ ...entry, mergedIntoTaskID: folded.id }, 'queued', 'merged_into_queued_send');
+            }
+            // Race: target moved out of queued/waiting-resource before lock; fall back to normal queued follow-up.
+            entry.reason = 'steer_turn_unavailable';
+            this.journal.save(entry);
+        }
         if (!entry.reason) {
             const beforeSend = async () => {
                 await this.check();

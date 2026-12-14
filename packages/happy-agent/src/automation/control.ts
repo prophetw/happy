@@ -191,7 +191,7 @@ export class AutomationControl {
         for (let pageNumber = 0; pageNumber < 10000; pageNumber++) {
             const page = await this.transport.messages(session, cursor, 100);
             checkForwardPage(page, cursor, 100);
-            const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, true));
+            const projected = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, true, true));
             const next = page.messages.at(-1)?.seq ?? cursor;
             onPage(projected, next, page.hasMore);
             if (!page.hasMore) return { session, ...await this.sessionStatus(session, true), nextCursor: next };
@@ -286,7 +286,8 @@ export class AutomationControl {
             checkForwardPage(page, cursor, limit);
             const schedulingCodexThread = forScheduling && method === 'sessions.status' && metadata.flavor === 'codex'
                 && typeof metadata.codexThreadId === 'string' ? metadata.codexThreadId : undefined;
-            const messages = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread));
+            const includeSchedulingEvidence = forScheduling && method === 'sessions.status';
+            const messages = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, false, includeSchedulingEvidence));
             if (requestedTurn) {
                 const evidence = messages.filter(m => 'turnID' in m && m.turnID === requestedTurn);
                 const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');
