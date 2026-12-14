@@ -273,11 +273,16 @@ function Harden-WindowsPrivateDirAcl([string]$DirPath) {
 function Run-NodeWithOptionalCa([string]$NodeExe, [string[]]$NodeArgs, [string]$CaPath) {
     $hadOld = Test-Path Env:NODE_EXTRA_CA_CERTS
     $oldVal = if ($hadOld) { $env:NODE_EXTRA_CA_CERTS } else { $null }
+    $oldEap = $ErrorActionPreference
     try {
         if ($CaPath) { $env:NODE_EXTRA_CA_CERTS = $CaPath }
+        $ErrorActionPreference = "Continue"
         $out = & $NodeExe @NodeArgs 2>&1
-        return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = ($out | Out-String).Trim() }
+        $rc = $LASTEXITCODE
+        $text = (($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
+        return [PSCustomObject]@{ ExitCode = $rc; Output = $text }
     } finally {
+        $ErrorActionPreference = $oldEap
         if ($hadOld) { $env:NODE_EXTRA_CA_CERTS = $oldVal }
         else { Remove-Item Env:NODE_EXTRA_CA_CERTS -ErrorAction SilentlyContinue }
     }
@@ -368,11 +373,11 @@ function Resolve-WslRuntimeComponent(
             }
         } else {
             $parentDir = Split-Path -Parent $PkgRoot
-            $searchPaths = @(
-                (Join-Path $PkgRoot $pinnedFilename),
-                (if ($parentDir) { Join-Path $parentDir $pinnedFilename } else { "" }),
-                (Join-Path $PkgRoot "worker-runtime-linux-x64.tar.gz")
-            ) | Where-Object { $_ }
+            $searchPaths = @((Join-Path $PkgRoot $pinnedFilename))
+            if ($parentDir) {
+                $searchPaths += (Join-Path $parentDir $pinnedFilename)
+            }
+            $searchPaths += (Join-Path $PkgRoot "worker-runtime-linux-x64.tar.gz")
             foreach ($cand in $searchPaths) {
                 if (Test-Path -LiteralPath $cand -PathType Leaf) {
                     $localCandidate = $cand
