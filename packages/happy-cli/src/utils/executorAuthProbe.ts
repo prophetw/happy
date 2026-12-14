@@ -51,12 +51,8 @@ export function runCliReadOnly(
             windowsHide: true,
             env,
         });
-        const stdout = typeof res.stdout === 'string'
-            ? res.stdout
-            : (Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : '');
-        const stderr = typeof res.stderr === 'string'
-            ? res.stderr
-            : (Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : '');
+        const stdout = typeof res.stdout === 'string' ? res.stdout : '';
+        const stderr = typeof res.stderr === 'string' ? res.stderr : '';
         if (!res.error && res.signal === null && res.status === 0) {
             return { ok: true, exitCode: 0, stdout, stderr };
         }
