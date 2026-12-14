@@ -132,7 +132,7 @@ function buildSnapshotScript(options: Win32SnapshotQueryOptions = {}): string {
         '  $cmd=if ($p.CommandLine) { [string]$p.CommandLine } else { "" }',
         '  if ($cmd.Length -gt 8192) { $cmd=$cmd.Substring(0,8192) }',
         '  $owner=""',
-        '  if ($needSid.Contains($pidInt) -or ($targetSet.Count -eq 0 -and $exe -ne "") -or ($minTicks -gt 0 -and $ct -ge $minTicks -and $exe -ne "")) {',
+        '  if ($needSid.Contains($pidInt)) {',
         '    try { $r=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; if ($r -and $r.ReturnValue -eq 0 -and $r.Sid) { $owner=[string]$r.Sid } } catch {}',
         '  }',
         '  $out.Add([PSCustomObject]@{ pid=$pidInt; ppid=[int]$p.ParentProcessId; ct=[string]$ct; sid=$owner; sess=[int]$p.SessionId; exe=$exe; cmd=$cmd })',
@@ -508,6 +508,44 @@ export function canonicalizeDirectoryForIdentity(cwd: string): string | null {
     }
 }
 
+function querySingleWin32ProcessTwiceSync(pid: number): Win32ProcessSnapshot | null {
+    if (process.platform !== 'win32') return null;
+    const script = [
+        "$ErrorActionPreference='SilentlyContinue'",
+        '$mySid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+        '$os=Get-CimInstance Win32_OperatingSystem',
+        "if (-not $mySid -or -not $os -or -not $os.LastBootUpTime) { exit 2 }",
+        "$bootMs=[int64][Math]::Floor(($os.LastBootUpTime.ToUniversalTime() - [datetime]'1970-01-01Z').TotalMilliseconds)",
+        `$p1=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object -First 1`,
+        'if (-not $p1 -or -not $p1.CreationDate -or -not $p1.ExecutablePath) { exit 3 }',
+        '$r1=Invoke-CimMethod -InputObject $p1 -MethodName GetOwnerSid',
+        'if (-not $r1 -or $r1.ReturnValue -ne 0 -or -not $r1.Sid) { exit 3 }',
+        '$ct1=[int64]([Math]::Floor((($p1.CreationDate.ToFileTimeUtc() - 116444736000000000L) / 100)))',
+        `$p2=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object -First 1`,
+        'if (-not $p2 -or -not $p2.CreationDate -or -not $p2.ExecutablePath) { exit 3 }',
+        '$r2=Invoke-CimMethod -InputObject $p2 -MethodName GetOwnerSid',
+        'if (-not $r2 -or $r2.ReturnValue -ne 0 -or -not $r2.Sid) { exit 3 }',
+        '$ct2=[int64]([Math]::Floor((($p2.CreationDate.ToFileTimeUtc() - 116444736000000000L) / 100)))',
+        'if ($ct1 -le 0 -or $ct1 -ne $ct2 -or ([string]$r1.Sid).ToUpperInvariant() -ne ([string]$r2.Sid).ToUpperInvariant() -or [int]$p1.SessionId -ne [int]$p2.SessionId -or ([string]$p1.ExecutablePath).ToLowerInvariant() -ne ([string]$p2.ExecutablePath).ToLowerInvariant()) { exit 4 }',
+        '$cmd=if ($p2.CommandLine) { [string]$p2.CommandLine } else { "" }',
+        'if ($cmd.Length -gt 8192) { $cmd=$cmd.Substring(0,8192) }',
+        '$proc=[PSCustomObject]@{ pid=[int]$p2.ProcessId; ppid=[int]$p2.ParentProcessId; ct=[string]$ct2; sid=[string]$r2.Sid; sess=[int]$p2.SessionId; exe=[string]$p2.ExecutablePath; cmd=$cmd }',
+        '@{ sid=$mySid; bootMs=$bootMs; probePid=[int]$PID; procs=@($proc) } | ConvertTo-Json -Compress -Depth 4',
+    ].join('\n');
+    try {
+        const stdout = execFileSync('powershell.exe', encodedPsArgs(script), {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 8000,
+            maxBuffer: 1024 * 1024,
+            windowsHide: true,
+        });
+        return parseWin32SnapshotJson(stdout);
+    } catch {
+        return null;
+    }
+}
+
 export function readWin32ProcessIdentity(pid: number, expectedCwd?: string): {
     pid: number;
     uid: number;
@@ -520,27 +558,43 @@ export function readWin32ProcessIdentity(pid: number, expectedCwd?: string): {
     if (!isWin32HostOrTest() || !Number.isSafeInteger(pid) || pid <= 0) return null;
     const cwd = expectedCwd ? canonicalizeDirectoryForIdentity(expectedCwd) : null;
     if (!cwd) return null;
-    const firstSnap = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false });
-    const first = firstSnap?.processes.get(pid);
-    if (!firstSnap || !first || !first.ownerSid || first.ownerSid !== firstSnap.currentOwnerSid || !first.executablePath) {
-        return null;
+    if (testProvider) {
+        const firstSnap = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false });
+        const first = firstSnap?.processes.get(pid);
+        if (!firstSnap || !first || !first.ownerSid || first.ownerSid !== firstSnap.currentOwnerSid || !first.executablePath) {
+            return null;
+        }
+        const secondSnap = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false });
+        const second = secondSnap?.processes.get(pid);
+        if (!secondSnap || !second || secondSnap.bootID !== firstSnap.bootID
+            || second.creationTicks !== first.creationTicks
+            || second.ownerSid !== first.ownerSid
+            || second.logonSessionId !== first.logonSessionId
+            || !sameHostPath(second.executablePath, first.executablePath, 'win32')) {
+            return null;
+        }
+        return {
+            pid,
+            uid: win32OwnerUidFromSid(second.ownerSid),
+            bootID: secondSnap.bootID,
+            startTicks: second.creationTicks,
+            cwd,
+            cgroup: formatWin32Cgroup(second.ownerSid, second.logonSessionId, second.executablePath),
+            processGroup: pid,
+        };
     }
-    const secondSnap = queryWin32ProcessSnapshotSync({ targetPids: [pid], includeAllProcesses: false });
-    const second = secondSnap?.processes.get(pid);
-    if (!secondSnap || !second || secondSnap.bootID !== firstSnap.bootID
-        || second.creationTicks !== first.creationTicks
-        || second.ownerSid !== first.ownerSid
-        || second.logonSessionId !== first.logonSessionId
-        || !sameHostPath(second.executablePath, first.executablePath, 'win32')) {
+    const snap = querySingleWin32ProcessTwiceSync(pid);
+    const proc = snap?.processes.get(pid);
+    if (!snap || !proc || !proc.ownerSid || proc.ownerSid !== snap.currentOwnerSid || !proc.executablePath) {
         return null;
     }
     return {
         pid,
-        uid: win32OwnerUidFromSid(second.ownerSid),
-        bootID: secondSnap.bootID,
-        startTicks: second.creationTicks,
+        uid: win32OwnerUidFromSid(proc.ownerSid),
+        bootID: snap.bootID,
+        startTicks: proc.creationTicks,
         cwd,
-        cgroup: formatWin32Cgroup(second.ownerSid, second.logonSessionId, second.executablePath),
+        cgroup: formatWin32Cgroup(proc.ownerSid, proc.logonSessionId, proc.executablePath),
         processGroup: pid,
     };
 }

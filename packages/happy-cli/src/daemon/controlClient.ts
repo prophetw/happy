@@ -108,8 +108,9 @@ export async function requestCodexSessionSleep(input: CodexSessionSleepRequest):
   CodexSessionSleepDecision | { status: 'unknown'; reason?: string }
 > {
   let reason: string | undefined;
+  const hibernateTimeoutMs = process.platform === 'win32' ? 20_000 : undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await daemonPost('/session-hibernate', input);
+    const result = await daemonPost('/session-hibernate', input, hibernateTimeoutMs);
     if (result?.status === 'accepted') return result;
     const refused = result?.status === 'rejected' || result?.notSent || [400, 404, 503].includes(result?.httpStatus);
     reason = result?.reason ?? result?.error ?? 'Unrecognized sleep acknowledgment';
