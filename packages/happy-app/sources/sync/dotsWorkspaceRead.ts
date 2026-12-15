@@ -96,6 +96,7 @@ const projectOption = dotProjectSummary.extend({ directory: directoryPath, selec
 const projectOptions = z.object({
     revision: dotProjectRevision,
     projectAccess: z.literal('persistent').optional(),
+    shortcuts: z.boolean().optional(),
     projects: z.array(projectOption).refine(items => new Set(items.map(dotProjectKey)).size === items.length),
     machines: z.array(z.object({ machineID: dotMachineProject.shape.machineID, name: z.string(), directoryRoots: z.array(directoryPath) }))
         .refine(items => new Set(items.map(item => item.machineID)).size === items.length),

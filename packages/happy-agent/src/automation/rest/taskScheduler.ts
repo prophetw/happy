@@ -26,7 +26,7 @@ export type QueueExecutor = {
 } & ({ send: (task: QueueTask) => Promise<Sent> }
     | { prepareAndSend: (task: QueueTask, dispatch: Dispatch) => Promise<Sent> });
 const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; } };
-const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(e.code);
+const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(e.code);
 const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code) ? e.code : undefined;
 const observeRevoked = (e: unknown) => grantRevoked(e) || Boolean(preDispatchDenied(e));
 // An observation or its failure can arrive after another scheduler parked and

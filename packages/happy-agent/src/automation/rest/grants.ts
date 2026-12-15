@@ -3,6 +3,7 @@ import { hash } from '../journal';
 import { canonicalBody, serviceClientFingerprint } from './auth';
 import { ApiError, checkBoundProjects, checkScopeProjects, scopeSchema, serviceScopeSchema, MAX_SERVICE_GRANT_MS, type Connection, type Registration, type ServiceClientRegistration, type Scope, type WorkerRegistration } from './schema';
 import { policyForCodeBuddyApproval, validateGrantOptions } from './options';
+import { assertExecutor, rememberGrantRevocation } from './dotAccess';
 import { MetadataStore } from './store';
 
 export type GrantScopeEdit = { projectID: string } | { scopeVersion: 2; projectIDs: string[] } | { scopeVersion: 3; projectIDs: string[]; projects: { id: string; directory: string }[] };
@@ -29,7 +30,7 @@ export function persistentDot(c: Connection) {
 
 type ManagedGrant = {
     id: string; binding: NonNullable<Connection['dotBinding']>; credentialDigest: string;
-    persistent?: true; sourceBinding?: string; codebuddyLaunch?: Connection['codebuddyLaunch'];
+    persistent?: true; ownerPath?: true; sourceBinding?: string; codebuddyLaunch?: Connection['codebuddyLaunch'];
 };
 
 export class Grants {
@@ -41,7 +42,7 @@ export class Grants {
     createService(client: ServiceClientRegistration, input: unknown, name?: string): Connection {
         return this.createBound(client, input, serviceClientFingerprint(client), this.maxServiceGrantMs, 'service-token-v1', name);
     }
-    createDot(userID: string, binding: NonNullable<Connection['dotBinding']>, id: string, credentialDigest: string, input: unknown, selection?: Pick<ManagedGrant, 'persistent' | 'sourceBinding' | 'codebuddyLaunch'>) {
+    createDot(userID: string, binding: NonNullable<Connection['dotBinding']>, id: string, credentialDigest: string, input: unknown, selection?: Pick<ManagedGrant, 'persistent' | 'ownerPath' | 'sourceBinding' | 'codebuddyLaunch'>) {
         const client = dotClient(userID, binding);
         return this.createBound(client, input, serviceClientFingerprint(client), this.maxServiceGrantMs, 'service-token-v1',
             undefined, { id, binding, credentialDigest, ...selection });
@@ -53,7 +54,7 @@ export class Grants {
         const scope = 'projectIDs' in parsed ? { ...parsed, projectIDs: [...parsed.projectIDs].sort(), ...('projects' in parsed ? { projects: [...parsed.projects].sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) } : {}) } : parsed;
         const worker = this.workers.find(w => w.id === scope.workerID && w.userID === client.userID);
         if (!worker || scope.expiresAt > now + maxGrantMs) throw new ApiError('SCOPE_DENIED', 403);
-        const projects = checkScopeProjects(scope, worker, now);
+        const projects = checkScopeProjects(scope, worker, now, dot?.ownerPath === true);
         // A grant can only narrow the worker's owner-configured launch allowlist.
         if (!validateGrantOptions(scope.options, policyForCodeBuddyApproval(worker.launchOptions, dot?.codebuddyLaunch))) throw new ApiError('SCOPE_DENIED', 403);
         // Pairing clients predate dynamic per-connection model consent. Only the owner edit accepts it.
@@ -70,6 +71,7 @@ export class Grants {
             connection.dotBinding = dot.binding;
             connection.dotCredentialDigest = dot.credentialDigest;
             if (dot.persistent) connection.dotPersistent = true;
+            if (dot.ownerPath) connection.dotOwnerPath = true;
             if (dot.sourceBinding) connection.dotSourceBinding = dot.sourceBinding;
             if (dot.codebuddyLaunch) connection.codebuddyLaunch = dot.codebuddyLaunch;
             connection.state = 'approved';
@@ -147,7 +149,10 @@ export class Grants {
         const c = this.owner(id, userID);
         // Repeating an unbind can never convert an explicit revocation into read access.
         if (detach && c.dotBinding && c.state === 'approved') c.dotDetached = true;
-        if (!detach) delete c.dotDetached;
+        if (!detach && (c.state !== 'revoked' || c.dotDetached)) {
+            delete c.dotDetached;
+            rememberGrantRevocation(this.store, c);
+        }
         c.state = 'revoked'; this.persist(c); return this.view(c);
     }
     /** Display-only label; editing it must not touch the approval digest or granted scope. */
@@ -236,6 +241,7 @@ export class Grants {
         const worker = this.workers.find(w => w.id === c.workerID && w.userID === c.userID);
         if (!worker || hash(worker.publicKey) !== c.workerFingerprint) this.invalidate(c, 'WORKER_IDENTITY_CHANGED');
         this.checkClient(c);
+        assertExecutor(this.store, c);
         // The owner choice is durable. The signed worker still receives a bounded
         // lease. Refresh only near its end, and persist only after identity/scope checks.
         const now = this.now();
@@ -259,6 +265,7 @@ export class Grants {
         if (!worker || hash(worker.publicKey) !== c.workerFingerprint) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
         const read: Connection = { ...c, state: 'approved', expiresAt: deadline,
             methods: c.methods.filter(m => m === 'sessions.status' || m === 'requests.get' || (!observation && ['sessions.result','sessions.logs'].includes(m))) };
+        assertExecutor(this.store, c);
         checkBoundProjects(read, worker, this.now());
         return read;
     }
@@ -268,7 +275,7 @@ export class Grants {
             try { this.active(c.id); }
             catch (error) {
                 if (!(error instanceof ApiError)) throw error;
-                if (error.code === 'GRANT_EXPIRED') continue;
+                if (error.code === 'GRANT_EXPIRED' || error.code === 'DOT_EXECUTOR_NOT_ISOLATED') continue;
                 if (!['CLIENT_IDENTITY_CHANGED', 'WORKER_IDENTITY_CHANGED', 'PROJECT_BINDING_CHANGED', 'INVALID_PROJECT_SCOPE', 'SCOPE_DENIED'].includes(error.code)) throw error;
                 c.state = 'revoked'; this.persist(c);
             }

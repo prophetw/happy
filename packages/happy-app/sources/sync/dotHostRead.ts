@@ -84,7 +84,19 @@ export type HostReadApproval = z.infer<typeof HostReadApprovalSchema>;
 export type HostReadScan = z.infer<typeof HostReadScanSchema>;
 export type HostReadListData = z.infer<typeof HostReadListDataSchema>;
 
+const accessData = z.object({
+    dotId: z.string().optional(), dots: z.array(z.object({ id: z.string(), name: z.string() })),
+    workers: z.array(z.object({ machineID: z.string(), name: z.string(), online: z.boolean(),
+        revision: z.number().int().nonnegative(), roots: z.array(z.string()).nullable(), denied: z.array(z.string()) })),
+});
+export type DirectoryAccess = z.infer<typeof accessData>;
+type DirectoryRequest = { action: 'access'; dotId?: string }
+    | { action: 'set-access'; dotId: string; machineID: string; revision: number; roots: string[] | null; restoreDirectory?: string };
+export function directoryAccess(sessionId: string, request: DirectoryRequest) {
+    return callHostReadRpc(sessionId, request, accessData);
+}
 type RpcRequest =
+    | DirectoryRequest
     | { action: 'list'; dotId?: string; includeInactive?: boolean }
     | { action: 'approve'; dotId: string; approvalId: string; requestId: string; ttlMinutes?: number }
     | { action: 'deny'; dotId: string; approvalId: string; requestId: string }
@@ -196,6 +208,9 @@ export function formatHostReadRemaining(remainingMs: number): string {
 export function dotHostReadError(error: unknown): string {
     const code = (error as { code?: string } | null)?.code ?? (error instanceof Error ? error.message : '');
     const map: Record<string, string> = {
+        DOT_ACCESS_CHANGED: '目录范围已变化，请刷新并核对后再保存。',
+        DOT_DIRECTORY_DENIED: '请使用真实目录的绝对路径，不能使用符号链接。',
+        host_read_invalid_request: '当前宿主尚不支持目录设置，请升级后重试。',
         host_read_transport_unconfirmed: '暂未收到宿主响应，请刷新核对状态，系统不会自动重复授权。',
         host_read_response_unconfirmed: '宿主响应格式未能确认，请刷新重试。',
         host_read_approval_not_found: '未找到该条授权申请，可能已失效。',

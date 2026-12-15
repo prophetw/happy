@@ -1,6 +1,7 @@
+import { assertDirectory, limited, readAccess, rememberRevocation, type DotAccess } from './dotAccess';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants, lstatSync, realpathSync } from 'node:fs';
-import { lstat, open, readdir, realpath } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, posix, sep, win32 } from 'node:path';
 import { z } from 'zod';
@@ -72,6 +73,8 @@ export const hostReadScanStartSchema = z.object({
     waitMs: z.number().int().min(0).max(5000).default(4000),
 }).strict();
 
+export const investigationSchema = hostReadScanStartSchema.omit({ grantID: true, directory: true })
+    .extend({ workerID: identifier, path: rawHostPathSchema });
 export const hostReadScanQuerySchema = z.object({
     workspaceId: z.string().uuid().optional(),
     dotId: z.string().uuid().optional(),
@@ -138,6 +141,7 @@ export const workerHostReadProgressSchema = z.object({
 export const workerHostReadInspectResultSchema = z.object({
     canonicalDirectory: directoryPath.optional(),
     errorCode: z.enum([
+        'DOT_DIRECTORY_DENIED', 'DOT_EXECUTOR_NOT_ISOLATED',
         'HOST_READ_INVALID_PATH',
         'HOST_READ_ROOT_FORBIDDEN',
         'HOST_READ_HOME_FORBIDDEN',
@@ -155,6 +159,7 @@ export const workerHostReadResultSchema = z.object({
     scan: hostReadScanResultDataSchema.optional(),
     cancelled: z.boolean().optional(),
     error: z.enum([
+        'DOT_DIRECTORY_DENIED', 'DOT_EXECUTOR_NOT_ISOLATED',
         'HOST_READ_INVALID_PATH',
         'HOST_READ_ROOT_FORBIDDEN',
         'HOST_READ_HOME_FORBIDDEN',
@@ -212,6 +217,7 @@ export type HostReadGrantView = {
 export type HostReadInspectJob = Job & {
     command: {
         method: 'owner.host-read-inspect';
+        access?: DotAccess;
         userID: string;
         machineID: string;
         path: string;
@@ -221,6 +227,7 @@ export type HostReadInspectJob = Job & {
 export type HostReadScanJob = Job & {
     command: {
         method: 'owner.host-read-scan';
+        access?: DotAccess;
         scanID: string;
         userID: string;
         workspaceId: string;
@@ -423,6 +430,12 @@ export function inspectWorkerHostPath(
         throw new ApiError(preVerdict.code, 403);
     }
 
+    const access = job.command.access;
+    if (access && limited(access)) {
+        assertDirectory(access, expanded);
+        if (process.platform !== 'linux') throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        if (job.command.path.split(/[\\/]/).includes('..')) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
+    }
     let canonical: string;
     try {
         canonical = realpathSync(expanded);
@@ -433,6 +446,7 @@ export function inspectWorkerHostPath(
         throw new ApiError('DIRECTORY_UNAVAILABLE', 403);
     }
 
+    if (access && limited(access) && canonical !== expanded) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
     const postVerdict = evaluateHostReadPathPolicy(canonical, { homeDir: home, extraForbiddenDirs });
     if (!postVerdict.allowed) {
         throw new ApiError(postVerdict.code, 403);
@@ -509,6 +523,11 @@ export async function scanWorkerDiskUsage(
 
     const home = hooks.homeDir ?? homedir();
     const extraForbiddenDirs = hooks.extraForbiddenDirs ?? defaultExtraForbiddenDirs();
+    const restricted = cmd.access && limited(cmd.access);
+    if (restricted) {
+        if (process.platform !== 'linux') throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        assertDirectory(cmd.access!, cmd.directory);
+    }
     const grantVerdict = evaluateHostReadPathPolicy(cmd.grantDirectory, { homeDir: home, extraForbiddenDirs });
     if (!grantVerdict.allowed) throw new ApiError(grantVerdict.code, 403);
     const targetVerdict = evaluateHostReadPathPolicy(cmd.directory, { homeDir: home, extraForbiddenDirs });
@@ -535,6 +554,15 @@ export async function scanWorkerDiskUsage(
         | (fsConstants.O_DIRECTORY ?? 0)
         | (fsConstants.O_NOFOLLOW ?? 0);
 
+    // Only enumerate directories through the verified open handle on Linux.
+    // Mount IDs also distinguish bind mounts on the same device.
+    const mountID = async (fd: number) => {
+        const info = await readFile('/proc/self/fdinfo/' + fd, 'utf8');
+        const id = /^mnt_id:\s*(\d+)$/m.exec(info)?.[1];
+        if (!id) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        return id;
+    };
+    let rootMount: string | undefined;
     let rootDev: number;
     let rootIno: number;
     {
@@ -543,6 +571,18 @@ export async function scanWorkerDiskUsage(
             rootHandle = await open(resolvedRoot, openFlags);
             const rootStat = await rootHandle.stat();
             if (!rootStat.isDirectory()) throw new ApiError('NOT_A_DIRECTORY', 400);
+            if (restricted) {
+                if (await readlink('/proc/self/fd/' + rootHandle.fd) !== resolvedRoot) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
+                rootMount = await mountID(rootHandle.fd);
+                const allowed = cmd.access!.roots?.find(root => pathWithinGrant(resolvedRoot, root));
+                if (allowed && allowed !== resolvedRoot) {
+                    const base = await open(allowed, openFlags);
+                    try {
+                        if (await readlink('/proc/self/fd/' + base.fd) !== allowed || await mountID(base.fd) !== rootMount)
+                            throw new ApiError('DOT_DIRECTORY_DENIED', 403);
+                    } finally { await base.close(); }
+                }
+            }
             rootDev = rootStat.dev;
             rootIno = rootStat.ino;
         } catch (error) {
@@ -699,188 +739,201 @@ export async function scanWorkerDiskUsage(
 
         // Open directory with O_NOFOLLOW | O_DIRECTORY and verify (dev, ino) to defeat symlink/directory swap races
         let handle;
-        let dirStat;
         try {
-            handle = await open(dir.absPath, openFlags);
-            dirStat = await handle.stat();
-        } catch (error) {
-            const code = (error as NodeJS.ErrnoException)?.code;
-            if (code === 'EACCES' || code === 'EPERM') {
-                recordUnreadable(dir.relPath, bucket);
-                continue;
-            }
-            if (code === 'ENOENT') {
-                vanishedCount++;
-                continue;
-            }
-            if (code === 'ELOOP' || code === 'ENOTDIR') {
-                if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
-                concurrentSwapCount++;
-                skippedSymlinks++;
-                if (bucket) bucket.partial = true;
-                continue;
-            }
-            recordUnreadable(dir.relPath, bucket);
-            continue;
-        } finally {
-            await handle?.close().catch(() => {});
-        }
-
-        if (!dirStat.isDirectory() || dirStat.dev !== rootDev || dirStat.ino !== dir.expectedIno) {
-            if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
-            if (dirStat.dev !== rootDev) {
-                skippedMountpoints++;
-                if (skippedMountpointPaths.length < 20) skippedMountpointPaths.push(dir.relPath);
-            } else {
-                concurrentSwapCount++;
-            }
-            if (bucket) bucket.partial = true;
-            continue;
-        }
-
-        let entries: string[];
-        try {
-            entries = await readdir(dir.absPath);
-            // Re-verify directory identity right after readdir to detect mid-read swap
-            const afterStat = await lstat(dir.absPath);
-            if (afterStat.isSymbolicLink() || afterStat.dev !== rootDev || afterStat.ino !== dir.expectedIno) {
-                if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
-                concurrentSwapCount++;
-                if (bucket) bucket.partial = true;
-                continue;
-            }
-        } catch (error) {
-            if (error instanceof ApiError) throw error;
-            const code = (error as NodeJS.ErrnoException)?.code;
-            if (code === 'EACCES' || code === 'EPERM') {
-                recordUnreadable(dir.relPath, bucket);
-                continue;
-            }
-            if (code === 'ENOENT') {
-                vanishedCount++;
-                continue;
-            }
-            recordUnreadable(dir.relPath, bucket);
-            continue;
-        }
-
-        for (const name of entries) {
-            if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) {
-                continue;
-            }
-            const childAbs = join(dir.absPath, name);
-            const childRel = dir.relPath === '.' ? name : `${dir.relPath}/${name}`;
-            const topKey = dir.topKey ?? name;
-
-            let childStat;
+            let dirStat;
             try {
-                childStat = await lstat(childAbs);
+                handle = await open(dir.absPath, openFlags);
+                dirStat = await handle.stat();
             } catch (error) {
                 const code = (error as NodeJS.ErrnoException)?.code;
                 if (code === 'EACCES' || code === 'EPERM') {
-                    let b = topBuckets.get(topKey);
-                    if (!b && dir.depth === 0) {
-                        b = { name, relativePath: childRel, kind: 'other', allocatedBytes: 0, apparentBytes: 0, fileCount: 0, dirCount: 0, unreadableCount: 0, partial: true };
-                        topBuckets.set(topKey, b);
-                    }
-                    recordUnreadable(childRel, b);
+                    recordUnreadable(dir.relPath, bucket);
                     continue;
                 }
                 if (code === 'ENOENT') {
                     vanishedCount++;
                     continue;
                 }
-                recordUnreadable(childRel, bucket);
+                if (code === 'ELOOP' || code === 'ENOTDIR') {
+                    if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
+                    concurrentSwapCount++;
+                    skippedSymlinks++;
+                    if (bucket) bucket.partial = true;
+                    continue;
+                }
+                recordUnreadable(dir.relPath, bucket);
                 continue;
             }
 
-            scannedEntries++;
-            sinceLastCheck++;
-
-            if (childStat.isSymbolicLink()) {
-                skippedSymlinks++;
-                continue;
-            }
-
-            if (childStat.dev !== rootDev) {
-                skippedMountpoints++;
-                if (skippedMountpointPaths.length < 20) skippedMountpointPaths.push(childRel);
-                const b = topBuckets.get(topKey);
-                if (b) b.partial = true;
-                continue;
-            }
-
-            let targetBucket = topBuckets.get(topKey);
-            if (!targetBucket) {
-                targetBucket = {
-                    name: topKey,
-                    relativePath: topKey,
-                    kind: childStat.isDirectory() ? 'directory' : childStat.isFile() ? 'file' : 'other',
-                    allocatedBytes: 0,
-                    apparentBytes: 0,
-                    fileCount: 0,
-                    dirCount: 0,
-                    unreadableCount: 0,
-                    partial: false,
-                };
-                topBuckets.set(topKey, targetBucket);
-            }
-
-            if (childStat.isDirectory()) {
-                scannedDirs++;
-                targetBucket.dirCount++;
-                const dirAlloc = allocatedBytesFromStat(childStat);
-                totalAllocatedBytes += dirAlloc;
-                targetBucket.allocatedBytes += dirAlloc;
-
-                if (dir.depth + 1 <= cmd.maxDepth) {
-                    stack.push({
-                        absPath: childAbs,
-                        relPath: childRel,
-                        topKey,
-                        depth: dir.depth + 1,
-                        expectedDev: childStat.dev,
-                        expectedIno: childStat.ino,
-                    });
+            if (!dirStat.isDirectory() || dirStat.dev !== rootDev || dirStat.ino !== dir.expectedIno) {
+                if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
+                if (dirStat.dev !== rootDev) {
+                    skippedMountpoints++;
+                    if (skippedMountpointPaths.length < 20) skippedMountpointPaths.push(dir.relPath);
                 } else {
-                    depthLimitedDirs++;
-                    truncated = true;
-                    truncationReason ??= 'max_depth';
-                    targetBucket.partial = true;
+                    concurrentSwapCount++;
                 }
-            } else if (childStat.isFile()) {
-                scannedFiles++;
-                targetBucket.fileCount++;
-                let duplicateHardlink = false;
-                if (childStat.nlink > 1) {
-                    const inodeKey = `${childStat.dev}:${childStat.ino}`;
-                    if (seenInodes.has(inodeKey)) duplicateHardlink = true;
-                    else seenInodes.add(inodeKey);
+                if (bucket) bucket.partial = true;
+                continue;
+            }
+
+            const pinned = process.platform === 'linux' ? '/proc/self/fd/' + handle.fd : dir.absPath;
+            if (restricted && (await readlink(pinned) !== dir.absPath || await mountID(handle.fd) !== rootMount)) {
+                if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
+                skippedMountpoints++;
+                if (bucket) bucket.partial = true;
+                continue;
+            }
+            let entries: string[];
+            try {
+                entries = await readdir(pinned);
+                // Re-verify directory identity right after readdir to detect mid-read swap
+                const afterStat = await lstat(dir.absPath);
+                if (afterStat.isSymbolicLink() || afterStat.dev !== rootDev || afterStat.ino !== dir.expectedIno) {
+                    if (dir.depth === 0) throw new ApiError('HOST_READ_PATH_CHANGED', 403);
+                    concurrentSwapCount++;
+                    if (bucket) bucket.partial = true;
+                    continue;
                 }
-                if (!duplicateHardlink) {
-                    const alloc = allocatedBytesFromStat(childStat);
-                    const apparent = Math.max(0, Math.trunc(childStat.size));
-                    totalAllocatedBytes += alloc;
-                    totalApparentBytes += apparent;
-                    targetBucket.allocatedBytes += alloc;
-                    targetBucket.apparentBytes += apparent;
-                    if (dir.depth === 0) {
-                        rootDirectFilesAllocatedBytes += alloc;
-                        rootDirectFilesApparentBytes += apparent;
+            } catch (error) {
+                if (error instanceof ApiError) throw error;
+                const code = (error as NodeJS.ErrnoException)?.code;
+                if (code === 'EACCES' || code === 'EPERM') {
+                    recordUnreadable(dir.relPath, bucket);
+                    continue;
+                }
+                if (code === 'ENOENT') {
+                    vanishedCount++;
+                    continue;
+                }
+                recordUnreadable(dir.relPath, bucket);
+                continue;
+            }
+
+            for (const name of entries) {
+                if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+                    continue;
+                }
+                const childAbs = join(dir.absPath, name);
+                const childRel = dir.relPath === '.' ? name : `${dir.relPath}/${name}`;
+                const topKey = dir.topKey ?? name;
+
+                if (!evaluateHostReadPathPolicy(childAbs, { homeDir: home, extraForbiddenDirs }).allowed) {
+                    recordUnreadable(childRel, topBuckets.get(topKey));
+                    continue;
+                }
+                let childStat;
+                try {
+                    childStat = await lstat(join(pinned, name));
+                } catch (error) {
+                    const code = (error as NodeJS.ErrnoException)?.code;
+                    if (code === 'EACCES' || code === 'EPERM') {
+                        let b = topBuckets.get(topKey);
+                        if (!b && dir.depth === 0) {
+                            b = { name, relativePath: childRel, kind: 'other', allocatedBytes: 0, apparentBytes: 0, fileCount: 0, dirCount: 0, unreadableCount: 0, partial: true };
+                            topBuckets.set(topKey, b);
+                        }
+                        recordUnreadable(childRel, b);
+                        continue;
+                    }
+                    if (code === 'ENOENT') {
+                        vanishedCount++;
+                        continue;
+                    }
+                    recordUnreadable(childRel, bucket);
+                    continue;
+                }
+
+                scannedEntries++;
+                sinceLastCheck++;
+
+                if (childStat.isSymbolicLink()) {
+                    skippedSymlinks++;
+                    continue;
+                }
+
+                if (childStat.dev !== rootDev) {
+                    skippedMountpoints++;
+                    if (skippedMountpointPaths.length < 20) skippedMountpointPaths.push(childRel);
+                    const b = topBuckets.get(topKey);
+                    if (b) b.partial = true;
+                    continue;
+                }
+
+                let targetBucket = topBuckets.get(topKey);
+                if (!targetBucket) {
+                    targetBucket = {
+                        name: topKey,
+                        relativePath: topKey,
+                        kind: childStat.isDirectory() ? 'directory' : childStat.isFile() ? 'file' : 'other',
+                        allocatedBytes: 0,
+                        apparentBytes: 0,
+                        fileCount: 0,
+                        dirCount: 0,
+                        unreadableCount: 0,
+                        partial: false,
+                    };
+                    topBuckets.set(topKey, targetBucket);
+                }
+
+                if (childStat.isDirectory()) {
+                    scannedDirs++;
+                    targetBucket.dirCount++;
+                    const dirAlloc = allocatedBytesFromStat(childStat);
+                    totalAllocatedBytes += dirAlloc;
+                    targetBucket.allocatedBytes += dirAlloc;
+
+                    if (dir.depth + 1 <= cmd.maxDepth) {
+                        stack.push({
+                            absPath: childAbs,
+                            relPath: childRel,
+                            topKey,
+                            depth: dir.depth + 1,
+                            expectedDev: childStat.dev,
+                            expectedIno: childStat.ino,
+                        });
+                    } else {
+                        depthLimitedDirs++;
+                        truncated = true;
+                        truncationReason ??= 'max_depth';
+                        targetBucket.partial = true;
+                    }
+                } else if (childStat.isFile()) {
+                    scannedFiles++;
+                    targetBucket.fileCount++;
+                    let duplicateHardlink = false;
+                    if (childStat.nlink > 1) {
+                        const inodeKey = `${childStat.dev}:${childStat.ino}`;
+                        if (seenInodes.has(inodeKey)) duplicateHardlink = true;
+                        else seenInodes.add(inodeKey);
+                    }
+                    if (!duplicateHardlink) {
+                        const alloc = allocatedBytesFromStat(childStat);
+                        const apparent = Math.max(0, Math.trunc(childStat.size));
+                        totalAllocatedBytes += alloc;
+                        totalApparentBytes += apparent;
+                        targetBucket.allocatedBytes += alloc;
+                        targetBucket.apparentBytes += apparent;
+                        if (dir.depth === 0) {
+                            rootDirectFilesAllocatedBytes += alloc;
+                            rootDirectFilesApparentBytes += apparent;
+                        }
                     }
                 }
+
+                if (scannedEntries >= cmd.maxEntries) {
+                    truncated = true;
+                    truncationReason ??= 'max_entries';
+                    stopTraversal = true;
+                    targetBucket.partial = true;
+                    break;
+                }
+                if (!(await maybeYieldAndCheck(false))) break;
             }
 
-            if (scannedEntries >= cmd.maxEntries) {
-                truncated = true;
-                truncationReason ??= 'max_entries';
-                stopTraversal = true;
-                targetBucket.partial = true;
-                break;
-            }
-            if (!(await maybeYieldAndCheck(false))) break;
+        } finally {
+            await handle?.close();
         }
-
         if (stopTraversal) {
             break;
         }
@@ -957,6 +1010,7 @@ type PendingInspect = {
 };
 
 type ActiveScanEntry = {
+    ownerScan?: HostReadGrant;
     job: HostReadScanJob;
     record: HostReadScanRecord;
     delivered: boolean;
@@ -1012,7 +1066,7 @@ export class HostReadManager {
         };
     }
 
-    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string): Promise<{ canonicalDirectory: string }> {
+    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string, access?: DotAccess): Promise<{ canonicalDirectory: string }> {
         if (worker.userID !== userID) throw new ApiError('SCOPE_DENIED', 403);
         if (this.pendingInspects.size >= 32) throw new ApiError('RATE_LIMITED', 429);
         const path = rawHostPathSchema.parse(rawPath);
@@ -1023,7 +1077,7 @@ export class HostReadManager {
                 workerID: worker.id,
                 grantID: 'owner-host-read-inspect',
                 deadline: this.now() + this.inspectTimeoutMs,
-                command: { method: 'owner.host-read-inspect', userID, machineID: worker.machineID, path },
+                command: { method: 'owner.host-read-inspect', userID, machineID: worker.machineID, path, ...(access && { access }) },
             };
             const timer = setTimeout(() => {
                 this.pendingInspects.delete(id);
@@ -1098,6 +1152,7 @@ export class HostReadManager {
             throw new ApiError('NOT_FOUND', 404);
         }
         if (grant.state !== 'revoked') {
+            rememberRevocation(this.store, userID, grant, grant.canonicalDirectory);
             grant.state = 'revoked';
             grant.revokedAt = this.now();
             this.store.set(this.grantKey(grant.id), grant);
@@ -1142,13 +1197,31 @@ export class HostReadManager {
         return grant;
     }
 
+    async investigate(userID: string, worker: WorkerRegistration, input: z.infer<typeof investigationSchema>) {
+        const access = readAccess(this.store, userID, input);
+        const { canonicalDirectory } = await this.inspectPath(worker, userID, input.path, access);
+        if (readAccess(this.store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
+        assertDirectory(access, canonicalDirectory);
+        // One bounded job. No bearer, reusable grant, approval or credential is persisted.
+        const now = this.now();
+        const grant: HostReadGrant = {
+            id: randomUUID(), userID, workspaceId: input.workspaceId, dotId: input.dotId, workerID: worker.id,
+            machineID: worker.machineID, workerFingerprint: hash(worker.publicKey), canonicalDirectory,
+            operations: ['fs.disk_usage'], state: 'approved', createdAt: now, expiresAt: now + input.maxDurationMs + 15000,
+        };
+        return this.startScan(userID, worker, { ...input, grantID: grant.id, directory: canonicalDirectory }, grant);
+    }
+
     async startScan(
         userID: string,
         worker: WorkerRegistration,
         input: z.infer<typeof hostReadScanStartSchema>,
+        ownerScan?: HostReadGrant,
     ): Promise<HostReadScanRecord> {
         if (this.activeScans.size >= 16) throw new ApiError('RATE_LIMITED', 429);
-        const grant = this.activeGrantForScan(userID, worker, {
+        const access = readAccess(this.store, userID, input);
+        assertDirectory(access, input.directory);
+        const grant = ownerScan ?? this.activeGrantForScan(userID, worker, {
             grantID: input.grantID,
             workspaceId: input.workspaceId,
             dotId: input.dotId,
@@ -1159,7 +1232,7 @@ export class HostReadManager {
 
         const currentTime = this.now();
         grant.lastUsedAt = currentTime;
-        this.store.set(this.grantKey(grant.id), grant);
+        if (!ownerScan) this.store.set(this.grantKey(grant.id), grant);
 
         const scanID = randomUUID();
         const deadline = currentTime + input.maxDurationMs + 15_000;
@@ -1169,7 +1242,7 @@ export class HostReadManager {
             grantID: grant.id,
             deadline,
             command: {
-                method: 'owner.host-read-scan',
+                method: 'owner.host-read-scan', access,
                 scanID,
                 userID,
                 workspaceId: input.workspaceId,
@@ -1218,7 +1291,7 @@ export class HostReadManager {
             this.finishScan(current, 'failed', undefined, 'SCAN_TIMEOUT');
         }, input.maxDurationMs + 15_000);
 
-        const entry: ActiveScanEntry = { job, record, delivered: false, cancelled: false, waiters: [], timer };
+        const entry: ActiveScanEntry = { job, record, ownerScan, delivered: false, cancelled: false, waiters: [], timer };
         this.activeScans.set(scanID, entry);
         this.trimHistory();
 
@@ -1242,6 +1315,7 @@ export class HostReadManager {
             || (scope?.dotId && current.dotId !== scope.dotId)) {
             throw new ApiError('NOT_FOUND', 404);
         }
+        assertDirectory(readAccess(this.store, userID, current), current.directory);
         return structuredClone(current);
     }
 
@@ -1296,18 +1370,21 @@ export class HostReadManager {
         }
     }
 
-    poll(workerID: string): HostReadJob | null {
+    poll(workerID: string, supportsPolicy = true): HostReadJob | null {
         const currentTime = this.now();
         for (const pending of this.pendingInspects.values()) {
+            if (!supportsPolicy && pending.job.command.access) continue;
             if (pending.job.workerID === workerID && !pending.delivered && pending.job.deadline > currentTime) {
                 pending.delivered = true;
                 return pending.job;
             }
         }
         for (const entry of this.activeScans.values()) {
+            if (!supportsPolicy && (entry.ownerScan || entry.job.command.access && limited(entry.job.command.access))) continue;
             if (entry.job.workerID !== workerID || entry.delivered || entry.job.deadline <= currentTime) continue;
-            const grant = this.store.get<HostReadGrant>(this.grantKey(entry.record.grantID));
-            if (!grant || grant.state === 'revoked') {
+            const grant = entry.ownerScan ?? this.store.get<HostReadGrant>(this.grantKey(entry.record.grantID));
+            if (readAccess(this.store, entry.record.userID, entry.record).revision !== entry.job.command.access?.revision
+            || !grant || grant.state === 'revoked') {
                 this.finishScan(entry, 'failed', undefined, 'GRANT_REVOKED');
                 continue;
             }
@@ -1342,8 +1419,9 @@ export class HostReadManager {
     }
 
     private evaluateScanLiveness(entry: ActiveScanEntry, worker: WorkerRegistration): { active: boolean; reason?: 'CANCELLED' | 'GRANT_REVOKED' | 'GRANT_EXPIRED' } {
-        const grant = this.store.get<HostReadGrant>(this.grantKey(entry.record.grantID));
-        if (!grant || grant.state === 'revoked' || grant.workerFingerprint !== hash(worker.publicKey)) {
+        const grant = entry.ownerScan ?? this.store.get<HostReadGrant>(this.grantKey(entry.record.grantID));
+        if (readAccess(this.store, entry.record.userID, entry.record).revision !== entry.job.command.access?.revision
+            || !grant || grant.state === 'revoked' || grant.workerFingerprint !== hash(worker.publicKey)) {
             entry.cancelled = true;
             entry.cancelReason = 'GRANT_REVOKED';
             return { active: false, reason: 'GRANT_REVOKED' };

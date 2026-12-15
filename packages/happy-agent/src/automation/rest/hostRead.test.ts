@@ -308,6 +308,32 @@ describe('hostRead: path policy, metadata-only scanner, and Control+Worker secur
         const workspaceId = randomUUID();
         const dotA = randomUUID();
         const dotB = randomUUID();
+        // Default owner access is independent of the project's catalog and of legacy grants.
+        const identity = { workspaceId, dotId: dotB, machineID: workerReg.machineID };
+        const scan = (path: string, token = 'owner-a', dotId = dotB) => ownerReq(token, 'POST', '/host-read/investigate',
+            { ...identity, dotId, workerID: workerReg.id, path });
+        const set = (roots: string[] | null, revision: number, token = 'owner-a') =>
+            ownerReq(token, 'POST', '/dot-access', { ...identity, roots, revision });
+        const direct = await scan(targetDir);
+        expect(direct.status, JSON.stringify(direct.json)).toBe(200);
+        expect(direct.json.data.result.topEntries[0].name).toBe('sub-app');
+        expect((await scan(targetDir, 'owner-b')).status).toBe(403);
+        expect((await set([targetDir], 0, 'owner-b')).status).toBe(403);
+        expect((await set([targetDir, siblingDir], 0)).status).toBe(200);
+        expect((await scan(siblingDir)).status).toBe(200);
+        expect((await set([targetDir], 1)).status).toBe(200);
+        expect((await set(null, 1)).status).toBe(409);
+        expect((await scan(subDir)).status).toBe(200);
+        expect((await scan(siblingDir)).json.error.code).toBe('DOT_DIRECTORY_DENIED');
+        expect((await scan(siblingDir, 'owner-a', dotA)).status).toBe(200);
+        symlinkSync(siblingDir, join(targetDir, 'escape'));
+        expect((await scan(join(targetDir, 'escape'))).status).toBe(403);
+        expect((await scan(targetDir + '/../' + siblingDir.split('/').at(-1))).status).toBe(403);
+        expect((await set([join(targetDir, 'escape')], 2)).status).toBe(403);
+        expect((await set([], 2)).status).toBe(200);
+        expect((await scan(subDir)).status).toBe(403);
+        expect((await set(null, 3)).status).toBe(200);
+        expect((await scan(siblingDir)).status).toBe(200);
         const reqId = randomUUID();
         const created = await ownerReq('owner-a', 'POST', '/host-read/grants', {
             workspaceId, dotId: dotA, workerID: workerReg.id, machineID: workerReg.machineID,
@@ -376,6 +402,20 @@ describe('hostRead: path policy, metadata-only scanner, and Control+Worker secur
         });
         expect(afterRevoke.status).toBe(403);
         expect(afterRevoke.json.error.code).toBe('GRANT_REVOKED');
+
+        expect((await scan(targetDir, 'owner-a', dotA)).json.error.code).toBe('DOT_DIRECTORY_DENIED');
+        const oldCard = await ownerReq('owner-a', 'POST', '/host-read/grants', {
+            workspaceId, dotId: dotA, workerID: workerReg.id, machineID: workerReg.machineID,
+            directory: targetDir, operations: ['fs.disk_usage'], requestId: randomUUID(),
+        });
+        expect(oldCard.json.error.code).toBe('DOT_DIRECTORY_DENIED');
+        const restored = await ownerReq('owner-a', 'POST', '/dot-access', {
+            ...identity, dotId: dotA, revision: 1, roots: null, restoreDirectory: targetDir,
+        });
+        expect(restored.json.data.denied).toEqual([]);
+        expect((await ownerReq('owner-a', 'POST', '/host-read/scans', {
+            workspaceId, dotId: dotA, grantID, machineID: workerReg.machineID, directory: targetDir,
+        })).json.error.code).toBe('GRANT_REVOKED');
 
         // 7. Expiry enforcement -> create short-TTL grant, advance clock, verify GRANT_EXPIRED
         const shortGrant = await ownerReq('owner-a', 'POST', '/host-read/grants', {

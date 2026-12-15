@@ -101,10 +101,10 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                 <View style={{ flexShrink: 1 }}>
                     <Text accessibilityRole="header" style={{ color: c.text, fontSize: 15, fontWeight: '600' }}>
-                        宿主只读目录授权（{activeGrants.length} 条生效中）
+                        特殊授权 · 临时只读（{activeGrants.length} 条生效中）
                     </Text>
                     <Text style={muted}>
-                        按需授权给指定 Dot 在指定机器上只读统计目录元数据；可随时在此撤销，到期自动失效。
+                        保留旧版临时授权，可随时撤销。授权不会自动开始调查。
                     </Text>
                 </View>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -141,8 +141,8 @@ export function DotsHostReadGrantsSection({ sessionId, dotId, current }: Props) 
             ) : visibleGrants.length === 0 ? (
                 <Text style={muted}>
                     {dotId
-                        ? '当前 Dot 暂无生效中的临时只读目录授权。在对话中发起宿主目录调查并同意后，将显示在此处。'
-                        : '当前工作台暂无生效中的临时只读目录授权。在 Dot 对话中发起宿主目录调查并同意后，可在此查看或撤销。'}
+                        ? '此 Dot 没有生效中的临时授权。'
+                        : '当前没有生效中的临时授权。'}
                 </Text>
             ) : (
                 <View style={{ gap: 8 }}>

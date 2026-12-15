@@ -314,3 +314,55 @@ it('observes an in-flight send after detachment, denies new work and reads only 
     expect(r.sendAttempts).toBe(1);
     expect(r.spawnCount).toBe(1);
 });
+
+it('dispatches an unregistered owner directory and fences old credentials, sessions and queued sends', async () => {
+    const r = await setup({ directorySelection: false, projectConcurrency: 1 });
+    await r.startWorker();
+    const { input, token } = selection();
+    const { projectID: _, ...binding } = input;
+    const request = { ...binding, directory: r.projectB };
+    const route = '/dot-projects/task-path';
+    expect((await r.ownerRequest(route, 'POST', request, 'B')).status).toBe(403);
+    const saved = await r.ownerRequest(route, 'POST', request);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect((await r.ownerRequest(route, 'POST', request)).body.data).toEqual(saved.body.data);
+    expect((await r.ownerRequest('/dot-projects/options')).body.data.workers[0].projects).toHaveLength(1);
+    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
+    const create = (requestID: string) => client.request('POST', '/tasks',
+        { machineID: 'machineA', projectID: directoryProjectID(r.projectB), requestID });
+    const send = (session: string, requestID: string) => client.request('POST', '/sessions/' + session + '/messages',
+        { requestID, text: 'fixture only' });
+    const first = await create('direct1'), second = await create('direct2');
+    expect(first.data?.state, JSON.stringify(first)).toBe('confirmed');
+    expect(r.launches[0].directory).toBe(r.projectB);
+    await send(first.data.sessionID, 'first');
+    await r.waitForSubmitted(input.grantID, 'first', () => client.request('GET', '/requests/first'));
+    expect((await send(second.data.sessionID, 'second')).data.state).toBe('queued');
+    const change = { workspaceId: input.workspaceId, dotId: input.dotId, machineID: input.machineID };
+    expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: [r.project], revision: 0 })).status).toBe(200);
+    expect((await send(first.data.sessionID, 'third')).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await create('outside')).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await r.ownerRequest(route, 'POST', request)).body.error.code).toBe('DOT_DIRECTORY_DENIED');
+    expect((await r.ownerRequest(route, 'POST', { ...request, directory: r.project })).body.error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    r.complete(first.data.sessionID);
+    await r.pump();
+    expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: null, revision: 1 })).status).toBe(200);
+    await r.pump();
+    expect(r.sendCount).toBe(1);
+    expect(r.spawnCount).toBe(2);
+    expect((await create('after')).data.state).toBe('confirmed');
+    await r.ownerRequest('/dot-projects/revoke', 'POST', identity(input));
+    expect((await r.ownerRequest(route, 'POST', request)).status).toBe(403);
+    const retry = { ...request, grantID: randomUUID() };
+    await r.restartGateway();
+    await r.startWorker();
+    expect((await r.ownerRequest(route, 'POST', retry)).body.error.code).toBe('DOT_DIRECTORY_DENIED');
+    expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: null, revision: 2 })).status).toBe(409);
+    const restore = { ...change, roots: null, revision: 3, restoreDirectory: r.projectB };
+    expect((await r.ownerRequest('/dot-access', 'POST', restore, 'B')).status).toBe(403);
+    expect((await r.ownerRequest('/dot-access', 'POST', restore)).body.data.denied).toEqual([]);
+    await r.restartGateway();
+    const access = await r.ownerRequest('/dot-access?' + new URLSearchParams({ workspaceId: change.workspaceId, dotId: change.dotId }));
+    expect(access.body.data.workers[0].denied).toEqual([]);
+    expect(r.gateway.grants.find(input.grantID)?.state).toBe('revoked');
+});

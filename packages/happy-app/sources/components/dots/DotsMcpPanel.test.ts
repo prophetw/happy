@@ -106,7 +106,7 @@ it('blocks manual Control configuration and directs users to the folder picker',
     await f.fill('MCP 名称', 'Control');
     await f.fill('MCP JSON 配置', JSON.stringify({ url: 'https://example.com/happy-control/mcp' }));
     await f.click('检查并保存 MCP');
-    expect(JSON.stringify(f.renderer.toJSON())).toContain('管理 Dot → 执行项目');
+    expect(JSON.stringify(f.renderer.toJSON())).toContain('机主可直接在对话中指定电脑和目录');
     expect(mocks.rpc).toHaveBeenCalledTimes(1);
 });
 it('cannot enable an unverified Control endpoint even when a legacy host omitted metadata', async () => {

@@ -1,3 +1,4 @@
+import { assertExecutor } from './dotAccess';
 import { z } from 'zod';
 import { hash } from '../journal';
 import { canonicalBody } from './auth';
@@ -18,6 +19,9 @@ export const bindDotProjectSchema = bindingIdentity.extend({ workerID: identifie
     const shared = v.fromGrantID !== undefined || v.fromCredentialDigest !== undefined || v.fromMethods !== undefined;
     if (shared) return !!(v.persistent && v.directory && v.fromGrantID && v.fromCredentialDigest && v.fromMethods && !v.methods);
     return !v.methods || !!(v.persistent && v.directory);
+});
+export const taskPathSchema = bindingIdentity.extend({
+    workerID: identifier, machineID: identifier, directory: directoryPath, credentialDigest: digest,
 });
 const receipt = bindingIdentity.extend({ requestID: identifier });
 export const dotReceiptSchema = z.discriminatedUnion('method', [
@@ -53,7 +57,7 @@ export class DotProjects {
     private knownProjects(w: WorkerRegistration, owned: Connection[]) {
         const projects = new Map(w.projects.map(p => [p.id, { id: p.id, directory: p.directory }]));
         for (const c of owned) {
-            if (c.workerID !== w.id || c.machineID !== w.machineID || c.scopeVersion !== 3 || c.state !== 'approved') continue;
+            if (c.dotOwnerPath || c.workerID !== w.id || c.machineID !== w.machineID || c.scopeVersion !== 3 || c.state !== 'approved') continue;
             if (c.workerFingerprint !== hash(w.publicKey)) continue;
             try { checkBoundProjects(persistentDot(c) ? this.grants.active(c.id) : c, w, this.now()); }
             catch (error) {
@@ -109,8 +113,30 @@ export class DotProjects {
         if (!resolved || resolved.id !== projectID || resolved.directory !== directory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
         return resolved;
     }
+    // The credential is only for the existing dispatch/receipt protocol. It is
+    // never listed as a selected project, nor can a caller supply methods or sessions.
+    taskPath(userID: string, w: WorkerRegistration, input: z.infer<typeof taskPathSchema>, projectID: string) {
+        const binding = { workspaceId: input.workspaceId, dotId: input.dotId };
+        if (!this.grants.workers.includes(w) || w.userID !== userID || w.machineID !== input.machineID || w.id !== input.workerID)
+            throw new ApiError('SCOPE_DENIED', 403);
+        assertExecutor(this.grants.store, { userID, dotBinding: binding, machineID: w.machineID });
+        const replay = this.replay(userID, { ...input, projectID });
+        if (replay) {
+            if (!replay.dotOwnerPath) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            return summary(replay, true);
+        }
+        if (!requiredMethods.every(method => w.methods.includes(method))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
+        const scope = { workerID: w.id, machineID: w.machineID, scopeVersion: 3,
+            methods: [...requiredMethods, ...(w.methods.includes('sessions.cancel') ? ['sessions.cancel'] : [])],
+            sessionIDs: [], projectIDs: [projectID], projects: [{ id: projectID, directory: input.directory }],
+            expiresAt: this.now() + this.maxGrantMs };
+        return summary(this.grants.createDot(userID, binding, input.grantID, input.credentialDigest, scope,
+            { persistent: true, ownerPath: true }), true);
+    }
     async bind(userID: string, input: Selection) {
         const replay = this.replay(userID, input);
+        assertExecutor(this.grants.store, { userID, dotBinding: input, machineID: input.machineID });
+        if (replay?.dotOwnerPath) throw new ApiError('REQUEST_ID_CONFLICT', 409);
         if (replay && (!input.persistent || persistentDot(replay))) return summary(replay, !!input.persistent);
         const w = this.grants.workers.find(w => w.userID === userID && w.id === input.workerID && w.machineID === input.machineID);
         if (!w) throw new ApiError('SCOPE_DENIED', 403);
@@ -138,7 +164,7 @@ export class DotProjects {
         const binding = { workspaceId: input.workspaceId, dotId: input.dotId };
         const origin = sourceBinding(input);
         for (const other of this.grants.store.list<Connection>('dot-grant:')) {
-            if (!sameOwner(other, userID, input) || other.workerID !== w.id || !scopeProjectIDs(other).includes(input.projectID)) continue;
+            if (other.dotOwnerPath || !sameOwner(other, userID, input) || other.workerID !== w.id || !scopeProjectIDs(other).includes(input.projectID)) continue;
             if (persistentDot(other) || other.state === 'approved' && other.expiresAt > this.now()) throw new ApiError('DOT_PROJECT_ALREADY_BOUND', 409);
             if (origin && other.dotSourceBinding === origin) throw new ApiError('GRANT_REVOKED', 403);
         }

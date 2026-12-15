@@ -10,7 +10,7 @@ const https = z.string().url().refine(s => { const u = new URL(s); return u.prot
 const absolute = absoluteSystemPath;
 const publicKey = z.string().startsWith('-----BEGIN PUBLIC KEY-----').max(4096);
 export const registrationSchema = z.object({ id: identifier, userID: identifier, name: z.string().min(1).max(128), publicKey, externalIdentity: externalIdentitySchema.optional() }).strict();
-export const workerRegistrationSchema = registrationSchema.extend({ machineID: identifier, directorySelection: directorySelectionSchema.optional(), projects: z.array(z.object({ id: identifier, directory: absolute, sessionIDs: z.array(identifier).max(100) }).strict()).min(1), methods: z.array(method).min(1), protocol: z.literal(1),
+export const workerRegistrationSchema = registrationSchema.extend({ machineID: identifier, directorySelection: directorySelectionSchema.optional(), projects: z.array(z.object({ id: identifier, directory: absolute, sessionIDs: z.array(identifier).max(100) }).strict()).default([]), methods: z.array(method).min(1), protocol: z.literal(1),
     // Owner-approved launch allowlist for delegated tasks. Absent = fixed
     // defaults only; any requested override is denied.
     launchOptions: launchOptionsPolicySchema.optional(),

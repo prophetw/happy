@@ -432,7 +432,7 @@ it('edits and resets per-Dot dispatch defaults without requiring the chat model 
     expect(renderer.root.findAllByType('NativeOptionsPicker').some((node: any) => node.props.title === '选项来源')).toBe(false);
     expect(texts(renderer)).toContain('开发机 · machine-a');
     expect(texts(renderer).join('')).toContain('读取连接 · Fixture · connection-a');
-    expect(texts(renderer).join('')).toContain('请先选择并保存那台机器的执行项目');
+    expect(texts(renderer).join('')).toContain('当前只有一台电脑提供了派活默认值');
     await pick(renderer, '派活推理强度', 'foreign');
     await press(button(renderer, '保存 Dot'));
     expect(mocks.submit).not.toHaveBeenCalled();

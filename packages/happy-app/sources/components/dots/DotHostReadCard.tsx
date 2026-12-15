@@ -100,22 +100,10 @@ export function DotHostReadCard({ workspaceSessionId, dotId, dotSessionId, activ
         setFeedback(null);
         try {
             await sync.ensureSessionReady(workspaceSessionId);
-            const res = await approveDotHostRead(workspaceSessionId, {
-                dotId,
-                approvalId: approval.id,
-                requestId: randomUUID(),
-            });
+            await approveDotHostRead(workspaceSessionId, { dotId, approvalId: approval.id, requestId: randomUUID() });
             if (!mounted.current) return;
             setApprovals(prev => prev.filter(a => a.id !== approval.id));
-            if (res.scan) {
-                setDismissedScanId(null);
-                setActiveScan(res.scan);
-            }
-            setFeedback({
-                text: res.scan?.status === 'completed'
-                    ? '已授权并完成目录调查，结果已回传到当前对话。'
-                    : '已授权，正在自动续办目录占用调查…',
-            });
+            setFeedback({ text: '已保存临时只读授权。需要调查时，请在对话中提出。' });
         } catch (error) {
             if (mounted.current) {
                 setFeedback({ text: dotHostReadError(error), error: true });
@@ -221,7 +209,7 @@ export function DotHostReadCard({ workspaceSessionId, dotId, dotSessionId, activ
                             <Text style={bodyText}>目标机器：{approval.machineName}（{approval.machineID}）</Text>
                             <Text selectable style={{ ...bodyText, fontFamily: 'monospace' }}>规范目录：{approval.canonicalDirectory}</Text>
                             <Text style={mutedText}>只读范围：仅统计目录与文件元数据（占用排行），不读取文件正文，不可写入/删除/执行命令</Text>
-                            <Text style={mutedText}>有效期：{ttlMinutes} 分钟（随时可在工作台「连接与授权」撤销，同意后自动续办原查询）</Text>
+                            <Text style={mutedText}>有效期：{ttlMinutes} 分钟（随时可在工作台「连接与授权」撤销，只保存授权）</Text>
                         </View>
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center', paddingTop: 2 }}>
                             <Pressable
@@ -241,7 +229,7 @@ export function DotHostReadCard({ workspaceSessionId, dotId, dotSessionId, activ
                                 }}
                             >
                                 <Text style={{ color: c.surface, fontSize: 13, fontWeight: '600' }}>
-                                    {isBusy ? '正在授权并扫描…' : `同意授权（${ttlMinutes}分钟只读）`}
+                                    {isBusy ? '正在保存授权…' : `同意授权（${ttlMinutes}分钟只读）`}
                                 </Text>
                             </Pressable>
                             <Pressable

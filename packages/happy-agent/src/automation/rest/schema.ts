@@ -83,6 +83,9 @@ export type WorkerRegistration = Registration & {
 export type Connection = Omit<Scope, 'projectID'> & {
     /** A managed service grant belongs to exactly one workspace and Dot. */
     dotBinding?: { workspaceId: string; dotId: string };
+    /** Only issued by the authenticated owner path route. Never accepted in a service scope. */
+    dotOwnerPath?: true;
+    dotAccessRevision?: number;
     dotCredentialDigest?: string;
     /** Managed selection state stays private to the Control store. */
     dotPersistent?: true;
@@ -122,7 +125,7 @@ export const sendSchema = mutationSchema.extend({
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
 export const workerPollSchema = z.object({
     protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional(),
-    turnSteer: z.literal(1).optional(), sendFence: z.literal(1).optional(), hostRead: z.literal(1).optional(), readSlot: z.enum(['status', 'receipt']).optional(),
+    turnSteer: z.literal(1).optional(), sendFence: z.literal(1).optional(), hostRead: z.literal(1).optional(), dotPaths: z.literal(1).optional(), readSlot: z.enum(['status', 'receipt']).optional(),
 }).strict();
 export const workerAuthorizeSchema = z.object({ grantID: identifier,
     observe: z.object({ requestID: identifier, sessionID: identifier, deadline: z.number().int().positive() }).strict().optional(),
@@ -174,14 +177,15 @@ export function scopeProjectIDs(scope: Pick<Connection, 'projectID' | 'projectID
         && scope.projectIDs.every(id => identifier.safeParse(id).success) && new Set(scope.projectIDs).size === scope.projectIDs.length) return scope.projectIDs;
     throw new ApiError('INVALID_PROJECT_SCOPE', 403);
 }
-export function checkScopeProjects(scope: Omit<Scope, 'projectID'> & Pick<Connection, 'projectID' | 'projectIDs' | 'scopeVersion' | 'projects'>, worker: WorkerRegistration, now: number) {
+export function checkScopeProjects(scope: Omit<Scope, 'projectID'> & Pick<Connection, 'projectID' | 'projectIDs' | 'scopeVersion' | 'projects'>, worker: WorkerRegistration, now: number, ownerPath = false) {
     if (scope.expiresAt <= now) throw new ApiError('GRANT_EXPIRED', 403);
     if (scope.workerID !== worker.id || scope.machineID !== worker.machineID
         || scope.methods.some(m => !worker.methods.includes(m))) throw new ApiError('SCOPE_DENIED', 403);
     if (scope.scopeVersion === 3) {
         const projects = selectedProjectsSchema.parse(scope.projects), ids = scopeProjectIDs(scope);
-        if (!worker.directorySelection || scope.sessionIDs.length || projects.length !== ids.length
-            || projects.some((p, i) => p.id !== ids[i] || !directoryAllowed(p.directory, worker.directorySelection!.roots)
+        if ((!ownerPath && !worker.directorySelection) || scope.sessionIDs.length || projects.length !== ids.length
+            || ownerPath && projects.length !== 1
+            || projects.some((p, i) => p.id !== ids[i] || !ownerPath && !directoryAllowed(p.directory, worker.directorySelection!.roots)
                 || (worker.projects.some(known => known.id === p.id) ? worker.projects.filter(known => known.id === p.id && known.directory === p.directory).length !== 1 || worker.projects.filter(known => known.id === p.id).length !== 1 : p.id !== directoryProjectID(p.directory)))) throw new ApiError('SCOPE_DENIED', 403);
         return projects.map(p => ({ ...p, sessionIDs: [] as string[] }));
     }
@@ -195,7 +199,8 @@ export function checkScopeProjects(scope: Omit<Scope, 'projectID'> & Pick<Connec
 }
 /** Check the complete frozen ID->directory binding on approval and every execution. */
 export function checkBoundProjects(connection: Connection, worker: WorkerRegistration, now: number) {
-    const projects = checkScopeProjects(connection, worker, now);
+    const projects = checkScopeProjects(connection, worker, now,
+        !!connection.dotBinding && connection.dotOwnerPath === true && connection.credentialMode === 'service-token-v1');
     if (connection.scopeVersion === 2 || connection.scopeVersion === 3) {
         if (connection.projectDirectory !== undefined || connection.projects?.length !== projects.length
             || projects.some((p, i) => connection.projects![i].id !== p.id || connection.projects![i].directory !== p.directory)) throw new ApiError('PROJECT_BINDING_CHANGED', 403);

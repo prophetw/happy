@@ -213,7 +213,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                     const config: unknown = JSON.parse(raw);
                     if (!name.trim() || !config || typeof config !== 'object' || Array.isArray(config)) throw new Error();
                     if ('url' in config && isControlEndpoint(config.url)) {
-                        setError('请在「管理 Dot → 执行项目」选择机器上的目录并保存。'); return;
+                        setError('机主可直接在对话中指定电脑和目录。'); return;
                     }
                     mutate({ action: 'save', ...(editing ? { connectionID: editing } : {}), name: name.trim(), config: config as Record<string, unknown>,
                         ...(token.trim() ? { token: token.trim() } : clearToken ? { token: null } : {}) });
@@ -265,7 +265,7 @@ export function DotsMcpPanel({ sessionId, dotId, current }: { sessionId: string;
                     {connection.control && <Text selectable style={muted}>机器 ID · {connection.control.machineID}</Text>}
                     {(!form || editing !== connection.id) && <>
                         {connection.error && <Text style={{ ...text, color: '#b04b36' }}>{dotsMcpError(new Error(connection.error))}</Text>}
-                        {projectConnection && <Text style={muted}>这里只能移除已有绑定。请在「管理 Dot → 执行项目」选择机器上的目录并保存。</Text>}
+                        {projectConnection && <Text style={muted}>这里只能移除已有绑定。机主可直接在对话中指定电脑和目录。</Text>}
                         {(!currentDotView || showSharedDetails) && <>
                             <Text selectable style={muted}>{endpoint}</Text>
                             <Text style={muted}>最近检查：{connection.checkedAt ? new Date(connection.checkedAt).toLocaleString() : '尚未检查'}{'\n'}工具（{connection.tools.length}）：{connection.tools.map(tool => tool.name).join('、') || '无'}</Text>

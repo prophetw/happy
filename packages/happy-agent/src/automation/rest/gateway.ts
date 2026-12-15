@@ -3,9 +3,10 @@ import { createPublicKey, randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
+import { accessChange, assertDirectory, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
-    HostReadManager,
+    HostReadManager, investigationSchema,
     hostReadGrantCreateSchema,
     hostReadGrantListQuerySchema,
     hostReadGrantRevokeSchema,
@@ -16,7 +17,7 @@ import {
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { DotProjects, taskPathSchema, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
@@ -24,7 +25,7 @@ import { openapi } from './openapi';
 import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
 import { retiredTextError, storedExecutionSchema } from './execution';
-import { ApiError, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
+import { ApiError, directoryProjectID, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
 export type Intent = { supplement?: { sendRequestID: string; turnID?: string; delivery?: string }; requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
 export type SendAttempt = { id: string; digest: string; previous: string | null; sessionID: string };
@@ -94,13 +95,23 @@ export function createGateway(options: GatewayOptions) {
     let workerRegistry: WorkerRegistry;
     try {
         store.migrateKeyDirectories();
+        // Only explicit revocations carry forward. A detached selection is a removed shortcut.
+        if (!store.get('dot-access-migration-v1')) {
+            for (const grant of store.list<import('./hostRead').HostReadGrant>('host-read:')) {
+                if (grant.state === 'revoked') rememberRevocation(store, grant.userID, grant, grant.canonicalDirectory);
+            }
+            for (const grant of store.list<Connection>('dot-grant:')) {
+                if (grant.state === 'revoked') rememberGrantRevocation(store, grant);
+            }
+            store.set('dot-access-migration-v1', { completed: true });
+        }
         workerRegistry = new WorkerRegistry(store, proofs, options.workers, activeWorkers, now);
     } catch (error) { unlock(); throw error; }
     const grants = new Grants(store, activeWorkers, now, options.maxGrantMs, options.clients, serviceConfig?.clients, serviceConfig?.maxGrantMs);
     const serviceTokens = serviceConfig ? new ServiceTokens(store, grants, serviceConfig.clients, now) : undefined;
     try { serviceTokens?.validateStore(); grants.reconcileRegistrations(); } catch (error) { unlock(); throw error; }
     const app = Fastify({ logger: false, bodyLimit: 256 * 1024, requestTimeout: 10000 });
-    const jobs = new Map<string, PendingJob>(), lastSeen = new Map<string, number>(), projectScopeWorkers = new Set<string>(), directoryScopeWorkers = new Set<string>(), hostReadWorkers = new Set<string>();
+    const jobs = new Map<string, PendingJob>(), lastSeen = new Map<string, number>(), projectScopeWorkers = new Set<string>(), directoryScopeWorkers = new Set<string>(), hostReadWorkers = new Set<string>(), pathWorkers = new Set<string>();
     function workerOnline(id: string) {
         const seenAt = lastSeen.get(id);
         return seenAt !== undefined && seenAt >= now() - 5000;
@@ -223,7 +234,7 @@ export function createGateway(options: GatewayOptions) {
             if (intent) return unsent(intent);
             throw new ApiError('WORKER_UNAVAILABLE', 503);
         }
-        if (c.scopeVersion === 3 && !directoryScopeWorkers.has(c.workerID)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
+        if (c.scopeVersion === 3 && !(c.dotOwnerPath ? pathWorkers : directoryScopeWorkers).has(c.workerID)) throw new ApiError('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 426);
         if (c.scopeVersion !== undefined && !projectScopeWorkers.has(c.workerID)) throw new ApiError('WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 426);
         const jobID = randomUUID();
         const bound = intent ?? lookupIntent;
@@ -503,6 +514,44 @@ export function createGateway(options: GatewayOptions) {
         if (!supported) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
         return supported;
     }
+    function ownerWorker(userID: string, id: string, machineID: string) {
+        const worker = hostReadWorker(id, userID, machineID);
+        if (!pathWorkers.has(id)) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
+        return worker;
+    }
+    app.get(`${base}/dot-access`, async req => {
+        const userID = await owner(req);
+        limit(`dot-access:${userID}`, 120);
+        const scope = dotIdentity.parse(req.query);
+        return ok({ userID, workers: activeWorkers.filter(w => w.userID === userID).map(w => ({
+            machineID: w.machineID, name: w.name, online: workerOnline(w.id),
+            ...readAccess(store, userID, { ...scope, machineID: w.machineID }),
+        })) });
+    });
+    app.post(`${base}/dot-access`, async req => {
+        const userID = await owner(req);
+        limit(`dot-access-write:${userID}`, 30);
+        const input = accessChange.parse(req.body);
+        const worker = activeWorkers.find(w => w.machineID === input.machineID && w.userID === userID);
+        if (!worker) throw new ApiError('SCOPE_DENIED', 403);
+        if (readAccess(store, userID, input).revision !== input.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
+        // Validate only explicitly chosen paths. No listing, scan or task is requested.
+        for (const path of input.roots ?? []) {
+            const inspected = await hostRead.inspectPath(ownerWorker(userID, worker.id, input.machineID), userID, path);
+            if (inspected.canonicalDirectory !== path) throw new ApiError('DOT_DIRECTORY_DENIED', 403);
+        }
+        if (!activeWorkers.includes(worker)) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
+        return ok(writeAccess(store, userID, input));
+    });
+    app.post(`${base}/host-read/investigate`, async req => {
+        const userID = await owner(req);
+        limit(`host-read-scan:${userID}`, 30);
+        const input = investigationSchema.parse(req.body);
+        const worker = ownerWorker(userID, input.workerID, input.machineID);
+        const scan = await hostRead.investigate(userID, worker, input);
+        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: scan.grantID });
+        return ok(scan);
+    });
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);
         limit(`host-read-machines:${userID}`, 120);
@@ -514,6 +563,7 @@ export function createGateway(options: GatewayOptions) {
                 machineID: w.machineID,
                 online: workerOnline(w.id),
                 hostReadSupported: hostReadWorkers.has(w.id),
+                ownerPaths: pathWorkers.has(w.id),
             })),
         });
     });
@@ -549,7 +599,10 @@ export function createGateway(options: GatewayOptions) {
         const input = hostReadGrantCreateSchema.parse(req.body);
         const worker = hostReadWorker(input.workerID, userID, input.machineID);
         // Verify canonical path and target-host policy before persisting any grant.
-        const inspected = await hostRead.inspectPath(worker, userID, input.directory);
+        const access = readAccess(store, userID, input);
+        assertDirectory(access, input.directory);
+        const inspected = await hostRead.inspectPath(worker, userID, input.directory, limited(access) ? access : undefined);
+        if (readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
         if (inspected.canonicalDirectory !== input.directory) {
             throw new ApiError('HOST_READ_PATH_CHANGED', 403);
         }
@@ -580,6 +633,7 @@ export function createGateway(options: GatewayOptions) {
             operation: 'fs.disk_usage',
         });
         const worker = hostReadWorkerByMachine(input.machineID, userID);
+        if (limited(readAccess(store, userID, input))) ownerWorker(userID, worker.id, input.machineID);
         const scan = await hostRead.startScan(userID, worker, input);
         return ok(scan);
     });
@@ -605,7 +659,23 @@ export function createGateway(options: GatewayOptions) {
     app.get(`${base}/dot-projects/options`, async req => {
         const userID = await owner(req);
         requireDotProjects();
-        return ok(dotProjects.options(userID, workerOnline, req.query));
+        const catalog = dotProjects.options(userID, workerOnline, req.query);
+        return ok({ ...catalog, workers: catalog.workers.map(w => ({ ...w, ownerPaths: true })) });
+    });
+    app.post(`${base}/dot-projects/task-path`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        limit(`dot-task-path:${userID}`, 60);
+        const input = taskPathSchema.parse(req.body);
+        const worker = ownerWorker(userID, input.workerID, input.machineID);
+        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
+        const access = readAccess(store, userID, input);
+        assertDirectory(access, input.directory);
+        if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        const { canonicalDirectory } = await hostRead.inspectPath(worker, userID, input.directory, access);
+        if (input.directory !== canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+        const projectID = worker.projects.find(p => p.directory === canonicalDirectory)?.id ?? directoryProjectID(canonicalDirectory);
+        return ok(dotProjects.taskPath(userID, worker, input, projectID));
     });
     app.post(`${base}/dot-projects/resolve`, async req => {
         const userID = await owner(req);
@@ -721,7 +791,7 @@ export function createGateway(options: GatewayOptions) {
         lastSeen.delete(workerID);
         projectScopeWorkers.delete(workerID);
         directoryScopeWorkers.delete(workerID);
-        hostReadWorkers.delete(workerID);
+        hostReadWorkers.delete(workerID); pathWorkers.delete(workerID);
         hostRead.revokeWorker(workerID);
         for (const [jobID, job] of jobs) {
             if (job.workerID === workerID) { clearTimeout(job.timer); jobs.delete(jobID); job.resolve(failure('WORKER_UNAVAILABLE')); }
@@ -734,7 +804,7 @@ export function createGateway(options: GatewayOptions) {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, hostRead: 1, sendFence: 1, turnSteer: 1, readSlots: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, hostRead: 1, dotPaths: 1, sendFence: 1, turnSteer: 1, readSlots: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });
@@ -799,10 +869,11 @@ export function createGateway(options: GatewayOptions) {
         lastSeen.set(registration.id, now());
         if (body.projectScopes === 1) projectScopeWorkers.add(registration.id); else projectScopeWorkers.delete(registration.id);
         if (body.directoryScopes === 1 && registration.directorySelection) directoryScopeWorkers.add(registration.id); else directoryScopeWorkers.delete(registration.id);
+        if (body.dotPaths === 1) pathWorkers.add(registration.id); else pathWorkers.delete(registration.id);
         if (body.hostRead === 1) hostReadWorkers.add(registration.id); else hostReadWorkers.delete(registration.id);
         if (body.busy) return ok(null);
         if (!body.readSlot && body.directoryScopes === 1) { const selection = directories.poll(registration.id); if (selection) return ok(selection); }
-        if (!body.readSlot && body.hostRead === 1) { const hrJob = hostRead.poll(registration.id); if (hrJob) return ok(hrJob); }
+        if (!body.readSlot && body.hostRead === 1) { const hrJob = hostRead.poll(registration.id, body.dotPaths === 1); if (hrJob) return ok(hrJob); }
         for (const [id, job] of jobs) if (job.deadline + 120000 < now()) {
             clearTimeout(job.timer); jobs.delete(id);
             job.resolve(!job.delivered && job.intent ? unsent(job.intent) : unknown());
@@ -823,7 +894,7 @@ export function createGateway(options: GatewayOptions) {
         });
         if (!job) return ok(null);
         try { jobGrant(job); } catch (error) {
-            if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(error.code)) throw error;
+            if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(error.code)) throw error;
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure(error.code)); return ok(null);
         }
         if (job.command.method === 'sessions.send' && job.command.sendRequestID && body.turnSteer !== 1) {
@@ -831,7 +902,8 @@ export function createGateway(options: GatewayOptions) {
             if (job.delivered) return ok(null);
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_STEER_UPGRADE_REQUIRED')); return ok(null);
         }
-        if (grants.get(job.grantID).scopeVersion === 3 && body.directoryScopes !== 1) {
+        const selected = grants.get(job.grantID);
+        if (selected.scopeVersion === 3 && (selected.dotOwnerPath ? body.dotPaths : body.directoryScopes) !== 1) {
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure('WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED')); return ok(null);
         }
         if (grants.get(job.grantID).scopeVersion !== undefined && body.projectScopes !== 1) {
@@ -894,9 +966,11 @@ export function createGateway(options: GatewayOptions) {
         return ok({ accepted: true });
     });
     // Only authenticated Workers see the host ceiling. Keep the grant wire shape for older Workers.
-    const workerGrant = (c: Connection, registration: Registration) => ({
-        ...ok(withoutCredential(c)), launchOptions: (registration as WorkerRegistration).launchOptions ?? null,
-    });
+    const workerGrant = (c: Connection, registration: Registration) => {
+        const revision = c.dotBinding && readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID }).revision;
+        return { ...ok({ ...withoutCredential(c), ...(revision && { dotAccessRevision: revision }) }),
+            launchOptions: (registration as WorkerRegistration).launchOptions ?? null };
+    };
     // Queue authorization outlives the short-lived transport job, never the grant.
     app.post(`${base}/worker/authorize`, async req => {
         const p = proof(req, 'worker'), { grantID, observe } = workerAuthorizeSchema.parse(req.body);

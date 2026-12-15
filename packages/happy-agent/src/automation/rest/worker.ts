@@ -39,7 +39,8 @@ import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRe
  */
 const leaseFingerprint = (c: Connection) => hash(canonicalBody({ id: c.id, clientID: c.clientID, userID: c.userID,
     workerID: c.workerID, machineID: c.machineID, clientFingerprint: c.clientFingerprint,
-    workerFingerprint: c.workerFingerprint, credentialMode: c.credentialMode }));
+    workerFingerprint: c.workerFingerprint, credentialMode: c.credentialMode,
+    ...(c.dotAccessRevision && { dotAccessRevision: c.dotAccessRevision }) }));
 
 type LegacyObservation = {
     binding: string; sessionSeq: number; cursor: number; lastInput: number; lastTurn: number;
@@ -599,7 +600,7 @@ export class ScopedWorker {
                 || live.workerID !== this.registration.id || live.workerFingerprint !== hash(this.registration.publicKey)
                 || !live.methods.includes('sessions.send')) return null;
             const projects = checkBoundProjects(live, this.registration, this.now());
-            if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) return null;
+            if (live.scopeVersion === 3 && !live.dotOwnerPath && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) return null;
             if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) return null;
             if (!projects.some(p => p.id === workspace.projectID && p.directory === workspace.root)) return null;
             return live;
@@ -1199,7 +1200,14 @@ export class ScopedWorker {
             const projects = checkBoundProjects(live, this.registration, this.now());
             if (!live.methods.includes(method) || (launch === 'check' && !live.methods.includes('sessions.send'))) throw new ApiError('SCOPE_DENIED', 403);
             if (verifyPaths) {
-                if (live.scopeVersion === 3 && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+                if (live.dotOwnerPath) {
+                    const directory = projects[0].directory;
+                    const inspected = inspectWorkerHostPath(this.registration, { id: job.id, workerID: live.workerID,
+                        grantID: live.id, deadline: job.deadline, command: { method: 'owner.host-read-inspect',
+                            userID: live.userID, machineID: live.machineID, path: directory } }, this.now);
+                    if (inspected.canonicalDirectory !== directory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+                }
+                if (live.scopeVersion === 3 && !live.dotOwnerPath && this.registration.directorySelection?.roots.some(root => this.canonicalDirectory(root) !== root)) throw new ApiError('PROJECT_PATH_CHANGED', 403);
                 if (projects.some(p => this.canonicalDirectory(p.directory) !== p.directory || (live.scopeVersion === 3 && !statSync(p.directory).isDirectory()))) throw new ApiError('PROJECT_PATH_CHANGED', 403);
             }
             return { live, projects };
@@ -1798,6 +1806,7 @@ export class HTTPWorkerRunner {
     private projectScopes: boolean | undefined;
     private directoryScopes = false;
     private hostRead = false;
+    private dotPaths = false;
     private sendFence = false;
     private turnSteer = false;
     private readSlots = false;
@@ -1844,6 +1853,7 @@ export class HTTPWorkerRunner {
             this.readSlots = compatibility.data?.readSlots === 1;
             this.directoryScopes = compatibility.data?.directoryScopes === 1 && !!this.registration.directorySelection;
             this.hostRead = compatibility.data?.hostRead === 1;
+            this.dotPaths = compatibility.data?.dotPaths === 1;
             this.sendFence = compatibility.data?.sendFence === 1;
             this.compatibilityUntil = this.now() + 30000;
         }
@@ -1853,7 +1863,7 @@ export class HTTPWorkerRunner {
         const busy = inFlight >= 4 && !readSlot;
         const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy,
             ...(readSlot ? { readSlot } : {}), ...(this.projectScopes ? { projectScopes: 1 } : {}),
-            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.hostRead ? { hostRead: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
+            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.hostRead ? { hostRead: 1 } : {}), ...(this.dotPaths ? { dotPaths: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;
         if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);

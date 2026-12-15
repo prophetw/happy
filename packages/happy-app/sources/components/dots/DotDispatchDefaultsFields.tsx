@@ -109,7 +109,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     return <View style={{ gap: 10 }}>
         <Text accessibilityRole="header" style={{ color: theme.colors.text, fontSize: 18, fontWeight: '600' }}>派活默认值</Text>
         <Text style={text}>只用于此 Dot 在目标机器上的新任务。首行 /dispatch 可单次覆盖，不影响主对话。</Text>
-        {projectsChanged ? <Text accessibilityRole="alert" style={text}>请先保存执行项目，再打开设置读取最新选项并修改派活默认值。</Text> : <>
+        {projectsChanged ? <Text accessibilityRole="alert" style={text}>项目草稿请单独保存，派活默认值可稍后修改。</Text> : <>
             {!!choices.length && <Text style={text}>目标机器</Text>}
             {choices.map(({ key, label }, index) => {
                 const item = sources[index];
@@ -128,7 +128,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                         : !!names?.length && <Text style={text}>{names.join('、')}</Text>}
                 </Pressable>;
             })}
-            {choices.length === 1 && !missing.length && <Text style={text}>当前只有一台可选机器。要添加其他机器，请先选择并保存那台机器的执行项目。</Text>}
+            {choices.length === 1 && !missing.length && <Text style={text}>当前只有一台电脑提供了派活默认值。</Text>}
             {targets && missing.map(id => <Text key={id} style={text}>{machineName(id)} · 暂无可读取派活选项的授权连接</Text>)}
             {loading && <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <ActivityIndicator size="small" /><Text accessibilityLiveRegion="polite" style={text}>正在读取派活选项，生效值待确认…</Text>
@@ -136,7 +136,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
             {failed && <Text accessibilityRole="alert" style={text}>{options.unavailable === 'offline' ? '机器离线或 Worker 暂不可用'
                 : options.unavailable === 'denied' ? '当前连接无权读取派活选项' : '未能读回派活选项'}，生效值待确认。</Text>}
             {targets?.length === 0 && !missing.length && <Text style={text}>{projects?.length === 0
-                ? '尚未绑定执行项目。' : '暂无可读取派活选项的授权连接。'}</Text>}
+                ? '未设置派活默认值，使用执行器现有选项。' : '暂无可读取派活选项的授权连接。'}</Text>}
             {catalog && connection && <View>
                 <Text style={{ color: theme.colors.text, fontWeight: '600' }}>目录来源 · {catalogSource}</Text>
                 <Text style={text}>读取连接 · {connection.name} · {shortId(connection.connectionID)}</Text>

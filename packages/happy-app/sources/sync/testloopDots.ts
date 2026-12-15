@@ -65,6 +65,7 @@ export const dotMachineProject = z.object({
     machineID: dispatchTargetID,
     projectID: dispatchTargetID,
     directory: z.string().startsWith('/').max(4096).optional(),
+    alias: z.string().trim().max(48).optional(),
     legacyBinding: dotProjectRevision.optional(),
 }).strict();
 export const dotProjectSummary = dotMachineProject.extend({ sourceLabel: z.string().max(200).optional() });

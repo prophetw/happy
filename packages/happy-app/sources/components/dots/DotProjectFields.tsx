@@ -9,6 +9,7 @@ type Draft = {
     scope: object;
     catalog: DotProjectOptions;
     selected: Set<string>;
+    aliases: Record<string, string>;
     additional: DotProjectOption[];
 };
 const message = (cause: unknown, fallback: string) => cause instanceof Error ? dotProjectError(cause.message) ?? fallback : fallback;
@@ -26,7 +27,7 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
         let current = true;
         void read(dotId).then(catalog => {
             if (!current) return;
-            setDraft({ scope, catalog, selected: new Set(catalog.projects.filter(item => item.selected).map(dotProjectKey)), additional: [] });
+            setDraft({ scope, catalog, aliases: {}, selected: new Set(catalog.projects.filter(item => item.selected).map(dotProjectKey)), additional: [] });
         }, cause => {
             if (current) setFailure({ scope, text: message(cause, '暂时无法读取项目绑定。请检查工作台连接并刷新项目。') });
         });
@@ -39,12 +40,20 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
     const projects = draft ? [...draft.catalog.projects, ...draft.additional] : [];
     const selected = projects.filter(project => draft?.selected.has(dotProjectKey(project)));
     const ownerSelected = selected.filter(project => !project.legacyBinding).length;
-    const changed = Boolean(draft && projects.some(project => draft.selected.has(dotProjectKey(project)) !== project.selected));
+    const changed = Boolean(draft && projects.some(project => {
+        const key = dotProjectKey(project);
+        return draft.selected.has(key) !== project.selected || project.selected && draft.aliases[key] !== undefined
+            && draft.aliases[key].trim() !== (project.sourceLabel ?? '');
+    }));
+    const editAlias = (key: string, alias: string) => setDraft(prev => prev?.scope === scope
+        ? { ...prev, aliases: { ...prev.aliases, [key]: alias } } : prev);
     const selection: DotProjectSelection | undefined = draft && changed ? {
         revision: draft.catalog.revision,
         projects: selected.map(project => ({
             machineID: project.machineID, projectID: project.projectID,
             ...(project.legacyBinding ? { legacyBinding: project.legacyBinding } : {}),
+            ...(draft.catalog.shortcuts && draft.aliases[dotProjectKey(project)] !== undefined
+                ? { alias: draft.aliases[dotProjectKey(project)].trim() } : {}),
             ...(draft.additional.includes(project) ? { directory: project.directory } : {}),
         })),
     } : undefined;
@@ -67,7 +76,7 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
         if (!draft || !target || inFlight.current) return;
         editPath(machineID, path);
         const machine = draft.catalog.machines.find(item => item.machineID === machineID);
-        if (!machine?.directoryRoots.some(root => target !== root && target.startsWith(root.endsWith('/') ? root : root + '/'))) {
+        if (!draft.catalog.shortcuts && !machine?.directoryRoots.some(root => target !== root && target.startsWith(root.endsWith('/') ? root : root + '/'))) {
             setFailure({ scope, text: '请选择允许根目录下的具体项目目录。' }); return;
         }
         const request = {};
@@ -94,7 +103,7 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
             if (inFlight.current === request) { inFlight.current = null; setChecking(undefined); }
         }
     };
-    return { draft, projects, selected, ownerSelected, selection, changed, error, canSelect, toggle, reload, input, editPath, verify,
+    return { draft, projects, selected, ownerSelected, selection, changed, error, canSelect, toggle, reload, input, editPath, editAlias, verify,
         checking: checking === scope, unfinished: checking === scope || Boolean(input?.path.trim()),
         discardPath: () => { setDirectory(undefined); setFailure(undefined); },
     };
@@ -124,15 +133,17 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
         machines.set(project.machineID, { machineID: project.machineID, name: project.machineID, directoryRoots: [] });
     }
     return <View style={{ gap: 8 }}>
-        <Text accessibilityRole="header" style={{ ...text, fontSize: 18, fontWeight: '600' }}>执行项目</Text>
+        <Text accessibilityRole="header" style={{ ...text, fontSize: 18, fontWeight: '600' }}>{draft?.catalog.shortcuts ? '快捷项目' : '执行项目'}</Text>
+        {draft?.catalog.shortcuts ? <Text style={muted}>已选 {selected.length} 项。可直接在对话中指定其他目录。添加或移除快捷项目不会改变访问范围。</Text> : <>
         {draft ? <Text style={muted}>{selected.length ? `已选 ${selected.length} 项，其中 ${selected.filter(project => project.available).length} 项可派发任务。`
             : '仅聊天。选择项目后，此 Dot 可向对应机器派发任务。'}</Text>
-            : error ? <Text style={muted}>{editing ? '项目绑定尚未读取，仍可保存其他设置。' : '可以先创建仅聊天的 Dot。'}</Text>
+            : error ? <Text style={muted}>{editing ? '项目绑定尚未读取，仍可保存其他设置。' : '可先创建 Dot，稍后再添加项目。'}</Text>
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}
         {!draft && saved && <Text style={muted}>工作台最近记录 · {saved.length
-            ? saved.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('、') : '仅聊天'}</Text>}
+            ? saved.map(p => formatDotProjectSummary(p, machineLabel(p.machineID))).join('、') : '未选择快捷项目'}</Text>}
         {draft?.catalog.projectAccess === 'persistent' && <Text style={muted}>勾选并保存后，此 Dot 可长期使用所选机器上的对应目录。取消勾选并保存、移除绑定或撤销授权后，该目录将停止接收新任务。</Text>}
         {projects.some(project => project.selected && !project.available) && <Text style={muted}>当前不可用的项目无法派发新任务。可刷新项目或取消勾选后保存。</Text>}
+        </>}
         {draft && !machines.size && <Text style={muted}>此账号当前没有可管理的机器项目。</Text>}
         {machines.size > 0 && <ScrollView testID="dots-project-list"
             style={{ flexGrow: 0, flexShrink: 1, maxHeight: listMaxHeight }}
@@ -149,20 +160,27 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
                         const key = dotProjectKey(project), checked = Boolean(draft?.selected.has(key));
                         const inactive = locked || (!checked && !editor.canSelect(project));
                         const label = [project.projectID, project.directory, project.sourceLabel].filter(Boolean).join(' · ');
-                        return <Pressable key={key} accessibilityRole="checkbox" aria-checked={checked}
+                        return <View key={key}><Pressable accessibilityRole="checkbox" aria-checked={checked}
                             accessibilityLabel={`${title} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
                             onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
                             <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
                             <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
                                 <Text numberOfLines={2} style={muted}>{project.directory}</Text>
-                                {(project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
-                        </Pressable>;
+                                {(!draft?.catalog.shortcuts && project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
+                        </Pressable>
+                        {draft?.catalog.shortcuts && checked && <TextInput accessibilityLabel={'项目别名 ' + project.directory}
+                            placeholder="项目别名（可选）" placeholderTextColor={theme.colors.textSecondary}
+                            value={draft.aliases[key] ?? project.sourceLabel ?? ''} maxLength={48} editable={!locked}
+                            onChangeText={value => editor.editAlias(key, value)} autoCorrect={false}
+                            style={{ ...text, minHeight: 42, marginLeft: 24, paddingHorizontal: 10, borderRadius: 8,
+                                borderWidth: 1, borderColor: theme.colors.divider }} />}
+                        </View>;
                     })}
-                    {machine.directoryRoots.length > 0 && (!editingDirectory
+                    {(draft?.catalog.shortcuts || machine.directoryRoots.length > 0) && (!editingDirectory
                         ? button('选择其他目录', () => editor.editPath(machine.machineID, ''), locked || Boolean(input?.path.trim()))
                         : <View style={{ gap: 6 }}>
-                            <Text style={muted}>可选根目录 · {machine.directoryRoots.join('、')}</Text>
-                            {!locked && <DirectoryPicker machineId={machine.machineID} machineKey={machine.machineID}
+                            {!draft?.catalog.shortcuts && <Text style={muted}>可选根目录 · {machine.directoryRoots.join('、')}</Text>}
+                            {!locked && machine.directoryRoots.length > 0 && <DirectoryPicker machineId={machine.machineID} machineKey={machine.machineID}
                                 machineName={title} homeDir={machine.directoryRoots[0]} initialPath={machine.directoryRoots[0]}
                                 recentPaths={[]} onSelectDirectory={path => void editor.verify(machine.machineID, path)}
                                 onSelectRecent={path => void editor.verify(machine.machineID, path)} onRequestCustomPath={() => pathInput.current?.focus()} />}
@@ -170,7 +188,7 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
                                 value={path} onChangeText={value => editor.editPath(machine.machineID, value)} editable={!locked}
                                 autoCapitalize="none" autoCorrect={false} maxLength={4096}
                                 style={{ ...text, minHeight: 44, borderWidth: 1, borderColor: theme.colors.divider, borderRadius: 8, paddingHorizontal: 10 }} />
-                            {button(checking ? '正在核实项目目录…' : '核实并选择目录', () => void editor.verify(machine.machineID, path), locked || !path.trim())}
+                            {button(draft?.catalog.shortcuts ? '添加快捷项目' : checking ? '正在核实项目目录…' : '核实并选择目录', () => void editor.verify(machine.machineID, path), locked || !path.trim())}
                             {button('取消添加目录', editor.discardPath, locked)}
                         </View>)}
                 </View>;
