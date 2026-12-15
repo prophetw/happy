@@ -230,8 +230,17 @@ function recoverLocked(b: HostedDotBinding) {
     const release = lock(join(b.directory, 'runtime.lock'), 0);
     try {
         const config = configFor(b), state = journalFor(b, config, true);
-        if (!state || state.status !== 'blocked' || !recoverable.has(state.error ?? '') || state.bootstrap?.stage === 'injecting' || state.inputs.some(row => uncertain.has(row.status))) return { recovered: false, reason: 'not_safe' };
-        return beginRecovery(b, state);
+        if (!state || state.status !== 'blocked' || state.bootstrap?.stage === 'injecting'
+            || state.inputs.some(row => uncertain.has(row.status))) return { recovered: false, reason: 'not_safe' };
+        if (recoverable.has(state.error ?? '')) return beginRecovery(b, state);
+        // AGY reads global instructions before loading the native session. After a reboot
+        // Relay may still be starting. Only reopen an existing, fully settled session.
+        if (state.error === 'hosted_global_instructions_unavailable' && hostedDotRunner(config) === 'agy'
+            && state.threadId && !state.creating && state.inputs.every(row => settledInputs.has(row.status))
+            && state.outputs.every(row => row.sent)) {
+            return beginRecovery(b, readHostedStorage(join(b.directory, 'state.json'))!);
+        }
+        return { recovered: false, reason: 'not_safe' };
     } finally { release(); }
 }
 /** Explicit local maintenance of a stopped producer. The caller supplies the digest

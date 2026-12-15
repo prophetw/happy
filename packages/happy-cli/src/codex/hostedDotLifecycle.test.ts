@@ -3,8 +3,8 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, ren
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { prepareHostedStorage, saveHostedStorage } from './hostedDotStorage';
-import { statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
+import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from './hostedDotStorage';
+import { recoverHostedDot, statusHostedDot, startHostedDot, prepareHostedDotClear, clearHostedDot, readHostedDotEventReceipt } from './hostedDotLifecycle';
 import { AgyHostedDotConfig, checkHostedAgyHome, HOSTED_STATE_MAX_BYTES, hostedProducerIdentity, hash } from './hostedDotState';
 
 const hooks = vi.hoisted(() => ({
@@ -188,3 +188,25 @@ it('clearHostedDot removes cached attachments directory along with runtime state
         expect(existsSync(attachmentsDir)).toBe(false);
     } finally { rmSync(f.directory, { recursive: true, force: true }); }
 });
+
+it.each(['settled', 'unknown', 'accepted', 'dispatching', 'queued', 'unacked', 'creating', 'other-error', 'user-stop'] as const)(
+    'AGY startup instruction outage preserves the original session and %s input state', issue => {
+        const f = fixture();
+        try {
+            const config = AgyHostedDotConfig.parse({ ...f.binding, version: 1, happyHome: f.config.happyHome,
+                serverUrl: f.config.serverUrl, instruction: 'fixture', runner: 'agy', executable: '/fixture/launcher',
+                agyHome: join(f.directory, 'agy'), model: 'claude-sonnet-5-5', effort: 'high' });
+            replace(join(f.directory, 'config.json'), config);
+            const file = join(f.directory, 'state.json');
+            const status = issue === 'unknown' || issue === 'dispatching' || issue === 'accepted' || issue === 'queued' ? issue : 'completed';
+            saveHostedStorage(file, { version: 1, binding: hash(config), epoch: 3, threadId: 'original', creating: issue === 'creating',
+                afterSeq: 1, status: 'blocked', error: issue === 'other-error' ? 'hosted_input_unconfirmed' : 'hosted_global_instructions_unavailable',
+                outputs: [{ localId: 'receipt', envelope: {}, sent: issue !== 'unacked' }], outputReceipts: [], controls: [],
+                inputs: [{ seq: 1, id: 'input', text: 'fixture', status, turnId: 'turn' }] });
+            if (issue === 'user-stop') replace(join(f.directory, 'control.json'), { id: 'user-stop-' + randomUUID(), action: 'stop' });
+            const saved = readHostedStorage(file)!;
+            expect(recoverHostedDot(f.binding).recovered).toBe(issue === 'settled');
+            expect(readHostedStorage(file)).toEqual(issue === 'settled' ? { ...saved, status: 'starting', error: null } : saved);
+            expect(recoverHostedDot(f.binding).recovered).toBe(false);
+        } finally { rmSync(f.directory, { recursive: true, force: true }); }
+    });
