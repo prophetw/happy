@@ -192,12 +192,16 @@ def run_resume_probe(node_executable, probe_script, package_root, sessions_path,
         if processes_dir:
             cmd.extend(['--processes-dir', str(processes_dir)])
         cmd.append('--require-agy')
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        # The parent still owns the probe copy after a child timeout or signal.
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                                env={**os.environ, 'TMPDIR': tmp_dir})
         try:
             data = json.loads(out_path.read_text())
         except Exception:
             data = {'ok': False, 'reason': 'PROBE_OUTPUT_UNREADABLE', 'stderr': result.stderr.strip()}
         data['exitCode'] = result.returncode
+        if result.returncode:
+            data['ok'] = False
         return data
 
 

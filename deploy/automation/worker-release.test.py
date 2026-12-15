@@ -205,6 +205,31 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_probe_preserves_report_but_releases_copies_on_all_exit_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'packages/happy-cli/dist/bundle.mjs'
+            source.parent.mkdir(parents=True)
+            sessions, report = root / 'sessions.json', root / 'report.json'
+            sessions.write_text('{}')
+            script = AUTOMATION_DIR / 'resume-compat-probe.mjs'
+            cmd = [NODE, str(script), temp, str(sessions), str(report)]
+            builder = 'function buildResumeLaunch() {}'
+            for body, expected in [(builder, 0)] * 3 + [('', 2), (builder + '; throw Error("fixture")', 2)]:
+                source.write_text(body)
+                run = subprocess.run(cmd, env={**os.environ, 'TMPDIR': temp}, capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertEqual(json.loads(report.read_text())['ok'], expected == 0)
+                self.assertEqual(source.read_text(), body)
+                self.assertEqual(list(root.glob('resume-probe-*')), [])
+            # A bundle can terminate Node without running its finally block.
+            source.write_text(builder + '; process.exit(3)')
+            with patch.object(tempfile, 'tempdir', temp):
+                result = wr.run_resume_probe(NODE, script, root, sessions)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['exitCode'], 3)
+                self.assertEqual(list(root.glob('*resume-probe-*')), [])
+
     def test_recovery_preview_only_considers_exercised_extra_copies(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(sw, 'ALLOWED_RELEASE_ROOT', Path(temp)), \
                 patch.object(wr, '_verify_release_manifest') as verify:

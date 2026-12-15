@@ -37,7 +37,9 @@ if (!existsSync(dist)) {
 }
 
 const tmp = mkdtempSync(join(tmpdir(), 'resume-probe-'));
-try {
+const original = lstatSync(tmp);
+async function probe() {
+    if (!lstatSync(dist).isDirectory()) throw Error('Unsafe dist directory');
     cpSync(dist, join(tmp, 'dist'), { recursive: true });
     const repoNodeModules = resolve(dirname(fileURLToPath(import.meta.url)), '../../node_modules');
     const merge = [];
@@ -60,6 +62,7 @@ try {
     let mod = null;
     for (const f of bundles) {
         const p = join(tmp, 'dist', f);
+        if (!lstatSync(p).isFile()) throw Error('Unsafe probe bundle');
         const src = readFileSync(p, 'utf8');
         if (src.includes('function buildResumeLaunch')) {
             const alreadyExported = /export\s*\{[^}]*\bbuildResumeLaunch\b/.test(src)
@@ -73,7 +76,7 @@ try {
     }
     if (!mod) {
         writeFileSync(outJson, JSON.stringify({ ok: false, reason: 'NO_BUILDER' }) + '\n');
-        process.exit(2);
+        return 2;
     }
 
     const { buildResumeLaunch } = await import(mod);
@@ -176,7 +179,11 @@ try {
         fail: res.fail,
         checks: res.checks,
     }));
-    process.exit(res.ok ? 0 : 1);
+    return res.ok ? 0 : 1;
+}
+
+try {
+    process.exitCode = await probe();
 } catch (error) {
     writeFileSync(outJson, JSON.stringify({
         ok: false,
@@ -184,7 +191,10 @@ try {
         error: String(error && error.message ? error.message : error),
     }) + '\n');
     console.error(String(error && error.stack ? error.stack : error));
-    process.exit(2);
+    process.exitCode = 2;
 } finally {
-    try { rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+    const current = lstatSync(tmp);
+    if (!current.isDirectory() || original.dev !== current.dev || original.ino !== current.ino)
+        throw Error('Probe directory changed');
+    rmSync(tmp, { recursive: true });
 }
