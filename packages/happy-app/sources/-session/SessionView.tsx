@@ -140,7 +140,25 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         [headerSession?.metadata, gitStatus],
     );
     const isDataReady = useIsDataReady();
-    const listUnavailable = storage(state => state.sessionsReadError) && !session && !pendingChat && !retiredDot;
+    const missingFromList = !session && !pendingChat && !retiredDot;
+    const listUnavailable = storage(state => state.sessionsReadError) && missingFromList && !isDataReady;
+    // Older and sleeping sessions can fall outside the recent list. Only an
+    // authoritative lookup in this route's account may show the deleted view.
+    const [attempt, retryLookup] = React.useReducer(n => n + 1, 0);
+    const [lookup, setLookup] = React.useState<{ scope: object; missing: boolean }>();
+    React.useEffect(() => {
+        setLookup(undefined);
+        if (!isDataReady || !isFocused || !missingFromList) return;
+        const controller = new AbortController();
+        const finish = (missing: boolean) => {
+            if (!controller.signal.aborted) setLookup({ scope: routeBinding, missing });
+        };
+        void sync.inspectSessionById(routeId, controller.signal).then(status => finish(status === 'missing'), () => finish(false));
+        return () => controller.abort();
+    }, [isDataReady, isFocused, missingFromList, routeBinding, routeId, attempt]);
+    const checked = lookup?.scope === routeBinding ? lookup : undefined;
+    const checking = missingFromList && !checked;
+    const unavailable = missingFromList && checked && !checked.missing;
     // Grouped by project, a chat is one tab of its checkout: the header names
     // the checkout, and the strip under it holds the checkout's chats.
     const worktree = useProjectWorktreeSummary(headerSessionId);
@@ -433,7 +451,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
 
     // Compute header props based on session state
     const headerProps = useMemo(() => {
-        if (!isDataReady) {
+        if (!isDataReady || checking || unavailable) {
             return { title: '', isConnected: false };
         }
         // A chat still on its way to a machine has no name of its own yet, and
@@ -450,7 +468,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
             title: sessionName,
             isConnected,
         };
-    }, [session, isDataReady, pendingChat]);
+    }, [session, isDataReady, pendingChat, checking, unavailable]);
     const headerRight = session && !isTablet && Platform.OS !== 'web'
         ? (
             <Pressable
@@ -512,7 +530,12 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
             >
                 {listUnavailable ? (
                     <View style={{ flex: 1, justifyContent: 'center' }}><SessionReadError /></View>
-                ) : !isDataReady ? (
+                ) : unavailable ? (
+                    <Pressable accessibilityRole="button" onPress={retryLookup}
+                        style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+                        <Text style={{ color: theme.colors.textLink }}>暂时无法读取会话，点此重试</Text>
+                    </Pressable>
+                ) : !isDataReady || checking ? (
                     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
                         <ActivityIndicator size="small" color={theme.colors.textSecondary} />
                     </View>
