@@ -19,19 +19,12 @@ export {
     expandRawHostPath,
     inspectWorkerHostPath,
     pathWithinGrant,
-    scanWorkerDiskUsage,
-    DEFAULT_HOST_READ_TTL_MS,
-    MAX_HOST_READ_TTL_MS,
     HOST_READ_OPERATIONS,
 } from './hostRead';
 export type {
     HostReadGrant,
     HostReadGrantView,
     HostReadOperation,
-    HostReadProgress,
-    HostReadScanRecord,
-    HostReadScanResultData,
-    HostReadTopEntry,
 } from './hostRead';
 export { absoluteSystemPath, isAbsoluteSystemPath, isCanonicalDirectoryPath, isWindowsDriveAbsolutePath } from './pathUtils';
 export { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, resolveTaskOptions, filterCatalogForGrant, filterCatalogForDispatchPolicy, exposableDispatchModels, exposedDispatchEfforts, OptionsDenied } from './options';

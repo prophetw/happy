@@ -6,13 +6,9 @@ import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
 import { accessChange, assertDirectory, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
-    HostReadManager, investigationSchema,
-    hostReadGrantCreateSchema,
+    HostReadManager,
     hostReadGrantListQuerySchema,
     hostReadGrantRevokeSchema,
-    hostReadInspectRequestSchema,
-    hostReadScanQuerySchema,
-    hostReadScanStartSchema,
     workerHostReadCheckSchema,
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
@@ -505,15 +501,6 @@ export function createGateway(options: GatewayOptions) {
         if (!hostReadWorkers.has(id)) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
         return worker;
     }
-    function hostReadWorkerByMachine(machineID: string, userID: string) {
-        const matches = activeWorkers.filter(w => w.userID === userID && w.machineID === machineID);
-        if (!matches.length) throw new ApiError('SCOPE_DENIED', 403);
-        const onlineMatches = matches.filter(w => workerOnline(w.id));
-        if (!onlineMatches.length) throw new ApiError('WORKER_UNAVAILABLE', 503);
-        const supported = onlineMatches.find(w => hostReadWorkers.has(w.id));
-        if (!supported) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
-        return supported;
-    }
     function ownerWorker(userID: string, id: string, machineID: string) {
         const worker = hostReadWorker(id, userID, machineID);
         if (!pathWorkers.has(id)) throw new ApiError('WORKER_HOST_READ_UPGRADE_REQUIRED', 426);
@@ -543,15 +530,6 @@ export function createGateway(options: GatewayOptions) {
         if (!activeWorkers.includes(worker)) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
         return ok(writeAccess(store, userID, input));
     });
-    app.post(`${base}/host-read/investigate`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-scan:${userID}`, 30);
-        const input = investigationSchema.parse(req.body);
-        const worker = ownerWorker(userID, input.workerID, input.machineID);
-        const scan = await hostRead.investigate(userID, worker, input);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: scan.grantID });
-        return ok(scan);
-    });
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);
         limit(`host-read-machines:${userID}`, 120);
@@ -567,19 +545,6 @@ export function createGateway(options: GatewayOptions) {
             })),
         });
     });
-    app.post(`${base}/host-read/inspect-path`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-inspect:${userID}`, 60);
-        const input = hostReadInspectRequestSchema.parse(req.body);
-        const worker = hostReadWorker(input.workerID, userID, input.machineID);
-        const inspected = await hostRead.inspectPath(worker, userID, input.path);
-        return ok({
-            workerID: worker.id,
-            machineID: worker.machineID,
-            machineName: worker.name,
-            canonicalDirectory: inspected.canonicalDirectory,
-        });
-    });
     app.get(`${base}/host-read/grants`, async req => {
         const userID = await owner(req);
         limit(`host-read-grants:${userID}`, 120);
@@ -593,23 +558,6 @@ export function createGateway(options: GatewayOptions) {
             })),
         });
     });
-    app.post(`${base}/host-read/grants`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-grant-create:${userID}`, 30);
-        const input = hostReadGrantCreateSchema.parse(req.body);
-        const worker = hostReadWorker(input.workerID, userID, input.machineID);
-        // Verify canonical path and target-host policy before persisting any grant.
-        const access = readAccess(store, userID, input);
-        assertDirectory(access, input.directory);
-        const inspected = await hostRead.inspectPath(worker, userID, input.directory, limited(access) ? access : undefined);
-        if (readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
-        if (inspected.canonicalDirectory !== input.directory) {
-            throw new ApiError('HOST_READ_PATH_CHANGED', 403);
-        }
-        const grant = hostRead.createGrant(userID, worker, input);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: grant.id });
-        return ok({ ...grant, machineName: worker.name });
-    });
     app.post<{ Params: { id: string } }>(`${base}/host-read/grants/:id/revoke`, async req => {
         const userID = await owner(req);
         limit(`host-read-grant-revoke:${userID}`, 60);
@@ -618,40 +566,6 @@ export function createGateway(options: GatewayOptions) {
         const revoked = hostRead.revokeGrant(userID, grantID, scope);
         dotAudits.set(req, { workspaceId: revoked.workspaceId, dotId: revoked.dotId, grantID: revoked.id });
         return ok(revoked);
-    });
-    app.post(`${base}/host-read/scans`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-scan:${userID}`, 30);
-        const input = hostReadScanStartSchema.parse(req.body);
-        dotAudits.set(req, { workspaceId: input.workspaceId, dotId: input.dotId, grantID: input.grantID });
-        hostRead.assertGrantActive(userID, {
-            grantID: input.grantID,
-            workspaceId: input.workspaceId,
-            dotId: input.dotId,
-            machineID: input.machineID,
-            directory: input.directory,
-            operation: 'fs.disk_usage',
-        });
-        const worker = hostReadWorkerByMachine(input.machineID, userID);
-        if (limited(readAccess(store, userID, input))) ownerWorker(userID, worker.id, input.machineID);
-        const scan = await hostRead.startScan(userID, worker, input);
-        return ok(scan);
-    });
-    app.get<{ Params: { id: string } }>(`${base}/host-read/scans/:id`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-scan-read:${userID}`, 240);
-        const scanID = identifier.parse(req.params.id);
-        const scope = hostReadScanQuerySchema.parse(req.query);
-        return ok(hostRead.getScan(userID, scanID, scope));
-    });
-    app.post<{ Params: { id: string } }>(`${base}/host-read/scans/:id/cancel`, async req => {
-        const userID = await owner(req);
-        limit(`host-read-scan-cancel:${userID}`, 60);
-        const scanID = identifier.parse(req.params.id);
-        const scope = req.body ? hostReadScanQuerySchema.parse(req.body) : undefined;
-        const cancelled = hostRead.cancelScan(userID, scanID, scope);
-        dotAudits.set(req, { workspaceId: cancelled.workspaceId, dotId: cancelled.dotId, grantID: cancelled.grantID });
-        return ok(cancelled);
     });
     function requireDotProjects() {
         if (!serviceConfig || !options.serviceTokenMcp) throw new ApiError('DOT_PROJECT_SERVICE_UNAVAILABLE', 503);
@@ -955,10 +869,6 @@ export function createGateway(options: GatewayOptions) {
     app.post(`${base}/worker/host-read/check`, async req => {
         const p = proof(req, 'worker'), id = workerHostReadCheckSchema.parse(req.body).jobID;
         return ok(hostRead.checkWorkerJob(p.registration as WorkerRegistration, id));
-    });
-    app.post(`${base}/worker/host-read/progress`, async req => {
-        const p = proof(req, 'worker');
-        return ok(hostRead.reportProgress(p.registration as WorkerRegistration, req.body));
     });
     app.post(`${base}/worker/host-read/result`, async req => {
         const p = proof(req, 'worker');

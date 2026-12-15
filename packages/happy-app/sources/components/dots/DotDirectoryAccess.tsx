@@ -100,7 +100,7 @@ function MachineAccess({ machine, busy, saved, save }: {
             <Switch accessibilityLabel="仅允许指定目录" value={limited} disabled={busy} onValueChange={setLimited} />
         </View>
         {limited && <>
-            <Text style={muted}>包含子目录。可直接查占用，无法隔离目录的任务和外部工具会被拒绝。</Text>
+            <Text style={muted}>范围包含子目录。执行器或外部工具无法隔离目录时，系统会拒绝执行，包括只读调查。</Text>
             {roots.map((root, index) => <View key={root} style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
                 <Text selectable style={{ ...text, flex: 1 }}>{root}</Text>
                 <Pressable accessibilityRole="button" accessibilityLabel={'移除目录 ' + root} disabled={busy}

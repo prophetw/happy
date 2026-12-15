@@ -969,6 +969,9 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(f.state().threadId).toBe('native-thread'); expect(h.start).toHaveBeenCalledTimes(1);
         const instructions = h.start.mock.calls[0]?.[0].developerInstructions;
         expect(instructions).toContain('dot_memory_');
+        expect(instructions).toContain('happy_host_task 在原目录只读调查');
+        expect(instructions).toContain('普通问答不派活');
+        expect(instructions).not.toMatch(/happy_host_(disk_usage|scan_status|scan_cancel)/);
         expect(instructions).toContain('只有用户级(user)和当前Dot级(dot)两层');
         expect(instructions).toContain('缺省保守使用dot');
         expect(instructions).toContain('无scope旧调用包括recall都默认dot');

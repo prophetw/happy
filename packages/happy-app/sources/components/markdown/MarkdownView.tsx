@@ -18,7 +18,7 @@ import { t } from '@/text';
 import { isHttpMarkdownLink, markdownSessionId } from './linkUtils';
 import { openExternalUrl } from '@/utils/openExternalUrl';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
-import { hostReadApprovalCommandLabel, isToolConfirmationCommand } from '../toolConfirmation';
+import { isToolConfirmationCommand } from '../toolConfirmation';
 import { parseMarkdownFileReference } from '@/utils/sessionFileLinks';
 import { storeSessionFilePreview } from '@/sync/sessionFilePreview';
 import type { DotWorkReportRequest } from '@/sync/dotsWorkspaceRead';
@@ -274,10 +274,9 @@ function RenderOptionsBlock(props: {
         <View style={[style.optionsContainer, props.first && style.first, props.last && style.last]}>
             {props.items.map((item, index) => {
                 const confirmation = isToolConfirmationCommand(item);
-                const hostReadLabel = hostReadApprovalCommandLabel(item);
                 const label = confirmation && props.toolConfirmation === item
                     ? '确认这次操作'
-                    : (hostReadLabel ?? item);
+                    : item;
                 const pending = confirmation && props.toolConfirmation === item && props.toolConfirmationPending === true;
                 if (props.onOptionPress && (!confirmation || props.toolConfirmation === item)) {
                     return (

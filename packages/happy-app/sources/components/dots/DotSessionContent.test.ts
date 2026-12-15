@@ -33,7 +33,6 @@ vi.mock('@react-navigation/native', async () => {
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
 vi.mock('react-native-mmkv', () => ({ MMKV: class { getString() { return undefined; } } }));
-vi.mock('@/components/dots/DotHostReadCard', () => ({ DotHostReadCard: () => null }));
 vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-host' ? { id, metadata: {displayName: '工作站'} } : null,
     storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : mocks.sessions[id] ?? null }));

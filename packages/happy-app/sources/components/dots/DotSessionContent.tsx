@@ -36,7 +36,6 @@ import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
 import { DotMemoryToolHint } from './DotMemoryToolHint';
 import { DotRecoveryNotice } from './DotRecoveryNotice';
-import { DotHostReadCard } from './DotHostReadCard';
 import { ToolCallRendererContext, type ToolCallRenderer } from '@/components/tools/ToolCallRendererContext';
 import { dotMemoryHint, type DotMemoryTarget } from '@/utils/dotMemoryTool';
 
@@ -867,16 +866,6 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
             <View style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
-                {active && !retired && own && (
-                    <DotHostReadCard
-                        key={`host-read-${session.id}`}
-                        workspaceSessionId={metadata.workspaceSessionId}
-                        dotId={metadata.dotId}
-                        dotSessionId={session.id}
-                        active={active && !retired && own}
-                        onOpenConnections={() => setManagingConnections(true)}
-                    />
-                )}
                 <ToolCallRendererContext.Provider value={renderDotMemoryTool}>{children(composeRequest)}</ToolCallRendererContext.Provider>
             </View>
             <View style={{ width: wide ? 320 : '100%', display: wide ? expanded ? 'flex' : 'none' : tab === 'chat' ? 'none' : 'flex', borderLeftWidth: wide ? 1 : 0, borderLeftColor: colors.divider }}>{panel}</View>

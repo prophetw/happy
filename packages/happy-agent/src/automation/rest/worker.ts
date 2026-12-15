@@ -22,7 +22,7 @@ import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
 import { confirmedAgyOptionsSchema, dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
-import { inspectWorkerHostPath, scanWorkerDiskUsage, type HostReadInspectJob, type HostReadScanJob } from './hostRead';
+import { inspectWorkerHostPath, type HostReadInspectJob } from './hostRead';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
@@ -1890,33 +1890,6 @@ export class HTTPWorkerRunner {
             } catch (error) {
                 const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
                 reply = { kind: 'inspect', inspect: { errorCode: code } };
-            }
-            const ack = await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, ...reply });
-            if (!ack.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
-            return;
-        }
-        if (job.command.method === 'owner.host-read-scan') {
-            const checked = await this.client.request('POST', '/worker/host-read/check', { jobID: job.id });
-            if (!checked.ok || !checked.data?.active || canonicalBody(checked.data.job) !== canonicalBody(job)) {
-                const reason = checked.data?.reason;
-                const errorCode = reason === 'GRANT_REVOKED' || reason === 'GRANT_EXPIRED' ? reason : 'SCAN_CANCELLED';
-                await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, kind: 'scan', error: errorCode }).catch(() => {});
-                return;
-            }
-            let reply: Record<string, unknown>;
-            try {
-                const scanned = await scanWorkerDiskUsage(this.registration, job as HostReadScanJob, {
-                    now: this.now,
-                    reportProgress: async progress => {
-                        const res = await this.client.request('POST', '/worker/host-read/progress', { jobID: job.id, progress });
-                        if (!res.ok) return { active: false, reason: 'CANCELLED' };
-                        return res.data as { active: boolean; reason?: 'CANCELLED' | 'GRANT_REVOKED' | 'GRANT_EXPIRED' };
-                    },
-                });
-                reply = { kind: 'scan', scan: scanned.data, ...(scanned.cancelled ? { cancelled: true } : {}) };
-            } catch (error) {
-                const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
-                reply = { kind: 'scan', error: code };
             }
             const ack = await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, ...reply });
             if (!ack.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
