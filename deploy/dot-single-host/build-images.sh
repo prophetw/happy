@@ -15,38 +15,22 @@ reserve=${DOT_STORAGE_RESERVE_MIB:-4096}
 [[ $reserve =~ ^[1-9][0-9]{0,6}$ ]] || { echo 'Invalid DOT_STORAGE_RESERVE_MIB' >&2; exit 2; }
 budget=4096
 if [[ $target == web ]]; then budget=1024; fi
-available=$(df -Pm -- "${TMPDIR:-/tmp}" | awk 'END{print $4}')
+parent="$HOME/.local/state/happy-dot-builds"
+collector="$source_dir/deploy/dot-single-host/stage-lifecycle.py"
+python3 -I -B "$collector" sweep
+available=$(df -Pm -- "$parent" | awk 'END{print $4}')
 (( available >= reserve + budget )) || { echo "Insufficient staging space ($available MiB available, $budget + $reserve required)" >&2; exit 1; }
-# An uncatchable interruption leaves the private slot for inspection. Slots
-# are never reclaimed by age and a previous build can never be overwritten.
-parent=$(realpath -e -- "${TMPDIR:-/tmp}")
 stage=
 for slot in {1..4}; do
-    candidate="$parent/happy-dot-build-$UID-$slot"
-    if mkdir -m700 -- "$candidate" 2>/dev/null; then stage=$candidate; break; fi
+    exec 9<>"$parent/$slot.lock"
+    flock -n 9 || continue
+    [[ ! -e "$parent/$slot.json" ]] || continue
+    stage=$(python3 -I -B "$collector" start "$slot")
+    break
 done
-[[ -n ${stage:-} && $stage == "$candidate" ]] || { echo "Review retained build slots in $parent" >&2; exit 1; }
-identity=$(stat -c '%d:%i' "$stage")
+[[ -n $stage ]] || { echo "Review retained build slots in $parent" >&2; exit 1; }
 remove_stage() {
-    [[ $(stat -c '%d:%i' "$stage") == "$identity" && ! -L $stage ]] || return 1
-    [[ -z ${1:-} || $1 == runtime || $1 == relay || $1 == codex-download ]] || return 1
-    # --one-file-system alone cannot protect a same-device bind mount.
-    python3 -I - "$stage" <<'PY' || return 1
-import os, re, sys
-root = sys.argv[1]
-if os.path.realpath(root) != root:
-    sys.exit('Stage moved, retained for review')
-def decode(field):
-    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field)
-with open('/proc/self/mountinfo') as mounts:
-    for line in mounts:
-        for field in line.split()[3:5]:
-            path = decode(field)
-            if path == root or path.startswith(root + '/'):
-                sys.exit('Mounted stage retained for review')
-PY
-    [[ $(stat -c '%d:%i' "$stage") == "$identity" && ! -L $stage ]] || return 1
-    rm -rf --one-file-system -- "$stage${1:+/$1}"
+    python3 -I -B "$collector" finish "$slot" "$@"
 }
 trap remove_stage EXIT
 trap 'exit 130' INT

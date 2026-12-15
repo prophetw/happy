@@ -278,9 +278,19 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
             verify.side_effect = None
             with self.assertRaisesRegex(RuntimeError, 'INVALID_RECOVERY_KEEP'):
                 wr.review_recovery_points(root, 1, set())
+            content = oldest.read_bytes()
             oldest.write_text('changed')
             self.assertFalse(wr.review_recovery_points(root, 2, set())['review'])
             self.assertTrue(oldest.exists())
+            oldest.write_bytes(content)
+            point(4, 'current')
+            current = lambda: (1, 2, {root / 'new-4'})
+            with self.assertRaisesRegex(RuntimeError, 'LATEST_SWITCH_UNCONFIRMED'):
+                wr.rotate_recovery_points(root, 2, current)
+            with patch.object(wr.time, 'time', return_value=wr.time.time()+301):
+                self.assertGreater(wr.rotate_recovery_points(root, 2, current)['deletedBytes'], 0)
+                self.assertFalse(oldest.exists())
+                self.assertEqual(wr.rotate_recovery_points(root, 2, current)['deletedBytes'], 0)
 
     def test_low_space_blocks_forward_before_stop_but_keeps_rollback_budget(self):
         with tempfile.TemporaryDirectory() as td:

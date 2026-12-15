@@ -223,8 +223,13 @@ export async function executeWorkspaceReclamation(file: string, ownerID: string,
     });
     // The privileged occupancy probe is already pinned to this archive root.
     const archive=join(scope.config.stateDirectory,'requested-reclamation');
+    let storage;
+    if (process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root)) {
+        const audit=await lifecycle.reapDerived(archive,ownerID,project.reclaimGrants);
+        storage=audit;
+    }
     await lifecycle.reconcileAutomaticReclaims(archive,ownerID,recover);
     await lifecycle.reclaimDue(join(scope.config.stateDirectory,'automatic-reclamation'),1,true);
     await lifecycle.requestedReclaimDue(archive,ownerID);
-    return {};
+    return storage ? {storage} : {};
 }

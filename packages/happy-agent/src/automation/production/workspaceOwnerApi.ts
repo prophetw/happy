@@ -10,7 +10,6 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { userInfo } from 'node:os';
-import { setTimeout } from 'node:timers';
 import { z, ZodError } from 'zod';
 import { workspaceCatalogSchema, workspaceDetailSchema, workspaceListSchema, workspacePlanSchema, workspaceReclaimScopeSchema,
     workspaceReadSchema, workspaceResultSchema, workspaceWriteSchema, workspaceRequestReclaimSchema, workspaceReclaimProgressSchema, workspaceDeliveryRequestSchema, workspaceDeliveryReceiptSchema, workspaceOperationSchema, type WorkspaceMutation } from '@slopus/happy-wire';
@@ -116,29 +115,38 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
     let closing = false;
     const recoveryAt = new Map<string,number>();
     const machineQueue = join(config.homeDirectory ?? userInfo().homedir,'.local/state/happy-control/machines',hash(worker.registration.machineID));
+    let observedWake=0n;
     const background = async () => {
+        // Terminal transitions and the later report digest both replace a wake record.
+        const wake=process.env.HAPPY_DERIVED_ROOTS
+            ? lstatSync(join(machineQueue,'workspace-closeout-wake'),{bigint:true,throwIfNoEntry:false})?.mtimeNs ?? 0n : 0n;
+        const changed=wake!==observedWake;
         const at=now(), due = dueReclaimProjects(machineQueue,at);
         for (const automatic of [true,false])
             for(const pending of dueRequestedReclaims(machineQueue,at,automatic)) due.add(pending.projectID);
         for (const scheduled of listScheduledDiscards(machineQueue)) due.add(scheduled.projectID);
-        if (closing || !due.size && config.projects.every(project => (recoveryAt.get(project.id) ?? 0) > at)) return;
+        if (closing || !changed && !due.size && config.projects.every(project => (recoveryAt.get(project.id) ?? 0) > at)) return;
         const authorization = options.reclaimCredential?.();
         if (!authorization) return;
         const ownerID = await verifyOwner(authorization);
         const allowed = new Set(await verifyControl(authorization,ownerID));
         for (const project of workspaceOwnerScope(options.configFile,ownerID).projects) {
             if (closing) break;
+            if (changed && process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root)) due.add(project.id);
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
             if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply) {
                 try {
                     const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
                     if (!result.ok) throw new ApiError(result.error.code,503);
+                    const storage=(result.data as {storage?:unknown})?.storage;
+                    if(storage) console.info('owner-storage',JSON.stringify({project:project.id,storage}));
                 } catch(error) {
                     console.warn('workspace-owner project closeout:',project.id,error instanceof ApiError?error.code:'WORKSPACE_INSPECTION_UNCONFIRMED');
                 }
             }
         }
+        observedWake=wake;
     };
     let reclaimWakePending = false;
     const schedule = (delay=10_000) => {

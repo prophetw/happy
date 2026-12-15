@@ -518,7 +518,7 @@ def _unit_name_for_attempt(unit_base, attempt_num, rollback=False):
     return base + ('-rollback' if rollback else '')
 
 
-def review_recovery_points(root, keep, active):
+def review_recovery_points(root, keep, active, *, rotate=False, confirmed=None):
     """Read only the original maintenance tree. Never retire a release or queue here."""
     require(2 <= keep <= 99, 'INVALID_RECOVERY_KEEP')
     require(root.resolve(strict=True) == root and root.stat().st_uid == os.geteuid()
@@ -569,6 +569,8 @@ def review_recovery_points(root, keep, active):
             require(hashes and hashes == read_json(manifest) and m.sha(before) == receipt['statusSHA256'],
                     'SNAPSHOT_CHANGED')
             content = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+            if confirmed is not None:
+                confirmed.add(key)
             verified.append((manifest.stat().st_mtime_ns, key, str(queue), content, plan['oldRestSHA256']))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
             protected.append(key)
@@ -576,13 +578,73 @@ def review_recovery_points(root, keep, active):
     groups, review = {}, []
     for _, key, scope, content, version in sorted(verified, reverse=True):
         copies, versions = groups.setdefault(scope, (set(), set()))
-        if len(copies) >= keep and len(versions) >= keep and content in copies:
+        if len(copies) >= keep and len(versions) >= keep and (rotate or content in copies):
             review.append(key)
         else:
             protected.append(key)
         copies.add(content)
         versions.add(version)
     return dict(keep=keep, protected=protected, review=review, deletedBytes=0)
+
+
+def rotate_recovery_points(root, keep, live):
+    """Called only with the maintenance locks. Never delete the source queue or keys."""
+    original = live()
+    # The newest switch must have a matching live process AND independent acceptance.
+    # An unverified, newer attempt cannot age into permission to rotate.
+    confirmed = set()
+    review_recovery_points(root, keep, set(), confirmed=confirmed)
+    latest = max(root.glob('*/attempts/attempt-*/status.json'), key=lambda p: p.lstat().st_mtime_ns, default=None)
+    require(latest and str(latest.parent.relative_to(root)) in confirmed
+            and time.time() - latest.stat().st_mtime >= 300, 'LATEST_SWITCH_UNCONFIRMED')
+    current = read_json(latest.parent / 'plan.json')
+    require(Path(current['release']) in original[2], 'WORKER_CHANGED')
+    result = review_recovery_points(root, keep, original[2], rotate=True)
+    for key in result['review']:
+        attempt = root / key
+        plan = read_json(attempt / 'plan.json')
+        if plan['queueDirectory'] != current['queueDirectory']:
+            continue
+        point = attempt / ('after-stop-' + str(int(plan['oldPID'])))
+        queue = Path(plan['queueDirectory'])
+        data = point / 'machines' / queue.name
+        require(data.resolve(strict=True) == data and queue not in data.parents
+                and data not in queue.parents and not (attempt / 'retired.json').exists(), 'RECOVERY_CHANGED')
+        for row in Path('/proc/self/mountinfo').read_text().splitlines():
+            for field in row.split()[3:5]:
+                path = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field))
+                require(not path.is_relative_to(data), 'RECOVERY_MOUNT')
+        held = subprocess.run(['lsof', '-nP', '-t', '+D', data], capture_output=True, timeout=60)
+        require(held.returncode == 1 and not held.stdout and not held.stderr, 'RECOVERY_BUSY')
+        files = read_json(point / 'manifest.json')
+        require(all(not Path(name).is_absolute() and '..' not in Path(name).parts and
+                    not set(Path(name).parts).intersection(QUEUE_EXCLUDES) for name in files), 'RECOVERY_CHANGED')
+        expected = {name: (data / name).lstat() for name in files}
+        require(key in review_recovery_points(root, keep, original[2], rotate=True)['review']
+                and live() == original, 'RECOVERY_CHANGED')
+        record = dict(state='retiring', at=time.time(), manifestSHA256=m.sha(point / 'manifest.json'), releasedBytes=0)
+        _atomic_json(attempt / 'retired.json', record)
+        for name, old in expected.items():
+            path = Path(name)
+            require(not path.is_absolute() and '..' not in path.parts and '.payload-key' not in path.parts,
+                    'RECOVERY_CHANGED')
+            fd = os.open(data, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for part in path.parts[:-1]:
+                    child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.path.samestat(info, old)
+                        and info.st_ctime_ns == old.st_ctime_ns and info.st_dev == data.stat().st_dev, 'RECOVERY_CHANGED')
+                os.unlink(path.name, dir_fd=fd)
+                record['releasedBytes'] += info.st_blocks * 512
+            finally:
+                os.close(fd)
+        record['state'] = 'retired'
+        _atomic_json(attempt / 'retired.json', record)
+        result['deletedBytes'] += record['releasedBytes']
+    return result
 
 
 def _build_summary(root, pins, manifest):
@@ -1172,6 +1234,7 @@ class ReleaseController:
         attempt_num = self._resolve_attempt(attempt, for_launch=not rollback, for_rollback=rollback)
         attempt_dir = self.root / 'attempts' / f'attempt-{attempt_num}'
         if rollback:
+            require(not (attempt_dir / 'retired.json').exists(), 'RELEASE_RETIRED')
             require(read_json(attempt_dir / 'status.json').get('phase') == 'worker-verified', 'ROLLBACK_NOT_OWNED')
         else:
             require((attempt_dir / 'preflight.json').is_file() and not (attempt_dir / 'status.json').exists(), 'PREFLIGHT_REQUIRED')
@@ -1287,6 +1350,7 @@ class ReleaseController:
 
         with ExitStack() as stack:
             self._acquire_locks(stack, manifest)
+            require(not (attempt_dir / 'retired.json').exists(), 'RELEASE_RETIRED')
             self._verify_cli_link(Path(plan['newCliEntry']))
             state = m.metadata()
             unit_props = m.unit()
@@ -1336,6 +1400,7 @@ def main(argv=None):
     group.add_argument('--rollback-launch', action='store_true', help='Submit independent systemd rollback unit')
     group.add_argument('--rollback', action='store_true', help='Internal unit entrypoint: execute rollback')
     group.add_argument('--status', action='store_true', help='Read sanitized status summary across attempts')
+    group.add_argument('--recovery-apply', action='store_true', help='Rotate verified excess Worker queue snapshots under maintenance locks')
     group.add_argument('--recovery-plan', action='store_true', help='Preview only verified duplicate cold queue snapshots')
     parser.add_argument('--keep', type=int, default=2, help='Independent recovery points per queue (2..99)')
 
@@ -1350,7 +1415,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     env = default_runtime_env()
-    if args.recovery_plan:
+    if args.recovery_plan or args.recovery_apply:
         require(os.geteuid() == 0, 'ROOT_REQUIRED')
         maintenance = Path(env['locks'][0]['path']).parent
         with ExitStack() as stack:
@@ -1364,7 +1429,8 @@ def main(argv=None):
                 cli = Path(env['globalCli']).resolve(strict=True)
                 return pid, proc['startTicks'], {entries[0].resolve(strict=True).parents[3], cli.parents[3]}
             identity = live()
-            result = review_recovery_points(maintenance, args.keep, identity[2])
+            result = (rotate_recovery_points(maintenance, args.keep, live) if args.recovery_apply
+                      else review_recovery_points(maintenance, args.keep, identity[2]))
             require(live() == identity, 'WORKER_CHANGED')
         print(json.dumps(result, indent=2))
         return 0

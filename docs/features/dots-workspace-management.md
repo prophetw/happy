@@ -151,6 +151,12 @@ node scripts/dot-storage-review.mjs archives
 
 在产生端分离缓存和恢复数据。保留 daemon 原来的 Node 和 tsx 缓存限制。在带 `HAPPY_TASK_ID` 的任务及 `CI=1 EXPO_NO_DOTENV=1` 的隔离构建里关闭 Metro 变换及文件映射磁盘缓存。TestLoop 测试在本轮成功退出并保存验收证据后自行收尾，失败、中断和未识别输出留待复核。
 
+### Owner 任务缓存和归档到期
+
+配置 `HAPPY_DERIVED_ROOTS` 后，Owner 在原后台任务中观察终态和报告落盘唤醒，每 5 分钟补查一次。只处理已授权项目、原 grant 下的受管专属检出，要求 `allowApply` 和 `allowDiscard`。任务成功以完整报告摘要为准，失败和取消自各自的 finishedAt 保留 24 小时。同工作区按最晚时间计算。保留休眠、共享、交接、复核、未决及占用中的现场。工作区锁内复验绑定、授权、Git 登记、进程、挂载和文件身份。仅清理符合实际文件结构的 Metro、Node、tsx、V8 缓存。其余输出和检出仍走原永久回收流程。可通过 `journalctl --user -u happy-workspace-owner.service -g owner-storage` 查看原因计数和实际释放字节。
+
+恢复归档默认没有自动过期授权。只有原策略另外允许 `allowArchive` 且在归档前已配置 `archiveRetentionDays`（整数 1 至 3650 天），才可为已合入、无额外文件的干净检出同时写入期限证明。按原 released 回执时间起算。复核项目、Owner、策略指纹、合入与索引树、活动引用、内容和期限均通过后物理清除 checkout 和空临时区，保留回执、恢复说明和 Git 引用。检查过期结果时以同一操作目录的 expired 元数据为准。未知旧授权、手工归档、独有成果、非空临时区和策略改变都保留。不能修改旧策略来追溯缩短期限。
+
 ### 通过 Agent 盘点和安全回收，不打开 UI
 
 Workspace Owner 的回环地址提供独立的 Streamable HTTP MCP：

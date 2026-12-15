@@ -655,3 +655,30 @@ it('recovers from policy rotation and releases a legacy rebased local-branch che
     const detail = (await f.api('/read', { action: 'detail', ...f.scope, workspaceID: w.id, guidance: true, reclaim: true })).body.data;
     expect(detail.item.reclaimRequest).toMatchObject({ operationID: oldOpID, state: 'released', branchRetained: true, retainedBranch: w.branch, releaseKind: 'branch-retained' });
 });
+
+it('reschedules Owner checks on a durable task wake before the periodic sweep',async()=>{
+    const f=await fixture(),worker=JSON.parse(readFileSync(f.workerFile,'utf8'));
+    const {wakeWorkspaceReclaim}=await import('../rest/workspaceReclaimRequests');
+    const observed:string[]=[];
+    vi.stubEnv('HAPPY_DERIVED_ROOTS',f.policy.root);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const app=createWorkspaceOwnerApi({configFile:f.configFile,jobEntry:'fixture-not-spawned',
+        reclaimCredential:()=>f.headers.authorization,verifyOwner:async()=>worker.registration.userID,
+        verifyControl:async()=>[f.scope.projectID],run:async(_owner,request)=>{
+            observed.push((request as {projectID:string}).projectID);
+            return {ok:true,data:{}};
+        }});
+    try {
+        await app.ready();
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(observed).toContain(f.scope.projectID);
+        observed.length=0;
+        wakeWorkspaceReclaim(f.queue.directory,f.workspaces.live.id);
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(observed).toContain(f.scope.projectID);
+    } finally {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+        await app.close();
+    }
+});

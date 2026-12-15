@@ -1408,3 +1408,49 @@ it('honors explicit business acceptance for a newly managed checkout without an 
     expect((await owner.detail(f.w.id,false,true)).item.reclaimRequest).toMatchObject({operationID:'accept',state:'released',permanent:true});
     expect(git(f.repo,'for-each-ref','refs/happy/')).toBe('');
 });
+
+it('Owner closeout uses the terminal clock and the delivery digest, with a fresh occupancy check',async()=>{
+    for(const state of ['failed','completed'] as const) {
+        const f=await fixture(), archive=join(f.root,'archive');
+        const m=f.manager({allowDiscard:true}),run=()=>m.reapDerived(archive,'owner',new Set(['grant']));
+        const dir=join(f.w.temporaryDirectory,'metro-cache','af');
+        mkdirSync(dir,{recursive:true});
+        const file=join(dir,'a'.repeat(70));
+        writeFileSync(file,Buffer.alloc(65536));
+        const note=join(f.w.temporaryDirectory,'note');
+        writeFileSync(note,'user');
+        expect((await run()).removed).toBe(0);
+        f.queue.update(f.task.id,t=>{t.state=state;t.finishedAt=1000;});
+        if(state==='failed') f.advance(86400000-1);
+        expect((await run()).removed).toBe(0);
+        if(state==='completed') f.queue.update(f.task.id,t=>{t.reportDigest='d'.repeat(64);});
+        else f.advance(1);
+        f.activity({confirmed:true,blockers:['live_session_or_process'],fingerprint:'busy'});
+        expect((await run()).removed).toBe(0);
+        f.activity({confirmed:true,blockers:[],fingerprint:'clear'});
+        expect((await run()).releasedBytes).toBeGreaterThanOrEqual(65536);
+        expect((await run()).removed).toBe(0);
+        expect(existsSync(file)).toBe(false);
+        expect(readFileSync(note,'utf8')).toBe('user');
+    }
+});
+it('only an originally authorized and expired clean archive releases blocks',async()=>{
+    const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    await f.complete();
+    f.queue.update(f.task.id,t=>{t.reportDigest='d'.repeat(64);t.finishedAt=1000;});
+    const m=f.manager({allowArchive:true,allowDiscard:true,archiveRetentionDays:1,remote:'origin',reclaimRemoteURL:remote});
+    const receipt=await m.requestReclaim(f.w.id,'owner');
+    await m.requestedReclaimDue(archive,'owner');
+    const dir=join(archive,receipt.operationID);
+    const run=()=>m.reapDerived(archive,'owner',new Set(['grant']));
+    f.advance(86400000-1);
+    expect((await run()).releasedBytes).toBe(0);
+    expect(existsSync(join(dir,'checkout'))).toBe(true);
+    f.advance(1);
+    const result=await run();
+    expect(result.releasedBytes,JSON.stringify(result)).toBeGreaterThan(0);
+    expect(existsSync(join(dir,'RECOVERY.txt'))).toBe(true);
+    expect(existsSync(join(dir,'checkout'))).toBe(false);
+    expect((await run()).releasedBytes).toBe(0);
+});

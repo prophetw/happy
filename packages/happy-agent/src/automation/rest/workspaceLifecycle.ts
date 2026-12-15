@@ -1,3 +1,4 @@
+import { cacheNames, disposableAt, removal } from './workspaceDerived';
 import { deliverFromLocalMain, reconcileLocalMain, type LocalDeliveryIntent, type LocalMainAccess } from './workspaceLocalMain';
 import { workspaceBinding } from './workspaceCloseout';
 import { closeSync, constants, rmSync, existsSync, fsyncSync, fstatSync, lstatSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -37,6 +38,7 @@ export const workspacePolicySchema = z.object({ version: z.literal(1), id, machi
         test:z.array(z.string().min(1).max(4096).regex(/^[^\x00-\x1f]+$/)).min(1).max(32),
     }).strict().refine(p=>!p.github||p.strategy==='pr'&&githubRemoteMatches(p.remoteURL,p.github.repository)).optional(), inventoryDirectories: z.array(absolute).max(20).optional(),
     protectedDirectories: z.array(absolute).max(100).default([]), allowApply: z.boolean().default(false),
+    archiveRetentionDays:z.number().int().min(1).max(3650).optional(),
     automaticRetirementArchive: absolute.optional(), allowArchive: z.boolean().default(false), allowDiscard: z.boolean().default(false),
 }).strict().refine(p=>!p.delivery||!!p.remote,'A delivery policy requires an explicit remote');
 export type WorkspacePolicy = z.input<typeof workspacePolicySchema>;
@@ -1211,6 +1213,82 @@ export class WorkspaceLifecycle {
         }
     }
 
+    async reapDerived(root:string, ownerID:string, grants:ReadonlySet<string>) {
+        const audit={checked:0, removed:0, releasedBytes:0, receipts:[] as {id:string;op?:string;bytes:number}[], retained:{} as {[reason:string]:number}};
+        if(this.queue.access.readOnly || !this.policy.allowApply || !this.policy.allowDiscard || !this.archiveActivity) return audit;
+        const ids=this.queue.transaction(s=>s.workspaces.filter(w=>w.projectID===this.policy.projectID && grants.has(w.grantID)
+            && w.root===this.policy.root && w.managedBy && w.execution.mode==='worktree' && !w.closeoutHeld
+            && (!w.retirement || w.retirement.phase==='retired') && w.stage==='ready').map(w=>[w.id,!!w.retirement] as const),true);
+        for(const [id,retired] of ids) try {
+            const temp=join(this.queue.directory,'temporary',digest.parse(id));
+            if(retired && !this.policy.archiveRetentionDays) continue;
+            if(!retired && !cacheNames(temp).length) continue;
+            if(retired && !readReclaimRequest(this.queue.directory,id)?.progress.archive) continue;
+            audit.checked++;
+            await this.locked(id,async fd=>{
+                const initial=this.snapshot(id), w=initial.workspace;
+                this.ownership(w,false,false);
+                const check=()=>{
+                    const s=this.snapshot(id);
+                    if(!grants.has(s.workspace.grantID)||this.binding(s.workspace)!==this.binding(w)
+                        ||fingerprint(s.workspace.retirement??null)!==fingerprint(w.retirement??null)
+                        ||s.workspace.closeoutHeld||s.related.length||s.others.length||s.cancellations.length
+                        ||s.tasks.some(t=>t.sessionID!==w.sessionID)||this.taskDigest(initial)!==this.taskDigest(s)
+                        ||this.now()<disposableAt(s.tasks)) error('WORKSPACE_RETAINED');
+                };
+                check();
+                const jobs:(()=>number)[]=[];
+                let op:string|undefined, store:MetadataStore|undefined;
+                if(retired) {
+                    const request=readReclaimRequest(this.queue.directory,id);
+                    const a=request?.progress.archive, days=this.policy.archiveRetentionDays;
+                    op=w.retirement?.operationID;
+                    if(!request||!op||!digest.safeParse(op).success||!a||request.ownerID!==ownerID||request.binding!==this.binding(w)
+                        ||request.policy!==this.policyHash||request.progress.operationID!==op||request.progress.state!=='released'
+                        ||!a.integrated||a.directory!==join(root,op)||a.checkout!==join(root,op,'checkout')
+                        ||!days||!this.policy.allowArchive||this.now()<request.progress.updatedAt+days*86400000) error('WORKSPACE_RETAINED');
+                    store=new MetadataStore(a.directory,128*1024,false);
+                    if(store.get('expired')) return;
+                    const prepared=z.object({head:commit,work:z.string(),temporary:z.string().optional(),index:commit,retainedRef:z.string(),indexRef:z.string()}).passthrough().parse(store.get('prepared'));
+                    const grant=store.get<{policy:string;prepared:string;days:number}>('expiry-grant');
+                    if(!grant||grant.policy!==this.policyHash||grant.days!==days||grant.prepared!==fingerprint(prepared)
+                        ||prepared.head!==a.commit||prepared.retainedRef!==w.retirement?.retainedRef
+                        ||await this.git(w.root,['rev-parse','--verify',prepared.retainedRef],fd)!==prepared.head
+                        ||await this.git(w.root,['rev-parse',prepared.head+'^{tree}'],fd)!==prepared.index
+                        ||this.entry(await this.registry(w),w.cwd)||existsSync(w.cwd)||existsSync(temp)) error('WORKSPACE_ARCHIVE_CHANGED');
+                    await this.git(w.root,['merge-base','--is-ancestor',prepared.head,this.policy.mainRef],fd);
+                    if(prepared.temporary) {
+                        const path=join(a.directory,'temporary');
+                        if(a.temporary!==path||readdirSync(path).length) error('WORKSPACE_TEMPORARY_ARTIFACTS');
+                        jobs.push(removal(path,prepared.temporary));
+                    }
+                    jobs.push(removal(a.checkout,prepared.work));
+                } else {
+                    if(w.retirement||w.execution.candidate||w.execution.retireAfterIntegration||readReclaimRequest(this.queue.directory,id)
+                        ||!this.entry(await this.registry(w),w.cwd)) error('WORKSPACE_RETAINED');
+                    for(const name of cacheNames(temp)) {
+                        const path=join(temp,name);
+                        jobs.push(removal(path,archiveTree(path,undefined,true)!,name));
+                    }
+                }
+                await this.authorizeCloseout(w);
+                const active=await this.archiveActivity!(w,initial.tasks,op);
+                if(!active.confirmed||active.blockers.length) error('WORKSPACE_RETAINED');
+                check();
+                this.authorizationCurrent();
+                let bytes=0;
+                for(const job of jobs) bytes+=job();
+                store?.set('expired',{operationID:op,at:this.now(),releasedBytes:bytes});
+                audit.removed+=jobs.length; audit.releasedBytes+=bytes;
+                audit.receipts.push({id,op,bytes});
+            });
+        } catch(e) {
+            const reason=e instanceof ApiError?e.code:'unverified';
+            audit.retained[reason]=(audit.retained[reason]??0)+1;
+        }
+        return audit;
+    }
+
     async requestedReclaimDue(root:string,ownerID:string,automatic=false) {
         if(this.queue.access.readOnly||!this.policy.allowApply||!this.archiveActivity) return;
         const eligible=this.queue.transaction(state=>new Set(state.workspaces.filter(w=>this.grantMatches(w)
@@ -1388,6 +1466,11 @@ export class WorkspaceLifecycle {
                     prepared=preparedSchema.parse({work,temporary,index,gitDirectory,admin,fetched,reflog,head:git.head,branch:git.branch,integrated:!!target,
                         proof:target?.proof??'retained-ref',mainCommit:target?.commit??git.mainCommit,retainedRef,indexRef,tasks:this.taskDigest(initial),thread:thread??undefined});
                     store.set('prepared',prepared);
+                    // No expiry is inferred for legacy archives or worktrees containing anything extra.
+                    if(this.policy.allowDiscard && this.policy.allowArchive && this.policy.archiveRetentionDays
+                        && target && !git.dirty && !await this.git(w.cwd,['status','--porcelain=v1','--ignored','-uall'],fd)
+                        && archiveTree(w.cwd)===work)
+                        store.claim('expiry-grant',{policy:this.policyHash,prepared:fingerprint(prepared),days:this.policy.archiveRetentionDays});
                     recoveryLocation=directory;
                 }
                 const original=prepared;
@@ -1494,6 +1577,9 @@ export class WorkspaceLifecycle {
         removing:()=>void=()=>{}, closing?:()=>void, acceptedHead?:string, acceptance?:string): Promise<{ source: NonNullable<WorkspaceReclaimProgress['source']>; branchRetained?: true; retainedBranch?: string; releaseKind: 'merged'|'branch-retained'|'no-change' } | undefined> {
         let w=initial.workspace;
         await this.authorizeCloseout(w);
+        if(process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(w.root) && initial.tasks.some(t=>
+            (t.state==='failed'||t.state==='cancelled') && (!t.finishedAt || this.now()-t.finishedAt<86400000))
+            && existsSync(w.temporaryDirectory) && readdirSync(w.temporaryDirectory).length) error('WORKSPACE_TEMPORARY_ARTIFACTS');
         if (w.admission && !failedCreate && task) {
             if (w.admission.choice === 'deliver') {
                 if (!task.reportDigest || initial.tasks.some(t=>!t.reportDigest)) error('WORKSPACE_REPORT_UNCONFIRMED');
