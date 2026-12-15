@@ -479,7 +479,7 @@ export class ScopedWorker {
             if (!w || (taskID && w.id !== taskID) || !sameHostPath(w.cwd, cwd)
                 || w.stage !== 'ready' || obj(w.resolvedOptions).agent !== agent
                 || restrictedExecution(w.execution.mode) || !isSleepWorkspace(w)) return;
-            if (verifyTaskSleepDirectory(this.queue, w)) return w.id;
+            return verifyTaskSleepDirectory(this.queue, w) ? w.id : undefined;
         }, true);
     }
 
