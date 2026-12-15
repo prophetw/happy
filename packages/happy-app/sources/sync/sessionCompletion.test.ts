@@ -166,8 +166,10 @@ describe('completion state through the real session store', () => {
             ApiUpdateContainerSchema, normalizeRawMessage, storage,
         );
         const sync = new Harness();
+        // A new encryption object signals that the session changed during decryption.
+        const sessionKey = { decryptMessage: async (message: any) => ({ ...message, content: JSON.parse(message.content.c) }) };
         Object.assign(sync, {
-            encryption: { getSessionEncryption: () => ({ decryptMessage: async (message: any) => ({ ...message, content: JSON.parse(message.content.c) }) }) },
+            encryption: { getSessionEncryption: () => sessionKey }, queueStreamMessage() {},
             applySessions: storage.getState().applySessions, sessionLastSeq: new Map(),
             getMessagesSync: () => ({ invalidate() {} }), onSessionDataUpdated() {},
         });
@@ -181,6 +183,9 @@ describe('completion state through the real session store', () => {
                 } }) },
             } },
         });
+        await send(1, { t: 'turn-end', status: 'cancelled' });
+        expect(storage.getState().sessions.a.lastTurnStatus).toBe('cancelled');
+        expect(selectCompletedSessionIds(storage.getState())).toEqual([]);
         await send(2, { t: 'turn-start' });
         await send(3, { t: 'turn-end', status: 'failed', errorCode: 'serverOverloaded' });
         expect(selectMobileSessionAttention({ ...storage.getState(), appIsActive: false }))

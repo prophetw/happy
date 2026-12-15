@@ -55,7 +55,7 @@ function newScreenBoundary() {
         machineStopSession: vi.fn().mockResolvedValue({ success: true }),
         sessionKill: vi.fn().mockResolvedValue({ success: true }), sessionArchive: vi.fn(),
         sync: { ensureSessionReady: vi.fn().mockResolvedValue(undefined), sendMessage: vi.fn().mockResolvedValue(true) },
-        sessionSetAgentModes: vi.fn(), router: { back: vi.fn() }, navigateToSession: vi.fn(),
+        rememberRecentProject: vi.fn(), sessionSetAgentModes: vi.fn(), router: { back: vi.fn() }, navigateToSession: vi.fn(),
         Modal: { alert: vi.fn(), confirm: vi.fn() }, t: (key: string) => key,
     };
     return { state, scope, send: callbackAt(newScreen, sendCallback, scope) as () => Promise<void> };
@@ -143,6 +143,7 @@ describe('chat composer callback boundary', () => {
         const scope = {
             storage: { getState: () => ({ sessions: { 'original-session': session } }) },
             isRigMetadataV1: () => true,
+            dotExecution: true, dotTaskId: 'old-task', dotSendRequestId: 'old-send',
             sessionId: 'original-session', composerHandleRef: { current: composer },
             sendingSessionsRef: { current: new Set() }, currentSessionIdRef: { current: 'original-session' as string | null },
             selectedImages: [{ id: 'image' }], removeImage: vi.fn(), pendingCommunications: [{ id: 'question', kind: 'question' }],
@@ -150,6 +151,15 @@ describe('chat composer callback boundary', () => {
         };
         return { scope, composer, session, send: callbackAt(chatScreen, sendCallback, scope) as () => void };
     }
+
+    it('does not attach work ownership to ordinary messages sent from a Dot execution route', () => {
+        const { scope, send } = chatBoundary();
+        send();
+        const options = scope.sync.sendMessage.mock.calls[0][2];
+        expect(options.dotExecution).toBe(true);
+        expect(options).not.toHaveProperty('dotTaskId');
+        expect(options).not.toHaveProperty('dotSendRequestId');
+    });
 
     it.each(['failure', 'new-text', 'new-picker', 'navigation'])('preserves the correct draft and question on %s', async (change) => {
         const { scope, composer, session, send } = chatBoundary();
