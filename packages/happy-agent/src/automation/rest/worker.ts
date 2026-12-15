@@ -21,6 +21,7 @@ import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
 import { confirmedAgyOptionsSchema, dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
+import { inspectWorkerHostPath, scanWorkerDiskUsage, type HostReadInspectJob, type HostReadScanJob } from './hostRead';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
@@ -1730,6 +1731,7 @@ export class HTTPWorkerRunner {
     readonly worker: ScopedWorker;
     private projectScopes: boolean | undefined;
     private directoryScopes = false;
+    private hostRead = false;
     private sendFence = false;
     private turnSteer = false;
     private readSlots = false;
@@ -1775,6 +1777,7 @@ export class HTTPWorkerRunner {
             this.turnSteer = compatibility.data?.turnSteer === 1;
             this.readSlots = compatibility.data?.readSlots === 1;
             this.directoryScopes = compatibility.data?.directoryScopes === 1 && !!this.registration.directorySelection;
+            this.hostRead = compatibility.data?.hostRead === 1;
             this.sendFence = compatibility.data?.sendFence === 1;
             this.compatibilityUntil = this.now() + 30000;
         }
@@ -1784,7 +1787,7 @@ export class HTTPWorkerRunner {
         const busy = inFlight >= 4 && !readSlot;
         const response = await this.client.request('POST', '/worker/poll', { protocol: 1, ...(this.turnSteer ? { turnSteer: 1 } : {}), busy,
             ...(readSlot ? { readSlot } : {}), ...(this.projectScopes ? { projectScopes: 1 } : {}),
-            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
+            ...(this.directoryScopes ? { directoryScopes: 1 } : {}), ...(this.hostRead ? { hostRead: 1 } : {}), ...(this.sendFence ? { sendFence: 1 } : {}) });
         // A control-plane downgrade must renegotiate instead of weakening a live grant.
         if (!response.ok && response.error?.code === 'INVALID_REQUEST') this.projectScopes = undefined;
         if (!response.ok) throw new ApiError(response.error?.code ?? 'WORKER_CHANNEL_UNAVAILABLE', 503);
@@ -1798,6 +1801,48 @@ export class HTTPWorkerRunner {
             try { reply = { projects: resolveWorkerDirectories(this.registration, job as DirectoryJob, this.now) }; }
             catch (error) { reply = { error: error instanceof ApiError && ['SCOPE_DENIED','PROJECT_PATH_CHANGED'].includes(error.code) ? error.code : 'DIRECTORY_UNAVAILABLE' }; }
             const ack = await this.client.request('POST', '/worker/directory-result', { jobID: job.id, ...reply });
+            if (!ack.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
+            return;
+        }
+        if (job.command.method === 'owner.host-read-inspect') {
+            const checked = await this.client.request('POST', '/worker/host-read/check', { jobID: job.id });
+            if (!checked.ok || !checked.data?.active || canonicalBody(checked.data.job) !== canonicalBody(job)) throw new ApiError('JOB_UNAVAILABLE', 403);
+            let reply: Record<string, unknown>;
+            try {
+                const inspected = inspectWorkerHostPath(this.registration, job as HostReadInspectJob, this.now);
+                reply = { kind: 'inspect', inspect: inspected };
+            } catch (error) {
+                const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
+                reply = { kind: 'inspect', inspect: { errorCode: code } };
+            }
+            const ack = await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, ...reply });
+            if (!ack.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
+            return;
+        }
+        if (job.command.method === 'owner.host-read-scan') {
+            const checked = await this.client.request('POST', '/worker/host-read/check', { jobID: job.id });
+            if (!checked.ok || !checked.data?.active || canonicalBody(checked.data.job) !== canonicalBody(job)) {
+                const reason = checked.data?.reason;
+                const errorCode = reason === 'GRANT_REVOKED' || reason === 'GRANT_EXPIRED' ? reason : 'SCAN_CANCELLED';
+                await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, kind: 'scan', error: errorCode }).catch(() => {});
+                return;
+            }
+            let reply: Record<string, unknown>;
+            try {
+                const scanned = await scanWorkerDiskUsage(this.registration, job as HostReadScanJob, {
+                    now: this.now,
+                    reportProgress: async progress => {
+                        const res = await this.client.request('POST', '/worker/host-read/progress', { jobID: job.id, progress });
+                        if (!res.ok) return { active: false, reason: 'CANCELLED' };
+                        return res.data as { active: boolean; reason?: 'CANCELLED' | 'GRANT_REVOKED' | 'GRANT_EXPIRED' };
+                    },
+                });
+                reply = { kind: 'scan', scan: scanned.data, ...(scanned.cancelled ? { cancelled: true } : {}) };
+            } catch (error) {
+                const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
+                reply = { kind: 'scan', error: code };
+            }
+            const ack = await this.client.request('POST', '/worker/host-read/result', { jobID: job.id, ...reply });
             if (!ack.ok) throw new ApiError('WORKER_CHANNEL_UNAVAILABLE', 503);
             return;
         }

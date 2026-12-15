@@ -13,6 +13,26 @@ export { signedHeaders, happyOwnerVerifier } from './auth';
 export type { Identity, ProofIdentity } from './auth';
 export type { Connection, Registration, WorkerRegistration, ServiceClientRegistration, ServiceTokensConfig } from './schema';
 export { ApiError, QueueLedgerError } from './schema';
+export {
+    HostReadManager,
+    evaluateHostReadPathPolicy,
+    expandRawHostPath,
+    inspectWorkerHostPath,
+    pathWithinGrant,
+    scanWorkerDiskUsage,
+    DEFAULT_HOST_READ_TTL_MS,
+    MAX_HOST_READ_TTL_MS,
+    HOST_READ_OPERATIONS,
+} from './hostRead';
+export type {
+    HostReadGrant,
+    HostReadGrantView,
+    HostReadOperation,
+    HostReadProgress,
+    HostReadScanRecord,
+    HostReadScanResultData,
+    HostReadTopEntry,
+} from './hostRead';
 export { absoluteSystemPath, isAbsoluteSystemPath, isCanonicalDirectoryPath, isWindowsDriveAbsolutePath } from './pathUtils';
 export { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, resolveTaskOptions, filterCatalogForGrant, filterCatalogForDispatchPolicy, exposableDispatchModels, exposedDispatchEfforts, OptionsDenied } from './options';
 export { codeBuddyOptionsDetailsSchema, policyForCodeBuddyApproval, type CodeBuddyOptionsDetails } from './options';

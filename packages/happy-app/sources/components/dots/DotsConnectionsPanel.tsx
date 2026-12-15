@@ -7,6 +7,7 @@ import { storage } from '@/sync/storage';
 import { getServerUrl } from '@/sync/serverConfig';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 import { DotsMcpPanel } from './DotsMcpPanel';
+import { DotsHostReadGrantsSection } from './DotsHostReadGrantsSection';
 
 /** Project grants and task dispatch share the Happy MCP connection registry. */
 export function DotsConnectionsPanel({ sessionId, workspaceId, dotId, onClose }: {
@@ -37,6 +38,7 @@ export function DotsConnectionsPanel({ sessionId, workspaceId, dotId, onClose }:
                     </View>
                 </View>
                 <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, gap: 16 }}>
+                        <DotsHostReadGrantsSection sessionId={sessionId} dotId={dotId} current={current} />
                         <DotsMcpPanel sessionId={sessionId} dotId={dotId} current={current} />
                 </ScrollView>
             </View>

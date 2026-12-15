@@ -118,7 +118,7 @@ export const sendSchema = mutationSchema.extend({
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
 export const workerPollSchema = z.object({
     protocol: z.literal(1), busy: z.boolean().optional(), projectScopes: z.literal(1).optional(), directoryScopes: z.literal(1).optional(),
-    turnSteer: z.literal(1).optional(), sendFence: z.literal(1).optional(), readSlot: z.enum(['status', 'receipt']).optional(),
+    turnSteer: z.literal(1).optional(), sendFence: z.literal(1).optional(), hostRead: z.literal(1).optional(), readSlot: z.enum(['status', 'receipt']).optional(),
 }).strict();
 export const workerAuthorizeSchema = z.object({ grantID: identifier,
     observe: z.object({ requestID: identifier, sessionID: identifier, deadline: z.number().int().positive() }).strict().optional(),
