@@ -1708,8 +1708,7 @@ export class ScopedWorker {
                 if (!w.retirement) {
                     const data = (result as any).data;
                     if (data.state !== 'confirmed' || data.requestID !== command.requestID || data.taskID !== command.requestID
-                        || data.machineID !== live.machineID || w.grantID !== live.id || w.sessionID && w.sessionID !== data.sessionID
-                        || w.resolvedOptions && data.options && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options))
+                        || data.machineID !== live.machineID || w.grantID !== live.id || w.sessionID && w.sessionID !== data.sessionID)
                         throw new ApiError('REQUEST_ID_CONFLICT', 409);
                     if (w.options?.agent === 'agy' || obj(w.resolvedOptions).agent === 'agy' || data.options?.agent === 'agy') {
                         // Bind a confirmed create receipt only. A late lookup must never
@@ -1724,6 +1723,8 @@ export class ScopedWorker {
                             || (w.sessionID && w.sessionID !== data.sessionID)
                             || (w.resolvedOptions && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)))
                             throw new ApiError('OPTION_DENIED', 403);
+                    } else if (w.resolvedOptions && data.options && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)) {
+                        throw new ApiError('REQUEST_ID_CONFLICT', 409);
                     }
                     w.sessionID = data.sessionID;
                     if (data.options) w.resolvedOptions = data.options;
