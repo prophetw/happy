@@ -4,7 +4,7 @@ import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
-import { TaskQueue, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TaskQueue, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { TurnSteering } from './turnSteer';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
@@ -133,8 +133,11 @@ export class ScopedWorker {
                 // decryptable session first would leave the original lease stuck forever.
                 const machine = (await this.transport.machines()).find(m => m.id === registration.machineID);
                 if (!machine) return false;
-                return (await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: t.sessionID,
-                    ...(t.state === 'canceling' && stopTarget(t)) })).process === 'stopped';
+                const status = await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: t.sessionID,
+                    ...(t.state === 'canceling' && stopTarget(t)) });
+                // An idle handoff also reports stopped. Without a successful
+                // observation it cannot settle the send or give up its lease.
+                return status.process === 'stopped' && (t.state === 'canceling' || !this.transport.taskSleepState?.(t.sessionID));
             },
             authorize: async t => {
                 const result = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 1 }, 'check');
@@ -314,7 +317,8 @@ export class ScopedWorker {
     }
     private scanLegacy(tasks: QueueTask[], workspaces: Workspace[], onRelease: (released: LegacyCheck) => void) {
         if (this.legacyListing) return this.legacyListing;
-        const active = new Set(tasks.filter(occupiesSlot).map(t => t.sessionID));
+        // A pending wake belongs to the parked send, never to a second legacy lease.
+        const active = new Set(tasks.filter(t => occupiesSlot(t) || t.sleepLease?.phase === 'parked').map(t => t.sessionID));
         const bySession = new Map(workspaces.flatMap(w => w.sessionID ? [[w.sessionID, w] as const] : []));
         const seen = new Set<string>(), reads: Promise<void>[] = [];
         const visit = (sessions: TransportSession[]) => {
@@ -464,10 +468,7 @@ export class ScopedWorker {
         return live;
     }
     private dormantInterruptedTask(t: QueueTask, workspace: Workspace) {
-        return t.state === 'blocked' && t.reason === 'turn_interrupted_awaiting_user'
-            && !t.legacy && t.dispatched
-            && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id
-            && t.seq !== undefined && t.seq > 0 && Boolean(t.messageID) && Boolean(t.turnID);
+        return interruptedTask(t) && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id;
     }
     /** Check the bound workspace and grant before accepting a sleep checkpoint. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
@@ -570,9 +571,15 @@ export class ScopedWorker {
             if (!workspace || !isSleepWorkspace(workspace) || workspace.stage !== 'ready' || workspace.retirement) return;
             const tasks = s.tasks.filter(t => t.sessionID === sessionID);
             if (tasks.some(t => !t.legacy && t.dispatched && (!t.seq || !t.messageID))) return;
+            // Cancelling a parked send fences its pending wake even after the
+            // cancellation reaches terminal state and its lease is gone.
+            const latest = tasks.filter(t => !t.legacy && t.dispatched).at(-1);
+            if (latest?.state === 'cancelled' && latest.reason === 'execution_stopped' && latest.seq! < afterSeq) return;
             const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
             const dormantMaxSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
             if (dormantInterrupted.length > 0 && afterSeq <= dormantMaxSeq) return;
+            const parkedSend = dormantInterrupted.find(t => t.sleepLease?.phase === 'parked');
+            if (parkedSend && (dormantInterrupted.length !== 1 || parkedSend.sleepLease?.afterSeq !== afterSeq)) return;
             const hasBlockingTask = tasks.some(t => {
                 if (terminalTask(t) || this.dormantInterruptedTask(t, workspace)) return false;
                 // Undispatched follow-up tasks blocked behind a dormant interrupted task cannot
@@ -582,7 +589,7 @@ export class ScopedWorker {
                 return true;
             });
             if (hasBlockingTask) return;
-            return workspace;
+            return { workspace, parkedSend };
         }, true);
         const verifyLiveGrant = async (workspace: Workspace) => {
             const live = await this.authorizeGrant?.(workspace.grantID);
@@ -598,10 +605,12 @@ export class ScopedWorker {
         };
         try {
             if (reclaimFenced()) return null;
-            const workspace = readBoundWorkspace();
-            if (!workspace) return null;
+            const binding = readBoundWorkspace();
+            if (!binding) return null;
+            const { workspace, parkedSend } = binding;
             const live = await verifyLiveGrant(workspace);
             if (!live) return null;
+            if (parkedSend && parkedSend.authorization !== leaseFingerprint(live) && parkedSend.authorization !== hash(canonicalBody(live))) return null;
             const options = workspace.resolvedOptions as ResolvedTaskOptions | undefined;
             const expectedRestriction = restrictedExecution(workspace.execution.mode) ? workspace.execution.mode : undefined;
             if (!options || !sleepAgents.has(options.agent)
@@ -690,7 +699,7 @@ export class ScopedWorker {
                     },
                     beforeLaunch: async (_parked, codeBuddySelection) => {
                         if (reclaimFenced()) throw new ApiError('WORKSPACE_RETIRED', 409);
-                        const currentWorkspace = readBoundWorkspace();
+                        const currentWorkspace = readBoundWorkspace()?.workspace;
                         if (!currentWorkspace || !isDeepStrictEqual(currentWorkspace, workspace)) {
                             throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                         }
@@ -704,6 +713,11 @@ export class ScopedWorker {
                             || !await verifyTaskInspection(this.queue, currentWorkspace)) {
                             throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                         }
+                        // The daemon retries the original pending input on a later
+                        // poll. Never launch first and repair the lease afterwards.
+                        if (reclaimFenced() || !isDeepStrictEqual(readBoundWorkspace(), binding)
+                            || parkedSend && (!this.haveLegacyInventory || !this.queue.reacquireSleepLease(parkedSend, this.checking())))
+                            throw new ApiError('TASK_RESOURCES_UNAVAILABLE', 409);
                     },
                 },
                 run: <T>(fn: () => Promise<T>) => withWorkspaceAccess(this.queue, workspace.id, fn, true),
@@ -826,7 +840,7 @@ export class ScopedWorker {
         let latestTurnStartSeq = 0, latestTurnHadUserInput = false, latestTurnHasOwnWork = false, latestTurnLateCloseoutCalls = 0;
         let unmappedLateCloseoutCalls = new Set<string>();
         let manualTurnAfterAdmit: { turnID: string; state: Observation['outcome'] } | undefined;
-        let cursor = after, cacheBinding = '', sessionSeq = 0;
+        let cursor = after, cacheBinding = '', sessionSeq = 0, contiguousThrough = after;
         // Reduce only unread pages from the validated cursor; a turn-end beyond page one
         // is authoritative and a historical running event is never treated as a live lease.
         const reply = await run(t, { version: 1, method: 'sessions.status', sessionID: t.sessionID, cursor: 0, limit: 100 }, 'observe', {
@@ -879,6 +893,7 @@ export class ScopedWorker {
             },
             onPage: (messages, nextCursor) => {
                 for (const message of messages) {
+                    if (message.seq === contiguousThrough + 1) contiguousThrough = message.seq;
                     if (message.kind === 'input') {
                         if (isCodexThread) lastInput = message.seq;
                         lastInputSeq = message.seq;
@@ -1067,7 +1082,8 @@ export class ScopedWorker {
         const effectiveLatestQuotaFailure = staleSyntheticTurn ? prevEndedQuotaFailure : latestQuotaFailure;
         const effectiveLastStart = staleSyntheticTurn && boundStart > 0 ? boundStart : lastStart;
         const laterTurnCompleted = turnID !== undefined && effectiveLatestTurn !== undefined && effectiveLatestTurn !== turnID && effectiveLatest === 'completed' && !queuedInput;
-        const sleeping = obj(local.metadata).lifecycleState === 'sleeping' && state.process !== 'running';
+        const sleeping = state.process !== 'running' && (obj(local.metadata).lifecycleState === 'sleeping'
+            || t.dispatched && !!this.transport.taskSleepState?.(t.sessionID));
         const manualTurnCompletedAfterAdmission = !t.dispatched && manualTurnAfterAdmit?.state === 'completed' && effectiveLatest !== 'running';
         const manualTurnInterruptedAfterAdmission = !t.dispatched
             && (manualTurnAfterAdmit?.state === 'failed' || manualTurnAfterAdmit?.state === 'cancelled')
@@ -1087,6 +1103,24 @@ export class ScopedWorker {
                 && (effectiveLatestQuotaFailure && !!awaitingInput || effectiveLatest === 'running' && (!t.dispatched || effectiveLatestTurn !== turnID)),
             ...this.schedulingProof(local, state.process) };
         if (!workspace) return result;
+        // An idle runner can consume another input without consulting the queue.
+        // Only a daemon-owned, exited runner has a mandatory pre-launch gate.
+        if (this.dormantInterruptedTask(t, workspace) && t.processID && t.resourceAt
+            && outcome === 'cancelled' && sleeping && process === 'stopped'
+            && laterTurnCompleted && latest === 'completed' && !awaitingInput && lastInputManual
+            && boundStart > 0 && boundTurnEndSeq > boundStart && lastInputSeq > boundTurnEndSeq && lastStart > lastInputSeq
+            && cursor === contiguousThrough && cursor === sessionSeq && workspace.sessionID === t.sessionID
+            && isSleepWorkspace(workspace) && workspace.stage === 'ready' && verifyTaskSleepDirectory(this.queue, workspace)) {
+            result.idleCheckpoint = () => {
+                const ready = this.transport.taskSleepState?.(t.sessionID, local.metadata);
+                if (ready && ready !== 'pending' && ready.userID === this.registration.userID && ready.grantID === t.grantID
+                    && ready.workspaceID === workspace.id && ready.ownerPid === obj(local.metadata).hostPid
+                    && (t.processID === ready.ownerPid || t.sleepLease?.phase === 'resumed')
+                    && ready.afterSeq === lastInputSeq && ready.throughSeq === cursor)
+                    return { afterSeq: ready.afterSeq, throughSeq: ready.throughSeq };
+                return undefined;
+            };
+        }
         if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
         if (!outcome || outcome === 'running' || result.externalRunning) return result;
         try {

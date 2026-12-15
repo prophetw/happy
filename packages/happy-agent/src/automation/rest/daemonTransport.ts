@@ -13,6 +13,7 @@ export type DaemonTransportBindings = {
     /** Only records whose per-session keys the daemon already possesses. */
     sessions: () => DecryptedSession[];
     localSessionStopped?: (sessionID: string) => boolean;
+    taskSleepState?: Transport['taskSleepState'];
     resumeSession?: Transport['resumeSession'];
     /** Account-level Dot dispatch visibility policy, read by the local daemon. */
     dispatchModels?: (requireFresh?: boolean) => Promise<DotDispatchModelsPolicy | undefined>;
@@ -45,6 +46,7 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         machines: async () => [bindings.machine()],
         localSessions: () => bindings.sessions().filter(s => s.encryption.variant === 'dataKey'),
         localSessionStopped: bindings.localSessionStopped,
+        taskSleepState: bindings.taskSleepState,
         resumeSession: bindings.resumeSession,
         dispatchModels: bindings.dispatchModels,
         sessions: async (cursor, limit = 100, signal) => {

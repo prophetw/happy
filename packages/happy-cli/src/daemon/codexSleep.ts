@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { decodeBase64, decrypt } from '@/api/encryption';
 import { FileEventMessageSchema, UserMessageSchema, type Metadata } from '@/api/types';
 import type { SessionEncryptionData } from './types';
+import type { PersistedSession } from '@/persistence';
 import {
     currentProcessOwnerUid,
     isWin32HostOrTest,
@@ -139,6 +140,22 @@ export function matchesSleepOwner(
         && candidate.happyTask?.taskId === expected.happyTask?.taskId
         && candidate.happyTask?.origin.path === expected.happyTask?.origin.path
         && (!workspaceID || isDeepStrictEqual(candidate.sandbox, expected.sandbox));
+}
+
+/** A stopped PID can also describe a failed wake. Only an idle handoff
+ * confirmed ready by the daemon can give up its execution resources. */
+export function readyTaskSleep(
+    session: Pick<PersistedSession, 'codexSleep' | 'metadata' | 'seq'>, current: Metadata, machineId: string, relayUrl: string,
+) {
+    const sleep = session.codexSleep;
+    if (!sleep?.task || sleep.trigger !== 'idle' || sleep.phase !== 'ready' || sleep.relayUrl !== relayUrl
+        || sleep.dispatchStartedAt !== undefined || sleep.dispatchPid !== undefined || sleep.dispatchGeneration !== undefined
+        || !validSeq(sleep.afterSeq) || !sleep.afterSeq || !validSeq(session.seq) || session.seq <= sleep.afterSeq
+        || session.metadata.hostPid !== sleep.ownerPid || session.metadata.machineId !== machineId
+        || nativeSleepSessionId(session.metadata) !== sleep.threadId
+        || session.metadata.lifecycleState !== 'sleeping' || current?.lifecycleState !== 'sleeping'
+        || !matchesSleepOwner(current, session.metadata, machineId, sleep.ownerPid, sleep.threadId, sleep.task.workspaceID)) return;
+    return { ...sleep.task, ownerPid: sleep.ownerPid, afterSeq: sleep.afterSeq, throughSeq: session.seq };
 }
 
 function validSeq(value: number): boolean {

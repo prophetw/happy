@@ -75,7 +75,7 @@ import {
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
-import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readOrdinarySleepProcess, readPreviousCodexTaskProcess, sameSessionKey } from './codexSleep';
+import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readOrdinarySleepProcess, readPreviousCodexTaskProcess, readyTaskSleep, sameSessionKey } from './codexSleep';
 
 // Keep the on-disk codexSleep shape and the local hibernate endpoint from
 // the original protocol. Scoped checkpoints derive their executor from metadata.
@@ -1919,6 +1919,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       const parked = sleepingSessions.get(sessionID);
       if (parked?.codexSleep.task) {
         const phase = parked.codexSleep.phase;
+        if (resumesInFlight.has(sessionID) && phase !== 'confirmed') return 'unknown';
         if (phase === 'ready') return 'stopped';
         if (phase !== 'confirmed') return recordedOwnerStopped(parked, phase === 'dispatching') ? 'stopped' : 'stopping';
         if (recordedOwnerStopped(parked, true)) return 'stopped';
@@ -2023,6 +2024,14 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           throw new Error('The parked task could not be woken safely.');
         }
         return result.type === 'success' ? result.sessionId : undefined;
+      },
+      taskSleepState: (sessionID, metadata) => {
+        const session = sleepingSessions.get(sessionID);
+        if (!session?.codexSleep.task) return;
+        if (!metadata || shutdownRequested || configuration.serverUrl !== sleepRelayUrl
+          || resumesInFlight.has(sessionID) || sleepHandoffsNeedingSync.has(sessionID)) return 'pending';
+        for (const child of pidToTrackedSession.values()) if (child.happySessionId === sessionID) return 'pending';
+        return readyTaskSleep(session, metadata as Metadata, machineId, sleepRelayUrl) ?? 'pending';
       },
       localSessionStopped: sessionID => {
         const state = observeAutomationSession(sessionID);

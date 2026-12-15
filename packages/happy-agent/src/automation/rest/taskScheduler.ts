@@ -1,4 +1,4 @@
-import { TaskQueue, occupiesSlot, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
+import { TaskQueue, interruptedTask, occupiesSlot, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
 import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
@@ -8,6 +8,8 @@ export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pend
     quotaLimitExceeded?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
     manualTurnInterruptedAfterAdmission?: boolean;
+    /** Synchronous local owner recheck inside the same transaction as release. */
+    idleCheckpoint?: () => { afterSeq: number; throughSeq: number } | undefined;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 type Sent = { seq: number; id: string };
@@ -26,6 +28,26 @@ const alive = (pid?: number) => { if (!pid) return false; try { process.kill(pid
 const grantRevoked = (e: unknown) => e instanceof ApiError && ['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED'].includes(e.code);
 const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIED', 'PROJECT_BINDING_CHANGED', 'PROJECT_PATH_CHANGED', 'OPTION_DENIED', 'WORKTREE_BINDING_CHANGED'].includes(e.code) ? e.code : undefined;
 const observeRevoked = (e: unknown) => grantRevoked(e) || Boolean(preDispatchDenied(e));
+// An observation or its failure can arrive after another scheduler parked and
+// then resumed this request. Both sides of that boundary fence old results.
+const sameLease = (a: QueueTask, b: QueueTask) => (!interruptedTask(a) || a.turnID === b.turnID)
+    && a.sleepLease?.phase === b.sleepLease?.phase
+    && a.sleepLease?.throughSeq === b.sleepLease?.throughSeq && a.sleepLease?.afterSeq === b.sleepLease?.afterSeq;
+
+function parkInterruptedSend(task: QueueTask, current: QueueTask, tasks: readonly QueueTask[], observation: Observation) {
+    if (!observation.idleCheckpoint || !interruptedTask(task) || !interruptedTask(current)
+        || observation.process !== 'stopped' || !observation.sleeping || observation.outcome !== 'cancelled'
+        || !observation.laterTurnCompleted || observation.pendingInput || observation.externalRunning || observation.turnContinued
+        || task.fingerprint !== current.fingerprint || task.turnID !== current.turnID || task.cursor !== current.cursor
+        || current.turnID !== observation.turnID || current.seq !== observation.seq || current.messageID !== observation.messageID
+        || current.cursor !== observation.cursor || current.cursor <= current.seq
+        || tasks.some(other => other.sessionID === current.sessionID && other.id !== current.id && occupiesSlot(other))) return;
+    const checkpoint = observation.idleCheckpoint();
+    if (checkpoint && checkpoint.afterSeq > Math.max(current.cursor, current.sleepLease?.throughSeq ?? 0)
+        && checkpoint.throughSeq > checkpoint.afterSeq)
+        current.sleepLease = { phase: 'parked', afterSeq: checkpoint.afterSeq, throughSeq: checkpoint.throughSeq };
+}
+
 export const candidateError = (e: unknown) => e instanceof ApiError && ['CANDIDATE_CHANGED', 'CANDIDATE_UNAVAILABLE', 'INSPECTION_SOURCE_UNAVAILABLE'].includes(e.code) ? e.code : undefined;
 
 /** Scheduler death never makes an uncertain mutation eligible for replay. */
@@ -63,7 +85,7 @@ export class TaskScheduler {
         }
         const work: Promise<void>[] = [];
         for (const task of tasks) {
-            if (!occupiesSlot(task) || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
+            if ((!occupiesSlot(task) && task.state !== 'canceling') || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
             // A different live dispatcher may be between its durable claim and send.
             if (task.state === 'preparing' && alive(task.ownerPID)) continue;
             if (!task.dispatched && task.state !== 'canceling') {
@@ -75,10 +97,18 @@ export class TaskScheduler {
         return work;
     }
     private async observe(task: QueueTask) {
+        let writing = false;
         try {
             const observation = await this.executor.observe(task);
+            writing = true;
             const current = this.queue.update(task.id, (current, tasks) => {
-                if (terminalTask(current)) return;
+                if (terminalTask(current) || !sameLease(task, current)) return;
+                // A sleeping owner has exited by design. An incomplete history
+                // cannot prove the original send failed or advance its cursor.
+                if (current.state !== 'canceling' && current.dispatched && !current.legacy
+                    && observation.sleeping && observation.process === 'stopped'
+                    && (!observation.outcome || observation.outcome === 'running')) return;
+                if (!observation.candidateError) parkInterruptedSend(task, current, tasks, observation);
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;
                 current.seq ??= observation.seq; current.messageID ??= observation.messageID;
@@ -131,20 +161,23 @@ export class TaskScheduler {
                 } else if (current.seq !== undefined || current.legacy && (observation.outcome === 'running' || observation.pendingInput)) { current.state = 'running'; current.reason = undefined; }
                 else { current.state = 'blocked'; current.reason = 'dispatch_receipt_unknown'; }
             });
+            writing = false;
             if (current.state === 'canceling' && observation.process !== 'stopped') await this.requestStop(current);
         } catch (e) {
+            // Never turn a failed checkpoint write into a failed send
+            // using the sleeping owner's exit as a fallback.
+            if (writing || e instanceof QueueLedgerError) throw e;
             // The local process owner may still attest exit after grant revocation; it
             // does not disclose content or regain dispatch authority.
             let stopped = false; try { stopped = await this.executor.stopped?.(task) ?? false; } catch { /* Unknown keeps the lease. */ }
             this.queue.update(task.id, t => {
-                if (terminalTask(t) || t.state === 'canceling' && task.state !== 'canceling') return;
+                if (terminalTask(t) || !sameLease(task, t) || t.state === 'canceling' && task.state !== 'canceling') return;
                 if (stopped) {
                     t.state = t.state === 'canceling' ? 'cancelled' : 'failed';
                     t.finishedAt = Date.now();
                     t.reason = 'execution_stopped';
                 } else t.reason = observeRevoked(e) ? 'authorization_revoked_execution_unconfirmed' : 'observation_unavailable';
             });
-            if (e instanceof QueueLedgerError) throw e;
         }
     }
     dispatch(checking: () => readonly LegacyCheck[] = () => []) {

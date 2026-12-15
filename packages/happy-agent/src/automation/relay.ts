@@ -30,6 +30,10 @@ export interface Transport {
     localSessions?(): TransportSession[];
     /** True only when the local process owner can prove the session has stopped. */
     localSessionStopped?(sessionID: string): boolean;
+    /** Local daemon only. A handoff is pending until owner exit and metadata are verified. */
+    taskSleepState?(sessionID: string, metadata?: unknown): 'pending' | {
+        workspaceID: string; grantID: string; userID: string; ownerPid: number; afterSeq: number; throughSeq: number;
+    } | undefined;
     /** Private daemon hook. Resolves with the original ID only after its reconnect webhook. */
     resumeSession?(session: TransportSession, context: TaskResumeContext): Promise<string | undefined>;
     /** Owner account's Dot dispatch visibility policy. Absent = offer everything. */

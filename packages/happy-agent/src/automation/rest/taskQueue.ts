@@ -14,7 +14,7 @@ import { canonicalBody } from './auth';
 import { z } from 'zod';
 import { checkoutDigest, storedExecutionSchema, objectID, testEvidenceSchema, restrictedExecution, usesProjectWriteSlot, type TestEvidence } from './execution';
 import { concurrencyPolicySchema, normalizeConcurrency, DEFAULT_PROJECT_WRITE_CONCURRENCY, type ConcurrencyPolicy } from './concurrency';
-import { decodeDispatch, encodeDispatch } from './taskQueueDispatchCompatibility';
+import { decodeDispatch, encodeDispatch, sleepLeaseSchema } from './taskQueueDispatchCompatibility';
 import { reclaimRecord } from './workspaceReclaimState';
 import { readReclaimRequest, reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
@@ -42,6 +42,7 @@ export type QueueTask = { id: string; requestID: string; grantID: string; worker
     fingerprint: string; authorization: string; text: string; resources: Resource[]; order: number;
     state: 'queued' | 'waiting-resource' | 'preparing' | 'running' | 'canceling' | 'completed' | 'failed' | 'cancelled' | 'blocked';
     reason?: string; dispatched: boolean; seq?: number; messageID?: string; turnID?: string; cursor: number;
+    sleepLease?: z.infer<typeof sleepLeaseSchema>;
     reportDigest?: string; notBefore?: number; resultCommit?: string; worktreeDirty?: boolean; ownerPID?: number; processID?: number; legacy?: boolean; createdAt: number; finishedAt?: number;
     checkoutDigest?: string; reviewReleased?: boolean; testResult?: TestEvidence; resourceAt?: number; startedAt?: number; endedAt?: number };
 type Cancellation = { requestID: string; grantID: string; sessionID: string; sendRequestID?: string; fingerprint: string; taskIDs: string[] };
@@ -52,6 +53,7 @@ const taskSchema = z.object({ id: digest, requestID: identifier, grantID: identi
     workspaceID: digest.optional(), fingerprint: digest, authorization: z.string().max(64), text: z.string().max(100000), resources: z.array(resourceSchema).max(36), order: z.number().int().nonnegative(),
     state: z.enum(['queued','waiting-resource','preparing','running','canceling','completed','failed','cancelled','blocked']), reason: z.string().max(256).optional(), dispatched: z.boolean(),
     seq: z.number().int().nonnegative().optional(), messageID: z.string().optional(), turnID: z.string().optional(), cursor: z.number().int().nonnegative(),
+    sleepLease: sleepLeaseSchema.optional(),
     reportDigest: digest.optional(), notBefore: z.number().nonnegative().optional(), resultCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(), worktreeDirty: z.boolean().optional(), ownerPID: z.number().int().positive().optional(), processID: z.number().int().positive().optional(), legacy: z.boolean().optional(), createdAt: z.number().nonnegative(), finishedAt: z.number().nonnegative().optional(),
     checkoutDigest: checkoutDigest.optional(), reviewReleased: z.boolean().optional(), testResult: testEvidenceSchema.optional(),
     resourceAt: z.number().int().positive().optional(), startedAt: z.number().int().positive().optional(), endedAt: z.number().int().positive().optional() }).strict();
@@ -143,7 +145,13 @@ function validateQueueState(state: unknown): asserts state is State {
         throw new QueueLedgerError('identity');
 }
 
-export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !['queued', 'waiting-resource'].includes(t.state);
+export const interruptedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
+    t.state === 'blocked' && t.reason === 'turn_interrupted_awaiting_user'
+    && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
+// The send still owns its session and receipt while the runner is parked.
+// Cancelling that send must not acquire resources already given to a waiter.
+export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !['queued', 'waiting-resource'].includes(t.state)
+    && !(t.sleepLease?.phase === 'parked' && (interruptedTask(t) || t.state === 'canceling'));
 const cooperativePrefix = 'checkout-cooperative:';
 const checkoutPrefix = 'checkout:';
 export const isCheckoutResource = (key: string) => key.startsWith(checkoutPrefix) || key.startsWith(cooperativePrefix);
@@ -607,6 +615,7 @@ export class TaskQueue {
             const wasTerminal = terminalTask(t);
             fn(t, s.tasks);
             if (!wasTerminal && terminalTask(t)) {
+                delete t.sleepLease;
                 const source = releaseReview(s, t);
                 if (source) wake.add(source);
                 if (t.workspaceID) wake.add(t.workspaceID);
@@ -640,7 +649,7 @@ export class TaskQueue {
             return true;
         });
     }
-    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>, attempt?: SendAttempt, original?: QueueTask) {
+    enqueue(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt' | 'sleepLease'>, attempt?: SendAttempt, original?: QueueTask) {
         const fingerprint = taskFingerprint(input), id = hash(`${input.grantID}\n${input.requestID}`);
         return this.transaction((s, cold) => {
             if (s.workspaces.some(w => w.id === id) || s.cancellations.some(c => c.grantID === input.grantID && c.requestID === input.requestID)
@@ -733,7 +742,7 @@ export class TaskQueue {
         const supplements = this.transaction(() => this.readQueuedSupplements(task.id), true);
         return composeDispatchText(task.text, supplements);
     }
-    adoptLegacy(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt'>) {
+    adoptLegacy(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt' | 'sleepLease'>) {
         return this.transaction((s, cold) => {
             const id = hash(`${input.grantID}\n${input.requestID}`), previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
             if (previous) return previous;
@@ -861,6 +870,13 @@ export class TaskQueue {
         this.wakeCloseout(wake);
     }
     claim(workerID?: string, checking: readonly LegacyCheck[] = []): QueueTask | null {
+        return this.claimNext(workerID, checking);
+    }
+    /** Reclaim only the same parked send. Never prepare, send or reorder it. */
+    reacquireSleepLease(observed: QueueTask, checking: readonly LegacyCheck[]) {
+        return !!this.claimNext(observed.workerID, checking, observed);
+    }
+    private claimNext(workerID: string | undefined, checking: readonly LegacyCheck[], wake?: QueueTask): QueueTask | null {
         return this.transaction(s => {
             const active = s.tasks.filter(occupiesSlot);
             const workspaces=new Map(s.workspaces.map(w=>[w.id,w]));
@@ -883,28 +899,52 @@ export class TaskQueue {
             const waiting = s.tasks.filter(t => !t.legacy
                 && (!workerID || t.workerID === workerID || (s.schedulers[t.workerID]?.lastSeen ?? 0) > now - schedulerPresenceMs)
                 && ['queued', 'waiting-resource'].includes(t.state) && (!t.notBefore || t.notBefore <= now)).sort((a, b) => a.order - b.order);
+            // Wake goes behind existing ready waiters, including local ones. Run
+            // exactly the same reservations, review and quota checks under flock.
+            if (wake) {
+                const current = s.tasks.find(t => t.id === wake.id);
+                if (!current || !interruptedTask(current) || current.fingerprint !== wake.fingerprint
+                    || current.turnID !== wake.turnID || current.seq !== wake.seq || current.messageID !== wake.messageID || current.cursor !== wake.cursor
+                    || current.sleepLease?.phase !== 'parked' || wake.sleepLease?.phase !== 'parked'
+                    || current.sleepLease.afterSeq !== wake.sleepLease.afterSeq || current.sleepLease.throughSeq !== wake.sleepLease.throughSeq
+                    || workspaces.get(current.workspaceID)?.stage !== 'ready' || workspaces.get(current.workspaceID)?.retirement
+                    || reclaimRequestFenced(this.directory, current.workspaceID) || workspaceIdleCloseFenced(this.directory, current.workspaceID)) return null;
+                waiting.push(current);
+            }
+            const defer = (task: QueueTask, reason: string, state: 'queued' | 'waiting-resource' = 'waiting-resource') => {
+                if (!wake) { task.state = state; task.reason = reason; }
+            };
             const reserved: Resource[]=[]; const reservedProjects=new Map<string,number>(); let reservedSlots=0;
             for (const task of waiting) {
-                const sessionBusy = s.tasks.some(t => !terminalTask(t) && t.id !== task.id && t.sessionID === task.sessionID && (occupiesSlot(t) || t.order < task.order));
-                if (sessionBusy) {task.state='waiting-resource';task.reason='session_turn';continue;}
+                const sessionBusy = s.tasks.some(t => !terminalTask(t) && t.id !== task.id && t.sessionID === task.sessionID && (t.dispatched || occupiesSlot(t) || t.order < task.order));
+                if (sessionBusy) { defer(task, 'session_turn'); continue; }
                 // The older write must let its own reviewer through, even when this
                 // waiting writer arrived first. The retained checkout still excludes it.
-                if (reviewBlockers(s, task).length) { task.state = 'waiting-resource'; task.reason = 'candidate_review'; continue; }
+                if (reviewBlockers(s, task).length) { defer(task, 'candidate_review'); continue; }
                 if (checking.some(other => pendingConflict(task, other))) {
-                    task.state = 'waiting-resource'; task.reason = 'legacy_observation';
+                    defer(task, 'legacy_observation');
                     reserved.push(...task.resources); continue;
                 }
                 const key=project(task);
                 if (s.policy.machineConcurrency !== null && active.length+reservedSlots >= s.policy.machineConcurrency) {
-                    task.state='queued';task.reason='machine-limit';continue;
+                    defer(task, 'machine-limit', 'queued'); continue;
                 }
                 if (key !== undefined && (activeProjects.get(key)??0)+(reservedProjects.get(key)??0) >= projectLimit(key)) {
-                    task.state='queued';task.reason='project-limit';continue;
+                    defer(task, 'project-limit', 'queued'); continue;
                 }
                 if (active.some(t=>conflicts(task.resources,t.resources))||conflicts(task.resources,reserved)) {
-                    task.state='waiting-resource';task.reason='resource-wait';reserved.push(...task.resources);continue;
+                    defer(task, 'resource-wait'); reserved.push(...task.resources); continue;
                 }
-                if(workerID && task.workerID!==workerID){reserved.push(...task.resources);reservedSlots++;if(key!==undefined)reservedProjects.set(key,(reservedProjects.get(key)??0)+1);continue;}
+                if (wake && task.id === wake.id) {
+                    task.sleepLease!.phase = 'resumed';
+                    return task;
+                }
+                if (wake || workerID && task.workerID !== workerID) {
+                    reserved.push(...task.resources);
+                    reservedSlots++;
+                    if (key !== undefined) reservedProjects.set(key, (reservedProjects.get(key) ?? 0) + 1);
+                    continue;
+                }
                 task.state = 'preparing'; task.reason = undefined; delete task.notBefore; task.ownerPID = process.pid;
                 if (task.workspaceID) task.resourceAt = Date.now();
                 return task;
@@ -984,7 +1024,7 @@ export class TaskQueue {
                     ...(other.grantID === t.grantID ? { sessionID: other.sessionID } : {}),
                     since: other.startedAt ?? other.resourceAt ?? other.createdAt });
             }
-            const reservedWaiters = s.tasks.filter(other => other.id !== t.id && !terminalTask(other) && !occupiesSlot(other)
+            const reservedWaiters = s.tasks.filter(other => other.id !== t.id && !other.dispatched && !terminalTask(other) && !occupiesSlot(other)
                 && other.order < t.order && conflicts(t.resources, other.resources));
             for (const other of reservedWaiters) {
                 addBlocker({ kind: 'reserved_waiter', ...blockerResource(t.resources, other.resources),
@@ -1039,7 +1079,9 @@ export class TaskQueue {
         else if (t.reason === 'WORKTREE_BINDING_CHANGED' && t.state === 'failed' && !t.dispatched) recovery = '会话工作目录绑定已变化，本次未送达。';
         else if (t.reason === 'authorization_revoked' && t.state === 'failed' && !t.dispatched) recovery = '项目连接授权已撤销或失效，本次未送达。';
         else if (t.state === 'canceling') recovery = cancelRecovery(t.reason);
-        else if (t.reason === 'turn_interrupted_awaiting_user') recovery = '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
+        else if (t.reason === 'turn_interrupted_awaiting_user') recovery = t.sleepLease?.phase === 'parked'
+            ? '原工作项与会话已保留。执行进程已休眠，执行资源已释放，唤醒前会重新申请资源。'
+            : '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
         else if (t.reason === 'usage_limit_exceeded') recovery = '模型额度耗尽导致当前轮次失败，原会话与上下文已保留；补充额度后可继续或直接手动续跑。';
         else if (t.reason === 'manual_turn_completed_review_required') recovery = '入队后会话已完成人工继续轮次，为防重复执行或部署已暂停自动派发；请核对人工轮结果后取消排队或重新安排。';
         else if (t.reason === 'manual_turn_interrupted_review_required') recovery = '入队后会话中的人工继续轮次失败或中断，为防现场冲突已暂停自动派发；请核对后取消排队或重新安排。';

@@ -19,6 +19,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     sessions: () => TrackedSession[]; control: DaemonTransportBindings['control'];
     resumeSession?: DaemonTransportBindings['resumeSession'];
     localSessionStopped?: (sessionID: string) => boolean;
+    taskSleepState?: DaemonTransportBindings['taskSleepState'];
     dispatchModels?: (requireFresh?: boolean) => Promise<DotDispatchModelsPolicy | undefined>;
     reconcileStoppedSessions?: () => Promise<void>;
     startupSignal?: AbortSignal;
@@ -36,6 +37,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
         dispatchModels: bindings.dispatchModels,
         resumeSession: bindings.resumeSession,
         localSessionStopped: bindings.localSessionStopped,
+        taskSleepState: bindings.taskSleepState,
         machine: () => ({ ...machine, seq: 0, createdAt: 0, updatedAt: 0, active: true, activeAt: Date.now(), daemonState: null, dataEncryptionKey: null,
             encryption: { key: machine.encryptionKey, variant: machine.encryptionVariant } }),
         sessions: () => bindings.sessions().flatMap(s => s.happySessionId && s.encryption?.encryptionVariant === 'dataKey' ? [{

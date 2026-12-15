@@ -5,6 +5,8 @@ import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { hasPendingManualWakeInput, readManualCompletedTurn } from '../sessionRead';
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
+import { occupiesSlot } from './taskQueue';
+import { TaskScheduler } from './taskScheduler';
 import { ScopedWorker } from './worker';
 import { readLinuxProcess } from './sessionProcessProofs';
 import { saveReclaimRequest } from './workspaceReclaimRequests';
@@ -428,7 +430,7 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         const created = await f.call('tasks.create', {
             requestID: `create-dormant-${agent}`, machineID: 'machine', projectID: 'project',
             title: `Dormant interrupted ${agent}`,
-            execution: { mode: 'legacy' },
+            execution: { mode: 'legacy', resources: ['service:shared'] },
             options: { agent, permissionMode, ...(agent === 'agy' ? { model: 'Gemini 4 Neon (High)' } : {}) },
         });
         expect(created.ok, JSON.stringify(created)).toBe(true);
@@ -523,6 +525,36 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
 
         // 7. While sleeping: no new input, cross-account userID, or revoked grant MUST reject authorizeTaskManualWake.
         const parked = { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' };
+        const original = () => f.worker.queue.taskById(interruptedTask.id)!;
+        expect(occupiesSlot(original())).toBe(true); // Relay sleeping + stopped alone is insufficient.
+        const checkpoint = { ...parked, ownerPid: identity.pid, afterSeq: manualSeq, throughSeq: tailSeq };
+        if (agent === 'codex') {
+            for (const mismatch of [{ grantID: 'other' }, { workspaceID: 'other' }, { userID: 'other' },
+                { ownerPid: identity.pid + 1 }, { afterSeq: manualSeq - 1 }, { throughSeq: tailSeq - 1 }]) {
+                f.transport.taskSleepState = () => ({ ...checkpoint, ...mismatch });
+                await f.worker.tick();
+                expect(occupiesSlot(original())).toBe(true);
+            }
+            f.setSessionState(sessionID, { requests: { approval: {} } });
+            f.transport.taskSleepState = () => checkpoint;
+            await f.worker.tick();
+            expect(occupiesSlot(original())).toBe(true);
+            f.setSessionState(sessionID, { requests: {} });
+            // A failed read can still get "stopped" from the local process owner.
+            // That does not settle a send whose runner was handed off for sleep.
+            const read = f.transport.messages;
+            f.transport.taskSleepState = () => 'pending';
+            f.transport.messages = async () => { throw Error('fixture unavailable'); };
+            try { await f.worker.tick(); } finally { f.transport.messages = read; }
+            expect(original().state).toBe('blocked');
+            expect(occupiesSlot(original())).toBe(true);
+            await f.worker.tick();
+        }
+        f.transport.taskSleepState = () => checkpoint;
+        await f.worker.tick();
+        expect(occupiesSlot(original())).toBe(false);
+        expect(original()).toMatchObject({ state: 'blocked', reason: 'turn_interrupted_awaiting_user',
+            turnID: oldTurnID, seq: interruptedTask.seq, messageID: interruptedTask.messageID, resources: interruptedTask.resources });
         expect(await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq)).toBeNull();
         expect(await f.worker.authorizeTaskManualWake(sessionID, parked, interruptedTask.seq!)).toBeNull();
 
@@ -540,10 +572,29 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
             meta: { sentFrom: 'web', dotSendRequestId: origReqID, dotTaskId: 'dot-card-1' },
         });
         expect(await f.worker.authorizeTaskManualWake(sessionID, { ...parked, userID: 'other-user' }, tailSeq)).toBeNull();
-        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq);
+        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, manualSeq);
         expect(authorized).not.toBeNull();
-        expect(authorized!.task.afterSeq).toBe(tailSeq);
+        expect(authorized!.task.afterSeq).toBe(manualSeq);
+        expect(occupiesSlot(original())).toBe(false);
+        if (agent === 'codex') {
+            // A different grant wins between authorization and the real launch boundary.
+            f.worker.queue.enqueue({ grantID: 'other', workerID: 'peer', requestID: 'other-send', sessionID: 'other',
+                authorization: 'fixture', text: 'fixture', resources: [{ key: 'declared:service:shared', mode: 'exclusive' }] });
+            const other = new TaskScheduler(f.worker.queue, {
+                authorize: async () => {}, stop: async () => {}, send: async () => ({ seq: 1, id: 'other' }),
+                observe: async t => ({ process: 'running', cursor: 3, outcome: t.dispatched ? 'completed' : undefined }),
+            }, 'peer');
+            await other.tick();
+            await expect(authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task)))
+                .rejects.toThrow('TASK_RESOURCES_UNAVAILABLE');
+            await f.worker.tick();
+            expect(f.state(sessionID)).toBe('stopped');
+            expect(f.worker.queue.hotTasks().filter(occupiesSlot).map(t => t.requestID)).toEqual(['other-send']);
+            await other.tick();
+        }
         await authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task));
+        expect(occupiesSlot(original())).toBe(true);
+        await expect(authorized!.task.beforeLaunch()).rejects.toThrow('TASK_RESOURCES_UNAVAILABLE');
         writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
         await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
 
@@ -558,7 +609,7 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         try { process.kill(-wokenPid, 'SIGKILL'); } catch { /* ignore */ }
     }, 25000);
 
-    it('rejects sleep when a queued successor or non-interrupted blocked task exists, and keeps dormant Dot card untouched across plain manual wake', async () => {
+    it.each([false, true])('guards sleep and reacquires before plain manual wake (cancel before launch: %s)', async cancel => {
         const f = createClosedLoopFixture();
         const created = await f.call('tasks.create', {
             requestID: 'create-guard-agy', machineID: 'machine', projectID: 'project',
@@ -618,11 +669,25 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         try { process.kill(-identity.pid, 'SIGKILL'); } catch { /* already exited */ }
         await until(() => f.state(sessionID) === 'stopped');
 
-        const wakeSeq = f.appendManualMessage(sessionID, 'plain-wake.txt', { localId: MANUAL_UUID_2 });
         const parked = { workspaceID: ws.id, grantID: 'grant-a', userID: 'owner' };
-        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, tailSeq);
+        f.transport.taskSleepState = () => ({ ...parked, ownerPid: identity.pid, afterSeq: manualSeq, throughSeq: tailSeq });
+        await f.worker.tick();
+        const original = () => f.worker.queue.taskById(origTask.id)!;
+        expect(occupiesSlot(original())).toBe(false);
+        const wakeSeq = f.appendManualMessage(sessionID, 'plain-wake.txt', { localId: MANUAL_UUID_2 });
+        const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, manualSeq);
         expect(authorized).not.toBeNull();
+        if (cancel) {
+            await f.worker.scheduler.cancel('grant-a', sessionID, 'cancel-parked', origTask.requestID);
+            await f.worker.tick();
+            expect(original().state).toBe('cancelled');
+            await expect(authorized!.task.beforeLaunch(true)).rejects.toMatchObject({ code: 'WORKTREE_BINDING_CHANGED' });
+            expect(await f.worker.authorizeTaskManualWake(sessionID, parked, manualSeq)).toBeNull();
+            expect(f.state(sessionID)).toBe('stopped');
+            return;
+        }
         await authorized!.run(() => f.transport.resumeSession!(f.sessions().find(s => s.id === sessionID)!, authorized!.task));
+        expect(occupiesSlot(original())).toBe(true);
         writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
         await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
         await f.worker.tick();

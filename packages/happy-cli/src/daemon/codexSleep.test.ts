@@ -14,7 +14,28 @@ vi.mock('happy-agent/automation', async (importOriginal) => ({
   readLinuxProcess: mocks.readLinuxProcess,
 }));
 
-import { readPreviousCodexTaskProcess } from './codexSleep';
+import { readPreviousCodexTaskProcess, readyTaskSleep } from './codexSleep';
+
+it('attests only a ready idle handoff from the same owner, thread and Relay with no wake attempt', () => {
+  const metadata = { machineId: 'machine', host: 'fixture', hostPid: 12345, path: '/project', flavor: 'codex',
+    homeDir: '/fixture', happyHomeDir: '/fixture/home', happyLibDir: '/fixture/lib', happyToolsDir: '/fixture/tools',
+    codexThreadId: 'thread', startedBy: 'daemon', startedFromDaemon: true, lifecycleState: 'sleeping' } as const;
+  const task = { workspaceID: 'a'.repeat(64), grantID: 'grant', userID: 'owner' };
+  const codexSleep = { trigger: 'idle', task, ownerPid: 12345, ownerSavedAt: 100, archiveVersion: 0,
+    afterSeq: 7, threadId: 'thread', relayUrl: 'fixture', phase: 'ready' } as const;
+  const session = { metadata, seq: 10, codexSleep };
+  expect(readyTaskSleep(session, metadata, 'machine', 'fixture')).toEqual({ ...task, ownerPid: 12345, afterSeq: 7, throughSeq: 10 });
+  for (const change of [{ phase: 'sleeping' }, { phase: 'dispatching' }, { phase: 'confirmed' },
+    { trigger: undefined }, { task: undefined }, { dispatchPid: 54321 }, { dispatchStartedAt: 110 },
+    { dispatchGeneration: 'unconfirmed' }, { afterSeq: 10 }] as const) {
+    expect(readyTaskSleep({ ...session, codexSleep: { ...codexSleep, ...change } }, metadata, 'machine', 'fixture')).toBeUndefined();
+  }
+  for (const change of [{ codexThreadId: 'changed' }, { hostPid: 1 }, { path: '/other' }, { lifecycleState: 'running' }] as const) {
+    expect(readyTaskSleep(session, { ...metadata, ...change }, 'machine', 'fixture')).toBeUndefined();
+    expect(readyTaskSleep({ ...session, metadata: { ...metadata, ...change } }, metadata, 'machine', 'fixture')).toBeUndefined();
+  }
+  expect(readyTaskSleep(session, metadata, 'machine', 'other')).toBeUndefined();
+});
 
 describe.skipIf(process.platform !== 'linux')('readPreviousCodexTaskProcess', () => {
   const workspaceID = 'a'.repeat(64);
