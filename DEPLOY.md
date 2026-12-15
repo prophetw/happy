@@ -7,6 +7,12 @@
 - 本机 `happy-dev-8989.service` 从 `~/.local/share/happy-dev-8989/releases/<完整提交>/` 启动。以同一已发布提交导出应用、wire、必要的 CLI 类型与锁文件，不含 Git 检出。按锁离线准备隔离依赖，检查全部链接留在固定目录内，校验 `fixed-entry.sha256` 和原回退清单。单独端口验证首页与实际加载的提交。
 - 切换时按已有顺序持有 Web、Owner/8989 和 TestLoop 发布锁。旧配置、进程或在用连接有变化则停。只新增该次用户单元覆盖文件。重载后核对有效路径再重启该用户单元。检查 PID、工作目录、监听、`/status`、浏览器加载和版本号。回退时持相同锁核实原配置及 `rollback.sha256`，确认没有后续发布，撤下本次覆盖文件，重载并重启该单元，重复入口验证。保留旧目录直至解除回退职责。
 
+### Worker 冷备轮换复核
+
+在已核验的维护入口执行 `python3 -I -B worker-release.py --recovery-plan --keep 2`，需要原系统维护权限。该命令只读，复用发布锁。按队列核对当前 Worker、全局 CLI、旧版与候选运行依赖、切换后任务和工作区绑定、冷备清单及文件哈希。按创建时的清单时间保留至少 2 个不同内容和回退读取器版本，`--keep` 范围 2 至 99。所有独有内容保留，只有多余且相同的副本才列入 `review`。
+
+仅对新版 `attempts/attempt-N` 生效。业务验收和独立恢复演练通过后，由原维护人在该尝试目录保存私有 `recovery-acceptance.json`，包含 `acceptance` 和 `restore`（均为 `passed`），以及对应 `plan.json`、`status.json`、`after-stop-<原PID>/manifest.json` 原始字节的 `planSHA256`、`statusSHA256`、`manifestSHA256`。另存原演练证据。历史目录、失败采样、未确认资料和当前回退链保护不变，未纳入尝试清单的路径默认保留。实际处置前仍须复核独立副本、其他服务及进程占用、挂载、恢复期限和授权，不允许据此清单自动删除。
+
 ## 本机 Codex 空闲自动休眠（2026-11-29）
 
 本机系统 Worker 与全局 `happy` 已切换到 `ff7319d25`，固定发布包为 `~/.local/share/happy-automation/releases/codex-idle-sleep-ff7319d25/`。实际 Worker PID `3578912` 与 daemon 的状态文件和锁一致，已连接 Relay。Worker 环境使用默认的 30 分钟超时，新版普通后台会话从轮次完成且输出收到回执后开始计时。运行中的旧进程继续使用其启动版本。[适用范围、配置与手动休眠](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)

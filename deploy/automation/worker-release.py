@@ -514,6 +514,73 @@ def _unit_name_for_attempt(unit_base, attempt_num, rollback=False):
     return base + ('-rollback' if rollback else '')
 
 
+def review_recovery_points(root, keep, active):
+    """Read only the original maintenance tree. Never retire a release or queue here."""
+    require(2 <= keep <= 99, 'INVALID_RECOVERY_KEEP')
+    require(root.resolve(strict=True) == root and root.stat().st_uid == os.geteuid()
+            and not root.stat().st_mode & 0o077, 'MAINTENANCE_HOST_MISMATCH')
+    protected, verified = [], []
+
+    def regular(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve(strict=True) == path,
+                'RECOVERY_FILE_CHANGED')
+        return path
+
+    for attempt in root.glob('*/attempts/attempt-*'):
+        key = str(attempt.relative_to(root))
+        try:
+            plan_file = regular(attempt / 'plan.json')
+            plan = read_json(plan_file)
+            require(plan.get('storageVersion') == 1 and plan['directory'] == str(attempt), 'LEGACY_ATTEMPT')
+            before = regular(attempt / 'status.json')
+            require(read_json(before)['phase'] == 'worker-verified', 'NOT_VERIFIED')
+            point = attempt / ('after-stop-' + str(int(plan['oldPID'])))
+            receipt = read_json(regular(attempt / 'recovery-acceptance.json'))
+            manifest = regular(point / 'manifest.json')
+            require(receipt == dict(acceptance='passed', restore='passed', planSHA256=m.sha(plan_file),
+                                    statusSHA256=m.sha(before), manifestSHA256=m.sha(manifest)), 'UNCONFIRMED_RESTORE')
+            for name in ('release', 'rollbackRelease', 'oldGlobalRelease'):
+                version = m.verify_release_directory(plan[name])
+                require(version.resolve(strict=True) == version and version not in active
+                        and (version / (CLI if name == 'oldGlobalRelease' else WORKER)).is_file(),
+                        'ACTIVE_OR_UNKNOWN_VERSION')
+                source = plan['sourceSHA'] if name == 'release' else read_json(regular(version / 'manifest.json'))['sourceSHA']
+                require(re.fullmatch('[0-9a-f]{40}', source), 'UNKNOWN_VERSION')
+                _verify_release_manifest(version, source)
+            require(m.sha(regular(Path(plan['rollbackRelease']) / REST)) == plan['oldRestSHA256'], 'ROLLBACK_CHANGED')
+            queue = Path(plan['queueDirectory'])
+            require(re.fullmatch('[a-f0-9]{64}', queue.name), 'UNKNOWN_QUEUE')
+            data = point / 'machines' / queue.name
+            require(data.is_dir() and data.resolve() == data, 'UNKNOWN_SNAPSHOT')
+            original = read_json(regular(point / 'queue-validation.json'))
+            post = read_json(regular(attempt / 'queue-after.json'))
+            require(original['readersAgree'] and post['readersAgree']
+                    and len(original['taskBindings']) == post['retainedTasks']
+                    and len(original['workspaceBindings']) == post['retainedWorkspaces'], 'QUEUE_NOT_VERIFIED')
+            hashes = {}
+            for file in data.rglob('*'):
+                if not stat.S_ISDIR(file.lstat().st_mode):
+                    hashes[str(file.relative_to(data))] = m.sha(regular(file))
+            require(hashes and hashes == read_json(manifest) and m.sha(before) == receipt['statusSHA256'],
+                    'SNAPSHOT_CHANGED')
+            content = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+            verified.append((manifest.stat().st_mtime_ns, key, str(queue), content, plan['oldRestSHA256']))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+            protected.append(key)
+
+    groups, review = {}, []
+    for _, key, scope, content, version in sorted(verified, reverse=True):
+        copies, versions = groups.setdefault(scope, (set(), set()))
+        if len(copies) >= keep and len(versions) >= keep and content in copies:
+            review.append(key)
+        else:
+            protected.append(key)
+        copies.add(content)
+        versions.add(version)
+    return dict(keep=keep, protected=protected, review=review, deletedBytes=0)
+
+
 def _build_summary(root, pins, manifest):
     unit_base = pins['unitBase']
     attempts = []
@@ -1008,6 +1075,7 @@ class ReleaseController:
         queue_dir = Path(self.env['queueBaseDir']) / hashlib.sha256(reg['machineID'].encode()).hexdigest()
         check_queue_capacity(queue_dir, attempt_dir, 2)
         plan = {
+            'storageVersion': 1,
             'directory': str(attempt_dir),
             'release': str(new_dir),
             'rollbackRelease': str(old_dir),
@@ -1264,6 +1332,8 @@ def main(argv=None):
     group.add_argument('--rollback-launch', action='store_true', help='Submit independent systemd rollback unit')
     group.add_argument('--rollback', action='store_true', help='Internal unit entrypoint: execute rollback')
     group.add_argument('--status', action='store_true', help='Read sanitized status summary across attempts')
+    group.add_argument('--recovery-plan', action='store_true', help='Preview only verified duplicate cold queue snapshots')
+    parser.add_argument('--keep', type=int, default=2, help='Independent recovery points per queue (2..99)')
 
     parser.add_argument('--manifest', help='Release manifest JSON path (for --install)')
     parser.add_argument('--stage', help='Stage ID within manifest')
@@ -1276,6 +1346,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     env = default_runtime_env()
+    if args.recovery_plan:
+        require(os.geteuid() == 0, 'ROOT_REQUIRED')
+        maintenance = Path(env['locks'][0]['path']).parent
+        with ExitStack() as stack:
+            ReleaseController(maintenance, env=env)._acquire_locks(stack, {})
+            def live():
+                pid = int(m.LOCK.read_text())
+                proc = m.process(pid)
+                require(proc and m.unit()['MainPID'] == str(pid), 'WORKER_CHANGED')
+                entries = [Path(os.fsdecode(arg)) for arg in proc['args'] if arg.endswith(('/' + WORKER).encode())]
+                require(len(entries) == 1, 'WORKER_CHANGED')
+                cli = Path(env['globalCli']).resolve(strict=True)
+                return pid, proc['startTicks'], {entries[0].resolve(strict=True).parents[3], cli.parents[3]}
+            identity = live()
+            result = review_recovery_points(maintenance, args.keep, identity[2])
+            require(live() == identity, 'WORKER_CHANGED')
+        print(json.dumps(result, indent=2))
+        return 0
     if args.verify_manifest:
         manifest_path = _verify_regular_file(args.verify_manifest, 'MANIFEST_UNREADABLE')
         manifest = read_json(manifest_path)

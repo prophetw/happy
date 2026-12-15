@@ -205,6 +205,58 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_recovery_preview_only_considers_exercised_extra_copies(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(sw, 'ALLOWED_RELEASE_ROOT', Path(temp)), \
+                patch.object(wr, '_verify_release_manifest') as verify:
+            root = Path(temp).resolve()
+            queue = 'c' * 64
+
+            def put(file, data):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(json.dumps(data))
+                return file
+
+            def point(index, content):
+                directory = root / ('stage-' + str(index)) / 'attempts/attempt-1'
+                release = root / ('new-' + str(index))
+                old = root / ('old-' + str(index))
+                for file in (release / wr.WORKER, old / wr.WORKER, old / wr.CLI, old / wr.REST):
+                    put(file, index)
+                put(old / 'manifest.json', dict(sourceSHA='a' * 40))
+                plan = put(directory / 'plan.json', dict(directory=str(directory), storageVersion=1, oldPID=20,
+                           sourceSHA='b' * 40,
+                           queueDirectory=str(root / queue), release=str(release), rollbackRelease=str(old),
+                           oldGlobalRelease=str(old), oldRestSHA256=sha_file(old / wr.REST)))
+                status = put(directory / 'status.json', dict(phase='worker-verified'))
+                put(directory / 'queue-after.json', dict(readersAgree=True, retainedTasks=1, retainedWorkspaces=1))
+                snapshot = directory / 'after-stop-20'
+                put(snapshot / 'queue-validation.json', dict(readersAgree=True, taskBindings=[1], workspaceBindings=[1]))
+                data = put(snapshot / 'machines' / queue / 'data', content)
+                manifest = put(snapshot / 'manifest.json', dict(data=sha_file(data)))
+                os.utime(manifest, (index, index))
+                put(directory / 'recovery-acceptance.json', dict(acceptance='passed', restore='passed',
+                    planSHA256=sha_file(plan), statusSHA256=sha_file(status), manifestSHA256=sha_file(manifest)))
+                return data
+
+            oldest = point(1, 'same')
+            point(2, 'unique')
+            point(3, 'same')
+            put(root / 'legacy/attempts/attempt-1/plan.json', {})
+            plan = wr.review_recovery_points(root, 2, set())
+            self.assertEqual(plan['review'], ['stage-1/attempts/attempt-1'])
+            self.assertIn('legacy/attempts/attempt-1', plan['protected'])
+            self.assertEqual(plan['deletedBytes'], 0)
+            self.assertFalse(wr.review_recovery_points(root, 3, set())['review'])
+            self.assertFalse(wr.review_recovery_points(root, 2, {root / 'new-1'})['review'])
+            verify.side_effect = RuntimeError('CANDIDATE_CHANGED')
+            self.assertFalse(wr.review_recovery_points(root, 2, set())['review'])
+            verify.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, 'INVALID_RECOVERY_KEEP'):
+                wr.review_recovery_points(root, 1, set())
+            oldest.write_text('changed')
+            self.assertFalse(wr.review_recovery_points(root, 2, set())['review'])
+            self.assertTrue(oldest.exists())
+
     def test_low_space_blocks_forward_before_stop_but_keeps_rollback_budget(self):
         with tempfile.TemporaryDirectory() as td:
             ledger = Path(td).resolve()
