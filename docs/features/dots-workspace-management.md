@@ -136,6 +136,21 @@ daemon 只接收既有 Owner 路径与协议，使用它当前 Relay 账号的�
 
 设置 `HAPPY_WORKSPACE_RESTART_FIXTURE=1` 测试恢复列表。专用浏览器入口、Owner 服务进程和 SQLite 之外的队列文件都在隔离目录中，远端为本地 bare Git。脚本强制重启 Owner，验证未提交、已推、已合入待收尾、目录和归属缺失，再执行一次实际自测、推送、合入、归档释放和回执丢失后的读取。
 
+### 临时区与恢复归档
+
+在 Happy 仓执行，使用机器目录名和完整工作区编号。命令使用已构建的本仓 TaskQueue 和现有锁。它不申请回收，也不会写入队列或修改资料。
+
+```sh
+node scripts/dot-storage-review.mjs "$machine_hash" "$workspace_id"
+node scripts/dot-storage-review.mjs archives
+```
+
+任务临时区来自 Worker 下发的 `temporary/<工作区编号>`。同一会话可连续使用它。先核实工作区绑定、终态、报告、休眠租约、交接、共享目录和永久回收登记。满足前置条件才核对 Git 检出、忽略文件、未跟踪文件和 main 以外的提交。锁忙、状态变化或缺少证据一律保留。只有原 Owner 在已有授权和策略范围内完成最终远端、占用和恢复引用检查后，才能按原流程永久回收。五分钟补扫沿用原授权。
+
+旧操作移到 `requested-reclamation/<操作编号>/`，同分区移动的释放量为零。逐项核查 `RECOVERY.txt`、`checkout` 和 `temporary`。分配块在同一归档内按硬链接去重，跨行不能直接求和当作可收回量。空目录、仅元数据、缺少恢复说明等单独提示。旧授权、保留引用、恢复期限和未合并成果都不变，期限届满也不自动授予永久删除权限。
+
+在产生端分离缓存和恢复数据。保留 daemon 原来的 Node 和 tsx 缓存限制。在带 `HAPPY_TASK_ID` 的任务及 `CI=1 EXPO_NO_DOTENV=1` 的隔离构建里关闭 Metro 变换及文件映射磁盘缓存。TestLoop 测试在本轮成功退出并保存验收证据后自行收尾，失败、中断和未识别输出留待复核。
+
 ### 通过 Agent 盘点和安全回收，不打开 UI
 
 Workspace Owner 的回环地址提供独立的 Streamable HTTP MCP：

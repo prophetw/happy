@@ -59,6 +59,38 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+QUEUE_EXCLUDES = ('worktrees', 'temporary', 'workspace-locks', '.payload-key')
+
+
+def check_queue_capacity(ledger, destination, copies):
+    # Budget independent copies, including small files, before stopping a writer.
+    # Do not follow queue links or walk checkouts. This is not a consistency proof.
+    fs = os.statvfs(destination)
+    block = fs.f_frsize
+    required = 16 * 1024**2  # manifests, status and handoff evidence
+    entries = 0
+
+    def failed(error):
+        raise error
+
+    require(ledger.resolve(strict=True) == ledger and ledger.is_dir(), 'QUEUE_PATH_CHANGED')
+    for _, dirs, files, fd in os.fwalk(ledger, onerror=failed, follow_symlinks=False):
+        dirs[:] = [name for name in dirs if name not in QUEUE_EXCLUDES]
+        required += block
+        entries += 1
+        for name in files:
+            if name in QUEUE_EXCLUDES:
+                continue
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode), 'UNSAFE_SNAPSHOT_FILE')
+            required += ((info.st_size + block - 1) // block) * block
+            entries += 1
+    # Recovery must be able to consume the reserve if a forward check failed.
+    reserve = 4096 * 1024**2 if copies > 1 else 0
+    require(fs.f_bavail * block >= required * copies + reserve
+            and (not fs.f_files or fs.f_favail >= entries * copies + 128), 'INSUFFICIENT_COLD_BACKUP_SPACE')
+
+
 def read_json(path):
     return json.loads(Path(path).read_text())
 
@@ -684,9 +716,10 @@ class ReleaseTransaction(m.Switch):
         dest.mkdir(mode=0o700)
         (dest / 'machines').mkdir(mode=0o700)
         target = dest / 'machines' / ledger.name
-        exclude = shutil.ignore_patterns('worktrees', 'temporary', 'workspace-locks', '.payload-key')
+        exclude = shutil.ignore_patterns(*QUEUE_EXCLUDES)
         with (ledger / '.queue-lock').open('rb') as lock_fd:
             fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            check_queue_capacity(ledger, self.root, 1 if self.installed else 2)
             original = m.snapshot_inventory(ledger, ledger)
             shutil.copytree(ledger, target, symlinks=True, ignore=exclude)
             if m.snapshot_inventory(ledger, ledger) != original:
@@ -973,6 +1006,7 @@ class ReleaseController:
         fragment = m.command(['systemctl', 'show', m.UNIT, '-p', 'FragmentPath', '--value'])
         new_manifest = _read_target_manifest(new_dir, stage['target']['manifestSHA256'])
         queue_dir = Path(self.env['queueBaseDir']) / hashlib.sha256(reg['machineID'].encode()).hexdigest()
+        check_queue_capacity(queue_dir, attempt_dir, 2)
         plan = {
             'directory': str(attempt_dir),
             'release': str(new_dir),
@@ -1186,6 +1220,7 @@ class ReleaseController:
             unit_props = m.unit()
             proc = m.process(state['pid'])
             require(proc and plan['newEntry'].encode() in proc['args'] and unit_props['MainPID'] == str(proc['pid']), 'ROLLBACK_WORKER_CHANGED')
+            check_queue_capacity(Path(plan['queueDirectory']), attempt_dir, 1)
             # Rollback may be hours later. Start from the candidate's current jobs.
             handoff = self._queue_call('handoff', plan['queueDirectory'], plan, str(proc['pid']))
             plan['activeTargets'] = handoff.get('active', [])

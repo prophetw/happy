@@ -6,6 +6,17 @@ const config = getDefaultConfig(__dirname, {
   isCSSEnabled: true,
 });
 
+// Dot builds and tests get a new TMPDIR per run. Metro's disk cache would
+// otherwise be archived with the task and never be warm on the next export.
+if (process.env.HAPPY_TASK_ID || (process.env.CI && process.env.EXPO_NO_DOTENV === '1')) {
+  config.cacheStores = [];
+  config.unstable_fileMapCacheManagerFactory = () => ({
+    async read() { return null; },
+    async write() {},
+    async end() {},
+  });
+}
+
 // Add support for .wasm files (required by Skia for all platforms)
 // Source: https://shopify.github.io/react-native-skia/docs/getting-started/installation/
 config.resolver.assetExts.push('wasm');

@@ -205,6 +205,24 @@ def write_sessions(profile: Path):
 
 
 class WorkerReleaseHardeningTest(unittest.TestCase):
+    def test_low_space_blocks_forward_before_stop_but_keeps_rollback_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td).resolve()
+            (ledger / 'temporary').mkdir()
+            (ledger / 'temporary' / 'ignored').symlink_to('/missing')
+            (ledger / 'queue.json').write_text('{}')
+            fs = SimpleNamespace(f_frsize=4096, f_bavail=8192, f_files=9999, f_favail=9999)
+            with patch.object(wr.os, 'statvfs', return_value=fs):
+                with self.assertRaisesRegex(RuntimeError, 'INSUFFICIENT_COLD_BACKUP_SPACE'):
+                    wr.check_queue_capacity(ledger, ledger, 2)
+                wr.check_queue_capacity(ledger, ledger, 1)
+                fs.f_favail = 2
+                with self.assertRaisesRegex(RuntimeError, 'INSUFFICIENT_COLD_BACKUP_SPACE'):
+                    wr.check_queue_capacity(ledger, ledger, 1)
+                (ledger / 'external').symlink_to('/missing')
+                with self.assertRaisesRegex(RuntimeError, 'UNSAFE_SNAPSHOT_FILE'):
+                    wr.check_queue_capacity(ledger, ledger, 1)
+
     def test_retention_proof_over_a_nonblocking_pipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             reader = Path(tmp) / 'reader.mjs'
@@ -930,10 +948,12 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
             d2 = dd / d2_name
             d2.write_text('[Service]\nExecStart=\nExecStart=/bin/true\n')
 
-            r1 = subprocess.run(['systemd-analyze', 'verify', str(unit)], capture_output=True, text=True)
+            # Exclude real /etc and /run drop-ins from this isolated unit.
+            verify_env = dict(os.environ, SYSTEMD_UNIT_PATH=f'{p}:/lib/systemd/system')
+            r1 = subprocess.run(['systemd-analyze', 'verify', str(unit)], env=verify_env, capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             d2.unlink()
-            r2 = subprocess.run(['systemd-analyze', 'verify', str(unit)], capture_output=True, text=True)
+            r2 = subprocess.run(['systemd-analyze', 'verify', str(unit)], env=verify_env, capture_output=True, text=True)
             self.assertIn('/nonexistent/stage-a', r2.stderr)
 
     def test_retry_refuses_unconfirmed_or_in_progress_and_incompatible_target(self):

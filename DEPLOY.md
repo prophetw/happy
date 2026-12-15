@@ -1,5 +1,12 @@
 # 个人 Fork 部署入口（prophetw/happy）
 
+## 发布容量、恢复与 8989 固定入口（2026-12-15）
+
+- 单机包构建在 TMPDIR 预留 `DOT_STORAGE_RESERVE_MIB`（默认 4096），另计 Web 1024 MiB 或其他构建 4096 MiB。还应在构建前单独检查 Docker 数据分区和回退余量。pnpm 按冻结锁文件复用校验过的存储，依次准备运行镜像和 Relay 的专用副本。仅允许使用 npmmirror。构建退出时移除自身暂存，强杀会留下 `happy-dot-build-<uid>-<1 至 4>`，占满后停止接收。逐个核对目录身份、挂载、活动引用和失败日志，禁止通配清理。
+- 系统 Worker 发布在停写前和冷备锁内核查分配块、可用 inode 与队列边界。正向预算两份独立快照和额外 4 GiB，回退需能写入一份。容量不足停止切换。原始队列哈希、双读取器核对和停写流程保留。当前与必要回退、独有、未验收、未演练和不确定的备份保持原保护。历史回执与时间不能单独授权删除。工作区检查见 [临时区与恢复归档](docs/features/dots-workspace-management.md#临时区与恢复归档)。
+- 本机 `happy-dev-8989.service` 从 `~/.local/share/happy-dev-8989/releases/<完整提交>/` 启动。以同一已发布提交导出应用、wire、必要的 CLI 类型与锁文件，不含 Git 检出。按锁离线准备隔离依赖，检查全部链接留在固定目录内，校验 `fixed-entry.sha256` 和原回退清单。单独端口验证首页与实际加载的提交。
+- 切换时按已有顺序持有 Web、Owner/8989 和 TestLoop 发布锁。旧配置、进程或在用连接有变化则停。只新增该次用户单元覆盖文件。重载后核对有效路径再重启该用户单元。检查 PID、工作目录、监听、`/status`、浏览器加载和版本号。回退时持相同锁核实原配置及 `rollback.sha256`，确认没有后续发布，撤下本次覆盖文件，重载并重启该单元，重复入口验证。保留旧目录直至解除回退职责。
+
 ## 本机 Codex 空闲自动休眠（2026-11-29）
 
 本机系统 Worker 与全局 `happy` 已切换到 `ff7319d25`，固定发布包为 `~/.local/share/happy-automation/releases/codex-idle-sleep-ff7319d25/`。实际 Worker PID `3578912` 与 daemon 的状态文件和锁一致，已连接 Relay。Worker 环境使用默认的 30 分钟超时，新版普通后台会话从轮次完成且输出收到回执后开始计时。运行中的旧进程继续使用其启动版本。[适用范围、配置与手动休眠](docs/features/codex-interactive-input.md#sleep-and-continue-a-background-chat)
