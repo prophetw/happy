@@ -20,7 +20,7 @@ setInterval(()=>{if(current)return;const m=events().find(m=>m.seq>Number(skipThr
  if(result==null){fs.writeFileSync(path.join(cwd,file),'child '+process.pid);cp.execFileSync('git',['add','--',file],{cwd});cp.execFileSync('git',['commit','-m','fixture '+file],{cwd,stdio:'ignore'});result='wrote '+file;}
  if(result&&typeof result==='object'){for(const ev of result.events??[])append({role:'session',content:{role:'agent',turn,ev}});result=result.text;}
  append({role:'session',content:{role:'agent',turn,ev:{t:'text',text:result}}});
- append({role:'session',content:{role:'agent',turn,ev:{t:'turn-end',status:'completed'}}});}catch(e){append({role:'session',content:{role:'agent',turn,ev:{t:'turn-end',status:'failed'}}});
+ append({role:'session',content:{role:'agent',turn,time:Date.now(),ev:{t:'turn-end',status:'completed'}}});}catch(e){append({role:'session',content:{role:'agent',turn,ev:{t:'turn-end',status:'failed'}}});
  if(turnModule){fs.writeFileSync(path.join(dir,'fixture-error'),e.message);process.exit(1);}}
  current=null;},10);
 },10);setTimeout(()=>process.exit(0),60000);

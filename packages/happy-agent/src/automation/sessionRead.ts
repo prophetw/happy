@@ -59,23 +59,30 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
 
-/** Prove a client input and its completed turn at the durable end of the session. */
-export async function readManualCompletedTurn(afterSeq: number, read: (cursor: number, limit: number) => Promise<MessagePage>) {
+/** A continuation keeps the original send receipt. Only its verified final turn
+ * can establish an automated input at a different sequence. */
+export async function readManualCompletedTurn(afterSeq: number, read: (cursor: number, limit: number) => Promise<MessagePage>,
+    continuedTurn?: string) {
     let cursor = afterSeq - 1;
     let turnID: string | undefined;
     let completed = false;
     let steered = false;
     let steeredCompleted = false;
     const precedingTurns = new Set<string>();
-    for (let n = 0; n < 5; n++) {
+    const deadline = AbortSignal.timeout(8000);
+    while (!deadline.aborted) {
         const page = await read(cursor, 500);
         for (const row of page.messages) {
             if (row.seq !== ++cursor) return;
             if (row.seq === afterSeq) {
-                if (!row.localId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(row.localId)) return;
                 const input = UserMessageSchema.safeParse(row.content);
-                if (!input.success || input.data.meta?.sentFrom === 'happy-automation') return;
-                steered = obj(obj(row.content).meta).deliveryMode === 'steer';
+                if (!input.success || !row.localId) return;
+                const automation = input.data.meta?.sentFrom === 'happy-automation';
+                if (automation && (!continuedTurn || !row.localId.startsWith('automation:'))) return;
+                const id = automation ? row.localId.slice('automation:'.length) : row.localId;
+                if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) return;
+                if (!automation) continuedTurn = undefined;
+                steered = !automation && obj(obj(row.content).meta).deliveryMode === 'steer';
                 continue;
             }
             const record = obj(row.content);
@@ -95,6 +102,7 @@ export async function readManualCompletedTurn(afterSeq: number, read: (cursor: n
                     else return;
                 }
             } else if (turn.state === 'running' && !turnID && !precedingTurns.has(turn.turnID)) {
+                if (continuedTurn && turn.turnID !== continuedTurn) return;
                 turnID = turn.turnID;
                 steeredCompleted = false;
             } else if (turn.state === 'completed' && turnID === turn.turnID) {
@@ -113,7 +121,8 @@ export async function hasPendingManualWakeInput(afterSeq: number, read: (cursor:
     let pendingManual = false;
     let activeTurn: string | undefined;
     const precedingTurns = new Set<string>();
-    for (let n = 0; n < 5; n++) {
+    const deadline = AbortSignal.timeout(8000);
+    while (!deadline.aborted) {
         const page = await read(cursor, 500);
         for (const row of page.messages) {
             if (row.seq !== ++cursor) return false;

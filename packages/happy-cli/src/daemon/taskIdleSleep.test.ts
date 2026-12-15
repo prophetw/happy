@@ -66,6 +66,20 @@ describe('task idle handoff', () => {
         expect(client.resumeMessageReception).not.toHaveBeenCalled();
     });
 
+    it('waits for background usage receipts without restarting an already confirmed idle interval', async () => {
+        const { attempt, client } = fixture();
+        vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
+        expect(await attempt()).toBe(false);
+        now += 29 * 60_000;
+        client.hasConfirmedOutbox.mockReturnValue(false);
+        expect(await attempt()).toBe(false);
+        now += 60_000;
+        expect(await attempt()).toBe(false);
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+        client.hasConfirmedOutbox.mockReturnValue(true);
+        expect(await attempt()).toBe(true);
+    });
+
     it('keeps a task running when the second checkpoint sees later input', async () => {
         const { attempt, client } = fixture();
         expect(await attempt()).toBe(false);

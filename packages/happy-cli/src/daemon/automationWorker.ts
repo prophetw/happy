@@ -79,6 +79,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     const running = runner.run(controller.signal, 250, options.report);
     return {
         keepPendingCreate: runner.worker.keepPendingCreate.bind(runner.worker),
+        manualSleepWorkspaceID: runner.worker.manualSleepWorkspaceID.bind(runner.worker),
         confirmTaskIdle: runner.worker.confirmTaskIdle.bind(runner.worker),
         authorizeTaskManualWake: runner.worker.authorizeTaskManualWake.bind(runner.worker),
         stop: async () => {

@@ -154,16 +154,23 @@ export function createTaskIdleSleep(
                 publish({ idleSince: saved.idleSinceWall, dueAt, probedAt, block });
                 return false;
             };
-            if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
-                return resetIdleBaseline(activeBlock());
-            }
+            // A background usage envelope can briefly reopen the outbox. It
+            // fences handoff but isn't new work after the turn was acknowledged.
+            const readyToProbe = (probedAt = probe.probedAt) => {
+                if (!stillIdle('running')) return resetIdleBaseline(activeBlock(), probedAt);
+                if (!session.hasConfirmedOutbox()) {
+                    publish({ ...probe, probedAt, block: 'unconfirmed-output' });
+                    return false;
+                }
+                if (probe.block === 'unconfirmed-output') publish({ ...probe, probedAt, block: undefined });
+                return true;
+            };
+            if (!readyToProbe()) return false;
             try {
                 const inspectNative = async () => {
                     const ready = await nativeReady(nativeId);
                     const probedAt = Date.now();
-                    if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
-                        return resetIdleBaseline(activeBlock(), probedAt);
-                    }
+                    if (!readyToProbe(probedAt)) return false;
                     if (ready === true) {
                         publish({ ...probe, probedAt, block: undefined });
                         return true;
@@ -225,9 +232,7 @@ export function createTaskIdleSleep(
                     void session.updateMetadata(restore).catch(() => {});
                 }
                 session.resumeMessageReception();
-                if (!stillIdle('running') || !session.hasConfirmedOutbox()) {
-                    return resetIdleBaseline(activeBlock());
-                }
+                if (!readyToProbe()) return false;
                 return scheduleRetry(block);
             };
             try {

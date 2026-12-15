@@ -472,6 +472,17 @@ export class ScopedWorker {
     private dormantInterruptedTask(t: QueueTask, workspace: Workspace) {
         return interruptedTask(t) && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id;
     }
+    /** UI resumes do not carry the dispatch workspace, and untitled tasks lack display metadata. */
+    manualSleepWorkspaceID(sessionID: string, cwd: string, agent: string, taskID?: string) {
+        return this.queue.transaction(s => {
+            const w = s.workspaces.find(item => item.sessionID === sessionID);
+            if (!w || (taskID && w.id !== taskID) || !sameHostPath(w.cwd, cwd)
+                || w.stage !== 'ready' || obj(w.resolvedOptions).agent !== agent
+                || restrictedExecution(w.execution.mode) || !isSleepWorkspace(w)) return;
+            if (verifyTaskSleepDirectory(this.queue, w)) return w.id;
+        }, true);
+    }
+
     /** Check the bound workspace and grant before accepting a sleep checkpoint. */
     async confirmTaskIdle(sessionID: string, workspaceID: string, pid: number, afterSeq: number, previousOwner?: LinuxProcessIdentity) {
         const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
@@ -483,12 +494,11 @@ export class ScopedWorker {
             const tasks = s.tasks.filter(t => t.sessionID === sessionID);
             const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
             if (tasks.some(t => !terminalTask(t) && !this.dormantInterruptedTask(t, workspace))) return;
-            if (dormantInterrupted.length === 0) {
-                const completed = tasks.find(t => t.seq === afterSeq && t.processID === pid && t.state === 'completed' && t.dispatched
-                    && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
-                    && t.turnID && t.messageID && t.endedAt && t.finishedAt);
-                if (completed) return { workspace, completed, dormant: [] as string[] };
-            }
+            const receipt = dormantInterrupted.length === 0 ? tasks.find(t => t.state === 'completed' && t.dispatched
+                && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
+                && t.turnID && t.messageID && t.endedAt && t.finishedAt && t.seq !== undefined
+                && (t.seq === afterSeq && t.processID === pid || t.seq < afterSeq && afterSeq < t.cursor)) : undefined;
+            if (receipt?.seq === afterSeq) return { workspace, completed: receipt, dormant: [] as string[] };
             const agent = String(obj(workspace.resolvedOptions).agent ?? '');
             const minManualSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
             if (sleepAgents.has(agent) && afterSeq > minManualSeq && !tasks.some(t => t.seq === afterSeq
@@ -496,6 +506,7 @@ export class ScopedWorker {
                 return {
                     workspace,
                     completed: undefined,
+                    continuedTurn: receipt?.turnID,
                     dormant: dormantInterrupted.map(t => `${t.id}:${t.state}:${t.reason ?? ''}:${t.turnID ?? ''}:${t.seq ?? ''}`),
                 };
             }
@@ -543,7 +554,7 @@ export class ScopedWorker {
             }
             manualOwner = savedOwner() ?? undefined;
             if (manualOwner?.pid !== pid || manualOwner.processGroup !== pid || !isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd))) return false;
-            manualThrough = await readManualCompletedTurn(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit));
+            manualThrough = await readManualCompletedTurn(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit), before.continuedTurn);
             if (manualThrough === undefined || manualThrough < session.seq) return false;
             // Recheck authorization after the Relay read, without creating a
             // queue task or changing any prior request's delivery evidence.
@@ -553,7 +564,7 @@ export class ScopedWorker {
         return { grantID: workspace.grantID, manualThrough, stillIdle: () => {
             const current = evidence();
             return !!current && isDeepStrictEqual(current.workspace, workspace) && current.completed?.id === completed?.id
-                && isDeepStrictEqual(current.dormant, dormant)
+                && current.continuedTurn === before.continuedTurn && isDeepStrictEqual(current.dormant, dormant)
                 && !reclaimFenced() && samePreviousOwner()
                 && (!manualOwner || isDeepStrictEqual(manualOwner, savedOwner()) && isDeepStrictEqual(manualOwner, readHostProcess(pid, workspace.cwd)));
         } };

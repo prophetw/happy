@@ -627,6 +627,25 @@ describe('daemon resume fallback', () => {
     });
   });
 
+  it.each(['codex', 'claude', 'agy', 'codebuddy'])('restores managed idle checks on manual %s resume', async flavor => {
+    const happyTask = { schemaVersion: 1, taskId: 'a'.repeat(64), origin: { path: '/project' }, displayTitle: 'test' };
+    const saved = { ...metadata, flavor, happyTask: flavor === 'agy' ? undefined : happyTask, codexThreadId: 'thread', codebuddySessionId: 'cb', agyConversationId: 'agy',
+      sleep: { applicable: true, reason: 'managed-task', idleMs: 1800000 } };
+    mocks.persisted = { 'old-session': { ...fallback, metadata: saved } };
+    mocks.startAutomation.mockResolvedValueOnce({ stop: vi.fn(), confirmTaskIdle: vi.fn(), manualSleepWorkspaceID: () => happyTask.taskId });
+    await boot({ automation: {
+      endpoint: 'https://fixture.invalid/happy-control/v1', report: vi.fn(),
+      identity: { id: 'worker', sign: async () => Buffer.alloc(0) },
+      registration: { id: 'worker', userID: 'owner', name: 'Worker', publicKey: 'fixture', machineID: 'machine-1', projects: [], methods: [], protocol: 1 },
+    } });
+    mocks.get.mockResolvedValue({ data: { sessions: [{ id: 'old-session', metadata: encodeBase64(encrypt(dataKey, 'dataKey', saved)) }] } });
+    expect(await mocks.handlers.resumeSession('old-session', { fallback: { ...fallback, metadata: saved } }))
+      .toEqual({ type: 'success', sessionId: 'old-session' });
+    expect(mocks.spawn.mock.calls[0][1].env).toMatchObject({
+      HAPPY_TASK_ID: happyTask.taskId, [flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1',
+    });
+  });
+
   it('resumes a task with the saved explicit effort and latest reported model from Relay', async () => {
     const started = { ...metadata, automationTask: true, currentModelCode: 'launch-model', currentThoughtLevelCode: 'low' };
     const latest = { ...started, currentModelCode: 'current-model', currentThoughtLevelCode: 'high', modelMode: 'next-model', effortLevel: 'max' };
@@ -911,6 +930,31 @@ describe('daemon resume fallback', () => {
     expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toMatchObject({ status: 'rejected' });
     expect(mocks.persistCodexSleepSession).not.toHaveBeenCalled();
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a pending wake behind long output in the same poll without moving the replay fence', async () => {
+    vi.useFakeTimers();
+    await boot();
+    await spawnSleepOwner();
+    expect(await acceptSleep()).toEqual({ status: 'accepted' });
+    mockOwnerExited();
+    mocks.connect.mockImplementationOnce(() => {});
+    mocks.spawn.mockImplementationOnce(() => Object.assign(new EventEmitter(), { pid: 23456 }));
+    mocks.get.mockImplementation(async (_url, { params }) => {
+      const rows = Array.from({ length: Math.min(3013 - params.after_seq, params.limit) }, (_, i) => {
+        const seq = params.after_seq + i + 1;
+        return seq === 3013 ? { ...userLine, seq } : message(seq, { role: 'agent', content: 'output' });
+      });
+      const page = ownerPage(sleepingCodex, rows);
+      return { data: { ...page.data, sleepState: { ...page.data.sleepState, seq: 3013 }, hasMore: rows.at(-1)?.seq !== 3013 } };
+    });
+    const done = expect(startDaemon()).rejects.toThrow('test exit');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+    expect(mocks.spawn.mock.lastCall?.[1].env.HAPPY_CODEX_WAKE_AFTER_SEQ).toBe('12');
+    [...vi.mocked(process.on).mock.calls].reverse().find(([name]) => name === 'SIGTERM')![1]();
+    await vi.advanceTimersByTimeAsync(100);
+    await done;
   });
 
   it('continues polling a stopped handoff across a daemon restart without waking for an attachment alone', async () => {

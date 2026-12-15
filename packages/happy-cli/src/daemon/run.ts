@@ -249,6 +249,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     const win32LaunchBindings = isWin32HostOrTest()
       ? new Win32LaunchBindingsStore(win32BindingsDirectory(configuration.happyHomeDir))
       : undefined;
+    let manualSleepWorkspaceID: Awaited<ReturnType<typeof startDaemonAutomation>>['manualSleepWorkspaceID'] | undefined;
     let confirmTaskIdle: Awaited<ReturnType<typeof startDaemonAutomation>>['confirmTaskIdle'] | undefined;
     let authorizeTaskManualWake: Awaited<ReturnType<typeof startDaemonAutomation>>['authorizeTaskManualWake'] | undefined;
     let requestWakeCheck: (id: string) => void = () => {};
@@ -1336,8 +1337,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           // A wake may have been acknowledged immediately before the dispatcher
           // died. Retry only when Relay proves no input reached that owner.
           let cursor = sleep.afterSeq;
-          for (let n = 0; n < 10; n++) {
-            const page = await readCodexSleepPage(sleep.relayUrl, credentials.token, happySessionId, cursor, 100, sleepEncryption(sleeping));
+          const deadline = AbortSignal.timeout(8000);
+          while (!deadline.aborted) {
+            const page = await readCodexSleepPage(sleep.relayUrl, credentials.token, happySessionId, cursor, 500, sleepEncryption(sleeping));
             if (!usableSleepPage(happySessionId, sleeping, page) || !page.onlyOutputs) break;
             if (!page.hasMore) {
               const ready: SleepingSession = { ...sleeping, codexSleep: { ...sleep, phase: 'ready',
@@ -1578,7 +1580,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (lateConflict) return lateConflict;
           const workspace = task?.workspace;
           const restriction = workspace?.restriction ?? metadata.happyTaskRestriction;
-          const taskID = workspace?.id ?? metadata.happyTask?.taskId;
+          // Restore only the idle probe. Handoff still requires the live grant and receipt.
+          const manualTaskSleep = !task && !sleeping && !restriction && (isTaskExecution(metadata) || metadata.sleep?.reason === 'managed-task')
+            ? manualSleepWorkspaceID?.(happySessionId, launch.cwd, flavor, metadata.happyTask?.taskId) : undefined;
+          const taskID = workspace?.id ?? manualTaskSleep ?? metadata.happyTask?.taskId;
           let codexWake: Parameters<typeof spawnTrackedHappyProcess>[0]['codexWake'];
           if (sleeping) {
             // Reserve before spawn. A daemon crash before recording the PID leaves
@@ -1607,7 +1612,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
                 String(codexWake.session.codexSleep.afterSeq) }),
               ...(sleeping?.metadata.sleep && { HAPPY_SESSION_SLEEP_PREVIOUS: JSON.stringify(sleeping.metadata.sleep) }),
-              ...((parkedTask || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
+              ...((parkedTask || manualTaskSleep || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
                 && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
               ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
               ...((task || isTaskExecution(metadata)) && { HAPPY_AUTOMATION_EXECUTION: '1' }),
@@ -1646,8 +1651,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       try {
         const session = await confirmSleepingOwnerExit(id, pending);
         if (!session || resumeConflict(id)) return;
-        const scanSeq = Math.max(sleepScanSeqs.get(id) ?? 0, session.codexSleep.afterSeq);
-        const page = await readCodexSleepPage(sleepRelayUrl, credentials.token, id, scanSeq, 50, sleepEncryption(session));
+        let scanSeq = Math.max(sleepScanSeqs.get(id) ?? 0, session.codexSleep.afterSeq);
+        const encryption = sleepEncryption(session);
+        let page = await readCodexSleepPage(sleepRelayUrl, credentials.token, id, scanSeq, 50, encryption);
         if (!usableSleepPage(id, session, page)) return;
         const sleptAt = session.metadata.sleep?.sleepingAt;
         if (sleptAt && page.metadata.lifecycleState === 'sleeping' && page.metadata.sleep?.sleepingAt !== sleptAt) {
@@ -1658,6 +1664,16 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (session.codexSleep.task && !authorizeTaskManualWake && published) sleepPollIds.delete(id);
         } else if (session.codexSleep.task && !authorizeTaskManualWake) {
           sleepPollIds.delete(id);
+        }
+        // One wake hint may follow thousands of outputs. Advance only the
+        // polling cursor. The new runner must still replay from the input fence.
+        const deadline = AbortSignal.timeout(8000);
+        while (!page.hasUserInput && page.hasMore && page.scanSeq > scanSeq) {
+          scanSeq = page.scanSeq;
+          sleepScanSeqs.set(id, scanSeq);
+          if (deadline.aborted || resumesInFlight.has(id)) return;
+          page = await readCodexSleepPage(sleepRelayUrl, credentials.token, id, scanSeq, 500, encryption);
+          if (!usableSleepPage(id, session, page)) return;
         }
         if (session.codexSleep.task) {
           if (!authorizeTaskManualWake) return;
@@ -2066,6 +2082,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       reconcileStoppedSessions,
       startupSignal: options.existingOnly ? startupAbort.signal : undefined,
     })) : null;
+    manualSleepWorkspaceID = automationWorker?.manualSleepWorkspaceID;
     confirmTaskIdle = automationWorker?.confirmTaskIdle;
     authorizeTaskManualWake = automationWorker?.authorizeTaskManualWake;
     if (automationWorker) apiMachine.setWorkspaceKeepHandler(automationWorker.keepPendingCreate);

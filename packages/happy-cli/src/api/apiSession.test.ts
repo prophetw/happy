@@ -394,7 +394,7 @@ describe('ApiSessionClient v3 messages API migration', () => {
     it('checks receipts without reading history, then verifies a long turn without rescanning its prefix', async () => {
         const client = new ApiSessionClient('fake-token', session, undefined, { requireOutboxReceipts: true });
         const content = { t: 'encrypted', c: encryptContent(session, { role: 'agent', content: 'output' }) };
-        const rows = Array.from({ length: 540 }, (_, i) => ({ seq: i + 11, content }));
+        const rows = Array.from({ length: 16084 }, (_, i) => ({ seq: i + 11, content }));
         mockAxiosGet.mockImplementation(async (_url, { params }) => {
             const later = rows.filter(row => row.seq > params.after_seq);
             return { data: { messages: later.slice(0, params.limit), hasMore: later.length > params.limit } };
@@ -402,15 +402,16 @@ describe('ApiSessionClient v3 messages API migration', () => {
         try {
             expect(client.hasConfirmedOutbox()).toBe(true);
             expect(mockAxiosGet).not.toHaveBeenCalled();
-            expect(await client.confirmSleepCheckpoint(10)).toBe(false);
             expect(await client.confirmSleepCheckpoint(10)).toBe(true);
-            expect(mockAxiosGet.mock.calls.map(([, options]) => options.params.after_seq)).toEqual([10, 110, 210, 310, 410, 510]);
+            expect(mockAxiosGet.mock.calls.length).toBeLessThanOrEqual(33);
+            expect(await client.confirmSleepCheckpoint(10)).toBe(true);
+            expect(mockAxiosGet.mock.lastCall?.[1].params.after_seq).toBe(16094);
 
-            rows.push({ seq: 551, content: { t: 'encrypted', c: encryptContent(session, {
+            rows.push({ seq: 16095, content: { t: 'encrypted', c: encryptContent(session, {
                 role: 'user', content: { type: 'text', text: 'Arrived during handoff' },
             }) } });
             expect(await client.confirmSleepCheckpoint(10)).toBe(false);
-            expect(mockAxiosGet.mock.lastCall?.[1].params.after_seq).toBe(550);
+            expect(mockAxiosGet.mock.lastCall?.[1].params.after_seq).toBe(16094);
         } finally { await client.close(); }
     });
 

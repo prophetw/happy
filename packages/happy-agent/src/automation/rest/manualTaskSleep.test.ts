@@ -55,6 +55,20 @@ function makePageReader(rows: Array<{ id: string; seq: number; localId?: string 
 }
 
 describe('manual turn & wake Relay evidence', () => {
+    it('follows a long verified output prefix through a manual turn and its next wake', async () => {
+        const input = (seq: number) => ({ id: String(seq), seq, localId: MANUAL_UUID,
+            content: { role: 'user', content: { type: 'text', text: 'continue' }, meta: { sentFrom: 'web' } } });
+        const event = (seq: number, t: string) => ({ id: String(seq), seq,
+            content: { role: 'session', content: { role: 'agent', turn: 'a', ev: { t, status: 'completed' } } } });
+        const rows = [input(1), event(2, 'turn-start'), ...Array.from({ length: 3600 }, (_, i) => event(i + 3, 'text')),
+            event(3603, 'turn-end')];
+        expect(await readManualCompletedTurn(1, makePageReader(rows))).toBe(3603);
+        expect(await hasPendingManualWakeInput(1, makePageReader([...rows, input(3604)]))).toBe(true);
+        expect(await readManualCompletedTurn(1, makePageReader([...rows, input(3604)]))).toBeUndefined();
+        rows.splice(3000, 1);
+        expect(await hasPendingManualWakeInput(1, makePageReader([...rows, input(3604)]))).toBe(false);
+    });
+
     it('proves ordinary and steered manual turns while rejecting unstarted or stale turns', async () => {
         const manualRow = (seq: number, meta: Record<string, unknown> = { sentFrom: 'ios' }, localId = MANUAL_UUID) => ({
             id: `u-${seq}`, seq, localId,
@@ -313,7 +327,9 @@ function createClosedLoopFixture() {
             const pid = s.metadata.hostPid;
             const owned = observeOwnedProcess({ pid, owned: true, stopping: false });
             expect(worker.processProofs.recordRunning(s, owned)).toBe(true);
-            return readLinuxProcess(pid)!;
+            const identity = readLinuxProcess(pid)!;
+            children.set(pid, identity.startTicks);
+            return identity;
         },
     };
 }
@@ -336,6 +352,11 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         const sessionID = created.data.sessionID as string;
         const ws = f.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID)!;
         const identity = f.recordProof(sessionID);
+
+        expect(f.worker.manualSleepWorkspaceID(sessionID, ws.cwd, agent)).toBe(ws.id);
+        expect(f.worker.manualSleepWorkspaceID(sessionID, ws.cwd, agent, 'other')).toBeUndefined();
+        expect(f.worker.manualSleepWorkspaceID(sessionID, f.root, agent)).toBeUndefined();
+        expect(f.worker.manualSleepWorkspaceID(sessionID, ws.cwd, 'other')).toBeUndefined();
 
         // 1. Complete an initial Dot turn in the real child process.
         const sent = await f.call('sessions.send', { sessionID, requestID: `dot-turn-${agent}`, text: `dot-${agent}.txt` });
@@ -427,6 +448,7 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         { agent: 'agy', permissionMode: 'default' },
         { agent: 'agy', permissionMode: 'default', delayedEnd: true },
         { agent: 'agy', permissionMode: 'default', explicit: true },
+        { agent: 'codex', permissionMode: 'default', explicit: true },
     ])('allows idle sleep and single manual/Dot wake past a dormant interruption for $agent (delayed end: $delayedEnd, explicit: $explicit)', async ({ agent, permissionMode, delayedEnd, explicit }) => {
         const f = createClosedLoopFixture();
         const created = await f.call('tasks.create', {
@@ -565,13 +587,15 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         expect(await f.worker.authorizeTaskManualWake(sessionID, parked, interruptedTask.seq!)).toBeNull();
 
         // Even if a successor Dot task queues behind the dormant interrupted work item while sleeping, manual Dot continuation MUST still be able to wake!
-        const queuedSuccessor = await f.call('sessions.send', { sessionID, requestID: `dot-next-${agent}`, text: `next-${agent}.txt` });
-        expect(queuedSuccessor.ok).toBe(true);
-        await f.worker.tick();
-        expect(f.worker.queue.tasks().find(t => t.requestID === `dot-next-${agent}`)).toMatchObject({
-            state: 'waiting-resource', reason: 'session_turn', dispatched: false,
-        });
-
+        const queued = !explicit || agent === 'agy';
+        if (queued) {
+            const queuedSuccessor = await f.call('sessions.send', { sessionID, requestID: `dot-next-${agent}`, text: `next-${agent}.txt` });
+            expect(queuedSuccessor.ok).toBe(true);
+            await f.worker.tick();
+            expect(f.worker.queue.tasks().find(t => t.requestID === `dot-next-${agent}`)).toMatchObject({
+                state: 'waiting-resource', reason: 'session_turn', dispatched: false,
+            });
+        }
         if (explicit) {
             const reply = await f.call('sessions.send', { sessionID, requestID: 'explicit-wake', sendRequestID: origReqID,
                 turnID: oldTurnID, delivery: 'continue', text: 'wake-original.txt' });
@@ -581,6 +605,15 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
             writeFileSync(join(f.root, 'sessions', sessionID, 'release-' + seq), '');
             await until(async () => { await f.worker.tick(); return original().state === 'completed'; });
             expect(original().turnID).not.toBe(oldTurnID);
+            const owner = f.recordProof(sessionID);
+            if (queued) return;
+            f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
+            const through = f.syncSessionSeq(sessionID);
+            expect(await readManualCompletedTurn(seq, makePageReader(f.messages(sessionID)), oldTurnID)).toBeUndefined();
+            expect(await readManualCompletedTurn(seq, makePageReader(f.messages(sessionID)))).toBeUndefined();
+            const again = await f.worker.confirmTaskIdle(sessionID, ws.id, owner.pid, seq);
+            expect(again && again.manualThrough).toBe(through);
+            expect(original().seq).toBe(interruptedTask.seq);
             return;
         }
 
