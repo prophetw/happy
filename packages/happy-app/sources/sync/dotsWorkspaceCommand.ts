@@ -294,7 +294,10 @@ export type DotSupplementBinding = {
     workspaceId: string; dotId: string; dotSessionId: string; taskId: string; sendRequestID: string; turnID?: string;
 };
 type DotSupplementAction = DotSupplementBinding & { requestID: string } & (
-    { operation: 'supplement'; delivery: 'immediate' | 'queue'; text: string } | { operation: 'supplement-receipt' }
+    { operation: 'supplement'; delivery: 'immediate' | 'queue'; text: string }
+    | { operation: 'supplement'; delivery: 'continue'; text: string; executionSessionId: string }
+    | { operation: 'supplement'; delivery: 'confirm'; text: string; executionSessionId: string; confirmTurnID: string; confirmSeq: number }
+    | { operation: 'supplement-receipt' }
 );
 const supplementEnvelope = z.discriminatedUnion('ok', [
     z.object({ ok: z.literal(true), data: dotSupplementReceipt.extend({

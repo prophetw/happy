@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
 import { TaskQueue, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { continuationLink } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
@@ -832,6 +833,9 @@ export class ScopedWorker {
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
         let latestQuotaFailure = false, boundQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
         let lastStartedTurn: string | undefined;
+        let lastInputLocalID: string | undefined;
+        const link = interruptedTask(t)
+            ? continuationLink(this.queue, t, t.turnID) : undefined;
         let lastInputSeq = 0, lastInputManual = false, lastInputDotSendRequestId: string | undefined;
         let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
         let startedCallTurn = new Map<string, string>();
@@ -898,6 +902,7 @@ export class ScopedWorker {
                     if (message.kind === 'input') {
                         if (isCodexThread) lastInput = message.seq;
                         lastInputSeq = message.seq;
+                        lastInputLocalID = message.localId;
                         lastInputManual = message.manual === true;
                         lastInputDotSendRequestId = message.dotSendRequestId;
                         inputSinceLastTurnEnd = true;
@@ -938,6 +943,7 @@ export class ScopedWorker {
                         if (message.state !== 'running') endedBeforeStart.add(message.turnID);
                         else if (endedBeforeStart.has(message.turnID)) continue;
                     }
+                    if (message.turnID && endedTurns.has(message.turnID)) continue;
                     if (message.state === 'running') {
                         lastStart = message.seq;
                         lastStartedTurn = message.turnID;
@@ -988,13 +994,15 @@ export class ScopedWorker {
                             // A delayed end from the preceding turn can arrive after this send.
                             if (message.state !== 'running' || !message.turnID) continue;
                             turnID = message.turnID;
-                        } else if (t.state !== 'canceling' && (outcome === 'cancelled' || outcome === 'failed' && boundQuotaFailure)
+                        } else if (t.state !== 'canceling' && (outcome === 'cancelled' && link && link.previous === turnID
+                            && (link.confirmed ? link.confirmed.turnID === message.turnID
+                                : link.localID && !lastInputManual && lastInputLocalID === 'automation:' + link.localID && lastInputSeq > boundTurnEndSeq)
+                            || outcome === 'failed' && boundQuotaFailure && lastInputManual && lastInputDotSendRequestId === t.requestID)
                             && message.state === 'running'
                             && message.turnID && message.turnID !== turnID
                             && message.seq > boundTurnEndSeq
-                            && lastInputSeq > boundInputSeq && lastInputSeq < message.seq
-                            && lastInputManual && lastInputDotSendRequestId === t.requestID) {
-                            // Confirmed continuation from the same Dot work item after an interrupted or quota-failed turn.
+                            && lastInputSeq > boundInputSeq && lastInputSeq < message.seq) {
+                            // Interrupted work requires a Worker claim. Navigation metadata is not a receipt.
                             turnID = message.turnID;
                             boundInputSeq = lastInputSeq;
                             outcome = 'running';
@@ -1513,7 +1521,8 @@ export class ScopedWorker {
             await check(true);
             return reply(observed);
         }
-        if (launch === 'resume') {
+        const canResolveResumeOptions = capabilities.operations.includes('options');
+        const resumeSession = async (paused?: QueueTask): Promise<any> => {
             const sessionID = String(command.sessionID);
             const allowed = await readCore({ version: 1, method: 'sessions.status', sessionID, cursor: 0, limit: 1 }) as { ok: boolean; data?: { process: string } };
             if (!allowed.ok) return allowed;
@@ -1521,18 +1530,26 @@ export class ScopedWorker {
             const session = await this.localSession(sessionID);
             assertSession(session);
             if (this.dispatchSessionState(session, allowed.data?.process ?? 'unknown').process !== 'stopped') return reply({});
+            if (paused && (!this.transport.resumeSession || obj(session.metadata).lifecycleState !== 'sleeping'
+                || !this.transport.taskSleepState?.(sessionID,session.metadata))) return reply({});
             const directory = (session.metadata as { path: string }).path;
             const w = workspaces.find(w => w.sessionID === sessionID);
             if (w && !sameHostPath(w.cwd, directory)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
             const preparingTask = () => {
-                const task = this.queue.transaction(state => state.tasks.find(t => t.id === job.id), true);
+                const task = this.queue.taskById(paused?.id ?? job.id);
+                if (paused) {
+                    if (!task || !interruptedTask(task) || task.turnID !== paused.turnID || task.cursor !== paused.cursor
+                        || task.authorization !== paused.authorization || task.workspaceID !== w?.id || task.sessionID !== sessionID)
+                        throw new ApiError('STEER_TARGET_CHANGED', 409);
+                    return task;
+                }
                 if (task?.state !== 'preparing' || task.dispatched || task.sessionID !== sessionID || task.workspaceID !== w?.id)
                     throw new ApiError('TASK_NOT_PREPARING', 409);
                 return task;
             };
             const preparing = preparingTask();
             let options = w?.resolvedOptions as ResolvedTaskOptions | undefined;
-            if (!options && capabilities.operations.includes('options')) {
+            if (!options && canResolveResumeOptions) {
                 const available = await catalog();
                 const agent = (session.metadata as { flavor?: string }).flavor ?? available.defaultAgent;
                 try {
@@ -1543,7 +1560,7 @@ export class ScopedWorker {
                 }
             }
             const resume = () => this.transport.resumeSession!(session, {
-                directory, options, afterSeq: preparing.cursor,
+                directory, options, afterSeq: paused ? session.seq : preparing.cursor,
                 beforeLaunch: async (parked, codeBuddySelection) => {
                     if (w && options?.agent === 'agy') {
                         await verifyAgyLaunch(w);
@@ -1578,7 +1595,10 @@ export class ScopedWorker {
                     if (w && parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
                         throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                     await check(true);
-                    preparingTask();
+                    const current = preparingTask();
+                    if (paused && current.sleepLease?.phase === 'parked'
+                        && (!this.haveLegacyInventory || !this.queue.reacquireSleepLease(current, this.checking())))
+                        throw new ApiError('TASK_RESOURCES_UNAVAILABLE', 409);
                     if (w) {
                         verifyWorkspace(w);
                         verifyTaskSleepDirectory(this.queue, w);
@@ -1595,7 +1615,8 @@ export class ScopedWorker {
             const resumed = w ? await withWorkspaceAccess(this.queue, w.id, resume, true) : await resume();
             await check(true);
             return reply({ sessionID: resumed });
-        }
+        };
+        if (launch === 'resume') return resumeSession();
         if (!internal && command.method === 'requests.get') {
             const preparing=workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`));
             const entry = journal.get(String(command.requestID));
@@ -1655,7 +1676,10 @@ export class ScopedWorker {
                 if (original?.state === 'running' && original.sessionID === sessionID
                     && original.authorization === leaseFingerprint(live) && !original.legacy)
                     await this.scheduler.refreshForSupplement(original);
-                const data = await steering().send(sessionID, parsed.data, w);
+                const data = await steering().send(sessionID, parsed.data, w, async task => {
+                    if (allowed.data?.process === 'running') return true;
+                    return (await resumeSession(task)).data?.sessionID === sessionID;
+                });
                 await check(true);
                 return reply(data);
             }

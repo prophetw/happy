@@ -128,8 +128,6 @@ type SendMessageOptions = {
     displayText?: string;
     source?: MessageSentSource;
     dotExecution?: boolean;
-    dotTaskId?: string;
-    dotSendRequestId?: string;
     /** Optional image attachments to send before the text message. */
     attachments?: AttachmentPreview[];
     /** Wait until the outbox reaches the server before resolving. */
@@ -1263,10 +1261,6 @@ class Sync {
                 ...(modeMeta.modelProviderId !== undefined ? { modelProviderId: modeMeta.modelProviderId } : {}),
                 ...(modeMeta.effort !== undefined ? { effort: modeMeta.effort } : {}),
                 ...(modeMeta.serviceTier !== undefined ? { serviceTier: modeMeta.serviceTier } : {}),
-                ...(options?.dotExecution && options.dotSendRequestId ? {
-                    dotSendRequestId: options.dotSendRequestId,
-                    ...(options.dotTaskId ? { dotTaskId: options.dotTaskId } : {}),
-                } : {}),
                 ...(displayText && { displayText }) // Add displayText if provided
             }
         };

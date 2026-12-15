@@ -151,7 +151,7 @@ const serviceError = (event: Record<string, unknown>, includeServiceErrors: bool
 
 // Deliberate projection, not recursive serialization of decrypted records.
 export function projectMessage(
-    row: Pick<Row, 'id' | 'seq' | 'content'>,
+    row: Pick<Row, 'id' | 'seq' | 'content'> & Partial<Pick<Row, 'localId'>>,
     includeServiceErrors = false,
     schedulingCodexThread?: string,
     includeUserInputs = false,
@@ -167,6 +167,7 @@ export function projectMessage(
         return {
             ...position(row),
             kind: 'input' as const,
+            ...(includeSchedulingEvidence && row.localId ? { localId: row.localId } : {}),
             ...(manual ? { manual: true as const } : {}),
             ...(dotSendRequestId ? { dotSendRequestId } : {}),
             ...(dotTaskId ? { dotTaskId } : {}),

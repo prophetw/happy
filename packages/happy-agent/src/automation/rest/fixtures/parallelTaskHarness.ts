@@ -31,7 +31,7 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
     const messages = (id: string) => readFileSync(join(sessionsRoot, id, 'events'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
     const append = (id: string, localId: string, text: string) => {
         const events = messages(id), prior = events.find(m => m.localId === localId); if (prior) return prior;
-        const m = { id: 'm' + (events.length + 1), seq: events.length + 1, localId, content: { role: 'user', content: { type: 'text', text } } };
+        const m = { id: 'm' + (events.length + 1), seq: events.length + 1, localId, content: { role: 'user', meta: { sentFrom: 'happy-automation' }, content: { type: 'text', text } } };
         appendFileSync(join(sessionsRoot, id, 'events'), JSON.stringify(m) + '\n'); return m;
     };
     const state = (id: string) => {
@@ -43,7 +43,8 @@ export function fixtureSessionTransport(root: string, registration: { machineID:
         const dir = join(sessionsRoot, id);
         const child = spawn(process.execPath, ['-e', sessionProgram, dir, cwd, fixture.turnModule ?? '', String(skipThrough)], { cwd, stdio: 'ignore', detached: true });
         child.unref();
-        writeFileSync(join(dir, 'metadata'), JSON.stringify({ id, metadata: { machineId: registration.machineID, path: cwd, flavor: 'codex', hostPid: child.pid, lifecycleState: 'running' }, agentState: {}, active: true }));
+        const previous = existsSync(join(dir, 'metadata')) ? JSON.parse(readFileSync(join(dir, 'metadata'), 'utf8')).metadata : undefined;
+        writeFileSync(join(dir, 'metadata'), JSON.stringify({ id, ...(previous ? { seq: skipThrough } : {}), metadata: { machineId: registration.machineID, path: cwd, flavor: 'codex', ...previous, hostPid: child.pid, lifecycleState: 'running' }, agentState: {}, active: true }));
     };
     const transport: Transport = {
         machines: async () => [{ id: registration.machineID, active: true } as any],

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { dotDispatchCatalog, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { dotSupplementReceipt, dotDispatchCatalog, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
@@ -38,6 +38,28 @@ export async function readDotsWorkspace(sessionId: string, request: ReadRequest)
         || detail?.selectedTask && detail.selectedTask.id !== workView?.taskId)
         throw new Error('dots_read_unconfirmed');
     return parsed.data;
+}
+
+const executionWork = z.object({
+    schemaVersion: z.literal(1), ok: z.literal(true), action: z.literal('execution-work'),
+    requestId: z.string().uuid(), workspaceId: z.string().uuid(), executionSessionId: z.string(),
+    work: z.object({
+        dotId: z.string().uuid(), dotSessionId: z.string().min(1), taskId: z.string().uuid(), title: z.string().max(200),
+        sendRequestID: z.string().min(1), turnID: z.string().optional(), status: z.enum(['running','awaiting_user']),
+        reason: z.string().nullable(), lastSupplement: dotSupplementReceipt.optional(),
+        confirmableTurn: z.object({ turnID: z.string().min(1), seq: z.number().int().positive() }).optional(),
+    }).nullable(),
+});
+export async function readDotExecutionWork(workspaceSessionId: string, workspaceId: string,
+    executionSessionId: string, requestId: string, taskId?: string, sendRequestID?: string) {
+    const result = executionWork.parse(await requestWorkspaceRead(workspaceSessionId, {
+        schemaVersion: 1, action: 'execution-work', workspaceId, executionSessionId, requestId,
+        ...(taskId && sendRequestID ? { taskId, sendRequestID } : {}),
+    }));
+    if (result.requestId !== requestId || result.workspaceId !== workspaceId || result.executionSessionId !== executionSessionId
+        || result.work && (taskId && result.work.taskId !== taskId || sendRequestID && result.work.sendRequestID !== sendRequestID))
+        throw new Error('dots_execution_binding_changed');
+    return result.work && { ...result.work, id: result.work.taskId, executionSessionId, workspaceId, workspaceSessionId };
 }
 
 const dispatchConnection = dotDispatchTarget.extend({ name: z.string().min(1).max(100) });

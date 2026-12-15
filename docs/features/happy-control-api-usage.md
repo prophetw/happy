@@ -358,6 +358,14 @@ curl -sS -X POST "$BASE/sessions/session_demo/messages" \
 
 `submitted` 只表示消息已持久写入 Happy，**不证明 agent 已消费、已开始或已完成**。
 
+### 中断后续办和关联已完成的手动轮次
+
+在执行会话或工作详情选“继续原任务”。中断后继续与执行中补充共用 `sessions.send`，必须传原会话、原 `sendRequestID`、原 `turnID` 和新操作的稳定 `requestID`。选“普通消息”时，消息没有工作项归属。
+
+- `delivery=continue` 发送续办说明，沿用原授权、目录和队列项。回执 `continuation_submitted` 表示输入已提交。
+- 仅当用户在界面核对并确认后，`delivery=confirm` 才能提交候选的 `confirmTurnID` 与结束序号 `confirmSeq`。该操作不发送 `text`，也不唤醒进程。Worker 核对历史事件和授权，成功回执为 `continuation_confirmed`。父 Dot 的工具不提供此选项。
+- 待确认时只查同一操作 ID。两种操作都要继续查询原发送回执，只有它改绑后才可按新轮次取结果。重复点击、旧轮次或不匹配的输入不能领取另一轮的结果。
+
 ### 5.2.1 补充到正在执行的工作项
 
 沿用 `POST /sessions/{sessionID}/messages` 或 MCP `happy_send`。MCP 还需传 `sessionID`。给补充使用新的稳定请求 ID，`sendRequestID` 取原发送回执，已知原轮次时带上 `turnID`。省略 `delivery` 时定向补充默认立即发送，填 `queue` 表示本轮结束后处理。首条消息和空闲续聊沿用 5.2。

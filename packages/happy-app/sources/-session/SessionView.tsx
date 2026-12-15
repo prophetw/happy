@@ -1091,8 +1091,6 @@ export function SessionViewLoaded({
                         deliveryMode,
                         source: 'chat',
                         dotExecution,
-                        dotTaskId,
-                        dotSendRequestId,
                         attachments,
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
@@ -1123,12 +1121,13 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution, dotTaskId, dotSendRequestId]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution]);
 
+    const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
         // Stop cancels only the active turn. Permission, model, and effort are
         // session choices and must remain sticky for the next message.
-        if (sessionId) return sessionAbort(sessionId);
+        if (sessionId) return sessionAbort(sessionId).then(() => { refreshAfterStop(); });
     }, [sessionId]);
 
     const handleFileViewerPress = React.useCallback(() => {
@@ -1287,29 +1286,33 @@ export function SessionViewLoaded({
     // The one composer, and the only part of this screen that survives the
     // chat's arrival untouched. Everything above it is allowed to be rebuilt;
     // this is what the user has their hands on.
-    // Only routes opened from a running Dot task default to target-bound text.
+    // Use the authenticated workspace binding even when the route carries no Dot parameters.
     // Keep the regular Happy composer available for attachments and tool replies.
     const supplementSend = React.useRef<(() => void) | null>(null);
     const [ordinaryFor, setOrdinaryFor] = React.useState<string>();
-    const supplementKey = dotExecution && dotSessionId && dotTaskId && dotSendRequestId && sessionId
+    const [binding, setBinding] = React.useState<{ key: string; mode: 'continue' | 'supplement' | 'checking' }>();
+    const executionKey = sessionId && (dotExecution || session?.metadata?.automationTask || session?.metadata?.happyTask)
         ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId, dotSessionId, dotTaskId, dotSendRequestId, dotTurnId])
         : undefined;
-    const supplement = supplementKey && ordinaryFor !== supplementKey;
+    const mode = executionKey && binding?.key === executionKey ? binding.mode : undefined;
+    const supplement = mode && ordinaryFor !== executionKey;
     const composer = (
         <View onLayout={usesFloatingMobileDock ? handleComposerLayout : undefined}>
             {readError && sessionId && messages.length > 0 && <SessionReadError sessionId={sessionId} />}
-            {supplementKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
-                {supplement && <DotExecutionSupplement key={supplementKey} dotSessionId={dotSessionId!} taskId={dotTaskId!}
-                    sendRequestID={dotSendRequestId!} turnID={dotTurnId} sessionId={sessionId!} active={active}
-                    input={{ composer: composerHandleRef, send: supplementSend, hasImages: selectedImages.length > 0 }} />}
-                <Pressable accessibilityRole="button" onPress={() => setOrdinaryFor(supplement ? supplementKey : undefined)}
+            {executionKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                <DotExecutionSupplement key={executionKey} dotSessionId={dotSessionId} taskId={dotTaskId}
+                    sendRequestID={dotSendRequestId} turnID={dotTurnId} sessionId={sessionId!} active={active}
+                    stopEpoch={stopEpoch} thinking={session?.thinking} ordinary={ordinaryFor === executionKey}
+                    onMode={next => setBinding(next ? { key: executionKey, mode: next } : undefined)}
+                    input={{ composer: composerHandleRef, send: supplementSend, hasImages: selectedImages.length > 0 }} />
+                {mode && <Pressable accessibilityRole="button" onPress={() => setOrdinaryFor(supplement ? executionKey : undefined)}
                     style={{ padding: 8, alignSelf: 'flex-end' }}>
-                    <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : '切换到原任务补充'}</Text>
-                </Pressable>
+                    <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
+                </Pressable>}
             </CenteredInputWidth>}
             <ChatComposer
                 composerHandleRef={composerHandleRef}
-                placeholder={supplement ? '补充到原任务' : t('session.inputPlaceholder')}
+                placeholder={supplement ? mode === 'checking' ? '正在核对原任务' : mode === 'continue' ? '输入续办说明' : '补充到原任务' : t('session.inputPlaceholder')}
                 sessionId={sessionId}
                 pendingChatId={pendingChatId}
                 focusOnMount={!!pending && !session}
@@ -1325,7 +1328,7 @@ export function SessionViewLoaded({
                 onEffortLevelChange={session && !session.metadata?.hostedDotSettings && isRigReasoningSelectionEnabled(session.metadata) ? updateEffortLevel : undefined}
                 metadata={composerSession?.metadata ?? null}
                 connectionStatus={session ? connectionStatus : undefined}
-                blockSend={!supplement && isRig && session?.thinking && session.metadata?.capabilities?.steering !== true}
+                blockSend={!!supplement && mode === 'checking' || !supplement && isRig && session?.thinking && session.metadata?.capabilities?.steering !== true}
                 onSend={() => supplement ? supplementSend.current?.() : handleSend()}
                 onSendImmediately={!supplement && !isRig && session?.thinking && (
                     (flavor === 'codex' && session.metadata?.codexCapabilities?.steering)

@@ -112,8 +112,12 @@ export const cancelSchema = mutationSchema.extend({
 }).strict().refine(value => !value.queuedOnly || value.sendRequestID !== undefined);
 export const sendSchema = mutationSchema.extend({
     text: z.string().min(1).max(100000), sendRequestID: identifier.optional(),
-    turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue']).optional(),
-}).strict().refine(v => v.sendRequestID !== undefined
+    turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue', 'continue', 'confirm']).optional(),
+    confirmTurnID: identifier.optional(), confirmSeq: z.number().int().positive().optional(),
+}).strict().refine(v => v.delivery === 'confirm'
+    ? !!v.confirmTurnID && !!v.confirmSeq && !!v.turnID && v.confirmTurnID !== v.turnID
+    : v.confirmTurnID === undefined && v.confirmSeq === undefined && (v.delivery !== 'continue' || !!v.turnID)
+).refine(v => v.sendRequestID !== undefined
     ? v.requestID !== v.sendRequestID : v.turnID === undefined && v.delivery !== 'immediate');
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
 export const workerPollSchema = z.object({

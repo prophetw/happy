@@ -3,9 +3,10 @@ import { Pressable, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { requestDotSupplement } from '@/sync/dotsWorkspaceCommand';
-import { readDotsWorkspace } from '@/sync/dotsWorkspaceRead';
+import { Modal } from '@/modal';
+import { readDotExecutionWork } from '@/sync/dotsWorkspaceRead';
 import { readTestloopDotsMetadata, type TestloopDotWork, type TestloopDotsMetadata } from '@/sync/testloopDots';
-import { useSession } from '@/sync/storage';
+import { storage } from '@/sync/storage';
 import { useAuth } from '@/auth/AuthContext';
 import { getServerUrl } from '@/sync/serverConfig';
 import { sync } from '@/sync/sync';
@@ -17,6 +18,11 @@ type ExecutionInput = {
     send: React.RefObject<(() => void) | null>;
     hasImages: boolean;
 };
+type Delivery = 'immediate' | 'queue' | 'continue' | 'confirm';
+type Work = Pick<TestloopDotWork, 'id' | 'title' | 'status' | 'reason' | 'turnID' | 'sendRequestID' | 'executionSessionId'
+    | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement'>;
+const interrupted = (task: Work) => task.status === 'awaiting_user' && !!task.turnID
+    && (task.reason === 'hosted_task_turn_interrupted' || task.reason === 'hosted_task_continuation_unverified');
 const reasons: Record<string, string> = {
     CONTROL_STEER_UPGRADE_REQUIRED: '此网关版本不支持安全补充，请升级后再试',
     WORKER_STEER_UPGRADE_REQUIRED: '此 Worker 版本不支持安全补充，请升级后再试',
@@ -31,6 +37,8 @@ const reasons: Record<string, string> = {
     steer_unconfirmed: '尚未取得执行器回执',
     steer_target_changed: '原轮次已结束或更换',
     steer_rejected: '执行器拒绝了这条补充',
+    continuation_unverified: '无法核实这轮来自独立手动输入，请核对原会话。',
+    continuation_wake_unavailable: '暂时无法唤醒原会话，请核对资源与连接。',
     steer_conflict: '请求与原记录不一致',
     assistant_dots_invalid_command: '此宿主尚不支持补充或参数无效',
     hosted_task_supplement_target_changed: '原任务已结束、取消或切换轮次',
@@ -39,19 +47,21 @@ const reasons: Record<string, string> = {
     assistant_dots_workspace_not_authorized: '工作台授权已变化',
 };
 
-export function canSupplement(task: TestloopDotWork) {
+export function canSupplement(task: Work) {
     return Boolean(task.executionSessionId && task.sendRequestID && !task.cancelPending && !task.dismissedAt
         && ['running', 'awaiting_user', 'preparing', 'observing', 'queued', 'waiting-resource'].includes(task.status));
 }
 
 function receiptText(receipt: Receipt) {
+    if (receipt.reason === 'continuation_confirmed') return '已确认关联，正在核对原任务结果';
+    if (receipt.reason === 'continuation_submitted') return '续办已提交，正在核对新轮次';
     const label = { delivered: '已送达当前轮次', queued: '已排队，本轮结束后处理', pending: '待确认，请核对原请求，勿重发', failed: '补充失败' }[receipt.status];
     return receipt.reason && receipt.reason !== 'requested_queue' ? label + ' · ' + (reasons[receipt.reason] ?? receipt.reason) : label;
 }
 
 /** Both entry points use the task's original send ID. A receipt check never carries text. */
-export function DotWorkSupplement({ dotSessionId, dot, task, current, input }: {
-    dotSessionId: string; dot: Dot; task: TestloopDotWork; current: () => boolean; input?: ExecutionInput;
+export function DotWorkSupplement({ dotSessionId, dot, task, current, input, refresh }: {
+    dotSessionId: string; dot: Pick<Dot, 'workspaceId'|'workspaceSessionId'|'dotId'>; task: Work; current: () => boolean; input?: ExecutionInput; refresh?: () => void;
 }) {
     const { theme: { colors } } = useUnistyles();
     const [draft, setDraft] = React.useState('');
@@ -64,64 +74,88 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input }: {
         mounted.current = true;
         return () => { mounted.current = false; };
     }, []);
-    const receipt = local ?? task.lastSupplement;
+    const last = local ?? task.lastSupplement;
+    const receipt = last?.turnID && task.turnID && last.turnID !== task.turnID ? undefined : last;
     const pending = receipt?.status === 'pending';
-    const enabled = canSupplement(task);
+    const resume = interrupted(task);
+    const submitted = resume && !!receipt && receipt.turnID === task.turnID && receipt.status === 'delivered'
+        && (receipt.reason === 'continuation_submitted' || receipt.reason === 'continuation_confirmed');
+    const enabled = canSupplement(task) && !submitted;
     const [inputTooLong, setInputTooLong] = React.useState(false);
-    const submit = async (delivery?: 'immediate' | 'queue') => {
-        const text = input ? input.composer.current?.getMessage() ?? '' : draft;
+    const submit = async (delivery?: Delivery) => {
+        const candidate = task.confirmableTurn;
+        if (delivery === 'confirm' && !candidate) return;
+        const draftText = input ? input.composer.current?.getMessage() ?? '' : draft;
+        const text = delivery === 'confirm' ? '确认关联已完成轮次' : delivery === 'continue' && !draftText.trim() ? '请按原要求继续处理。' : draftText;
         if (input && delivery) setInputTooLong(text.length > 100000);
         if (!current() || lock.current || !task.sendRequestID || (delivery
-            ? !enabled || pending || !text.trim() || text.length > 100000 || input?.hasImages
+            ? !enabled || pending || !text.trim() || text.length > 100000 || delivery !== 'confirm' && input?.hasImages
             : !pending)) return;
-        if (delivery) sentText.current = text;
+        if (delivery) sentText.current = delivery === 'confirm' ? undefined : draftText;
         const requestID = delivery ? randomUUID() : receipt!.requestID;
         const turnID = delivery ? task.turnID : receipt!.turnID;
         lock.current = true;
+        if (delivery === 'confirm') {
+            const ok = await Modal.confirm('关联已完成的轮次？',
+                '确认轮次 ' + candidate!.turnID + ' 属于「' + task.title + '」后，结果会回传给原 Dot。不会重新执行。',
+                { confirmText: '确认关联', cancelText: '返回' });
+            if (!ok || !mounted.current || !current()) { lock.current = false; return; }
+        }
         setBusy(true);
         const result = await requestDotSupplement(dot.workspaceSessionId, {
             workspaceId: dot.workspaceId, dotId: dot.dotId, dotSessionId, taskId: task.id, sendRequestID: task.sendRequestID,
-            requestID, ...(turnID ? { turnID } : {}), ...(delivery ? { operation: 'supplement', delivery, text } : { operation: 'supplement-receipt' }),
+            requestID, ...(turnID ? { turnID } : {}), ...(delivery === 'confirm'
+                ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId!, confirmTurnID: candidate!.turnID, confirmSeq: candidate!.seq }
+                : delivery === 'continue' ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId! }
+                : delivery ? { operation: 'supplement', delivery, text } : { operation: 'supplement-receipt' }),
         }).catch((): Receipt => ({ requestID, turnID, status: 'pending' }));
         if (mounted.current && current()) {
             setLocal(result);
             if (result.status === 'delivered' || result.status === 'queued') {
                 if (input?.composer.current?.getMessage() === sentText.current) input?.composer.current?.clearMessage();
                 setDraft(previous => previous === sentText.current ? '' : previous);
+                if (resume) refresh?.();
             }
         }
         lock.current = false;
         if (mounted.current) setBusy(false);
     };
-    React.useImperativeHandle(input?.send, () => () => void submit('immediate'));
+    React.useImperativeHandle(input?.send, () => () => void submit(resume ? 'continue' : 'immediate'));
     if (!enabled && !receipt && !input) return null;
-    const button = (title: string, delivery?: 'immediate' | 'queue') => {
-        const disabled = busy || Boolean(delivery && (pending || (input ? input.hasImages : !draft.trim() || draft.length > 100000)));
+    const button = (title: string, delivery?: Delivery) => {
+        const disabled = busy || Boolean(delivery && (pending || delivery !== 'confirm'
+            && (input ? input.hasImages : !resume && !draft.trim() || draft.length > 100000)));
+        const primary = delivery === 'immediate' || delivery === (task.confirmableTurn ? 'confirm' : 'continue');
         return <Pressable accessibilityRole="button" accessibilityLabel={title} disabled={disabled} onPress={() => void submit(delivery)}
             style={{ minHeight: 40, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 8,
-                opacity: disabled ? 0.55 : 1, backgroundColor: delivery === 'immediate' ? colors.text : colors.surface }}>
-            <Text style={{ color: delivery === 'immediate' ? colors.surface : colors.text, fontSize: 14 }}>{title}</Text>
+                opacity: disabled ? 0.55 : 1, backgroundColor: primary ? colors.text : colors.surface }}>
+            <Text style={{ color: primary ? colors.surface : colors.text, fontSize: 14 }}>{title}</Text>
         </Pressable>;
     };
     const muted = { color: colors.textSecondary, fontSize: 13, lineHeight: 19 };
     return <View testID="dot-work-supplement" style={{ padding: 10, gap: 8, borderRadius: 12, backgroundColor: colors.surfaceHigh }}>
         {enabled && <>
-            {input ? <Text numberOfLines={2} style={muted}>发送将立即补充到「{task.title}」</Text> : <>
-                <Text style={{ fontSize: 15, color: colors.text, fontWeight: '600' }}>补充到原任务</Text>
-                <TextInput accessibilityLabel="补充内容" multiline value={draft} onChangeText={setDraft} editable={!busy && !pending}
-                    placeholder="例如，必须兼容旧客户端" placeholderTextColor={colors.textSecondary}
+            {input ? <Text numberOfLines={2} style={muted}>{resume ? '发送将继续原任务' : '发送将立即补充到'}「{task.title}」</Text> : <>
+                <Text style={{ fontSize: 15, color: colors.text, fontWeight: '600' }}>{resume ? '原轮次已中断' : '补充到原任务'}</Text>
+                <TextInput accessibilityLabel={resume ? '续办说明' : '补充内容'} multiline value={draft} onChangeText={setDraft} editable={!busy && !pending}
+                    placeholder={resume ? '可填写续办说明，留空按原要求继续' : '例如，必须兼容旧客户端'} placeholderTextColor={colors.textSecondary}
                     style={{ padding: 10, minHeight: 66, maxHeight: 160, fontSize: 15, borderRadius: 8,
                         textAlignVertical: 'top', color: colors.text, backgroundColor: colors.surface }} />
             </>}
-            <Text style={muted}>{input?.hasImages ? '补充仅支持文字，请移除附件。'
-                : inputTooLong || draft.length > 100000 ? '补充内容最多 100000 字。' : '不支持即时补充时将排队，等本轮结束后处理。'}</Text>
+            <Text style={muted}>{input?.hasImages ? '仅支持文字，请移除附件。'
+                : inputTooLong || draft.length > 100000 ? '最多 100000 字。'
+                : resume ? task.confirmableTurn ? '若你已手动完成，请先核对轮次，再关联结果，避免重复执行。' : '沿用原会话和权限，结果回传给原 Dot。'
+                : '不支持即时补充时将排队，等本轮结束后处理。'}</Text>
         </>}
-        {busy ? <Text accessibilityLiveRegion="polite" style={muted}>{pending ? '正在核对回执…' : '正在提交补充…'}</Text>
+        {busy ? <Text accessibilityLiveRegion="polite" style={muted}>{pending ? '正在核对回执…' : resume ? '正在核对原任务…' : '正在提交补充…'}</Text>
             : receipt && <Text accessibilityLiveRegion="polite" selectable style={{ ...muted, color: receipt.status === 'failed' ? colors.textDestructive : colors.text }}>
                 {receiptText(receipt)}
             </Text>}
         {(pending || enabled) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-            {pending ? button('核对补充回执') : <>
+            {pending ? button(resume ? '核对续办回执' : '核对补充回执') : resume ? <>
+                {task.confirmableTurn && button('关联已完成轮次', 'confirm')}
+                {button('继续原任务', 'continue')}
+            </> : <>
                 {!input && button('立即补充', 'immediate')}
                 {button('排队补充', 'queue')}
             </>}
@@ -129,39 +163,73 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input }: {
     </View>;
 }
 
-/** Resolve the URL's work item against the opened execution session before enabling either send button. */
-export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, turnID, sessionId, active, input }: {
-    dotSessionId: string; taskId: string; sendRequestID: string; turnID?: string; sessionId: string; active: boolean; input: ExecutionInput;
+/** Resolve the execution against the account's encrypted workspace, even without route parameters. */
+export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, turnID, sessionId, active, input,
+    thinking, stopEpoch, ordinary, onMode }: {
+    dotSessionId?: string; taskId?: string; sendRequestID?: string; turnID?: string; sessionId: string; active: boolean;
+    input: ExecutionInput; thinking?: boolean; stopEpoch?: number; ordinary?: boolean;
+    onMode?: (mode?: 'continue' | 'supplement' | 'checking') => void;
 }) {
     const { theme } = useUnistyles();
     const { credentials } = useAuth();
     const server = getServerUrl();
-    const dot = readTestloopDotsMetadata(useSession(dotSessionId)?.metadata);
-    const [task, setTask] = React.useState<TestloopDotWork | null>();
-    const workspaceSessionId = dot?.kind === 'dot' ? dot.workspaceSessionId : undefined;
+    const [work, setWork] = React.useState<Awaited<ReturnType<typeof readDotExecutionWork>>>();
     const [reload, refresh] = React.useReducer(n => n + 1, 0);
-    const dotId = dot?.kind === 'dot' ? dot.dotId : undefined;
-    const workspaceId = dot?.workspaceId;
+    const [failed, setFailed] = React.useState(false);
+    const validated = React.useRef<string | undefined>(undefined);
+    const identity = JSON.stringify([server, credentials?.token, sessionId, dotSessionId, taskId, sendRequestID, turnID]);
+    const modeCallback = React.useRef(onMode);
+    modeCallback.current = onMode;
     const current = () => Boolean(active && credentials?.token && sync.getCredentials()?.token === credentials.token
         && sync.getCredentials()?.secret === credentials.secret && server === getServerUrl());
     React.useEffect(() => {
-        if (!workspaceSessionId || !workspaceId || !dotId || !active) return;
+        if (!active) return;
         let valid = true;
-        setTask(undefined);
-        void readDotsWorkspace(workspaceSessionId, { schemaVersion: 1, workspaceId, requestId: randomUUID(), action: 'inspect',
-            dotId, workView: { taskId } }).then(snapshot => {
-            const work = snapshot.workbench?.detail?.selectedTask;
-            const bound = work && work.id === taskId && work.sendRequestID === sendRequestID && work.executionSessionId === sessionId
-                && (!turnID || work.turnID === turnID) && snapshot.dots.some(item => item.id === dotId && item.sessionId === dotSessionId);
-            if (valid) setTask(bound ? work : null);
-        }, () => { if (valid) setTask(null); });
-        return () => { valid = false; };
-    }, [workspaceSessionId, workspaceId, dotId, dotSessionId, active, taskId, sendRequestID, sessionId, turnID, reload, credentials?.token, credentials?.secret, server]);
-    if (!task || dot?.kind !== 'dot' || !canSupplement(task) && task.lastSupplement?.status !== 'pending') {
-        return <Pressable accessibilityRole="button" onPress={refresh} style={{ padding: 10 }}>
-            <Text style={{ color: theme.colors.textSecondary }}>{task === undefined && workspaceSessionId ? '正在核对原任务…'
-                : '原任务不可补充，请返回工作项查看状态，或点按重查。'}</Text>
-        </Pressable>;
-    }
-    return <DotWorkSupplement dotSessionId={dotSessionId} dot={dot} task={task} current={current} input={input} />;
+        let timer: ReturnType<typeof setTimeout>;
+        let attempts = 0;
+        const workspaces = () => Object.values(storage.getState().sessions).flatMap(session => {
+            const meta = readTestloopDotsMetadata(session.metadata);
+            if (meta?.kind === 'workspace') return [{ id:session.id, workspaceId:meta.workspaceId }];
+            if (dotSessionId && meta?.kind === 'dot' && session === storage.getState().sessions[dotSessionId])
+                return [{ id: meta.workspaceSessionId, workspaceId:meta.workspaceId }];
+            return [];
+        });
+        const load = async () => {
+            try {
+                if (!workspaces().length) await sync.refreshDotsSessions();
+                if (!valid || !current()) return;
+                const targets = new Map(workspaces().map(ws => [ws.id,ws]));
+                const found = (await Promise.all([...targets.values()].map(async ws => {
+                    const row = await readDotExecutionWork(ws.id, ws.workspaceId, sessionId, randomUUID(), taskId, sendRequestID);
+                    return row && (!dotSessionId || row.dotSessionId === dotSessionId) ? row : null;
+                }))).filter(row => !!row);
+                if (!valid || !current()) return;
+                const selected = found.length === 1 ? found[0] : null;
+                if (selected && turnID && validated.current !== identity && turnID !== selected.turnID) {
+                    setFailed(true);
+                    setWork(null);
+                    return;
+                }
+                if (selected) validated.current = identity;
+                setWork(selected);
+                setFailed(false);
+                // Stop and the first subsequent turn can race the collector. Poll only across that transition.
+                if (selected && !thinking && attempts++ < 12 && (selected.status === 'running'
+                    || interrupted(selected) && !selected.confirmableTurn)) timer = setTimeout(load, 2400);
+            } catch {
+                if (valid) { setFailed(true); setWork(null); }
+            }
+        };
+        void load();
+        return () => { valid = false; clearTimeout(timer); };
+    }, [active, identity, thinking, stopEpoch, reload, credentials?.token, credentials?.secret, server]);
+    const mode = work ? interrupted(work) ? 'continue' : 'supplement'
+        : failed || work === undefined ? 'checking' : undefined;
+    React.useLayoutEffect(() => { modeCallback.current?.(mode); }, [mode]);
+    if (ordinary) return null;
+    if (!work) return failed ? <Pressable accessibilityRole="button" onPress={refresh} style={{ padding: 8 }}>
+        <Text style={{ color: theme.colors.textSecondary }}>原任务核对失败，点按重查</Text>
+    </Pressable> : work === undefined ? <Text style={{ color: theme.colors.textSecondary }}>正在核对原任务…</Text> : null;
+    return <DotWorkSupplement key={JSON.stringify([work.taskId, work.sendRequestID, work.turnID, mode])}
+        dotSessionId={work.dotSessionId} dot={work} task={work} current={current} input={input} refresh={refresh} />;
 }

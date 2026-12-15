@@ -1,3 +1,4 @@
+import { continuationLink } from './turnContinuation';
 import { TaskQueue, interruptedTask, occupiesSlot, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
 import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
@@ -30,7 +31,7 @@ const preDispatchDenied = (e: unknown) => e instanceof ApiError && ['SCOPE_DENIE
 const observeRevoked = (e: unknown) => grantRevoked(e) || Boolean(preDispatchDenied(e));
 // An observation or its failure can arrive after another scheduler parked and
 // then resumed this request. Both sides of that boundary fence old results.
-const sameLease = (a: QueueTask, b: QueueTask) => (!interruptedTask(a) || a.turnID === b.turnID)
+const sameLease = (a: QueueTask, b: QueueTask) => (a.turnID === b.turnID && (!a.dispatched || a.cursor === b.cursor))
     && a.sleepLease?.phase === b.sleepLease?.phase
     && a.sleepLease?.throughSeq === b.sleepLease?.throughSeq && a.sleepLease?.afterSeq === b.sleepLease?.afterSeq;
 
@@ -86,7 +87,9 @@ export class TaskScheduler {
         }
         const work: Promise<void>[] = [];
         for (const task of tasks) {
-            if ((!occupiesSlot(task) && task.state !== 'canceling') || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
+            const confirmedWhileParked = task.sleepLease?.phase === 'parked' && interruptedTask(task)
+                && continuationLink(this.queue, task, task.turnID)?.confirmed;
+            if ((!occupiesSlot(task) && task.state !== 'canceling' && !confirmedWhileParked) || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
             // A different live dispatcher may be between its durable claim and send.
             if (task.state === 'preparing' && alive(task.ownerPID)) continue;
             if (!task.dispatched && task.state !== 'canceling') {
@@ -109,6 +112,9 @@ export class TaskScheduler {
                 if (current.state !== 'canceling' && current.dispatched && !current.legacy
                     && observation.sleeping && observation.process === 'stopped'
                     && (!observation.outcome || observation.outcome === 'running')) return;
+                // A parked send may only settle the exact confirmed terminal turn, never begin execution here.
+                if (current.sleepLease?.phase === 'parked' && current.state !== 'canceling'
+                    && (!observation.turnContinued || observation.outcome !== 'completed' || observation.externalRunning)) return;
                 if (!observation.candidateError) parkInterruptedSend(task, current, tasks, observation);
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;

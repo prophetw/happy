@@ -1139,12 +1139,10 @@ it('rebinds an interrupted task only to a matching source work-item continuation
         turnID: firstTurn,
     });
 
-    // Matching continuation message from work-a's execution session rebinds work-a to turn-continued.
-    appendMsg('manual-continue-1', {
-        role: 'user',
-        content: { type: 'text', text: 'Please focus on section 2 instead.' },
-        meta: { sentFrom: 'web', dotSendRequestId: liveTask.requestID, dotTaskId: 'dot-task-a' },
-    });
+    // The new input must have a durable grant-scoped continuation receipt.
+    const resume = await f.call('sessions.send', { sessionID: session.sessionID, requestID: 'continue-1',
+        sendRequestID: liveTask.requestID, turnID: firstTurn, delivery: 'continue', text: 'Please focus on section 2 instead.' });
+    expect(resume.data.deliveryState).toBe('delivered');
     appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-continued', time: Date.now(), ev: { t: 'turn-start' } } });
     await f.tick();
     expect((await f.call('requests.get', { requestID: 'work-a' })).data).toMatchObject({
@@ -1168,7 +1166,7 @@ it('rebinds an interrupted task only to a matching source work-item continuation
     });
 }, 30000);
 
-it('rebinds an interrupted task even when the matching continuation message arrives before turn-end(cancelled) flushes', async () => {
+it('requires explicit confirmation when a manual input beats turn-end(cancelled) to Relay', async () => {
     const f = setup(2);
     const session = await f.create('fast-continue-session');
     await f.send(session.sessionID, 'work-fast', 'work-fast.txt');
@@ -1185,24 +1183,83 @@ it('rebinds an interrupted task even when the matching continuation message arri
     const firstTurn = f.messages(session.sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn;
 
     // Fast-send race: user sends matching continuation BEFORE old turn-end(cancelled) is written, then turn-fast-2 starts & finishes.
-    appendMsg('manual-fast-1', {
+    appendMsg('439ff746-c3ad-4579-a50a-75af75994f7b', {
         role: 'user',
         content: { type: 'text', text: 'Updated requirement right after Stop.' },
-        meta: { sentFrom: 'web', dotSendRequestId: liveTask.requestID, dotTaskId: 'dot-task-fast' },
+        meta: { sentFrom: 'web' },
     });
     appendMsg(null, { role: 'session', content: { role: 'agent', turn: firstTurn, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } });
     appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'turn-start' } } });
     await f.tick();
     expect((await f.call('requests.get', { requestID: 'work-fast' })).data).toMatchObject({
-        executionState: 'running',
-        turnID: 'turn-fast-2',
+        executionState: 'blocked',
+        turnID: firstTurn,
     });
 
     appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'text', text: 'Fast continued answer' } } });
-    appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    const confirmSeq = appendMsg(null, { role: 'session', content: { role: 'agent', turn: 'turn-fast-2', time: Date.now(), ev: { t: 'turn-end', status: 'completed' } } });
+    await f.tick();
+    expect((await f.call('sessions.send', { sessionID:session.sessionID, requestID:'confirm-fast',
+        sendRequestID: liveTask.requestID, turnID: firstTurn, delivery:'confirm',
+        confirmTurnID:'turn-fast-2', confirmSeq, text:'确认关联' })).data.deliveryState).toBe('delivered');
     await f.tick();
     expect((await f.call('requests.get', { requestID: 'work-fast' })).data).toMatchObject({
         executionState: 'completed',
         turnID: 'turn-fast-2',
     });
+}, 30000);
+
+for (const history of [false, true]) it('binds only a verified interrupted send via ' + (history ? 'confirmation' : 'continuation'), async () => {
+    const f = setup(1);
+    const { sessionID } = await f.create('resume-check');
+    const first = await f.send(sessionID, 'paused-send');
+    await f.tick();
+    await until(() => f.messages(sessionID).some(m => m.content?.content?.ev?.t === 'turn-start'));
+    const turnID = f.messages(sessionID).find(m => m.content?.content?.ev?.t === 'turn-start').content.content.turn;
+    const append = (content: unknown, localId?: string) => {
+        const seq = f.messages(sessionID).length + 1;
+        appendFileSync(join(f.root, 'sessions', sessionID, 'events'), JSON.stringify({ id: 'm' + seq, seq, content, localId }) + '\n');
+        return seq;
+    };
+    const turn = (turn: string, status?: string) => append({role:'session',content:{role:'agent',turn,time:Date.now(),
+        ev:status ? {t:'turn-end',status} : {t:'turn-start'}}});
+    turn(turnID, 'cancelled');
+    await f.tick();
+    const input = { sessionID, requestID:'resume-1', sendRequestID:'paused-send', turnID, text:'resume.txt', delivery:'continue' };
+    const user = { role: 'user', content: { type:'text', text:'继续' }, meta:{sentFrom:'web'} };
+    append({...user,meta:{...user.meta,dotTaskId:'wrong',dotSendRequestId:'paused-send'}}, 'other');
+    turn('unrelated'); turn('unrelated','completed');
+    await f.tick();
+    const receipt = () => f.worker.queue.taskById(first.queueID)!;
+    expect(receipt()).toMatchObject({state:'blocked',turnID});
+    if (history) {
+        append(user, '0d76661f-8785-45b9-bbf1-bcf70beeb93a');
+        turn('manual');
+        Object.assign(input, {delivery:'confirm',confirmTurnID:'manual',confirmSeq:turn('manual','completed')});
+        await f.tick();
+        expect(receipt()).toMatchObject({state:'blocked',turnID});
+    }
+    const before = f.messages(sessionID).length;
+    for (const extra of [{turnID:'wrong'}, {sendRequestID:'missing'}, ...(history ? [{confirmSeq:before+1},{confirmTurnID:'unrelated'}] : [])]) {
+        const result = await f.call('sessions.send', {...input,...extra,requestID:'wrong-'+JSON.stringify(extra).length+Object.keys(extra)[0]});
+        expect(result.data.deliveryState).toBe('failed');
+    }
+    const twin = fixtureWorker(f.root);
+    const results = await Promise.all([f.call('sessions.send',input),twin.call('sessions.send',{...input,requestID:'resume-2'})]);
+    expect(results.filter(r => r.data.deliveryState === 'delivered')).toHaveLength(1);
+    expect(f.messages(sessionID)).toHaveLength(before + (history ? 0 : 1));
+    const winner = results.find(r => r.data.deliveryState === 'delivered')!.data;
+    expect((await twin.call('requests.get',{requestID:winner.requestID})).data).toEqual(winner);
+    if (!history) {
+        turn('next'); turn(turnID,'cancelled');
+        await twin.worker.scheduler.tick();
+        expect(receipt()).toMatchObject({state:'running',turnID:'next'});
+        turn('next','cancelled'); await f.tick();
+        expect(receipt()).toMatchObject({state:'blocked',turnID:'next'});
+        expect((await f.call('sessions.send',{...input,turnID:'next',requestID:'resume-3'})).data.deliveryState).toBe('delivered');
+        turn('last'); turn('last','completed');
+    }
+    await fixtureWorker(f.root).worker.scheduler.tick();
+    expect(receipt()).toMatchObject({state:'completed',turnID:history?'manual':'last',seq:1,requestID:'paused-send'});
+    expect(f.worker.queue.tasks()).toHaveLength(1);
 }, 30000);

@@ -426,7 +426,8 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         { agent: 'codebuddy', permissionMode: 'default' },
         { agent: 'agy', permissionMode: 'default' },
         { agent: 'agy', permissionMode: 'default', delayedEnd: true },
-    ])('allows idle sleep and single manual/Dot wake past a dormant interruption for $agent (delayed end: $delayedEnd)', async ({ agent, permissionMode, delayedEnd }) => {
+        { agent: 'agy', permissionMode: 'default', explicit: true },
+    ])('allows idle sleep and single manual/Dot wake past a dormant interruption for $agent (delayed end: $delayedEnd, explicit: $explicit)', async ({ agent, permissionMode, delayedEnd, explicit }) => {
         const f = createClosedLoopFixture();
         const created = await f.call('tasks.create', {
             requestID: `create-dormant-${agent}`, machineID: 'machine', projectID: 'project',
@@ -571,10 +572,22 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
             state: 'waiting-resource', reason: 'session_turn', dispatched: false,
         });
 
-        // 8. User sends explicit Dot continuation (with dotSendRequestId === origReqID) while sleeping -> single authorized wake -> rebinds & settles origReqID -> releases queued successor!
+        if (explicit) {
+            const reply = await f.call('sessions.send', { sessionID, requestID: 'explicit-wake', sendRequestID: origReqID,
+                turnID: oldTurnID, delivery: 'continue', text: 'wake-original.txt' });
+            expect(reply.data?.deliveryState, JSON.stringify(reply)).toBe('delivered');
+            expect(occupiesSlot(original())).toBe(true);
+            const seq = f.messages(sessionID).find(m => m.seq > tailSeq && m.content?.role === 'user')!.seq;
+            writeFileSync(join(f.root, 'sessions', sessionID, 'release-' + seq), '');
+            await until(async () => { await f.worker.tick(); return original().state === 'completed'; });
+            expect(original().turnID).not.toBe(oldTurnID);
+            return;
+        }
+
+        // 8. A manual wake must still reacquire resources. Only explicit confirmation can settle the original send.
         const wakeSeq = f.appendManualMessage(sessionID, `dot-continue-${agent}.txt`, {
             localId: MANUAL_UUID_2,
-            meta: { sentFrom: 'web', dotSendRequestId: origReqID, dotTaskId: 'dot-card-1' },
+            meta: { sentFrom: 'web' },
         });
         expect(await f.worker.authorizeTaskManualWake(sessionID, { ...parked, userID: 'other-user' }, tailSeq)).toBeNull();
         const authorized = await f.worker.authorizeTaskManualWake(sessionID, parked, manualSeq);
@@ -603,7 +616,12 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         writeFileSync(join(f.root, 'sessions', sessionID, `release-${wakeSeq}`), '');
         await until(() => f.messages(sessionID).some(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end' && m.content?.content?.ev?.status === 'completed'));
 
-        // After wake finishes, origReqID is properly settled by explicit dotSendRequestId and no duplicate wake is authorized.
+        await f.worker.tick();
+        expect(original()).toMatchObject({ state:'blocked', turnID:oldTurnID });
+        const end = f.messages(sessionID).find(m => m.seq > wakeSeq && m.content?.content?.ev?.t === 'turn-end')!;
+        const confirm = await f.call('sessions.send', { requestID:'confirm-wake', sessionID, sendRequestID:origReqID,
+            turnID:oldTurnID, delivery:'confirm', confirmTurnID:end.content.content.turn, confirmSeq:end.seq, text:'确认关联' });
+        expect(confirm.data.deliveryState).toBe('delivered');
         await until(async () => {
             await f.worker.tick();
             return f.worker.queue.tasks().find(t => t.requestID === origReqID)?.state === 'completed';

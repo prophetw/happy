@@ -6,12 +6,15 @@ import { obj } from '../sessionRead';
 import { canonicalBody } from './auth';
 import { ApiError, type Connection, type sendSchema } from './schema';
 import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
+import { interruptedTask, type QueueTask } from './taskQueue';
+import { claimContinuation, continuationLink, verifyManualTurn } from './turnContinuation';
 import { withWorkspaceAccess } from './taskWorkspaces';
 
 type Entry = RecordEntry & {
     sessionID: string; sendRequestID: string; targetTurnID?: string; authorization: string;
     state: 'sending' | 'delivered' | 'queued' | 'pending' | 'failed'; reason?: string;
     mergedIntoTaskID?: string;
+    continuation?: true;
 };
 
 /** The machine ledger is shared across Worker handoffs. Keep supplemental
@@ -104,6 +107,23 @@ export class TurnSteering {
         const entry = this.journal.get(requestID);
         if (!entry) return;
         if (entry.machineID !== this.grant.machineID || entry.authorization !== this.authorization) throw new ApiError('SCOPE_DENIED', 403);
+        if (entry.continuation && entry.state === 'sending' && entry.targetTurnID) {
+            const task = this.queue.taskByRequest(this.grant.id, entry.sendRequestID);
+            const link = task && continuationLink(this.queue, task, entry.targetTurnID);
+            if (link?.operationID === entry.requestID) {
+                if (link.confirmed) return this.save(entry,'delivered','continuation_confirmed');
+                const session = await this.session(entry.sessionID);
+                let cursor = entry.cursor!;
+                for (let i = 0; i < 100; i++) {
+                    const page = await this.transport.messages(session, cursor, 100);
+                    if (page.messages.some(row => row.localId === 'automation:' + link.localID && obj(row.content).role === 'user'))
+                        return this.save(entry,'delivered','continuation_submitted');
+                    if (!page.hasMore || !page.messages.length) break;
+                    cursor = page.messages.at(-1)!.seq;
+                }
+            }
+            return this.receipt(entry);
+        }
         if ((entry.state === 'sending' || entry.state === 'pending') && !entry.reason && this.transport.steer) {
             // Read-only even after a restart, timeout, or turn change. A late
             // unsupported answer does not authorize another mutation here.
@@ -119,7 +139,55 @@ export class TurnSteering {
         return this.receipt(entry);
     }
 
-    async send(sessionID: string, body: z.infer<typeof sendSchema>, workspace?: Workspace) {
+    private async continueTurn(entry: Entry, body: z.infer<typeof sendSchema>, task: QueueTask | undefined,
+        workspace: Workspace | undefined, wake?: (t: QueueTask) => Promise<boolean>) {
+        const previous = this.journal.get(entry.requestID);
+        if (previous) {
+            if (previous.fingerprint !== entry.fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            return this.lookup(entry.requestID);
+        }
+        const reject = (reason = 'steer_target_changed') => {
+            if (!this.journal.claim({ ...entry, state: 'failed', reason })) {
+                if (this.journal.get(entry.requestID)?.fingerprint !== entry.fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                return this.lookup(entry.requestID);
+            }
+            return this.receipt({ ...entry, state: 'failed', reason });
+        };
+        if (!task || !interruptedTask(task) || task.turnID !== body.turnID || task.sessionID !== entry.sessionID
+            || task.workerID !== this.grant.workerID || task.authorization !== entry.authorization
+            || !workspace || workspace.id !== task.workspaceID || workspace.grantID !== task.grantID
+            || workspace.retirement || workspace.execution.candidate || workspace.sessionID !== task.sessionID) return reject();
+        const session = await this.session(entry.sessionID);
+        const meta = obj(session.metadata);
+        if (meta.path !== workspace.cwd || meta.happyTask && obj(meta.happyTask).taskId !== workspace.id
+            || workspace.resolvedOptions && meta.flavor !== obj(workspace.resolvedOptions).agent) return reject();
+        const confirmed = body.delivery === 'confirm' ? { turnID: body.confirmTurnID!, seq: body.confirmSeq! } : undefined;
+        if (confirmed) {
+            if (!await verifyManualTurn(this.transport, session, task, confirmed)) return reject('continuation_unverified');
+        } else if (wake && !await wake(task)) return reject('continuation_wake_unavailable');
+        return withWorkspaceAccess(this.queue, workspace.id, async () => {
+            await this.check();
+            const current = await this.session(entry.sessionID);
+            if (obj(current.metadata).path !== workspace.cwd || current.seq !== session.seq) return reject();
+            entry.continuation = true;
+            entry.cursor = task.cursor;
+            entry.state = 'sending';
+            if (!this.journal.claim(entry)) {
+                if (this.journal.get(entry.requestID)?.fingerprint !== entry.fingerprint) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                return this.lookup(entry.requestID);
+            }
+            const link = claimContinuation(this.queue, task, entry.requestID, this.grant.machineID, confirmed);
+            if (!link) return this.save(entry, 'failed', 'steer_target_changed');
+            if (confirmed) return this.save(entry, 'delivered', 'continuation_confirmed');
+            try {
+                const sent = await this.transport.send(current, link.localID!, body.text);
+                if (sent.seq > task.cursor && sent.id) return this.save(entry, 'delivered', 'continuation_submitted');
+            } catch { /* Only the persisted Relay localId can resolve a lost response. */ }
+            return this.receipt(entry);
+        });
+    }
+
+    async send(sessionID: string, body: z.infer<typeof sendSchema>, workspace?: Workspace, wake?: (task: QueueTask) => Promise<boolean>) {
         const { requestID, text, turnID, sendRequestID } = body;
         if (!sendRequestID) throw new ApiError('INVALID_REQUEST');
         const workspaceID = workspace?.id;
@@ -127,6 +195,8 @@ export class TurnSteering {
         const entry: Entry = { requestID, method: 'sessions.send', sessionID, machineID: this.grant.machineID,
             sendRequestID, targetTurnID: turnID ?? target?.turnID, authorization: this.authorization,
             seq: target?.seq, messageID: target?.messageID, fingerprint: hash(canonicalBody({ sessionID, ...body })), state: 'pending' };
+        if (body.delivery === 'continue' || body.delivery === 'confirm')
+            return this.continueTurn(entry, body, target ?? undefined, workspace, wake);
         if (!target || target.legacy || target.endedAt || target.workerID !== this.grant.workerID || target.sessionID !== sessionID
             || target.authorization !== this.authorization || target.workspaceID !== workspaceID
             || !['queued','waiting-resource','preparing','running'].includes(target.state)

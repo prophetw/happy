@@ -33,6 +33,7 @@ vi.mock('@react-navigation/native', async () => {
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
 vi.mock('react-native-mmkv', () => ({ MMKV: class { getString() { return undefined; } } }));
+vi.mock('@/components/dots/DotHostReadCard', () => ({ DotHostReadCard: () => null }));
 vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-host' ? { id, metadata: {displayName: '工作站'} } : null,
     storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : mocks.sessions[id] ?? null }));
@@ -704,12 +705,9 @@ it('binds execution composer to the original work and reconciles a lost acknowle
         projectID: 'project', goalPhase: null, instruction: '验收', runId: null, reason: null, nextWakeAt: null, finishedAt: null,
         executionSessionId: 'actual-session', executionOutcome: null, businessVerification: 'unverified', steps: [], result: null,
         resultTruncated: false, turnID, sendRequestID };
-    const detail = { dotId, taskTotal: 1, tasks: [task], memory: null, selectedTask: task };
     mocks.rpc.mockImplementation(async (_session, method, req) => {
-        if (method === 'testloop-dots-read') return {
-            schemaVersion: 1, workspaceId, requestId: req.requestId, revision: 1, ok: true,
-            dots: [{ id: dotId, status: 'active', sessionId: dotSessionId, instruction: '', name: '测试' }],
-            workbench: { schemaVersion: 1, revision: 1, asOf: '2026-12-01', dots: [], detail },
+        if (method === 'testloop-dots-read' && req.action === 'execution-work') return {
+            ...req, ok: true, executionSessionId: task.executionSessionId, work: { ...task, taskId: task.id, dotId, dotSessionId },
         };
         if (req.operation === 'supplement') throw Error('lost');
         return { ok: true, data: { ...req, status: 'delivered' } };
@@ -736,6 +734,34 @@ it('binds execution composer to the original work and reconciles a lost acknowle
         expect(input.send.current).toBeNull();
     }
     expect(writes()).toHaveLength(2);
+    await act(async () => renderer.unmount());
+});
+
+it.each(['web', 'ios', 'android'])('resolves an interrupted task on direct entry on %s and requires historical confirmation', async platform => {
+    mocks.platform = platform;
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    mocks.sessions.ws = { id: 'ws', metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId } } };
+    const work = { dotId: '22222222-2222-4222-8222-222222222222', dotSessionId: 'dot', taskId: '66666666-6666-4666-8666-666666666666',
+        title: '验收', status: 'awaiting_user', reason: 'hosted_task_continuation_unverified',
+        sendRequestID: 'send', turnID: 'old', confirmableTurn: { turnID: 'manual', seq: 24 } };
+    mocks.rpc.mockImplementation(async (_session, method, req) => method === 'testloop-dots-read'
+        ? { ...req, ok: true, work } : { ok: true, data: { ...req, status: 'delivered', reason: 'continuation_confirmed' } });
+    const clearMessage = vi.fn();
+    const input = { composer: { current: { getMessage: () => '保留草稿', clearMessage } },
+        send: { current: null as (() => void) | null }, hasImages: false };
+    const props = { active: true, sessionId: 'execution', input };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, props)); });
+    const writes = () => mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dots-command').map(call => call[2]);
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await pressControl(renderer, '关联已完成轮次');
+    expect(writes()).toHaveLength(0);
+    await pressControl(renderer, '关联已完成轮次');
+    expect(writes()).toEqual([expect.objectContaining({ delivery: 'confirm', executionSessionId: 'execution',
+        turnID: 'old', confirmTurnID: 'manual', confirmSeq: 24, sendRequestID: 'send' })]);
+    expect(clearMessage).not.toHaveBeenCalled();
+    await act(async () => renderer.update(React.createElement(DotExecutionSupplement, { ...props, ordinary: true })));
+    expect(input.send.current).toBeNull();
     await act(async () => renderer.unmount());
 });
 
