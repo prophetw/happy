@@ -194,7 +194,7 @@ export const dotSupplementReceipt = z.object({
     status: z.enum(['delivered', 'pending', 'queued', 'failed']), reason: z.string().max(500).optional(),
 });
 const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
-    requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
+    requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canCloseUnverifiedCreate: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
     turnID: z.string().min(1).max(200).optional(), lastSupplement: dotSupplementReceipt.optional(),
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
@@ -464,6 +464,15 @@ export function testloopWorkQueueReason(reason: string): string {
         WORKTREE_BINDING_CHANGED: '会话工作目录绑定已变化，本次未发出。',
         authorization_revoked: '执行授权已失效，需要更新授权后继续。',
         authorization_revoked_execution_unconfirmed: '执行授权已失效，原任务是否停止仍待确认。',
+        SPAWN_EXITED_UNVERIFIED: '执行进程已退出，会话注册结果未确认（SPAWN_EXITED_UNVERIFIED）；任务正文尚未发出。',
+        SPAWN_REGISTRATION_PENDING: '执行进程已启动，正在等待会话注册回执（SPAWN_REGISTRATION_PENDING）；任务正文尚未发出。',
+        SPAWN_EVIDENCE_UNAVAILABLE: '执行端缺少原启动证据，会话注册结果未确认（SPAWN_EVIDENCE_UNAVAILABLE）；任务正文尚未发出。',
+        SPAWN_NOT_CONFIRMED: '执行端未能确认会话注册结果（SPAWN_NOT_CONFIRMED）；任务正文尚未发出。',
+        SPAWN_NOT_STARTED: '执行端已确认进程未启动（SPAWN_NOT_STARTED），本次创建已结束。',
+        SPAWN_EXITED_BEFORE_SESSION_REQUEST: '执行进程已在请求会话前退出（SPAWN_EXITED_BEFORE_SESSION_REQUEST），本次创建已结束。',
+        hosted_task_launch_abandoned: '已终止等待原创建回执并阻断迟到首消息发送；原任务正文未发出。',
+        launch_abandoned_exited_unverified: '原进程已退出且未登记本地会话，已阻断迟到首消息发送；可在新会话安全继续。',
+        launch_abandoned_acceptance_unverified: '已停止自动观察并阻断迟到首消息发送，但原创建远程是否受理未排除，暂不自动续办。',
     };
     return labels[reason] ?? reason;
 }

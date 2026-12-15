@@ -1213,3 +1213,57 @@ it('displays frozen workerInstructions versions and texts on the original work c
     expect(JSON.stringify(renderer.toJSON())).not.toContain('历史Dot补充规则');
     await act(async () => renderer.unmount());
 });
+
+it('shows understandable wait reason, stop-launch-watch and continue-launch controls for unverified creates', async () => {
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const task: any = {
+        id: '33333333-3333-4333-8333-333333333333', title: '未确认创建任务', kind: 'delegate',
+        status: 'observing', statusLabel: '派发交接待确认', workSection: 'attention', needsReview: false,
+        createRequestID: 'ht_first_unverified_1', executionSessionId: null, reason: 'SPAWN_EXITED_UNVERIFIED',
+        canCloseUnverifiedCreate: true, canDismiss: true,
+        nextWakeAt: new Date(Date.now() + 60000).toISOString(),
+        recovery: '执行进程已退出，会话注册结果仍待核实，任务正文尚未发出。',
+        instruction: '原任务正文', steps: [], businessVerification: 'unverified', result: null, resultTruncated: false,
+    };
+    const props = { session: { id: 'dot-session', presence: 'online' } as any, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111',
+            workspaceSessionId: 'workspace-session', dotId }, children: () => null };
+    mocks.data = { projection: {
+        snapshot: { ok: true, dots: [{ id: dotId, sessionId: 'dot-session', instruction: 'Dot职责' }] },
+        details: { [dotId]: { data: { dotId, tasks: [task], taskTotal: 1, memory: null } } },
+    } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '查看工作项：未确认创建任务');
+    const modalText = () => renderer.root.findByType('Modal').findAllByType('Text')
+        .map((n: any) => Array.isArray(n.props.children) ? n.props.children.join('') : String(n.props.children ?? '')).join('\n');
+    expect(modalText()).toContain('执行进程已退出，会话注册结果未确认（SPAWN_EXITED_UNVERIFIED）；任务正文尚未发出。');
+    expect(modalText()).toContain('下次核对回执');
+    expect(modalText()).not.toContain('最早执行时间');
+
+    mocks.confirm.mockResolvedValueOnce(true);
+    mocks.actOnWork.mockResolvedValueOnce('canceled');
+    await pressControl(renderer, '核对并终止等待');
+    expect(mocks.actOnWork).toHaveBeenCalledExactlyOnceWith({
+        operation: 'stop-launch-watch', dotId, dotSessionId: 'dot-session',
+        taskId: task.id, createRequestID: 'ht_first_unverified_1',
+    });
+
+    // After stopping, task becomes canceled with safe continuation available
+    task.status = 'canceled';
+    task.statusLabel = '已终止等待 · 首消息未发';
+    task.canCloseUnverifiedCreate = undefined;
+    task.canContinueInNewSession = true;
+    task.reason = 'hosted_task_launch_abandoned';
+    task.queueReason = 'launch_abandoned_exited_unverified';
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(panelControl(renderer, '核对并终止等待')).toBeUndefined();
+    mocks.actOnWork.mockResolvedValueOnce('pending');
+    await pressControl(renderer, 'dots.continueArchived');
+    expect(mocks.actOnWork).toHaveBeenLastCalledWith({
+        operation: 'continue-launch', dotId, dotSessionId: 'dot-session',
+        taskId: task.id, createRequestID: 'ht_first_unverified_1',
+    });
+    await act(async () => renderer.unmount());
+});

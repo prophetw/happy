@@ -111,6 +111,33 @@ it('validates archived continuation replies against the original send and new ta
     await expect(requestDotWorkAction('workspace-session', workspaceId, action)).resolves.toBe('finished');
 });
 
+it('validates stop-launch-watch and continue-launch replies against the original createRequestID', async () => {
+    const stopAction = { operation: 'stop-launch-watch' as const, dotId, dotSessionId: 'dot-session', taskId: requestId, createRequestID: 'ht_first_orig' };
+    for (const status of ['canceled', 'recovered', 'finished', 'pending'] as const) {
+        mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, action: 'work-action', workspaceId, ...stopAction, status } });
+        await expect(requestDotWorkAction('workspace-session', workspaceId, stopAction)).resolves.toBe(status);
+    }
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, action: 'work-action', workspaceId, ...stopAction, createRequestID: 'other', status: 'canceled' } });
+    await expect(requestDotWorkAction('workspace-session', workspaceId, stopAction)).rejects.toThrow('dots_command_invalid_response');
+
+    const contAction = { operation: 'continue-launch' as const, dotId, dotSessionId: 'dot-session', taskId: requestId, createRequestID: 'ht_first_orig' };
+    const contReply = { schemaVersion: 1, action: 'work-action', workspaceId, ...contAction, status: 'pending',
+        continuationTaskId: otherRequest, continuationSessionId: 'session_new', continuationCreateRequestID: 'ht_new_create',
+        continuationSendRequestID: 'ht_new_send', continuationStatus: 'running' };
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: contReply });
+    await expect(requestDotWorkAction('workspace-session', workspaceId, contAction)).resolves.toBe('pending');
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: { schemaVersion: 1, action: 'work-action', workspaceId, ...contAction, status: 'recovered' } });
+    await expect(requestDotWorkAction('workspace-session', workspaceId, contAction)).resolves.toBe('recovered');
+    for (const patch of [
+        { createRequestID: 'other-create' }, { continuationTaskId: requestId },
+        { continuationCreateRequestID: 'ht_first_orig' }, { continuationSendRequestID: 'ht_first_orig' },
+        { status: 'recovered', continuationTaskId: otherRequest },
+    ]) {
+        mocks.rpc.mockResolvedValueOnce({ ok: true, data: { ...contReply, ...patch } });
+        await expect(requestDotWorkAction('workspace-session', workspaceId, contAction)).rejects.toThrow('dots_command_invalid_response');
+    }
+});
+
 function scope(account = 'account-a', serverUrl = 'https://relay.example') {
     const key = Buffer.alloc(32, account === 'account-a' ? 7 : 8);
     return { workspaceId, sessionId: 'workspace-session', serverUrl, encryption: {

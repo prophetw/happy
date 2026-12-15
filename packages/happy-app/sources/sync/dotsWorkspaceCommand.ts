@@ -325,14 +325,22 @@ export async function requestDotSupplement(sessionId: string, action: DotSupplem
 }
 
 export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: string } & (
-    { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask } | { operation:'restore' } | {operation:'refresh-closeout';sendRequestID:string} | {operation:'retry-create';createRequestID:string} | { operation: 'cancel'; sendRequestID: string } | { operation: 'continue-archived'; sendRequestID: string }
+    { operation: 'dismiss'; releasedTask?: WorkspaceDiscardTask }
+    | { operation:'restore' }
+    | { operation:'refresh-closeout'; sendRequestID:string }
+    | { operation:'retry-create'; createRequestID:string }
+    | { operation:'stop-launch-watch'; createRequestID:string }
+    | { operation:'continue-launch'; createRequestID:string }
+    | { operation: 'cancel'; sendRequestID: string }
+    | { operation: 'continue-archived'; sendRequestID: string }
 );
 const continuationRequestID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const continuationReply = z.object({ continuationTaskId: z.string().uuid(), continuationSessionId: z.string().max(200).regex(/^[A-Za-z0-9_-]+$/).optional(),
     continuationCreateRequestID: continuationRequestID, continuationSendRequestID: continuationRequestID.optional(), continuationStatus: z.string().min(1).max(80) });
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
     dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), createRequestID:z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
-    operation: z.enum(['cancel', 'dismiss', 'restore','retry-create','refresh-closeout','continue-archived']), status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending']) })
+    operation: z.enum(['cancel', 'dismiss', 'restore','retry-create','stop-launch-watch','continue-launch','refresh-closeout','continue-archived']),
+    status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending', 'recovered']) })
     .merge(continuationReply.partial());
 const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
     z.object({ ok: z.literal(false), error: z.string() })]);
@@ -344,21 +352,35 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
     if (!envelope.success) throw new Error('dots_command_invalid_response');
     if (!envelope.data.ok) throw new Error(envelope.data.error);
     const reply = envelope.data.data;
-    const validContinuation = action.operation !== 'continue-archived' || reply.sendRequestID === action.sendRequestID
+    const noContinuationFields = !reply.continuationTaskId && !reply.continuationSessionId && !reply.continuationCreateRequestID
+        && !reply.continuationSendRequestID && !reply.continuationStatus;
+    const validArchivedContinuation = action.operation !== 'continue-archived' || reply.sendRequestID === action.sendRequestID
         && (reply.status === 'finished'
-            ? !reply.continuationTaskId && !reply.continuationSessionId && !reply.continuationCreateRequestID
-                && !reply.continuationSendRequestID && !reply.continuationStatus
+            ? noContinuationFields
             : reply.status === 'pending' && reply.continuationTaskId !== action.taskId && continuationReply.safeParse(reply).success
                 && reply.continuationCreateRequestID !== action.sendRequestID && reply.continuationSendRequestID !== action.sendRequestID
                 && reply.continuationSendRequestID !== reply.continuationCreateRequestID);
+    const validLaunchContinuation = action.operation !== 'continue-launch' || reply.createRequestID === action.createRequestID
+        && reply.sendRequestID === undefined
+        && (reply.status === 'recovered' || reply.status === 'finished'
+            ? noContinuationFields
+            : reply.status === 'pending' && reply.continuationTaskId !== action.taskId && continuationReply.safeParse(reply).success
+                && reply.continuationCreateRequestID !== action.createRequestID && reply.continuationSendRequestID !== action.createRequestID
+                && reply.continuationSendRequestID !== reply.continuationCreateRequestID);
+    const expectedCreateID = action.operation === 'retry-create' || action.operation === 'stop-launch-watch' || action.operation === 'continue-launch'
+        ? action.createRequestID : undefined;
     if (reply.workspaceId !== workspaceId || reply.dotId !== action.dotId || reply.dotSessionId !== action.dotSessionId
         || reply.taskId !== action.taskId || reply.operation !== action.operation
         || (reply.releasedTask ? action.operation!=='dismiss'||!action.releasedTask
             || reply.releasedTask.queueID!==action.releasedTask.queueID||reply.releasedTask.requestID!==action.releasedTask.requestID
             || reply.releasedTask.grantID!==action.releasedTask.grantID || reply.releasedTask.state!==action.releasedTask.state || reply.releasedTask.sessionID!==action.releasedTask.sessionID : action.operation==='dismiss'&&!!action.releasedTask)
-        || reply.createRequestID !== (action.operation==='retry-create' ? action.createRequestID : undefined)
-        || !validContinuation
-        || (action.operation==='refresh-closeout' ? reply.status!=='checked' || reply.sendRequestID!==action.sendRequestID : action.operation==='retry-create' ? !['pending','finished'].includes(reply.status) || reply.sendRequestID!==undefined : action.operation==='continue-archived' ? false : action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
+        || reply.createRequestID !== expectedCreateID
+        || !validArchivedContinuation || !validLaunchContinuation
+        || (action.operation==='refresh-closeout' ? reply.status!=='checked' || reply.sendRequestID!==action.sendRequestID
+            : action.operation==='retry-create' ? !['pending','finished'].includes(reply.status) || reply.sendRequestID!==undefined
+            : action.operation==='stop-launch-watch' ? !['canceled','recovered','finished','pending'].includes(reply.status) || reply.sendRequestID!==undefined
+            : action.operation==='continue-archived' || action.operation==='continue-launch' ? false
+            : action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
             : reply.sendRequestID !== undefined || reply.status !== (action.operation === 'dismiss' ? 'dismissed' : 'restored')))
         throw new Error('dots_command_invalid_response');
     return reply.status;
