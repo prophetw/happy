@@ -9,7 +9,7 @@ export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pend
     manualTurnCompletedAfterAdmission?: boolean;
     manualTurnInterruptedAfterAdmission?: boolean;
     /** Synchronous local owner recheck inside the same transaction as release. */
-    idleCheckpoint?: () => { afterSeq: number; throughSeq: number } | undefined;
+    idleCheckpoint?: () => { afterSeq: number; manualStartSeq: number; throughSeq: number } | undefined;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 type Sent = { seq: number; id: string };
@@ -43,8 +43,9 @@ function parkInterruptedSend(task: QueueTask, current: QueueTask, tasks: readonl
         || current.cursor !== observation.cursor || current.cursor <= current.seq
         || tasks.some(other => other.sessionID === current.sessionID && other.id !== current.id && occupiesSlot(other))) return;
     const checkpoint = observation.idleCheckpoint();
-    if (checkpoint && checkpoint.afterSeq > Math.max(current.cursor, current.sleepLease?.throughSeq ?? 0)
-        && checkpoint.throughSeq > checkpoint.afterSeq)
+    if (checkpoint && checkpoint.afterSeq > Math.max(current.seq, current.sleepLease?.throughSeq ?? 0)
+        && checkpoint.afterSeq !== current.cursor && checkpoint.manualStartSeq > Math.max(current.cursor, checkpoint.afterSeq)
+        && checkpoint.throughSeq > checkpoint.manualStartSeq)
         current.sleepLease = { phase: 'parked', afterSeq: checkpoint.afterSeq, throughSeq: checkpoint.throughSeq };
 }
 

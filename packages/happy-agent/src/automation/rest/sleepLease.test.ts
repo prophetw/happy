@@ -20,7 +20,7 @@ const interrupted: Observation = {
 };
 const idle: Observation = {
     ...interrupted, process: 'stopped', sleeping: true, laterTurnCompleted: true,
-    idleCheckpoint: () => ({ afterSeq: 4, throughSeq: 6 }),
+    idleCheckpoint: () => ({ afterSeq: 4, manualStartSeq: 5, throughSeq: 6 }),
 };
 const running: Observation = { process: 'running', outcome: 'running', cursor: 2 };
 
@@ -78,7 +78,9 @@ it('parks only on confirmed idle exit, preserves session order and dispatches on
     for (const changed of [
         { process: 'running' }, { process: 'unknown' }, { process: 'stopping' }, { laterTurnCompleted: false },
         { pendingInput: true }, { externalRunning: true }, { idleCheckpoint: undefined },
-        { idleCheckpoint: () => ({ afterSeq: 3, throughSeq: 6 }) },
+        { idleCheckpoint: () => ({ afterSeq: 3, manualStartSeq: 5, throughSeq: 6 }) },
+        { idleCheckpoint: () => ({ afterSeq: 2, manualStartSeq: 3, throughSeq: 6 }) },
+        { idleCheckpoint: () => ({ afterSeq: 4, manualStartSeq: 5, throughSeq: 5 }) },
     ]) {
         vi.setSystemTime(Date.now() + 30 * 86400000);
         await f.observe({ ...idle, ...changed });
@@ -111,7 +113,7 @@ it('parks only on confirmed idle exit, preserves session order and dispatches on
     expect(f.queue.reacquireSleepLease(parked, [])).toBe(false);
     await f.observe(idle); // same checkpoint cannot be used to release twice
     expect(f.holder()).toEqual(['send']);
-    await f.observe({ ...idle, idleCheckpoint: () => ({ afterSeq: 7, throughSeq: 10 }) });
+    await f.observe({ ...idle, idleCheckpoint: () => ({ afterSeq: 7, manualStartSeq: 8, throughSeq: 10 }) });
     expect(f.holder()).toEqual([]);
     expect(reopened.reacquireSleepLease(parked, [])).toBe(false);
     expect(f.sent).toEqual(['send', 'waiter']);

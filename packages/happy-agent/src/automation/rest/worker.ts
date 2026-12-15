@@ -831,6 +831,7 @@ export class ScopedWorker {
         const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
         let latestQuotaFailure = false, boundQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
+        let lastStartedTurn: string | undefined;
         let lastInputSeq = 0, lastInputManual = false, lastInputDotSendRequestId: string | undefined;
         let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
         let startedCallTurn = new Map<string, string>();
@@ -937,7 +938,10 @@ export class ScopedWorker {
                         if (message.state !== 'running') endedBeforeStart.add(message.turnID);
                         else if (endedBeforeStart.has(message.turnID)) continue;
                     }
-                    if (message.state === 'running') lastStart = message.seq;
+                    if (message.state === 'running') {
+                        lastStart = message.seq;
+                        lastStartedTurn = message.turnID;
+                    }
                     else if (message.turnID) {
                         endedTurns.add(message.turnID);
                         if (endedTurns.size > 256) endedTurns.delete(endedTurns.values().next().value!);
@@ -1108,7 +1112,10 @@ export class ScopedWorker {
         if (this.dormantInterruptedTask(t, workspace) && t.processID && t.resourceAt
             && outcome === 'cancelled' && sleeping && process === 'stopped'
             && laterTurnCompleted && latest === 'completed' && !awaitingInput && lastInputManual
-            && boundStart > 0 && boundTurnEndSeq > boundStart && lastInputSeq > boundTurnEndSeq && lastStart > lastInputSeq
+            // The prior turn's outbox may flush cancellation after manual input.
+            // The completed turn must have started after both events.
+            && boundStart > 0 && boundTurnEndSeq > boundStart && lastInputSeq > boundStart
+            && lastStartedTurn === latestTurn && lastStart > Math.max(lastInputSeq, boundTurnEndSeq)
             && cursor === contiguousThrough && cursor === sessionSeq && workspace.sessionID === t.sessionID
             && isSleepWorkspace(workspace) && workspace.stage === 'ready' && verifyTaskSleepDirectory(this.queue, workspace)) {
             result.idleCheckpoint = () => {
@@ -1117,7 +1124,7 @@ export class ScopedWorker {
                     && ready.workspaceID === workspace.id && ready.ownerPid === obj(local.metadata).hostPid
                     && (t.processID === ready.ownerPid || t.sleepLease?.phase === 'resumed')
                     && ready.afterSeq === lastInputSeq && ready.throughSeq === cursor)
-                    return { afterSeq: ready.afterSeq, throughSeq: ready.throughSeq };
+                    return { afterSeq: ready.afterSeq, manualStartSeq: lastStart, throughSeq: ready.throughSeq };
                 return undefined;
             };
         }

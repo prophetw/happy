@@ -425,7 +425,8 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         { agent: 'claude', permissionMode: 'default' },
         { agent: 'codebuddy', permissionMode: 'default' },
         { agent: 'agy', permissionMode: 'default' },
-    ])('allows idle sleep and single manual/Dot wake after manual continuation past a dormant turn_interrupted_awaiting_user record for $agent', async ({ agent, permissionMode }) => {
+        { agent: 'agy', permissionMode: 'default', delayedEnd: true },
+    ])('allows idle sleep and single manual/Dot wake past a dormant interruption for $agent (delayed end: $delayedEnd)', async ({ agent, permissionMode, delayedEnd }) => {
         const f = createClosedLoopFixture();
         const created = await f.call('tasks.create', {
             requestID: `create-dormant-${agent}`, machineID: 'machine', projectID: 'project',
@@ -458,6 +459,9 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
             return f.messages(sessionID).some(m => m.content?.content?.ev?.t === 'turn-start');
         });
         const oldTurnID = f.messages(sessionID).find(m => m.content?.content?.ev?.t === 'turn-start')!.content.content.turn as string;
+        const manualInput = () => f.appendManualMessage(sessionID, `direct-manual-${agent}.txt`);
+        // A user's next message can reach storage before the old runner flushes cancellation.
+        const earlyInput = delayedEnd ? manualInput() : undefined;
         appendRawRow({
             localId: null,
             content: { role: 'session', content: { role: 'agent', turn: oldTurnID, time: Date.now(), ev: { t: 'turn-end', status: 'cancelled' } } },
@@ -472,7 +476,8 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         f.setSessionState(sessionID, { lifecycleState: 'running', requests: {} });
 
         // 3. User continues directly in ordinary Happy conversation (NO dotSendRequestId) and finishes + trailing usage envelopes.
-        const manualSeq = f.appendManualMessage(sessionID, `direct-manual-${agent}.txt`);
+        const manualSeq = earlyInput ?? manualInput();
+        expect(manualSeq < interruptedTask.cursor).toBe(Boolean(delayedEnd));
         const manualTurnID = `manual-turn-${agent}`;
         appendRawRow({
             localId: null,
