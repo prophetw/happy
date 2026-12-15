@@ -1150,7 +1150,10 @@ export function SessionViewLoaded({
     const handleAbort = React.useCallback(() => {
         // Stop cancels only the active turn. Permission, model, and effort are
         // session choices and must remain sticky for the next message.
-        if (sessionId) return sessionAbort(sessionId).then(() => { refreshAfterStop(); });
+        if (sessionId) {
+            refreshAfterStop();
+            return sessionAbort(sessionId);
+        }
     }, [sessionId]);
 
     const handleFileViewerPress = React.useCallback(() => {
@@ -1325,7 +1328,7 @@ export function SessionViewLoaded({
             {executionKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <DotExecutionSupplement key={executionKey} dotSessionId={dotSessionId} taskId={dotTaskId}
                     sendRequestID={dotSendRequestId} turnID={dotTurnId} sessionId={sessionId!} active={active}
-                    stopEpoch={stopEpoch} thinking={session?.thinking} ordinary={ordinaryFor === executionKey}
+                    stopEpoch={stopEpoch} cancelled={session?.lastTurnStatus === 'cancelled'} thinking={session?.thinking} ordinary={ordinaryFor === executionKey}
                     onMode={next => setBinding(next ? { key: executionKey, mode: next } : undefined)}
                     input={{ composer: composerHandleRef, send: supplementSend, hasImages: selectedImages.length > 0 }} />
                 {mode && <Pressable accessibilityRole="button" onPress={() => setOrdinaryFor(supplement ? executionKey : undefined)}

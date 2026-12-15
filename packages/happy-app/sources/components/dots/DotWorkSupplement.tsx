@@ -165,9 +165,9 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
 
 /** Resolve the execution against the account's encrypted workspace, even without route parameters. */
 export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, turnID, sessionId, active, input,
-    thinking, stopEpoch, ordinary, onMode }: {
+    thinking, stopEpoch = 0, cancelled, ordinary, onMode }: {
     dotSessionId?: string; taskId?: string; sendRequestID?: string; turnID?: string; sessionId: string; active: boolean;
-    input: ExecutionInput; thinking?: boolean; stopEpoch?: number; ordinary?: boolean;
+    input: ExecutionInput; thinking?: boolean; stopEpoch?: number; cancelled?: boolean; ordinary?: boolean;
     onMode?: (mode?: 'continue' | 'supplement' | 'checking') => void;
 }) {
     const { theme } = useUnistyles();
@@ -176,6 +176,10 @@ export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, tu
     const [work, setWork] = React.useState<Awaited<ReturnType<typeof readDotExecutionWork>>>();
     const [reload, refresh] = React.useReducer(n => n + 1, 0);
     const [failed, setFailed] = React.useState(false);
+    const settledStop = React.useRef(0);
+    React.useLayoutEffect(() => {
+        if (stopEpoch !== settledStop.current || cancelled) setWork(undefined);
+    }, [stopEpoch, cancelled]);
     const validated = React.useRef<string | undefined>(undefined);
     const identity = JSON.stringify([server, credentials?.token, sessionId, dotSessionId, taskId, sendRequestID, turnID]);
     const modeCallback = React.useRef(onMode);
@@ -210,19 +214,32 @@ export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, tu
                     setWork(null);
                     return;
                 }
+                // During launch the Worker may already have a turn while the host
+                // still reports no running work. Stop must not switch to a plain send.
+                const stopping = stopEpoch !== settledStop.current || cancelled;
+                const transitioning = stopping && (!selected || selected.status === 'running');
+                if (transitioning || !selected && thinking) {
+                    if (attempts++ < 12) {
+                        setWork(undefined);
+                        timer = setTimeout(load, 1500);
+                        return;
+                    }
+                    if (transitioning) { setFailed(true); setWork(null); return; }
+                }
+                settledStop.current = stopEpoch;
                 if (selected) validated.current = identity;
                 setWork(selected);
                 setFailed(false);
                 // Stop and the first subsequent turn can race the collector. Poll only across that transition.
                 if (selected && !thinking && attempts++ < 12 && (selected.status === 'running'
-                    || interrupted(selected) && !selected.confirmableTurn)) timer = setTimeout(load, 2400);
+                    || interrupted(selected) && (!selected.confirmableTurn || selected.lastSupplement?.status === 'delivered'))) timer = setTimeout(load, 2400);
             } catch {
                 if (valid) { setFailed(true); setWork(null); }
             }
         };
         void load();
         return () => { valid = false; clearTimeout(timer); };
-    }, [active, identity, thinking, stopEpoch, reload, credentials?.token, credentials?.secret, server]);
+    }, [active, identity, thinking, stopEpoch, cancelled, reload, credentials?.token, credentials?.secret, server]);
     const mode = work ? interrupted(work) ? 'continue' : 'supplement'
         : failed || work === undefined ? 'checking' : undefined;
     React.useLayoutEffect(() => { modeCallback.current?.(mode); }, [mode]);

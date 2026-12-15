@@ -737,6 +737,39 @@ it('binds execution composer to the original work and reconciles a lost acknowle
     await act(async () => renderer.unmount());
 });
 
+it('keeps a fast stop in checking mode until the original turn is recognized', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    mocks.sessions.ws = { id: 'ws', metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId } } };
+    const work = { dotId: '22222222-2222-4222-8222-222222222222', dotSessionId: 'dot', taskId: '66666666-6666-4666-8666-666666666666',
+        title: '验收', status: 'awaiting_user', reason: 'hosted_task_turn_interrupted', sendRequestID: 'send', turnID: 'old' };
+    const input = { composer: { current: { getMessage: () => '继续说明', clearMessage: vi.fn() } },
+        send: { current: null as (() => void) | null }, hasImages: false };
+    const onMode = vi.fn();
+    const props = { active: true, sessionId: 'execution', stopEpoch: 1, input, onMode };
+    let reads = 0;
+    mocks.rpc.mockImplementation(async (_session, method, req) => method === 'testloop-dots-read'
+        ? { ...req, ok: true, work: ++reads === 1 ? null : reads === 2 ? { ...work, status: 'running', reason: null } : work }
+        : { ok: true, data: { ...req, status: 'delivered', reason: 'continuation_submitted' } });
+    vi.useFakeTimers({ toFake: ['setTimeout','clearTimeout'] });
+    let renderer!: ReturnType<typeof create>;
+    try {
+        await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, props)); });
+        expect(onMode).toHaveBeenLastCalledWith('checking');
+        await act(async () => { await vi.advanceTimersToNextTimerAsync(); });
+        expect(onMode).toHaveBeenLastCalledWith('checking');
+        expect(input.send.current).toBeNull();
+        await act(async () => { await vi.advanceTimersToNextTimerAsync(); });
+        expect(onMode).toHaveBeenLastCalledWith('continue');
+        await act(async () => { input.send.current!(); input.send.current!(); });
+        const writes = mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dots-command');
+        expect(writes.map(call => call[2])).toEqual([expect.objectContaining({ delivery: 'continue', text: '继续说明',
+            turnID: 'old', sendRequestID: 'send', executionSessionId: 'execution' })]);
+    } finally {
+        await act(async () => renderer?.unmount());
+        vi.useRealTimers();
+    }
+});
+
 it.each(['web', 'ios', 'android'])('resolves an interrupted task on direct entry on %s and requires historical confirmation', async platform => {
     mocks.platform = platform;
     const workspaceId = '11111111-1111-4111-8111-111111111111';
