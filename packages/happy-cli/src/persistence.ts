@@ -16,6 +16,8 @@ import * as z from 'zod';
 import { encodeBase64, decodeBase64 } from '@/api/encryption';
 import type { Metadata } from '@/api/types';
 import { logger } from '@/ui/logger';
+import type { Receipt } from './daemon/automationControl';
+import { registeredCreate } from './daemon/automationHandoff';
 import { SessionProcessArchive, PersistedSessionProcessSchema, type PersistedSessionProcess } from 'happy-agent/automation';
 
 export const SandboxConfigSchema = z.object({
@@ -484,6 +486,8 @@ export type PersistedSession = {
   /** Explicit owner handoff. Retained independently of the stopped-session cache. */
   codexSleep?: PersistedCodexSleep;
   sleepGeneration?: string;
+  /** Accepted local registration, committed with the key before acknowledging a create. */
+  automationRegistration?: { workerID: string; receipt: Receipt };
   /** Kernel identity captured by the daemon that spawned this specific task runner. */
   taskOwner?: { workerID: string; workspaceID: string; identity: import('happy-agent/automation').LinuxProcessIdentity };
 };
@@ -603,6 +607,12 @@ function readSessionIndexIfPresent(): SessionsFile {
   }
 }
 
+// Inspect the pinned generation in place, returning only the matching receipt.
+export function readCreateRegistration(workerID: string, machineID: string, requestID: string, previous: Receipt | null, workspaceID?: string) {
+  const receipt = registeredCreate(readSessionIndexIfPresent().sessions, workerID, machineID, requestID, previous, workspaceID);
+  return receipt && structuredClone(receipt);
+}
+
 /** Targeted key lookup. The UI/reconnect retention policy is unchanged. */
 export function readPersistedSession(sessionId: string, { strict = false }: { strict?: boolean } = {}): PersistedSession | undefined {
   try {
@@ -690,7 +700,7 @@ function writeSession(sessionId: string, session: PersistedSession, durable = fa
   existing[sessionId] = session;
   // Replacing the registry also replaces every checkpoint in it. A write for
   // another session must give existing handoffs the same durability.
-  writeSessionsFile(existing, durable || Object.values(existing).some(entry => entry.codexSleep !== undefined), onPublished);
+  writeSessionsFile(existing, durable || Object.values(existing).some(entry => entry.codexSleep !== undefined || entry.automationRegistration !== undefined), onPublished);
 }
 
 /** Handoff and dispatch require a committed record before the owner can advance. */
@@ -708,6 +718,7 @@ export function persistCodexSleepSession(sessionId: string, session: PersistedSe
 }
 
 export function persistSession(sessionId: string, session: PersistedSession): void {
+  if (session.automationRegistration) return writeSession(sessionId, session);
   try {
     writeSession(sessionId, session);
   } catch (error) {

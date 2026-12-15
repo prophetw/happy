@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { createWorkspaceFailure, isAbsoluteSystemPath, isWin32ProcessTreeExitedSync, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type Connection, type LaunchOptionsPolicy, type OptionCatalogEntry, type ResolvedTaskOptions } from 'happy-agent/automation';
 import { CODEX_AUTOMATION_DEFAULTS } from './automationOptions';
@@ -17,7 +18,9 @@ function createAttempt(value: unknown): CreateAttempt {
     return {id, digest: attempt.digest, previous, ...(typeof attempt.titleDigest === 'string' ? {titleDigest:attempt.titleDigest} : {})};
 }
 
-type Receipt = {
+export type Receipt = {
+    directoryHash?: string;
+    workspaceID?: string;
     createAttempt?: CreateAttempt;
     version: 1;
     requestID: string;
@@ -36,6 +39,8 @@ type Receipt = {
 };
 
 type Dependencies = {
+    // Local, authenticated session registry only. Never accept this proof from RPC input.
+    registration?: (id: string, previous: Receipt | null, workspaceID?: string) => Receipt | undefined;
     directory: string;
     spawn: (directory: string, options: ResolvedTaskOptions, environment: Record<string, string> | undefined,
         automationCreate: AutomationCreateLaunch) => Promise<{ type: string; sessionId?: string }>;
@@ -134,7 +139,7 @@ export function createAutomationControl(deps: Dependencies) {
             try { fsyncSync(dir); } finally { closeSync(dir); }
         }
     };
-    const view = ({ launchID, launchPid, stopTarget, stopEvidence, ...receipt }: Receipt) => {
+    const view = ({ directoryHash, workspaceID, launchID, launchPid, stopTarget, stopEvidence, ...receipt }: Receipt) => {
         const interrupted = receipt.state === 'pending' && !inFlight.has(receipt.requestID);
         const trackingLost = receipt.errorCode === 'SPAWN_REGISTRATION_PENDING' && !awaitingRegistration.has(receipt.requestID);
         return { ...receipt,
@@ -175,6 +180,37 @@ export function createAutomationControl(deps: Dependencies) {
         });
     };
 
+    // The session/key write precedes the receipt rename. Recover that crash window
+    // before *either* admitting a launch or fencing one as never admitted.
+    const reconcile = (requestID: string, req: Record<string, unknown>, attempt?: CreateAttempt) => {
+        const prior = read(requestID);
+        if (prior && prior.requestID !== requestID) throw new Error('CREATE_BINDING_CONFLICT');
+        if (prior && prior.operation !== 'create') return prior;
+        const workspaceID = req.operation === 'request' ? req.workspaceID : object(req.taskEnvironment ?? {}).HAPPY_TASK_ID;
+        const verifyScope = (r: Receipt) => {
+            if (r.directoryHash && req.directory !== undefined && (!isAbsoluteSystemPath(req.directory) || r.directoryHash !== digest(req.directory))
+                || r.workspaceID && workspaceID !== undefined && workspaceID !== r.workspaceID
+                || req.operation === 'request' && attempt && !isDeepStrictEqual(attempt, r.createAttempt))
+                throw new Error('CREATE_BINDING_CONFLICT');
+        };
+        if (prior) {
+            verifyScope(prior);
+            if (prior.state !== 'pending' && prior.state !== 'unknown') return prior;
+        }
+        const saved = deps.registration?.(requestID, prior, typeof workspaceID === 'string' ? workspaceID : undefined);
+        if (!saved) return prior;
+        verifyScope(saved);
+        if (saved.version !== 1 || saved.operation !== 'create' || saved.state !== 'confirmed' || saved.requestID !== requestID
+            || !saved.launchID || !Number.isSafeInteger(saved.launchPid) || !saved.sessionID || saved.errorCode
+            || prior && (saved.launchID !== prior.launchID || saved.launchPid !== prior.launchPid
+                || saved.fingerprint !== prior.fingerprint || !isDeepStrictEqual(saved.createAttempt, prior.createAttempt)
+                || !isDeepStrictEqual(saved.options, prior.options) || prior.sessionID && prior.sessionID !== saved.sessionID))
+            throw new Error('CREATE_BINDING_CONFLICT');
+        identifier(saved.sessionID);
+        persist(saved, !prior);
+        return saved;
+    };
+
     const issueStop = (receipt: Receipt) => {
         try {
             receipt.state = deps.stop(receipt.sessionID!) ? 'cancel_requested' : 'unknown';
@@ -211,11 +247,11 @@ export function createAutomationControl(deps: Dependencies) {
                 return { version: 1, sessionID: req.sessionID, process: 'unknown' };
             if (req.operation === 'status') return { version: 1, sessionID: identifier(req.sessionID), process: deps.observe(identifier(req.sessionID)) };
             const requestID = identifier(req.requestID);
+            const attempt = req.createAttempt === undefined ? undefined : createAttempt(req.createAttempt);
             if (req.operation === 'request') {
-                const receipt = read(requestID);
+                const receipt = reconcile(requestID, req, attempt);
                 return receipt ? view(receipt) : { version: 1, errorCode: 'NOT_FOUND' };
             }
-            const attempt = req.createAttempt === undefined ? undefined : createAttempt(req.createAttempt);
             const withdrawing = req.operation === 'withdraw-create';
             const operation = withdrawing ? 'create' : req.operation;
             if (operation !== 'create' && operation !== 'cancel') throw new Error('INVALID_REQUEST');
@@ -247,7 +283,7 @@ export function createAutomationControl(deps: Dependencies) {
                 throw new Error('INVALID_REQUEST');
             const fingerprint = digest(JSON.stringify({ operation, directory, sessionID, options: requested,
                 ...(taskTitle ? { task: { title: taskTitle, root: taskRoot } } : {}), restriction }));
-            const previous = read(requestID);
+            const previous = operation === 'create' ? reconcile(requestID, req, attempt) : read(requestID);
             // Bind a fence to the real process launch arguments as well as the logical gateway command.
             const titleDigest = withdrawing ? attempt?.titleDigest : taskTitle && digest(taskTitle);
             const root = withdrawing ? req.withdrawRoot : taskRoot;
@@ -273,7 +309,7 @@ export function createAutomationControl(deps: Dependencies) {
                 if (operation !== 'create' || !attempt || previous.fingerprint !== launchBinding || previous.createAttempt?.id !== attempt.previous
                     || previous.createAttempt.digest !== attempt.digest) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
             } else if (previous) {
-                if (previous.fingerprint !== fingerprint || (attempt && previous.createAttempt && attempt.digest !== previous.createAttempt.digest))
+                if (previous.fingerprint !== fingerprint || (attempt && previous.createAttempt && !isDeepStrictEqual(attempt, previous.createAttempt)))
                     return { version: 1, errorCode: 'REQUEST_ID_CONFLICT' };
                 // Retry only once on newly authenticated management of the same generation.
                 // Old unbound receipts require the original confirmed launch predating the cancel.
@@ -293,7 +329,8 @@ export function createAutomationControl(deps: Dependencies) {
             } else if (attempt?.previous) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
             if (restriction === 'text') return { version: 1, errorCode: 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' };
             const receipt: Receipt = { version: 1, requestID, fingerprint, operation, state: 'pending', sessionID, createAttempt: attempt,
-                ...(operation === 'create' ? { options: launch, launchID: randomUUID() } : {}) };
+                ...(operation === 'create' ? { options: launch, launchID: randomUUID(), directoryHash: digest(directory!),
+                    workspaceID: environment?.HAPPY_TASK_ID as string | undefined } : {}) };
             if (owner) { receipt.stopTarget = owner.target; receipt.stopEvidence = owner.evidence; }
             // Only an exactly matched withdrawal may be replaced by a fresh pending receipt.
             persist(receipt, !previous);
@@ -326,11 +363,19 @@ export function createAutomationControl(deps: Dependencies) {
                 }
             }
             return issueStop(receipt);
-        } catch {
+        } catch (error) {
+            if (error instanceof Error && error.message === 'CREATE_BINDING_CONFLICT') return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
             return { version: 1, errorCode: 'INVALID_REQUEST_OR_JOURNAL_UNAVAILABLE' };
         }
     };
     return Object.assign(handle, { confirmCreate,
+        registrationFor(binding: AutomationCreateBinding, pid: number, sessionID: string, directory: string, workspaceID?: string): Receipt | undefined {
+            const receipt = currentCreate(binding);
+            if (!receipt || receipt.launchPid !== pid || receipt.state === 'failed'
+                || receipt.sessionID && receipt.sessionID !== sessionID || receipt.directoryHash && receipt.directoryHash !== digest(directory)
+                || workspaceID && receipt.workspaceID && receipt.workspaceID !== workspaceID) return;
+            return { ...receipt, sessionID: identifier(sessionID), state: 'confirmed', errorCode: undefined };
+        },
         confirmedLaunch: (binding: AutomationCreateBinding, pid: number, sessionID: string) => {
             const receipt = currentCreate(binding);
             return receipt?.state === 'confirmed' && receipt.launchPid === pid && receipt.sessionID === sessionID;

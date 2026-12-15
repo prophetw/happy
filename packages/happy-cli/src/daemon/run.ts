@@ -40,7 +40,7 @@ import { startCaffeinate, stopCaffeinate } from '@/utils/caffeinate';
 import packageJson from '../../package.json';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { spawnHappyCLI } from '@/utils/spawnHappyCLI';
-import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readPersistedSessions, readPersistedSession, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentialsWithRelay, readSettings, persistSession, markSessionStopped, persistCodexSleepSession } from '@/persistence';
+import { writeDaemonState, DaemonLocallyPersistedState, readDaemonState, acquireDaemonLock, releaseDaemonLock, readCreateRegistration, readPersistedSessions, readPersistedSession, readPersistedSessionProcess, archivePersistedSessionProcesses, readCredentialsWithRelay, readSettings, persistSession, markSessionStopped, persistCodexSleepSession } from '@/persistence';
 import type { PersistedCodexSleep, PersistedSession } from '@/persistence';
 
 import { cleanupDaemonState, isDaemonRunningCurrentlyInstalledHappyVersion, stopDaemon } from './controlClient';
@@ -397,6 +397,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             if (identity?.processGroup === pid && sameHostPath(identity.cwd, sessionMetadata.path)) {
               record.taskOwner = { workerID: options.automation.registration.id, workspaceID: existingSession.taskWorkspaceID, identity };
             }
+          }
+          if (automationCreate && options.automation) {
+            const receipt = automationControl?.registrationFor(automationCreate, pid, sessionId, sessionMetadata.path,
+              existingSession?.taskWorkspaceID ?? sessionMetadata.happyTask?.taskId);
+            if (!receipt) return false;
+            record.automationRegistration = { workerID: options.automation.registration.id, receipt };
           }
           if (sleeping) {
             try {
@@ -1944,6 +1950,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({
         directory: join(configuration.happyHomeDir, 'automation-receipts', machineId),
+        registration: options.automation ? (id, previous, workspaceID) =>
+          readCreateRegistration(options.automation!.registration.id, machineId, id, previous, workspaceID) : undefined,
         // Forward the resolved automation launch options to the child CLI.
         spawn: (directory, launch, environmentVariables, automationCreate) => spawnSession({ directory, environmentVariables, agent: launch.agent as SpawnSessionOptions['agent'],
           approvedNewDirectoryCreation: false, permissionMode: launch.permissionMode,

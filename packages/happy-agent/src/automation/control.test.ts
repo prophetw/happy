@@ -151,14 +151,40 @@ describe('scoped JSONL automation contract', () => {
         expect(await call(s, send)).toMatchObject({ data: { state: 'submitted' } });
         expect(s.transport.send.mock.calls.map(c => (c as unknown[])[1])).toEqual(['send1', 'send1']);
     });
-    it('returns unavailable when daemon confirms no receipt, without dispatching on query', async () => {
+    it('does not grant a create retry on a missing receipt after a network failure', async () => {
         const s = setup();
         s.transport.rpc.mockRejectedValueOnce(new Error('offline'));
         expect(await call(s, create)).toMatchObject({ ok: false });
         s.transport.rpc.mockResolvedValueOnce({ version: 1, errorCode: 'NOT_FOUND' });
-        expect(await call(s, req('requests.get', { requestID: 'r1' }))).toMatchObject({ data: { state: 'unavailable', safeToRetrySameRequestID: true } });
+        expect(await call(s, req('requests.get', { requestID: 'r1' }))).toMatchObject({ data: { state: 'unavailable', safeToRetrySameRequestID: false } });
         expect(s.transport.rpc.mock.calls.map(c => c[1].operation)).toEqual(['create', 'request']);
         expect(await call(s, create)).toMatchObject({ data: { state: 'confirmed' } });
+        expect(s.transport.rpc.mock.calls.map(c => c[1].operation)).toEqual(['create', 'request', 'request']);
+    });
+    it('does not withdraw or replace a known launch after the endpoint loses its receipt', async () => {
+        const s = setup();
+        const attempt = {id:'first',digest:'a'.repeat(64),previous:null};
+        s.control = new AutomationControl(s.transport as Transport, policy, s.journal, attempt);
+        s.transport.rpc.mockResolvedValueOnce({version:1,operation:'create',state:'unknown',createAttempt:attempt,errorCode:'SPAWN_EXITED_UNVERIFIED'});
+        await call(s,create);
+        s.transport.rpc.mockResolvedValueOnce({version:1,errorCode:'NOT_FOUND'});
+        await call(s,req('requests.get',{requestID:'r1'}));
+        for (const next of [{...attempt,digest:'b'.repeat(64)}, {...attempt,id:'second',previous:'first'}]) {
+            s.control = new AutomationControl(s.transport as Transport,policy,s.journal,next);
+            expect(await call(s,create)).toMatchObject({ok:false,error:{code:'REQUEST_ID_CONFLICT'}});
+        }
+        expect(s.transport.rpc.mock.calls.map(c=>c[1].operation)).toEqual(['create','request']);
+    });
+    it('rejects a mismatched generation or missing session without overwriting the original launch', async () => {
+        const s = setup();
+        s.transport.rpc.mockRejectedValueOnce(new Error('offline'));
+        await call(s, create);
+        for (const invalid of [{sessionID:'s1',createAttempt:{id:'foreign'}}, {}]) {
+            s.transport.rpc.mockResolvedValueOnce({version:1,state:'confirmed',...invalid});
+            expect(await call(s, create)).toMatchObject({ok:false,error:{code:'REQUEST_ID_CONFLICT'}});
+            expect(s.journal.get('r1')?.sessionID).toBeUndefined();
+        }
+        expect(s.transport.rpc.mock.calls.filter(c => c[1].operation === 'create')).toHaveLength(1);
     });
     it('keeps cancel ack separate from stopped and does not infer completion from idle', async () => {
         const s = setup();

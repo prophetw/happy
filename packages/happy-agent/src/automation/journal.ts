@@ -6,6 +6,8 @@ import { ControlError } from './relay';
 export type CreateAttempt = { id: string; digest: string; previous: string | null; titleDigest?: string };
 export type RecordEntry = {
     createAttempt?: CreateAttempt;
+    /** A later missing receipt cannot turn an accepted launch into an unclaimed job. */
+    launchObserved?: true;
     requestID: string; fingerprint: string; method: string; machineID: string;
     sessionID?: string; directory?: string; state: string; messageID?: string; seq?: number;
     cursor?: number;

@@ -1277,9 +1277,13 @@ export class ScopedWorker {
             rpc: async (m, input) => {
                 await check(['create','withdraw-create','cancel'].includes(String(input.operation))); if (m.id !== live.machineID || (input.directory !== undefined && !permittedDirectory(input.directory))) throw new ApiError('SCOPE_DENIED', 403);
                 const workspace = ['create','withdraw-create'].includes(String(input.operation)) ? workspaces.find(w => w.id === hash(`${live.id}\n${input.requestID}`) && w.cwd === input.directory) : undefined;
-                const call = () => {
+                const lookup = input.operation === 'request' && input.directory !== undefined
+                    ? workspaces.find(w => w.id === hash(`${live.id}\n${input.requestID}`)) : undefined;
+                if (lookup && (lookup.cwd !== input.directory || !projects.some(p => p.id === lookup.projectID && p.directory === lookup.root)
+                    || job.createAttempt && !isDeepStrictEqual(job.createAttempt, input.createAttempt))) throw new ApiError('SCOPE_DENIED', 403);
+                const call = async () => {
                     if (workspace && input.operation === 'create') pinTaskSleepDirectory(this.queue, workspace);
-                    return this.transport.rpc(m, { ...input,
+                    const response = await this.transport.rpc(m, { ...input, ...(lookup && {workspaceID: lookup.id}),
                         ...(target && (input.operation === 'cancel' || input.operation === 'status' && target.state === 'canceling')
                             ? stopTarget(target) : {}),
                         ...(workspace ? { taskEnvironment: { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory, HAPPY_TASK_ID: workspace.id, HAPPY_TASK_PORT: String(workspace.port),
@@ -1287,6 +1291,24 @@ export class ScopedWorker {
                     ...(isSleepWorkspace(workspace) ? { HAPPY_CODEX_TASK_SLEEP: '1' } : {}),
                     ...(taskTitle ? { HAPPY_TASK_TITLE: taskTitle, HAPPY_TASK_ROOT: workspace.root } : {}) } } : {}), ...(typeof input.requestID === 'string' ? { requestID: remoteID(input.requestID) } : {}) },
                     live.options || live.codebuddyLaunch ? { codebuddyLaunch: live.codebuddyLaunch, options: live.options } : undefined);
+                    if ((lookup || workspace) && (response.requestID !== undefined && response.requestID !== remoteID(String(input.requestID))
+                        || response.sessionID !== undefined && (lookup ?? workspace)?.sessionID && response.sessionID !== (lookup ?? workspace)?.sessionID))
+                        throw new ApiError('REQUEST_ID_CONFLICT', 409);
+                    // Pre-upgrade proof: the journal and authenticated workspace both
+                    // consumed the confirmation, and the daemon still owns that exact key.
+                    if (lookup?.sessionID && !lookup.retirement && lookup.sessionID === input.sessionID && lookup.resolvedOptions
+                        && (response.errorCode === 'NOT_FOUND' || response.state === 'unknown' && !response.sessionID)) {
+                        const saved = journal.get(String(input.requestID));
+                        const local = this.transport.localSessions?.().find(s => s.id === lookup.sessionID);
+                        const metadata = obj(local?.metadata);
+                        if (saved?.state === 'confirmed' && saved.method === 'tasks.create' && saved.sessionID === lookup.sessionID
+                            && isDeepStrictEqual(saved.createAttempt, input.createAttempt) && metadata.machineId === live.machineID
+                            && metadata.path === lookup.cwd && (!metadata.happyTask || obj(metadata.happyTask).taskId === lookup.id)
+                            && (!response.createAttempt || isDeepStrictEqual(response.createAttempt, input.createAttempt)))
+                            return { version: 1, operation: 'create', state: 'confirmed', sessionID: lookup.sessionID,
+                                options: lookup.resolvedOptions, createAttempt: saved.createAttempt };
+                    }
+                    return response;
                 };
                 const used = workspace ?? (typeof input.sessionID==='string'?workspaces.find(w => w.sessionID === input.sessionID):undefined);
                 return used && (input.operation === 'create' || input.operation === 'cancel')
@@ -1535,6 +1557,9 @@ export class ScopedWorker {
         if (!internal && command.method === 'requests.get') {
             const preparing=workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`));
             const entry = journal.get(String(command.requestID));
+            const authorized = preparing && projects.some(p => p.id === preparing.projectID && p.directory === preparing.root);
+            if (preparing && (!authorized || entry && (entry.directory !== preparing.cwd || entry.machineID !== live.machineID
+                || attempt && !isDeepStrictEqual(attempt, entry.createAttempt)))) throw new ApiError('SCOPE_DENIED', 403);
             // Only the endpoint can exclude a delayed create, even when its normal receipt is absent.
             let interrupted = false;
             if (preparing && !entry) {
@@ -1542,7 +1567,7 @@ export class ScopedWorker {
                 try { if (preparing.preparationPID) process.kill(preparing.preparationPID, 0); }
                 catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') interrupted = true; }
             }
-            if (attempt && live.methods.includes('tasks.create') && preparing && projects.some(p => p.id === preparing.projectID && p.directory === preparing.root)
+            if (attempt && live.methods.includes('tasks.create') && preparing && !preparing.sessionID && !entry?.sessionID && !entry?.launchObserved
                 && (interrupted || entry?.method === 'tasks.create' && ['unknown','unavailable'].includes(entry.state) && entry.createAttempt && canonicalBody(entry.createAttempt) === canonicalBody(attempt))) {
                 const id = String(command.requestID);
                 await check(true, true);
@@ -1647,6 +1672,10 @@ export class ScopedWorker {
             workspace=this.queue.transaction(s => { const w = s.workspaces.find(w => w.id === workspace!.id)!;
                 if (!w.retirement) {
                     const data = (result as any).data;
+                    if (data.state !== 'confirmed' || data.requestID !== command.requestID || data.taskID !== command.requestID
+                        || data.machineID !== live.machineID || w.grantID !== live.id || w.sessionID && w.sessionID !== data.sessionID
+                        || w.resolvedOptions && data.options && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options))
+                        throw new ApiError('REQUEST_ID_CONFLICT', 409);
                     if (w.options?.agent === 'agy' || obj(w.resolvedOptions).agent === 'agy' || data.options?.agent === 'agy') {
                         // Bind a confirmed create receipt only. A late lookup must never
                         // replace the session or change the launch of an existing workspace.

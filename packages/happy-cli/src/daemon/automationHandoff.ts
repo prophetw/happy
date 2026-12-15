@@ -11,8 +11,52 @@ import {
     type PersistedSessionProcess,
     type Win32LaunchBindingsStore,
 } from 'happy-agent/automation';
+import type { Receipt } from './automationControl';
 import type { PersistedSession } from '@/persistence';
 import { AUTOMATION_CREATE_ENV, type AutomationCreateBinding } from './automationCreate';
+
+// Search only local records that already contain a session key. Relay metadata,
+// a matching title, directory, or a recycled PID cannot establish a launch.
+export function registeredCreate(
+    sessions: Record<string, PersistedSession>, workerID: string, machineID: string,
+    requestID: string, previous: Receipt | null, workspaceID?: string,
+): Receipt | undefined {
+    let found: Receipt | undefined;
+    for (const [sessionID, session] of Object.entries(sessions)) {
+        const stored = session.automationRegistration;
+        const owner = session.taskOwner;
+        const m = session.metadata;
+        let proof = stored?.receipt;
+        if (proof) {
+            if (proof.requestID !== requestID) continue;
+            if (stored?.workerID !== workerID || proof.sessionID !== sessionID || proof.launchPid !== m.hostPid
+                || proof.directoryHash && proof.directoryHash !== createHash('sha256').update(m.path).digest('hex')
+                || owner && (owner.workerID !== workerID || owner.workspaceID !== proof.workspaceID)
+                || m.happyTask && m.happyTask.taskId !== proof.workspaceID) throw new Error('CREATE_REGISTRATION_CONFLICT');
+        } else {
+            // Older records lack the nonce. Require the still-live original
+            // process, including its kernel generation and initial environment.
+            if (!workspaceID || !owner || owner.workspaceID !== workspaceID) continue;
+            if (!previous) throw new Error('CREATE_REGISTRATION_UNVERIFIED');
+            if (!previous.launchID
+                || previous.launchPid !== m.hostPid || owner.workerID !== workerID || process.platform !== 'linux'
+                || m.startedBy !== 'daemon' || !m.startedFromDaemon || m.happyTask && m.happyTask.taskId !== workspaceID
+                || owner.identity.pid !== m.hostPid || !sameHostPath(owner.identity.cwd, m.path)) continue;
+            if (!isDeepStrictEqual(readLinuxProcess(m.hostPid), owner.identity)) continue;
+            let env: string[];
+            try { env = readFileSync(`/proc/${m.hostPid}/environ`, 'utf8').split('\0'); }
+            catch { continue; }
+            if (!env.includes(`${AUTOMATION_CREATE_ENV}=${requestID}:${previous.launchID}`)
+                || !env.includes('HAPPY_TASK_ID=' + workspaceID) || !isDeepStrictEqual(readLinuxProcess(m.hostPid), owner.identity)) continue;
+            proof = { ...previous, directoryHash: createHash('sha256').update(m.path).digest('hex'),
+                workspaceID, sessionID, state: 'confirmed', errorCode: undefined };
+        }
+        if (found || m.machineId !== machineID || !session.encryptionKey || session.encryptionVariant !== 'dataKey'
+            || Buffer.from(session.encryptionKey, 'base64').length !== 32) throw new Error('CREATE_REGISTRATION_CONFLICT');
+        found = proof;
+    }
+    return found;
+}
 
 export type StopBinding = { pid: number; savedAt: number; target: string; evidence?: string; original?: boolean };
 

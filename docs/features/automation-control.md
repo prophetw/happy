@@ -299,6 +299,8 @@ Worker 保留四个普通并发位。双方通过 `GET /compatibility` 协商 `r
 
 `unknown` 的原因包括等待会话回调 `SPAWN_REGISTRATION_PENDING`、子进程已退出但 Relay 仍可能已接受请求 `SPAWN_EXITED_UNVERIFIED`，以及 daemon 重启或其他原因缺少证据 `SPAWN_EVIDENCE_UNAVAILABLE`。旧 `SPAWN_NOT_CONFIRMED` 也保持 `unknown`。守护进程按原创建的绑定和实际启动 PID 接受迟到的已加密会话回调，将原回执持久化为 `confirmed` 后才向子进程回显该绑定。使用共享离线重连的后端在恢复真实会话时也会发出回调。混版时旧 daemon 的普通 200 响应缺少匹配绑定，子进程会在既有时限内重试回调。混版、收到停止信号、回调超时或 Relay 请求回包丢失属于需要继续按原 ID 核对的情况。
 
+受管 daemon 把创建绑定与会话密钥一起持久化。写入创建回执前中断时，按原 ID 查询、重复创建和撤回都会先核对注册表中的 Worker、机器、请求、启动随机值、PID、工作区、目录、会话和派发代次。旧记录可用仍在运行的原进程及其初始环境交叉验证，或由已确认的 Worker 日志、同一工作区与本机密钥共同核实。单次查无、502、权限错误和超时均不允许重发。缺少可信绑定时，保留原 ID，用原授权查询 `happy_request_status`，由机器所有者核查同次启动的注册记录和发送证据。只有未领取或执行端已持久撤回且旧尝试无法生效时才可按原 ID 重试。
+
 结果按 `attribution:session_turn_only` 绑定执行会话和轮次。MCP 的 `happy_status({sessionID})` 默认返回进程、待输入和最近可验证的轮次，正文数组为空。`happy_result({sessionID, turnID})` 默认返回该轮次合并后的正文和终态证据。Worker 使用 Relay 的倒序读取，按文本项选择最终快照或连续偏移，拼接后的正文经过原有脱敏规则。`ready` 以实际轮次终止事件为准。
 
 合并查询最多扫描 12 页，每页最多 500 条 Relay 记录。返回最多 98 条文本和轮次起止证据，文本每条最多 16,000、总计最多 48,000 个 UTF-16 代码单元。读取覆盖不足、偏移有缺口或正文截断时返回 `data.truncated: true`。历史详情继续通过 `happy_events` 或带 `after_seq`、`cursor`、`limit` 的显式分页读取。显式分页的 `ready` 以该页包含的终止事件为准，游标按原始记录推进。REST 可用 `view=compact` 请求摘要或合并结果。旧版网关或 Worker 拒绝合并查询时，MCP 回退到原单页读取。

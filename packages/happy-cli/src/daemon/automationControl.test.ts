@@ -97,6 +97,40 @@ describe('durable encrypted automation RPC contract', () => {
         expect(await createAutomationControl(s)(create)).toMatchObject({ errorCode: 'INVALID_REQUEST_OR_JOURNAL_UNAVAILABLE' });
         expect(s.spawn).toHaveBeenCalledTimes(1);
     });
+    it('recovers a bound registration after exit and restart even when the receipt was lost', async () => {
+        const s = setup(), createAttempt = { id: 'generation', digest: 'd'.repeat(64), previous: null };
+        const input = { ...create, createAttempt, taskEnvironment: { HAPPY_TASK_ID: 'workspace' } };
+        let child!: AutomationCreateLaunch;
+        s.spawn.mockImplementation(async (_, __, ___, launch) => {
+            child = launch;
+            launch.bindPid(1234);
+            launch.report('SPAWN_EXITED_UNVERIFIED');
+            return { type: 'error' };
+        });
+        expect(await s.control(input)).toMatchObject({ state: 'unknown' });
+        const file = join(s.directory, readdirSync(s.directory)[0]);
+        const stale = readFileSync(file, 'utf8');
+        const query = { version: 1, operation: 'request', requestID: 'r1', createAttempt, directory: '/fixture', workspaceID: 'workspace' };
+        const proof = s.control.registrationFor(child.binding, 1234, 'registered', '/fixture', 'workspace')!;
+        expect(proof).toMatchObject({ ...JSON.parse(stale), sessionID: 'registered', state: 'confirmed', errorCode: undefined });
+        expect(s.control.registrationFor(child.binding, 1234, 'other', '/foreign', 'workspace')).toBeUndefined();
+        const restart = (registration = proof) => createAutomationControl({ ...s, registration: () => registration });
+        for (const mismatch of [{launchID:'old'}, {launchPid:12}, {requestID:'other'}, {createAttempt:{...createAttempt,id:'old'}},
+            {fingerprint:'wrong'}, {sessionID:undefined}]) {
+            expect(await restart({ ...proof, ...mismatch })(query)).not.toMatchObject({state:'confirmed'});
+        }
+        expect(await restart()({ ...query, directory: '/foreign' })).not.toMatchObject({state:'confirmed'});
+        expect(await restart()({ ...query, workspaceID: 'foreign' })).not.toMatchObject({state:'confirmed'});
+        const expected = { state: 'confirmed', sessionID: 'registered' };
+        expect(await restart()(query)).toMatchObject(expected);
+        child.report('SPAWN_EXITED_UNVERIFIED');
+        expect(await createAutomationControl(s)(query)).toMatchObject(expected);
+        rmSync(file);
+        const recovered = restart();
+        for (const result of await Promise.all([recovered(input), recovered(query), recovered({...input, operation:'withdraw-create'})]))
+            expect(result).toMatchObject(expected);
+        expect(s.spawn).toHaveBeenCalledOnce();
+    });
     it('uses the persisted launch binding for a late registration after daemon restart', async () => {
         const s = setup();
         let child!: AutomationCreateLaunch;

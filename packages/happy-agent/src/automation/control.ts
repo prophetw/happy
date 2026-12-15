@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type MessagePage, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
@@ -141,16 +142,31 @@ export class AutomationControl {
         this.allowedEntry(entry);
         const reply = await this.transport.rpc(await this.machine(entry.machineID), {
             version: 1, operation, requestID: entry.requestID, directory: entry.directory, sessionID: entry.sessionID,
-            ...(operation === 'create' && entry.createAttempt ? {createAttempt: entry.createAttempt} : {}),
+            ...(entry.method === 'tasks.create' && entry.createAttempt ? {createAttempt: entry.createAttempt} : {}),
             ...(entry.options ? { options: entry.options } : {}),
         });
-        if (reply.errorCode === 'NOT_FOUND' && operation === 'request') return { state: 'unavailable', safeToRetrySameRequestID: true };
+        if (reply.errorCode === 'NOT_FOUND' && operation === 'request') return { state: 'unavailable', safeToRetrySameRequestID: false };
+        if (entry.method === 'tasks.create' && (reply.operation !== undefined && reply.operation !== 'create'
+            || reply.createAttempt && !isDeepStrictEqual(reply.createAttempt, entry.createAttempt)
+            || reply.sessionID !== undefined && (reply.state !== 'confirmed' || entry.sessionID && entry.sessionID !== reply.sessionID)
+            || reply.state === 'confirmed' && !reply.sessionID)) throw new ControlError('REQUEST_ID_CONFLICT');
         if (reply.errorCode && !createReceiptError(entry, reply)) throw new ControlError(String(reply.errorCode));
+        if (entry.method === 'tasks.create' && reply.operation === 'create' && (reply.state === 'pending'
+            || createReceiptError(entry, reply))) entry.launchObserved = true;
         return reply;
     }
     private receipt(entry: RecordEntry) {
         return { requestID: entry.requestID, ...(entry.method === 'tasks.create' ? { taskID: entry.requestID } : {}),
             machineID: entry.machineID, sessionID: entry.sessionID, state: entry.state, messageID: entry.messageID, seq: entry.seq };
+    }
+    private saveReceipt(entry: RecordEntry) {
+        const current = this.journal.get(entry.requestID);
+        if (entry.method === 'tasks.create' && (!current || !isDeepStrictEqual(current.createAttempt, entry.createAttempt)
+            || current.sessionID && current.sessionID !== entry.sessionID
+            || ['confirmed', 'failed'].includes(current.state) && current.state !== entry.state))
+            throw new ControlError('REQUEST_ID_CONFLICT');
+        if (current?.launchObserved) entry.launchObserved = true;
+        if (!isDeepStrictEqual(current, entry)) this.journal.save(entry);
     }
     private async lookup(entry: RecordEntry) {
         this.allowedEntry(entry);
@@ -170,10 +186,9 @@ export class AutomationControl {
         const reply = await this.rpc(entry, 'request');
         if (reply.sessionID !== undefined) entry.sessionID = id(reply.sessionID);
         entry.state = receiptState(reply.state);
-        // A delayed response must not undo a later attempt's durable registration.
-        if (!entry.createAttempt || this.journal.get(entry.requestID)?.createAttempt?.id === entry.createAttempt.id) this.journal.save(entry);
+        this.saveReceipt(entry);
         const errorCode = createReceiptError(entry, reply);
-        return { ...this.receipt(entry), process: processState(reply.process), safeToRetrySameRequestID: reply.safeToRetrySameRequestID === true,
+        return { ...this.receipt(entry), process: processState(reply.process), safeToRetrySameRequestID: entry.method !== 'tasks.create' && reply.safeToRetrySameRequestID === true,
             ...(errorCode ? { errorCode, ...createWorkspaceFailure(errorCode, reply.workspaceFailure) } : {}),
             ...(entry.method === 'tasks.create' && reply.options && typeof reply.options === 'object' ? {options:reply.options} : {}) };
     }
@@ -322,8 +337,12 @@ export class AutomationControl {
         if (!this.journal.claim(entry)) {
             const prior = this.journal.get(requestID)!;
             if (prior.fingerprint !== entry.fingerprint) throw new ControlError('REQUEST_ID_CONFLICT');
-            if (method === 'tasks.create' && this.createAttempt && this.createAttempt.id !== prior.createAttempt?.id) {
-                if (!prior.createAttempt || this.createAttempt.previous !== prior.createAttempt.id
+            if (method === 'tasks.create') {
+                // A re-offer of an existing launch is a receipt read. Only the
+                // successor of a fenced attempt may reach the spawn endpoint.
+                if (!this.createAttempt || isDeepStrictEqual(this.createAttempt, prior.createAttempt)) return this.lookup(prior);
+                if (!prior.createAttempt || this.createAttempt.id === prior.createAttempt.id || prior.launchObserved
+                    || prior.sessionID || ['confirmed','failed'].includes(prior.state) || this.createAttempt.previous !== prior.createAttempt.id
                     || this.createAttempt.digest !== prior.createAttempt.digest) throw new ControlError('REQUEST_ID_CONFLICT');
                 prior.createAttempt = this.createAttempt;
                 this.journal.save(prior);
@@ -342,8 +361,7 @@ export class AutomationControl {
         const reply = await this.rpc(entry, method === 'tasks.create' ? 'create' : 'cancel');
         if (reply.sessionID !== undefined) entry.sessionID = id(reply.sessionID);
         entry.state = receiptState(reply.state);
-        // A delayed response must not undo a later attempt's durable registration.
-        if (!entry.createAttempt || this.journal.get(entry.requestID)?.createAttempt?.id === entry.createAttempt.id) this.journal.save(entry);
+        this.saveReceipt(entry);
         // The daemon echoes the fully-resolved launch selection on create.
         const errorCode = createReceiptError(entry, reply);
         return { ...this.receipt(entry), process: processState(reply.process),

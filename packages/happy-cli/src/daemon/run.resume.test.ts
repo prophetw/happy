@@ -61,6 +61,7 @@ vi.mock('@/utils/tmux', () => ({
 }));
 vi.mock('@/resume/localHappyAgentAuth', () => ({ detectResumeSupport: () => ({}), hasLocalHappyAgentAuth: () => false }));
 vi.mock('./happyTerminalBoot', () => ({ startHappyTerminalDaemon: vi.fn() }));
+vi.mock('./dotDispatchModels', () => ({ createDotDispatchModelsReader: () => ({ get: async () => ({ version: 1, agents: [] }) }) }));
 vi.mock('./automationWorker', () => ({ startDaemonAutomation: mocks.startAutomation }));
 vi.mock('./codexSleep', async original => ({
   ...await original<typeof import('./codexSleep')>(),
@@ -92,7 +93,7 @@ vi.mock('@/persistence', () => ({
   readPersistedSession: (id: string) => { mocks.lookupSession(id); return mocks.persisted[id]; },
   readPersistedSessionProcess: (id: string) => { mocks.lookupSession(id); return mocks.persisted[id]; },
   archivePersistedSessionProcesses: vi.fn(),
-  persistSession: mocks.persistSession, markSessionStopped: vi.fn(), writeDaemonState: vi.fn(), readDaemonState: vi.fn(),
+  readCreateRegistration: vi.fn(), persistSession: mocks.persistSession, markSessionStopped: vi.fn(), writeDaemonState: vi.fn(), readDaemonState: vi.fn(),
   persistCodexSleepSession: mocks.persistCodexSleepSession,
   acquireDaemonLock: async () => ({}), releaseDaemonLock: vi.fn(),
 }));
@@ -122,6 +123,8 @@ vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
   getExistingAutomationMachine: async () => ({ id: 'machine-1' }),
   machineSyncClient: () => ({
     setRPCHandlers: (handlers: any) => { mocks.handlers = handlers; },
+    machineMetadata: { cliAvailability: { codex: true } },
+    getAutomationMetadata: async () => ({ cliAvailability: { codex: true } }),
     isReady: () => true, setWorkspaceKeepHandler: vi.fn(),
     connect: mocks.connect,
     updateDaemonState: async () => {},
@@ -787,7 +790,7 @@ describe('daemon resume fallback', () => {
     const { identity, task, confirmTaskIdle, restart, sleeping } = await bootWithPreviousTaskOwner(flavor, native);
     mocks.get.mockResolvedValue(ownerPage(sleeping, [completedUserLine]));
     expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });
-    expect(mocks.previousTaskProcess).toHaveBeenCalledWith(12345, '/project', flavor);
+    expect(mocks.previousTaskProcess).toHaveBeenCalledWith(12345, '/project', flavor, undefined);
     expect(confirmTaskIdle).toHaveBeenCalledWith('old-session', task.workspaceID, 12345, 12, identity);
     expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ ownerStartTicks: 100, task, phase: 'sleeping' });
     expect(await mocks.sleep({ ...sleepRequest, trigger: 'idle' })).toEqual({ status: 'accepted' });

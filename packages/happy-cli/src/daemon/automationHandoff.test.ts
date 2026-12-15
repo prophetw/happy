@@ -1,13 +1,13 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { readLinuxProcess, SessionProcessProofs, type PersistedSessionProcess } from 'happy-agent/automation';
 import type { PersistedSession } from '@/persistence';
 import { createAutomationControl, observePersistedProcess } from './automationControl';
-import { recoverTaskOwner, stopBinding } from './automationHandoff';
+import { registeredCreate, recoverTaskOwner, stopBinding } from './automationHandoff';
 
 it.skipIf(process.platform !== 'linux')('adopts only an authenticated original runner and retries an unconfirmed stop once', async () => {
     const root = mkdtempSync(join(tmpdir(), 'happy-handoff-'));
@@ -34,6 +34,19 @@ it.skipIf(process.platform !== 'linux')('adopts only an authenticated original r
         const saved = { savedAt: Date.now() - 10, metadata };
         let latest: PersistedSessionProcess = saved;
         const session = { ...saved, metadata: { ...metadata, path: root } } as PersistedSession;
+        const receipt = JSON.parse(readFileSync(join(directory, readdirSync(directory)[0]), 'utf8'));
+        const previous = { ...receipt, state: 'unknown', sessionID: undefined, errorCode: 'SPAWN_EXITED_UNVERIFIED' };
+        const registered: PersistedSession = { ...session, encryptionKey: Buffer.alloc(32, 1).toString('base64'), encryptionVariant: 'dataKey',
+            taskOwner: {workerID:'w',workspaceID:workspace.id,identity:readLinuxProcess(pid)!} };
+        const legacy = (override = {}) => registeredCreate({s1:registered}, 'w', 'm', 'launch', {...previous, ...override}, workspace.id);
+        expect(legacy()).toMatchObject({sessionID:'s1',state:'confirmed'});
+        expect(legacy({launchID:'wrong'})).toBeUndefined();
+        expect(legacy({launchPid:pid+1})).toBeUndefined();
+        registered.automationRegistration = {workerID:'w',receipt:{...receipt,workspaceID:workspace.id}};
+        expect(registeredCreate({s1:registered}, 'w', 'm', 'launch', null)?.sessionID).toBe('s1');
+        expect(() => registeredCreate({other:registered}, 'w', 'm', 'launch', previous)).toThrow();
+        expect(() => registeredCreate({s1:registered}, 'foreign', 'm', 'launch', previous)).toThrow();
+        expect(() => registeredCreate({s1:registered}, 'w', 'other', 'launch', previous)).toThrow();
         const proof = new SessionProcessProofs(join(root, 'proof'), 'm');
         const local = { id: 's1', metadata: session.metadata };
         const target: Parameters<typeof recoverTaskOwner>[0] = {
