@@ -82,7 +82,9 @@ PROMOTE=("${ARGS[@]}" --request "$REQ" --confirm "$T")
 
 发布机须为本机 dev 用户，可读 Docker 挂载，TestLoop 使用已核验的 `scripts/dot-deploy.mjs`，记录其 Git SHA。只允许静态兼容更新。协议、存储、Worker 或宿主有联动时先走 TestLoop 对应的联合验证和备份流程。正式 Web 基址 `/happy/`，Relay 为公网同站 `/home-relay`。不要分别构建两个入口。
 
-先用候选目录在隔离回环端口模拟挂载，获授权后用真实浏览器验证长报告上滚、历史提问和工作组、连接手机按钮与扫码下载、网络和控制台。可用下列命令从另一个终端访问输出的随机端口加 `/happy/`，测试结束按 Ctrl+C。业务请求需使用获准的测试账号和环境。
+「下载与访问」沿用 `/connect-mobile`。首次提供或更换 Windows 下载时，先按下文使用统一入口交付并回读 Windows 成品，复核内嵌 Web、清单和隐私。将该版版本号、两个文件的公网 HTTPS 地址、字节数和 SHA-256 同步到 `packages/happy-app/sources/sync/windowsRelease.json` 后提交。URL 使用 `/happy/assets/windows/` 和原文件名。再从新主线构建 Web，在 Web 的 plan 和 build 参数中追加 `--windows "$HOME/.local/share/happy-releases/windows/current/artifact"`。候选仅收取与记录一致的 ZIP 和可选 WSL2 tar.gz。常规 Web 更新省略此参数，发布前复核线上目录的两个文件，增量发布保留既有下载。禁止目录映射或覆盖旧版同名文件。发布后从页面完整下载两份文件，按原交付记录校验。
+
+先用候选目录在隔离回环端口模拟挂载，获授权后用真实浏览器验证长报告上滚、历史提问和工作组、下载与访问入口、网页打开与复制、扫码下载和配对、网络和控制台。可用下列命令从另一个终端访问输出的随机端口加 `/happy/`，测试结束按 Ctrl+C。业务请求需使用获准的测试账号和环境。
 
 ```bash
 mkdir "$O-browser"
@@ -137,7 +139,7 @@ ls "$DELIVERY"
 
 - Windows 先在交付目录执行 `sha256sum -c ARTIFACTS.sha256`。保留旧安装和数据。目标 Windows x64 用 PowerShell `Get-FileHash -Algorithm SHA256 .\*.zip` 对照原回执。解压进入 happy-win 执行 `.\scripts\install.ps1 -NonInteractive -NoOpenBrowser`，使用安装目录的 Status-Happy.cmd 核对运行状态，检查本地 Web、会话与 Worker。可选 WSL 组件按随包 README-WINDOWS.md 使用相同版 tar.gz。校验覆盖内外清单、运行文件、内嵌 Web 源码与补丁。没有自有 Authenticode 签名，哈希须经可信渠道获取。回退先停本实例，再按随包说明用旧版恢复，保留用户状态。
 - Android 只使用 `HAPPY_ANDROID_SIGNING_ENV` 指定的受保护文件，默认 `~/.local/share/happy-android-signing/signing.env`。由签名管理员维护 HAPPY_ANDROID_KEYSTORE_FILE、HAPPY_ANDROID_STORE_PASSWORD、HAPPY_ANDROID_KEY_ALIAS、HAPPY_ANDROID_KEY_PASSWORD。JAVA_HOME、ANDROID_HOME 默认在 `~/.local/share/kid-talk-android/{jdk-17,sdk}`。核对所有已交付 versionCode，手工选择更高值。脚本核验正式证书、包名、中文名、版本、ABI、嵌入配置、Relay 和 Hermes。真机获准后执行 `adb install -r "$DELIVERY"/*.apk`，验证升级保留数据、语音、列表和扫码。已安装设备回退优先同签名更高版本修复，禁止自动卸载清数据。
-- 更换连接手机页 APK 是另一次 Web 变更。先提交 `packages/happy-app/sources/sync/mobileConnect.ts` 中新的 sourceSHA、版本、code、字节数、完整 SHA-256、带摘要的 URL 及对应测试。再从新 main 以 `--apk` 指向已验 APK 构建 Web。旧 vc3 仅允许按原散列维持现有下载，不能当新包。换链接回退用 Web 原请求。
+- 更换下载与访问页 APK 是另一次 Web 变更。先提交 `packages/happy-app/sources/sync/mobileConnect.ts` 中新的 sourceSHA、版本、code、字节数、完整 SHA-256、带摘要的 URL 及对应测试。再从新 main 以 `--apk` 指向已验 APK 构建 Web。旧 vc3 仅允许按原散列维持现有下载，不能当新包。换链接回退用 Web 原请求。
 - iOS 需 Mac、Xcode、CocoaPods、个人 Expo 登录和已有可用凭据。从个人 Apple Developer 核实并导出 HAPPY_APPLE_TEAM_ID，在 App Store Connect 核对 app ID、bundle、历史 build number。preview 和 preview-store 使用 EAS preview 环境，先确认远端没有冲突配置。build 调 EAS 本地构建，会联网读取凭据，profile 的 autoIncrement 可改变远端 build number。未获授权不要执行。核对 IPA 的版本、build number、签名团队、描述文件、Expo.plist 和 Hermes。内部包仅装到已登记设备。TestFlight 需要额外授权，由签名人用 Transporter 上传已验同一 IPA，记录 Apple 处理结果和可安装状态。回退时停止分发问题版本，恢复可用的旧测试构建，必要时以新 build number 修复。不得自动上架。
 
 ## iOS 与 Android OTA

@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-from artifacts import HOME, LEGACY_APK, digest, entry, output, read, require, sha, apk_link
+from artifacts import HOME, LEGACY_APK, digest, entry, output, read, require, sha, apk_link, verify_windows_downloads
 from main import PEER, verify, write, inventory
 
 STATE = HOME / '.local/state/happy-release'
@@ -121,6 +121,9 @@ def web(args, meta):
     if link['sha256'] == LEGACY_APK:
         require(sha(HOME / 'code/happy-local/web' / link['url'].split('/happy/')[1]) == LEGACY_APK,
                 'The legacy APK is only allowed while already served')
+    # Incremental Web updates retain previously verified, versioned files.
+    if not (root / 'assets/windows').exists():
+        verify_windows_downloads(HOME / 'code/happy-local/web/assets/windows')
     old = evidence['baseline']
     require(evidence['manifestSHA256'] == meta['manifestSHA256'] and
             re.fullmatch('[0-9a-f]{40}', old['sourceSHA']), 'Wrong Web evidence')
@@ -133,7 +136,7 @@ def web(args, meta):
     verify(args.target, args.out, args.seal, commit)
     subprocess.run([*coordinator, 'deploy', 'web', '--request', request, '--environment', 'happy-local',
                     '--artifact', args.out, '--evidence', args.evidence, '--sha', commit,
-                    '--acceptance-scope', '公网、Tailscale 入口与历史列表、连接手机 APK'], cwd=PEER, check=True)
+                    '--acceptance-scope', '公网、Tailscale 入口与历史列表、下载与访问'], cwd=PEER, check=True)
     deployed = read(receipt)
     require(deployed['status'] == 'deployed_pending_acceptance' and
             deployed['pins'] == preflight['pins'] and deployed['requestedSHA'] == commit,

@@ -11,6 +11,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 
 import {
     ANDROID_APK,
+    WEB_ENTRIES,
     SERVER_SETTINGS_DEEP_LINK,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
@@ -51,6 +52,14 @@ describe('mobileConnect helpers (existing mobile build compatible)', () => {
         expect(parseAccountPairingLink(`happy://terminal?${keyB64Url}`).ok).toBe(false);
         expect(parseAccountPairingLink('happy:///account?AAAA').ok).toBe(false);
         expect(parseAccountPairingLink(`happy:///account?${keyB64Url}&server=https://example.com`).ok).toBe(false);
+    });
+
+    it('opens the two Web homepages independently of the selected Relay', () => {
+        expect(WEB_ENTRIES.map(entry => entry.url)).toEqual([
+            'https://szsp.suitbim.com.cn:7100/happy/',
+            'https://desktop-8ut4p0p.taild92624.ts.net/happy/',
+        ]);
+        for (const entry of WEB_ENTRIES) expect(parseAccountPairingLink(entry.url).ok).toBe(false);
     });
 
     it('pins the HTTPS download to the signed build and rejects it as an account link', () => {

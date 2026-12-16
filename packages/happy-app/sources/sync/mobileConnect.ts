@@ -2,6 +2,11 @@ import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { decodeBase64 } from '@/encryption/base64';
 import { isLoopbackServerUrl } from './serverConfig';
 
+export const WEB_ENTRIES = [
+    { key: 'public', label: '公网', url: 'https://szsp.suitbim.com.cn:7100/happy/' },
+    { key: 'tailscale', label: 'Tailscale（需组网）', url: 'https://desktop-8ut4p0p.taild92624.ts.net/happy/' },
+] as const;
+
 // Keep the link and display metadata pinned to the same verified release.
 export const ANDROID_APK = {
     sha256: '121d47dead48d5d4d6b9695dde39fc490794bf5cde05205fcb4d274456954c82',

@@ -162,6 +162,28 @@ def flash(bundle):
                     FLASH], input=bundle, check=True)
 
 
+def windows_downloads():
+    info = read(APP / 'sources/sync/windowsRelease.json')
+    version = info['version']
+    require(re.fullmatch(r'0\.5\.0-win-native\+[a-f0-9]{12}', version), 'Windows download version')
+    base = RELAY.removesuffix('/home-relay') + '/happy/assets/windows/'
+    files = {}
+    for key, name in [('zip', f'happy-client-worker-{version}-win-x64.zip'),
+                      ('wsl', f'happy-worker-wsl2-runtime-{version}-linux-x64.tar.gz')]:
+        pin = info[key]
+        require(pin['url'] == base + name and re.fullmatch('[a-f0-9]{64}', pin['sha256'])
+                and pin['bytes'] > 0, 'Invalid Windows download ' + key)
+        files[name] = pin
+    return files
+
+
+def verify_windows_downloads(directory):
+    for name, pin in windows_downloads().items():
+        file = directory / name
+        require(file.is_file() and not file.is_symlink() and file.stat().st_size == pin['bytes']
+                and sha(file) == pin['sha256'], 'Windows download mismatch ' + name)
+
+
 def web(root, commit):
     html = (root / 'index.html').read_bytes()
     chunks = entry(html, lambda n: (root / n).read_bytes(), commit, '/happy/')
@@ -170,7 +192,14 @@ def web(root, commit):
     require(json.loads(one(configs)) == {'serverUrl': RELAY}, 'Gateway config')
     require(sha(root / 'canvaskit.wasm') == sha(APP / 'public/canvaskit.wasm'), 'Web CanvasKit')
     link = apk_link()
-    require(link['url'].encode() in b''.join(chunks.values()), 'Web APK link')
+    bundle = b''.join(chunks.values())
+    require(link['url'].encode() in bundle, 'Web APK link')
+    downloads = windows_downloads()
+    require(all(pin['url'].encode() in bundle for pin in downloads.values()), 'Web Windows links')
+    directory = root / 'assets/windows'
+    if directory.exists():
+        require({p.name for p in directory.iterdir()} == set(downloads), 'Unexpected Windows assets')
+        verify_windows_downloads(directory)
     file = root / link['url'].split('/happy/')[1]
     require(sha(file) == link['sha256'] and file.stat().st_size == link['bytes'], 'Web APK digest/size')
     # The already distributed vc3 predates the JS stamp. Never exempt another file.

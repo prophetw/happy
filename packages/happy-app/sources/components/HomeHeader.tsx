@@ -116,7 +116,7 @@ function HeaderRightNotAuth() {
                     onPress={() => router.push('/connect-mobile' as Href)}
                     hitSlop={10}
                     accessibilityRole="button"
-                    accessibilityLabel="连接手机"
+                    accessibilityLabel="下载与访问"
                     testID="home-not-auth-connect-mobile-btn"
                     style={{
                         flexDirection: 'row',
@@ -130,9 +130,9 @@ function HeaderRightNotAuth() {
                         backgroundColor: theme.colors.surface,
                     }}
                 >
-                    <Ionicons name="phone-portrait-outline" size={16} color={theme.colors.header.tint} />
+                    <Ionicons name="download-outline" size={16} color={theme.colors.header.tint} />
                     <Text style={{ fontSize: 13, color: theme.colors.header.tint, ...Typography.default('semiBold') }}>
-                        连接手机
+                        下载与访问
                     </Text>
                 </Pressable>
             )}

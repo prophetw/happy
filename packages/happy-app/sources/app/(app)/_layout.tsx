@@ -113,7 +113,7 @@ export default function RootLayout() {
                 name="connect-mobile"
                 options={{
                     headerShown: true,
-                    headerTitle: '连接手机',
+                    headerTitle: '下载与访问',
                     headerTitleAlign: 'center',
                     headerBackTitle: t('common.back'),
                 }}

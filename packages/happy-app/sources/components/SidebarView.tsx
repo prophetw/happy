@@ -163,13 +163,13 @@ export const SidebarView = React.memo(() => {
             {Platform.OS === 'web' && (
                 <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="连接手机"
+                    accessibilityLabel="下载与访问"
                     testID="sidebar-connect-mobile-entry"
                     onPress={() => router.push('/connect-mobile' as Href)}
                     style={styles.settingsRow}
                 >
-                    <Ionicons name="phone-portrait-outline" size={18} color={stylesheet.settingsText.color} />
-                    <Text style={styles.settingsText}>连接手机</Text>
+                    <Ionicons name="download-outline" size={18} color={stylesheet.settingsText.color} />
+                    <Text style={styles.settingsText}>下载与访问</Text>
                 </Pressable>
             )}
             <Pressable

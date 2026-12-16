@@ -23,9 +23,11 @@ import { getPublicRelayUrl, getServerUrl, isLoopbackServerUrl } from '@/sync/ser
 import {
     SERVER_SETTINGS_DEEP_LINK,
     ANDROID_APK,
+    WEB_ENTRIES,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
 } from '@/sync/mobileConnect';
+import windows from '@/sync/windowsRelease.json';
 
 const stylesheet = StyleSheet.create((theme) => ({
     card: {
@@ -94,6 +96,29 @@ const stylesheet = StyleSheet.create((theme) => ({
         flexWrap: 'wrap',
         gap: 10,
         alignItems: 'center',
+    },
+    columns: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 12,
+    },
+    column: {
+        flexBasis: 310,
+        flexGrow: 1,
+        flexShrink: 1,
+        minWidth: 0,
+    },
+    webRow: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+    },
+    divider: {
+        height: StyleSheet.hairlineWidth,
+        backgroundColor: theme.colors.divider,
+        marginVertical: 2,
     },
     platformCard: {
         borderWidth: StyleSheet.hairlineWidth,
@@ -176,11 +201,25 @@ const stylesheet = StyleSheet.create((theme) => ({
     },
 }));
 
-/**
- * Web-only "Connect Mobile" hub for the Windows trial package.
- * Designed strictly around capabilities already present in existing released
- * Android & iOS packages — no mobile rebuild or OTA update required.
- */
+function fileSize(bytes: number) {
+    return (bytes / 1_000_000).toFixed(1) + ' MB';
+}
+
+function DownloadLink({ url, label, testID, secondary = false }: {
+    url: string; label: string; testID: string; secondary?: boolean;
+}) {
+    const { theme } = useUnistyles();
+    return (
+        <a href={url} data-testid={testID} style={{ textDecoration: 'none' }}>
+            <View style={secondary ? stylesheet.linkButtonSecondary : stylesheet.linkButton}>
+                <Ionicons name="download-outline" size={16} color={secondary ? theme.colors.text : theme.colors.button.primary.tint} />
+                <Text style={secondary ? stylesheet.linkButtonSecondaryText : stylesheet.linkButtonText}>{label}</Text>
+            </View>
+        </a>
+    );
+}
+
+// Keep the existing route for bookmarks and installed clients.
 export default function ConnectMobileScreen() {
     if (Platform.OS !== 'web') {
         return <Redirect href="/" />;
@@ -370,13 +409,13 @@ function ConnectMobileWeb() {
             <Stack.Screen
                 options={{
                     headerShown: true,
-                    headerTitle: '连接手机',
+                    headerTitle: '下载与访问',
                     headerTitleAlign: 'center',
                     headerBackTitle: t('common.back'),
                 }}
             />
             <ItemList>
-                <ItemGroup title="1. 安装 Happy 自维护版">
+                <ItemGroup title="1. 选择使用方式">
                     <View style={styles.card}>
                         <Pressable
                             accessibilityRole="button"
@@ -387,52 +426,93 @@ function ConnectMobileWeb() {
                             <Text style={styles.platformTitle}>已安装？直接连接服务</Text>
                             <Ionicons name="arrow-down-outline" size={18} color={theme.colors.text} />
                         </Pressable>
-                        <View style={styles.platformCard} testID="connect-mobile-android-card">
-                            <View style={styles.platformHeader}>
-                                <Ionicons name="logo-android" size={22} color="#3DDC84" />
-                                <Text style={styles.platformTitle}>Android</Text>
-                            </View>
-                            <Text style={styles.bodyText}>
-                                Happy 内测 {ANDROID_APK.version}（{ANDROID_APK.versionCode}） · {(ANDROID_APK.bytes / 1_000_000).toFixed(1)} MB
-                            </Text>
-                            <View style={styles.row}>
-                                <a href={ANDROID_APK.url} data-testid="connect-mobile-android-apk-btn" style={{ textDecoration: 'none' }}>
-                                    <View style={styles.linkButton}>
-                                        <Ionicons name="download-outline" size={16} color={theme.colors.button.primary.tint} />
-                                        <Text style={styles.linkButtonText}>下载 Android APK</Text>
-                                    </View>
-                                </a>
-                                <Pressable
-                                    accessibilityRole="button"
-                                    accessibilityState={{ expanded: showDownloadQr }}
-                                    testID="connect-mobile-android-apk-qr-toggle"
-                                    onPress={() => setShowDownloadQr(value => !value)}
-                                    style={styles.linkButtonSecondary}
-                                >
-                                    <Ionicons name="qr-code-outline" size={16} color={theme.colors.text} />
-                                    <Text style={styles.linkButtonSecondaryText}>
-                                        {showDownloadQr ? '收起下载码' : '扫码下载'}
-                                    </Text>
-                                </Pressable>
-                            </View>
-                            {showDownloadQr && (
-                                <View style={styles.qrWrap} testID="connect-mobile-android-apk-qr">
-                                    <View style={styles.qrFrame}>
-                                        <QRCode data={ANDROID_APK.url} size={184} />
-                                    </View>
-                                    <Text style={styles.qrCaption}>用手机相机扫码下载 APK。账号配对请看第 3 步。</Text>
+                        <View style={styles.columns}>
+                            <View style={[styles.platformCard, styles.column]} testID="windows-download">
+                                <View style={styles.platformHeader}>
+                                    <Ionicons name="logo-windows" size={21} color="#1685DB" />
+                                    <Text style={styles.platformTitle}>Windows x64</Text>
                                 </View>
-                            )}
-                            <Text style={styles.bodyText}>下载后在手机上打开 APK 安装。首次安装已预设服务地址。</Text>
-                        </View>
-                        <View style={styles.platformCard} testID="connect-mobile-ios-card">
-                            <View style={styles.platformHeader}>
-                                <Ionicons name="logo-apple" size={22} color={theme.colors.text} />
-                                <Text style={styles.platformTitle}>iOS</Text>
+                                <Text style={styles.bodyText}>{windows.version} · {fileSize(windows.zip.bytes)}</Text>
+                                <View style={styles.row}>
+                                    <DownloadLink url={windows.zip.url} label="下载 Windows ZIP" testID="windows-zip" />
+                                </View>
+                                <Text selectable style={styles.bodyText}>解压后打开 happy-win 文件夹，双击 Install-Happy-Windows.cmd。默认安装无需 WSL2。</Text>
+                                <View style={styles.divider} />
+                                <View style={styles.row}>
+                                    <DownloadLink url={windows.wsl.url} label="可选 WSL2 组件" testID="windows-wsl" secondary />
+                                    <Text style={styles.bodyText}>{fileSize(windows.wsl.bytes)}</Text>
+                                </View>
+                                <Text style={styles.bodyText}>仅选用 WSL2 时下载。将组件放在 happy-win 文件夹同级，无需解压。</Text>
                             </View>
-                            <Text style={styles.bodyText}>
-                                已受邀的用户可在 TestFlight 中安装 Happy (preview)。已安装的用户直接打开即可。
-                            </Text>
+                            <View style={[styles.platformCard, styles.column]} testID="connect-mobile-android-card">
+                                <View style={styles.platformHeader}>
+                                    <Ionicons name="logo-android" size={22} color="#3DDC84" />
+                                    <Text style={styles.platformTitle}>Android</Text>
+                                </View>
+                                <Text style={styles.bodyText}>
+                                    Happy 内测 {ANDROID_APK.version}（{ANDROID_APK.versionCode}） · {fileSize(ANDROID_APK.bytes)}
+                                </Text>
+                                <View style={styles.row}>
+                                    <DownloadLink url={ANDROID_APK.url} label="下载 Android APK" testID="connect-mobile-android-apk-btn" />
+                                    <Pressable
+                                        accessibilityRole="button"
+                                        accessibilityState={{ expanded: showDownloadQr }}
+                                        testID="connect-mobile-android-apk-qr-toggle"
+                                        onPress={() => setShowDownloadQr(value => !value)}
+                                        style={styles.linkButtonSecondary}
+                                    >
+                                        <Ionicons name="qr-code-outline" size={16} color={theme.colors.text} />
+                                        <Text style={styles.linkButtonSecondaryText}>
+                                            {showDownloadQr ? '收起下载码' : '扫码下载'}
+                                        </Text>
+                                    </Pressable>
+                                </View>
+                                {showDownloadQr && (
+                                    <View style={styles.qrWrap} testID="connect-mobile-android-apk-qr">
+                                        <View style={styles.qrFrame}>
+                                            <QRCode data={ANDROID_APK.url} size={184} />
+                                        </View>
+                                        <Text style={styles.qrCaption}>用手机相机扫码下载 APK。账号配对请看第 3 步。</Text>
+                                    </View>
+                                )}
+                                <Text style={styles.bodyText}>打开 APK 安装，已预设服务地址。</Text>
+                                <View style={styles.divider} />
+                                <View style={styles.platformHeader} testID="connect-mobile-ios-card">
+                                    <Ionicons name="logo-apple" size={21} color={theme.colors.text} />
+                                    <Text style={styles.platformTitle}>iOS</Text>
+                                </View>
+                                <Text style={styles.bodyText}>已受邀用户请在 TestFlight 中安装 Happy (preview)。已安装可直接打开。</Text>
+                            </View>
+                        </View>
+                        <View style={styles.platformCard} testID="web-access">
+                            <View style={styles.platformHeader}>
+                                <Ionicons name="globe-outline" size={21} color={theme.colors.text} />
+                                <Text style={styles.platformTitle}>网页版</Text>
+                            </View>
+                            {WEB_ENTRIES.map(({ key, label, url }) => (
+                                <View key={key} style={styles.webRow}>
+                                    <Text style={styles.bodyText}>{label}</Text>
+                                    <View style={styles.row}>
+                                        <a href={url} target="_blank" rel="noopener noreferrer" data-testid={`open-${key}`}
+                                            aria-label={`${label} · 打开网页版`} style={{ textDecoration: 'none' }}>
+                                            <View style={styles.linkButton}>
+                                                <Ionicons name="open-outline" size={16} color={theme.colors.button.primary.tint} />
+                                                <Text style={styles.linkButtonText}>打开网页版</Text>
+                                            </View>
+                                        </a>
+                                        <Pressable
+                                            accessibilityRole="button"
+                                            accessibilityLabel={`${label} · 复制链接`}
+                                            testID={`copy-${key}`}
+                                            onPress={() => { void copyText(key, url); }}
+                                            style={styles.linkButtonSecondary}
+                                        >
+                                            <Ionicons name="copy-outline" size={15} color={theme.colors.text} />
+                                            <Text style={styles.linkButtonSecondaryText}>{copiedKey === key ? '已复制' : '复制链接'}</Text>
+                                        </Pressable>
+                                    </View>
+                                </View>
+                            ))}
                         </View>
                     </View>
                 </ItemGroup>

@@ -69,6 +69,8 @@ def source(args, publish=False):
         require(args.code and a.apk_link()['code'] < args.code <= 2100000000, 'Specify next --code above linked APK')
     if args.target == 'web':
         require(args.apk and args.apk.is_file() and sha(args.apk) == a.apk_link()['sha256'], 'Supply pinned --apk')
+        if args.windows:
+            a.verify_windows_downloads(args.windows)
     if args.target == 'windows':
         require(sys.platform == 'linux' and os.uname().machine == 'x86_64' and shutil.which('zip'), 'Linux x64 + zip')
         git('rev-parse', 'HEAD', cwd=PEER)
@@ -162,6 +164,11 @@ def build(args, commit):
             file = root / a.apk_link()['url'].split('/happy/')[1]
             file.parent.mkdir(exist_ok=True)
             shutil.copyfile(args.apk, file)
+            if args.windows:
+                directory = root / 'assets/windows'
+                directory.mkdir()
+                for name in a.windows_downloads():
+                    shutil.copyfile(args.windows / name, directory / name)
         else:
             platform = 'android' if target.startswith('android') else 'ios'
             c = json.loads(output('pnpm', 'exec', 'expo', 'config', '--json', cwd=app, env=env))
@@ -206,7 +213,7 @@ def main():
     p.add_argument('target', choices=TARGETS)
     p.add_argument('action', nargs='?', default='plan',
                    choices=['plan', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live'])
-    for name in ['out', 'apk', 'evidence']:
+    for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
     p.add_argument('--code', type=int)
     for name in ['seal', 'request', 'confirm', 'baseline']:

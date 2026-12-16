@@ -238,9 +238,9 @@ export const SettingsView = React.memo(function SettingsView({
                 />
                 {Platform.OS === 'web' && (
                     <Item
-                        title="连接手机"
-                        subtitle="安装 Android / iOS 端并扫码连接同一 Happy 服务与账号"
-                        icon={<Ionicons name="phone-portrait-outline" size={29} color="#34C759" />}
+                        title="下载与访问"
+                        subtitle="下载 Windows 和手机端，打开网页版或配对设备"
+                        icon={<Ionicons name="download-outline" size={29} color="#34C759" />}
                         onPress={() => router.push('/connect-mobile' as Href)}
                     />
                 )}

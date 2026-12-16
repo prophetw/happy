@@ -62,6 +62,23 @@ class FailClosed(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'seal'):
                 check()
 
+    def test_windows_downloads(self):
+        pins = a.windows_downloads()
+        self.assertEqual(len(pins), 2)
+        with TemporaryDirectory() as tmp, patch('artifacts.windows_downloads', return_value=pins):
+            root = Path(tmp)
+            for name, pin in pins.items():
+                (root / name).write_bytes(b'good')
+                pin.update(bytes=4, sha256=a.digest(b'good'))
+            a.verify_windows_downloads(root)
+            file = root / next(iter(pins))
+            file.write_bytes(b'fake')
+            with self.assertRaisesRegex(ValueError, 'Windows download mismatch'):
+                a.verify_windows_downloads(root)
+            file.unlink()
+            with self.assertRaisesRegex(ValueError, 'Windows download mismatch'):
+                a.verify_windows_downloads(root)
+
     def test_symlink(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
