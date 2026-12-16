@@ -12,6 +12,14 @@
 
 先核对实际 Worker 进程、CLI 及重启路径。独立验收与隔离恢复演练均通过后，由维护员在对应 attempt 目录保存 recovery-acceptance.json。acceptance 和 restore 均为 passed，planSHA256、statusSHA256、manifestSHA256 分别对应计划、切换结果和冷备清单的原始字节。只读演练须在隔离副本中使用原读取器和候选读取器，以普通用户执行。检查 journalctl -u happy-worker-recovery.service、timer 的 LastTriggerUSec 和未受影响的进程。未确认材料保持原状，禁止用本流程清理旧镜像、仓库、Relay 业务备份或未绑定的历史目录。
 
+### 整栈导出暂存轮换
+
+沿用同一系统 timer。先持四把发布锁备份原单元和维护工具，核对个人 main，在上述受保护目录同时安装 history-rotation.py 并加入 SHA256SUMS。更新 service 后执行 daemon-reload，先核对摘要、实际单元、服务健康和只读预览。用户级任务不得写系统验收凭据。
+
+1. 在系统工具目录执行 `/usr/bin/python3 -I -B history-rotation.py --preview <最近两次成功整栈目录名> [同版已恢复的重试目录名]`，只传目录名。核对输出里每个文件、原清单、占用和回退脚本。仅识别 cold.py 产生且已复制到 web-commit-* 的 web-git-*.tar。保留镜像、依赖、数据库、密钥和正式归档。新备份格式另行复核。
+2. 在私有副本核验清单、独立依赖、队列读取、SQLite 完整性、Relay 数据覆盖和 Hindsight 导出。检查原始镜像和生产、回退引用。验收员在维护根下 root 独占的 `.history-rotation/` 留存预览原文 plan.json 和演练证据。实际部署验收和演练通过后才原子放入 history-acceptance.json，其中 planSHA256 对应原文字节，acceptance、restore、references、dependencies、database、images 均须为 passed。新一批保留前批原始证据，先撤下旧凭据再换计划。禁止用 Worker 验收代签。
+3. 每小时 07 和 37 分由 ExecStartPost 复查，也可在验收后直接执行已核验的 `/usr/bin/python3 -I -B history-rotation.py --apply`。锁忙自动等待下轮。按计划摘要保存 pending 和 done，只有 pending 时停止并逐项复查。已完成的计划不会再次删除。回退维护工具时持相同锁恢复原单元及配套摘要并重新加载。需要复原暂存时从同点校验通过的 web-commit-* 复制，原账本不变。
+
 ## 发布容量、恢复与 8989 固定入口（2026-12-15 历史记录）
 
 - 单机包构建在 TMPDIR 预留 `DOT_STORAGE_RESERVE_MIB`（默认 4096），另计 Web 1024 MiB 或其他构建 4096 MiB。还应在构建前单独检查 Docker 数据分区和回退余量。pnpm 按冻结锁文件复用校验过的存储，依次准备运行镜像和 Relay 的专用副本。仅允许使用 npmmirror。构建退出时移除自身暂存，强杀会留下 `happy-dot-build-<uid>-<1 至 4>`，占满后停止接收。逐个核对目录身份、挂载、活动引用和失败日志，禁止通配清理。
