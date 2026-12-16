@@ -7,6 +7,7 @@ import { userInfo } from 'node:os';
 import { TaskQueue, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { continuationLink } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
+import { sweepDotFiles } from './dotFile';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
@@ -98,6 +99,7 @@ export class ScopedWorker {
     private readonly reportReads = new Map<string, Promise<void>>();
     private readonly reportRetryAt = new Map<string, number>();
     private legacyListing?: Promise<Promise<void>[]>;
+    private nextFileSweep = 0;
     private haveLegacyInventory = false;
     constructor(private registration: WorkerRegistration, private transport: Transport, private directory: string,
         private authorize: (jobID: string) => Promise<Connection>, private now = Date.now,
@@ -379,6 +381,11 @@ export class ScopedWorker {
 
     async tick(background?: { signal: AbortSignal; onError: (error: unknown) => void }) {
         const { tasks, workspaces, schedulers } = this.queue.transaction(s => ({ tasks: s.tasks, workspaces: s.workspaces, schedulers: s.schedulers }), true);
+        if (this.now() >= this.nextFileSweep) {
+            this.nextFileSweep = this.now() + 86400000;
+            try { sweepDotFiles(this.queue.directory, tasks, this.now()); }
+            catch { background?.onError(new Error('DOT_FILE_CLEANUP_FAILED')); }
+        }
         const byID = new Map(workspaces.map(w => [w.id, w])), refinements: Promise<void>[] = [];
         for (const task of tasks) {
             if (task.workerID !== this.registration.id || task.legacy || terminalTask(task)
@@ -1332,6 +1339,13 @@ export class ScopedWorker {
                 if (typeof launch !== 'object') throw new ApiError('TASK_NOT_PREPARING', 409);
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
+                if (live.dotBinding && text.includes('happy-file:')) {
+                    if (!this.transport.resolveDotFile) throw new ApiError('DOT_FILE_UNAVAILABLE', 503);
+                    try {
+                        text = await this.transport.resolveDotFile(text, live.dotBinding, this.queue.directory, s.id, signal);
+                    } catch { throw new ApiError('DOT_FILE_UNAVAILABLE', 503); }
+                    await check(true);
+                }
                 const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
                 const delivery = w?.admission?.choice === 'deliver' && !w.closeoutHeld
                     ? '\n\n【本单交付】请在专属分支验收并只提交本单文件，核对暂存差异，把候选 SHA 与验收结果写入原卡。由项目 Owner 处理已授权的 PR，或在原仓实际检出的本地主干验收合入后从该主干普通推送。请把主干交付交给此 Owner 流程，禁止从任务 HEAD 或临时克隆直推远端主干。'

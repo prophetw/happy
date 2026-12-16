@@ -24,6 +24,8 @@ export type TransportSession = DecryptedSession & {
     daemonProcessID?: number;
 };
 export interface Transport {
+    resolveDotFile?(text: string, binding: { workspaceId: string; dotId: string }, directory: string,
+        sessionID: string, signal?: AbortSignal): Promise<string>;
     machines(): Promise<DecryptedMachine[]>;
     sessions(cursor?: string, limit?: number, signal?: AbortSignal): Promise<{ sessions: TransportSession[]; nextCursor: string | null }>;
     /** In-process daemon inventory for scheduling. Remote command authorization still uses Relay metadata. */

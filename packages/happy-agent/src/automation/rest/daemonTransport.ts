@@ -3,6 +3,7 @@ import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { decryptField, type RawSession } from '../../api';
 import type { DecryptedMachine, DecryptedSession } from '../../api';
 import { ControlError, recordMessageTransport, type Transport } from '../relay';
+import { resolveDotFile } from './dotFile';
 import type { Connection } from './schema';
 
 export type DaemonTransportBindings = {
@@ -39,6 +40,17 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
         return relay;
     };
     return {
+        resolveDotFile: (text, binding, directory, sessionID, signal) =>
+            resolveDotFile(text, binding, bindings.machine().encryption.key, async path => {
+                const fetch = () => currentRelay().http.get<Buffer>(path, {
+                    responseType: 'arraybuffer', maxContentLength: 10 * 1024 * 1024, signal,
+                });
+                try { return (await fetch()).data; }
+                catch (error) {
+                    if (signal?.aborted || !axios.isAxiosError(error) || error.response) throw error;
+                    return (await fetch()).data;
+                }
+            }, directory, sessionID),
         messages: (...args) => currentRelay().records.messages(...args),
         messagesBefore: (...args) => currentRelay().records.messagesBefore(...args),
         send: (...args) => currentRelay().records.send(...args),

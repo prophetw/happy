@@ -140,9 +140,9 @@ interface AgentInputProps {
     zenMode?: boolean;
     /** Image attachments waiting to be sent. */
     selectedImages?: AttachmentPreview[];
-    onPickDocument?: () => void;
-    documentName?: string;
-    onRemoveDocument?: () => void;
+    onPickFile?: () => void;
+    fileName?: string;
+    onRemoveFile?: () => void;
     onPickImages?: () => void;
     onRemoveImage?: (id: string) => void;
     onAddImages?: (images: AttachmentPreview[]) => void;
@@ -956,7 +956,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     // updated via startTransition from the keystroke handler so a busy reducer
     // never blocks the next character from landing in the textarea.
     const [hasText, setHasText] = React.useState(() => props.initialValue.trim().length > 0);
-    const hasAttachments = !!props.documentName || (props.selectedImages?.length ?? 0) > 0;
+    const hasAttachments = !!props.fileName || (props.selectedImages?.length ?? 0) > 0;
     const hasComposerContent = hasText || hasAttachments;
 
     // Check if this is a Codex, Gemini, or OpenClaw session
@@ -1655,14 +1655,14 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         return false; // Key was not handled
     }, [hasAttachments, suggestions, moveUp, moveDown, selected, handleSuggestionSelect, props.showAbortButton, props.onAbort, isAborting, handleAbortPress, agentInputEnterToSend, props.onSend, props.onPermissionModeChange, availableModes, permissionModeKey, isSendBlocked, handleBlockedSendAttempt, props.isSendDisabled]);
 
-    const documentButton = Platform.OS === 'web' && props.onPickDocument && (
-        <button type="button" title="添加文档" aria-label="添加文档"
-            disabled={props.isSending} onClick={props.onPickDocument}
+    const fileButton = Platform.OS === 'web' && props.onPickFile && (
+        <button type="button" title="添加文件" aria-label="添加文件"
+            disabled={props.isSending} onClick={props.onPickFile}
             style={{ background: 'transparent', border: 0, padding: 0, width: 32, height: 32,
                 display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
                 cursor: props.isSending ? 'wait' : 'pointer' }}>
             <Ionicons name="document-text-outline" size={16}
-                color={props.documentName ? theme.colors.radio.active : theme.colors.button.secondary.tint} />
+                color={props.fileName ? theme.colors.radio.active : theme.colors.button.secondary.tint} />
         </button>
     );
 
@@ -1796,7 +1796,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 />
                             </Pressable>
                         )}
-                        {documentButton}
+                        {fileButton}
                     </View>}
 
                     {immediateSendButton}
@@ -2158,13 +2158,13 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             onRemove={props.onRemoveImage ?? (() => {})}
                         />
                     )}
-                    {props.documentName && (
+                    {props.fileName && (
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingTop: 6 }}>
                             <Ionicons name="document-text-outline" size={16} color={theme.colors.radio.active} />
                             <Text numberOfLines={1} ellipsizeMode="middle"
-                                style={{ flexShrink: 1, fontSize: 13, color: theme.colors.text }}>{props.documentName}</Text>
-                            <Pressable accessibilityRole="button" accessibilityLabel="移除文档" disabled={props.isSending}
-                                onPress={props.onRemoveDocument} style={{ padding: 5 }}>
+                                style={{ flexShrink: 1, fontSize: 13, color: theme.colors.text }}>{props.fileName}</Text>
+                            <Pressable accessibilityRole="button" accessibilityLabel="移除文件" disabled={props.isSending}
+                                onPress={props.onRemoveFile} style={{ padding: 5 }}>
                                 <Ionicons name="close-circle" size={16} color={theme.colors.textSecondary} />
                             </Pressable>
                         </View>

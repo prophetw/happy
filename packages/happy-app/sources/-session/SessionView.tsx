@@ -25,7 +25,8 @@ import { VoiceAssistantStatusBar, VOICE_PILL_TOTAL_HEIGHT } from '@/components/V
 import { useComposerModes } from '@/hooks/useComposerModes';
 import { useDraft } from '@/hooks/useDraft';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
-import { documentMessage, useDocumentPicker } from '@/hooks/useDocumentPicker';
+import { useDotFilePicker } from '@/hooks/useDotFilePicker';
+import { dotFileMessage } from '@/utils/dotFile';
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { Modal } from '@/modal';
 import { voiceHooks } from '@/realtime/hooks/voiceHooks';
@@ -1006,11 +1007,11 @@ export function SessionViewLoaded({
         }
     }, [session, canUseAttachments, selectedImages.length, clearImages]);
 
-    const documentScope = Platform.OS === 'web' && sessionId && canUseAttachments
+    const fileScope = Platform.OS === 'web' && sessionId && canUseAttachments
         && readTestloopDotsMetadata(session?.metadata)?.kind === 'dot'
         ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId]) : null;
-    const { selected: doc, reading, pick: pickDocument, remove: removeDocument } = useDocumentPicker(documentScope);
-    const [sendingDocument, setSendingDocument] = React.useState(false);
+    const { selected: selectedFile, pick: pickFile, remove: removeFile } = useDotFilePicker(fileScope);
+    const [sendingFile, setSendingFile] = React.useState(false);
 
     // ChatComposer owns the message state + useDraft subscription. We only
     // hold an imperative handle so handleSend can read the live text and
@@ -1093,11 +1094,11 @@ export function SessionViewLoaded({
             composer?.clearMessage();
             return;
         }
-        if (reading || sendingSessionsRef.current.has(sessionId)) return;
+        if (sendingSessionsRef.current.has(sessionId)) return;
         const liveMessage = composer?.getMessage() ?? '';
         // Chat-local slash command: list the machine's native agent
         // conversations and mount the chosen one into a fresh Happy session.
-        if (!doc && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
+        if (!selectedFile && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
             composer?.clearMessage();
             Modal.show({
                 component: ResumeNativeSessionSheet,
@@ -1106,15 +1107,20 @@ export function SessionViewLoaded({
             return;
         }
         const draftUpdatedAt = storage.getState().sessions[sessionId]?.draftUpdatedAt;
-        if (liveMessage.trim() || selectedImages.length > 0 || doc) {
-            const message = doc ? documentMessage(doc, liveMessage) : { text: liveMessage, displayText: undefined };
-            if (doc) setSendingDocument(true);
+        if (liveMessage.trim() || selectedImages.length > 0 || selectedFile) {
+            if (selectedFile) setSendingFile(true);
             const attachments = selectedImages.length > 0 ? selectedImages : undefined;
             const communicationsToDismiss = pendingCommunications.filter(communication => communication.isBlocking !== false);
             sendingSessionsRef.current.add(sessionId);
 
             void (async () => {
                 try {
+                    if (selectedFile) {
+                        selectedFile.ref ??= await sync.uploadDotFile(sessionId, selectedFile.file, selectedFile.name);
+                        if (currentSessionIdRef.current !== sessionId) return;
+                    }
+                    const message = selectedFile?.ref ? dotFileMessage(selectedFile.name, selectedFile.ref, liveMessage)
+                        : { text: liveMessage, displayText: undefined };
                     // Deliver the user's message while the question tool is still
                     // blocked, then dismiss the forms. This keeps the regular text
                     // available as the user's custom response before the agent is
@@ -1134,7 +1140,7 @@ export function SessionViewLoaded({
                                 if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
-                                if (doc) removeDocument();
+                                if (selectedFile) removeFile();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
                             }
                         },
@@ -1149,15 +1155,15 @@ export function SessionViewLoaded({
                         }
                     }
                 } catch (error) {
-                    if (doc) Modal.alert('文档发送失败', '请检查连接后重试。');
+                    if (selectedFile) Modal.alert('文件发送失败', '请检查连接和 Dot 的接活机器授权后重试。文件与附言已保留。');
                     else console.error('Failed to send message while dismissing agent questions:', error);
                 } finally {
-                    if (doc) setSendingDocument(false);
+                    if (selectedFile) setSendingFile(false);
                     sendingSessionsRef.current.delete(sessionId);
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, doc, reading, removeDocument, pendingCommunications, flavor, dotExecution]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1387,11 +1393,11 @@ export function SessionViewLoaded({
                 )}
                 onFileViewerPress={session && experiments && !isTablet && rigCanBrowseFiles(session.metadata) && rigCanReadFiles(session.metadata) ? handleFileViewerPress : undefined}
                 selectedImages={canUseAttachments ? selectedImages : undefined}
-                isSending={reading || sendingDocument}
-                isSendDisabled={reading || sendingDocument}
-                onPickDocument={pickDocument}
-                documentName={doc?.name}
-                onRemoveDocument={removeDocument}
+                isSending={sendingFile}
+                isSendDisabled={sendingFile}
+                onPickFile={pickFile}
+                fileName={selectedFile?.name}
+                onRemoveFile={removeFile}
                 onPickImages={canUseAttachments ? attachImages : undefined}
                 onRemoveImage={canUseAttachments ? removeImage : undefined}
                 onAddImages={canUseAttachments ? addImages : undefined}

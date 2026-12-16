@@ -25,7 +25,10 @@ import { SESSION_ATTENTION_PREFIX, RelaySessionAttentionSchema, decodeAttentionI
 import { loadSessionAttention, saveSessionAttention } from './persistence';
 import { delay } from '@/utils/time';
 import { ActivityUpdateAccumulator } from './reducer/activityUpdateAccumulator';
-import { randomUUID } from 'expo-crypto';
+import { randomUUID, getRandomBytes } from 'expo-crypto';
+import { deriveKey } from '@/encryption/deriveKey';
+import { DOT_FILE_LIMIT } from '@/utils/dotFile';
+import { readDotDispatchOptions } from './dotsWorkspaceRead';
 import * as Notifications from 'expo-notifications';
 import { syncCurrentPushToken } from './pushRegistration';
 import { Platform, AppState, type AppStateStatus } from 'react-native';
@@ -961,6 +964,53 @@ class Sync {
         const upload = await requestAttachmentUpload(this.credentials, sessionId, name, encrypted.length);
         await uploadEncryptedBlob(upload, encrypted, this.credentials);
         return { ref: upload.ref, size: bytes.length };
+    }
+
+    /** A dispatched worker has its machine key, never the Dot's chat key. */
+    async uploadDotFile(sessionId: string, file: File, name: string): Promise<string> {
+        const credentials = this.credentials;
+        const server = getServerUrl();
+        const dot = readTestloopDotsMetadata(storage.getState().sessions[sessionId]?.metadata);
+        if (!credentials || dot?.kind !== 'dot' || file.size > DOT_FILE_LIMIT) throw new Error('Invalid Dot file');
+        const check = () => {
+            const current = readTestloopDotsMetadata(storage.getState().sessions[sessionId]?.metadata);
+            if (this.credentials !== credentials || getServerUrl() !== server || current?.kind !== 'dot'
+                || current.dotId !== dot.dotId || current.workspaceId !== dot.workspaceId) throw new Error('Dot changed');
+        };
+        const options = await readDotDispatchOptions(dot.workspaceSessionId, dot.workspaceId, randomUUID(), dot.dotId);
+        check();
+        if (!('targets' in options) || !options.targets.length) throw new Error('No Dot machine');
+        const keys = [...new Set(options.targets.map(t => t.machineID))].map(id => {
+            const key = this.encryption.getMachineDataKey(id);
+            if (!key) throw new Error('Missing Dot machine key');
+            return key;
+        });
+        const filename = new TextEncoder().encode(name);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.length !== file.size || filename.length > 400) throw new Error('File changed');
+        // [version, recipient count, 72-byte secretboxes..., secretbox(name length, name, bytes)]
+        const plain = new Uint8Array(2 + filename.length + bytes.length);
+        new DataView(plain.buffer).setUint16(0, filename.length);
+        plain.set(filename, 2);
+        plain.set(bytes, 2 + filename.length);
+        const key = getRandomBytes(32);
+        const payload = encryptBlob(plain, key);
+        const blob = new Uint8Array(2 + keys.length * 72 + payload.length);
+        check();
+        const upload = await requestAttachmentUpload(credentials, sessionId, 'file.enc', blob.length);
+        const id = upload.ref.split('/').pop()?.replace(/\.enc$/, '');
+        if (upload.method !== 'PUT' || !id || !/^[a-f0-9-]{36}$/.test(id)
+            || upload.ref !== `sessions/${sessionId}/attachments/${id}.enc`) throw new Error('Invalid Dot upload');
+        blob.set([1, keys.length]);
+        for (const [index, machineKey] of keys.entries()) {
+            const wrappingKey = await deriveKey(machineKey, 'Happy Dot File', [dot.workspaceId, dot.dotId, sessionId, id]);
+            blob.set(encryptBlob(key, wrappingKey), 2 + index * 72);
+        }
+        blob.set(payload, 2 + keys.length * 72);
+        check();
+        await uploadEncryptedBlob({ ...upload, uploadUrl: `${server}/v1/${upload.ref}` }, blob, credentials);
+        check();
+        return `happy-file:${sessionId}/${id}`;
     }
 
     /** A visible row alone is not enough to place a message safely. */
