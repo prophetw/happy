@@ -19,16 +19,13 @@ import { authQRWait } from '@/auth/authQRWait';
 import { authAccountApprove } from '@/auth/authAccountApprove';
 import { decodeBase64, encodeBase64 } from '@/encryption/base64';
 import { encryptBox } from '@/encryption/libsodium';
-import { openExternalUrl } from '@/utils/openExternalUrl';
 import { getPublicRelayUrl, getServerUrl, isLoopbackServerUrl } from '@/sync/serverConfig';
 import {
     SERVER_SETTINGS_DEEP_LINK,
-    getMobileDownloadConfig,
+    ANDROID_APK,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
 } from '@/sync/mobileConnect';
-
-type DownloadQrKey = 'androidStore' | 'androidApk' | 'iosStore' | 'iosTestFlight' | null;
 
 const stylesheet = StyleSheet.create((theme) => ({
     card: {
@@ -197,7 +194,6 @@ function ConnectMobileWeb() {
     const router = useRouter();
     const auth = useAuth();
 
-    const downloads = React.useMemo(() => getMobileDownloadConfig(), []);
     const rawPublicRelayUrl = getPublicRelayUrl();
     const publicRelayUrl = React.useMemo(() => {
         if (!rawPublicRelayUrl) return null;
@@ -209,7 +205,7 @@ function ConnectMobileWeb() {
     }, [rawPublicRelayUrl]);
     const desktopServerUrl = getServerUrl();
 
-    const [activeDownloadQr, setActiveDownloadQr] = React.useState<DownloadQrKey>(null);
+    const [showDownloadQr, setShowDownloadQr] = React.useState(false);
     const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
 
     // Signed-out flow: existing mobile app scans this standard `happy:///account?<pubkey>` QR to sign Web in.
@@ -369,10 +365,6 @@ function ConnectMobileWeb() {
         input.click();
     };
 
-    const toggleDownloadQr = (key: Exclude<DownloadQrKey, null>) => {
-        setActiveDownloadQr((current) => (current === key ? null : key));
-    };
-
     return (
         <>
             <Stack.Screen
@@ -384,187 +376,73 @@ function ConnectMobileWeb() {
                 }}
             />
             <ItemList>
-                <ItemGroup
-                    title="1. 使用现有手机 App 或前往分发渠道"
-                    footer="移动端继续沿用原有官方商店或 TestFlight / EAS 更新渠道，无需重新打包或更新即可按下方路径连接。"
-                >
+                <ItemGroup title="1. 安装 Happy 自维护版">
                     <View style={styles.card}>
-                        <View style={styles.tipBox} testID="connect-mobile-existing-app-banner">
-                            <Text style={styles.sectionTitle}>已有 Happy 手机端？直接跳到第 2 步连接</Text>
-                            <Text style={styles.bodyText}>
-                                已安装的个人预览版（iOS TestFlight `com.prophetwayen.happy.preview` / Android Preview，version 1.8.0 / runtime 21）已原生支持带路径前缀的 Relay（如 `/home-relay/`）与 Dots 工作台，无需更新移动端即可直接使用。
-                            </Text>
-                        </View>
-
+                        <Pressable
+                            accessibilityRole="button"
+                            testID="connect-mobile-existing-app-banner"
+                            style={styles.row}
+                            onPress={() => document.getElementById('connect-mobile-service')?.scrollIntoView()}
+                        >
+                            <Text style={styles.platformTitle}>已安装？直接连接服务</Text>
+                            <Ionicons name="arrow-down-outline" size={18} color={theme.colors.text} />
+                        </Pressable>
                         <View style={styles.platformCard} testID="connect-mobile-android-card">
                             <View style={styles.platformHeader}>
                                 <Ionicons name="logo-android" size={22} color="#3DDC84" />
                                 <Text style={styles.platformTitle}>Android</Text>
                             </View>
                             <Text style={styles.bodyText}>
-                                官方商店入口：Google Play（包名 com.ex3ndr.happy）。注意：上游官方商店版目前 WebSocket 固定连根路径 `/v1/updates/`（不支持 `/home-relay/` 路径前缀与个人 Dots 工作台）；如需连接 `/home-relay/` 并查看同一个 Dot，请使用现有个人 Preview Android 包或已获准签名 APK。
+                                Happy 内测 {ANDROID_APK.version}（{ANDROID_APK.versionCode}） · {(ANDROID_APK.bytes / 1_000_000).toFixed(1)} MB
                             </Text>
                             <View style={styles.row}>
-                                <Pressable
-                                    accessibilityRole="link"
-                                    testID="connect-mobile-android-store-btn"
-                                    onPress={() => { void openExternalUrl(downloads.androidStoreUrl); }}
-                                    style={styles.linkButton}
-                                >
-                                    <Ionicons name="open-outline" size={15} color={theme.colors.button.primary.tint} />
-                                    <Text style={styles.linkButtonText}>打开 Google Play</Text>
-                                </Pressable>
+                                <a href={ANDROID_APK.url} data-testid="connect-mobile-android-apk-btn" style={{ textDecoration: 'none' }}>
+                                    <View style={styles.linkButton}>
+                                        <Ionicons name="download-outline" size={16} color={theme.colors.button.primary.tint} />
+                                        <Text style={styles.linkButtonText}>下载 Android APK</Text>
+                                    </View>
+                                </a>
                                 <Pressable
                                     accessibilityRole="button"
-                                    testID="connect-mobile-android-store-qr-toggle"
-                                    onPress={() => toggleDownloadQr('androidStore')}
+                                    accessibilityState={{ expanded: showDownloadQr }}
+                                    testID="connect-mobile-android-apk-qr-toggle"
+                                    onPress={() => setShowDownloadQr(value => !value)}
                                     style={styles.linkButtonSecondary}
                                 >
-                                    <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
+                                    <Ionicons name="qr-code-outline" size={16} color={theme.colors.text} />
                                     <Text style={styles.linkButtonSecondaryText}>
-                                        {activeDownloadQr === 'androidStore' ? '收起下载码' : '扫码打开商店'}
+                                        {showDownloadQr ? '收起下载码' : '扫码下载'}
                                     </Text>
                                 </Pressable>
                             </View>
-                            {activeDownloadQr === 'androidStore' && (
-                                <View style={styles.qrWrap}>
+                            {showDownloadQr && (
+                                <View style={styles.qrWrap} testID="connect-mobile-android-apk-qr">
                                     <View style={styles.qrFrame}>
-                                        <QRCode data={downloads.androidStoreUrl} size={172} />
+                                        <QRCode data={ANDROID_APK.url} size={184} />
                                     </View>
-                                    <Text style={styles.qrCaption}>{downloads.androidStoreUrl}</Text>
+                                    <Text style={styles.qrCaption}>用手机相机扫码下载 APK。账号配对请看第 3 步。</Text>
                                 </View>
                             )}
-                            {downloads.androidApkUrl ? (
-                                <>
-                                    <Text style={styles.bodyText}>获准的签名 APK（由当前安装包配置提供）：</Text>
-                                    <View style={styles.row}>
-                                        <Pressable
-                                            accessibilityRole="link"
-                                            testID="connect-mobile-android-apk-btn"
-                                            onPress={() => { void openExternalUrl(downloads.androidApkUrl!); }}
-                                            style={styles.linkButtonSecondary}
-                                        >
-                                            <Ionicons name="download-outline" size={15} color={theme.colors.text} />
-                                            <Text style={styles.linkButtonSecondaryText}>下载获准签名 APK</Text>
-                                        </Pressable>
-                                        <Pressable
-                                            accessibilityRole="button"
-                                            onPress={() => toggleDownloadQr('androidApk')}
-                                            style={styles.linkButtonSecondary}
-                                        >
-                                            <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
-                                            <Text style={styles.linkButtonSecondaryText}>
-                                                {activeDownloadQr === 'androidApk' ? '收起 APK 二维码' : '扫码下载 APK'}
-                                            </Text>
-                                        </Pressable>
-                                    </View>
-                                    {activeDownloadQr === 'androidApk' && (
-                                        <View style={styles.qrWrap}>
-                                            <View style={styles.qrFrame}>
-                                                <QRCode data={downloads.androidApkUrl} size={172} />
-                                            </View>
-                                            <Text style={styles.qrCaption}>{downloads.androidApkUrl}</Text>
-                                        </View>
-                                    )}
-                                </>
-                            ) : (
-                                <Text style={styles.bodyText}>
-                                    获准签名 APK：当前安装包未内置额外 APK 链接；如有已核验的个人 Preview 签名 APK，可在 `/client-setup` 中填入 HTTPS 下载地址。
-                                </Text>
-                            )}
+                            <Text style={styles.bodyText}>下载后在手机上打开 APK 安装。首次安装已预设服务地址。</Text>
                         </View>
-
                         <View style={styles.platformCard} testID="connect-mobile-ios-card">
                             <View style={styles.platformHeader}>
                                 <Ionicons name="logo-apple" size={22} color={theme.colors.text} />
                                 <Text style={styles.platformTitle}>iOS</Text>
                             </View>
                             <Text style={styles.bodyText}>
-                                官方商店入口：App Store（Happy - Claude Code Client）。注意：上游官方商店版同样不支持 `/home-relay/` 路径前缀与个人 Dots 工作台；连接 `/home-relay/` 并查看同一个 Dot 请直接使用现有的个人 TestFlight 预览版（`Happy (preview)`，`com.prophetwayen.happy.preview`，runtime 21）。
+                                已受邀的用户可在 TestFlight 中安装 Happy (preview)。已安装的用户直接打开即可。
                             </Text>
-                            <View style={styles.row}>
-                                <Pressable
-                                    accessibilityRole="link"
-                                    testID="connect-mobile-ios-store-btn"
-                                    onPress={() => { void openExternalUrl(downloads.iosStoreUrl); }}
-                                    style={styles.linkButton}
-                                >
-                                    <Ionicons name="open-outline" size={15} color={theme.colors.button.primary.tint} />
-                                    <Text style={styles.linkButtonText}>打开 App Store</Text>
-                                </Pressable>
-                                <Pressable
-                                    accessibilityRole="button"
-                                    testID="connect-mobile-ios-store-qr-toggle"
-                                    onPress={() => toggleDownloadQr('iosStore')}
-                                    style={styles.linkButtonSecondary}
-                                >
-                                    <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
-                                    <Text style={styles.linkButtonSecondaryText}>
-                                        {activeDownloadQr === 'iosStore' ? '收起下载码' : '扫码打开商店'}
-                                    </Text>
-                                </Pressable>
-                            </View>
-                            {activeDownloadQr === 'iosStore' && (
-                                <View style={styles.qrWrap}>
-                                    <View style={styles.qrFrame}>
-                                        <QRCode data={downloads.iosStoreUrl} size={172} />
-                                    </View>
-                                    <Text style={styles.qrCaption}>{downloads.iosStoreUrl}</Text>
-                                </View>
-                            )}
-                            {downloads.iosTestFlightUrl ? (
-                                <>
-                                    <Text style={styles.bodyText}>已配置的 TestFlight 入口：</Text>
-                                    <View style={styles.row}>
-                                        <Pressable
-                                            accessibilityRole="link"
-                                            testID="connect-mobile-ios-testflight-btn"
-                                            onPress={() => { void openExternalUrl(downloads.iosTestFlightUrl!); }}
-                                            style={styles.linkButtonSecondary}
-                                        >
-                                            <Ionicons name="paper-plane-outline" size={15} color={theme.colors.text} />
-                                            <Text style={styles.linkButtonSecondaryText}>打开 TestFlight</Text>
-                                        </Pressable>
-                                        <Pressable
-                                            accessibilityRole="button"
-                                            onPress={() => toggleDownloadQr('iosTestFlight')}
-                                            style={styles.linkButtonSecondary}
-                                        >
-                                            <Ionicons name="qr-code-outline" size={15} color={theme.colors.text} />
-                                            <Text style={styles.linkButtonSecondaryText}>
-                                                {activeDownloadQr === 'iosTestFlight' ? '收起 TestFlight 码' : '扫码打开 TestFlight'}
-                                            </Text>
-                                        </Pressable>
-                                    </View>
-                                    {activeDownloadQr === 'iosTestFlight' && (
-                                        <View style={styles.qrWrap}>
-                                            <View style={styles.qrFrame}>
-                                                <QRCode data={downloads.iosTestFlightUrl} size={172} />
-                                            </View>
-                                            <Text style={styles.qrCaption}>{downloads.iosTestFlightUrl}</Text>
-                                        </View>
-                                    )}
-                                </>
-                            ) : (
-                                <Text style={styles.bodyText}>
-                                    TestFlight：已受邀的 iOS 设备直接打开现有 `Happy (preview)`（`com.prophetwayen.happy.preview`）即可使用；如需展示公开 TestFlight 邀请二维码，可在 `/client-setup` 中填入已获批的 HTTPS 邀请链接。
-                                </Text>
-                            )}
                         </View>
                     </View>
                 </ItemGroup>
 
-                <ItemGroup
-                    title="2. 手机连接同一 Happy 服务（现有包最短路径）"
-                    footer="本区块仅包含公开 Relay 地址与现有安装包原生支持的 happy://server 跳转深链，不含任何账号密钥或令牌，不依赖电脑 127.0.0.1 回环。"
-                >
+                <ItemGroup title={<Text nativeID="connect-mobile-service" style={styles.bodyText}>2. 连接同一服务</Text>}>
                     <View style={styles.card}>
                         {publicRelayUrl ? (
                             <>
                                 <Text style={styles.bodyText}>
-                                    ① 点击下方按钮复制手机可达的公网 Relay 地址（已自动规范化端口与路径前缀）：{'\n'}
-                                    ② 手机相机扫描下方 `happy://server` 二维码直达「服务器配置」页（或在 Happy App 内打开「设置 → 服务器配置」）；{'\n'}
-                                    ③ 粘贴地址并点击「保存」（一次设置后持久生效，支持 HTTPS、7100 端口及 `/home-relay/` 尾斜杠）。
+                                    手机已连接同一服务？直接到第 3 步配对。需要切换时，在手机「设置 → 服务器配置」中粘贴下方地址并保存。
                                 </Text>
                                 <View style={styles.monoBox}>
                                     <Text selectable testID="connect-mobile-relay-url" style={styles.monoText}>
@@ -591,7 +469,7 @@ function ConnectMobileWeb() {
                                     >
                                         <Ionicons name="link-outline" size={15} color={theme.colors.text} />
                                         <Text style={styles.linkButtonSecondaryText}>
-                                            {copiedKey === 'deeplink' ? '已复制 happy://server' : '复制打开配置页深链'}
+                                            {copiedKey === 'deeplink' ? '已复制配置页链接' : '复制配置页链接'}
                                         </Text>
                                     </Pressable>
                                 </View>
@@ -600,12 +478,9 @@ function ConnectMobileWeb() {
                                         <QRCode data={SERVER_SETTINGS_DEEP_LINK} size={188} />
                                     </View>
                                     <Text selectable testID="connect-mobile-server-deeplink" style={styles.qrCaption}>
-                                        {SERVER_SETTINGS_DEEP_LINK}（扫码直达手机「服务器配置」页）
+                                        用手机相机扫码打开服务器配置
                                     </Text>
                                 </View>
-                                <Text style={styles.bodyText}>
-                                    版本说明：当前已发行的手机包原生支持 `happy://server` 打开服务器配置页，但暂不支持从二维码参数自动填入 URL；粘贴一次上方地址保存即可。
-                                </Text>
                             </>
                         ) : (
                             <View style={styles.warningBox} testID="connect-mobile-loopback-warning">
@@ -625,16 +500,13 @@ function ConnectMobileWeb() {
                     </View>
                 </ItemGroup>
 
-                <ItemGroup
-                    title="3. 登录同一 Happy 账号（复用现有配对协议）"
-                    footer="配对全程复用现有端到端加密协议（/v1/auth/account/request 与 response）；二维码、安装包与日志绝不嵌入长效凭证。"
-                >
+                <ItemGroup title="3. 配对登录">
                     <View style={styles.card}>
                         {!auth.isAuthenticated ? (
                             <>
-                                <Text style={styles.sectionTitle}>推荐最短路径：已登录手机扫码登录本电脑（零手写）</Text>
+                                <Text style={styles.sectionTitle}>用已登录的手机授权本电脑</Text>
                                 <Text style={styles.bodyText}>
-                                    确认手机已完成第 2 步并连接到同一 Happy 服务后，在手机打开「设置 → 账号 → 关联新设备」，直接扫描下方一次性配对二维码批准本电脑登录：
+                                    在手机上打开「设置 → 账号 → 关联新设备」，扫描下方配对码并确认登录。
                                 </Text>
                                 <View style={styles.qrWrap} testID="connect-mobile-account-qr">
                                     {webLoginReady && webLoginLink ? (
@@ -643,7 +515,7 @@ function ConnectMobileWeb() {
                                                 <QRCode data={webLoginLink} size={204} />
                                             </View>
                                             <Text style={styles.qrCaption}>
-                                                标准 happy:///account? 一次性临时公钥配对码（现有手机包直接可扫，不含长效凭证）
+                                                一次性账号配对码，仅供本人使用
                                             </Text>
                                         </>
                                     ) : webLoginError ? (
@@ -676,7 +548,7 @@ function ConnectMobileWeb() {
                                 <Text style={styles.sectionTitle}>电脑已登录 → 让手机登录同一账号</Text>
                                 <View style={styles.tipBox}>
                                     <Text style={styles.bodyText}>
-                                        方式 A（现有手机包原生内置最短路径）：手机完成第 2 步切到同一服务后，在手机登录页选择「恢复已有账号 → 使用密钥恢复」，打开下方「账号设置」查看恢复密钥完成恢复（本页与二维码不嵌入账号密钥）。
+                                        在电脑的「账号设置」中查看恢复密钥，在手机上选择「恢复已有账号 → 使用密钥恢复」。请勿与他人分享密钥。
                                     </Text>
                                     <View style={styles.row}>
                                         <Pressable
@@ -691,7 +563,7 @@ function ConnectMobileWeb() {
                                     </View>
                                 </View>
                                 <Text style={styles.bodyText}>
-                                    方式 B（端到端加密免密钥审批）：在手机点击「恢复已有账号」生成 `happy:///account?...` 二维码后，将识别出的链接粘贴到下方{canDetectQrImage ? '（或上传手机二维码截图）' : ''}，核对一次性公钥并批准，手机 1–2 秒内自动登录并看到相同的 Dot。
+                                    也可以在手机上选择「恢复已有账号」，将手机配对码对应的链接粘贴到下方{canDetectQrImage ? '（或上传手机二维码截图）' : ''}，核对后批准手机登录。
                                 </Text>
                                 <TextInput
                                     testID="connect-mobile-pair-input"

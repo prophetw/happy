@@ -33,6 +33,12 @@
 2. 在私有副本核验清单、独立依赖、队列读取、SQLite 完整性、Relay 数据覆盖和 Hindsight 导出。检查原始镜像和生产、回退引用。验收员在维护根下 root 独占的 `.history-rotation/` 留存预览原文 plan.json 和演练证据 restore.json。后者的 copies 数组逐点记录 manifest 的 SHA256、roots、sqliteIntegrity、relayTables、hindsightDumpTables，四项计数均来自隔离演练。实际部署验收和演练通过后才原子放入 history-acceptance.json，其中 planSHA256、evidenceSHA256 分别对应两份文件的原文字节，acceptance、restore、references、dependencies、database、images 均须为 passed。新一批保留前批原始证据，先撤下旧凭据再换计划。禁止用 Worker 验收代签。
 3. 每小时 07 和 37 分由 ExecStartPost 复查，也可在验收后直接执行已核验的 `/usr/bin/python3 -I -B history-rotation.py --apply`。锁忙自动等待下轮。按计划摘要保存 pending 和 done，只有 pending 时停止并逐项复查。已完成的计划不会再次删除。回退维护工具时持相同锁恢复原单元及配套摘要并重新加载。需要复原暂存时从同点校验通过的 web-commit-* 复制，原账本不变。
 
+## Web「连接手机」的 Android 安装包
+
+页面和下载码共用 `packages/happy-app/sources/sync/mobileConnect.ts` 的 `ANDROID_APK`。自维护版使用公网 HTTPS 的 `/happy/assets/android/Happy-<版本>-<versionCode>-<SHA256 前 12 位>.apk`，沿用现有网关访问范围。iOS 仅指引已受邀用户使用 TestFlight。
+
+换包时核对来源提交、默认服务、包名 `com.prophetwayen.happy.internal`、版本、字节数、文件 SHA-256 和正式签名证书（SHA-256 为 `580792cdc66992c989bc2a8f0aa5646928df9f372c0665231b277f61f28129a2`），检查包内无私密配置。仅将核验过的 APK 复制到 Web 候选制品的 `assets/android/`，生成发布清单时包含该文件。不要提交 APK 或挂载发行目录。静态发布按文件增量写入，保留已有下载文件，换包使用新路径。发布后从按钮和扫码地址完整下载并复验哈希、签名。
+
 ## Web 历史列表发布检查
 
 正式 Web 导出和 8989 使用同一份 App Metro 配置。保留仓库根目录的两个 `patches/fix-flash-list-web-*.cjs`。即使安装用了 `--ignore-scripts`，Metro 也会在 Web 转换前补齐 App 解析到的 FlashList 测量与自动滚动修复，入口 JS 序列化后再核验。缺少文件、补丁不完整或产物未包含修复时停止。

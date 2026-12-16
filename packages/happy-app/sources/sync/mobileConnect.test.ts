@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { encodeBase64 } from '@/encryption/base64';
 
 const values = vi.hoisted(() => new Map<string, string | boolean>());
@@ -10,25 +10,14 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 } }));
 
 import {
-    OFFICIAL_ANDROID_STORE_URL,
-    OFFICIAL_IOS_STORE_URL,
+    ANDROID_APK,
     SERVER_SETTINGS_DEEP_LINK,
-    getMobileDownloadConfig,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
-    sanitizeExternalHttpsUrl,
 } from './mobileConnect';
 
 beforeEach(() => {
     values.clear();
-    vi.stubGlobal('__HAPPY_CONFIG__', undefined);
-    vi.stubEnv('EXPO_PUBLIC_HAPPY_ANDROID_APK_URL', '');
-    vi.stubEnv('EXPO_PUBLIC_HAPPY_IOS_TESTFLIGHT_URL', '');
-});
-
-afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
 });
 
 describe('mobileConnect helpers (existing mobile build compatible)', () => {
@@ -64,29 +53,10 @@ describe('mobileConnect helpers (existing mobile build compatible)', () => {
         expect(parseAccountPairingLink(`happy:///account?${keyB64Url}&server=https://example.com`).ok).toBe(false);
     });
 
-    it('provides verified official store defaults and validates optional download overrides', () => {
-        expect(getMobileDownloadConfig()).toEqual({
-            androidStoreUrl: OFFICIAL_ANDROID_STORE_URL,
-            androidApkUrl: null,
-            iosStoreUrl: OFFICIAL_IOS_STORE_URL,
-            iosTestFlightUrl: null,
-        });
-
-        vi.stubGlobal('__HAPPY_CONFIG__', {
-            mobileDownloads: {
-                androidApkUrl: 'https://downloads.example.com/happy-signed.apk',
-                iosTestFlightUrl: 'https://testflight.apple.com/join/AbCdEfGh',
-            },
-        });
-        expect(getMobileDownloadConfig()).toEqual({
-            androidStoreUrl: OFFICIAL_ANDROID_STORE_URL,
-            androidApkUrl: 'https://downloads.example.com/happy-signed.apk',
-            iosStoreUrl: OFFICIAL_IOS_STORE_URL,
-            iosTestFlightUrl: 'https://testflight.apple.com/join/AbCdEfGh',
-        });
-
-        expect(sanitizeExternalHttpsUrl('http://insecure.example/app.apk')).toBeNull();
-        expect(sanitizeExternalHttpsUrl('javascript:alert(1)')).toBeNull();
-        expect(sanitizeExternalHttpsUrl('https://user:secret@example.com/app.apk')).toBeNull();
+    it('pins the HTTPS download to the signed build and rejects it as an account link', () => {
+        const { url, version, versionCode, bytes } = ANDROID_APK;
+        expect(url).toBe(`https://szsp.suitbim.com.cn:7100/happy/assets/android/Happy-${version}-${versionCode}-121d47dead48.apk`);
+        expect(bytes).toBe(295_379_187);
+        expect(parseAccountPairingLink(url).ok).toBe(false);
     });
 });

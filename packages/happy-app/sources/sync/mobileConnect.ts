@@ -1,9 +1,15 @@
 import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { decodeBase64 } from '@/encryption/base64';
-import { getInjectedHappyConfig, isLoopbackServerUrl } from './serverConfig';
+import { isLoopbackServerUrl } from './serverConfig';
 
-export const OFFICIAL_ANDROID_STORE_URL = 'https://play.google.com/store/apps/details?id=com.ex3ndr.happy';
-export const OFFICIAL_IOS_STORE_URL = 'https://apps.apple.com/us/app/happy-claude-code-client/id6748571505';
+// Keep the link and display metadata pinned to the same verified release.
+export const ANDROID_APK = {
+    url: 'https://szsp.suitbim.com.cn:7100/happy/assets/android/Happy-1.8.0-3-121d47dead48.apk',
+    version: '1.8.0',
+    versionCode: 3,
+    bytes: 295_379_187,
+} as const;
+
 /**
  * Natively supported by existing released Happy iOS & Android packages to open the
  * Server Configuration screen directly without requiring a mobile app update.
@@ -11,44 +17,9 @@ export const OFFICIAL_IOS_STORE_URL = 'https://apps.apple.com/us/app/happy-claud
 export const SERVER_SETTINGS_DEEP_LINK = 'happy://server';
 export const ACCOUNT_PAIR_LINK_PREFIX = 'happy:///account?';
 
-export interface MobileDownloadConfig {
-    androidStoreUrl: string;
-    androidApkUrl: string | null;
-    iosStoreUrl: string;
-    iosTestFlightUrl: string | null;
-}
-
 export type AccountPairingParseResult =
     | { ok: true; publicKeyBase64Url: string; publicKey: Uint8Array }
     | { ok: false; error: string };
-
-export function sanitizeExternalHttpsUrl(value: unknown): string | null {
-    if (typeof value !== 'string') return null;
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    try {
-        const parsed = new URL(trimmed);
-        if (parsed.protocol !== 'https:') return null;
-        if (parsed.username || parsed.password) return null;
-        return parsed.toString();
-    } catch {
-        return null;
-    }
-}
-
-export function getMobileDownloadConfig(): MobileDownloadConfig {
-    const injected = getInjectedHappyConfig()?.mobileDownloads;
-    return {
-        androidStoreUrl: sanitizeExternalHttpsUrl(injected?.androidStoreUrl) ?? OFFICIAL_ANDROID_STORE_URL,
-        androidApkUrl:
-            sanitizeExternalHttpsUrl(injected?.androidApkUrl) ??
-            sanitizeExternalHttpsUrl(process.env.EXPO_PUBLIC_HAPPY_ANDROID_APK_URL),
-        iosStoreUrl: sanitizeExternalHttpsUrl(injected?.iosStoreUrl) ?? OFFICIAL_IOS_STORE_URL,
-        iosTestFlightUrl:
-            sanitizeExternalHttpsUrl(injected?.iosTestFlightUrl) ??
-            sanitizeExternalHttpsUrl(process.env.EXPO_PUBLIC_HAPPY_IOS_TESTFLIGHT_URL),
-    };
-}
 
 /**
  * Validates and normalizes a mobile-reachable Relay URL (preserving HTTPS, non-default ports
