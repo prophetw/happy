@@ -1,0 +1,18 @@
+[Unit]
+Description=Rotate verified Happy Worker recovery points
+After=happy-automation-worker.service
+ConditionPathIsDirectory=/var/lib/happy-automation-maintenance
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/usr/local/lib/happy-worker-recovery
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/happy-automation-maintenance
+ExecStartPre=/usr/bin/sha256sum --quiet --check SHA256SUMS
+ExecStart=/usr/bin/python3 -I -B worker-release.py --recovery-apply --keep 2
+TimeoutStartSec=15min
+Nice=10

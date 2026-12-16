@@ -252,7 +252,8 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                            sourceSHA='b' * 40,
                            queueDirectory=str(root / queue), release=str(release), rollbackRelease=str(old),
                            oldGlobalRelease=str(old), oldRestSHA256=sha_file(old / wr.REST)))
-                status = put(directory / 'status.json', dict(phase='worker-verified'))
+                status = put(directory / 'status.json', dict(phase='worker-verified', success=True,
+                            rollback='not-needed', changedOriginalSessionPIDs=[]))
                 put(directory / 'queue-after.json', dict(readersAgree=True, retainedTasks=1, retainedWorkspaces=1))
                 snapshot = directory / 'after-stop-20'
                 put(snapshot / 'queue-validation.json', dict(readersAgree=True, taskBindings=[1], workspaceBindings=[1]))

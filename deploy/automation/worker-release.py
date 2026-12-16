@@ -527,8 +527,8 @@ def review_recovery_points(root, keep, active, *, rotate=False, confirmed=None):
 
     def regular(path):
         info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve(strict=True) == path,
-                'RECOVERY_FILE_CHANGED')
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve(strict=True) == path
+                and (not path.is_relative_to(root) or info.st_uid == os.geteuid()), 'RECOVERY_FILE_CHANGED')
         return path
 
     for attempt in root.glob('*/attempts/attempt-*'):
@@ -538,7 +538,9 @@ def review_recovery_points(root, keep, active, *, rotate=False, confirmed=None):
             plan = read_json(plan_file)
             require(plan.get('storageVersion') == 1 and plan['directory'] == str(attempt), 'LEGACY_ATTEMPT')
             before = regular(attempt / 'status.json')
-            require(read_json(before)['phase'] == 'worker-verified', 'NOT_VERIFIED')
+            status = read_json(before)
+            require(status['phase'] == 'worker-verified' and status['success'] is True
+                    and status['rollback'] == 'not-needed' and not status['changedOriginalSessionPIDs'], 'NOT_VERIFIED')
             point = attempt / ('after-stop-' + str(int(plan['oldPID'])))
             receipt = read_json(regular(attempt / 'recovery-acceptance.json'))
             manifest = regular(point / 'manifest.json')
@@ -1419,20 +1421,39 @@ def main(argv=None):
         require(os.geteuid() == 0, 'ROOT_REQUIRED')
         maintenance = Path(env['locks'][0]['path']).parent
         with ExitStack() as stack:
-            ReleaseController(maintenance, env=env)._acquire_locks(stack, {})
+            try:
+                ReleaseController(maintenance, env=env)._acquire_locks(stack, {})
+            except BlockingIOError:
+                print(json.dumps(dict(retained='RELEASE_LOCK_BUSY', deletedBytes=0)))
+                return 0
             def live():
-                pid = int(m.LOCK.read_text())
+                unit = m.unit()
+                pid = int(unit['MainPID'])
                 proc = m.process(pid)
-                require(proc and m.unit()['MainPID'] == str(pid), 'WORKER_CHANGED')
+                require(unit['ActiveState'] == 'active' and proc and proc['uid'] == 1000
+                        and m.LOCK.resolve(strict=True) == m.LOCK and m.LOCK.is_file()
+                        and m.LOCK.stat().st_size < 32 and int(m.LOCK.read_text()) == pid, 'WORKER_CHANGED')
+                require(float(Path('/proc/uptime').read_text().split()[0])
+                        - int(proc['startTicks']) / os.sysconf('SC_CLK_TCK') >= 300, 'WORKER_NOT_STABLE')
                 entries = [Path(os.fsdecode(arg)) for arg in proc['args'] if arg.endswith(('/' + WORKER).encode())]
                 require(len(entries) == 1, 'WORKER_CHANGED')
                 cli = Path(env['globalCli']).resolve(strict=True)
-                return pid, proc['startTicks'], {entries[0].resolve(strict=True).parents[3], cli.parents[3]}
+                entry = entries[0].resolve(strict=True)
+                require(entry == entries[0] and cli == entry.parents[3] / CLI
+                        and entry.parents[3] == Path('/proc', str(pid), 'cwd').resolve().parents[1], 'WORKER_CHANGED')
+                return pid, proc['startTicks'], {entry.parents[3]}
             identity = live()
-            result = (rotate_recovery_points(maintenance, args.keep, live) if args.recovery_apply
-                      else review_recovery_points(maintenance, args.keep, identity[2]))
+            try:
+                result = (rotate_recovery_points(maintenance, args.keep, live) if args.recovery_apply
+                          else review_recovery_points(maintenance, args.keep, identity[2]))
+            except RuntimeError as exc:
+                if not args.recovery_apply or str(exc) != 'LATEST_SWITCH_UNCONFIRMED':
+                    raise
+                result = dict(retained=str(exc), deletedBytes=0)
+            if args.recovery_apply and 'protected' in result:
+                result['protected'] = len(result['protected'])
             require(live() == identity, 'WORKER_CHANGED')
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=None if args.recovery_apply else 2))
         return 0
     if args.verify_manifest:
         manifest_path = _verify_regular_file(args.verify_manifest, 'MANIFEST_UNREADABLE')

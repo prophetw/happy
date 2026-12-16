@@ -157,6 +157,12 @@ node scripts/dot-storage-review.mjs archives
 
 恢复归档默认没有自动过期授权。只有原策略另外允许 `allowArchive` 且在归档前已配置 `archiveRetentionDays`（整数 1 至 3650 天），才可为已合入、无额外文件的干净检出同时写入期限证明。按原 released 回执时间起算。复核项目、Owner、策略指纹、合入与索引树、活动引用、内容和期限均通过后物理清除 checkout 和空临时区，保留回执、恢复说明和 Git 引用。检查过期结果时以同一操作目录的 expired 元数据为准。未知旧授权、手工归档、独有成果、非空临时区和策略改变都保留。不能修改旧策略来追溯缩短期限。
 
+### 有明确新授权的历史归档
+
+用户授权后才可逐项复核。HAPPY_BACKGROUND_ROOTS 可将后台任务限定到指定项目绝对路径，用冒号分隔。核对 Owner 专用 workerConfig 的 relayURL 与登录凭据地址相同，并分别验证账号、Worker 注册、机器及 Control 项目范围。保留凭据地址和所有原始回执。
+
+原期限缺失时，维护员在 Owner 状态目录建立仅本人可读的 archive-review.json。owner 为已验证账号标识的 SHA256，operations 按原操作编号索引，每项绑定工作区 id、原请求 policy 及 prepared 的 work 摘要。将该批次文件原始 SHA256 固定为 Owner 服务的 HAPPY_ARCHIVE_REVIEW_SHA256。只有登记的已合入检出通过原授权、冷账本、会话、Git 逐文件及活动探针校验后，Owner 才以首次成功授权时间写入 expiry-grant。策略使用 archiveRetentionDays，本站两仓为 1 天。重复执行保持同一到期时间。到期后再次复核，通过才释放检出及空临时目录，非空临时资料仍保留。原 Git 引用、恢复说明和操作审计不动。检查本机 Owner 的 StandardOutput 指向的日志中 owner-storage 的 scheduled、retained 和 releasedBytes。
+
 ### 通过 Agent 盘点和安全回收，不打开 UI
 
 Workspace Owner 的回环地址提供独立的 Streamable HTTP MCP：

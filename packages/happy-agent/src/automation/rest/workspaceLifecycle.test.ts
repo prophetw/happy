@@ -1454,3 +1454,31 @@ it('only an originally authorized and expired clean archive releases blocks',asy
     expect(existsSync(join(dir,'checkout'))).toBe(false);
     expect((await run()).releasedBytes).toBe(0);
 });
+
+it('reviews a named legacy checkout once and starts the full recovery period at approval',async()=>{
+    const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    await f.complete();
+    const policy={allowArchive:true,allowDiscard:true,remote:'origin',reclaimRemoteURL:remote};
+    const first=f.manager(policy);
+    const {operationID:op}=await first.requestReclaim(f.w.id,'owner');
+    await first.requestedReclaimDue(archive,'owner');
+    const dir=join(archive,op), store=new MetadataStore(dir,128*1024,false);
+    const prepared=store.get<{work:string}>('prepared')!;
+    const {readReclaimRequest}=await import('./workspaceReclaimRequests');
+    const prior=readReclaimRequest(f.queue.directory,f.w.id)!;
+    const current=f.manager({...policy,archiveRetentionDays:1}),grants=new Set(['grant']);
+    const review={batch:'d'.repeat(64),operations:{[op]:{id:f.w.id,policy:prior.policy,work:prepared.work}}};
+    f.advance(86400000*20);
+    expect((await current.reapDerived(archive,'owner',grants)).scheduled).toHaveLength(0);
+    expect((await current.reapDerived(archive,'other',grants,review)).scheduled).toHaveLength(0);
+    const result=await current.reapDerived(archive,'owner',grants,review);
+    expect(result.scheduled,JSON.stringify(result)).toHaveLength(1);
+    f.advance(86399999);
+    expect((await current.reapDerived(archive,'owner',grants,review)).scheduled).toEqual(result.scheduled);
+    expect(existsSync(join(dir,'checkout'))).toBe(true);
+    f.advance(1);
+    expect((await current.reapDerived(archive,'owner',grants)).releasedBytes).toBeGreaterThan(0);
+    expect(existsSync(join(dir,'checkout'))).toBe(false);
+    expect(store.get('prepared')).toEqual(prepared);
+});

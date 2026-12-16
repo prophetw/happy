@@ -6,6 +6,12 @@
 - Owner 的 `HAPPY_DERIVED_ROOTS` 是用冒号分隔的项目绝对路径，在原 Control 授权、项目策略和恢复约束内生效。详见 [工作区管理](docs/features/dots-workspace-management.md)。更新独立 Owner 用户服务时检查现行任务、占用探针、授权和旧版本校验，依次持 Web、Owner/8989 和宿主发布锁，只增加本次覆盖配置。验证健康、版本及后台回收后保留上一版入口以供回退。
 - Worker 系统维护沿用专有锁及 root 入口。只读 `--recovery-plan` 保持重复内容预览语义。维护端在独立验收及恢复演练完成后执行已封存版本的 `python3 -I -B worker-release.py --recovery-apply --keep 2`，可由同权限的维护调度调用。最新切换不在服、未满 5 分钟、缺少证明或回退中均停止。按队列至少保留指定数量的不同快照和读取器版本，在用版本额外保护。允许轮换内容不同的超额旧快照。只删除清单核验通过的队列冷备文件，保留原清单、验证记录、密钥和 `retired.json`，退役中及已退役的尝试禁止回退。旧制品不会自动获得新入口，用户级定时任务无权代替系统维护。执行中断保留现场核查，不重置回执。
 
+### Worker 系统定时维护
+
+仅系统维护员安装。持原四把发布锁，将经主干摘要复核的 worker-release.py 和 site-99-55/worker-release-switch.py 固定为 /usr/local/lib/happy-worker-recovery 下同级文件，与 SHA256SUMS 一起由 root 独占写入。不得从用户仓、用户虚拟环境或可写链接启动系统任务。将 deploy/automation/happy-worker-recovery.service 和同名 timer 安装为系统单元，复核后启用 timer。每小时 07 和 37 分检查，持锁冲突时记录 RELEASE_LOCK_BUSY，后续自动重试。
+
+先核对实际 Worker 进程、CLI 及重启路径。独立验收与隔离恢复演练均通过后，由维护员在对应 attempt 目录保存 recovery-acceptance.json。acceptance 和 restore 均为 passed，planSHA256、statusSHA256、manifestSHA256 分别对应计划、切换结果和冷备清单的原始字节。只读演练须在隔离副本中使用原读取器和候选读取器，以普通用户执行。检查 journalctl -u happy-worker-recovery.service、timer 的 LastTriggerUSec 和未受影响的进程。未确认材料保持原状，禁止用本流程清理旧镜像、仓库、Relay 业务备份或未绑定的历史目录。
+
 ## 发布容量、恢复与 8989 固定入口（2026-12-15 历史记录）
 
 - 单机包构建在 TMPDIR 预留 `DOT_STORAGE_RESERVE_MIB`（默认 4096），另计 Web 1024 MiB 或其他构建 4096 MiB。还应在构建前单独检查 Docker 数据分区和回退余量。pnpm 按冻结锁文件复用校验过的存储，依次准备运行镜像和 Relay 的专用副本。仅允许使用 npmmirror。构建退出时移除自身暂存，强杀会留下 `happy-dot-build-<uid>-<1 至 4>`，占满后停止接收。逐个核对目录身份、挂载、活动引用和失败日志，禁止通配清理。

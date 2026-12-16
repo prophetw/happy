@@ -225,7 +225,17 @@ export async function executeWorkspaceReclamation(file: string, ownerID: string,
     const archive=join(scope.config.stateDirectory,'requested-reclamation');
     let storage;
     if (process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root)) {
-        const audit=await lifecycle.reapDerived(archive,ownerID,project.reclaimGrants);
+        const batch=process.env.HAPPY_ARCHIVE_REVIEW_SHA256;
+        let review;
+        if(batch) {
+            const raw=privateRead(join(scope.config.stateDirectory,'archive-review.json'),65536).toString('utf8');
+            if(hash(raw)!==batch) throw new ApiError('WORKSPACE_AUTHORIZATION_CHANGED',403);
+            const digest=z.string().regex(/^[a-f0-9]{64}$/);
+            const input=z.strictObject({owner:digest,operations:z.record(digest,z.strictObject({id:digest,policy:digest,work:z.string()}))}).parse(JSON.parse(raw));
+            if(input.owner!==hash(ownerID)) throw new ApiError('WORKSPACE_SCOPE_DENIED',403);
+            review={batch,operations:input.operations};
+        }
+        const audit=await lifecycle.reapDerived(archive,ownerID,project.reclaimGrants,review);
         storage=audit;
     }
     await lifecycle.reconcileAutomaticReclaims(archive,ownerID,recover);

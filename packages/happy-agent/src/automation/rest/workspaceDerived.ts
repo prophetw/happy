@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ApiError } from './schema';
 import { archiveTree } from './workspaceArchive';
@@ -40,13 +41,39 @@ function unmounted(root:string) {
 
 // Called with Owner authorization, occupancy proof and workspace lock. Collect the exact
 // entries first. A late file cannot be included by recursive removal.
-export function removal(root:string, expected:string, cache?:string) {
+export function verifiedArchive(gitDirectory:string, listing:string) {
+    const tracked=new Map<string,{mode:string;oid:string}>();
+    for(const line of listing.split('\0').filter(Boolean)) {
+        const match=/^(100644|100755|120000) blob ([0-9a-f]{40})\t(.+)$/s.exec(line);
+        requireSafe(match);
+        tracked.set(match[3],{mode:match[1],oid:match[2]});
+    }
+    const read=(path:string)=>{
+        const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+        try { return readFileSync(fd); } finally { closeSync(fd); }
+    };
+    return (path:string,full:string,stat:BigIntStats)=>{
+        if(path==='.git') {
+            requireSafe(stat.isFile() && read(full).toString('utf8')==='gitdir: '+gitDirectory+'\n');
+            return;
+        }
+        const file=tracked.get(path);
+        requireSafe(file && stat.nlink===1n && (stat.isSymbolicLink() ? file.mode==='120000' :
+            stat.isFile() && file.mode===((stat.mode&0o111n)?'100755':'100644')));
+        const body=stat.isSymbolicLink()?readlinkSync(full,{encoding:'buffer'}):read(full);
+        requireSafe(createHash('sha1').update('blob '+body.length+'\0').update(body).digest('hex')===file.oid);
+        tracked.delete(path);
+    };
+}
+
+export function removal(root:string, expected:string, cache?:string, tracked?:ReturnType<typeof verifiedArchive>) {
     const entries: {path:string; stat:BigIntStats}[]=[];
     const initial=lstatSync(root,{bigint:true});
     const flags=constants.O_DIRECTORY|constants.O_NOFOLLOW;
     const collect=(path:string)=>{
         const full=join(root,path), stat=lstatSync(full,{bigint:true});
-        requireSafe(stat.dev===initial.dev && stat.uid===BigInt(process.getuid!()) && (stat.isDirectory()||stat.isFile()));
+        requireSafe(stat.dev===initial.dev && stat.uid===BigInt(process.getuid!()) && (stat.isDirectory()||stat.isFile()||!!tracked&&stat.isSymbolicLink()));
+        if (!stat.isDirectory()) tracked?.(path,full,stat);
         if (cache && path) requireSafe(cacheEntry(cache+'/'+path,stat.isDirectory()));
         if(stat.isDirectory()) for(const name of readdirSync(full)) collect(join(path,name));
         entries.push({path,stat});

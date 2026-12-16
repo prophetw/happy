@@ -135,6 +135,7 @@ export function createWorkspaceOwnerApi(options: { configFile: string; jobEntry:
             if (changed && process.env.HAPPY_DERIVED_ROOTS?.split(':').includes(project.policy.root)) due.add(project.id);
             const recover=(recoveryAt.get(project.id)??0)<=at;
             if (recover) recoveryAt.set(project.id,at+300_000);
+            if (process.env.HAPPY_BACKGROUND_ROOTS && !process.env.HAPPY_BACKGROUND_ROOTS.split(':').includes(project.policy.root)) continue;
             if ((recover||due.has(project.id)) && allowed.has(project.id) && project.policy.allowApply) {
                 try {
                     const result=await run(ownerID,{action:'automatic-reclamation',projectID:project.id,recover},undefined,authorization);
