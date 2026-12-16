@@ -7,7 +7,66 @@ const serverConfigStorage = new MMKV({ id: 'server-config' });
 const SERVER_KEY = 'custom-server-url';
 const LOG_SERVER_KEY = 'log-server-url';
 const USE_CUSTOM_SERVER_FOR_VOICE_KEY = 'use-custom-server-for-voice';
+const RELAY_IDENTITY_PREFIX = 'relay-identity-v1:';
 const DEFAULT_SERVER_URL = 'https://api.cluster-fluster.com';
+
+export interface VerifiedRelayIdentity {
+    relayId: string;
+    publicKey: string;
+    accountId: string;
+}
+
+const serverUrlListeners = new Set<() => void>();
+
+export function subscribeServerUrl(listener: () => void): () => void {
+    serverUrlListeners.add(listener);
+    return () => { serverUrlListeners.delete(listener); };
+}
+
+function notifyServerUrlListeners(): void {
+    for (const listener of serverUrlListeners) {
+        try { listener(); } catch {}
+    }
+}
+
+function relayIdentityStorageKey(serverUrl: string, accountId: string): string {
+    return `${RELAY_IDENTITY_PREFIX}${normalizeServerUrl(serverUrl)}|${accountId}`;
+}
+
+export function getVerifiedRelayIdentity(serverUrl: string, accountId: string): VerifiedRelayIdentity | null {
+    if (!serverUrl || !accountId) return null;
+    try {
+        const raw = serverConfigStorage.getString(relayIdentityStorageKey(serverUrl, accountId));
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Partial<VerifiedRelayIdentity> | null;
+        if (
+            !parsed ||
+            typeof parsed.relayId !== 'string' || !parsed.relayId ||
+            typeof parsed.publicKey !== 'string' || !parsed.publicKey ||
+            parsed.accountId !== accountId
+        ) {
+            return null;
+        }
+        return { relayId: parsed.relayId, publicKey: parsed.publicKey, accountId: parsed.accountId };
+    } catch {
+        return null;
+    }
+}
+
+export function setVerifiedRelayIdentity(serverUrl: string, identity: VerifiedRelayIdentity): void {
+    try {
+        serverConfigStorage.set(
+            relayIdentityStorageKey(serverUrl, identity.accountId),
+            JSON.stringify({
+                relayId: identity.relayId,
+                publicKey: identity.publicKey,
+                accountId: identity.accountId,
+            }),
+        );
+    } catch {
+        // Best-effort cache; live probe still verifies on switch.
+    }
+}
 
 export interface HappyInjectedConfig {
     serverUrl?: string;
@@ -118,6 +177,7 @@ export function setServerUrl(url: string | null): void {
     } else {
         serverConfigStorage.delete(SERVER_KEY);
     }
+    notifyServerUrlListeners();
 }
 
 export function shouldUseCustomServerForVoice(): boolean {

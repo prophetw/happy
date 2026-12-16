@@ -7,7 +7,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
-import { useFriendRequests, useRealtimeStatus, useSettingMutable } from '@/sync/storage';
+import { storage, useFriendRequests, useRealtimeStatus, useSettingMutable } from '@/sync/storage';
 import { SESSION_LIST_GROUPING_MODES, type SessionListGrouping } from '@/sync/settings';
 import { NativeSettingsMenu, type NativeSettingsMenuGroup } from './NativeSettingsMenu';
 import { useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
@@ -20,6 +20,7 @@ import { InboxView } from './InboxView';
 import { HomeDock, MOBILE_HOME_DOCK_CONTENT_INSET } from './HomeDock';
 import { SettingsViewWrapper } from './SettingsViewWrapper';
 import { SessionsListWrapper } from './SessionsListWrapper';
+import { SessionReadError } from './SessionReadError';
 import { Header } from './navigation/Header';
 import { HeaderLogo } from './HeaderLogo';
 import { VoiceAssistantStatusBar } from './VoiceAssistantStatusBar';
@@ -254,6 +255,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
 export const MainView = React.memo(({ variant }: MainViewProps) => {
     const { theme } = useUnistyles();
     const sessionListViewData = useVisibleSessionListViewData();
+    const sessionsReadError = storage(state => state.sessionsReadError);
     const isTablet = useIsTablet();
     const router = useRouter();
     const friendRequests = useFriendRequests();
@@ -322,6 +324,16 @@ export const MainView = React.memo(({ variant }: MainViewProps) => {
 
     // Sidebar variant
     if (variant === 'sidebar') {
+        if (sessionsReadError && !sessionListViewData?.length) {
+            return (
+                <View style={styles.sidebarContentContainer}>
+                    <View style={styles.tabletLoadingContainer}>
+                        <SessionReadError />
+                    </View>
+                </View>
+            );
+        }
+
         // Loading state
         if (sessionListViewData === null) {
             return (

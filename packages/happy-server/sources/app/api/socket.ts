@@ -171,14 +171,17 @@ export function startSocket(app: Fastify) {
 
             log({ module: 'websocket' }, `User disconnected: ${userId}`);
 
-            // Broadcast daemon offline status
+            // Broadcast daemon offline status only if no other socket for this machine remains connected
             if (connection.connectionType === 'machine-scoped') {
-                const machineActivity = buildMachineActivityEphemeral(connection.machineId, false, Date.now());
-                eventRouter.emitEphemeral({
-                    userId,
-                    payload: machineActivity,
-                    recipientFilter: { type: 'user-scoped-only' }
-                });
+                void eventRouter.hasMachineConnection(userId, connection.machineId, socket.id).then((stillConnected) => {
+                    if (stillConnected) return;
+                    const machineActivity = buildMachineActivityEphemeral(connection.machineId, false, Date.now());
+                    eventRouter.emitEphemeral({
+                        userId,
+                        payload: machineActivity,
+                        recipientFilter: { type: 'user-scoped-only' }
+                    });
+                }).catch(() => {});
             }
         });
 

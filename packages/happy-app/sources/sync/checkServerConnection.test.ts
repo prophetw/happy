@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { checkServerConnection } from './checkServerConnection';
+import { checkServerConnection, isLikelyBrowserPrivateNetworkBlock } from './checkServerConnection';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+});
 
 describe('server connection checks', () => {
     it('checks the health endpoint beneath the configured prefix, even when the root serves a webapp', async () => {
@@ -31,7 +34,8 @@ describe('server connection checks', () => {
     });
 
     it('rejects a different service with a successful HTTP response', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ service: 'other', status: 'ok' }))));
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ service: 'other', status: 'ok' })));
+        vi.stubGlobal('fetch', fetchMock);
         expect(await checkServerConnection('https://example.com')).toEqual({ valid: false, error: 'server' });
     });
 
@@ -40,7 +44,7 @@ describe('server connection checks', () => {
         expect(await checkServerConnection('https://example.com')).toEqual({ valid: false, error: 'connection' });
     });
 
-    it('aborts stalled probes instead of leaving Save disabled indefinitely', async () => {
+    it('aborts stalled probes with timeout instead of leaving Save disabled indefinitely', async () => {
         vi.useFakeTimers();
         try {
             vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
@@ -48,9 +52,29 @@ describe('server connection checks', () => {
             })));
             const result = checkServerConnection('https://example.com');
             await vi.advanceTimersByTimeAsync(10_000);
-            expect(await result).toEqual({ valid: false, error: 'connection' });
+            expect(await result).toEqual({ valid: false, error: 'timeout' });
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it('classifies public-to-Tailscale fetch failure on Web as pna', async () => {
+        vi.stubGlobal('window', { location: { hostname: 'szsp.suitbim.com.cn', origin: 'https://szsp.suitbim.com.cn:7100' } });
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+        expect(isLikelyBrowserPrivateNetworkBlock('https://desktop-8ut4p0p.taild92624.ts.net/home-relay')).toBe(true);
+        await expect(checkServerConnection('https://desktop-8ut4p0p.taild92624.ts.net/home-relay/')).resolves.toEqual({
+            valid: false,
+            error: 'pna',
+        });
+    });
+
+    it('does not flag same-origin or Tailscale-to-public failures as pna', async () => {
+        vi.stubGlobal('window', { location: { hostname: 'desktop-8ut4p0p.taild92624.ts.net', origin: 'https://desktop-8ut4p0p.taild92624.ts.net' } });
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+        expect(isLikelyBrowserPrivateNetworkBlock('https://szsp.suitbim.com.cn:7100/home-relay')).toBe(false);
+        await expect(checkServerConnection('https://szsp.suitbim.com.cn:7100/home-relay')).resolves.toEqual({
+            valid: false,
+            error: 'connection',
+        });
     });
 });

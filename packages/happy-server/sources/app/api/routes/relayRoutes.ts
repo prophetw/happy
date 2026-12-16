@@ -1,13 +1,77 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { Prisma } from '@prisma/client';
 import type { Fastify } from '../types';
 import { db } from '@/storage/db';
+import { auth } from '@/app/auth/auth';
 import { allocateUserSeq } from '@/storage/seq';
 import { eventRouter, buildNewSessionUpdate } from '@/app/events/eventRouter';
 import { randomKeyNaked } from '@/utils/randomKeyNaked';
 import { activityCache } from '@/app/presence/sessionCache';
 
+const RELAY_INSTANCE_ID_KEY = 'relay:instance-id';
+let cachedRelayInstanceId: string | null = null;
+
+/** Cross-restart persistent Relay instance ID stored in the Relay's own database. */
+export async function getRelayInstanceId(): Promise<string> {
+    if (cachedRelayInstanceId) return cachedRelayInstanceId;
+    const existing = await db.simpleCache.findUnique({ where: { key: RELAY_INSTANCE_ID_KEY } });
+    if (existing?.value) {
+        cachedRelayInstanceId = existing.value;
+        return existing.value;
+    }
+    const generated = randomUUID();
+    try {
+        const created = await db.simpleCache.create({
+            data: { key: RELAY_INSTANCE_ID_KEY, value: generated },
+        });
+        cachedRelayInstanceId = created.value;
+        return created.value;
+    } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+            const concurrent = await db.simpleCache.findUnique({ where: { key: RELAY_INSTANCE_ID_KEY } });
+            if (concurrent?.value) {
+                cachedRelayInstanceId = concurrent.value;
+                return concurrent.value;
+            }
+        }
+        throw error;
+    }
+}
+
+export function resetRelayInstanceIdCacheForTest(): void {
+    cachedRelayInstanceId = null;
+}
+
 export function relayRoutes(app: Fastify) {
-    app.get('/v1/relay', { preHandler: app.authenticate }, async () => ({ liveSwitch: 1 }));
+    app.get('/v1/relay', {
+        preHandler: app.authenticate,
+        schema: {
+            querystring: z.object({
+                challenge: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/).optional(),
+            }),
+        },
+    }, async (request) => {
+        const publicKey = auth.getRelayIdentityPublicKey();
+        if (!publicKey) {
+            return { liveSwitch: 1 };
+        }
+        const relayId = await getRelayInstanceId();
+        const challenge = request.query.challenge;
+        const proof = challenge
+            ? await auth.createRelayIdentityProof(request.userId, relayId, challenge)
+            : undefined;
+        return {
+            liveSwitch: 1,
+            identity: {
+                version: 1,
+                relayId,
+                publicKey,
+                accountId: request.userId,
+                ...(proof ? { proof } : {}),
+            },
+        };
+    });
 
     // Only the current encrypted snapshot is registered. No transcript or
     // attachment is copied, and an existing session's messages stay untouched.

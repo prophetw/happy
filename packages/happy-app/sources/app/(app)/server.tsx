@@ -14,11 +14,11 @@ import { layout } from '@/components/layout';
 import { t } from '@/text';
 import {
     getServerUrl,
-    setServerUrl,
     validateServerUrl,
     getServerInfo,
     setUseCustomServerForVoice,
     shouldUseCustomServerForVoice,
+    subscribeServerUrl,
 } from '@/sync/serverConfig';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { cancelRelayMigration, getRelayMigrationStatus, subscribeRelayMigrations, type RelayMigrationTask } from '@/sync/relayMigrations';
@@ -93,11 +93,13 @@ export default function ServerConfigScreen() {
     const styles = stylesheet;
     const router = useRouter();
     const auth = useAuth();
+    const activeServerUrl = useSyncExternalStore(subscribeServerUrl, getServerUrl, getServerUrl);
     const serverInfo = getServerInfo();
-    const [inputUrl, setInputUrl] = useState(serverInfo.isCustom ? getServerUrl() : '');
+    const [inputUrl, setInputUrl] = useState(serverInfo.isCustom ? activeServerUrl : '');
     const [isCustomServer, setIsCustomServer] = useState(serverInfo.isCustom);
     const [useCustomServerForVoice, setUseCustomServerForVoiceState] = useState(shouldUseCustomServerForVoice());
     const [error, setError] = useState<string | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
     const [isValidating, setIsValidating] = useState(false);
     const [cancellingTask, setCancellingTask] = useState<string | null>(null);
     const switching = useRef(false);
@@ -124,19 +126,25 @@ export default function ServerConfigScreen() {
         switching.current = true;
         setIsValidating(true);
         setError(null);
+        setNotice(null);
         try {
             if (url !== null) {
                 const result = await checkServerConnection(url);
                 if (!result.valid) {
-                    setError(result.error === 'connection' ? t('server.failedToConnectToServer')
+                    setError(result.error === 'timeout' ? t('server.connectionTimedOut')
+                        : result.error === 'pna' ? t('server.browserPrivateNetworkBlocked')
+                        : result.error === 'connection' ? t('server.failedToConnectToServer')
                         : result.error === 'response' ? t('server.serverReturnedError')
                         : t('server.notValidHappyServer'));
                     return;
                 }
             }
-            await auth.switchServer(url);
+            const outcome = await auth.switchServer(url);
             setInputUrl(getServerUrl());
             setIsCustomServer(getServerInfo().isCustom);
+            if (outcome?.mode === 'same-relay') {
+                setNotice(t('server.switchedSameRelay'));
+            }
         } catch (error) {
             setError(error instanceof Error ? error.message : t('errors.operationFailed'));
         } finally {
@@ -200,6 +208,7 @@ export default function ServerConfigScreen() {
                                 onChangeText={(text) => {
                                     setInputUrl(text);
                                     setError(null);
+                                    setNotice(null);
                                 }}
                                 placeholder={t('common.urlPlaceholder')}
                                 placeholderTextColor={theme.colors.input.placeholder}
@@ -216,6 +225,11 @@ export default function ServerConfigScreen() {
                             {isValidating && (
                                 <Text style={styles.validatingText}>
                                     {t('server.validatingServer')}
+                                </Text>
+                            )}
+                            {notice && (
+                                <Text style={styles.statusText}>
+                                    {notice}
                                 </Text>
                             )}
                             {migration.pending > 0 && (

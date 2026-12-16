@@ -8,6 +8,7 @@ import { DevSettings, Platform } from 'react-native';
 import { apiSocket } from '@/sync/apiSocket';
 import { trackLogout } from '@/track';
 import { stopRelayMigrations } from '@/sync/relayMigrations';
+import type { SwitchServerResult } from '@/sync/switchServer';
 
 export interface LogoutOptions {
     /** Change server configuration after cleanup against the old server, before reload. */
@@ -19,7 +20,7 @@ interface AuthContextType {
     credentials: AuthCredentials | null;
     login: (token: string, secret: string) => Promise<void>;
     logout: (options?: LogoutOptions) => Promise<void>;
-    switchServer: (serverUrl: string | null) => Promise<void>;
+    switchServer: (serverUrl: string | null) => Promise<SwitchServerResult>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -85,21 +86,25 @@ export function AuthProvider({ children, initialCredentials }: { children: React
         }
     };
 
-    const switchServer = async (serverUrl: string | null) => {
+    const switchServer = async (serverUrl: string | null): Promise<SwitchServerResult> => {
         const { switchServer: performSwitch } = await import('@/sync/switchServer');
-        await performSwitch(serverUrl, credentials, async next => {
-            if (Platform.OS === 'web') {
+        return await performSwitch(serverUrl, credentials, {
+            onSameRelaySwitch: next => {
                 setCredentials(next);
-                window.location.reload();
-            }
-            else {
-                try { await Updates.reloadAsync(); }
-                catch (error) {
-                    if (__DEV__) DevSettings.reload();
-                    else throw error;
+            },
+            reload: async next => {
+                if (Platform.OS === 'web') {
+                    setCredentials(next);
+                    window.location.reload();
+                } else {
+                    try { await Updates.reloadAsync(); }
+                    catch (error) {
+                        if (__DEV__) DevSettings.reload();
+                        else throw error;
+                    }
+                    setCredentials(next);
                 }
-                setCredentials(next);
-            }
+            },
         });
     };
 

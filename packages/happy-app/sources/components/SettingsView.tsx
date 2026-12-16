@@ -14,7 +14,7 @@ import { ItemList } from '@/components/ItemList';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
 import { useEntitlement, useLocalSettingMutable, useSetting } from '@/sync/storage';
 import { sync } from '@/sync/sync';
-import { getServerUrl, isUsingCustomServer } from '@/sync/serverConfig';
+import { getServerUrl, isUsingCustomServer, subscribeServerUrl } from '@/sync/serverConfig';
 import { trackPaywallButtonClicked, trackWhatsNewClicked } from '@/track';
 import { Modal } from '@/modal';
 import { useMultiClick } from '@/hooks/useMultiClick';
@@ -79,6 +79,7 @@ export const SettingsView = React.memo(function SettingsView({
     onScroll?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
 }) {
     const { theme } = useUnistyles();
+    const currentServerUrl = React.useSyncExternalStore(subscribeServerUrl, getServerUrl, getServerUrl);
     const router = useRouter();
     const appVersion = Constants.expoConfig?.version || '1.0.0';
     const runtimeVersion = typeof Constants.expoConfig?.runtimeVersion === 'string'
@@ -231,7 +232,7 @@ export const SettingsView = React.memo(function SettingsView({
             <ItemGroup>
                 <Item
                     title={t('server.serverConfiguration')}
-                    subtitle={getServerUrl()}
+                    subtitle={currentServerUrl}
                     icon={<Ionicons name="server-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/server')}
                 />

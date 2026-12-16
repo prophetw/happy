@@ -263,6 +263,23 @@ class EventRouter {
         // Socket.IO automatically removes sockets from all rooms on disconnect
     }
 
+    async hasMachineConnection(userId: string, machineId: string, excludeSocketId?: string): Promise<boolean> {
+        if (!this.io) return false;
+        const room = `user:${userId}:machine:${machineId}`;
+        try {
+            const sockets = await this.io.in(room).timeout(1000).fetchSockets();
+            return sockets.some(s => s.id !== excludeSocketId);
+        } catch {
+            const localRoom = this.io.sockets?.adapter?.rooms?.get(room);
+            if (!localRoom) return false;
+            if (!excludeSocketId) return localRoom.size > 0;
+            for (const id of localRoom) {
+                if (id !== excludeSocketId) return true;
+            }
+            return false;
+        }
+    }
+
     // === EVENT EMISSION METHODS ===
 
     emitUpdate(params: {

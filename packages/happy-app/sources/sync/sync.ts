@@ -51,7 +51,8 @@ import {
 import type { MessageSentSource } from '@/track';
 import { parseToken } from '@/utils/parseToken';
 import { RevenueCat, LogLevel, PaywallResult } from './revenueCat';
-import { getServerUrl } from './serverConfig';
+import { getServerUrl, getVerifiedRelayIdentity } from './serverConfig';
+import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { config } from '@/config';
 import { log } from '@/log';
 import { gitStatusSync } from './gitStatusSync';
@@ -482,6 +483,21 @@ class Sync {
         this.anonID = encryption.anonID;
         this.serverID = parseToken(credentials.token);
         await this.#init();
+    }
+
+    /**
+     * Update live sync credentials and attention cache scope after switching to
+     * another verified access URL of the exact same Relay instance.
+     */
+    applySameRelaySwitch(credentials: AuthCredentials, nextServerUrl: string) {
+        this.credentials = credentials;
+        this.serverID = parseToken(credentials.token);
+        const nextScope = `${normalizeServerUrl(nextServerUrl)}|${this.serverID}`;
+        if (nextScope !== this.attentionScope) {
+            const state = storage.getState();
+            saveSessionAttention(nextScope, state.sessionAttention, state.unreadSessionIds);
+            this.attentionScope = nextScope;
+        }
     }
 
     async #init() {
@@ -3150,6 +3166,15 @@ class Sync {
             this.attentionReadSync.invalidate();
             this.refreshMobileSessionAttention();
             log.log('🔌 Socket reconnected');
+            if (this.credentials && this.serverID) {
+                const endpoint = getServerUrl();
+                if (!getVerifiedRelayIdentity(endpoint, this.serverID)) {
+                    const token = this.credentials.token;
+                    void import('./relayIdentity')
+                        .then(({ captureCurrentRelayIdentity }) => captureCurrentRelayIdentity(endpoint, token))
+                        .catch(() => {});
+                }
+            }
 
             // Send current focus state on reconnect so the server's
             // suppression rules pick up where we left off (handshake.auth.appState
@@ -3930,6 +3955,9 @@ async function syncInit(credentials: AuthCredentials, restore: boolean) {
     apiSocket.initialize({ endpoint: API_ENDPOINT, token: credentials.token }, encryption);
     const { startRelayMigrations } = await import('./relayMigrations');
     startRelayMigrations(encryption, API_ENDPOINT);
+    void import('./relayIdentity')
+        .then(({ captureCurrentRelayIdentity }) => captureCurrentRelayIdentity(API_ENDPOINT, credentials.token))
+        .catch(() => {});
 
     // Wire socket status to storage
     apiSocket.onStatusChange((status) => {

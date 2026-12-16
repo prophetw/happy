@@ -48,6 +48,11 @@ export interface SyncSocketState {
     lastError: Error | null;
 }
 
+export interface PreparedSocketHandoff {
+    commit: () => void;
+    abort: () => void;
+}
+
 export type SyncSocketListener = (state: SyncSocketState) => void;
 
 // Comfortably past the server's worst honest case: a 15s wait for a
@@ -103,15 +108,9 @@ class ApiSocket {
     // Connection Management
     //
 
-    connect() {
-        if (!this.config || this.socket) {
-            return;
-        }
-
-        this.updateStatus('connecting');
-
-        const endpoint = getServerSocketEndpoint(this.config.endpoint);
-        this.socket = io(endpoint.origin, {
+    private createSocket(config: SyncSocketConfig, options?: { autoConnect?: boolean; forceNew?: boolean }): Socket {
+        const endpoint = getServerSocketEndpoint(config.endpoint);
+        return io(endpoint.origin, {
             path: endpoint.path,
             // A callback, not an object literal: socket.io re-invokes it for
             // every connect AND reconnect, so appState is read fresh each time.
@@ -120,7 +119,9 @@ class ApiSocket {
             // would suppress pushes for a backgrounded user until the follow-up
             // `app-state` event landed.
             auth: (cb) => cb({
-                token: this.config!.token,
+                token: this.config && this.socket && this.config.endpoint === config.endpoint
+                    ? this.config.token
+                    : config.token,
                 clientType: 'user-scoped' as const,
                 happyClient: getHappyClientId(),
                 appState: getCurrentAppState(),
@@ -131,17 +132,104 @@ class ApiSocket {
             reconnection: true,
             reconnectionDelay: 1000,
             reconnectionDelayMax: 5000,
-            reconnectionAttempts: Infinity
+            reconnectionAttempts: Infinity,
+            ...(options?.autoConnect === false ? { autoConnect: false } : {}),
+            ...(options?.forceNew ? { forceNew: true } : {}),
         });
+    }
 
-        this.setupEventHandlers();
+    private detachSocket(socket: Socket | null) {
+        if (!socket) return;
+        socket.removeAllListeners?.();
+        socket.offAny?.();
+        socket.disconnect();
+    }
+
+    connect() {
+        if (!this.config || this.socket) {
+            return;
+        }
+
+        this.updateStatus('connecting');
+        const socket = this.createSocket(this.config);
+        this.socket = socket;
+        this.setupEventHandlers(socket);
+    }
+
+    /**
+     * Prepare a live WebSocket connection to a verified same-Relay endpoint
+     * while keeping the current connection active. On commit, atomically swaps
+     * the active socket, silences and closes the previous socket, and triggers
+     * reconnect catch-up listeners without ever flashing disconnected/error.
+     */
+    async prepareEndpoint(config: SyncSocketConfig, timeoutMs = 15_000): Promise<PreparedSocketHandoff> {
+        const candidate = this.createSocket(config, { autoConnect: false, forceNew: true });
+        let settled = false;
+        let committed = false;
+        let aborted = false;
+
+        try {
+            await new Promise<void>((resolve, reject) => {
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    candidate.off('connect', onConnect);
+                    candidate.off('connect_error', onConnectError);
+                };
+                const onConnect = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve();
+                };
+                const onConnectError = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(new Error('The new server rejected the connection.'));
+                };
+                const timer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(new Error('Cannot connect to the new server.'));
+                }, timeoutMs);
+                candidate.once('connect', onConnect);
+                candidate.once('connect_error', onConnectError);
+                candidate.connect();
+            });
+        } catch (error) {
+            this.detachSocket(candidate);
+            throw error;
+        }
+
+        return {
+            commit: () => {
+                if (committed || aborted) return;
+                committed = true;
+                const previous = this.socket;
+                this.config = { ...config };
+                this.socket = candidate;
+                this.setupEventHandlers(candidate);
+                this.updateStatus(candidate.connected ? 'connected' : 'connecting');
+                if (previous && previous !== candidate) {
+                    this.detachSocket(previous);
+                }
+                if (candidate.connected) {
+                    this.reconnectedListeners.forEach(listener => listener());
+                }
+            },
+            abort: () => {
+                if (committed || aborted) return;
+                aborted = true;
+                this.detachSocket(candidate);
+            },
+        };
     }
 
     disconnect() {
-        if (this.socket) {
-            this.socket.disconnect();
-            this.socket = null;
-        }
+        const previous = this.socket;
+        this.socket = null;
+        this.detachSocket(previous);
         this.updateStatus('disconnected');
     }
 
@@ -335,22 +423,22 @@ class ApiSocket {
         }
     }
 
-    private setupEventHandlers() {
-        if (!this.socket) return;
-
-        // Connection events
-        this.socket.on('connect', () => {
+    private setupEventHandlers(socket: Socket) {
+        // Connection events — ignore late events from any previously replaced socket.
+        socket.on('connect', () => {
+            if (this.socket !== socket) return;
             if (this.isVerboseLogging()) {
-                console.log('🔌 SyncSocket: Connected, recovered: ' + this.socket?.recovered);
-                console.log('🔌 SyncSocket: Socket ID:', this.socket?.id);
+                console.log('🔌 SyncSocket: Connected, recovered: ' + socket.recovered);
+                console.log('🔌 SyncSocket: Socket ID:', socket.id);
             }
             this.updateStatus('connected');
-            if (!this.socket?.recovered) {
+            if (!socket.recovered) {
                 this.reconnectedListeners.forEach(listener => listener());
             }
         });
 
-        this.socket.on('disconnect', (reason) => {
+        socket.on('disconnect', (reason) => {
+            if (this.socket !== socket) return;
             if (this.isVerboseLogging()) {
                 console.log('🔌 SyncSocket: Disconnected', reason);
             }
@@ -358,14 +446,16 @@ class ApiSocket {
         });
 
         // Error events
-        this.socket.on('connect_error', (error) => {
+        socket.on('connect_error', (error) => {
+            if (this.socket !== socket) return;
             if (this.isVerboseLogging()) {
                 console.error('🔌 SyncSocket: Connection error', error);
             }
             this.updateStatus('error');
         });
 
-        this.socket.on('error', (error) => {
+        socket.on('error', (error) => {
+            if (this.socket !== socket) return;
             if (this.isVerboseLogging()) {
                 console.error('🔌 SyncSocket: Error', error);
             }
@@ -373,7 +463,8 @@ class ApiSocket {
         });
 
         // Message handling
-        this.socket.onAny((event, data) => {
+        socket.onAny((event, data) => {
+            if (this.socket !== socket) return;
             if (this.isVerboseLogging()) {
                 console.log(`📥 SyncSocket: Received event '${event}':`, JSON.stringify(data).substring(0, 200));
             }

@@ -20,6 +20,7 @@ interface AuthTokens {
     verifier: Awaited<ReturnType<typeof privacyKit.createPersistentTokenVerifier>>;
     githubVerifier: Awaited<ReturnType<typeof privacyKit.createEphemeralTokenVerifier>>;
     githubGenerator: Awaited<ReturnType<typeof privacyKit.createEphemeralTokenGenerator>>;
+    relayIdentityGenerator: Awaited<ReturnType<typeof privacyKit.createEphemeralTokenGenerator>>;
 }
 
 class AuthModule {
@@ -57,8 +58,14 @@ class AuthModule {
             publicKey: Uint8Array.from(githubGenerator.publicKey),
         });
 
+        const relayIdentityGenerator = await privacyKit.createEphemeralTokenGenerator({
+            service: 'happy-relay-identity',
+            seed: process.env.HANDY_MASTER_SECRET!,
+            ttl: 60 * 1000 // 1 minute proof validity
+        });
 
-        this.tokens = { generator, verifier, githubVerifier, githubGenerator };
+
+        this.tokens = { generator, verifier, githubVerifier, githubGenerator, relayIdentityGenerator };
 
         // Start periodic cleanup of expired cache entries
         this.cleanupTimer = setInterval(() => this.cleanup(), CLEANUP_INTERVAL);
@@ -208,6 +215,23 @@ class AuthModule {
             debug({ module: 'auth' }, `auth:github-token-verification-failed error=${error}`);
             return null;
         }
+    }
+
+    getRelayIdentityPublicKey(): string | null {
+        if (!this.tokens) {
+            return null;
+        }
+        return Buffer.from(this.tokens.relayIdentityGenerator.publicKey).toString('base64url');
+    }
+
+    async createRelayIdentityProof(userId: string, relayId: string, challenge: string): Promise<string> {
+        if (!this.tokens) {
+            throw new Error('Auth module not initialized');
+        }
+        return this.tokens.relayIdentityGenerator.new({
+            user: userId,
+            extras: { relayId, challenge },
+        });
     }
 
     /** Remove expired entries from the cache */
