@@ -166,7 +166,7 @@ togglable from the dev settings screen).
 
 ## Releasing
 
-Do not publish by hand. Use `/release` — it handles npm publish, git tags, GitHub releases, and the smoke check.
+Personal releases use `scripts/happy-release` and `docs/release.md`. System Worker and CLI updates follow DEPLOY.md. Do not publish upstream packages.
 
 ## Troubleshooting
 

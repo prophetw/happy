@@ -23,12 +23,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - No existing tests in the codebase yet
 
 ### Releasing
-Follow `.agents/skills/release/SKILL.md` at the repo root, and read its Step 0
-first: releases run only from a local `main` that matches `origin/main`.
-- `pnpm ota --message "<what> (<sha>)" --non-interactive` - OTA to the **preview** channel
-- `pnpm ota:production` - OTA to the **production** channel, only when the user asks for it
-- `pnpm release:build:appstore` - native production builds for both stores, auto-submitted
-All of these run `sources/scripts/releasePreflight.mjs` first and refuse off `main`.
+
+Read [AGENTS.md](../../AGENTS.md), the release skill and [the personal deployment guide](../../docs/release.md). Use `scripts/happy-release` from the repository root. The release branch is `fork/main`. Keep the build seal and request ID for readback and rollback. Direct EAS, auto-submit and upstream profiles are outside this workflow.
 
 ## Architecture Overview
 

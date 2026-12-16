@@ -1,0 +1,249 @@
+import argparse
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifacts as a
+from artifacts import ROOT, APP, HOME, RELAY, VERSION, RUNTIME, require, output, read, sha, one
+
+TARGETS = ('web', '8989', 'windows', 'android', 'android-ota', 'ios-ota', 'ios', 'testflight')
+FORK = 'git@github.com:prophetw/happy.git'
+PEER = Path(os.environ.get('TESTLOOP_ROOT', HOME / 'code/testLoop')).resolve()
+MIRROR = 'https://registry.npmmirror.com'
+
+
+def git(*args, cwd=ROOT):
+    return output('git', *args, cwd=cwd)
+
+
+def environment(target, commit):
+    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'JAVA_HOME',
+           'ANDROID_HOME', 'HAPPY_ANDROID_SIGNING_ENV', 'DEVELOPER_DIR') if k in os.environ}
+    env.update(CI='1', EXPO_NO_DOTENV='1', EXPO_NO_TELEMETRY='1', npm_config_registry=MIRROR,
+               COREPACK_NPM_REGISTRY=MIRROR, HAPPY_RELEASE_SOURCE=commit, HAPPY_APP_VERSION=VERSION,
+               HAPPY_BUILD_COMMIT_SHA=commit, HAPPY_BUILD_COMMIT_TIMESTAMP=git('show', '-s', '--format=%cI', commit),
+               EXPO_PUBLIC_DISABLE_ANALYTICS='1', EXPO_PUBLIC_HAPPY_SERVER_URL=RELAY)
+    if sys.platform == 'linux':
+        env.update(LANG='C.UTF-8', LC_ALL='C.UTF-8')
+    if target in ('web', 'windows', '8989'):
+        env['APP_ENV'] = 'development' if target == '8989' else 'production'
+        env['HAPPY_WEB_BASE_PATH'] = '/happy' if target == 'web' else ''
+    else:
+        platform = 'android' if target.startswith('android') else 'ios'
+        profile = 'android-internal' if platform == 'android' else 'preview-store' if target == 'testflight' else 'preview'
+        settings = read(APP / 'eas.json')['build'][profile]
+        env.update(settings['env'])
+        env['EXPO_PUBLIC_HAPPY_RELEASE'] = a.stamp(platform, commit)
+    return env
+
+
+def source(args, publish=False):
+    commit = git('rev-parse', 'HEAD')
+    require(git('branch', '--show-current') == 'main' and not git('status', '--porcelain=v1', '-uall'),
+            'Use a clean main clone, including untracked files')
+    require(git('remote', 'get-url', 'fork') == FORK, 'Expected personal fork')
+    if publish:
+        git('fetch', '--quiet', 'fork', 'refs/heads/main:refs/remotes/fork/main')
+        require(git('rev-parse', 'refs/remotes/fork/main') == commit, 'fork/main moved')
+    env = environment(args.target, commit)
+    require(output('node', '-v') == 'v22.22.0' and output('pnpm', '-v', env=env) == '10.11.0'
+            and output('pnpm', 'config', 'get', 'registry', env=env).rstrip('/') == MIRROR, 'Node/pnpm/registry')
+    require(not re.search(r'tarball: https?://(?![\w.-]*\.npmmirror\.com/)', (ROOT / 'pnpm-lock.yaml').read_text()),
+            'Unexpected tarball registry')
+    for f in re.findall(r"require\('(.+?)'\)", (ROOT / 'scripts/postinstall.cjs').read_text()):
+        if f.startswith('.'):
+            require((ROOT / 'scripts' / f).is_file(), f)
+    if args.target in ('android', 'web'):
+        for tool in ('apksigner', 'aapt2'):
+            require(os.access(a.SDK / tool, os.X_OK), 'Missing ' + tool)
+    if args.target == 'android':
+        require(Path(env.get('HAPPY_ANDROID_SIGNING_ENV', HOME / '.local/share/happy-android-signing/signing.env')).is_file(),
+                'Android signing environment missing')
+        require(args.code and a.apk_link()['code'] < args.code <= 2100000000, 'Specify next --code above linked APK')
+    if args.target == 'web':
+        require(args.apk and args.apk.is_file() and sha(args.apk) == a.apk_link()['sha256'], 'Supply pinned --apk')
+    if args.target == 'windows':
+        require(sys.platform == 'linux' and os.uname().machine == 'x86_64' and shutil.which('zip'), 'Linux x64 + zip')
+        git('rev-parse', 'HEAD', cwd=PEER)
+    if args.action == 'remote' or args.target in ('ios', 'testflight') or (
+            args.target.endswith('-ota') and args.action == 'publish'):
+        require(output('eas', '--version').startswith('eas-cli/22.6.0 '), 'Use EAS CLI 22.6.0')
+    if args.target in ('ios', 'testflight'):
+        require(sys.platform == 'darwin' and shutil.which('codesign') and shutil.which('eas') and
+                os.getenv('HAPPY_APPLE_TEAM_ID'), 'Need Mac, Xcode, EAS and personal HAPPY_APPLE_TEAM_ID')
+    print('local inputs', args.target, commit, 'lock', sha(ROOT / 'pnpm-lock.yaml'), flush=True)
+    return commit
+
+
+def inventory(root, dev=False):
+    files = []
+    for dirpath, dirs, names in os.walk(root, onerror=lambda e: sys.exit(str(e))):
+        directory = Path(dirpath)
+        for name in dirs[:] + names:
+            f = directory / name
+            rel = f.relative_to(root).as_posix()
+            if f.is_symlink():
+                require(dev and f.resolve(strict=True).is_relative_to(root), 'External link ' + rel)
+                files.append(dict(path=rel, link=os.readlink(f)))
+            elif f.is_dir():
+                if dev and rel in ('metro-8989', 'packages/happy-app/.expo'):
+                    dirs.remove(name)
+            else:
+                require(f.is_file(), 'Not regular ' + rel)
+                files.append(dict(path=rel, bytes=f.stat().st_size, sha256=sha(f)))
+    require(files and root.is_dir() and not root.is_symlink(), 'Missing candidate')
+    return sorted(files, key=lambda f: f['path'])
+
+
+def write(path, obj):
+    with path.open('x') as f:
+        json.dump(obj, f, indent=2)
+        f.write('\n')
+
+
+def inspect(target, root, meta):
+    commit = meta['sourceSHA']
+    if target == 'web':
+        a.web(root, commit)
+    elif target == 'windows':
+        a.windows(root, commit, meta['testloop'])
+    elif target == 'android':
+        apk = one(root.glob('*.apk'))
+        require(meta['code'] > a.apk_link()['code'], 'Stale version code')
+        require((root / (apk.name + '.sha256')).read_text().strip() == sha(apk) + '  ' + apk.name, 'APK sidecar')
+        a.apk(apk, commit, meta['code'])
+    elif target.endswith('-ota'):
+        a.ota(root, target.split('-')[0], commit)
+    elif target == '8989':
+        subprocess.run(['node', ROOT / 'patches/verify.cjs', 'app', root], check=True)
+        require((root / 'source-sha').read_text().strip() == commit, '8989 source')
+        subprocess.run(['sha256sum', '-c', '--quiet', 'fixed-entry.sha256'], cwd=root, check=True)
+    else:
+        a.ipa(one(root.glob('*.ipa')), commit, os.environ['HAPPY_APPLE_TEAM_ID'], target == 'testflight')
+
+
+def build(args, commit):
+    target, out = args.target, args.out
+    out.mkdir(mode=0o700)
+    root = out / 'artifact'
+    env = environment(target, commit)
+    meta = dict(target=target, sourceSHA=commit, lock=sha(ROOT / 'pnpm-lock.yaml'), node='22.22.0', pnpm='10.11.0')
+    with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
+        src = Path(tmp) / 'src'
+        subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
+        app = src / 'packages/happy-app'
+        require(git('rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
+        def run(*cmd, cwd=src):
+            subprocess.run(cmd, cwd=cwd, env=env, check=True)
+        run('bash', 'scripts/release/prepare.sh', target)
+        require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Preparation changed checkout')
+        if target == '8989':
+            import preview
+            preview.prepare(src, root, commit, env)
+        elif target == 'windows':
+            meta['testloop'] = git('rev-parse', 'HEAD', cwd=PEER)
+            env['TESTLOOP_ROOT'] = str(PEER)
+            run('bash', 'deploy/win-client-worker/build-win-package.sh', '--output-dir', root)
+        elif target == 'web':
+            run('pnpm', 'exec', 'expo', 'export', '--platform', 'web', '--max-workers', '4', '--output-dir', root, cwd=app)
+            html = (root / 'index.html').read_bytes()
+            require(html.count(b'<head>') == 1 and b'window.__HAPPY_CONFIG__' not in html, 'Web head')
+            config = json.dumps(dict(serverUrl=RELAY), separators=(',', ':')).encode()
+            html = html.replace(b'<head>', b'<head><script>window.__HAPPY_CONFIG__=' + config + b';</script>')
+            (root / 'index.html').write_bytes(html)
+            (root / 'index.html.gz').write_bytes(gzip.compress(html, mtime=0))
+            file = root / a.apk_link()['url'].split('/happy/')[1]
+            file.parent.mkdir(exist_ok=True)
+            shutil.copyfile(args.apk, file)
+        else:
+            platform = 'android' if target.startswith('android') else 'ios'
+            c = json.loads(output('pnpm', 'exec', 'expo', 'config', '--json', cwd=app, env=env))
+            a.config(c, platform, commit)
+            if target == 'android':
+                meta['code'] = args.code
+                env.update(HAPPY_ANDROID_OUTPUT_DIR=str(root), EXPO_ANDROID_VERSION_CODE=str(args.code))
+                run('bash', 'packages/happy-app/scripts/build-android-internal.sh')
+            elif target.endswith('-ota'):
+                run('pnpm', 'exec', 'expo', 'export', '--platform', platform, '--max-workers', '4', '--output-dir', root, cwd=app)
+            else:
+                import mobile
+                mobile.native(app, target, env, root, commit)
+        if target != '8989':
+            run('node', 'patches/verify.cjs', 'all')
+            require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Build changed source')
+    inspect(target, root, meta)
+    write(out / 'manifest.json', inventory(root, target == '8989'))
+    (out / 'source-sha').write_text(commit + '\n')
+    meta['manifestSHA256'] = sha(out / 'manifest.json')
+    write(out / 'release.json', meta)
+    print('seal', sha(out / 'release.json'), flush=True)
+
+
+def verify(target, out, seal, commit):
+    require(not out.is_symlink() and all((out / n).is_file() and not (out / n).is_symlink()
+            for n in ('release.json', 'source-sha', 'manifest.json')), 'Invalid release paths')
+    require(sha(out / 'release.json') == seal, 'Expected independent --seal from build')
+    meta = read(out / 'release.json')
+    require(meta['target'] == target and meta['sourceSHA'] == commit == (out / 'source-sha').read_text().strip()
+            and meta['lock'] == sha(ROOT / 'pnpm-lock.yaml') and meta['manifestSHA256'] == sha(out / 'manifest.json'),
+            'Release pins changed')
+    root = out / 'artifact'
+    require(inventory(root, target == '8989') == read(out / 'manifest.json'), 'Artifact tree changed')
+    inspect(target, root, meta)
+    print('verified', target, commit, meta['manifestSHA256'], flush=True)
+    return meta
+
+
+def main():
+    p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
+    p.add_argument('target', choices=TARGETS)
+    p.add_argument('action', nargs='?', default='plan',
+                   choices=['plan', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live'])
+    for name in ['out', 'apk', 'evidence']:
+        p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
+    p.add_argument('--code', type=int)
+    for name in ['seal', 'request', 'confirm', 'baseline']:
+        p.add_argument('--' + name)
+    args = p.parse_args()
+    os.chdir(ROOT)
+    os.umask(0o077)
+    if args.action in ('plan', 'build'):
+        commit = source(args, publish=args.action == 'build' and args.target in ('ios', 'testflight'))
+        if args.action == 'build':
+            require(args.out and not args.out.resolve().is_relative_to(ROOT), 'Use a new external --out directory')
+            build(args, commit)
+        return
+    commit = git('rev-parse', 'HEAD')
+    if args.action == 'remote':
+        source(args)
+        import mobile
+        mobile.remote(args.target, commit, environment(args.target, commit))
+        return
+    require(args.out and args.seal, 'Supply --out and --seal')
+    if args.action in ('publish', 'rollback'):
+        require(args.confirm == args.target and args.request and re.fullmatch('[a-zA-Z0-9_-]{6,80}', args.request),
+                'Need --confirm TARGET and unique --request ID')
+        require(not git('status', '--porcelain=v1', '-uall'), 'Need clean release checkout')
+        if args.action == 'publish':
+            # Check inputs from the candidate, not a potentially different original APK.
+            if args.target == 'web':
+                args.apk = args.out / 'artifact' / a.apk_link()['url'].split('/happy/')[1]
+            if args.target == 'android':
+                args.code = read(args.out / 'release.json')['code']
+            require(source(args, publish=True) == commit, 'Source moved')
+    meta = verify(args.target, args.out, args.seal, commit)
+    if args.action == 'check':
+        return
+    import publish
+    publish.dispatch(args, meta, environment(args.target, commit))
+
+
+if __name__ == '__main__':
+    main()

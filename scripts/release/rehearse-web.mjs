@@ -1,0 +1,56 @@
+// Exercise TestLoop's real backup, copy, readback and rollback with synthetic local evidence.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
+
+const [peer, artifact, directory] = process.argv.slice(2);
+const { publishWeb } = await import(pathToFileURL(join(peer, 'scripts/dot-release-web.mjs')));
+const hash = data => createHash('sha256').update(data).digest('hex');
+const live = join(directory, 'fixture');
+const config = JSON.parse(readFileSync(join(artifact, 'release.json')));
+const old = 'a'.repeat(40);
+const js = '_expo/static/js/web/baseline.js';
+const html = '<head><script>window.__HAPPY_CONFIG__={"serverUrl":"https://szsp.suitbim.com.cn:7100/home-relay"};</script></head>' +
+    '<script src="/happy/' + js + '"></script>';
+writeFileSync(join(directory, 'web.lock'), '', { flag: 'wx' });
+process.umask(0o022); // parent remains private, gateway files are world-readable
+mkdirSync(join(live, '_expo/static/js/web'), { recursive: true, mode: 0o755 });
+writeFileSync(join(live, js), 'window.version={buildCommitSha:"' + old + '"}');
+writeFileSync(join(live, 'index.html'), html);
+writeFileSync(join(live, 'index.html.gz'), gzipSync(html));
+const receipt = { artifact, evidence: join(directory, 'simulation.json'), environment: 'happy-local',
+    requestId: 'simulation', requestedSHA: config.sourceSHA };
+writeFileSync(receipt.evidence, JSON.stringify({
+    status: 'passed', scope: 'happy-web-static-only', environment: receipt.environment,
+    sourceSHA: config.sourceSHA, manifestSHA256: config.manifestSHA256,
+    checks: ['isolated-browser', 'existing-protocol-storage-worker-compatible'],
+    baseline: { sourceSHA: old, indexSHA256: hash(html) }, simulation: true,
+}));
+const server = createServer((req, res) => {
+    res.setHeader("Connection", "close");
+    if (!/^\/happy\/[\w./-]*$/.test(req.url) || req.url.includes('..')) return res.writeHead(400).end();
+    try { res.end(readFileSync(join(live, req.url.slice(7) || 'index.html'))); }
+    catch { res.writeHead(404).end(); }
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+try {
+    const settings = { live, url: 'http://127.0.0.1:' + server.address().port + '/happy/',
+        lockFile: join(directory, 'web.lock'), checkMount: path => assert.equal(path, live) };
+    const run = () => publishWeb({ receipt, directory, step: (_, fn) => fn(),
+        update: patch => Object.assign(receipt, patch) }, settings);
+    const result = await run();
+    assert.equal(result.status, 'deployed_pending_acceptance', result.error);
+    for (const file of JSON.parse(readFileSync(join(artifact, 'manifest.json')))) {
+        assert.equal(hash(readFileSync(join(live, file.path))), file.sha256);
+    }
+    receipt.direction = 'rollback';
+    assert.equal((await run()).status, 'rolled_back');
+    assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), html);
+    console.log('TestLoop temporary Web publish and rollback verified (synthetic baseline, no browser)');
+} finally {
+    server.close();
+}

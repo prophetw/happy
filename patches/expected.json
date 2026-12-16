@@ -1,0 +1,62 @@
+{
+  "pglite-prisma-adapter": {
+    "version": "0.7.2",
+    "files": {
+      "dist/index.mjs": "871aea8fc0c5403ea5a69ceb5508238164ef08270c0c06d2155f8d1fd29920fe",
+      "dist/index.cjs": "28104f3bf92b1481c8a60e9138412c9568eee39656c926dd4dbce1cbb3be1d92"
+    }
+  },
+  "@elevenlabs/react-native": {
+    "version": "0.5.8",
+    "files": {
+      "src/components/LiveKitRoomWrapper.tsx": "d226d8323834f8a8cbe4c1f76edb188d393bd57d4c582d6fb25bec985fb18c2e",
+      "dist/lib.js": "f7f03cfc51b66c826c69d5bb99296662db9035a83dd273dd2f04df05221a78de",
+      "dist/lib.modern.js": "cac6374e342fbe2aa1fcd7b391a58870d5e2a97d7909217b370f35bcb7e96f6e",
+      "dist/lib.module.js": "b2982003a5b18de3dab04e9cd2bd46c8242bc454527dad233de27df4300dea89",
+      "dist/lib.umd.js": "e9d98e9ca4f6cc322d9cb7ceaf7792f1ab3755b6cc21f1c33329ebbba706670e"
+    }
+  },
+  "@livekit/components-react": {
+    "version": "2.9.19",
+    "files": {
+      "src/hooks/useLiveKitRoom.ts": "ed157ab34cb8dfaa25870ec24c116967a7d77e085ab4e5800ae815ff72a361b0",
+      "dist/room-Bb6uLxS5.mjs": "eec87a5e891ef7bb6470b647cfd79858fbb3caad00fb40c2e0450eecee1548e9",
+      "dist/shared-BGiZtWPs.js": "9b1c2a66cbc0b4101f72bb7b316cbd0971a8eb474bd729f83680ba5e3917cc24"
+    }
+  },
+  "preact": {
+    "version": "10.29.1",
+    "files": {
+      "package.json": "1c8149ad8e429c5783e8dd4516fda5b88a68b8f895951e35747a2f498573cf37"
+    }
+  },
+  "react-native-audio-api": {
+    "version": "0.8.4",
+    "files": {
+      "common/cpp/audioapi/core/Constants.h": "9a99fb41642dc12350dc3822f74296937ee3139d0f69797cf3b8bb732f3667bc"
+    }
+  },
+  "expo-camera": {
+    "version": "55.0.10",
+    "files": {
+      "ios/ExpoCamera.podspec": "d9c34cb039b78494ded3c9a98b010c6ef3310b883afa4573bbbbd96b9885bc85",
+      "ios/CameraViewModule.swift": "67525d02a63397283e17b750700c6d75df7060a1341228d261b077f8f2dddeb4",
+      "ios/Current/VisionScannerDelegate.swift": "7fa7e3f6f9833f4952eb155853fa904f4969d827ae51442e64beacb31db31486"
+    }
+  },
+  "@shopify/flash-list": {
+    "version": "2.3.1",
+    "files": {
+      "src/recyclerview/utils/measureLayout.web.ts": "a3f0e6f3f187bfd62d907b9d0b4fa98884e1854ed20610d298827441577518da",
+      "dist/recyclerview/utils/measureLayout.web.js": "ab620d7db791922b98ec724dd4465684379b145e9b94e51a66ed621fa79922cf",
+      "src/recyclerview/hooks/useRecyclerViewController.tsx": "3efff76ac95554509a8b650660b01a2c18965c87a1ffd5d0a9b9610959944fab",
+      "dist/recyclerview/hooks/useRecyclerViewController.js": "2bd94fe9bb4065876fc99b66047f871bc649e895eac26df26ef15813bc93691b"
+    }
+  },
+  "@react-native/virtualized-lists": {
+    "version": "0.83.1",
+    "files": {
+      "Lists/ListMetricsAggregator.js": "7e3886531d8aaf837bd8706af0c1304e00a98f572d507fe501d592ea0fc3ac0f"
+    }
+  }
+}

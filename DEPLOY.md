@@ -1,5 +1,7 @@
 # 个人 Fork 部署入口（prophetw/happy）
 
+**当前个人发布以 [中文部署指南](docs/release.md) 为准**，从仓库根调用 `scripts/happy-release --help`。见[补丁、事故与入口审计](docs/release-audit.md)。以下日期记录仅供追溯。Web 使用同一个本机网关的公网和 Tailscale 两个入口，8989 单独发布。不得从历史记录复制切换命令。
+
 ## 自动回收（2026-12-16）
 
 - 单机镜像在 `~/.local/state/happy-dot-builds` 使用四个独立槽。构建 shell 全程持锁，阶段与进程退出时按记录清理，交付镜像留在原位置。下一次构建和 TestLoop 用户定时任务调用 `python3 -I -B deploy/dot-single-host/stage-lifecycle.py sweep` 补偿异常退出。仅处理身份相符的私有暂存。锁忙、占用、挂载、身份改变、Git 或不确定输出保留。旧 TMPDIR 槽没有创建凭据，继续单独复核。
@@ -822,34 +824,15 @@ cat /home/dev/.happy/daemon.state.json
 
 ## Happy Web
 
-当前私网入口为 <https://desktop-8ut4p0p.taild92624.ts.net/happy/>，同源 Relay 基址为
-`https://desktop-8ut4p0p.taild92624.ts.net/home-relay`。
-
-| 项目 | 当前部署 |
-| --- | --- |
-| Windows 网关 | Tailscale Serve → `http://127.0.0.1:18194` |
-| 本机 Nginx / Control Compose | `/home/dev/code/happy-local/compose.yaml` |
-| Nginx 配置 | `/home/dev/code/happy-local/config/nginx.conf` |
-| Web 静态目录 | `/home/dev/code/happy-local/web` |
-| 本次发布产物来源 | 99.57 原 `happy` 的 `bdb246abeaf6` 版本，已复制并注入私网地址 |
-| 迁移证据 | `/home/dev/.local/state/happy-local-migration-20261107` |
-
-[旧 Web 构建与发布手册](docs/deployment.md#web复用现有-https-域名并挂载到-happy)
-中的 99.57 上传、符号链接切换和公网 URL 是历史流程，**不再作为当前发布目标**。
-后续发布需要先适配本机目录、私网 Relay 与配置注入，不能直接重开旧公网路由。
-Web 与 iOS 仍需保持个人发布主线及原有验证要求。
-
-Dots 正式工作台仍为 `/happy/dots`，使用原会话、原 TestLoop 账本和 MCP 授权。
-本次未新建 Dot、清空历史、重派任务或修改模型、权限模式和额度。
+个人 Web 地址为 https://szsp.suitbim.com.cn:7100/happy/ 及 https://desktop-8ut4p0p.taild92624.ts.net/happy/ 。两者均经本机 18194 网关，静态根为 `~/code/happy-local/web`。只用[统一入口](docs/release.md)让 TestLoop 发布校验过的同一份清单。8989 走独立的固定目录和用户单元。
 
 ## Relay
 
 当前实例为本机 `/home/dev/code/happy-relay`，监听 `127.0.0.1:8193`，由本机 Nginx
-剥离 `/home-relay` 前缀并转发 WebSocket。`RELAY_PUBLIC_URL` 已设置为上述私网 Relay
-基址；原镜像、主密钥和账号策略保持，数据库与附件迁到新的外部命名卷
+剥离 `/home-relay` 前缀并转发 WebSocket。`RELAY_PUBLIC_URL` 历史上使用过私网和公网基址，操作前读回实际值；原镜像、主密钥和账号策略保持，数据库与附件迁到新的外部命名卷
 `happy-relay_relay-data-tailscale-20261107`。
 
-99.55 原 Relay 已停用，原卷与最终冷备保留。SSH 部署脚本仍默认 99.56（已在脚本内标注为历史目标，未显式传 `--host` 时会告警），旧文档中的
+99.55 原 Relay 已停用，原卷与最终冷备保留。历史 SSH 脚本已要求显式传 `--host`，旧文档中的
 99.55 定向发布也不代表当前本机目标；不要直接照搬旧命令覆盖已有本机卷。
 具体启动、备份及回退约束见 [本机迁移记录](docs/deployment.md#本机与-tailscale-迁移2026-11-07)。
 
@@ -863,9 +846,7 @@ Dots 正式工作台仍为 `/happy/dots`，使用原会话、原 TestLoop 账本
 不能依赖未提交的本机修改。纯 JS OTA 保持与安装包兼容的 runtime；原生接口变化时，
 更新 runtime 并重建安装包。原生构建与送达 TestFlight 分别核验，不将构建完成视为可安装。
 
-现有 `pnpm ota` / `release:build:*` 的预检脚本仍检查 `origin/main`，尚未适配个人
-`fork/main`。按 `AGENTS.md` 完成个人预检后使用明确的 EAS 命令，不整体跳过发布检查。
-回滚使用已核验个人项目的 EAS 机制，明确恢复版本、兼容 runtime 和受影响渠道。
+统一入口按个人 profile 读回项目、渠道、最新更新并复核候选，禁止直接执行旧命令。
 
 ## CLI 与 daemon
 

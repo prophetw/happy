@@ -4,6 +4,8 @@ import { isLoopbackServerUrl } from './serverConfig';
 
 // Keep the link and display metadata pinned to the same verified release.
 export const ANDROID_APK = {
+    sha256: '121d47dead48d5d4d6b9695dde39fc490794bf5cde05205fcb4d274456954c82',
+    sourceSHA: '9750e5a74209a9d3f7e4c6fbefbe0af6be221237',
     url: 'https://szsp.suitbim.com.cn:7100/happy/assets/android/Happy-1.8.0-3-121d47dead48.apk',
     version: '1.8.0',
     versionCode: 3,

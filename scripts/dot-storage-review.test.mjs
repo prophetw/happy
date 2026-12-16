@@ -69,16 +69,24 @@ test('isolated Expo configuration uses no persistent transform or file map cache
 
 test('single-host build refuses low space and clears only its own stage after success or failure', t => {
     const root = fixture(t);
+    const home = fixture(t);
     const prior = 'happy-dot-build-' + process.getuid() + '-1';
     mkdirSync(join(root, prior));
     const source = join(root, 'export');
     mkdirSync(source);
-    writeFileSync(join(source, 'index.html'), 'test');
+    const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    mkdirSync(join(source, '_expo/static/js/web'), { recursive: true });
+    writeFileSync(join(source, 'index.html'), '<script src="/_expo/static/js/web/index.js"></script>');
+    const entry = join(source, '_expo/static/js/web/index.js');
+    writeFileSync(entry, 'buildCommitSha:"' + revision + '"');
     writeFileSync(join(root, 'docker'), '#!/bin/sh\nexit "$DOCKER_RESULT"\n', { mode: 0o700 });
     const run = (reserve, result = 0) => spawnSync('bash', ['deploy/dot-single-host/build-images.sh', 'fixture', 'web'],
-        { encoding: 'utf8', env: { ...process.env, PATH: root + ':/usr/bin:/bin', TMPDIR: root, HAPPY_DOT_WEB_EXPORT: source,
+        { encoding: 'utf8', env: { ...process.env, PATH: root + ':' + process.env.PATH, HOME: home, TMPDIR: root, HAPPY_DOT_WEB_EXPORT: source,
             DOT_STORAGE_RESERVE_MIB: reserve, DOCKER_RESULT: String(result) } });
     assert.match(run('9999999').stderr, /Insufficient staging space/);
+    assert.match(run('1').stderr, /Missing FlashList/);
+    writeFileSync(entry, 'buildCommitSha:"' + revision + '";new DOMMatrixReadOnly(c);s.m22<0?h.bottom-l.bottom:l.top-h.top;' +
+        'o=u.autoscrollToTopThreshold;i=t.getAbsoluteLastScrollOffset();if(!P.supportsOffsetCorrection&&i<=o)r.scrollTo(0)');
     assert.equal(run('1', 9).status, 9);
     for (let i = 0; i < 3; i++) {
         const r = run('1');

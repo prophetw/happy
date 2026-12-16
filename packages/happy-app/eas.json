@@ -35,7 +35,8 @@
         "EAS_PROJECT_ID": "1d018bd8-34db-4b57-a0a9-61f24671153e",
         "EXPO_UPDATES_URL": "https://u.expo.dev/1d018bd8-34db-4b57-a0a9-61f24671153e",
         "EXPO_IOS_BUNDLE_ID_PREVIEW": "com.prophetwayen.happy.preview",
-        "SHARP_IGNORE_GLOBAL_LIBVIPS": "1"
+        "SHARP_IGNORE_GLOBAL_LIBVIPS": "1",
+        "EXPO_UPDATES_CHANNEL": "preview"
       }
     },
     "preview-store": {
@@ -44,8 +45,14 @@
       "channel": "preview",
       "env": {
         "APP_ENV": "preview",
-        "SHARP_IGNORE_GLOBAL_LIBVIPS": "1"
-      }
+        "EXPO_OWNER": "prophetwayen",
+        "EAS_PROJECT_ID": "1d018bd8-34db-4b57-a0a9-61f24671153e",
+        "EXPO_UPDATES_URL": "https://u.expo.dev/1d018bd8-34db-4b57-a0a9-61f24671153e",
+        "EXPO_IOS_BUNDLE_ID_PREVIEW": "com.prophetwayen.happy.preview",
+        "SHARP_IGNORE_GLOBAL_LIBVIPS": "1",
+        "EXPO_UPDATES_CHANNEL": "preview"
+      },
+      "environment": "preview"
     },
     "android-internal": {
       "distribution": "internal",
@@ -72,48 +79,6 @@
       "env": {
         "APP_ENV": "production",
         "SHARP_IGNORE_GLOBAL_LIBVIPS": "1"
-      }
-    }
-  },
-  "submit": {
-    "development-store": {
-      "ios": {
-        "appleId": "steve@bulkovo.com",
-        "ascAppId": "6748984254",
-        "appleTeamId": "466DQWDR8C"
-      }
-    },
-    "preview-store": {
-      "ios": {
-        "appleId": "steve@bulkovo.com",
-        "ascAppId": "6749025570",
-        "appleTeamId": "466DQWDR8C"
-      }
-    },
-    "production": {
-      "android": {
-        "track": "internal",
-        "releaseStatus": "draft",
-        "changesNotSentForReview": true
-      },
-      "ios": {
-        "appleId": "steve@bulkovo.com",
-        "ascAppId": "6748571505",
-        "appleTeamId": "466DQWDR8C"
-      }
-    },
-    "production-google-play-draft": {
-      "android": {
-        "track": "production",
-        "releaseStatus": "draft",
-        "changesNotSentForReview": true
-      }
-    },
-    "production-google-play": {
-      "android": {
-        "track": "production",
-        "releaseStatus": "completed",
-        "changesNotSentForReview": false
       }
     }
   }

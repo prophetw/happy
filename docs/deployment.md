@@ -1,5 +1,7 @@
 # Deployment
 
+> 个人发布请先看[统一入口](release.md)。本文保留历史部署和恢复细节，旧版 Web、SSH 和上游容器示例不能代替当前发布流程。
+
 This document describes how to deploy the Happy backend (`packages/happy-server`) and the infrastructure it expects.
 
 ## 99.57 公网双前门（2026-11-14）
@@ -73,7 +75,7 @@ New-NetFirewallRule -DisplayName "Happy gateway 18194 from 99.57" -Direction Inb
 
 | 文件 | 现状 |
 | --- | --- |
-| `scripts/deploy-relay.mjs` | 默认 SSH 目标仍是已退役的 `root@192.168.99.56`；未显式传 `--host` 时脚本会告警。 |
+| `scripts/deploy-relay.mjs` | 历史 SSH 目标已退役，必须显式传 `--host`，不适用本机个人 Relay |
 | `deploy/relay/nginx-location.conf` | 指向 `192.168.99.55:8193` 的旧 relay-only 片段，仅供历史参考。 |
 | `deploy/automation/site-99-55/` | 99.55/99.57 旧站点自动化与验证记录；个别脚本仍可本地复用，须显式使用当前配置。 |
 | `docs/features/automation-service-access.md` | 入口已更新为当前私网地址，文首标注旧入口退役。 |
@@ -808,10 +810,10 @@ curl --fail http://127.0.0.1:8193/health
 比较服务器镜像 ID、在需要时传输/导入，并启动 relay 和验证健康响应：
 
 ```sh
-node scripts/deploy-relay.mjs
+node scripts/deploy-relay.mjs --host "${RELAY_HOST:?}" --dry-run
 ```
 
-默认目标为 `root@192.168.99.56:/data/code/happy-relay`。开发机需要 Node.js、
+请先核实已授权的外部目标 RELAY_HOST。开发机需要 Node.js、
 Git、Docker、SSH/SCP，服务器需要 Docker Compose 和首次生成密钥用的 OpenSSL。
 源代码使用独立的缓存 clone，必须处于干净 `main` 并等于刚 fetch 的 `origin/main`；
 不会切换当前工作分支。可用 `--source <path>` 指定已有的合规 main clone。
@@ -821,7 +823,7 @@ Git、Docker、SSH/SCP，服务器需要 Docker Compose 和首次生成密钥用
 已经准备好本地镜像时，直接指定标签可跳过源码更新和构建：
 
 ```sh
-node scripts/deploy-relay.mjs --image happy-relay:main-fba320e4
+node scripts/deploy-relay.mjs --host "${RELAY_HOST:?}" --image happy-relay:main-fba320e4
 ```
 
 服务器已有相同镜像 ID 时，跳过打包、传输和导入。既有 `.env.relay` 中的主密钥、
@@ -874,6 +876,8 @@ SSH/Docker 命令，没有连接目标服务器；Compose 解析确认项目名�
 [自定义 Relay 地址](features/custom-relay-url.md)。
 
 ## Web：复用现有 HTTPS 域名并挂载到 /happy/
+
+> 历史 99.57 操作参考。个人正式 Web 从 [scripts/happy-release web](release.md) 发布，禁止直接上传下述旧构建。
 
 **最近发布：2026-11-04，来源 `87e16bb659ec`。** 公网 HTTP 与 WSS 握手检查通过，
 本次未执行真实浏览器与登录后的业务验收。2026-10-25 首次发布的浏览器冒烟记录保留，

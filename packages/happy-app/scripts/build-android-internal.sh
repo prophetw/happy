@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$APP_DIR/../.." && pwd)"
 
 SIGNING_ENV="${HAPPY_ANDROID_SIGNING_ENV:-$HOME/.local/share/happy-android-signing/signing.env}"
-VERSION_CODE="${EXPO_ANDROID_VERSION_CODE:-1}"
+VERSION_CODE="${EXPO_ANDROID_VERSION_CODE:?Set the next Android version code}"
+[[ "${HAPPY_RELEASE_SOURCE:-}" == "$(git -C "$REPO_ROOT" rev-parse HEAD)" ]] || {
+  echo 'Use scripts/happy-release android build' >&2; exit 2;
+}
+node "$REPO_ROOT/patches/verify.cjs" app
 OUTPUT_DIR="${HAPPY_ANDROID_OUTPUT_DIR:-}"
 JAVA_HOME_DEFAULT="$HOME/.local/share/kid-talk-android/jdk-17"
 ANDROID_SDK_DEFAULT="$HOME/.local/share/kid-talk-android/sdk"
@@ -63,13 +68,13 @@ echo "    JAVA_HOME:   $JAVA_HOME"
 echo "    ANDROID_SDK: $ANDROID_HOME"
 
 cd "$REPO_ROOT"
-pnpm --filter @slopus/happy-wire run build
+test -s packages/happy-wire/dist/index.mjs
 
 cd "$APP_DIR"
 pnpm exec expo prebuild --platform android --clean --no-install
 
 cd "$APP_DIR/android"
-./gradlew assembleRelease \
+./gradlew assembleRelease --max-workers=4 \
   --no-daemon \
   -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m" \
   -PreactNativeArchitectures="${REACT_NATIVE_ARCHITECTURES:-armeabi-v7a,arm64-v8a,x86,x86_64}"
@@ -86,8 +91,9 @@ apksigner verify --verbose --print-certs "$APK_SRC"
 if [ -n "$OUTPUT_DIR" ]; then
   mkdir -p "$OUTPUT_DIR"
   SHORT_SHA="$(echo "$HAPPY_BUILD_COMMIT_SHA" | cut -c1-12)"
-  OUT_NAME="happy-android-internal-1.8.0-vc${VERSION_CODE}-${SHORT_SHA}.apk"
-  cp -f "$APK_SRC" "$OUTPUT_DIR/$OUT_NAME"
+  OUT_NAME="happy-android-internal-${HAPPY_APP_VERSION:?}-vc${VERSION_CODE}-${SHORT_SHA}.apk"
+  test ! -e "$OUTPUT_DIR/$OUT_NAME"
+  cp "$APK_SRC" "$OUTPUT_DIR/$OUT_NAME"
   (cd "$OUTPUT_DIR" && sha256sum "$OUT_NAME" > "${OUT_NAME}.sha256")
   echo "==> Saved APK: $OUTPUT_DIR/$OUT_NAME"
   cat "$OUTPUT_DIR/${OUT_NAME}.sha256"

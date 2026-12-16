@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 应用显示名 | `Happy 内测` | 与上游及 iOS Preview 区分 |
 | Android 包名 | `com.prophetwayen.happy.internal` | 独立包名，可与官方/其他包并存且支持同签名覆盖升级 |
-| 版本名 / VersionCode | `1.8.0` / 递增正整数（默认 `1`） | 覆盖升级时递增 `EXPO_ANDROID_VERSION_CODE` |
+| 版本名 / VersionCode | `1.8.0` / 显式递增正整数 | 覆盖升级时递增 `EXPO_ANDROID_VERSION_CODE` |
 | Runtime Version | `21` | 与原生层一致，纯 JS 变更可走 OTA |
 | Expo 项目 | `@prophetwayen/happy`（`1d018bd8-34db-4b57-a0a9-61f24671153e`） | 个人项目，不使用上游 `bulkacorp` |
 | 专用 OTA 渠道 / 分支 | channel `android-internal` → branch `android-internal` | 与 `preview`（`preview-prophet`）及 `production`（`preview`）完全隔离 |
@@ -29,49 +29,13 @@ iOS 与 `production` / `preview` 配置保持不变。
   `58:07:92:CD:C6:69:92:C9:89:BC:2A:8F:0A:A5:64:69:28:DF:9F:37:2C:06:65:23:1B:27:7F:61:F2:81:29:A2`
 - 备份建议：离线加密备份整个 `~/.local/share/happy-android-signing/` 目录（例如存入密码管理器或加密移动介质）。若丢失该 keystore，后续新版将无法保留数据覆盖安装，只能卸载重装。
 
-## 3. 本地构建通用签名 Release APK
+## 3. 本地构建、校验、内测分发与回退
 
-前提：已安装 JDK 17、Android SDK（API 36、Build-Tools 36.0.0、NDK 27.1.12297006、CMake 3.22.1）与工作区依赖（`pnpm install --frozen-lockfile`）。
+从仓库根按[统一发布指南](../release.md)使用 `scripts/happy-release android plan --code 4`。数字仅作示例，始终大于已分发最高版本。构建器显式准备原生依赖、生成 Android 目录并用 Gradle 签名，校验完整包、实际证书、来源与内嵌 JS。签名环境仅供本机使用。
 
-```bash
-HAPPY_ANDROID_OUTPUT_DIR="$HOME/.local/share/happy-releases/android-internal-$(date +%Y%m%d)" \
-EXPO_ANDROID_VERSION_CODE=1 \
-bash packages/happy-app/scripts/build-android-internal.sh
-```
+## 4. 专用 Android 内测 OTA
 
-脚本会自动：
-1. 读取 `~/.local/share/happy-android-signing/signing.env`（不回显敏感信息）；
-2. 构建 `@slopus/happy-wire` 并以隔离内测环境变量执行 `expo prebuild --platform android --clean --no-install`；
-3. 运行 `./gradlew assembleRelease` 生成包含 4 种 ABI 的通用 Release APK（内嵌 Hermes JS 包，支持离线冷启动）；
-4. 调用 `apksigner verify --verbose --print-certs` 校验签名，并输出 APK 与 `.sha256` 校验文件。
-
-后续需要发布原生层升级包时，保持相同 keystore，仅递增 `EXPO_ANDROID_VERSION_CODE`（如 `2`、`3`）重新执行即可覆盖升级并保留账号与本地数据。
-
-## 4. 专用 Android 内测 OTA 发布
-
-纯 JS / 资源变更（未改原生依赖与 `runtimeVersion`）可直接向隔离分支 `android-internal` 推送 Android OTA，不会影响 iOS `preview-prophet` 或 `production` 渠道：
-
-```bash
-cd packages/happy-app
-pnpm typecheck && \
-APP_ENV=preview \
-EXPO_OWNER=prophetwayen \
-EAS_PROJECT_ID=1d018bd8-34db-4b57-a0a9-61f24671153e \
-EXPO_UPDATES_URL=https://u.expo.dev/1d018bd8-34db-4b57-a0a9-61f24671153e \
-EXPO_UPDATES_CHANNEL=android-internal \
-EXPO_APP_NAME="Happy 内测" \
-EXPO_ANDROID_PACKAGE=com.prophetwayen.happy.internal \
-EXPO_ANDROID_DISABLE_GOOGLE_SERVICES=1 \
-EXPO_PUBLIC_HAPPY_SERVER_URL=https://szsp.suitbim.com.cn:7100/home-relay \
-eas update --branch android-internal --platform android --environment preview \
-  --message "<变更说明> ($(git rev-parse --short HEAD))" --non-interactive
-```
-
-发布后核验：
-
-```bash
-eas update:list --branch android-internal --platform android --limit 1 --non-interactive --json
-```
+按同一指南使用 `scripts/happy-release android-ota remote`，审查 runtime 兼容性和渠道，再构建、校验并显式发布同一目录。
 
 ## 5. 安装与覆盖升级步骤
 

@@ -1,0 +1,181 @@
+"""Fixed 8989 release, using the same locks as the local Web and Owner operators."""
+from contextlib import ExitStack
+import fcntl
+from pathlib import Path
+import os
+import re
+import shutil
+import signal
+import sys
+import socket
+import subprocess
+import time
+from urllib.request import build_opener, ProxyHandler
+from artifacts import HOME, ROOT, digest, flash, output, require, sha, one, read
+
+UNIT = 'happy-dev-8989.service'
+STATE = HOME / '.local/state'
+BASE = HOME / '.local/share/happy-dev-8989/releases'
+OVERLAYS = HOME / '.local/share/systemd/user' / (UNIT + '.d')
+RUN = Path('/run/user') / str(os.getuid())
+
+
+def page(port, commit):
+    def get(path):
+        with build_opener(ProxyHandler({})).open(f'http://127.0.0.1:{port}' + path, timeout=240) as r:
+            require(r.status == 200, 'Metro response')
+            return r.read()
+    require(get('/status') == b'packager-status:running', 'Metro status')
+    url = one(re.findall(rb'<script\b[^>]*\ssrc="([^"]+)"', get('/'))).decode()
+    require(url.startswith('/') and '.bundle?' in url, 'Metro bundle URL')
+    data = get(url)
+    require(set(re.findall(rb'buildCommitSha["\\ :]+([a-f0-9]{40})', data)) == {commit.encode()}, 'Metro commit')
+    flash(data)
+    print('Metro', commit, digest(data))
+
+
+def probe(root, commit):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    p = subprocess.Popen([sys.executable, '-IB', root / 'launch-8989.py', str(port)], start_new_session=True)
+    try:
+        wait_port(port)
+        require(p.poll() is None, 'Metro exited')
+        page(port, commit)
+        require(p.poll() is None, 'Metro stopped')
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=45)
+
+
+def wait_port(port):
+    for _ in range(70):
+        try:
+            with socket.create_connection(('127.0.0.1', port), 1):
+                return
+        except OSError:
+            time.sleep(1)
+    raise TimeoutError(port)
+
+
+def prepare(src, root, commit, env):
+    shutil.rmtree(src / '.git')
+    src.rename(root)
+    shutil.copyfile(ROOT / 'scripts/release/launch-8989.py', root / 'launch-8989.py')
+    (root / 'node-path').write_text(str(Path(shutil.which('node')).resolve()))
+    (root / 'source-sha').write_text(commit + '\n')
+    (root / 'build-time').write_text(env['HAPPY_BUILD_COMMIT_TIMESTAMP'] + '\n')
+    entries = ['launch-8989.py', 'node-path', 'source-sha', 'build-time', 'pnpm-lock.yaml',
+               'packages/happy-app/metro.config.js', 'packages/happy-app/scripts/flashListWeb.cjs',
+               'node_modules/expo/bin/cli', 'packages/happy-wire/dist/index.mjs']
+    for package, pin in read(root / 'patches/expected.json').items():
+        entries.extend('node_modules/' + package + '/' + file for file in pin['files'])
+    (root / 'fixed-entry.sha256').write_text(''.join(sha(root / f) + '  ' + f + '\n' for f in entries))
+    probe(root, commit)
+    shutil.rmtree(root / 'metro-8989')
+
+
+def ctl(*args):
+    return output('systemctl', '--user', *args, env=dict(os.environ, XDG_RUNTIME_DIR=str(RUN),
+                  DBUS_SESSION_BUS_ADDRESS=f'unix:path={RUN}/bus'), timeout=120)
+
+
+def state():
+    keys = 'WorkingDirectory,ExecStart,DropInPaths,MainPID,InvocationID,ActiveState,NRestarts'
+    return dict(line.split('=', 1) for line in ctl('show', UNIT, '-p', keys).splitlines())
+
+
+def live(commit):
+    s = state()
+    root = BASE / commit
+    pid = s['MainPID']
+    require(s['ActiveState'] == 'active' and s['NRestarts'] == '0' and
+            s['WorkingDirectory'] == str(root / 'packages/happy-app') and
+            str(root / 'launch-8989.py') in s['ExecStart'] and
+            Path('/proc', pid, 'cwd').resolve() == root / 'packages/happy-app' and
+            'pid=' + pid + ',' in output('ss', '-Htlpn', '( sport = :8989 )'), 'Unexpected 8989 process')
+    subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=root, check=True)
+    page(8989, commit)
+    return s
+
+
+def idle():
+    require(not output('ss', '-ntH', 'state', 'established', '( sport = :8989 )'), '8989 in use')
+
+
+def switch(args, meta, receipt, write, inventory):
+    commit = meta['sourceSHA']
+    undo = args.action == 'rollback'
+    dest = BASE / commit
+    if not undo:
+        require(not receipt.exists(), 'Request already used')
+        require(not dest.exists() and not dest.is_symlink(), 'Fixed directory already exists, review before retry')
+        shutil.copytree(args.out / 'artifact', dest, symlinks=True)
+        require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
+        probe(dest, commit)
+    require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
+    locks = [STATE / 'happy-web-static-publish.lock',
+             one(STATE.glob('workspace-gray-*/happy-workspace-owner-8989-release.lock')), RUN / 'testloop-release-switch.lock']
+    with ExitStack() as stack:
+        for path in locks:
+            fcntl.flock(stack.enter_context(path.open('r+')), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if undo:
+            r = read(receipt)
+            require(r['seal'] == args.seal and r['after'] == state()['InvocationID'], 'Later 8989 release')
+            old, drop = r['old'], Path(r['drop'])
+        else:
+            old = Path(state()['WorkingDirectory']).parents[1].name
+            require(re.fullmatch('[a-f0-9]{40}', old) and old == args.baseline, '8989 baseline changed')
+            subprocess.run(['git', 'merge-base', '--is-ancestor', old, commit], check=True)
+            count = max(int(x.name[1:7]) for x in OVERLAYS.glob('~??????-*.conf'))
+            drop = OVERLAYS / f'~{count+1:06d}-happy-{commit[:12]}.conf'
+            r = dict(old=old, drop=str(drop), seal=args.seal, rollback=sha(BASE / old / 'fixed-entry.sha256'))
+        require(sha(BASE / old / 'fixed-entry.sha256') == r['rollback'], 'Recovery manifest changed')
+        subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=BASE / old, check=True)
+        prev, next_commit = (commit, old) if undo else (old, commit)
+        before = live(prev)
+        contents = (f'[Service]\nWorkingDirectory={dest}/packages/happy-app\nExecStart=\n'
+                    f'ExecStart=/usr/bin/python3 -I {dest}/launch-8989.py\nStandardOutput=journal\nStandardError=inherit\n')
+        pin = ctl('cat', UNIT)
+        idle()
+        time.sleep(3)
+        require(pin == ctl('cat', UNIT) and before == state(), '8989 changed')
+        idle()
+        if undo:
+            require(before['DropInPaths'].split()[-1] == str(drop) and drop.read_text() == contents,
+                    'Later or changed drop-in')
+            drop.unlink()
+        else:
+            write(receipt.with_suffix('.pending'), r)
+            with drop.open('x') as f:
+                f.write(contents)
+        restarting = False
+        try:
+            ctl('daemon-reload')
+            s = state()
+            require(s['InvocationID'] == before['InvocationID'] and s['MainPID'] == before['MainPID'] and
+                    s['WorkingDirectory'] == str(BASE / next_commit / 'packages/happy-app') and
+                    str(BASE / next_commit / 'launch-8989.py') in s['ExecStart'], 'Unexpected effective unit')
+            idle()
+            restarting = True
+            ctl('restart', UNIT)
+            wait_port(8989)
+            current = live(next_commit)
+            require(current['InvocationID'] != before['InvocationID'], 'Restart did not switch')
+            if not undo:
+                write(receipt, dict(r, after=current['InvocationID']))
+        except BaseException:
+            if undo:
+                with drop.open('x') as f:
+                    f.write(contents)
+            else:
+                require(drop.read_text() == contents, 'Changed drop-in, manual recovery required')
+                drop.unlink()
+            ctl('daemon-reload')
+            if restarting:
+                ctl('restart', UNIT)
+                wait_port(8989)
+            live(prev)
+            raise

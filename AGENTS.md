@@ -1,5 +1,7 @@
 # 个人 Fork 维护说明（prophetw/happy）
 
+**所有 Agent 共用 [统一发布指南](docs/release.md) 和 `scripts/happy-release`。** 先读 DEPLOY.md 和 release 技能。默认 plan。Web、8989、Windows、Android、iOS 使用同一入口，回退也用原请求。不要把历史命令、临时脚本、已有 node_modules、手工 Expo 导出或跳过生命周期的安装当成发布流程。Worker、Relay 和宿主仍用指南指定的专用入口。保留构建时记录的 seal、来源、目标、验证和回执，切勿输出凭据。
+
 本仓库按个人项目独立维护，用于自己的手机、CLI / daemon 和自建 Relay。
 上游 `slopus/happy` 是按需吸收更新的来源，不是个人发布必须追平的基线。
 默认不公开上架 App Store / Google Play，也不发布上游 npm 包。
@@ -80,7 +82,7 @@ Apple team ID、App Store Connect app ID 仍须在原生构建 / 提交前从个
 不要将其中的 project ID 作为候选去试探发布目标。Expo / EAS 命令在
 `packages/happy-app` 下执行。
 
-`packages/happy-app/app.config.js` 仍包含上游默认值，个人发布终端必须显式设置以下
+`packages/happy-app/app.config.js` 仍包含上游默认值，入口从已核验的 profile 设置以下
 非敏感身份变量，并检查最终配置：
 
 ```bash
@@ -123,13 +125,7 @@ runtime，并用 `eas project:info` 核对目标。只输出必要的非敏感�
 6. 执行前说明发布目标、来源 SHA、变更及验证结果。按用户已有授权执行，
    发现目标或范围不一致时先澄清。
 
-**现有脚本的差异：** `packages/happy-app/sources/scripts/releasePreflight.mjs` 仍硬编码要求
-本地 `main == origin/main`，`pnpm ota` 和 `release:build:*` 会调用它。
-该检查针对上游发布，尚未适配本 Fork 的发布线；修改本文件不会改变脚本行为。
-个人 `main` 应与 `fork/main` 对齐，不要求与上游 `origin/main` 对齐。
-在脚本适配前，个人发布以本节的完整检查代替其上游主线检查，再运行下述显式 EAS 命令。
-不能直接套用旧脚本，也不能用 `HAPPY_RELEASE_ALLOW_OFF_MAIN=1` 把脏文件、错误项目、
-检查失败或缺失个人功能一起放行。上游落后情况仅作参考，不要求为发布而追平上游。
+旧版上游快捷脚本已经停用。发布入口核对 fork/main，禁止使用跳过检查的环境变量。
 
 ## 5. OTA 热更新
 
@@ -138,26 +134,8 @@ runtime，并用 `eas project:info` 核对目标。只输出必要的非敏感�
 runtime 不必永远固定为 `21`：纯 JS 更新保持兼容 runtime，原生接口变化时更新 runtime
 并重建安装包，避免不兼容 OTA 送到旧包。
 
-完成第 3、4 节检查并加载已核验的个人配置后，在 `packages/happy-app` 执行：
+个人 iOS 使用 `scripts/happy-release ios-ota`，Android 使用 `android-ota`，先 remote、build 和 check，审核原生兼容证据后再显式 publish。只上传已验 Hermes 与资源目录，回读个人分支最新组、来源、平台和 runtime。记录 update ID 和链接，区分发布与真机接收。
 
-```bash
-pnpm typecheck &&
-  eas update --branch preview-prophet --environment preview --platform ios \
-    --message "<本次变更说明> (<来源短 SHA>)" --non-interactive
-```
-
-个人 Preview 使用上面的显式 EAS 命令。Git 发布分支为 `main`，EAS 更新分支为
-`preview-prophet`，原生构建的 EAS channel 仍为 `preview`。
-现有 `pnpm ota` 指向旧 `preview` 分支，`pnpm ota:production` 指向 production workflow。
-
-发布后在同一个人项目下回读：
-
-```bash
-eas update:list --branch preview-prophet --platform ios --limit 1 --non-interactive --json
-```
-
-核对最新 update 的来源 SHA、平台、runtime 与本次发布一致，记录 update ID 和链接。
-EAS 发布成功与手机已经接收分别报告；真机未验证时明确说明。
 真机检查重启 / 加载更新后的界面、Relay 连接、会话收发，以及本次修改的关键操作。
 
 回滚应使用个人项目的 EAS 回滚 / 重发机制，明确恢复的版本、原生兼容性和受影响渠道。
@@ -187,7 +165,7 @@ EAS 发布成功与手机已经接收分别报告；真机未验证时明确说�
 5. **复用验证结果，避免重复构建。** 同一最终源码及依赖下已通过的相关测试无需因为
    “进入发布阶段”重跑。常规 OTA 的 App 类型检查和 changelog 一致性各检查一次；
    更换依赖环境或修复失败后再重跑对应检查。CLI 的 Vitest global setup 会触发 build，
-   调用前看清测试入口；`eas update` 会自行导出 JS 包，不提前重复 `expo export`。
+   调用前看清测试入口；入口只导出一次，上传传入同一候选并跳过再次打包。
 6. **限制 EAS 输出。** `channel:view --json` 可包含完整 manifest、资源列表和签名 URL；
    先在本机解析，只输出渠道 / 分支映射、来源 SHA、平台、runtime、environment 和必要身份。
    `update:list` 用 `--limit 1`；发布后结合 `update:view <group-id> --json` 核对真实提交。
@@ -228,20 +206,7 @@ EAS 发布成功与手机已经接收分别报告；真机未验证时明确说�
 
 `preview-store` 是构建配置名称；其中 `store` 不表示授权公开上架。
 个人 bundle identifier、签名凭据及远端构建环境必须先通过身份核验。
-仓库 `eas.json` 的 `submit.preview-store` 仍是上游配置，不能直接用于个人提交。
-
-完成共同检查后，TestFlight 原生包的构建命令为：
-
-```bash
-eas build --profile preview-store --platform ios --non-interactive
-```
-
-若用户要求构建并送达 TestFlight，先核实 / 配置指向自己 Apple team 与 app 的
-submit profile，再用 `--auto-submit-with-profile <已核验的个人 submit profile>`，
-或构建完成后按明确的 build ID 提交。不能使用上游 `production` submit profile，
-也不能只构建就报告“已送达 TestFlight”。
-不运行会顺带构建 / 提交多个上游 variant 的 `release:build:developer` 或
-`release:build:appstore` 作为个人发布快捷方式。
+使用 `scripts/happy-release ios` 或 `testflight` 在 Mac 构建并核验 IPA。只在获单独授权后通过 Transporter 上传同一文件，核实个人 Apple team 与 App Store Connect app ID。
 
 回读构建与提交记录，核对 Git SHA、bundle identifier、runtime、build number 及
 Apple app 目标。构建完成、上传完成、TestFlight 可安装、真机已验证分别报告。

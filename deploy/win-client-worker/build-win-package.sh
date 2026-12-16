@@ -60,9 +60,13 @@ done
 [[ $(uname -s):$(uname -m) == Linux:x86_64 ]] || { echo 'Build requires Linux x86_64' >&2; exit 2; }
 
 HAPPY_SHA="$(git -C "$HAPPY_ROOT" rev-parse HEAD)"
+[[ ${HAPPY_RELEASE_SOURCE:-} == "$HAPPY_SHA" && -z ${HAPPY_WIN_WEB_EXPORT:-} ]] || {
+    echo 'Use scripts/happy-release windows build. Prebuilt Web input is disabled.' >&2; exit 2;
+}
+node "$HAPPY_ROOT/patches/verify.cjs" app
 HAPPY_SHORT="${HAPPY_SHA:0:12}"
 TESTLOOP_SHA="unknown"
-if [[ -d "$TESTLOOP_ROOT/.git" ]]; then
+if [[ -e "$TESTLOOP_ROOT/.git" ]]; then
     TESTLOOP_SHA="$(git -C "$TESTLOOP_ROOT" rev-parse HEAD)"
 fi
 VERSION="0.5.0-win-native+${HAPPY_SHORT}"
@@ -81,7 +85,7 @@ WIN_NODE_ZIP_SHA256="c97fa376d2becdc8863fcd3ca2dd9a83a9f3468ee7ccf7a6d076ec66a64
 WIN_NODE_MIRROR="https://mirrors.aliyun.com/nodejs-release/${WIN_NODE_VER}/node-${WIN_NODE_VER}-win-x64.zip"
 CODEX_LINUX_INTEGRITY="1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg=="
 CODEX_WIN_INTEGRITY="17keDGye1/cshxAZrRfFaiJObm6WaEjzXw91Knp/l4G2RMQIsFSch35sG2Sz5YXFAkiFDV37KNrsU5rqkQ/w7g=="
-CACHE_DIR="/tmp/happy-win-pkg-cache"
+CACHE_DIR="${HOME}/.cache/happy-win-pkg"
 mkdir -p "$CACHE_DIR"
 
 echo "[win-pkg] Happy SHA      : $HAPPY_SHA"
@@ -271,12 +275,8 @@ if [[ "$BUNDLE_WIN_CODEX" == "1" ]]; then
 fi
 
 echo "[win-pkg] 6/8 Exporting Happy Web client static bundle (root baseUrl, no secrets)..."
-if [[ -n "${HAPPY_WIN_WEB_EXPORT:-}" && -s "${HAPPY_WIN_WEB_EXPORT}/index.html" ]]; then
-    cp -a "$HAPPY_WIN_WEB_EXPORT" "$STAGE/pkg/web"
-else
-    EXPO_NO_DOTENV=1 EXPO_PUBLIC_DISABLE_ANALYTICS=1 APP_ENV=production HAPPY_WEB_BASE_PATH= HAPPY_BUILD_COMMIT_SHA="$HAPPY_SHA" \
-        pnpm --filter happy-app exec expo export --platform web --output-dir "$STAGE/pkg/web"
-fi
+EXPO_NO_DOTENV=1 EXPO_PUBLIC_DISABLE_ANALYTICS=1 APP_ENV=production HAPPY_WEB_BASE_PATH= HAPPY_BUILD_COMMIT_SHA="$HAPPY_SHA" \
+    pnpm --filter happy-app exec expo export --platform web --max-workers 4 --output-dir "$STAGE/pkg/web"
 test -s "$STAGE/pkg/web/index.html"
 
 echo "[win-pkg] 7/8 Assembling launcher, scripts, defaults, metadata, and zero-secret check..."
@@ -371,7 +371,7 @@ BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
 # Zero-secret sanity guard
-if grep -rnE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p" \
+if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p" \
     "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web/index.html" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
     echo "[win-pkg] ERROR: Sensitive or hardcoded live credential marker detected in package!" >&2
     exit 1
@@ -387,7 +387,7 @@ fi
 
 (
     cd "$STAGE/pkg"
-    find . -maxdepth 3 -type f ! -name 'SHA256SUMS' | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS
+    find . -type f ! -name 'SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS
 )
 
 echo "[win-pkg] Package top-level uncompressed breakdown:"

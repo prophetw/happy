@@ -95,6 +95,7 @@ if [[ $target == all || $target == relay ]]; then
     mkdir "$stage/relay/patches"
     cp patches/fix-pglite-prisma-bytes.cjs "$stage/relay/patches/"
     node "$stage/relay/patches/fix-pglite-prisma-bytes.cjs"
+    node patches/verify.cjs relay "$stage/relay"
     prisma_source=$(cd packages/happy-server && node -p "require.resolve('.prisma/client/package.json')")
     prisma_target=$(realpath "$stage/relay/packages/happy-server/node_modules/@prisma/client/../..")
     mkdir -p "$prisma_target/.prisma"
@@ -114,7 +115,7 @@ if [[ $target == all || $target == web ]]; then
         TMPDIR="$stage" CI=1 EXPO_NO_DOTENV=1 EXPO_PUBLIC_DOT_SETUP=1 EXPO_PUBLIC_DISABLE_ANALYTICS=1 APP_ENV=production HAPPY_BUILD_COMMIT_SHA="$revision" \
             pnpm --filter happy-app exec expo export --platform web --output-dir "$stage/web"
     fi
-    test -s "$stage/web/index.html"
+    python3 -IB scripts/release/check-dot-web.py "$stage/web" "$revision"
     chmod -R a+rX "$stage/web"
     build web
 fi

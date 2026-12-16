@@ -40,6 +40,7 @@ function main() {
     }
 
     console.log(`→ Building happy-app web bundle (expo export)`);
+    require(path.join(REPO_ROOT, 'patches/verify.cjs'))('app');
     rmrf(APP_DIST);
     run('pnpm', ['exec', 'expo', 'export', '-p', 'web', '--output-dir', 'dist'], { cwd: APP_DIR });
 
