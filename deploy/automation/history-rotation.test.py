@@ -49,10 +49,16 @@ class Rotation(unittest.TestCase):
 
     def accept(self):
         p = self.audit / 'plan.json'
-        p.write_text(json.dumps(plan(self.root, self.names)))
+        approved = plan(self.root, self.names)
+        p.write_text(json.dumps(approved))
+        copies = [dict(manifest=x['hashes'][1], roots=8, sqliteIntegrity=1,
+                       relayTables=1, hindsightDumpTables=1) for x in approved['points']]
+        evidence = self.audit / 'restore.json'
+        evidence.write_text(json.dumps(dict(copies=copies)))
         proof = dict.fromkeys(['acceptance', 'restore', 'references', 'dependencies',
                                'database', 'images'], 'passed')
         proof['planSHA256'] = digest(p)
+        proof['evidenceSHA256'] = digest(evidence)
         (self.audit / 'history-acceptance.json').write_text(json.dumps(proof))
 
     def run_once(self, guard=lambda names: None):
@@ -78,6 +84,23 @@ class Rotation(unittest.TestCase):
         self.stage.unlink()
         self.stage.symlink_to(self.p / 'web-commit-rollback')
         with self.assertRaises(ValueError):
+            self.run_once()
+
+    def test_changed_evidence(self):
+        self.accept()
+        (self.audit / 'restore.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'EVIDENCE_CHANGED'):
+            self.run_once()
+
+    def test_missing_rehearsal(self):
+        self.accept()
+        e = self.audit / 'restore.json'
+        d = json.loads(e.read_bytes())
+        d['copies'][0]['relayTables'] = 0
+        e.write_text(json.dumps(d))
+        f = self.audit / 'history-acceptance.json'
+        f.write_text(json.dumps(dict(json.loads(f.read_bytes()), evidenceSHA256=digest(e))))
+        with self.assertRaisesRegex(ValueError, 'RESTORE_NOT_COVERED'):
             self.run_once()
 
     def test_shared(self):

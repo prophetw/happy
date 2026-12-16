@@ -179,18 +179,25 @@ def rotate(root, audit, guard):
     proof = audit / 'history-acceptance.json'
     if not proof.exists():
         return 0
-    trusted(proof)
+    proof_sha = digest(proof)
     receipt = json.loads(proof.read_bytes())
     check(all(receipt[k] == 'passed' for k in ('acceptance', 'restore', 'references', 'dependencies',
                                               'database', 'images')), 'MISSING_ACCEPTANCE')
     key = digest(audit / 'plan.json')
     check(key == receipt['planSHA256'], 'PLAN_CHANGED')
+    evidence = audit / 'restore.json'
+    check(digest(evidence) == receipt['evidenceSHA256'], 'EVIDENCE_CHANGED')
+    approved = json.loads((audit / 'plan.json').read_bytes())
+    copies = json.loads(evidence.read_bytes())['copies']
+    restored = {c['manifest'] for c in copies if all(type(c[k]) is int and c[k] > 0
+                for k in ('sqliteIntegrity', 'relayTables', 'hindsightDumpTables', 'roots'))}
+    required = {p['hashes'][1] for p in approved['points'] if p['online']}
+    check(len(required) >= 2 and required <= restored, 'RESTORE_NOT_COVERED')
     done = audit / (key + '.done')
     pending = audit / (key + '.pending')
     if done.exists():
         return 0
     check(not pending.exists(), 'INTERRUPTED')
-    approved = json.loads((audit / 'plan.json').read_bytes())
     names = [x['name'] for x in approved['points']]
     guard(names)
     check(approved == plan(root, names), 'IDENTITY_CHANGED')
@@ -204,6 +211,8 @@ def rotate(root, audit, guard):
         expected = next(x for x in approved['points'] if x['name'] == item['name'])
         check(identity(p.stat())[:2] == expected['directory'] and
               digest(p / ('web-commit-' + label)) == digest(f) == item['sha'], 'REPLACED')
+        check(digest(proof) == proof_sha and digest(evidence) == receipt['evidenceSHA256']
+              and digest(audit / 'plan.json') == key, 'APPROVAL_CHANGED')
         fd = os.open(p, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             check(identity(os.fstat(fd))[:2] == expected['directory'], 'DIRECTORY_CHANGED')

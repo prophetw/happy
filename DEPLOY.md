@@ -17,7 +17,7 @@
 沿用同一系统 timer。先持四把发布锁备份原单元和维护工具，核对个人 main，在上述受保护目录同时安装 history-rotation.py 并加入 SHA256SUMS。更新 service 后执行 daemon-reload，先核对摘要、实际单元、服务健康和只读预览。用户级任务不得写系统验收凭据。
 
 1. 在系统工具目录执行 `/usr/bin/python3 -I -B history-rotation.py --preview <最近两次成功整栈目录名> [同版已恢复的重试目录名]`，只传目录名。核对输出里每个文件、原清单、占用和回退脚本。仅识别 cold.py 产生且已复制到 web-commit-* 的 web-git-*.tar。保留镜像、依赖、数据库、密钥和正式归档。新备份格式另行复核。
-2. 在私有副本核验清单、独立依赖、队列读取、SQLite 完整性、Relay 数据覆盖和 Hindsight 导出。检查原始镜像和生产、回退引用。验收员在维护根下 root 独占的 `.history-rotation/` 留存预览原文 plan.json 和演练证据。实际部署验收和演练通过后才原子放入 history-acceptance.json，其中 planSHA256 对应原文字节，acceptance、restore、references、dependencies、database、images 均须为 passed。新一批保留前批原始证据，先撤下旧凭据再换计划。禁止用 Worker 验收代签。
+2. 在私有副本核验清单、独立依赖、队列读取、SQLite 完整性、Relay 数据覆盖和 Hindsight 导出。检查原始镜像和生产、回退引用。验收员在维护根下 root 独占的 `.history-rotation/` 留存预览原文 plan.json 和演练证据 restore.json。后者的 copies 数组逐点记录 manifest 的 SHA256、roots、sqliteIntegrity、relayTables、hindsightDumpTables，四项计数均来自隔离演练。实际部署验收和演练通过后才原子放入 history-acceptance.json，其中 planSHA256、evidenceSHA256 分别对应两份文件的原文字节，acceptance、restore、references、dependencies、database、images 均须为 passed。新一批保留前批原始证据，先撤下旧凭据再换计划。禁止用 Worker 验收代签。
 3. 每小时 07 和 37 分由 ExecStartPost 复查，也可在验收后直接执行已核验的 `/usr/bin/python3 -I -B history-rotation.py --apply`。锁忙自动等待下轮。按计划摘要保存 pending 和 done，只有 pending 时停止并逐项复查。已完成的计划不会再次删除。回退维护工具时持相同锁恢复原单元及配套摘要并重新加载。需要复原暂存时从同点校验通过的 web-commit-* 复制，原账本不变。
 
 ## 发布容量、恢复与 8989 固定入口（2026-12-15 历史记录）
