@@ -120,7 +120,7 @@ vi.mock('./MessageView', async () => {
         MessageView: (props: any) => ReactModule.createElement('MessageView', {
             id: props.message.id,
             kind: props.message.kind,
-            toolConfirmation: props.toolConfirmation,
+            previewState: props.previewState,
         }),
     };
 });
@@ -220,7 +220,7 @@ describe('host tool confirmation', () => {
         state.session = { id: 'session', metadata: null, thinking: false, agentState: { requests: {} } };
         const renderer = renderChat(undefined);
         const preview = renderer.root.findAllByType('MessageView').find((node: any) => node.props.id === 'preview');
-        expect(preview?.props.toolConfirmation).toBe(command);
+        expect(preview?.props.previewState).toBe('check');
     });
 
     it('retires the preview as soon as a new user message arrives, including a queued send', () => {
@@ -232,7 +232,7 @@ describe('host tool confirmation', () => {
         const renderer = renderChat(undefined);
         state.messages = [{ ...userMessage('next', 4), pending: true }, ...state.messages];
         renderChat(renderer);
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation).length).toBe(0);
+        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.previewState === 'check').length).toBe(0);
     });
 
     it.each(['ordinary-agent', 'quoted', 'fenced', 'malformed', 'inactive'])('does not activate a %s preview', (kind) => {
@@ -245,10 +245,10 @@ describe('host tool confirmation', () => {
             meta: { sentFrom: kind === 'ordinary-agent' ? 'codex' : 'testloop-assistant' } }, userMessage('user', 1)];
         state.session = { id: 'session', metadata: null, thinking: false, agentState: { requests: {} } };
         const renderer = renderChat(undefined, kind !== 'inactive');
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation).length).toBe(0);
+        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.previewState === 'check').length).toBe(0);
     });
 
-    it('offers only the newest host preview from the same user turn', () => {
+    it('checks both contenders with the host regardless of arrival order', () => {
         const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
         const newerCommand = '确认工具 233d733a-7da7-49ee-a7b1-d596be44bca9';
         const preview = (id: string, value: string, at: number) => ({ ...agentMessage(id, at), meta: { sentFrom: 'testloop-assistant' },
@@ -256,21 +256,8 @@ describe('host tool confirmation', () => {
         state.messages = [preview('new', newerCommand, 4), preview('old', command, 3), userMessage('user', 1)];
         state.session = { id: 'session', metadata: null, thinking: false, agentState: { requests: {} } };
         const renderer = renderChat(undefined);
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation)
-            .map((node: any) => [node.props.id, node.props.toolConfirmation])).toEqual([['new', newerCommand]]);
-    });
-
-    it('retires the current preview after ten minutes even without a newer message', () => {
-        const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-        state.messages = [{ ...agentMessage('preview', 3), meta: { sentFrom: 'testloop-assistant' },
-            text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, userMessage('user', 1)];
-        state.session = { id: 'session', metadata: null, thinking: false, agentState: { requests: {} } };
-        const renderer = renderChat(undefined);
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation).length).toBe(1);
-        act(() => vi.advanceTimersByTime(600_000));
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation).length).toBe(0);
-        renderChat(renderer);
-        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.toolConfirmation).length).toBe(0);
+        expect(renderer.root.findAllByType('MessageView').filter((node: any) => node.props.previewState === 'check')
+            .map((node: any) => node.props.id).sort()).toEqual(['new', 'old']);
     });
 });
 

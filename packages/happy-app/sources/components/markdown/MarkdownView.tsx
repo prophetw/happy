@@ -35,8 +35,6 @@ export const MarkdownView = React.memo((props: {
     preserveWhitespace?: boolean;
     onOptionPress?: (option: Option) => void;
     /** Exact command from the current host preview; never a new authorization. */
-    toolConfirmation?: string;
-    toolConfirmationPending?: boolean;
     sessionId?: string;
     workReport?: DotWorkReportRequest & { workspaceSessionId: string };
     onOpenFilePreview?: (href: Href) => void;
@@ -106,7 +104,7 @@ export const MarkdownView = React.memo((props: {
                     } else if (block.type === 'mermaid') {
                         return <MermaidRenderer content={block.content} key={index} />;
                     } else if (block.type === 'options') {
-                        return <RenderOptionsBlock items={block.items} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onOptionPress={props.onOptionPress} toolConfirmation={props.toolConfirmation} toolConfirmationPending={props.toolConfirmationPending} />;
+                        return <RenderOptionsBlock items={block.items} key={index} first={index === 0} last={index === blocks.length - 1} selectable={selectable} onOptionPress={props.onOptionPress} />;
                     } else if (block.type === 'table') {
                         return <RenderTableBlock headers={block.headers} rows={block.rows} onLinkPress={handleLinkPress} selectable={selectable} key={index} first={index === 0} last={index === blocks.length - 1} />;
                     } else if (block.type === 'image') {
@@ -267,33 +265,27 @@ function RenderOptionsBlock(props: {
     last: boolean, 
     selectable: boolean,
     onOptionPress?: (option: Option) => void,
-    toolConfirmation?: string,
-    toolConfirmationPending?: boolean,
 }) {
     return (
         <View style={[style.optionsContainer, props.first && style.first, props.last && style.last]}>
             {props.items.map((item, index) => {
-                const confirmation = isToolConfirmationCommand(item);
-                const label = confirmation && props.toolConfirmation === item
-                    ? '确认这次操作'
-                    : item;
-                const pending = confirmation && props.toolConfirmation === item && props.toolConfirmationPending === true;
-                if (props.onOptionPress && (!confirmation || props.toolConfirmation === item)) {
+                if (isToolConfirmationCommand(item)) {
+                    return <Text key={index} style={style.optionText}>当前无法确认此预览。</Text>;
+                }
+                if (props.onOptionPress) {
                     return (
                         <Pressable
                             key={index}
                             accessibilityRole="button"
-                            accessibilityLabel={label}
-                            accessibilityState={{ disabled: pending }}
-                            disabled={pending}
+                            accessibilityLabel={item}
                             style={({ pressed }) => [
                                 style.optionPressable,
                                 style.optionButton,
-                                (pressed || pending) && style.optionButtonPressed
+                                pressed && style.optionButtonPressed
                             ]}
-                            onPress={() => { if (!pending) props.onOptionPress?.({ title: item }); }}
+                            onPress={() => { props.onOptionPress?.({ title: item }); }}
                         >
-                            <Text selectable={props.selectable} style={style.optionButtonText}>{pending ? '正在发送确认…' : label}</Text>
+                            <Text selectable={props.selectable} style={style.optionButtonText}>{item}</Text>
                         </Pressable>
                     );
                 } else {

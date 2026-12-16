@@ -1,3 +1,4 @@
+import { toolPreview } from '@/components/toolConfirmation';
 import * as React from 'react';
 import { Message } from '@/sync/typesMessage';
 import { knownTools } from '@/components/tools/knownTools';
@@ -127,7 +128,7 @@ function collectAgentWorkGroups(messages: Message[], turnOf: number[], collapseC
         const visibleAgentIndexes = indexes.filter((index) => {
             const msg = messages[index];
             if (msg.kind === 'user-text') return false;
-            if (isInvisibleMessage(msg) || isUserAttachment(msg)) return false;
+            if (isInvisibleMessage(msg) || isUserAttachment(msg) || toolPreview(msg)) return false;
             if (msg.kind === 'tool-call' && isInteractiveQuestionToolName(msg.tool.name)) return false;
             // Dot memory reads/writes stay as their own visible hint rows in history
             // instead of disappearing into a collapsed work group.

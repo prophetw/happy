@@ -39,33 +39,13 @@ function render(props: React.ComponentProps<typeof MarkdownView>) {
 }
 afterEach(() => act(() => renderers.splice(0).forEach(renderer => renderer.unmount())));
 
-it('renders the host confirmation as a short button while sending its complete command', () => {
+it('does not expose a confirmation command or make it clickable as ordinary markdown', () => {
     const onOptionPress = vi.fn();
-    const renderer = render({ markdown, toolConfirmation: command, onOptionPress });
-    const button = renderer.root.findAllByType('Pressable').find((node: any) => node.props.accessibilityLabel === '确认这次操作');
-    expect(button).toBeDefined();
-    expect(button.findByType('Text').props.children).toBe('确认这次操作');
+    const renderer = render({ markdown: markdown.replace('</options>', '<option>查看进度</option>\n</options>'), onOptionPress });
+    expect(JSON.stringify(renderer.toJSON())).not.toContain(command);
+    const button = renderer.root.findByType('Pressable');
     act(() => button.props.onPress());
-    expect(onOptionPress).toHaveBeenCalledWith({ title: command });
-});
-
-it('disables only the submitting confirmation and keeps other options usable', () => {
-    const onOptionPress = vi.fn();
-    const renderer = render({ markdown: markdown.replace('</options>', '<option>查看进度</option>\n</options>'),
-        toolConfirmation: command, toolConfirmationPending: true, onOptionPress });
-    const buttons = renderer.root.findAllByType('Pressable');
-    const confirm = buttons.find((node: any) => node.props.accessibilityLabel === '确认这次操作');
-    const progress = buttons.find((node: any) => node.props.accessibilityLabel === '查看进度');
-    expect(confirm.props.disabled).toBe(true);
-    expect(confirm.props.accessibilityState.disabled).toBe(true);
-    expect(confirm.findByType('Text').props.children).toBe('正在发送确认…');
-    act(() => { confirm.props.onPress(); progress.props.onPress(); });
-    expect(onOptionPress.mock.calls).toEqual([[{ title: '查看进度' }]]);
-});
-
-it.each([undefined, '确认工具 233d733a-7da7-49ee-a7b1-d596be44bca9'])('keeps an inactive confirmation as text (%s)', toolConfirmation => {
-    const renderer = render({ markdown, toolConfirmation, onOptionPress: vi.fn() });
-    expect(renderer.root.findAllByType('Pressable')).toEqual([]);
+    expect(onOptionPress).toHaveBeenCalledWith({ title: '查看进度' });
 });
 
 it.each(['继续查看', '确认工具 unknown', command + ' please'])('preserves ordinary option text and its sent value (%s)', value => {

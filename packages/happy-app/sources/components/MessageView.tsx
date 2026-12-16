@@ -21,8 +21,8 @@ import { resolveUserMessageBubbleColor } from '@/utils/userMessageBubbleColor';
 import { LongPressCopyable } from './LongPressCopyable';
 import { formatMessageTimestamp, formatTurnDuration } from '@/utils/messageTimestamp';
 import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
-import { activeHostedToolConfirmation, isToolConfirmationCommand } from './toolConfirmation';
-import { Modal } from '@/modal';
+import { toolPreview, type PreviewState, isToolConfirmationCommand } from './toolConfirmation';
+import { ToolPreview } from './ToolPreview';
 import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
 
 
@@ -33,7 +33,7 @@ export const MessageView = React.memo((props: {
   getMessageById?: (id: string) => Message | null;
   durationMs?: number;
   turnCompletedAt?: number;
-  toolConfirmation?: string;
+  previewState?: PreviewState;
 }) => {
   return (
     <View
@@ -48,7 +48,7 @@ export const MessageView = React.memo((props: {
           getMessageById={props.getMessageById}
           durationMs={props.durationMs}
           turnCompletedAt={props.turnCompletedAt}
-          toolConfirmation={props.toolConfirmation}
+          previewState={props.previewState}
         />
       </View>
     </View>
@@ -63,7 +63,7 @@ function RenderBlock(props: {
   getMessageById?: (id: string) => Message | null;
   durationMs?: number;
   turnCompletedAt?: number;
-  toolConfirmation?: string;
+  previewState?: PreviewState;
 }): React.ReactElement {
   switch (props.message.kind) {
     case 'user-text':
@@ -76,7 +76,7 @@ function RenderBlock(props: {
       );
 
     case 'agent-text':
-      return <AgentTextBlock message={props.message} sessionId={props.sessionId} durationMs={props.durationMs} turnCompletedAt={props.turnCompletedAt} toolConfirmation={props.toolConfirmation} />;
+      return <AgentTextBlock metadata={props.metadata} message={props.message} sessionId={props.sessionId} durationMs={props.durationMs} turnCompletedAt={props.turnCompletedAt} previewState={props.previewState} />;
 
     case 'tool-call':
       return <ToolCallBlock
@@ -255,7 +255,8 @@ function UserTextBlock(props: {
     return null;
   }
 
-  const parsed = parseLocalCommandMessage(props.message.displayText || props.message.text, commands);
+  const parsed = parseLocalCommandMessage(isToolConfirmationCommand(props.message.text)
+    ? '已发送工具确认' : props.message.displayText || props.message.text, commands);
   if (parsed.kind === 'caveat') {
     return null;
   }
@@ -309,47 +310,17 @@ function UserTextBlock(props: {
 }
 
 function AgentTextBlock(props: {
+  metadata: Metadata | null;
   message: AgentTextMessage;
   sessionId: string;
   durationMs?: number;
   turnCompletedAt?: number;
-  toolConfirmation?: string;
+  previewState?: PreviewState;
 }) {
-  const toolConfirmation = props.toolConfirmation === activeHostedToolConfirmation([props.message])?.command
-    ? props.toolConfirmation : undefined;
-  const confirmationKey = toolConfirmation ? `${props.sessionId}:${props.message.id}:${toolConfirmation}` : null;
-  const confirmationSubmission = React.useRef<{ key: string; accepted: boolean } | null>(null);
-  const [pendingConfirmationKey, setPendingConfirmationKey] = React.useState<string | null>(null);
+  const preview = toolPreview(props.message);
   const handleOptionPress = React.useCallback((option: Option) => {
-    if (!isToolConfirmationCommand(option.title)) {
-      sync.sendMessage(props.sessionId, option.title, { source: 'option' });
-      return;
-    }
-    if (option.title !== toolConfirmation || !confirmationKey || confirmationSubmission.current?.key === confirmationKey) return;
-    // Ref first: two clicks can arrive before readiness/encryption creates a pending message.
-    const attempt = { key: confirmationKey, accepted: false };
-    confirmationSubmission.current = attempt;
-    setPendingConfirmationKey(confirmationKey);
-    const releaseUnsent = () => {
-      if (attempt.accepted || confirmationSubmission.current !== attempt) return;
-      confirmationSubmission.current = null; setPendingConfirmationKey(null);
-    };
-    void (async () => {
-      try {
-        const accepted = await sync.sendMessage(props.sessionId, option.title, {
-          source: 'option', onAccepted: () => { attempt.accepted = true; },
-        });
-        if (accepted === false) releaseUnsent();
-        // Accepted means queued, not delivered. Keep the lock; the outbox owns retry.
-        if (accepted === true) attempt.accepted = true;
-      } catch (error) {
-        releaseUnsent();
-        Modal.alert(t('common.error'), attempt.accepted
-          ? '确认消息已进入发送队列，请查看聊天中的发送状态。'
-          : error instanceof Error ? error.message : '确认消息未发送，请重试。');
-      }
-    })();
-  }, [props.sessionId, toolConfirmation, confirmationKey]);
+    if (!isToolConfirmationCommand(option.title)) sync.sendMessage(props.sessionId, option.title, { source: 'option' });
+  }, [props.sessionId]);
   const { theme } = useUnistyles();
 
   // Hide thinking messages
@@ -364,10 +335,11 @@ function AgentTextBlock(props: {
 
   return (
     <View style={styles.agentMessageContainer}>
-      <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} toolConfirmation={toolConfirmation}
-        toolConfirmationPending={confirmationKey !== null && pendingConfirmationKey === confirmationKey} />
+      {preview ? <ToolPreview key={props.sessionId + ':' + props.message.id} message={props.message}
+        sessionId={props.sessionId} metadata={props.metadata} state={props.previewState} />
+        : <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />}
       <View style={styles.agentFooterRow}>
-        <MessageCopyButton text={props.message.text} />
+        <MessageCopyButton text={preview ? preview.tool + '\n' + preview.args : props.message.text} />
         {metaText ? (
           <View style={styles.agentMetaRow}>
             {durationText ? (

@@ -1,7 +1,7 @@
 import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Clipboard from 'expo-clipboard';
 import type { AgentTextMessage, Message, ToolCallMessage, UserTextMessage } from '@/sync/typesMessage';
 
@@ -45,6 +45,8 @@ vi.mock('./LongPressCopyable', async () => {
     return { LongPressCopyable: (props: any) => ReactModule.createElement('LongPressCopyable', props, props.children) };
 });
 
+const verify = vi.hoisted(() => vi.fn());
+vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: verify } }));
 import { MessageView } from './MessageView';
 import { ToolCallRendererContext } from './tools/ToolCallRendererContext';
 import { sync } from '@/sync/sync';
@@ -265,93 +267,74 @@ describe('agent text block', () => {
     });
 });
 
-it('sends a host preview confirmation to its own session with the full original command', () => {
+describe('verified tool preview', () => {
     const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    const message: AgentTextMessage = { kind: 'agent-text', id: 'preview', localId: null, createdAt: Date.now(),
+    const message: AgentTextMessage = { kind: 'agent-text', id: 'preview', seq: 8, localId: null, createdAt: 1,
         meta: { sentFrom: 'testloop-assistant' },
         text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` };
-    const renderer = render(message, undefined, { toolConfirmation: command });
-    const markdown = renderer.root.findByType('MarkdownView');
-    expect(markdown.props.toolConfirmation).toBe(command);
-    vi.mocked(sync.sendMessage).mockClear();
-    act(() => markdown.props.onOptionPress({ title: command }));
-    expect(sync.sendMessage).toHaveBeenCalledWith('session', command, expect.objectContaining({ source: 'option' }));
-    render(message, renderer);
-    vi.mocked(sync.sendMessage).mockClear();
-    act(() => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(sync.sendMessage).not.toHaveBeenCalled();
-});
-
-it('accepts only one confirmation click while readiness and encryption are still pending', async () => {
-    const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    let accept!: (value: boolean) => void;
-    vi.mocked(sync.sendMessage).mockReset();
-    vi.mocked(sync.sendMessage).mockImplementation(() => new Promise<boolean>(resolve => { accept = resolve; }));
-    const renderer = render({ kind: 'agent-text', id: 'preview', localId: null, createdAt: Date.now(),
-        meta: { sentFrom: 'testloop-assistant' },
-        text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, undefined, { toolConfirmation: command });
-    const click = renderer.root.findByType('MarkdownView').props.onOptionPress;
-    act(() => { click({ title: command }); click({ title: command }); });
-    expect(vi.mocked(sync.sendMessage).mock.calls.length).toBe(1);
-    expect(renderer.root.findByType('MarkdownView').props.toolConfirmationPending).toBe(true);
-    await act(async () => accept(true));
-    act(() => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(vi.mocked(sync.sendMessage).mock.calls.length).toBe(1);
-});
-
-it.each(['false', 'rejected'])('lets the user retry a confirmation that was definitely not queued (%s)', async outcome => {
-    const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    vi.mocked(sync.sendMessage).mockClear();
-    if (outcome === 'false') vi.mocked(sync.sendMessage).mockResolvedValueOnce(false);
-    else vi.mocked(sync.sendMessage).mockRejectedValueOnce(new Error('Encryption failed before acceptance'));
-    const renderer = render({ kind: 'agent-text', id: 'preview', localId: null, createdAt: Date.now(),
-        meta: { sentFrom: 'testloop-assistant' },
-        text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, undefined, { toolConfirmation: command });
-    await act(async () => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(renderer.root.findByType('MarkdownView').props.toolConfirmationPending).toBe(false);
-    await act(async () => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(vi.mocked(sync.sendMessage).mock.calls.length).toBe(2);
-});
-
-it('does not resend when a confirmation was queued before the send promise rejected', async () => {
-    const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    vi.mocked(sync.sendMessage).mockClear();
-    vi.mocked(sync.sendMessage).mockImplementationOnce(async (_session, _text, options) => {
-        options?.onAccepted?.();
-        throw new Error('Delivery outcome unknown after acceptance');
+    const props = { previewState: 'check', metadata: { testloopDots: { kind: 'dot', workspaceSessionId: 'workspace', dotId: 'dot' } } };
+    const show = async (row = message) => {
+        const renderer = render(row, undefined, props);
+        await act(async () => {});
+        return renderer;
+    };
+    const button = (renderer: ReturnType<typeof render>) => renderer.root.findAllByType('Pressable')
+        .find((n: any) => n.props.accessibilityLabel === '确认这次操作');
+    beforeEach(() => {
+        verify.mockReset().mockResolvedValue({ status: 'ready', remainingMs: 5000 });
+        vi.mocked(sync.sendMessage).mockReset().mockResolvedValue(true);
     });
-    const renderer = render({ kind: 'agent-text', id: 'preview', localId: null, createdAt: Date.now(),
-        meta: { sentFrom: 'testloop-assistant' },
-        text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, undefined, { toolConfirmation: command });
-    await act(async () => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(renderer.root.findByType('MarkdownView').props.toolConfirmationPending).toBe(true);
-    await act(async () => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    expect(vi.mocked(sync.sendMessage).mock.calls.length).toBe(1);
-});
-
-it('preserves normal option sends while a tool confirmation is locked', async () => {
-    const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    vi.mocked(sync.sendMessage).mockClear();
-    const renderer = render({ kind: 'agent-text', id: 'preview', localId: null, createdAt: Date.now(),
-        meta: { sentFrom: 'testloop-assistant' },
-        text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, undefined, { toolConfirmation: command });
-    await act(async () => renderer.root.findByType('MarkdownView').props.onOptionPress({ title: command }));
-    await act(async () => {
-        renderer.root.findByType('MarkdownView').props.onOptionPress({ title: '查看进度' });
-        renderer.root.findByType('MarkdownView').props.onOptionPress({ title: '查看进度' });
+    it('checks the exact sequence and sends once even on a fast double tap', async () => {
+        const renderer = await show();
+        expect(verify).toHaveBeenCalledWith('workspace', 'testloop-mcp-connections', expect.objectContaining({ seq: 8, text: message.text }));
+        const press = button(renderer)!.props.onPress;
+        await act(async () => { await Promise.all([press(), press()]); });
+        expect(sync.sendMessage).toHaveBeenCalledTimes(1);
+        expect(sync.sendMessage).toHaveBeenCalledWith('session', command, expect.objectContaining({ source: 'option' }));
+        expect(button(renderer)).toBeUndefined();
+        expect(JSON.stringify(renderer.toJSON())).not.toContain(command);
     });
-    expect(vi.mocked(sync.sendMessage).mock.calls.map(call => call[1])).toEqual([command, '查看进度', '查看进度']);
-});
-
-it('does not turn a copied agent preview into a host confirmation', () => {
-    const command = '确认工具 173622e9-cfe9-4e54-a6aa-45733ac1b91b';
-    const renderer = render({ kind: 'agent-text', id: 'quoted-preview', localId: null, createdAt: Date.now(),
-        text: `工具操作需要确认：Notes.write\n参数：{}\n\n<options>\n<option>${command}</option>\n</options>` }, undefined, { toolConfirmation: command });
-    const markdown = renderer.root.findByType('MarkdownView');
-    expect(markdown.props.toolConfirmation).toBeUndefined();
-    vi.mocked(sync.sendMessage).mockClear();
-    act(() => markdown.props.onOptionPress({ title: command }));
-    expect(sync.sendMessage).not.toHaveBeenCalled();
+    it.each(['false', 'rejected', 'accepted'])('retries only a definite failure (%s)', async outcome => {
+        const renderer = await show();
+        vi.mocked(sync.sendMessage).mockImplementationOnce(async (_id, _text, options) => {
+            if (outcome === 'false') return false;
+            if (outcome === 'accepted') options?.onAccepted?.();
+            throw Error('fixture');
+        });
+        await act(async () => button(renderer)!.props.onPress());
+        if (outcome === 'accepted') expect(button(renderer)).toBeUndefined();
+        else {
+            await act(async () => button(renderer)!.props.onPress());
+            expect(sync.sendMessage).toHaveBeenCalledTimes(2);
+        }
+    });
+    it('expires by the host interval independent of the handset clock', async () => {
+        vi.useFakeTimers();
+        try {
+            const renderer = await show();
+            expect(button(renderer)).toBeDefined();
+            act(() => vi.advanceTimersByTime(5000));
+            expect(button(renderer)).toBeUndefined();
+        } finally { vi.useRealTimers(); }
+    });
+    it('never promotes a copied message and checks again at click', async () => {
+        expect(button(await show({ ...message, meta: undefined }))).toBeUndefined();
+        expect(verify).not.toHaveBeenCalled();
+        const renderer = await show();
+        verify.mockResolvedValueOnce({ status: 'replaced' });
+        await act(async () => button(renderer)!.props.onPress());
+        expect(sync.sendMessage).not.toHaveBeenCalled();
+        expect(button(renderer)).toBeUndefined();
+    });
+    it('ignores a late verification after switching sessions', async () => {
+        const renderer = await show();
+        let release!: (value: unknown) => void;
+        verify.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+        act(() => { void button(renderer)!.props.onPress(); });
+        render(message, renderer, { ...props, sessionId: 'other' });
+        await act(async () => release({ status: 'ready', remainingMs: 1000 }));
+        expect(sync.sendMessage).not.toHaveBeenCalled();
+    });
 });
 
 describe('tool call renderer context', () => {

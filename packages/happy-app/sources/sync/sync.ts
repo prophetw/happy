@@ -132,6 +132,7 @@ type SendMessageOptions = {
     displayText?: string;
     source?: MessageSentSource;
     dotExecution?: boolean;
+    confirmationSeq?: number;
     /** Optional image attachments to send before the text message. */
     attachments?: AttachmentPreview[];
     /** Wait until the outbox reaches the server before resolving. */
@@ -1283,8 +1284,9 @@ class Sync {
             }
         }
 
-        // Generate local ID
-        const localId = randomUUID();
+        // Relay deduplicates by session and localId, including after remount or a lost acknowledgement.
+        const localId = isDot && options?.source === 'option' && options.confirmationSeq
+            ? 'dot-confirm-' + options.confirmationSeq : randomUUID();
 
         // Determine sentFrom based on platform
         let sentFrom: string;
