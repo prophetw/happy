@@ -12,7 +12,7 @@ import {
     type ModeOption,
 } from '@/components/modelModeOptions';
 import { collectDshModelCatalog, getDshModelCatalogDefaultName } from '@/sync/dshModelCatalog';
-import { useAllMachines, useSettingMutable } from '@/sync/storage';
+import { useAllMachines, useSessions, useSettingMutable } from '@/sync/storage';
 import {
     agentKeys,
     getCodeAgentDefaults,
@@ -26,7 +26,7 @@ import {
 import { getHarnessName, isRetiredHarness } from '@/utils/harnessCatalog';
 import { t } from '@/text';
 import { Modal } from '@/modal';
-import { selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from '@/sync/agentSettingsCatalog';
+import { preferredAgentMachineIds, selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from '@/sync/agentSettingsCatalog';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { isMachineOnline } from '@/utils/machineUtils';
 import { useRouter } from 'expo-router';
@@ -76,9 +76,17 @@ export default function AgentsSettingsScreen() {
     const [agentDefaultOverrides, setAgentDefaultOverrides] = useSettingMutable('agentDefaultOverrides');
     const [expanded, setExpanded] = React.useState<ExpandedField>(null);
     const machines = useAllMachines({ includeOffline: true });
+    const sessions = useSessions();
     const machineChoices = React.useMemo(() => (
         sortAgentSettingsMachineChoices(collectMachineChoices(machines))
     ), [machines]);
+    const preferredMachineIdsByAgent = React.useMemo(() => {
+        const preferred: Partial<Record<AgentKey, string[]>> = {};
+        for (const agent of configurableAgentKeys) {
+            preferred[agent] = preferredAgentMachineIds(sessions, agent);
+        }
+        return preferred;
+    }, [sessions]);
     // The catalog behind dsh's Model rows: whichever connected machine probed
     // one, preferring online (its daemon is the one that can spawn sessions).
     const dshModelCatalog = React.useMemo(() => (
@@ -256,7 +264,12 @@ export default function AgentsSettingsScreen() {
                 // (dshModelCatalog.ts), not from a hardcoded table; the field
                 // stays hidden until some machine publishes a catalog.
                 const dshCatalog = agent === 'dsh' ? dshModelCatalog : null;
-                const catalogMachine = selectAgentCatalogMetadata(machineChoices, agent);
+                const catalogMachine = selectAgentCatalogMetadata(
+                    machineChoices,
+                    agent,
+                    Date.now(),
+                    preferredMachineIdsByAgent[agent],
+                );
                 const permissionOptions = agent === 'codebuddy'
                     ? getMachinePermissionModes(agent, catalogMachine, t)
                     : getHardcodedPermissionModes(agent, t);

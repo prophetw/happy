@@ -347,6 +347,136 @@ final class AgentsPageTests: XCTestCase {
         XCTAssertEqual(AgentsPage.selectCatalogSource([staleOnline, freshOffline], agent: .codex, now: now)?.machineId, "m-stale")
         XCTAssertEqual(AgentsPage.selectCatalogSource([freshOnline, freshOnlineAlpha], agent: .codex, now: now)?.machineId, "m-alpha")
     }
+
+    private func sessionRecord(
+        _ id: String,
+        machineId: String,
+        flavor: String?,
+        updatedAt: Int64,
+        archived: Bool = false,
+        sideChat: Bool = false
+    ) -> SessionRecord {
+        var metadata: [String: JSONValue] = ["machineId": .string(machineId)]
+        if let flavor { metadata["flavor"] = .string(flavor) }
+        if archived { metadata["lifecycleState"] = .string("archived") }
+        if sideChat { metadata["isSideChat"] = .bool(true) }
+        return SessionRecord(
+            id: id, seq: 0, createdAt: updatedAt, updatedAt: updatedAt, active: false, activeAt: 0,
+            projectId: nil, metadataVersion: 1, metadataCipher: "c", metadata: .object(metadata),
+            agentStateVersion: 0, agentStateCipher: nil, agentState: nil, dataKeyCipher: nil, decryptable: true
+        )
+    }
+
+    func testPreferredMachineIdsFollowTheLatestSessionForEachAgent() {
+        let sessions = [
+            sessionRecord("old", machineId: "m-wsl", flavor: "codex", updatedAt: 100),
+            sessionRecord("new", machineId: "m-win", flavor: "codex", updatedAt: 200),
+            sessionRecord("archived", machineId: "m-archived", flavor: "codex", updatedAt: 900, archived: true),
+            sessionRecord("side", machineId: "m-side", flavor: "codex", updatedAt: 950, sideChat: true),
+            sessionRecord("agy", machineId: "m-wsl", flavor: "agy", updatedAt: 1_000),
+            sessionRecord("claude", machineId: "m-legacy", flavor: nil, updatedAt: 300),
+        ]
+        XCTAssertEqual(AgentsPage.preferredMachineIds(sessions, agent: .codex), ["m-win", "m-wsl"])
+        XCTAssertEqual(AgentsPage.preferredMachineIds(sessions, agent: .claude), ["m-legacy"])
+        XCTAssertEqual(AgentsPage.preferredMachineIds(sessions, agent: .agy), ["m-wsl"])
+        XCTAssertEqual(AgentsPage.preferredMachineIds(sessions, agent: .gemini), [])
+    }
+
+    func testSettingsCatalogFollowsTheUsedMachineOverAnotherFreshMachine() {
+        let now: Int64 = 1_000_000_000
+        let win = machine("m-win", active: true, activeAt: 2000, [
+            "displayName": .string("4090Win11"),
+            "codexModels": .object([
+                "currentCode": .string("gpt-6.1-sol"),
+                "detectedAt": .number(Double(now - 60_000)),
+                "options": .array([.object([
+                    "code": .string("gpt-6.1-sol"), "value": .string("GPT-6.1-Sol"),
+                    "thinkingLevels": .array([.string("low")]), "defaultThinkingLevel": .string("low"),
+                ])]),
+            ]),
+        ])
+        let wsl = machine("m-wsl", active: true, activeAt: 1000, [
+            "displayName": .string("4090Wsl2"),
+            "codexModels": .object([
+                "currentCode": .string("gpt-6.3-astra"),
+                "detectedAt": .number(Double(now - 9 * 60 * 60 * 1000)),
+                "options": .array([
+                    .object([
+                        "code": .string("gpt-6.3-astra"), "value": .string("GPT-6.3-Astra"),
+                        "thinkingLevels": .array([.string("low"), .string("max")]), "defaultThinkingLevel": .string("max"),
+                    ]),
+                    .object([
+                        "code": .string("gpt-6.2-sol"), "value": .string("GPT-6.2-Sol"),
+                        "thinkingLevels": .array([.string("low"), .string("xhigh")]), "defaultThinkingLevel": .string("low"),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        XCTAssertEqual(AgentsPage.selectCatalogSource([win, wsl], agent: .codex, now: now)?.machineId, "m-win")
+        let selected = AgentsPage.selectCatalogSource([win, wsl], agent: .codex, now: now, preferredMachineIds: ["m-wsl"])
+        XCTAssertEqual(selected?.machineId, "m-wsl")
+        XCTAssertEqual(selected?.metadata["codexModels"]?["options"]?.arrayValue?.compactMap { $0["code"]?.stringValue },
+                       ["gpt-6.3-astra", "gpt-6.2-sol"])
+        let unknownPreferred = AgentsPage.selectCatalogSource([win, wsl], agent: .codex, now: now, preferredMachineIds: ["m-missing"])
+        XCTAssertEqual(unknownPreferred?.machineId, "m-win")
+        let offlinePreferred = machine("m-offline", active: false, activeAt: 9, [
+            "codexModels": .object([
+                "currentCode": .string("offline"),
+                "detectedAt": .number(Double(now)),
+                "options": .array([]),
+            ]),
+        ])
+        XCTAssertEqual(AgentsPage.selectCatalogSource([offlinePreferred, win], agent: .codex, now: now, preferredMachineIds: ["m-offline"])?.machineId, "m-win")
+    }
+
+    func testDerivedSettingsContentUsesSessionPreferredCatalog() throws {
+        let now: Int64 = 1_000_000_000
+        let win = machine("m-win", active: true, activeAt: 2000, [
+            "displayName": .string("4090Win11"),
+            "codexModels": .object([
+                "currentCode": .string("gpt-6.1-sol"),
+                "detectedAt": .number(Double(now - 60_000)),
+                "options": .array([.object([
+                    "code": .string("gpt-6.1-sol"), "value": .string("GPT-6.1-Sol"),
+                    "thinkingLevels": .array([.string("low")]), "defaultThinkingLevel": .string("low"),
+                ])]),
+            ]),
+        ])
+        let wsl = machine("m-wsl", active: true, activeAt: 1000, [
+            "displayName": .string("4090Wsl2"),
+            "codexModels": .object([
+                "currentCode": .string("gpt-6.3-astra"),
+                "detectedAt": .number(Double(now - 9 * 60 * 60 * 1000)),
+                "options": .array([
+                    .object([
+                        "code": .string("gpt-6.3-astra"), "value": .string("GPT-6.3-Astra"),
+                        "thinkingLevels": .array([.string("low"), .string("max")]), "defaultThinkingLevel": .string("max"),
+                    ]),
+                    .object([
+                        "code": .string("gpt-6.2-sol"), "value": .string("GPT-6.2-Sol"),
+                        "thinkingLevels": .array([.string("low"), .string("xhigh")]), "defaultThinkingLevel": .string("low"),
+                    ]),
+                ]),
+            ]),
+        ])
+        let content = AgentsPage.Content(
+            overrides: ["codex": .object(["modelMode": .string("gpt-6.2-sol")])],
+            machines: [win, wsl],
+            open: nil,
+            online: "online",
+            offline: "offline",
+            now: now,
+            sessions: [sessionRecord("current", machineId: "m-wsl", flavor: "codex", updatedAt: 100)]
+        )
+        let codex = try XCTUnwrap(content.agents.first { $0.agent == .codex })
+        let model = try XCTUnwrap(codex.fields.first { $0.field == .modelMode })
+        XCTAssertEqual(model.options.map(\.key), ["gpt-6.3-astra", "gpt-6.2-sol"])
+        XCTAssertEqual(model.detail, "GPT-6.2-Sol")
+        XCTAssertNil(model.customModel)
+        let effort = try XCTUnwrap(codex.fields.first { $0.field == .effortLevel })
+        XCTAssertEqual(effort.options.map(\.key), ["low", "xhigh"])
+    }
 }
 
 /// Settings › Agents worked out off the main thread: the groups a change

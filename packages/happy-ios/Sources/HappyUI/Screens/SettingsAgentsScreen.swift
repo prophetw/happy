@@ -61,6 +61,7 @@ public final class SettingsAgentsViewController: UIViewController {
             input.chosen = nil
         }
         pipeline.follow(session.machinesFeed.snapshots()) { $0.machines = $1 }
+        pipeline.follow(session.homeFeed.snapshots()) { $0.sessions = $1.sessions }
         self.pipeline = pipeline
         observation = pipeline.observation
     }

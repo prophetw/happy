@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { selectAgentCatalogMetadata, selectAgentCatalogSource, sortAgentSettingsMachineChoices } from './agentSettingsCatalog';
+import { preferredAgentMachineIds, selectAgentCatalogMetadata, selectAgentCatalogSource, sortAgentSettingsMachineChoices } from './agentSettingsCatalog';
 import type { MachineChoice } from './machineChoices';
-import type { Machine, MachineMetadata } from './storageTypes';
+import type { Machine, MachineMetadata, Session } from './storageTypes';
 
 function makeMachine(id: string, metadata: Partial<MachineMetadata>, active = true, activeAt = 1000): Machine {
     return {
@@ -42,6 +42,26 @@ function makeChoice(
         online,
         activeAt,
     };
+}
+
+
+function makeSession(
+    id: string,
+    machineId: string,
+    flavor: string | undefined,
+    updatedAt: number,
+    extra: Partial<NonNullable<Session['metadata']>> = {},
+): Session {
+    return {
+        id,
+        createdAt: updatedAt,
+        updatedAt,
+        metadata: { machineId, ...(flavor ? { flavor } : {}), ...extra },
+    } as unknown as Session;
+}
+
+function codexOption(code: string, value = code) {
+    return { code, value, description: null, thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max'], defaultThinkingLevel: 'medium' };
 }
 
 describe('agentSettingsCatalog', () => {
@@ -124,5 +144,93 @@ describe('agentSettingsCatalog', () => {
         const noFreshOnline = sortAgentSettingsMachineChoices([staleOnline, freshOffline]);
         expect(selectAgentCatalogSource(noFreshOnline, 'codex', now)?.machineId).toBe('m-stale');
         expect(selectAgentCatalogSource(noFreshOnline, 'codex', now)?.fresh).toBe(false);
+    });
+
+    it('orders machines by the latest non-archived session for that agent', () => {
+        const sessions = [
+            makeSession('old-wsl', 'm-wsl', 'codex', 100),
+            makeSession('new-win', 'm-win', 'codex', 200),
+            makeSession('archived', 'm-archived', 'codex', 900, { lifecycleState: 'archived' as any }),
+            makeSession('side', 'm-side', 'codex', 950, { isSideChat: true }),
+            makeSession('claude-on-win', 'm-win', 'claude', 1000),
+            makeSession('legacy-claude', 'm-legacy', undefined, 300),
+            makeSession('agy-on-wsl', 'm-wsl', 'agy', 1100),
+        ];
+
+        expect(preferredAgentMachineIds(sessions, 'codex')).toEqual(['m-win', 'm-wsl']);
+        expect(preferredAgentMachineIds(sessions, 'claude')).toEqual(['m-win', 'm-legacy']);
+        expect(preferredAgentMachineIds(sessions, 'agy')).toEqual(['m-wsl']);
+        expect(preferredAgentMachineIds(sessions, 'gemini')).toEqual([]);
+    });
+
+    it('follows the used machine over another online machine with a fresher older catalog', () => {
+        const now = 1_000_000_000;
+        const win = makeChoice('m-win', '4090Win11', {
+            codexModels: {
+                currentCode: 'gpt-6.1-sol',
+                detectedAt: now - 60_000,
+                options: [
+                    codexOption('gpt-6.1-sol', 'GPT-6.1-Sol'),
+                    codexOption('gpt-6-astra', 'GPT-6-Astra'),
+                    codexOption('gpt-6-sol', 'GPT-6-Sol'),
+                    codexOption('gpt-6-luna', 'GPT-6-Luna'),
+                    codexOption('gpt-5.6-luna', 'GPT-5.6-Luna'),
+                ],
+            },
+        }, true, 2000);
+        const wsl = makeChoice('m-wsl', '4090Wsl2', {
+            codexModels: {
+                currentCode: 'gpt-6.3-astra',
+                detectedAt: now - 9 * 60 * 60 * 1000,
+                options: [
+                    codexOption('gpt-6.3-astra', 'GPT-6.3-Astra'),
+                    codexOption('gpt-6.2-sol', 'GPT-6.2-Sol'),
+                    codexOption('gpt-6.1-terra', 'GPT-6.1 Terra'),
+                    codexOption('gpt-6.1-sol', 'GPT-6.1-Sol'),
+                ],
+            },
+        }, true, 1000);
+        const choices = sortAgentSettingsMachineChoices([win, wsl]);
+        const preferred = preferredAgentMachineIds([
+            makeSession('win-old', 'm-win', 'codex', 100),
+            makeSession('wsl-current', 'm-wsl', 'codex', 200),
+        ], 'codex');
+
+        expect(choices[0].id).toBe('m-win');
+        const selected = selectAgentCatalogMetadata(choices, 'codex', now, preferred);
+        expect(selected?.codexModels?.currentCode).toBe('gpt-6.3-astra');
+        expect(selected?.codexModels?.options.map(option => option.code)).toEqual([
+            'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+        ]);
+    });
+
+    it('ignores a preferred machine without this agent catalog and never lets an offline preference beat online', () => {
+        const now = 1_000_000_000;
+        const freshOnline = makeChoice('m-fresh', 'Zeta', {
+            codexModels: {
+                currentCode: 'fresh-model',
+                detectedAt: now - 60_000,
+                options: [codexOption('fresh-model')],
+            },
+        }, true);
+        const staleOnline = makeChoice('m-stale', 'Alpha', {
+            codexModels: {
+                currentCode: 'stale-model',
+                detectedAt: now - 2 * 60 * 60 * 1000,
+                options: [codexOption('stale-model')],
+            },
+        }, true);
+        const offlinePreferred = makeChoice('m-offline', '000', {
+            codexModels: {
+                currentCode: 'offline-model',
+                detectedAt: now,
+                options: [codexOption('offline-model')],
+            },
+        }, false);
+
+        const choices = sortAgentSettingsMachineChoices([freshOnline, staleOnline, offlinePreferred]);
+        expect(selectAgentCatalogSource(choices, 'codex', now, ['m-without-catalog'])?.machineId).toBe('m-fresh');
+        expect(selectAgentCatalogSource(choices, 'codex', now, ['m-offline'])?.machineId).toBe('m-fresh');
+        expect(selectAgentCatalogSource(choices, 'codex', now, ['m-stale'])?.machineId).toBe('m-stale');
     });
 });

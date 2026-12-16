@@ -1,6 +1,6 @@
 import type { AgentKey } from './agentDefaults';
 import type { MachineChoice } from './machineChoices';
-import type { MachineMetadata } from './storageTypes';
+import type { MachineMetadata, Session } from './storageTypes';
 
 /** Daemons refresh model catalogs every ~5 minutes; keep a recent one usable for up to 30. */
 export const AGENT_CATALOG_FRESHNESS_MS = 30 * 60 * 1000;
@@ -56,35 +56,79 @@ export type AgentCatalogSource = {
 };
 
 /**
+ * The machines this account actually uses for an agent, most recently used
+ * first.
+ *
+ * Settings has no target machine of its own. Without this, two online
+ * machines with different Codex versions are decided by machine name or by
+ * whichever daemon probed last, so a rarely used Windows install can hide the
+ * newer catalog on the machine where the person actually works. Follow the
+ * latest non-archived session for the agent instead; callers fall back to the
+ * online/fresh order when the account has no such history.
+ */
+export function preferredAgentMachineIds(
+    sessions: readonly (Session | string)[] | null | undefined,
+    agent: AgentKey,
+): string[] {
+    const latestByMachine = new Map<string, number>();
+    for (const session of sessions ?? []) {
+        if (typeof session === 'string') continue;
+        const metadata = session.metadata;
+        if (!metadata?.machineId) continue;
+        if (metadata.isSideChat || metadata.lifecycleState === 'archived') continue;
+        const flavor = metadata.flavor;
+        const matches = agent === 'claude' ? !flavor || flavor === 'claude' : flavor === agent;
+        if (!matches) continue;
+        const at = Math.max(session.updatedAt || 0, session.createdAt || 0);
+        if (at > (latestByMachine.get(metadata.machineId) ?? -Infinity)) {
+            latestByMachine.set(metadata.machineId, at);
+        }
+    }
+    return [...latestByMachine.entries()]
+        .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+        .map(([machineId]) => machineId);
+}
+
+/**
  * Pick the preferred machine's catalog for the agent-defaults screen.
  *
- * The screen has no single target machine. Choose an online machine with a
- * catalog first (offline metadata never overrides an online one), prefer a
- * freshly detected catalog, and keep the deterministic online order stable
- * between refreshes so heartbeats do not flip the source.
+ * The screen has no single target machine. Among the machines that can serve
+ * the agent (online when any is online, so offline metadata never overrides
+ * an online one), follow the machine the person most recently used for that
+ * agent when it has a catalog. Otherwise prefer a freshly detected online
+ * catalog and keep the deterministic machine order stable between refreshes
+ * so heartbeats do not flip the source.
  */
 export function selectAgentCatalogSource(
     choices: readonly MachineChoice[],
     agent: AgentKey,
     now: number = Date.now(),
+    preferredMachineIds: readonly string[] = [],
 ): AgentCatalogSource | undefined {
-    const candidates: AgentCatalogSource[] = [];
+    const candidates: Array<{ choice: MachineChoice; source: AgentCatalogSource }> = [];
     for (const choice of sortAgentSettingsMachineChoices(choices)) {
         const machine = choice.happyMachine;
         if (!machine?.metadata || !hasAgentCatalog(machine.metadata, agent)) continue;
         const detectedAt = catalogDetectedAt(machine.metadata, agent);
         candidates.push({
-            metadata: machine.metadata,
-            machineId: machine.id,
-            machineName: choice.name,
-            online: choice.online,
-            detectedAt,
-            fresh: detectedAt != null && now - detectedAt <= AGENT_CATALOG_FRESHNESS_MS,
+            choice,
+            source: {
+                metadata: machine.metadata,
+                machineId: machine.id,
+                machineName: choice.name,
+                online: choice.online,
+                detectedAt,
+                fresh: detectedAt != null && now - detectedAt <= AGENT_CATALOG_FRESHNESS_MS,
+            },
         });
     }
-    const online = candidates.filter(candidate => candidate.online);
+    const online = candidates.filter(candidate => candidate.source.online);
     const pool = online.length > 0 ? online : candidates;
-    return pool.find(candidate => candidate.fresh) ?? pool[0];
+    for (const machineId of preferredMachineIds) {
+        const preferred = pool.find(candidate => candidate.choice.machineIds.includes(machineId));
+        if (preferred) return preferred.source;
+    }
+    return (pool.find(candidate => candidate.source.fresh) ?? pool[0])?.source;
 }
 
 /**
@@ -94,6 +138,7 @@ export function selectAgentCatalogMetadata(
     choices: readonly MachineChoice[],
     agent: AgentKey,
     now: number = Date.now(),
+    preferredMachineIds: readonly string[] = [],
 ): MachineMetadata | undefined {
-    return selectAgentCatalogSource(choices, agent, now)?.metadata;
+    return selectAgentCatalogSource(choices, agent, now, preferredMachineIds)?.metadata;
 }

@@ -98,31 +98,67 @@ public enum AgentsPage {
         return Int64(number)
     }
 
+    /// The machines this account actually uses for an agent, most recently
+    /// used first. Mirrors happy-app's `preferredAgentMachineIds`: Settings
+    /// has no target machine, so follow the latest non-archived session for
+    /// the agent rather than letting a rarely used machine's older catalog
+    /// win because its name sorts first or its daemon probed last.
+    static func preferredMachineIds(
+        _ sessions: [SessionRecord]?,
+        agent: AgentDefaults.Agent
+    ) -> [String] {
+        guard let sessions else { return [] }
+        var latest: [String: Int64] = [:]
+        for session in sessions {
+            guard let metadata = session.metadata,
+                  let machineId = metadata["machineId"]?.stringValue, !machineId.isEmpty else { continue }
+            if metadata["isSideChat"]?.boolValue == true
+                || metadata["lifecycleState"]?.stringValue == "archived" { continue }
+            let rawFlavor = metadata["flavor"]?.stringValue
+            let flavor = rawFlavor?.isEmpty == true ? nil : rawFlavor
+            let matches = agent == .claude ? flavor == nil || flavor == "claude" : flavor == agent.rawValue
+            guard matches else { continue }
+            let at = max(session.updatedAt, session.createdAt)
+            if at > (latest[machineId] ?? Int64.min) { latest[machineId] = at }
+        }
+        return latest.sorted { left, right in
+            if left.value != right.value { return left.value > right.value }
+            return left.key < right.key
+        }.map(\.key)
+    }
+
     /// Preferred source when Settings has no target machine: online catalogs
-    /// first (an offline stale catalog never overrides an online one), fresh
-    /// before stale, then the deterministic online order.
+    /// first (an offline stale catalog never overrides an online one), follow
+    /// the machine most recently used for this agent when it has a catalog,
+    /// otherwise fresh before stale, then the deterministic online order.
     static func selectCatalogSource(
         _ machines: [MachineRecord],
         agent: AgentDefaults.Agent,
-        now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        preferredMachineIds: [String] = []
     ) -> CatalogSource? {
-        var candidates: [CatalogSource] = []
+        var candidates: [(choice: MachineChoice, source: CatalogSource)] = []
         for choice in sortedChoices(machines) {
             guard let machine = choice.happyMachine, let metadata = machine.metadata,
                   hasAgentCatalog(metadata, agent) else { continue }
             let detectedAt = catalogDetectedAt(metadata, agent)
-            candidates.append(CatalogSource(
+            candidates.append((choice, CatalogSource(
                 machineId: machine.id,
                 machineName: choice.name,
                 metadata: metadata,
                 online: choice.online,
                 detectedAt: detectedAt,
                 fresh: detectedAt.map { now - $0 <= catalogFreshnessMs } ?? false
-            ))
+            )))
         }
-        let online = candidates.filter(\.online)
+        let online = candidates.filter { $0.source.online }
         let pool = online.isEmpty ? candidates : online
-        return pool.first(where: \.fresh) ?? pool.first
+        for machineId in preferredMachineIds {
+            if let preferred = pool.first(where: { $0.choice.machineIds.contains(machineId) }) {
+                return preferred.source
+            }
+        }
+        return (pool.first(where: { $0.source.fresh }) ?? pool.first)?.source
     }
 
     /// One field row of an agent's group and the choices it opens.
@@ -218,6 +254,8 @@ extension AgentsPage {
     public struct Input: Sendable {
         public var settings: SettingsSnapshot?
         public var machines: MachinesSnapshot?
+        /// Recent sessions decide which machine's catalog Settings follows.
+        public var sessions: [SessionRecord]?
         /// Overrides chosen here, shown until the settings feed speaks again
         /// (agents.tsx writes them to its local settings at once).
         public var chosen: [String: JSONValue]?
@@ -264,14 +302,21 @@ extension AgentsPage {
             open: OpenField?,
             online: String,
             offline: String,
-            now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+            now: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+            sessions: [SessionRecord]? = nil
         ) {
             let sorted = AgentsPage.sortedChoices(machines)
             let cliVersion = AgentsPage.defaultsCLIVersion(sorted: sorted)
             self.machines = AgentsPage.machineRows(sorted: sorted, online: online, offline: offline)
             self.hasOverrides = !overrides.isEmpty
             self.agents = AgentDefaults.Agent.configurable.map { agent in
-                let catalog = AgentsPage.selectCatalogSource(machines, agent: agent, now: now)
+                let preferred = AgentsPage.preferredMachineIds(sessions, agent: agent)
+                let catalog = AgentsPage.selectCatalogSource(
+                    machines,
+                    agent: agent,
+                    now: now,
+                    preferredMachineIds: preferred
+                )
                 AgentGroup(
                     agent: agent,
                     fields: AgentsPage.fields(agent, overrides: overrides, cliVersion: cliVersion, machineMetadata: catalog?.metadata),
@@ -348,7 +393,8 @@ extension AgentsPage {
             machines: machines.machines,
             open: input.open,
             online: words("status.online"),
-            offline: words("status.offline")
+            offline: words("status.offline"),
+            sessions: input.sessions
         )
         guard content != applied else { return nil }
         return (update(from: applied, to: content), content)
