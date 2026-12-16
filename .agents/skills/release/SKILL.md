@@ -12,6 +12,8 @@ description: >
 
 本 Fork 所有 Agent 先读仓库 AGENTS.md、DEPLOY.md 与 docs/release.md。目标以用户指定为准。个人主线为 fork/main，origin 是上游。只从仓库根执行 scripts/happy-release。先 plan 和必要的 remote，再 build、check、rehearse。发布前报告版本、改动、原生兼容和验收证据，有当次授权才执行 publish。保留 seal、请求 ID 与读回结果。回退使用原请求的 rollback。任何检查失败立即停止发布。
 
+客户端发布遵循 docs/release.md 的受管流程。复用干净检出，build 使用唯一 --request，保存原 seal。发布、live 和独立验收后执行同一请求的 accept，自动尝试按目标回收。保留当前和至少两个可恢复前版。只读盘点使用 scripts/happy-release disk 和按目标 gc。未授权不得执行 --apply、启用定时任务或删除历史目录。分别记录发布、验收、回收、空间变化和跳过原因。
+
 不要使用旧包脚本、临时目录的发布脚本、自动提交、直接 EAS 命令或上游凭据。系统 CLI/Worker、Relay、Control、宿主必须按 DEPLOY.md 的专用方式处理。个人任务不向上游发 npm、GitHub Release 或 TeamCity。
 
 ## 上游 CLI 打包参考（个人 Fork 禁止执行下列发布命令）

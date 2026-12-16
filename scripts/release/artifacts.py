@@ -184,7 +184,7 @@ def verify_windows_downloads(directory):
                 and sha(file) == pin['sha256'], 'Windows download mismatch ' + name)
 
 
-def web(root, commit):
+def web(root, commit, live=False):
     html = (root / 'index.html').read_bytes()
     chunks = entry(html, lambda n: (root / n).read_bytes(), commit, '/happy/')
     require(gzip.decompress((root / 'index.html.gz').read_bytes()) == html, 'Web gzip index')
@@ -198,7 +198,7 @@ def web(root, commit):
     require(all(pin['url'].encode() in bundle for pin in downloads.values()), 'Web Windows links')
     directory = root / 'assets/windows'
     if directory.exists():
-        require({p.name for p in directory.iterdir()} == set(downloads), 'Unexpected Windows assets')
+        require(live or {p.name for p in directory.iterdir()} == set(downloads), 'Unexpected Windows assets')
         verify_windows_downloads(directory)
     file = root / link['url'].split('/happy/')[1]
     require(sha(file) == link['sha256'] and file.stat().st_size == link['bytes'], 'Web APK digest/size')

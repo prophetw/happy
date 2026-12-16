@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const [peer, artifact, directory] = process.argv.slice(2);
-const { publishWeb } = await import(pathToFileURL(join(peer, 'scripts/dot-release-web.mjs')));
+const { runRelease } = await import(pathToFileURL(join(peer, 'scripts/dot-release.mjs')));
+const { prepareWebStage, webStage } = await import(pathToFileURL(join(peer, 'scripts/dot-release-storage.mjs')));
 const hash = data => createHash('sha256').update(data).digest('hex');
 const live = join(directory, 'fixture');
 const config = JSON.parse(readFileSync(join(artifact, 'release.json')));
@@ -40,17 +41,26 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
     const settings = { live, url: 'http://127.0.0.1:' + server.address().port + '/happy/',
         lockFile: join(directory, 'web.lock'), checkMount: path => assert.equal(path, live) };
-    const run = () => publishWeb({ receipt, directory, step: (_, fn) => fn(),
-        update: patch => Object.assign(receipt, patch) }, settings);
-    const result = await run();
+    const sandbox = { state: join(directory, 'testloop'), web: settings };
+    const id = receipt.requestId;
+    const stage = prepareWebStage(sandbox, id);
+    for (const file of ['artifact', 'source-sha', 'manifest.json', 'release.json']) {
+        cpSync(join(artifact, file), join(stage, file), { recursive: true });
+    }
+    const result = await runRelease('deploy', id, {
+        ...receipt, component: 'web', artifact: stage, acceptanceScope: 'temporary test'
+    }, sandbox);
     assert.equal(result.status, 'deployed_pending_acceptance', result.error);
     for (const file of JSON.parse(readFileSync(join(artifact, 'manifest.json')))) {
         assert.equal(hash(readFileSync(join(live, file.path))), file.sha256);
     }
-    receipt.direction = 'rollback';
-    assert.equal((await run()).status, 'rolled_back');
+    const plan = await webStage(sandbox, id);
+    const accepted = await webStage(sandbox, id, plan.fingerprint);
+    assert.equal(accepted.state, 'released');
+    assert.equal(accepted.removed, plan.files);
+    assert.equal((await runRelease('rollback', id, undefined, sandbox)).status, 'rolled_back');
     assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), html);
-    console.log('TestLoop temporary Web publish and rollback verified (synthetic baseline, no browser)');
+    console.log('TestLoop temporary Web publish, acceptance, cleanup and rollback verified (synthetic baseline, no browser)');
 } finally {
     server.close();
 }

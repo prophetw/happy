@@ -186,6 +186,7 @@ def build(args, commit):
             run('node', 'patches/verify.cjs', 'all')
             require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Build changed source')
     inspect(target, root, meta)
+    meta['artifactIdentity'] = [root.stat().st_dev, root.stat().st_ino]
     write(out / 'manifest.json', inventory(root, target == '8989'))
     (out / 'source-sha').write_text(commit + '\n')
     meta['manifestSHA256'] = sha(out / 'manifest.json')
@@ -193,7 +194,7 @@ def build(args, commit):
     print('seal', sha(out / 'release.json'), flush=True)
 
 
-def verify(target, out, seal, commit):
+def verify(target, out, seal, commit, installed=None):
     require(not out.is_symlink() and all((out / n).is_file() and not (out / n).is_symlink()
             for n in ('release.json', 'source-sha', 'manifest.json')), 'Invalid release paths')
     require(sha(out / 'release.json') == seal, 'Expected independent --seal from build')
@@ -201,18 +202,24 @@ def verify(target, out, seal, commit):
     require(meta['target'] == target and meta['sourceSHA'] == commit == (out / 'source-sha').read_text().strip()
             and meta['lock'] == sha(ROOT / 'pnpm-lock.yaml') and meta['manifestSHA256'] == sha(out / 'manifest.json'),
             'Release pins changed')
-    root = out / 'artifact'
-    require(inventory(root, target == '8989') == read(out / 'manifest.json'), 'Artifact tree changed')
-    inspect(target, root, meta)
+    root = installed or out / 'artifact'
+    if installed and target == 'web':
+        import retention
+        retention.web_files(root, read(out / 'manifest.json'))
+        a.web(root, commit, live=True)
+    else:
+        require(inventory(root, target == '8989') == read(out / 'manifest.json'), 'Artifact tree changed')
+        inspect(target, root, meta)
     print('verified', target, commit, meta['manifestSHA256'], flush=True)
     return meta
 
 
 def main():
     p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
-    p.add_argument('target', choices=TARGETS)
+    p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets'))
     p.add_argument('action', nargs='?', default='plan',
-                   choices=['plan', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live'])
+                   choices=['plan', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'finish'])
+    p.add_argument('--apply', metavar='PLAN_SHA256')
     for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
     p.add_argument('--code', type=int)
@@ -221,6 +228,57 @@ def main():
     args = p.parse_args()
     os.chdir(ROOT)
     os.umask(0o077)
+    import retention
+    import storage as st
+    target = args.target
+    if target == 'disk':
+        require(args.action == 'plan' and not args.apply, 'disk is read only')
+        st.disk()
+        return
+    if args.action == 'finish':
+        require(target == args.confirm == 'e2e' and args.out, 'e2e finish --confirm e2e --out PATH')
+        st.finish(args.out)
+        return
+    if args.request:
+        managed = retention.directory(target, args.request)
+        if not args.out:
+            args.out = managed
+    if args.action == 'gc':
+        if target == 'containers':
+            st.containers(args.apply)
+        elif target == 'e2e':
+            st.collect(st.tests, args.apply)
+        elif target == 'web-assets':
+            with retention.locks('web'):
+                st.collect(retention.assets, args.apply)
+        else:
+            require(target in TARGETS and args.request, 'Specify current --request')
+            lock = st.STATE / target / 'release.lock'
+            if lock.exists():
+                with st.locked([lock]):
+                    retention.collect(args)
+            else:
+                st.emit(estimatedBytes=0, retained='没有受管发布锁，保留历史版本')
+        return
+    require(target in TARGETS and not args.apply, 'Use gc for maintenance')
+    if args.action in ('publish', 'rollback', 'accept') or (args.request and args.action == 'build'):
+        require(args.request, 'Supply --request')
+        base = st.STATE / target
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st.private(base)
+        with st.locked([base / 'release.lock'], create=True):
+            if args.action == 'build' and args.out == managed:
+                managed.parent.mkdir(mode=0o700, exist_ok=True)
+                st.private(managed.parent)
+            with st.report(args):
+                run(args)
+    else:
+        run(args)
+
+
+def run(args):
+    import retention
+    import storage as st
     if args.action in ('plan', 'build'):
         commit = source(args, publish=args.action == 'build' and args.target in ('ios', 'testflight'))
         if args.action == 'build':
@@ -234,7 +292,7 @@ def main():
         mobile.remote(args.target, commit, environment(args.target, commit))
         return
     require(args.out and args.seal, 'Supply --out and --seal')
-    if args.action in ('publish', 'rollback'):
+    if args.action in ('publish', 'rollback', 'accept'):
         require(args.confirm == args.target and args.request and re.fullmatch('[a-zA-Z0-9_-]{6,80}', args.request),
                 'Need --confirm TARGET and unique --request ID')
         require(not git('status', '--porcelain=v1', '-uall'), 'Need clean release checkout')
@@ -245,11 +303,40 @@ def main():
             if args.target == 'android':
                 args.code = read(args.out / 'release.json')['code']
             require(source(args, publish=True) == commit, 'Source moved')
-    meta = verify(args.target, args.out, args.seal, commit)
+    managed = args.request and args.out == retention.directory(args.target, args.request)
+    installed = None
+    if managed and args.action in ('live', 'rollback', 'accept', 'check') and not (args.out / 'artifact').exists():
+        require(read(args.out / 'accepted.json')['proof']['seal'] == args.seal, 'Missing acceptance')
+        installed = retention.deployed(args.target, args.request, commit)
+        args.installed = installed
+    meta = verify(args.target, args.out, args.seal, commit, installed)
     if args.action == 'check':
         return
     import publish
-    publish.dispatch(args, meta, environment(args.target, commit))
+    env = environment(args.target, commit)
+    if args.action == 'accept':
+        require(managed and args.evidence, 'Managed request and acceptance evidence required')
+        from copy import copy
+        live = copy(args)
+        live.action = 'live'
+        live.accepting = True
+        publish.dispatch(live, meta, env)
+        args.remote = getattr(live, 'remote', None)
+        retention.confirm(args)
+        st.emit(accepted=args.request)
+        try:
+            args.removed = getattr(args, 'removed', 0) + retention.collect(args, automatic=True)
+            args.reason = '保留恢复点、交付和证据'
+        except Exception as e:
+            args.reason = '已验收，回收未完成 ' + str(e)
+            st.emit(cleanupSkipped=args.reason)
+        return
+    publish.dispatch(args, meta, env)
+    if args.action == 'publish':
+        st.emit(published=args.request)
+        retention.published(args, meta)
+    elif args.action == 'rollback':
+        args.reason = '已回退，保留原始回执和材料'
 
 
 if __name__ == '__main__':

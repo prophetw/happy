@@ -2,6 +2,8 @@
 
 **所有 Agent 共用 [统一发布指南](docs/release.md) 和 `scripts/happy-release`。** 先读 DEPLOY.md 和 release 技能。默认 plan。Web、8989、Windows、Android、iOS 使用同一入口，回退也用原请求。不要把历史命令、临时脚本、已有 node_modules、手工 Expo 导出或跳过生命周期的安装当成发布流程。Worker、Relay 和宿主仍用指南指定的专用入口。保留构建时记录的 seal、来源、目标、验证和回执，切勿输出凭据。
 
+客户端发布遵循 docs/release.md 的受管流程。复用干净检出，build 使用唯一 --request，保存原 seal。发布、live 和独立验收后执行同一请求的 accept，自动尝试按目标回收。保留当前和至少两个可恢复前版。只读盘点使用 scripts/happy-release disk 和按目标 gc。未授权不得执行 --apply、启用定时任务或删除历史目录。分别记录发布、验收、回收、空间变化和跳过原因。
+
 本仓库按个人项目独立维护，用于自己的手机、CLI / daemon 和自建 Relay。
 上游 `slopus/happy` 是按需吸收更新的来源，不是个人发布必须追平的基线。
 默认不公开上架 App Store / Google Play，也不发布上游 npm 包。

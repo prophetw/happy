@@ -105,6 +105,16 @@ def idle():
     require(not output('ss', '-ntH', 'state', 'established', '( sport = :8989 )'), '8989 in use')
 
 
+def locks():
+    return [STATE / 'happy-web-static-publish.lock',
+             one(STATE.glob('workspace-gray-*/happy-workspace-owner-8989-release.lock')), RUN / 'testloop-release-switch.lock']
+
+
+def overlay(dest):
+    return (f'[Service]\nWorkingDirectory={dest}/packages/happy-app\nExecStart=\n'
+                    f'ExecStart=/usr/bin/python3 -I {dest}/launch-8989.py\nStandardOutput=journal\nStandardError=inherit\n')
+
+
 def switch(args, meta, receipt, write, inventory):
     commit = meta['sourceSHA']
     undo = args.action == 'rollback'
@@ -116,14 +126,14 @@ def switch(args, meta, receipt, write, inventory):
         require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
         probe(dest, commit)
     require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
-    locks = [STATE / 'happy-web-static-publish.lock',
-             one(STATE.glob('workspace-gray-*/happy-workspace-owner-8989-release.lock')), RUN / 'testloop-release-switch.lock']
     with ExitStack() as stack:
-        for path in locks:
+        for path in locks():
             fcntl.flock(stack.enter_context(path.open('r+')), fcntl.LOCK_EX | fcntl.LOCK_NB)
         if undo:
             r = read(receipt)
-            require(r['seal'] == args.seal and r['after'] == state()['InvocationID'], 'Later 8989 release')
+            import retention
+            require(r['seal'] == args.seal and retention.matches(receipt, r, state()['InvocationID'], commit),
+                    'Later 8989 release')
             old, drop = r['old'], Path(r['drop'])
         else:
             old = Path(state()['WorkingDirectory']).parents[1].name
@@ -136,8 +146,7 @@ def switch(args, meta, receipt, write, inventory):
         subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=BASE / old, check=True)
         prev, next_commit = (commit, old) if undo else (old, commit)
         before = live(prev)
-        contents = (f'[Service]\nWorkingDirectory={dest}/packages/happy-app\nExecStart=\n'
-                    f'ExecStart=/usr/bin/python3 -I {dest}/launch-8989.py\nStandardOutput=journal\nStandardError=inherit\n')
+        contents = overlay(dest)
         pin = ctl('cat', UNIT)
         idle()
         time.sleep(3)
@@ -166,6 +175,9 @@ def switch(args, meta, receipt, write, inventory):
             require(current['InvocationID'] != before['InvocationID'], 'Restart did not switch')
             if not undo:
                 write(receipt, dict(r, after=current['InvocationID']))
+            else:
+                write(receipt.with_suffix('.rollback.json'), dict(seal=args.seal, restored=old,
+                      after=current['InvocationID'], receipt=sha(receipt)))
         except BaseException:
             if undo:
                 with drop.open('x') as f:

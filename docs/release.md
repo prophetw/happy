@@ -12,10 +12,16 @@ umask 077
 export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
 export npm_config_registry=https://registry.npmmirror.com
 export TESTLOOP_ROOT="$HOME/code/testLoop"
-WORK=$(mktemp -d "$HOME/happy-release.XXXXXXXX")
-git clone --origin fork --branch main --single-branch git@github.com:prophetw/happy.git "$WORK/src"
-cd "$WORK/src"
+WORK="$HOME/.local/share/happy-release-source"
+if [[ ! -e "$WORK" ]]; then
+  git clone --origin fork --branch main --single-branch git@github.com:prophetw/happy.git "$WORK"
+fi
+cd "$WORK"
+test "$(git remote get-url fork)" = git@github.com:prophetw/happy.git
+test "$(git branch --show-current)" = main
+test -z "$(git status --porcelain=v1 -uall)"
 git fetch fork main
+git merge --ff-only fork/main
 test "$(git rev-parse HEAD)" = "$(git rev-parse fork/main)"
 git status --porcelain=v1 -uall
 R="$PWD/scripts/happy-release"
@@ -39,7 +45,8 @@ R="$PWD/scripts/happy-release"
 
 ```bash
 REQ="happy-$T-$(date -u +%Y%m%d%H%M%S)"
-O="$WORK/$REQ"
+O="$HOME/.local/state/happy-release/$T/builds/$REQ"
+mkdir -p "$(dirname "$O")"
 "$R" "$T" plan "${EXTRA[@]}"
 case "$T" in
   ios|testflight|*-ota) "$R" "$T" remote ;;
@@ -49,7 +56,7 @@ esac
 plan 不安装、不切换、不调用 EAS。remote 在临时检出执行安装、补丁、类型检查和 EAS 只读查询，会使用缓存和网络。仅构建离线 OTA 候选可以单独运行 plan 和 build。原生 iOS build 需事先授权，详见后文。检查当次基线到 HEAD 的变更，缺失已发布提交、依赖不兼容或身份不明时停止。
 
 ```bash
-"$R" "$T" build --out "$O" "${EXTRA[@]}" | tee "$O.log"
+"$R" "$T" build --request "$REQ" "${EXTRA[@]}" | tee "$O.log"
 S=$(awk '/^seal /{print $2}' "$O.log")
 [[ "$S" =~ ^[a-f0-9]{64}$ ]]
 ARGS=(--out "$O" --seal "$S")
@@ -58,7 +65,7 @@ ARGS=(--out "$O" --seal "$S")
 cat "$O/release.json"
 ```
 
-输出必须是仓外不存在的新目录。构建从当前 main 另建隔离副本，用冻结锁和 copy 模式禁用自动安装脚本，显式运行根补丁、版本和文件摘要校验、wire、Skia、changelog、App 类型检查。原生另备 Skia/libsodium，Windows 单独准备 worker。补丁升级时先审源码和实际解析路径，再更新 `patches/expected.json` 和相应行为测试。不要自动刷新摘要或全放开生命周期。
+每次只复用一个干净的发布检出，操作期间独占它。如需并行，用独立干净检出。受管输出按目标与请求号分开，目录必须不存在。旧的自定义 --out 仍能检查、交付和回退，不参与自动删除。构建从当前 main 另建隔离副本，用冻结锁和 copy 模式禁用自动安装脚本，显式运行根补丁、版本和文件摘要校验、wire、Skia、changelog、App 类型检查。原生另备 Skia/libsodium，Windows 单独准备 worker。补丁升级时先审源码和实际解析路径，再更新 `patches/expected.json` 和相应行为测试。不要自动刷新摘要或全放开生命周期。
 
 `$O/artifact` 是唯一候选，`source-sha`、`manifest.json`、`release.json` 依次绑定源码、内容和元数据。把构建输出的 seal 独立记入任务回执。下次会话从原回执取 S，恢复相同 R、T、REQ、O、ARGS 和原提交。不得重算 seal 放行变化。保留候选、基线和证据直到解除回退职责。check 重算并复核真实内容。rehearse 用临时目录做切换和恢复，Web 调 TestLoop 真实发布函数和随机回环端口，其余仅演练文件交接，不调用系统切换、商店或 EAS。8989 的真实随机端口 Metro 验证在 build，演练需再留一份完整目录空间。
 
@@ -115,7 +122,7 @@ E="$O.browser.json"
 "$R" web publish "${PROMOTE[@]}" --evidence "$E"
 ```
 
-脚本核对基线可达、三个入口、TestLoop preflight、清单和实际加载的 JS，再由 TestLoop 加锁备份和切换。检查 `~/.local/state/testloop-dot-releases/$REQ/receipt.json` 的状态。live 对照本机 `http://127.0.0.1:18194/happy/`、[公网](https://szsp.suitbim.com.cn:7100/happy/)和 [Tailscale](https://desktop-8ut4p0p.taild92624.ts.net/happy/) 首页、入口脚本及两条 HTTPS 下载。另作线上业务验收并按 TestLoop 手册登记。公共 rollback 恢复上一首页与 gzip 并读回，已公布的静态资源保留。出现外网读回失败时核查是否已切换，不以命令退出码推断已恢复。
+脚本核对基线可达、三个入口、TestLoop preflight、清单和实际加载的 JS，再由 TestLoop 加锁备份和切换。检查 `~/.local/state/testloop-dot-releases/$REQ/receipt.json` 的状态。live 对照本机 `http://127.0.0.1:18194/happy/`、[公网](https://szsp.suitbim.com.cn:7100/happy/)和 [Tailscale](https://desktop-8ut4p0p.taild92624.ts.net/happy/) 首页、入口脚本及两条 HTTPS 下载。另作线上业务验收并执行下文的 accept，由入口登记 TestLoop 验收。公共 rollback 恢复上一首页与 gzip 并读回，已公布的静态资源保留。出现外网读回失败时核查是否已切换，不以命令退出码推断已恢复。
 
 ## 8989
 
@@ -165,3 +172,86 @@ E="$O.compat.json"
 CLI、系统 Worker、Control、Owner、Relay、单机镜像和 TestLoop 宿主沿用 [DEPLOY.md](../DEPLOY.md) 与 [Relay 手册](deployment.md) 的独立操作及冷备。先定位实际 home、机器、进程和入口。系统 Worker 必须走独立维护单元，普通 daemon 重建后独立停启并核实新 PID。数据库迁移先排空并验证冷备。不要借客户端发布更新这些组件、上游 npm 或独立原生工程。
 
 每个 Agent 在原任务渠道记录目标、主机、授权范围、Happy 和 TestLoop SHA、工具版本、锁和清单摘要、原始 seal、请求号、旧新入口与版本、产物哈希、签名核验、测试与未验证项、发布回执、读回及回退结果。只交付必要的非敏感字段，不粘贴凭据、完整环境、签名 URL 或用户账本。分开报告已构建、已交付、平台已接收、真机已验证。
+
+## 发布后的验收和回收
+
+一次交付只操作一个目标。统一顺序为 build → check → rehearse → publish → live → 业务验收 → accept。发布成功时先记录 `$O/published.json`，保留候选。仅在验收人核实实际交付和恢复能力后执行 accept。单独的 live、测试通过、完成上传均不会触发清理。
+
+### 登记验收
+
+在 `$O.approval.json` 保存独立的验收结论。替换以下示意值，checks 列实际操作与证据位置，不填凭据。rollbackVerified 需要核实原提交仍可检出，原 seal 与清单相符，按对应目标核验上版、备份、签名或远端原组，完成适用的隔离恢复试验。首版确无前版时验证撤下交付。验收不全就保留候选，不生成通过记录。
+
+```json
+{
+  "target":"目标 T", "request":"原请求 REQ", "sourceSHA":"原完整提交",
+  "seal":"任务里独立记录的 S", "status":"passed", "rollbackVerified":true,
+  "checks":["实际业务验收记录路径","隔离恢复记录路径"]
+}
+```
+
+```bash
+"$R" "$T" accept --request "$REQ" --seal "$S" --confirm "$T" --evidence "$O.approval.json"
+```
+
+入口复验交付和回执，在 `$O/accepted.json` 记录验收后立即尝试回收。同请求可用相同证据重试。清理失败单独输出 cleanupSkipped，先核实发布结果，切勿重发。保留 `source-sha`、release.json、manifest.json、日志、证据、回执和冷备。要延长某次保留可在受管输出根放置 `.keep`，在复核前会阻断该链的轮换。不能把资料放进 artifact 或固定目录。
+
+| 目标 | 验收后可回收 | 继续保留和恢复 |
+| --- | --- | --- |
+| Web | 发布时调用 TestLoop prepare-web，验收时调用 preview-web 和 accept-web，再核对在服清单，释放 Happy 构建副本 | TestLoop 负责暂存和首页冷备的退役。仍需其发布锁、原回执、前版首页及 gzip、网关资源。rollback 用原清单逐个复核在服文件，恢复原入口。下载区不清理 |
+| 8989 | 已验证的固定目录替代构建副本。沿旧提交与连续覆盖配置查找恢复点，仅轮换已完全被后续版本覆盖的受管旧目录及其专属覆盖文件 | 保留当前和至少两个已验可用前版。原入口、fixed-entry、清单、进程身份和三把切换锁均参与检查。回收不调用服务重启。回退后记录新的 InvocationID |
+| Windows、Android、iOS、TestFlight | 已验证的本机私有交付替代构建副本。沿 handoff 的前版名和完整文件哈希轮换更早的私有交付 | 保留当前和至少两个有效前版。公开下载、用户安装、签名材料和商店记录不动。Mac 无 Linux 占用检查时只登记并保留 |
+| 双端 OTA | 验收中核实当前和前两个 EAS 组、分支、平台、来源和 runtime，沿连续回执只回收更早的本地导出 | 保留当前和至少两个恢复点的原始导出与回执。不会删除远端更新。重发旧组后以回读的新组身份衔接下次回退。必须通过 accept 在线核验后才轮换 |
+
+不足两个恢复点时保留所有有效前版。按不同源码和相邻交接验证，断链、重复、校验失败或未验收时不把该版本计作有效恢复点。既有工作区、未登记目录、业务数据、Worker 冷备和共享依赖继续保留。锁忙、在用、权限不足、共享硬链接、越界链接、挂载、额外引用或计划变化时先复核原因。不要自行手工删除。
+
+### 已回收副本后回退
+
+恢复原 T、REQ、S。仍在原提交可直接执行公共 rollback。在主线已经推进时，可在临时检出运行原版本入口。只在获得回退授权时运行。第二次回退用上一次恢复到的版本自己的请求、seal 和源码，按同样步骤执行。保留唯一源检出和 Git 历史，勿浅克隆。
+
+```bash
+O="$HOME/.local/state/happy-release/$T/builds/$REQ"
+REV=$(cat "$O/source-sha")
+RECOVERY=$(mktemp -d)
+git clone --no-checkout --no-hardlinks "$WORK" "$RECOVERY/src"
+git -C "$RECOVERY/src" checkout --detach "$REV"
+"$RECOVERY/src/scripts/happy-release" "$T" check --request "$REQ" --seal "$S"
+"$RECOVERY/src/scripts/happy-release" "$T" rollback --request "$REQ" --seal "$S" --confirm "$T"
+```
+
+核实前版运行和数据后按工作区约定核销本次临时检出。旧流程若使用自定义 --out，仍需原候选和原入口，不能套用受管目录的命令。
+
+### 只读盘点与周期策略
+
+在 WSL 本机 dev 账号用 GNU du、lsof、findmnt、Docker 和已校验的 TestLoop lifecycle 运行目录。按需使用下列命令。disk 只统计列出的范围，不能把它当作整机剩余可删空间。gc 不带 --apply 只预览。客户端 gc 限当前请求，OTA 的离线计划不能代替远端核验。
+
+```bash
+scripts/happy-release disk
+scripts/happy-release "$T" gc --request "$REQ"
+scripts/happy-release web-assets gc
+scripts/happy-release e2e gc
+scripts/happy-release containers gc
+```
+
+- 建议每日盘点一次 E2E 与容器，每周盘点 Web 缓存。可以由现有调度器在已授权范围内执行，不自动安装定时任务。
+- Web 网关对 _expo 和 assets 使用一年 immutable 缓存。只考虑 TestLoop 已正式退役超过 **400 天**、文件也超过 400 天、无未退役或近期清单引用的 _expo/static/js/web 哈希 JS。再核对实际首页和连续两份冷备。保留其它静态资源、下载和未知文件。历史退役凭据矛盾会停止整批。
+- Happy 和 TestLoop 的 `.e2e-artifacts/happy-test-*` 仅供可丢弃的测试输出。测试负责人先把有效证据归档到独立保留位置。确认任务结束、无引用且不再需要目录内任何文件后，才在私有目录登记下列 finish。保留 **30 天**，内容变化后停止。其它历史目录没有自动过期权限。
+- 一次性测试容器在创建时指定 `--label com.prophetw.happy.disposable=e2e-v1` 和 `--name happy-test-唯一小写编号`。仅回收退出码 0、已退出 **7 天**、无挂载、无重启策略、无活动任务引用的容器，按完整 ID 再次核对并普通 rm。失败容器、未标记 Compose 项目、镜像、卷和网络保留。不要把标签加到业务容器上。
+
+```bash
+scripts/happy-release e2e finish --out "$HOME/code/happy/.e2e-artifacts/happy-test-$REQ" --confirm e2e
+```
+
+执行已授权的周期回收时，用同一次预览的 plan。下例可用于已获授权的定期任务，SCOPE 每次只选 e2e、containers 或 web-assets。禁止绕过预览。无计划则不执行，计划变化时重新评审。
+
+```bash
+set -euo pipefail
+SCOPE=e2e
+REPORT=$(scripts/happy-release "$SCOPE" gc)
+printf '%s\n' "$REPORT"
+PLAN=$(printf '%s\n' "$REPORT" | jq -rs '[.[] | .plan // empty] | last // empty')
+if [[ -n "$PLAN" ]]; then
+  scripts/happy-release "$SCOPE" gc --apply "$PLAN"
+fi
+```
+
+客户端需补偿时可在原 gc 命令后追加 `--apply "$PLAN"`，使用该请求自身的计划。记录每一步的 JSON 行。allocatedDeltaBytes 是对应目标目录的实际净变化，estimatedTotalBytes 是按分配块去重的可释放估算，removedAllocatedBytes 统计已移除的独占分配块，freeDeltaBytes 和 freeBytes 是 HOME 文件系统的实测变化和剩余值，可能受同时写盘影响。Docker SizeRw 只估可写层，不能推算镜像可释放量。报告有失败时保留错误和路径并单独记录，不能以一次回收结果替代部署验收。

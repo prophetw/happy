@@ -2,6 +2,8 @@
 
 **当前个人发布以 [中文部署指南](docs/release.md) 为准**，从仓库根调用 `scripts/happy-release --help`。见[补丁、事故与入口审计](docs/release-audit.md)。以下日期记录仅供追溯。Web 使用同一个本机网关的公网和 Tailscale 两个入口，8989 单独发布。不得从历史记录复制切换命令。
 
+客户端发布遵循 docs/release.md 的受管流程。复用干净检出，build 使用唯一 --request，保存原 seal。发布、live 和独立验收后执行同一请求的 accept，自动尝试按目标回收。保留当前和至少两个可恢复前版。只读盘点使用 scripts/happy-release disk 和按目标 gc。未授权不得执行 --apply、启用定时任务或删除历史目录。分别记录发布、验收、回收、空间变化和跳过原因。
+
 ## 自动回收（2026-12-16）
 
 - 单机镜像在 `~/.local/state/happy-dot-builds` 使用四个独立槽。构建 shell 全程持锁，阶段与进程退出时按记录清理，交付镜像留在原位置。下一次构建和 TestLoop 用户定时任务调用 `python3 -I -B deploy/dot-single-host/stage-lifecycle.py sweep` 补偿异常退出。仅处理身份相符的私有暂存。锁忙、占用、挂载、身份改变、Git 或不确定输出保留。旧 TMPDIR 槽没有创建凭据，继续单独复核。

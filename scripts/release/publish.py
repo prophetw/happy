@@ -99,7 +99,7 @@ def web_readback(commit, expected_index, root=None):
 def web(args, meta):
     request = args.request
     commit = meta['sourceSHA']
-    root = args.out / 'artifact'
+    root = getattr(args, 'installed', args.out / 'artifact')
     if args.action == 'live':
         web_readback(commit, sha(root / 'index.html'), root)
         return
@@ -110,6 +110,8 @@ def web(args, meta):
         require(saved['component'] == 'web' and saved['requestedSHA'] == commit and
                 saved['target']['indexSHA256'] == sha(root / 'index.html') and
                 saved['pins']['manifestSHA256'] == meta['manifestSHA256'], 'Wrong TestLoop request')
+        import retention
+        retention.backup(saved)
         subprocess.run([*coordinator, 'rollback', request], cwd=PEER, check=True)
         old = saved['rollbackTarget']
         web_readback(old['sourceSHA'], old['indexSHA256'])
@@ -134,8 +136,17 @@ def web(args, meta):
     require(preflight['releaseReadiness'] == 'ready_for_web_deploy' and
             preflight['pins']['manifestSHA256'] == meta['manifestSHA256'], 'Web preflight failed')
     verify(args.target, args.out, args.seal, commit)
+    artifact = args.out
+    if args.out == STATE / 'web/builds' / request:
+        stage = Path(json.loads(output('node', PEER / 'scripts/dot-release-storage.mjs', 'prepare-web', request, cwd=PEER)))
+        require(stage == receipt.parent / 'web-artifact' and not any(stage.iterdir()), 'Wrong TestLoop stage')
+        for name in ('release.json', 'manifest.json', 'source-sha'):
+            shutil.copyfile(args.out / name, stage / name)
+        shutil.copytree(root, stage / 'artifact')
+        verify('web', stage, args.seal, commit)
+        artifact = stage
     subprocess.run([*coordinator, 'deploy', 'web', '--request', request, '--environment', 'happy-local',
-                    '--artifact', args.out, '--evidence', args.evidence, '--sha', commit,
+                    '--artifact', artifact, '--evidence', args.evidence, '--sha', commit,
                     '--acceptance-scope', '公网、Tailscale 入口与历史列表、下载与访问'], cwd=PEER, check=True)
     deployed = read(receipt)
     require(deployed['status'] == 'deployed_pending_acceptance' and

@@ -21,6 +21,10 @@ def query(app, env, *cmd):
 def latest(app, env, platform, branch):
     page = query(app, env, 'update:list', '--branch', branch, '--platform', platform, '--limit', '1')
     group = one(page['currentPage'])['group']
+    return group_info(app, env, platform, branch, group)
+
+
+def group_info(app, env, platform, branch, group):
     item = one(x for x in query(app, env, 'update:view', group) if x['platform'] == platform)
     require(item['branch'] == branch and item['group'] == group and item['runtimeVersion'] == RUNTIME
             and not item['isRollBackToEmbedded'], 'Unexpected EAS baseline')
@@ -49,7 +53,7 @@ def remote(target, commit, env, args=None, receipt=None, write=None, verify=None
     branch = 'android-internal' if platform == 'android' else 'preview-prophet'
     with TemporaryDirectory() as tmp:
         src = Path(tmp) / 'src'
-        subprocess.run(['git', 'clone', '-q', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
+        subprocess.run(['git', 'clone', '-q', '--single-branch', '--no-hardlinks', ROOT, src], check=True)
         require(output('git', 'rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
         subprocess.run(['bash', 'scripts/release/prepare.sh', target], cwd=src, env=env, check=True)
         app = src / 'packages/happy-app'
@@ -57,13 +61,27 @@ def remote(target, commit, env, args=None, receipt=None, write=None, verify=None
             env['EXPO_TOKEN'] = os.environ['EXPO_TOKEN']
         identity(app, env, platform, commit)
         before = latest(app, env, platform, branch)
+        import retention
         if args and args.action == 'live':
-            require(args.seal == read(receipt)['seal'] and before == read(receipt)['after'], 'EAS group changed')
+            saved = read(receipt)
+            require(args.seal == saved['seal'] and retention.matches(receipt, saved, before), 'EAS group changed')
+            if getattr(args, 'accepting', False):
+                args.remote = [before]
+                for _ in range(2):
+                    prev = saved['before']
+                    require(group_info(app, env, platform, branch, prev['group']) == prev, 'Missing OTA recovery')
+                    args.remote.append(prev)
+                    candidates = [read(p) for p in receipt.parent.glob('*.json')
+                                  if not p.name.endswith('.rollback.json') and read(p)['after'] == prev]
+                    if not candidates:
+                        break
+                    saved = one(candidates)
             return
         if args and args.action == 'rollback':
             saved = read(receipt)
-            require(saved['seal'] == args.seal and before == saved['after'], 'Later OTA or wrong request')
+            require(saved['seal'] == args.seal and retention.matches(receipt, saved, before), 'Later OTA or wrong request')
             previous = saved['before']
+            require(group_info(app, env, platform, branch, previous['group']) == previous, 'Wrong prior OTA')
             cmd = ['update:republish', '--group', previous['group'], '--destination-branch', branch]
         else:
             old = before['gitCommitHash']
@@ -94,7 +112,8 @@ def remote(target, commit, env, args=None, receipt=None, write=None, verify=None
                 and after['gitCommitHash'] == (commit if args.action == 'publish' else previous['gitCommitHash']),
                 'EAS readback mismatch, inspect pending receipt')
         write(receipt if args.action == 'publish' else receipt.with_suffix('.rollback.json'),
-              dict(seal=args.seal, before=before, after=after))
+              dict(seal=args.seal, before=before, after=after,
+                   **({'receipt': a.sha(receipt)} if args.action == 'rollback' else {})))
 
 
 def native(app, target, env, root, commit):
