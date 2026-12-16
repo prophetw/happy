@@ -140,6 +140,9 @@ interface AgentInputProps {
     zenMode?: boolean;
     /** Image attachments waiting to be sent. */
     selectedImages?: AttachmentPreview[];
+    onPickDocument?: () => void;
+    documentName?: string;
+    onRemoveDocument?: () => void;
     onPickImages?: () => void;
     onRemoveImage?: (id: string) => void;
     onAddImages?: (images: AttachmentPreview[]) => void;
@@ -953,8 +956,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     // updated via startTransition from the keystroke handler so a busy reducer
     // never blocks the next character from landing in the textarea.
     const [hasText, setHasText] = React.useState(() => props.initialValue.trim().length > 0);
-    const hasImages = (props.selectedImages?.length ?? 0) > 0;
-    const hasComposerContent = hasText || hasImages;
+    const hasAttachments = !!props.documentName || (props.selectedImages?.length ?? 0) > 0;
+    const hasComposerContent = hasText || hasAttachments;
 
     // Check if this is a Codex, Gemini, or OpenClaw session
     // Use metadata.flavor for existing sessions, agentType prop for new sessions
@@ -1431,12 +1434,12 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
 
     const handleImmediateSend = React.useCallback(() => {
         if (isSendBlocked || props.isSendDisabled || props.isSending) return;
-        if (!(inputRef.current?.getText() ?? '').trim() && !hasImages) return;
+        if (!(inputRef.current?.getText() ?? '').trim() && !hasAttachments) return;
         hapticsLight();
         props.onSendImmediately?.();
-    }, [isSendBlocked, props.isSendDisabled, props.isSending, props.onSendImmediately, hasImages]);
+    }, [isSendBlocked, props.isSendDisabled, props.isSending, props.onSendImmediately, hasAttachments]);
 
-    const immediateSendButton = props.onSendImmediately && (hasText || hasImages) ? (
+    const immediateSendButton = props.onSendImmediately && (hasText || hasAttachments) ? (
         <Pressable
             accessibilityRole="button"
             accessibilityLabel={t('agentInput.sendImmediately')}
@@ -1458,13 +1461,13 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         hapticsLight();
         // Live read avoids stalling behind the transitioned `hasText`.
         const liveHasText = (inputRef.current?.getText() ?? '').trim().length > 0;
-        if (liveHasText || hasImages) {
+        if (liveHasText || hasAttachments) {
             setStopRequested(false);
             props.onSend();
         } else if (!compactMobileComposer) {
             props.onMicPress?.();
         }
-    }, [compactMobileComposer, handleBlockedSendAttempt, hasImages, isSendBlocked, props.isSendDisabled, props.isSending, props.onMicPress, props.onSend]);
+    }, [compactMobileComposer, handleBlockedSendAttempt, hasAttachments, isSendBlocked, props.isSendDisabled, props.isSending, props.onMicPress, props.onSend]);
 
     const handleMicrophonePress = React.useCallback(() => {
         if (!props.onMicPress || props.isSendDisabled) return;
@@ -1477,7 +1480,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     // lags a fast type-then-tap. Without the live read that tap would abort the
     // agent or open dictation instead of sending what was just typed.
     const handleMobilePrimaryPress = React.useCallback(() => {
-        const liveHasContent = (inputRef.current?.getText() ?? '').trim().length > 0 || hasImages;
+        const liveHasContent = (inputRef.current?.getText() ?? '').trim().length > 0 || hasAttachments;
         if (!liveHasContent && shouldShowStopButton) {
             handleAbortPress();
             return;
@@ -1491,7 +1494,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
         handleAbortPress,
         handleMicrophonePress,
         handleSendPress,
-        hasImages,
+        hasAttachments,
         shouldShowStopButton,
         shouldShowVoiceButton,
     ]);
@@ -1630,7 +1633,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                 // Read live text from the textarea — `hasText` is debounced via
                 // startTransition and would lag behind a quick type-then-Enter.
                 const liveText = inputRef.current?.getText() ?? '';
-                if (liveText.trim()) {
+                if (liveText.trim() || hasAttachments) {
                     if (isSendBlocked) {
                         handleBlockedSendAttempt();
                     } else if (!props.isSendDisabled) {
@@ -1650,7 +1653,18 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
 
         }
         return false; // Key was not handled
-    }, [suggestions, moveUp, moveDown, selected, handleSuggestionSelect, props.showAbortButton, props.onAbort, isAborting, handleAbortPress, agentInputEnterToSend, props.onSend, props.onPermissionModeChange, availableModes, permissionModeKey, isSendBlocked, handleBlockedSendAttempt, props.isSendDisabled]);
+    }, [hasAttachments, suggestions, moveUp, moveDown, selected, handleSuggestionSelect, props.showAbortButton, props.onAbort, isAborting, handleAbortPress, agentInputEnterToSend, props.onSend, props.onPermissionModeChange, availableModes, permissionModeKey, isSendBlocked, handleBlockedSendAttempt, props.isSendDisabled]);
+
+    const documentButton = Platform.OS === 'web' && props.onPickDocument && (
+        <button type="button" title="添加文档" aria-label="添加文档"
+            disabled={props.isSending} onClick={props.onPickDocument}
+            style={{ background: 'transparent', border: 0, padding: 0, width: 32, height: 32,
+                display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+                cursor: props.isSending ? 'wait' : 'pointer' }}>
+            <Ionicons name="document-text-outline" size={16}
+                color={props.documentName ? theme.colors.radio.active : theme.colors.button.secondary.tint} />
+        </button>
+    );
 
     const desktopActionControls = (
         <View style={styles.actionButtonsContainer}>
@@ -1759,6 +1773,8 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         {props.onPickImages && (
                             <Pressable
                                 onPress={props.onPickImages}
+                                accessibilityRole="button"
+                                accessibilityLabel="添加图片"
                                 hitSlop={{ top: 5, bottom: 10, left: 0, right: 0 }}
                                 style={(p) => ({
                                     flexDirection: 'row',
@@ -1780,6 +1796,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 />
                             </Pressable>
                         )}
+                        {documentButton}
                     </View>}
 
                     {immediateSendButton}
@@ -1788,7 +1805,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             styles.sendButton,
                             isSendBlocked
                                 ? styles.sendButtonLocked
-                                : (hasText || props.isSending || (props.onMicPress && !props.isMicActive))
+                                : (hasComposerContent || props.isSending || (props.onMicPress && !props.isMicActive))
                                     ? styles.sendButtonActive
                                     : styles.sendButtonInactive,
                         ]}
@@ -1809,7 +1826,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 <ActivityIndicator size="small" color={theme.colors.button.primary.tint} />
                             ) : isSendBlocked ? (
                                 <Ionicons name="lock-closed" size={15} color={theme.colors.textSecondary} />
-                            ) : hasText ? (
+                            ) : hasComposerContent ? (
                                 <Octicons
                                     name="arrow-up"
                                     size={16}
@@ -2140,6 +2157,17 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             images={props.selectedImages}
                             onRemove={props.onRemoveImage ?? (() => {})}
                         />
+                    )}
+                    {props.documentName && (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingTop: 6 }}>
+                            <Ionicons name="document-text-outline" size={16} color={theme.colors.radio.active} />
+                            <Text numberOfLines={1} ellipsizeMode="middle"
+                                style={{ flexShrink: 1, fontSize: 13, color: theme.colors.text }}>{props.documentName}</Text>
+                            <Pressable accessibilityRole="button" accessibilityLabel="移除文档" disabled={props.isSending}
+                                onPress={props.onRemoveDocument} style={{ padding: 5 }}>
+                                <Ionicons name="close-circle" size={16} color={theme.colors.textSecondary} />
+                            </Pressable>
+                        </View>
                     )}
                     {/* Input field */}
                     <View ref={composerRef} style={[

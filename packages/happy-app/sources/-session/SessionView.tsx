@@ -25,6 +25,7 @@ import { VoiceAssistantStatusBar, VOICE_PILL_TOTAL_HEIGHT } from '@/components/V
 import { useComposerModes } from '@/hooks/useComposerModes';
 import { useDraft } from '@/hooks/useDraft';
 import { useSessionVisibility } from '@/hooks/useSessionVisibility';
+import { documentMessage, useDocumentPicker } from '@/hooks/useDocumentPicker';
 import { useImagePicker } from '@/hooks/useImagePicker';
 import { Modal } from '@/modal';
 import { voiceHooks } from '@/realtime/hooks/voiceHooks';
@@ -1005,6 +1006,12 @@ export function SessionViewLoaded({
         }
     }, [session, canUseAttachments, selectedImages.length, clearImages]);
 
+    const documentScope = Platform.OS === 'web' && sessionId && canUseAttachments
+        && readTestloopDotsMetadata(session?.metadata)?.kind === 'dot'
+        ? JSON.stringify([getServerUrl(), sync.encryption?.anonID, sessionId]) : null;
+    const { selected: doc, reading, pick: pickDocument, remove: removeDocument } = useDocumentPicker(documentScope);
+    const [sendingDocument, setSendingDocument] = React.useState(false);
+
     // ChatComposer owns the message state + useDraft subscription. We only
     // hold an imperative handle so handleSend can read the live text and
     // clear it without subscribing to it (which would re-render the whole
@@ -1086,11 +1093,11 @@ export function SessionViewLoaded({
             composer?.clearMessage();
             return;
         }
-        if (sendingSessionsRef.current.has(sessionId)) return;
+        if (reading || sendingSessionsRef.current.has(sessionId)) return;
         const liveMessage = composer?.getMessage() ?? '';
         // Chat-local slash command: list the machine's native agent
         // conversations and mount the chosen one into a fresh Happy session.
-        if (liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
+        if (!doc && liveMessage.trim() === '/resume' && (flavor === 'claude' || flavor === 'codex')) {
             composer?.clearMessage();
             Modal.show({
                 component: ResumeNativeSessionSheet,
@@ -1099,7 +1106,9 @@ export function SessionViewLoaded({
             return;
         }
         const draftUpdatedAt = storage.getState().sessions[sessionId]?.draftUpdatedAt;
-        if (liveMessage.trim() || selectedImages.length > 0) {
+        if (liveMessage.trim() || selectedImages.length > 0 || doc) {
+            const message = doc ? documentMessage(doc, liveMessage) : { text: liveMessage, displayText: undefined };
+            if (doc) setSendingDocument(true);
             const attachments = selectedImages.length > 0 ? selectedImages : undefined;
             const communicationsToDismiss = pendingCommunications.filter(communication => communication.isBlocking !== false);
             sendingSessionsRef.current.add(sessionId);
@@ -1110,7 +1119,8 @@ export function SessionViewLoaded({
                     // blocked, then dismiss the forms. This keeps the regular text
                     // available as the user's custom response before the agent is
                     // allowed to continue its turn.
-                    const accepted = await sync.sendMessage(sessionId, liveMessage, {
+                    const accepted = await sync.sendMessage(sessionId, message.text, {
+                        displayText: message.displayText,
                         deliveryMode,
                         source: 'chat',
                         dotExecution,
@@ -1124,6 +1134,7 @@ export function SessionViewLoaded({
                                 if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
+                                if (doc) removeDocument();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
                             }
                         },
@@ -1138,13 +1149,15 @@ export function SessionViewLoaded({
                         }
                     }
                 } catch (error) {
-                    console.error('Failed to send message while dismissing agent questions:', error);
+                    if (doc) Modal.alert('文档发送失败', '请检查连接后重试。');
+                    else console.error('Failed to send message while dismissing agent questions:', error);
                 } finally {
+                    if (doc) setSendingDocument(false);
                     sendingSessionsRef.current.delete(sessionId);
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, pendingCommunications, flavor, dotExecution]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, doc, reading, removeDocument, pendingCommunications, flavor, dotExecution]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1374,6 +1387,11 @@ export function SessionViewLoaded({
                 )}
                 onFileViewerPress={session && experiments && !isTablet && rigCanBrowseFiles(session.metadata) && rigCanReadFiles(session.metadata) ? handleFileViewerPress : undefined}
                 selectedImages={canUseAttachments ? selectedImages : undefined}
+                isSending={reading || sendingDocument}
+                isSendDisabled={reading || sendingDocument}
+                onPickDocument={pickDocument}
+                documentName={doc?.name}
+                onRemoveDocument={removeDocument}
                 onPickImages={canUseAttachments ? attachImages : undefined}
                 onRemoveImage={canUseAttachments ? removeImage : undefined}
                 onAddImages={canUseAttachments ? addImages : undefined}

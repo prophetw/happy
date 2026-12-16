@@ -19,7 +19,8 @@ module.exports = function (api) {
   }
 
   return {
-    presets: ['babel-preset-expo'],
+    // The bundled PDF.js reader uses import.meta in its optional image decoders.
+    presets: [['babel-preset-expo', { web: { unstable_transformImportMeta: true } }]],
     plugins: [
       ['react-native-unistyles/plugin', { root: 'sources' }],
       workletsPlugin // Must be last - automatically selects correct plugin for version
