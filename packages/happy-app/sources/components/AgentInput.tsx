@@ -647,9 +647,9 @@ function ContextGaugeIcon(props: { percent: number }) {
                 fill="none"
                 strokeDasharray={`${circumference} ${circumference}`}
                 strokeDashoffset={circumference * (1 - progress / 100)}
-                rotation="-90"
-                originX={size / 2}
-                originY={size / 2}
+                {...(Platform.OS === 'web'
+                    ? { transform: `rotate(-90 ${size / 2} ${size / 2})` }
+                    : { rotation: '-90', originX: size / 2, originY: size / 2 })}
             />
         </Svg>
     );
