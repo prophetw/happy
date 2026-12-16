@@ -33,6 +33,12 @@
 2. 在私有副本核验清单、独立依赖、队列读取、SQLite 完整性、Relay 数据覆盖和 Hindsight 导出。检查原始镜像和生产、回退引用。验收员在维护根下 root 独占的 `.history-rotation/` 留存预览原文 plan.json 和演练证据 restore.json。后者的 copies 数组逐点记录 manifest 的 SHA256、roots、sqliteIntegrity、relayTables、hindsightDumpTables，四项计数均来自隔离演练。实际部署验收和演练通过后才原子放入 history-acceptance.json，其中 planSHA256、evidenceSHA256 分别对应两份文件的原文字节，acceptance、restore、references、dependencies、database、images 均须为 passed。新一批保留前批原始证据，先撤下旧凭据再换计划。禁止用 Worker 验收代签。
 3. 每小时 07 和 37 分由 ExecStartPost 复查，也可在验收后直接执行已核验的 `/usr/bin/python3 -I -B history-rotation.py --apply`。锁忙自动等待下轮。按计划摘要保存 pending 和 done，只有 pending 时停止并逐项复查。已完成的计划不会再次删除。回退维护工具时持相同锁恢复原单元及配套摘要并重新加载。需要复原暂存时从同点校验通过的 web-commit-* 复制，原账本不变。
 
+## Web 历史列表发布检查
+
+正式 Web 导出和 8989 使用同一份 App Metro 配置。保留仓库根目录的两个 `patches/fix-flash-list-web-*.cjs`。即使安装用了 `--ignore-scripts`，Metro 也会在 Web 转换前补齐 App 解析到的 FlashList 测量与自动滚动修复，入口 JS 序列化后再核验。缺少文件、补丁不完整或产物未包含修复时停止。
+
+从仓库根目录执行 `node packages/happy-app/scripts/flashListWeb.cjs` 可在封存 8989 固定目录前显式准备依赖。发布前在各自候选目录执行 `node packages/happy-app/scripts/flashListWeb.cjs --check <入口 JS 路径...>`，只传本次 HTML 引用的本地 JS 或候选端口实际返回的 bundle。检查只读，不传路径时仅检查依赖。验收需在长报告上方慢滚到历史，确认工作组与提问实际可见。
+
 ## 发布容量、恢复与 8989 固定入口（2026-12-15 历史记录）
 
 - 单机包构建在 TMPDIR 预留 `DOT_STORAGE_RESERVE_MIB`（默认 4096），另计 Web 1024 MiB 或其他构建 4096 MiB。还应在构建前单独检查 Docker 数据分区和回退余量。pnpm 按冻结锁文件复用校验过的存储，依次准备运行镜像和 Relay 的专用副本。仅允许使用 npmmirror。构建退出时移除自身暂存，强杀会留下 `happy-dot-build-<uid>-<1 至 4>`，占满后停止接收。逐个核对目录身份、挂载、活动引用和失败日志，禁止通配清理。

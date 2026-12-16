@@ -33,7 +33,8 @@ const REPLACEMENT = [
 function patchControllerSource(source) {
     const normalized = source.replace(/^[ \t]+/gm, '');
     if (normalized.includes(MARKER)) {
-        if (normalized.split('} else if (PlatformConfig.supportsOffsetCorrection) {').length !== 2) {
+        if (normalized.split(REPLACEMENT.replace(/^[ \t]+/gm, '')).length !== 2 ||
+            normalized.split(TARGET).length !== 2) {
             throw new Error('[patch] Partial/unexpected FlashList web autoscroll patch; review fix-flash-list-web-autoscroll.cjs');
         }
         return source;

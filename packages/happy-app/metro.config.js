@@ -55,12 +55,26 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
 // Source: https://shopify.github.io/react-native-skia/docs/getting-started/web/
 // Without this, Skia throws "react-native-reanimated is not installed" error
 // This is cross-platform compatible (iOS, Android, web)
-config.transformer.getTransformOptions = async () => ({
-  transform: {
-    experimentalImportSupport: false,
-    inlineRequires: true, // Critical for @shopify/react-native-skia
-  },
-});
+config.transformer.getTransformOptions = async (_, { platform }) => {
+  // Both expo export and the development server may use --ignore-scripts installs.
+  if (platform === 'web') require('./scripts/flashListWeb.cjs').prepare();
+  return {
+    transform: {
+      experimentalImportSupport: false,
+      inlineRequires: true, // Critical for @shopify/react-native-skia
+    },
+  };
+};
+
+const serialize = config.serializer.customSerializer;
+config.serializer.customSerializer = async (entry, modules, graph, options) => {
+  const output = await serialize(entry, modules, graph, options);
+  // Only the app entry contains chat. Skip lazy chunks, workers and native builds.
+  if (graph.transformOptions.platform === 'web' && entry === path.join(__dirname, 'index.ts')) {
+    require('./scripts/flashListWeb.cjs').verifyBundle(output);
+  }
+  return output;
+};
 
 const enhanceMiddleware = config.server.enhanceMiddleware;
 config.server.enhanceMiddleware = (middleware, server) => require('./scripts/workspaceOwnerProxy.cjs')(
