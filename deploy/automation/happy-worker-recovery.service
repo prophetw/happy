@@ -15,5 +15,6 @@ ReadWritePaths=/var/lib/happy-automation-maintenance
 ExecStartPre=/usr/bin/sha256sum --quiet --check SHA256SUMS
 ExecStart=/usr/bin/python3 -I -B worker-release.py --recovery-apply --keep 2
 ExecStartPost=/usr/bin/python3 -I -B history-rotation.py --apply
+ExecStartPost=/usr/bin/python3 -I -B stack-snapshots.py --apply
 TimeoutStartSec=15min
 Nice=10

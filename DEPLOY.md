@@ -12,6 +12,19 @@
 
 先核对实际 Worker 进程、CLI 及重启路径。独立验收与隔离恢复演练均通过后，由维护员在对应 attempt 目录保存 recovery-acceptance.json。acceptance 和 restore 均为 passed，planSHA256、statusSHA256、manifestSHA256 分别对应计划、切换结果和冷备清单的原始字节。只读演练须在隔离副本中使用原读取器和候选读取器，以普通用户执行。检查 journalctl -u happy-worker-recovery.service、timer 的 LastTriggerUSec 和未受影响的进程。未确认材料保持原状，禁止用本流程清理旧镜像、仓库、Relay 业务备份或未绑定的历史目录。
 
+### 整栈快照只留最近两个有效点
+
+2026-11-20 的七份快照来自一次性维护包，分别由 checkpoint 的 cold-window.py 和两阶段或输入升级的 driver.py 在停写后调用 cold.py。旧包只供查证。Worker 的 worker-release.py、TestLoop 的 dot-release-host.mjs 和普通 Web 发布继续自己的局部冷备，不调用整栈采集。
+
+将 stack-snapshots.py 与 history-rotation.py、Worker 工具同时安装到上述 root 专用目录并核入 SHA256SUMS。系统维护员在此目录执行，先核验摘要。普通更新走默认发布流程，显式 `/usr/bin/python3 -I -B stack-snapshots.py --before code` 也只跳过。只有数据库迁移和重大架构升级才使用以下流程。
+
+1. 协调器暂停准入、排空并停止写者后，迁移前执行 `/usr/bin/python3 -I -B stack-snapshots.py --before database-migration --id 操作号`，重大升级用 `major-upgrade`。操作号使用唯一小写英文数字及短横线。由该命令取得四把发布锁，禁止嵌套持锁。未确认冷态、锁忙、复制或源比对失败均不得继续升级。
+2. 维护根下的 `.stack-rotation/操作号/request.json` 由 root 独占创建，kind 与命令一致，writersStopped 必须为 true。sources 将脚本 REQUIRED 中各项映射到已核实的绝对路径。按现场补齐所有运行依赖、真实机器账本、私有配置、入口、单元和镜像材料，排除在用工作区和 Git 检出。勿将用户脚本交给 root 执行。输出 stack-操作号/snapshot，capture.json 只代表复制并复核成功。
+3. 在隔离副本中重新核对清单、SQLite、Relay、Hindsight、队列和入口。核实无外部依赖缺失及生产或回退引用。部署验收通过后，维护员原子写入同操作号的 restore.json。captureSHA256 对应 capture.json 原字节，manifest 对应 manifest.json 摘要，restore、dependencies、control、acceptance、references 均为 passed，sqliteIntegrity、relayTables、hindsightDumpTables、queue 为演练实测正整数。不能只凭复制成功登记。未验收和失败现场保留。
+4. 已安装的 `stack-snapshots.py --plan` 只预览，验收后可用 `--apply` 立即轮换，原系统 timer 每小时 07 和 37 分自动执行。按创建时间保留最新两个有效点，允许淘汰旧点独有数据。每点按原始身份、目录清单、链接计数和挂载占用复核。只有 retiring.json 而没有 retired.json 时保留现场，逐项复核。历史迁移卷、独立镜像、局部 Worker 冷备和维护脚本不参与。
+
+旧绝对链接只在隔离恢复环境映射。两阶段 r4 使用点内 old-producer-root-dependencies 和 old-producer-local-dependencies，输入升级 r2 使用点内 recovery-dependencies 下的对应副本。按旧链接挂到 codex-defaults 和 memory-visibility 的依赖位置，宿主依赖使用本点 old-host-runtime-deps。原 Control 镜像不可用时可在隔离 Node 22 环境用本点 old-worker 的 happy-agent、gateway-config 和 control 副本检查就绪。严禁用旧数据覆盖生产。
+
 ### 整栈导出暂存轮换
 
 沿用同一系统 timer。先持四把发布锁备份原单元和维护工具，核对个人 main，在上述受保护目录同时安装 history-rotation.py 并加入 SHA256SUMS。更新 service 后执行 daemon-reload，先核对摘要、实际单元、服务健康和只读预览。用户级任务不得写系统验收凭据。
