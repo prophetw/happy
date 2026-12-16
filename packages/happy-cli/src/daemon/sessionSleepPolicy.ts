@@ -1,3 +1,4 @@
+import type { ProcessProbe } from '@/codex/taskSleepProcesses';
 import { sessionSleepSchema, type SessionSleep } from '@slopus/happy-wire';
 import { isWin32HostOrTest } from 'happy-agent/automation';
 import type { Metadata } from '@/api/types';
@@ -58,5 +59,35 @@ export function previousSleepSummary(): SessionSleep | undefined {
         return sessionSleepSchema.parse(JSON.parse(previous));
     } catch {
         return undefined;
+    }
+}
+
+export type SleepObservation = Pick<SessionSleep, 'idleSince' | 'dueAt' | 'probedAt' | 'block' | 'processBlock' | 'blockedSince' | 'retryAt'>;
+export const clearedBlock = { block: undefined, blockedSince: undefined, processBlock: undefined, retryAt: undefined };
+
+export function sleepObservationAfter(previous: SleepObservation, change: SleepObservation): SleepObservation {
+    const next = { ...previous, ...change };
+    if (!next.block) return { ...next, ...clearedBlock };
+    if (next.block !== 'background-process' && next.block !== 'process-check-unavailable') next.processBlock = undefined;
+    else if (next.block !== previous.block) next.processBlock = change.processBlock;
+    if (next.block !== previous.block || next.processBlock?.reason !== previous.processBlock?.reason
+        || next.processBlock?.process?.pid !== previous.processBlock?.process?.pid || !previous.blockedSince) {
+        next.blockedSince = Date.now();
+        next.retryAt = change.retryAt;
+    }
+    return next;
+}
+
+export function processSleepBlock(probe: Extract<ProcessProbe, { idle: false }>) {
+    const { reason } = probe;
+    // A PID from an ownership/read failure may belong to somebody else.
+    switch (reason) {
+        case 'runner-group': case 'detached-task-process': case 'helper-active':
+            return { block: 'background-process', processBlock: { reason, process: probe.process }, transient: false } as const;
+        case 'transport-owner': case 'app-server-owner': case 'app-server-changed': case 'identity-changed':
+        case 'transport-missing': case 'process-read': case 'process-limit': case 'unsupported':
+            return { block: 'process-check-unavailable', processBlock: { reason }, transient: true } as const;
+        default:
+            return { block: 'process-check-unavailable', processBlock: { reason: 'unverified' }, transient: true } as const;
     }
 }

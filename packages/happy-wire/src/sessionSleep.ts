@@ -11,7 +11,18 @@ export const sessionSleepBlockSchema = z.enum([
     'background-process', 'process-check-unavailable', 'handoff-declined',
 ]);
 
-/** Account-encrypted telemetry. Local process and wake credentials stay on the host. */
+// Keep the coarse block stable for older readers. Never serialize argv, paths or raw process titles.
+const processBlockSchema = z.object({
+    reason: z.enum(['runner-group', 'detached-task-process', 'transport-owner', 'app-server-owner',
+        'app-server-changed', 'transport-missing', 'process-read', 'process-limit', 'unsupported',
+        'helper-active', 'identity-changed', 'unverified']),
+    process: z.object({
+        pid: z.number().int().positive().safe(),
+        name: z.enum(['node', 'python', 'shell', 'codex', 'code-mode-host', 'other']),
+    }).optional(),
+});
+
+/** Only sanitized, scoped telemetry is encrypted with the session. Wake credentials stay on the host. */
 export const sessionSleepSchema = z.object({
     applicable: z.boolean(),
     reason: sessionSleepReasonSchema,
@@ -20,6 +31,9 @@ export const sessionSleepSchema = z.object({
     dueAt: z.number().int().positive().optional(),
     probedAt: z.number().int().positive().optional(),
     block: sessionSleepBlockSchema.optional(),
+    blockedSince: z.number().int().positive().optional().catch(undefined),
+    retryAt: z.number().int().positive().optional().catch(undefined),
+    processBlock: processBlockSchema.optional().catch(undefined),
     sleepingAt: z.number().int().positive().optional(),
     wokeAt: z.number().int().positive().optional(),
 });
@@ -42,8 +56,11 @@ export function projectSessionSleep(metadata: { sleep?: unknown; lifecycleState?
         : metadata.lifecycleState === 'sleeping' ? sleep.sleepingAt ? 'sleeping' : 'handoff'
         : metadata.lifecycleState === 'running' ? observations.active === false ? 'inactive'
             : sleep.wokeAt ? 'awake' : 'monitoring' : 'unknown';
-    if (sleep.applicable && (phase === 'awake' || phase === 'monitoring') && observations.waitingForPermission) {
-        return { ...sleep, phase, block: 'pending-approval', idleSince: undefined, dueAt: undefined } as const;
+    if (phase !== 'awake' && phase !== 'monitoring') {
+        return { ...sleep, phase, block: undefined, blockedSince: undefined, processBlock: undefined, retryAt: undefined } as const;
+    }
+    if (observations.waitingForPermission) {
+        return { ...sleep, phase, block: 'pending-approval', blockedSince: undefined, processBlock: undefined, retryAt: undefined, idleSince: undefined, dueAt: undefined } as const;
     }
     return { ...sleep, phase } as const;
 }

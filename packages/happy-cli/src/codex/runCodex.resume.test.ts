@@ -36,7 +36,7 @@ const mocks = vi.hoisted(() => ({
         onUserMessage: vi.fn(),
         onFileEvent: vi.fn(),
         keepAlive: vi.fn(),
-        updateMetadata: vi.fn(),
+        updateMetadata: vi.fn().mockResolvedValue(undefined),
         suppressNextArchiveSignal: vi.fn(),
         skipExistingMessages: vi.fn(),
         pauseMessageReception: vi.fn(),
@@ -565,6 +565,52 @@ describe('background Codex sleep handoff', () => {
             trigger: 'idle', threadId: 'native-thread', afterSeq: 11,
         })));
         await run;
+    });
+
+    it('starts a fresh interval when the native thread still has work at the deadline', async () => {
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '30000');
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.readSleepReadyThread.mockImplementationOnce(async (_id, _check, active) => { active(); return null; });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Continue working', 11);
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledOnce());
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(mocks.session.getMetadata()).toMatchObject({ sleep: { block: 'native-work', idleSince: undefined } });
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledOnce());
+        await run;
+    });
+
+    it.each([false, true])('retains confirmed idle time across a late receipt at the deadline (managed=%s)', async managed => {
+        if (managed) {
+            vi.stubEnv('HAPPY_TASK_ID', 'c'.repeat(64));
+            vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
+        }
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        mocks.session.getMetadata.mockReturnValue({ lifecycleState: 'running', hostPid: process.pid });
+        mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
+        const run = runCodex({ credentials, startedBy: 'daemon' });
+        await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
+        sendUserMessage('Finish first', 11);
+        const sleep = () => (mocks.session.getMetadata() as { sleep?: { idleSince?: number } })?.sleep;
+        await vi.waitFor(() => expect(sleep()?.idleSince).toBeDefined());
+        const idleSince = sleep()?.idleSince;
+        await vi.advanceTimersByTimeAsync(idleSince! + 1_800_000 - Date.now() - 1);
+        mocks.session.hasConfirmedOutbox.mockReturnValue(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(sleep()).toMatchObject({ idleSince, block: 'unconfirmed-output', retryAt: Date.now() + 5000 });
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        mocks.session.hasConfirmedOutbox.mockReturnValue(true);
+        await vi.advanceTimersByTimeAsync(5000);
+        await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledOnce());
+        await run;
+        expect(sleep()).toMatchObject({ idleSince, block: undefined, retryAt: undefined, blockedSince: undefined });
     });
 
     it.skipIf(process.platform !== 'linux')('preserves idle baseline and background-process blocker with bounded short-cycle backoff until child processes exit', async () => {

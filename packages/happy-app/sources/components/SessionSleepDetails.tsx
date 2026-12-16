@@ -30,6 +30,34 @@ const blocks: Record<SessionSleepBlock, [string, string]> = {
     'handoff-declined': ['Daemon declined the handoff', 'daemon 拒绝交接'],
 };
 
+type ProcessBlock = NonNullable<SessionSleep['processBlock']>;
+const processReasons: Record<ProcessBlock['reason'], [string, string]> = {
+    'runner-group': ['Another process is in the session group', '会话进程组中仍有其他进程'],
+    'detached-task-process': ['A related process is running outside the group', '会话进程组外仍有关联进程'],
+    'helper-active': ['A helper still has child processes', '辅助进程仍有子进程'],
+    'transport-owner': ['Cannot verify backend ownership', '无法确认后端进程归属'],
+    'app-server-owner': ['Cannot verify the app server or its helper', '无法确认执行器服务或辅助进程归属'],
+    'app-server-changed': ['The app server changed during the check', '探测期间执行器服务发生变化'],
+    'identity-changed': ['Process identity changed during the check', '探测期间进程身份发生变化'],
+    'transport-missing': ['Expected backend was not found', '未找到预期的后端进程'],
+    'process-read': ['Process information could not be read', '无法读取进程信息'],
+    'process-limit': ['Could not verify the full process scan', '无法完成进程范围核验'],
+    unsupported: ['Process checks are unavailable on this host', '当前主机不支持进程探测'],
+    unverified: ['Process status could not be verified', '进程状态未能核实'],
+};
+
+function BlockedTime({ since, zh }: { since: number; zh: boolean }) {
+    const [now, setNow] = React.useState(Date.now);
+    React.useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, []);
+    const seconds = Math.max(0, Math.floor((now - since) / 1000));
+    const minutes = Math.floor(seconds / 60);
+    return <Item title={zh ? '已阻塞' : 'Blocked for'} showChevron={false}
+        subtitle={zh ? `${minutes} 分 ${seconds % 60} 秒` : `${minutes}m ${seconds % 60}s`} />;
+}
+
 export function SessionSleepDetails({ session }: { session: Pick<Session, 'metadata' | 'active' | 'agentState'> }) {
     const language = getCurrentLanguage();
     const zh = language === 'zh-Hans' || language === 'zh-Hant';
@@ -39,6 +67,11 @@ export function SessionSleepDetails({ session }: { session: Pick<Session, 'metad
     const summary = projectSessionSleep(session.metadata ?? {}, {
         active: session.active, waitingForPermission: Object.keys(session.agentState?.requests ?? {}).length > 0,
     });
+    const monitoring = summary.phase === 'awake' || summary.phase === 'monitoring';
+    const block = monitoring && 'block' in summary ? summary.block : undefined;
+    const processCheck = block === 'background-process' || block === 'process-check-unavailable';
+    const detail = processCheck && 'processBlock' in summary ? summary.processBlock : undefined;
+    const processInfo = detail?.process;
     const phase = {
         unknown,
         inactive: label('Inactive', '已结束'),
@@ -60,10 +93,21 @@ export function SessionSleepDetails({ session }: { session: Pick<Session, 'metad
                             style: 'unit', unit: summary.idleMs % 60_000 === 0 ? 'minute' : 'second',
                         }).format(summary.idleMs / (summary.idleMs % 60_000 === 0 ? 60_000 : 1000)) : unknown} />
                     <Item title={label('Idle since', '空闲起算')} subtitle={timestamp(summary.idleSince)} showChevron={false} />
-                    <Item title={label('Expected sleep', '预计休眠')} subtitle={timestamp(summary.dueAt)} showChevron={false} />
+                    {monitoring && !block && <Item title={label('Expected sleep', '预计休眠')}
+                        subtitle={timestamp(summary.dueAt)} showChevron={false} />}
+                    {block && <>
+                        <Item title={label('Current blocker', '当前阻塞')}
+                            subtitle={detail ? label(...processReasons[detail.reason]) : label(...blocks[block])} showChevron={false} />
+                        {processCheck && <Item title={label('Process at last check', '探测时的进程')} showChevron={false}
+                            subtitle={processInfo
+                                ? `${processInfo.name === 'other' ? label('Name unavailable', '名称未知') : processInfo.name} · PID ${processInfo.pid}`
+                                : label('No verified process information', '未取得可核实的进程信息')} />}
+                        <Item title={label('Blocked since', '阻塞开始')} subtitle={timestamp(summary.blockedSince)} showChevron={false} />
+                        {summary.blockedSince && <BlockedTime since={summary.blockedSince} zh={zh} />}
+                    </>}
                     <Item title={label('Last check', '最近探测')} subtitle={timestamp(summary.probedAt)} showChevron={false} />
-                    {summary.block && <Item title={label('Current blocker', '当前阻塞')}
-                        subtitle={label(...blocks[summary.block])} showChevron={false} />}
+                    {block && <Item title={label('Next retry', '下次重试')} showChevron={false}
+                        subtitle={timestamp(summary.retryAt ?? (summary.idleSince && summary.probedAt ? summary.dueAt : undefined))} />}
                     <Item title={label('Last sleep', '最近休眠')} subtitle={timestamp(summary.sleepingAt)} showChevron={false} />
                     <Item title={label('Last wake', '最近唤醒')} subtitle={timestamp(summary.wokeAt)} showChevron={false} />
                 </>}

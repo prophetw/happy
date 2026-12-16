@@ -1,3 +1,4 @@
+import type { SessionSleep } from '@slopus/happy-wire';
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -186,7 +187,8 @@ async function win32TaskRunnerProcessesIdle(
         if (!snapshot) return blocked('process-read', runnerPID);
         const runner = snapshot.processes.get(runnerPID);
         const transport = snapshot.processes.get(transportPID);
-        if (!runner || !transport
+        if (!transport) return blocked('transport-missing');
+        if (!runner
             || runner.ownerSid !== snapshot.currentOwnerSid
             || transport.ownerSid !== snapshot.currentOwnerSid
             || transport.parentPid !== runnerPID) {
@@ -413,9 +415,32 @@ async function isBundledCodeModeHost(pid: number, serverExe: string) {
         && running.dev === installed.dev && running.ino === installed.ino;
 }
 
+type ProcessBlock = NonNullable<SessionSleep['processBlock']>;
 export type ProcessProbe = { idle: true; codeModeHost?: number; codeModeHostsChildless?: true }
-    | { idle: false; reason: string; pid?: number };
+    | { idle: false; reason: string; pid?: number; process?: ProcessBlock['process'] };
+
 const blocked = (reason: string, pid?: number): ProcessProbe => ({ idle: false, reason, pid });
+
+// Expose only a verified member of this runner group or a marked task child.
+// No argv, arbitrary executable names, unrelated PIDs or PID-only identity proofs.
+async function associatedBlock(child: Process, reason: string): Promise<ProcessProbe> {
+    const exe = basename(await readlink(procPath(child.pid) + '/exe'));
+    if (!await stillSame(child)) return blocked('identity-changed');
+    const name = ['node', 'nodejs'].includes(exe) ? 'node' : /^python(3(\.\d+)?)?$/.test(exe) ? 'python'
+        : ['sh', 'bash', 'dash', 'zsh'].includes(exe) ? 'shell' : exe === 'codex' ? 'codex'
+        : exe === 'codex-code-mode-host' ? 'code-mode-host' : 'other';
+    return { idle: false, reason, pid: child.pid, process: { name, pid: child.pid } };
+}
+
+async function isSessionBridge(child: Process, entrypoint: string, url?: string) {
+    if (!url || await readlink(procPath(child.pid) + '/exe') !== process.execPath) return false;
+    const argv = (await readFile(procPath(child.pid) + '/cmdline', 'utf8')).split('\0');
+    if (argv.at(-1) === '') argv.pop();
+    if (argv[0] !== process.execPath || argv.at(-3) !== entrypoint || argv.at(-2) !== '--url' || argv.at(-1) !== url) return false;
+    // The bin wrapper without Node flags would spawn another process.
+    const direct = argv.length === 6 && argv[1] === '--no-warnings' && argv[2] === '--no-deprecation';
+    return direct && await stillSame(child);
+}
 
 /** Check for children outside the app-server's own terminal/task inventory. */
 export async function taskRunnerProcessesIdle(
@@ -431,13 +456,15 @@ export async function taskRunnerProcessesIdle(
     try {
         const runner = await readLiveProcess(runnerPID);
         const transport = await readLiveProcess(transportPID);
-        if (runner?.group !== runnerPID || transport?.parent !== runnerPID || transport.group !== runnerPID
+        if (!transport) return blocked('transport-missing');
+        if (runner?.group !== runnerPID || transport.parent !== runnerPID || transport.group !== runnerPID
             || transport.start < runner.start) return blocked('transport-owner', transportPID);
         const marker = scopeMarker(scope);
         const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
         if (names.length > 32_768) return blocked('process-limit');
         const outside: { process: Process; tagged: boolean }[] = [];
         const servers: { process: Process; exe: string }[] = [];
+        const bridges: Process[] = [];
         for (const name of names) {
             pid = Number(name);
             if (pid === runnerPID || pid === transportPID) continue;
@@ -461,8 +488,11 @@ export async function taskRunnerProcessesIdle(
                     if (isStdioAppServer(args) && child.start >= transport.start) servers.push({ process: child, exe });
                     continue;
                 }
-                if ((name === 'node' || name === 'nodejs') && args.includes(bridgeEntrypoint)) continue;
-                return blocked('runner-group', pid);
+                if (args.includes(bridgeEntrypoint) && await isSessionBridge(child, bridgeEntrypoint, bridgeUrl)) {
+                    bridges.push(child);
+                    continue;
+                }
+                return await associatedBlock(child, 'runner-group');
             } catch (error) {
                 if (!gone(error) || await readLiveProcess(pid)) return blocked('process-read', pid);
             }
@@ -474,14 +504,14 @@ export async function taskRunnerProcessesIdle(
             || servers.some(server => entry.process.parent === server.process.pid));
         let codeModeHost: number | undefined;
         const codeModeHosts: Process[] = [];
-        if (detached.length) {
+        if (detached.length || bridges.length) {
             pid = transportPID;
             const path = procPath(transportPID);
             const exe = await readlink(path + '/exe');
             if (basename(exe) === 'codex' && isStdioAppServer((await readFile(path + '/cmdline', 'utf8')).split('\0'))) {
                 servers.push({ process: transport, exe });
             }
-            if (servers.length !== 1) return blocked('detached-task-process', detached[0].process.pid);
+            if (servers.length !== 1) return blocked('app-server-owner', transportPID);
             const server = servers[0];
             for (const owner of [runner, transport, server.process]) {
                 pid = owner.pid;
@@ -492,20 +522,25 @@ export async function taskRunnerProcessesIdle(
             for (const { process: child, tagged } of detached) {
                 pid = child.pid;
                 if (child.parent !== server.process.pid || child.start < server.process.start) {
-                    return blocked('detached-task-process', pid);
+                    return tagged ? await associatedBlock(child, 'detached-task-process') : blocked('app-server-owner', pid);
                 }
-                // Codex's MCP launcher strips the task environment and may
-                // give this session's own Happy bridge a separate group.
-                if (!tagged && bridgeUrl && await readlink(procPath(pid) + '/exe') === process.execPath) {
-                    const args = (await readFile(procPath(pid) + '/cmdline', 'utf8')).split('\0');
-                    if (args.includes(bridgeEntrypoint) && args[args.indexOf('--url') + 1] === bridgeUrl
-                        && await stillSame(child)) continue;
+                // Codex versions differ in whether they forward the workspace marker.
+                // Require the exact session endpoint and verified server in either case.
+                if (await isSessionBridge(child, bridgeEntrypoint, bridgeUrl)) {
+                    bridges.push(child);
+                    continue;
                 }
-                if (!tagged || !await isBundledCodeModeHost(pid, server.exe) || !await stillSame(child)) {
-                    return blocked('detached-task-process', pid);
+                if (!tagged || !await isBundledCodeModeHost(pid, server.exe)) {
+                    return await associatedBlock(child, 'detached-task-process');
                 }
+                if (!await stillSame(child)) return blocked('identity-changed', pid);
                 codeModeHost ??= pid;
                 codeModeHosts.push(child);
+            }
+            for (const bridge of bridges) {
+                if (bridge.parent !== server.process.pid || bridge.start < server.process.start) return blocked('app-server-owner', bridge.pid);
+                if (outside.some(entry => entry.process.parent === bridge.pid)) return blocked('helper-active', bridge.pid);
+                if (!await stillSame(bridge)) return blocked('identity-changed');
             }
             pid = server.process.pid;
             if (!await stillSame(server.process) || await readlink(procPath(pid) + '/exe') !== server.exe) {
@@ -518,7 +553,7 @@ export async function taskRunnerProcessesIdle(
         const codeModeChild = outside.find(entry => codeModeHostPids.has(entry.process.parent));
         if (codeModeChild) return blocked('detached-task-process', codeModeChild.process.pid);
         pid = transportPID;
-        if (!await stillSame(transport) || !await stillSame(runner)) return blocked('transport-owner', pid);
+        if (!await stillSame(transport) || !await stillSame(runner)) return blocked('identity-changed', pid);
         return {
             idle: true,
             codeModeHost,
@@ -551,7 +586,9 @@ async function taskProcessesIdle(
         const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
         const runnerStartedAt = Number((await readProcessStat('/proc/self'))[19]);
         if (names.length > 32_768 || !Number.isSafeInteger(runnerStartedAt)) return blocked('process-limit');
-        let transportSeen = false;
+        let transport: Process | undefined;
+        const bridges: Process[] = [];
+        const parents = new Set<number>();
         for (const name of names) {
             pid = Number(name);
             if (pid === runnerPID) continue;
@@ -560,28 +597,38 @@ async function taskProcessesIdle(
                 if ((await stat(path)).uid !== uid) continue;
                 const child = await readLiveProcess(pid);
                 if (!child) continue;
-                if (!transportSeen && child.parent === runnerPID && child.group === runnerPID && await isBackend(pid, path)) {
-                    transportSeen = true;
+                parents.add(child.parent);
+                if (!transport && child.parent === runnerPID && child.group === runnerPID && await isBackend(pid, path)) {
+                    if (child.start < runnerStartedAt) return blocked('transport-owner');
+                    transport = child;
                     continue;
                 }
                 if (child.group === runnerPID || child.parent === runnerPID || child.parent === companion?.parent) {
-                    if (!companion || child.parent !== companion.parent) return blocked('runner-group', pid);
-                    const args = (await readFile(path + '/cmdline', 'utf8')).split('\0');
-                    const exe = basename(await readlink(path + '/exe'));
-                    const node = exe === 'node' || exe === 'nodejs';
-                    if (node && args.includes(companion.entrypoint) && args.includes(companion.url)) continue;
-                    return blocked('runner-group', pid);
+                    if (companion && child.parent === companion.parent
+                        && await isSessionBridge(child, companion.entrypoint, companion.url)) {
+                        bridges.push(child);
+                        continue;
+                    }
+                    if (child.group !== runnerPID && child.parent !== runnerPID) return blocked('runner-group', pid);
+                    return await associatedBlock(child, 'runner-group');
                 }
                 // An older process in another group could not inherit this task.
                 if (child.start < runnerStartedAt) continue;
                 const probe = await probeOutsideTaskMarker(pid, child.start, marker);
                 if (probe.status === 'unreadable') return blocked('process-read', pid);
-                if (probe.status === 'ok' && probe.tagged) return blocked('detached-task-process', pid);
+                if (probe.status === 'ok' && probe.tagged) return await associatedBlock(child, 'detached-task-process');
             } catch (error) {
                 if (!gone(error) || await readLiveProcess(pid)) return blocked('process-read', pid);
             }
         }
-        return transportSeen ? { idle: true } : blocked('transport-missing');
+        if (!transport) return blocked('transport-missing');
+        if (!await stillSame(transport) || !await isBackend(transport.pid, procPath(transport.pid))) return blocked('identity-changed');
+        for (const bridge of bridges) {
+            if (bridge.start < transport.start) return blocked('transport-owner');
+            if (parents.has(bridge.pid)) return blocked('helper-active', bridge.pid);
+            if (!await stillSame(bridge)) return blocked('identity-changed');
+        }
+        return { idle: true };
     } catch {
         return blocked('process-read', pid);
     }

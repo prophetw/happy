@@ -1156,7 +1156,7 @@ export class CodexAppServerClient {
         return await this.request('thread/read', params, opts.timeoutMs) as ReadConversationResponse;
     }
 
-    async readSleepReadyThread(threadId: string, checkProcesses?: () => Promise<ProcessProbe>): Promise<Thread | null> {
+    async readSleepReadyThread(threadId: string, checkProcesses?: () => Promise<ProcessProbe>, onActive?: () => void): Promise<Thread | null> {
         const transport = this.process;
         const timeoutMs = 5_000;
         const readIdleThread = async (id: string): Promise<Thread | null> => {
@@ -1165,6 +1165,9 @@ export class CodexAppServerClient {
                 this.request('thread/goal/get', { threadId: id }, timeoutMs) as Promise<{ goal?: ThreadGoal | null }>,
                 this.request('thread/backgroundTerminals/list', { threadId: id }, timeoutMs) as Promise<{ data: unknown[]; nextCursor?: string | null }>,
             ]);
+            if (read.thread?.id === id && (read.thread.status?.type === 'active'
+                || (goal.goal?.threadId === id && goal.goal.status === 'active')
+                || (Array.isArray(terminals.data) && terminals.data.length > 0))) onActive?.();
             if (read.thread?.id !== id || read.thread.status?.type !== 'idle'
                 || (goal.goal !== null && (goal.goal?.status !== 'complete' || goal.goal.threadId !== id))
                 || !Array.isArray(terminals.data) || terminals.data.length !== 0 || terminals.nextCursor != null) return null;

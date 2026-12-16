@@ -114,15 +114,54 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
         expect(probe).not.toHaveProperty('codeModeHostsChildless');
     });
 
-    it('recognizes this app-server’s unmarked Happy MCP bridge with its bound URL', async () => {
+    it.each([true, false])('accepts only this app-server’s childless Happy bridge (tagged=%s)', async tagged => {
         const rows = fixture();
         const pid = helper + 1;
         rows.set(pid, {
             parent: server, group: pid, start: 105, exe: process.execPath,
-            args: [process.execPath, bridge, '--url', 'http://127.0.0.1:2000'], tagged: false,
+            args: [process.execPath, '--no-warnings', '--no-deprecation', bridge, '--url', 'http://127.0.0.1:2000'], tagged,
         });
         expect(await taskRunnerProcessesIdle(transport, workspace, bridge, 'http://127.0.0.1:2000')).toMatchObject({ idle: true });
         expect(await taskRunnerProcessesIdle(transport, workspace, bridge, 'http://127.0.0.1:3000')).toMatchObject({ idle: false, pid });
+        const extra = pid + 1;
+        rows.set(extra, { parent: pid, group: extra, start: 110, exe: '/usr/bin/bash', args: ['bash'], tagged: false });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge, 'http://127.0.0.1:2000')).toMatchObject({ idle: false, reason: 'helper-active' });
+        rows.delete(extra);
+        rows.get(pid)!.args.splice(1, 0, '--require', '/unverified');
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge, 'http://127.0.0.1:2000')).toMatchObject({ idle: false, pid });
+    });
+
+    it('withholds a reused PID and never exposes a raw process title', async () => {
+        const rows = fixture();
+        rows.get(helper)!.exe = '/private/title';
+        rows.get(helper)!.group = runner;
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toMatchObject({
+            idle: false, process: { name: 'other', pid: helper },
+        });
+        const original = vi.mocked(readlink).getMockImplementation()!;
+        vi.mocked(readlink).mockImplementation(async (...args) => {
+            if (args[0] === `/proc/${helper}/exe`) rows.get(helper)!.start++;
+            return original(...args);
+        });
+        expect(await taskRunnerProcessesIdle(transport, workspace, bridge)).toEqual({ idle: false, reason: 'identity-changed' });
+    });
+
+    it.each(['claude', 'agy', 'codebuddy'])('checks the selected %s backend and protects extra processes', async agent => {
+        const rows = fixture();
+        rows.delete(server);
+        rows.delete(helper);
+        const url = 'http://127.0.0.1:2000';
+        const backend = agent === 'claude' ? '/usr/bin/dash' : transport;
+        const probe = () => taskBackendIdle(workspace, backend, agent === 'codebuddy' ? { entrypoint: bridge, url } : undefined);
+        expect(await probe()).toEqual({ idle: true });
+        rows.set(helper, { parent: transport, group: runner, start: 103, exe: process.execPath,
+            args: [process.execPath, '--no-warnings', '--no-deprecation', bridge, '--url', url], tagged: true });
+        expect((await probe()).idle).toBe(agent === 'codebuddy');
+        rows.get(helper)!.args.push('unexpected');
+        expect(await probe()).toMatchObject({ idle: false, reason: 'runner-group', process: { pid: helper, name: 'node' } });
+        rows.delete(helper);
+        rows.delete(transport);
+        expect(await probe()).toMatchObject({ idle: false, reason: 'transport-missing' });
     });
 
     it.each([
@@ -260,6 +299,6 @@ describe.skipIf(process.platform !== 'linux')('Codex task sleep process ownershi
 
         rows.get(transient)!.unreadable = false;
         rows.get(transient)!.tagged = true;
-        expect(await taskBackendIdle(workspace, transport)).toEqual({ idle: false, reason: 'detached-task-process', pid: transient });
+        expect(await taskBackendIdle(workspace, transport)).toMatchObject({ idle: false, reason: 'detached-task-process', pid: transient, process: { pid: transient, name: 'other' } });
     });
 });

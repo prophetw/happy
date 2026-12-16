@@ -24,8 +24,11 @@ describe('Happy MCP tools', () => {
             expect((await mcp.listTools()).tools.map(tool => tool.name)).toEqual(['change_title']);
             expect(server.toolNames).toEqual(['change_title']);
             expect(client.rpcHandlerManager.registerHandler).not.toHaveBeenCalled();
+            expect(server.busy()).toBe(false);
+            client.sendClaudeSessionMessage.mockImplementation(() => { expect(server.busy()).toBe(true); });
             const result = await mcp.callTool({ name: 'change_title', arguments: { title: 'New task' } });
             expect(result.isError).not.toBe(true);
+            await vi.waitFor(() => expect(server.busy()).toBe(false));
             expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'summary', summary: 'New task' }));
         } finally {
             await mcp.close();

@@ -1100,12 +1100,12 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             }
             if (taskSleep && sleepScope) {
                 taskSleep.completed(sequence, threadID);
-                if (await taskSleep.trySleep(() => nativeIdle() && noPendingInput(sequence), async id => {
+                if (await taskSleep.trySleep(() => !happyServer.busy?.() && nativeIdle() && noPendingInput(sequence), async id => {
                     if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
                     const processes = await taskBackendIdle(sleepScope, realpathSync(resolveClaudeCodeExecutable()));
                     if (!processes.idle) {
                         logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-                        return processes.reason === 'process-read' ? 'retry' : 'background-process';
+                        return processes;
                     }
                     const file = await open(join(getProjectPath(workingDirectory), id + '.jsonl'), 'r');
                     try {

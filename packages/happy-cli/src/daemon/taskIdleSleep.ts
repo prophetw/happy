@@ -1,10 +1,11 @@
+import type { ProcessProbe } from '@/codex/taskSleepProcesses';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { Metadata, Session as ApiSession } from '@/api/types';
 import { encodeBase64 } from '@/api/encryption';
 import { logger } from '@/ui/logger';
 import { nativeSleepSessionId } from './codexSleep';
 import { notifyDaemonSessionStarted, requestCodexSessionSleep } from './controlClient';
-import { idleSleepDelay, nextSleepRetryDelayMs, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from './sessionSleepPolicy';
+import { clearedBlock, processSleepBlock, sleepObservationAfter, type SleepObservation, idleSleepDelay, nextSleepRetryDelayMs, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from './sessionSleepPolicy';
 import type { SessionSleep, SessionSleepBlock } from '@slopus/happy-wire';
 import { isWin32HostOrTest } from 'happy-agent/automation';
 import type { CodexSessionSleepRequest } from './types';
@@ -58,8 +59,9 @@ export function createTaskIdleSleep(
     let checkpoint: { seq: number; nativeId: string; idleSince?: number; idleSinceWall?: number; retryAt?: number; retryCount: number } | undefined;
     let wakeConfirmed = wakeAfterSeq === undefined;
     let closing = false;
-    let probe: Pick<SessionSleep, 'probedAt' | 'block' | 'idleSince' | 'dueAt'> = { block: 'awaiting-completed-turn' };
-    const publish = (next: typeof probe) => {
+    let probe: SleepObservation = { block: 'awaiting-completed-turn' };
+    const publish = (change: SleepObservation) => {
+        const next = sleepObservationAfter(probe, change);
         if (!settings || Object.keys({ ...probe, ...next }).every(key => probe[key as keyof typeof probe] === next[key as keyof typeof probe])) return;
         probe = next;
         void session.updateMetadata(current => current.hostPid === process.pid && current.lifecycleState === 'running'
@@ -67,7 +69,7 @@ export function createTaskIdleSleep(
             .catch(error => logger.debug('[Session sleep] Could not publish idle state:', error));
     };
     const stopped = (block: SessionSleepBlock, probedAt = probe.probedAt) =>
-        publish({ idleSince: undefined, dueAt: undefined, probedAt, block });
+        publish({ idleSince: undefined, dueAt: undefined, probedAt, block, retryAt: undefined });
 
     return {
         get closing() { return closing; },
@@ -118,13 +120,13 @@ export function createTaskIdleSleep(
             if (settings) {
                 await session.updateMetadata(current => {
                     if (!ownsWake()) throw new Error('Session changed during wake');
-                    return { ...current, sleep: { ...previous, ...current.sleep, ...settings.policy, wokeAt: Date.now(),
+                    return { ...current, sleep: { ...previous, ...current.sleep, ...settings.policy, ...clearedBlock, wokeAt: Date.now(),
                         idleSince: undefined, dueAt: undefined, block: 'pending-input' } };
                 }, true);
             }
             session.resumeMessageReception();
         },
-        async trySleep(isIdle: () => boolean, nativeReady: (nativeId: string) => Promise<boolean | 'retry' | SessionSleepBlock>) {
+        async trySleep(isIdle: () => boolean, nativeReady: (nativeId: string) => Promise<boolean | 'retry' | SessionSleepBlock | Extract<ProcessProbe, { idle: false }>>) {
             const saved = checkpoint;
             if (!saved) return false;
             const { seq, nativeId } = saved;
@@ -146,12 +148,13 @@ export function createTaskIdleSleep(
                 stopped(block, probedAt);
                 return false;
             };
-            const scheduleRetry = (block: SessionSleepBlock, probedAt = probe.probedAt, transient = false) => {
+            const scheduleRetry = (block: SessionSleepBlock, probedAt = probe.probedAt, transient = false, processBlock?: SessionSleep['processBlock']) => {
                 const backoff = nextSleepRetryDelayMs(saved.retryCount, delay, transient);
                 saved.retryCount += 1;
                 saved.retryAt = performance.now() + backoff;
-                const dueAt = saved.idleSinceWall !== undefined ? Date.now() + backoff : undefined;
-                publish({ idleSince: saved.idleSinceWall, dueAt, probedAt, block });
+                const retryAt = Date.now() + backoff;
+                const dueAt = saved.idleSinceWall !== undefined ? retryAt : undefined;
+                publish({ idleSince: saved.idleSinceWall, dueAt, retryAt, probedAt, block, processBlock });
                 return false;
             };
             // A background usage envelope can briefly reopen the outbox. It
@@ -159,7 +162,11 @@ export function createTaskIdleSleep(
             const readyToProbe = (probedAt = probe.probedAt) => {
                 if (!stillIdle('running')) return resetIdleBaseline(activeBlock(), probedAt);
                 if (!session.hasConfirmedOutbox()) {
-                    publish({ ...probe, probedAt, block: 'unconfirmed-output' });
+                    const now = Date.now();
+                    if (probe.block !== 'unconfirmed-output' || !probe.retryAt || now >= probe.retryAt) {
+                        publish({ probedAt: now, block: 'unconfirmed-output', processBlock: undefined,
+                            retryAt: now + recheckDelay });
+                    }
                     return false;
                 }
                 if (probe.block === 'unconfirmed-output') publish({ ...probe, probedAt, block: undefined });
@@ -174,6 +181,10 @@ export function createTaskIdleSleep(
                     if (ready === true) {
                         publish({ ...probe, probedAt, block: undefined });
                         return true;
+                    }
+                    if (typeof ready === 'object') {
+                        const result = processSleepBlock(ready);
+                        return scheduleRetry(result.block, probedAt, result.transient, result.processBlock);
                     }
                     const block: SessionSleepBlock = ready === 'retry' ? 'process-check-unavailable'
                         : ready || 'native-session-unavailable';
@@ -239,7 +250,7 @@ export function createTaskIdleSleep(
                 await session.updateMetadata(current => {
                     if (!stillIdle('running')) throw new Error('Task changed during sleep');
                     return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now(),
-                        ...(current.sleep && { sleep: { ...current.sleep, sleepingAt: undefined, block: undefined } }) };
+                        ...(current.sleep && { sleep: { ...current.sleep, sleepingAt: undefined, ...clearedBlock } }) };
                 }, true);
                 if (!stillIdle('sleeping')) return resume('pending-input');
                 if (!await session.confirmSleepCheckpoint(seq, { waitForReceipts: false })) return resume('relay-checkpoint');

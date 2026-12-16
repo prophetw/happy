@@ -79,9 +79,13 @@ export async function startHappyServer(client: ApiSessionClient) {
 }
 
 export async function startSessionMcp(create: () => McpServer, path = '/') {
+    let activeRequests = 0;
     const server = createServer(async (req, res) => {
         if (req.url?.split('?',1)[0] !== path) { res.writeHead(404).end(); return; }
+        // The idle SSE stream may remain open for the lifetime of the transport.
+        // Count command handling even when the caller disconnects before completion.
         const mcp = create();
+        if (req.method === 'POST') activeRequests++;
         try {
             const transport = new StreamableHTTPServerTransport({
                 sessionIdGenerator: undefined
@@ -98,6 +102,8 @@ export async function startSessionMcp(create: () => McpServer, path = '/') {
                 res.writeHead(500).end();
             }
             mcp.close();
+        } finally {
+            if (req.method === 'POST') activeRequests--;
         }
     });
 
@@ -108,5 +114,5 @@ export async function startSessionMcp(create: () => McpServer, path = '/') {
         });
     });
 
-    return { url: baseUrl.toString(), stop: () => { server.close(); } };
+    return { url: baseUrl.toString(), busy: () => activeRequests > 0, stop: () => { server.close(); } };
 }

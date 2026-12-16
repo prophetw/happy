@@ -755,7 +755,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           const processes = await taskBackendIdle(sleepScope, pid);
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-            return processes.reason === 'process-read' ? 'retry' : 'background-process';
+            return processes;
           }
           return true;
         },

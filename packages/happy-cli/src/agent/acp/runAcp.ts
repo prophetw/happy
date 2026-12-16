@@ -1205,14 +1205,14 @@ export async function runAcp(opts: {
     while (!shouldExit) {
       const signal = abortController.signal;
       if (taskSleep && sleepWorkspace && await taskSleep.trySleep(
-        () => !shouldExit && !signal.aborted && !thinking && !pendingTurn && messageQueue.size() === 0,
+        () => !shouldExit && !signal.aborted && !happyServer.busy?.() && !thinking && !pendingTurn && messageQueue.size() === 0,
         async id => {
           const pid = backend.idleProcessPID();
           if (!pid) return false;
           const processes = await taskBackendIdle(sleepWorkspace, pid, { entrypoint: bridgeEntrypoint, url: happyServer.url });
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
-            return processes.reason === 'process-read' ? 'retry' : 'background-process';
+            return processes;
           }
           return await confirmCodeBuddyTranscript(id);
         },

@@ -143,7 +143,9 @@ describe('CodexAppServerClient sandbox integration', () => {
         try {
             await client.connect();
             await client.startThread({ cwd: '/fixture' });
-            expect(await client.readSleepReadyThread(parentThreadId)).toBeNull();
+            const active = vi.fn();
+            expect(await client.readSleepReadyThread(parentThreadId, undefined, active)).toBeNull();
+            expect(active).toHaveBeenCalledOnce();
             childHasTerminal = false;
             expect(await client.readSleepReadyThread(parentThreadId)).toMatchObject({ id: parentThreadId });
         } finally {
