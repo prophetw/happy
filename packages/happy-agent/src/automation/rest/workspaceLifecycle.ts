@@ -1233,11 +1233,31 @@ export class WorkspaceLifecycle {
                 this.ownership(w,false,false);
                 // Retired workspaces can have all their tasks in the encrypted cold shards.
                 const archived=retired ? (history??=this.queue.tasks()).filter(t=>t.workspaceID===id) : [];
+                if(initial.others.length) history??=this.queue.tasks();
                 const check=()=>{
-                    const s=this.snapshot(id);
+                    const s=this.queue.transaction(state=>{
+                        const view=this.snapshotFor(state,id);
+                        // A completed legacy inspection of the enclosing state directory is not a
+                        // lease on every child. Never exempt peers inside the managed queue.
+                        for(const other of view.others) {
+                            if(!history||other.execution.mode!=='legacy'||other.root!==other.cwd||other.cwd===this.queue.directory
+                                ||!inside(this.queue.directory,other.cwd)||other.stage!=='ready'||other.closeoutHeld)
+                                error('WORKSPACE_PEER_REFERENCE');
+                            const prior=history.filter(t=>t.workspaceID===other.id);
+                            if(!prior.length||[...prior,...state.tasks.filter(t=>t.workspaceID===other.id||t.sessionID===other.sessionID)]
+                                .some(t=>!terminalTask(t)||!t.finishedAt||t.sleepLease||holdsReviewCheckout(t)))
+                                error('WORKSPACE_PEER_REFERENCE');
+                        }
+                        // A persisted cancellation receipt remains in the ledger after its tasks settle.
+                        for(const cancel of state.cancellations.filter(c=>c.grantID===w.grantID&&c.sessionID===w.sessionID)) {
+                            if(!cancel.taskIDs.length||cancel.taskIDs.some(key=>!view.tasks.some(t=>t.id===key&&t.state==='cancelled'
+                                &&t.finishedAt&&!t.sleepLease))) error('WORKSPACE_PENDING_CANCELLATION');
+                        }
+                        return view;
+                    },true);
                     if(!grants.has(s.workspace.grantID)||this.binding(s.workspace)!==this.binding(w)
                         ||fingerprint(s.workspace.retirement??null)!==fingerprint(w.retirement??null)
-                        ||s.workspace.closeoutHeld||s.related.length||s.others.length||s.cancellations.length
+                        ||s.workspace.closeoutHeld||s.related.length
                         ||s.tasks.some(t=>t.sessionID!==w.sessionID)||this.taskDigest(initial)!==this.taskDigest(s)
                         ||(!retired && this.now()<disposableAt(s.tasks))) error('WORKSPACE_RETAINED');
                     if(retired && (!archived.length || [...archived,...s.tasks].some(t=>t.grantID!==w.grantID ||

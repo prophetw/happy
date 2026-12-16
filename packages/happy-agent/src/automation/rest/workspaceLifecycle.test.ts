@@ -1482,3 +1482,24 @@ it('reviews a named legacy checkout once and starts the full recovery period at 
     expect(existsSync(join(dir,'checkout'))).toBe(false);
     expect(store.get('prepared')).toEqual(prepared);
 });
+
+it('distinguishes finished ancestor inspection and settled cancellation from live leases',async()=>{
+    const f=await fixture(), m=f.manager({allowDiscard:true});
+    const run=()=>m.reapDerived(join(f.root,'archive'),'owner',new Set(['grant']));
+    const peer=await prepareWorkspace(f.queue,{requestID:'inspection',grantID:'grant',projectID:'project',root:f.root,execution:{mode:'legacy'}});
+    const t=f.queue.enqueue({requestID:'inspect',grantID:'grant',workerID:'worker',sessionID:'other',workspaceID:peer.id,
+        authorization:'',text:'fixture',resources:workspaceResources(peer,'other')});
+    const dir=join(f.w.temporaryDirectory,'metro-cache','af');
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,'a'.repeat(70)),Buffer.alloc(4096));
+    f.queue.update(f.task.id,v=>{v.state='cancelled';v.finishedAt=1000;});
+    f.advance(86400000);
+    expect((await run()).removed).toBe(0);
+    f.queue.update(t.id,v=>{v.state='completed';v.finishedAt=1000;});
+    f.queue.transaction(s=>s.cancellations.push({requestID:'c',grantID:'grant',sessionID:'session',
+        fingerprint:'a'.repeat(64),taskIDs:[t.id]}));
+    expect((await run()).removed).toBe(0);
+    f.queue.transaction(s=>{s.cancellations[0].taskIDs=[f.task.id];});
+    const final=await run();
+    expect(final.removed,JSON.stringify(final)).toBe(1);
+});
