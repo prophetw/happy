@@ -971,6 +971,8 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toContain('dot_memory_');
         expect(instructions).toContain('happy_host_task 在原目录只读调查');
         expect(instructions).toContain('普通问答不派活');
+        expect(instructions).toMatch(/首行 \/dispatch、自然语言或分组点名.*userLaunchRequest/);
+        expect(instructions).toMatch(/交给你决定.*本 Dot 默认值、Worker 默认值.*两者都不可用才按任务从授权目录选择/);
         expect(instructions).not.toMatch(/happy_host_(disk_usage|scan_status|scan_cancel)/);
         expect(instructions).toContain('只有用户级(user)和当前Dot级(dot)两层');
         expect(instructions).toContain('缺省保守使用dot');
