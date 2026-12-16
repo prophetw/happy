@@ -17,6 +17,11 @@ private func machine(
     )
 }
 
+private func jsonValue(_ text: String) -> JSONValue {
+    // swiftlint:disable:next force_try
+    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+}
+
 private func profile(
     firstName: String? = nil,
     lastName: String? = nil,
@@ -289,6 +294,58 @@ final class AgentsPageTests: XCTestCase {
     func testUnknownCLIDescribesTheOlderDefaults() {
         let model = AgentsPage.fields(.claude, overrides: [:], cliVersion: nil)[1]
         XCTAssertEqual(model.detail, "Default (Opus 5)")
+    }
+
+    func testCodexSettingsUseDynamicMachineCatalogAndKeepUnknownModelsCustom() {
+        let metadata = jsonValue("""
+        {
+          "codexModels": {
+            "currentCode": "gpt-6.3-astra",
+            "detectedAt": 1000,
+            "options": [
+              { "code": "gpt-6.3-astra", "value": "GPT-6.3 Astra", "thinkingLevels": ["low", "high", "max"], "defaultThinkingLevel": "high" },
+              { "code": "gpt-6.2-sol", "value": "GPT-6.2-Sol", "description": null, "thinkingLevels": ["low", "medium", "high"], "defaultThinkingLevel": "medium" },
+              { "code": "gpt-9-unseen", "value": "GPT-9 Unseen", "description": "Future", "thinkingLevels": ["minimal", "ultra"], "defaultThinkingLevel": "ultra" }
+            ]
+          }
+        }
+        """)
+        let overrides: [String: JSONValue] = ["codex": .object(["modelMode": .string("gpt-6.2-sol")])]
+        let fields = AgentsPage.fields(.codex, overrides: overrides, cliVersion: "1.2.6", machineMetadata: metadata)
+        let model = fields[1]
+        XCTAssertEqual(model.options.map(\.key), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-9-unseen"])
+        XCTAssertEqual(model.detail, "GPT-6.2-Sol")
+        XCTAssertNil(model.customModel)
+        XCTAssertFalse(model.options.contains { $0.description == "custom model" })
+        XCTAssertEqual(fields[2].options.map(\.key), ["low", "medium", "high"])
+
+        let unknown: [String: JSONValue] = ["codex": .object(["modelMode": .string("my-custom")])]
+        let custom = AgentsPage.fields(.codex, overrides: unknown, cliVersion: "1.2.6", machineMetadata: metadata)[1]
+        XCTAssertEqual(custom.options.last, AgentDefaults.Option("my-custom", "my-custom", "custom model"))
+        XCTAssertEqual(custom.detail, "my-custom")
+    }
+
+    func testSettingsCatalogSourcePrefersOnlineFreshMachine() {
+        let now: Int64 = 1_000_000_000
+        let catalog = { (code: String, detectedAt: Int64) in
+            JSONValue.object(["codexModels": .object([
+                "currentCode": .string(code),
+                "detectedAt": .number(Double(detectedAt)),
+                "options": .array([.object([
+                    "code": .string(code), "value": .string(code),
+                    "thinkingLevels": .array([.string("low")]),
+                    "defaultThinkingLevel": .string("low"),
+                ])]),
+            ])])
+        }
+        let freshOnline = machine("m-fresh", active: true, ["displayName": .string("Zulu"), "codexModels": catalog("fresh", now - 60_000)["codexModels"]!])
+        let staleOnline = machine("m-stale", active: true, ["displayName": .string("Alpha"), "codexModels": catalog("stale", now - 2 * 60 * 60 * 1000)["codexModels"]!])
+        let freshOffline = machine("m-offline", active: false, activeAt: 9, ["displayName": .string("000"), "codexModels": catalog("offline", now)["codexModels"]!])
+        let freshOnlineAlpha = machine("m-alpha", active: true, ["displayName": .string("Alpha"), "codexModels": catalog("alpha", now - 120_000)["codexModels"]!])
+
+        XCTAssertEqual(AgentsPage.selectCatalogSource([staleOnline, freshOnline, freshOffline], agent: .codex, now: now)?.machineId, "m-fresh")
+        XCTAssertEqual(AgentsPage.selectCatalogSource([staleOnline, freshOffline], agent: .codex, now: now)?.machineId, "m-stale")
+        XCTAssertEqual(AgentsPage.selectCatalogSource([freshOnline, freshOnlineAlpha], agent: .codex, now: now)?.machineId, "m-alpha")
     }
 }
 

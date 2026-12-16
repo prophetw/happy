@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from './agentSettingsCatalog';
+import { selectAgentCatalogMetadata, selectAgentCatalogSource, sortAgentSettingsMachineChoices } from './agentSettingsCatalog';
 import type { MachineChoice } from './machineChoices';
 import type { Machine, MachineMetadata } from './storageTypes';
 
@@ -103,5 +103,26 @@ describe('agentSettingsCatalog', () => {
         expect(selectAgentCatalogMetadata(choices, 'gemini')).toBeUndefined();
         expect(selectAgentCatalogMetadata(choices, 'openclaw')).toBeUndefined();
         expect(selectAgentCatalogMetadata(choices, 'dsh')).toBeUndefined();
+    });
+
+    it('prefers an online fresh catalog and never lets offline metadata override an online one', () => {
+        const now = 1_000_000_000;
+        const catalog = (code: string) => ({
+            currentCode: code,
+            options: [{ code, value: code, description: null, thinkingLevels: ['low'], defaultThinkingLevel: 'low' }],
+        });
+        const freshOnline = makeChoice('m-fresh', 'Zulu', { codexModels: { ...catalog('fresh-model'), detectedAt: now - 60_000 } }, true);
+        const staleOnline = makeChoice('m-stale', 'Alpha', { codexModels: { ...catalog('stale-model'), detectedAt: now - 2 * 60 * 60 * 1000 } }, true);
+        const freshOffline = makeChoice('m-offline', '000', { codexModels: { ...catalog('offline-model'), detectedAt: now } }, false);
+
+        const choices = sortAgentSettingsMachineChoices([staleOnline, freshOnline, freshOffline]);
+        expect(selectAgentCatalogSource(choices, 'codex', now)).toMatchObject({
+            machineId: 'm-fresh', machineName: 'Zulu', online: true, fresh: true,
+        });
+        expect(selectAgentCatalogSource(choices, 'codex', now)?.metadata.codexModels?.options[0]?.code).toBe('fresh-model');
+
+        const noFreshOnline = sortAgentSettingsMachineChoices([staleOnline, freshOffline]);
+        expect(selectAgentCatalogSource(noFreshOnline, 'codex', now)?.machineId).toBe('m-stale');
+        expect(selectAgentCatalogSource(noFreshOnline, 'codex', now)?.fresh).toBe(false);
     });
 });

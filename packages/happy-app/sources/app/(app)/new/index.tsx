@@ -62,7 +62,7 @@ import {
 } from '@/sync/machineChoices';
 import {
     getMachinePermissionModes,
-    getMachineModelModes,
+    resolveAgentModelCatalog,
     getEffortLevelsForModel,
     getSupportsWorktree,
     type PermissionMode,
@@ -1184,12 +1184,12 @@ function NewSessionScreen() {
         : resolveAgentDefaultConfig(agentDefaultOverrides, selectedAgent, happyCliVersion), [agentDefaultOverrides, happyCliVersion, selectedAgent, rigCreation]);
     // Model options follow the computer that will spawn the session.
     const modelModes = React.useMemo<ModelMode[]>(
-        () => rigCreation?.models ?? getMachineModelModes(
-            selectedAgent,
-            selectedChoice?.happyMachine?.metadata,
-            t,
-            effectiveAgentDefaults.modelMode,
-        ),
+        () => rigCreation?.models ?? resolveAgentModelCatalog({
+            flavor: selectedAgent,
+            translate: t,
+            machineMetadata: selectedChoice?.happyMachine?.metadata,
+            configuredModelKey: effectiveAgentDefaults.modelMode,
+        }).models,
         [selectedAgent, selectedChoice, effectiveAgentDefaults.modelMode, rigCreation],
     );
 

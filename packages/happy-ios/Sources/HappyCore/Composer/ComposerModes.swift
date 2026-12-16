@@ -61,7 +61,12 @@ public struct ComposerModes: Equatable, Sendable {
     /// fall back to their own published selection instead of the defaults.
     /// Nil metadata is a session that doesn't exist yet: every row falls
     /// back to the defaults.
-    public init(metadata: JSONValue?, picks: ComposerPicks, agentDefaultOverrides: [String: JSONValue]) {
+    public init(
+        metadata: JSONValue?,
+        picks: ComposerPicks,
+        agentDefaultOverrides: [String: JSONValue],
+        machineMetadata: JSONValue? = nil
+    ) {
         typealias Options = ModelModeOptions
         let flavor = metadata?["flavor"]?.stringValue
         let cliVersion = metadata?["version"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
@@ -74,7 +79,8 @@ public struct ComposerModes: Equatable, Sendable {
         let availableModels = Options.availableModels(
             flavor: flavor,
             metadata: metadata,
-            selectedKey: sessionModelMode ?? (isRig ? nil : defaults.modelMode)
+            selectedKey: sessionModelMode ?? (isRig ? nil : defaults.modelMode),
+            machineMetadata: machineMetadata
         )
         let availableModes = Options.availablePermissionModes(flavor: flavor, metadata: metadata, selectedKey: picks.permissionMode)
 
@@ -95,7 +101,12 @@ public struct ComposerModes: Equatable, Sendable {
         ])
 
         let modelKey = modelMode?.key ?? "default"
-        let availableEffortLevels = Options.effortLevelsForModel(flavor: flavor, modelKey: modelKey, metadata: metadata)
+        let availableEffortLevels = Options.effortLevelsForModel(
+            flavor: flavor,
+            modelKey: modelKey,
+            metadata: metadata,
+            machineMetadata: machineMetadata
+        )
         let effortLevel = Options.resolveCurrentOption(availableEffortLevels, preferredKeys: [
             picks.effortLevel,
             isRig ? RigCatalog.reasoningSelection(metadata, modelKey: modelKey) : defaults.effortLevel,
@@ -122,7 +133,8 @@ public struct ComposerModes: Equatable, Sendable {
         agentType: String,
         picks: ComposerPicks,
         agentDefaultOverrides: [String: JSONValue],
-        cliVersion: String?
+        cliVersion: String?,
+        machineMetadata: JSONValue? = nil
     ) -> ComposerModes {
         typealias Options = ModelModeOptions
         let agent = AgentDefaults.Agent(flavor: agentType)
@@ -132,11 +144,13 @@ public struct ComposerModes: Equatable, Sendable {
             Options.hardcodedPermissionModes(flavor: agentType),
             cliVersion: cliVersion
         )
-        let modelOptions = Options.includeConfiguredModel(
+        let modelOptions = Options.resolveModelCatalog(
             flavor: agentType,
-            models: Options.hardcodedModelModes(flavor: agentType),
-            configured: defaults.modelMode
-        )
+            machineMetadata: machineMetadata,
+            sessionMetadata: nil,
+            configuredModelKey: defaults.modelMode,
+            includeSession: false
+        ).models
         let permission = Options.resolveCurrentOption(permissionOptions, preferredKeys: [
             picks.permissionMode,
             defaults.permissionMode,
@@ -146,7 +160,11 @@ public struct ComposerModes: Equatable, Sendable {
             AgentDefaults.retireModelMode(picks.modelMode, flavor: agentType),
             defaults.modelMode,
         ])
-        let effortOptions = Options.effortLevelsForModel(flavor: agentType, modelKey: model?.key ?? "default")
+        let effortOptions = Options.effortLevelsForModel(
+            flavor: agentType,
+            modelKey: model?.key ?? "default",
+            machineMetadata: machineMetadata
+        )
         let effort = Options.resolveCurrentOption(effortOptions, preferredKeys: [picks.effortLevel, defaults.effortLevel])
         return ComposerModes(
             availableModes: permissionOptions,
@@ -171,11 +189,22 @@ public struct ComposerModes: Equatable, Sendable {
         selectingModel model: ModeOption,
         flavor: String?,
         metadata: JSONValue?,
-        sessionEffortLevel: String?
+        sessionEffortLevel: String?,
+        machineMetadata: JSONValue? = nil
     ) -> SessionAgentModesPatch {
         var patch = SessionAgentModesPatch(modelMode: .string(model.key))
         if let effort = sessionEffortLevel, !effort.isEmpty {
-            let levels = ModelModeOptions.effortLevelsForModel(flavor: flavor, modelKey: model.key, metadata: metadata)
+            let levels: [ModeOption]
+            if let modelLevels = model.thinkingLevels {
+                levels = modelLevels.map { ModeOption(key: $0, name: ModelModeOptions.effortDisplayName($0)) }
+            } else {
+                levels = ModelModeOptions.effortLevelsForModel(
+                    flavor: flavor,
+                    modelKey: model.key,
+                    metadata: metadata,
+                    machineMetadata: machineMetadata
+                )
+            }
             if !levels.contains(where: { $0.key == effort }) {
                 patch.effortLevel = model.defaultThinkingLevel.map(JSONValue.string) ?? .null
             }

@@ -63,8 +63,9 @@ extension ChatSessionState {
     public init(_ snapshot: HomeSnapshot, sessionId: String, record override: SessionRecord? = nil, now: Int64? = nil) {
         let record = override ?? snapshot.sessions.first { $0.id == sessionId }
         let stopped = record.map { SessionState($0) == .disconnected } ?? false
-        // Only a stopped session needs its machine, for resuming.
-        let machineId = stopped ? record?.metadata?["machineId"]?.stringValue : nil
+        // Every session follows its machine so the composer can refresh the
+        // live model catalog; a stopped session also uses it for resuming.
+        let machineId = record?.metadata?["machineId"]?.stringValue
         let clock = snapshot.presenceNow ?? now ?? Int64(Date().timeIntervalSince1970 * 1000)
         self.init(
             record: record.map(Self.rendered),

@@ -2,6 +2,9 @@ import type { AgentKey } from './agentDefaults';
 import type { MachineChoice } from './machineChoices';
 import type { MachineMetadata } from './storageTypes';
 
+/** Daemons refresh model catalogs every ~5 minutes; keep a recent one usable for up to 30. */
+export const AGENT_CATALOG_FRESHNESS_MS = 30 * 60 * 1000;
+
 function hasAgentCatalog(metadata: MachineMetadata | null | undefined, agent: AgentKey): boolean {
     if (!metadata) return false;
     switch (agent) {
@@ -15,6 +18,15 @@ function hasAgentCatalog(metadata: MachineMetadata | null | undefined, agent: Ag
             return Boolean(metadata.claudeModels);
         default:
             return false;
+    }
+}
+
+function catalogDetectedAt(metadata: MachineMetadata, agent: AgentKey): number | null {
+    switch (agent) {
+        case 'codex': return metadata.codexModels?.detectedAt ?? null;
+        case 'agy': return metadata.agyModels?.detectedAt ?? null;
+        case 'claude': return metadata.claudeModels?.detectedAt ?? null;
+        default: return null;
     }
 }
 
@@ -34,13 +46,54 @@ export function sortAgentSettingsMachineChoices(choices: readonly MachineChoice[
     ));
 }
 
+export type AgentCatalogSource = {
+    metadata: MachineMetadata;
+    machineId: string;
+    machineName: string;
+    online: boolean;
+    detectedAt: number | null;
+    fresh: boolean;
+};
+
+/**
+ * Pick the preferred machine's catalog for the agent-defaults screen.
+ *
+ * The screen has no single target machine. Choose an online machine with a
+ * catalog first (offline metadata never overrides an online one), prefer a
+ * freshly detected catalog, and keep the deterministic online order stable
+ * between refreshes so heartbeats do not flip the source.
+ */
+export function selectAgentCatalogSource(
+    choices: readonly MachineChoice[],
+    agent: AgentKey,
+    now: number = Date.now(),
+): AgentCatalogSource | undefined {
+    const candidates: AgentCatalogSource[] = [];
+    for (const choice of sortAgentSettingsMachineChoices(choices)) {
+        const machine = choice.happyMachine;
+        if (!machine?.metadata || !hasAgentCatalog(machine.metadata, agent)) continue;
+        const detectedAt = catalogDetectedAt(machine.metadata, agent);
+        candidates.push({
+            metadata: machine.metadata,
+            machineId: machine.id,
+            machineName: choice.name,
+            online: choice.online,
+            detectedAt,
+            fresh: detectedAt != null && now - detectedAt <= AGENT_CATALOG_FRESHNESS_MS,
+        });
+    }
+    const online = candidates.filter(candidate => candidate.online);
+    const pool = online.length > 0 ? online : candidates;
+    return pool.find(candidate => candidate.fresh) ?? pool[0];
+}
+
 /**
  * Pick the preferred machine's metadata for an agent's model/permission catalog.
  */
 export function selectAgentCatalogMetadata(
     choices: readonly MachineChoice[],
     agent: AgentKey,
+    now: number = Date.now(),
 ): MachineMetadata | undefined {
-    return choices.find(({ happyMachine }) => hasAgentCatalog(happyMachine?.metadata, agent))
-        ?.happyMachine?.metadata ?? undefined;
+    return selectAgentCatalogSource(choices, agent, now)?.metadata;
 }

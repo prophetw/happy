@@ -13,6 +13,7 @@ import {
     getCodexModelModes,
     getMachineModelModes,
     getMachinePermissionModes,
+    resolveAgentModelCatalog,
     getCodexPermissionModes,
     getClaudeModelModes,
     getClaudePermissionModes,
@@ -98,6 +99,62 @@ describe('modelModeOptions', () => {
         const next = { agyModels: { options: [], detectedAt: 2 } } as any;
         expect(getMachineModelModes('agy', next, translate).map(m => m.key)).toEqual(['default']);
     });
+    it('resolves live Codex catalogs with machine default, dynamic efforts and custom fallback', () => {
+        const machine = { codexModels: {
+            currentCode: 'gpt-6.3-astra',
+            detectedAt: 1000,
+            options: [
+                { code: 'gpt-6.3-astra', value: 'GPT-6.3 Astra', description: 'Newest', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high' },
+                { code: 'gpt-6.2-sol', value: 'GPT-6.2 Sol', description: null, thinkingLevels: ['low', 'medium', 'high'], defaultThinkingLevel: 'medium' },
+                { code: 'gpt-9-unseen', value: 'GPT-9 Unseen', description: 'Future', thinkingLevels: ['minimal', 'ultra'], defaultThinkingLevel: 'ultra' },
+            ],
+        } } as any;
+
+        const catalog = resolveAgentModelCatalog({
+            flavor: 'codex',
+            translate,
+            machineMetadata: machine,
+            configuredModelKey: 'gpt-6.2-sol',
+        });
+        expect(catalog.source).toBe('machine');
+        expect(catalog.codeDefaultModelKey).toBe('gpt-6.1-sol');
+        expect(catalog.machineDefaultModelKey).toBe('gpt-6.3-astra');
+        expect(catalog.models.map(model => model.key)).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-9-unseen']);
+        expect(catalog.models.find(model => model.key === 'gpt-6.2-sol')).toMatchObject({
+            name: 'GPT-6.2 Sol',
+            description: null,
+            thinkingLevels: ['low', 'medium', 'high'],
+            defaultThinkingLevel: 'medium',
+        });
+        expect(catalog.models.some(model => model.description === 'custom model')).toBe(false);
+        expect(getEffortLevelsForModel('codex', 'gpt-9-unseen', undefined, machine).map(level => level.key))
+            .toEqual(['minimal', 'ultra']);
+
+        // Settings, new sessions and existing sessions resolve the same rows.
+        expect(getMachineModelModes('codex', machine, translate, 'gpt-6.2-sol')).toEqual(catalog.models);
+        expect(getAvailableModels('codex', { flavor: 'codex', models: [{ code: 'old', value: 'Old' }] } as any,
+            translate, 'gpt-6.2-sol', machine)).toEqual(catalog.models);
+
+        const custom = resolveAgentModelCatalog({
+            flavor: 'codex',
+            translate,
+            machineMetadata: machine,
+            configuredModelKey: 'my-custom-model',
+        });
+        expect(custom.models.at(-1)).toMatchObject({ key: 'my-custom-model', description: 'custom model' });
+
+        const sessionFallback = resolveAgentModelCatalog({
+            flavor: 'codex',
+            translate,
+            sessionMetadata: { flavor: 'codex', models: machine.codexModels.options } as any,
+            configuredModelKey: 'gpt-6.2-sol',
+            includeSession: true,
+        });
+        expect(sessionFallback.source).toBe('session');
+        expect(sessionFallback.models.map(model => model.key)).toContain('gpt-6.2-sol');
+        expect(resolveAgentModelCatalog({ flavor: 'codex', translate }).source).toBe('static');
+    });
+
     it('uses each selected machine catalog instead of the static Codex list', () => {
         const machine = { codexModels: codexCatalog } as any;
         const models = getMachineModelModes('codex', machine, translate);

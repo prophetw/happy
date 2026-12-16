@@ -28,7 +28,7 @@ const mocks = vi.hoisted(() => ({
     uploadSessionBlob: vi.fn(),
     sessionSetAvatar: vi.fn(),
     rememberRecentProject: vi.fn(),
-    getMachineModelModes: vi.fn(),
+    resolveAgentModelCatalog: vi.fn(),
 }));
 
 // Counts up so a test can tell a reused idempotency key from a fresh one.
@@ -124,7 +124,7 @@ vi.mock('@/components/modelModeOptions', () => ({
         { key: 'yolo', name: 'YOLO' },
         { key: 'bypassPermissions', name: 'YOLO' },
     ],
-    getMachineModelModes: mocks.getMachineModelModes,
+    resolveAgentModelCatalog: mocks.resolveAgentModelCatalog,
     getEffortLevelsForModel: () => [
         { key: 'medium', name: 'Medium' },
     ],
@@ -219,11 +219,11 @@ describe('useStartSessionFromDraft', () => {
         mocks.uuidCount = 0;
         completeSpawnRequest();
         mocks.defaultOverrides = {};
-        mocks.getMachineModelModes.mockReturnValue([
+        mocks.resolveAgentModelCatalog.mockReturnValue({ models: [
             { key: 'default', name: 'Default' },
             { key: 'opus', name: 'Opus' },
             { key: 'my-workspace-model', name: 'Workspace model' },
-        ]);
+        ], source: 'static', codeDefaultModelKey: 'default', machineDefaultModelKey: null });
         mocks.sessions = [];
         mocks.machines = [{ id: 'machine-1', online: true, metadata: { homeDir: '/Users/dev' } }];
         mocks.draft = createDraft();
@@ -343,12 +343,17 @@ describe('useStartSessionFromDraft', () => {
         } };
         mocks.machines = [{ id: 'machine-1', online: true, metadata }];
         mocks.draft = createDraft({ agentType: 'claude', modelMode: 'claude-fable-5-1' });
-        mocks.getMachineModelModes.mockReturnValue([
+        mocks.resolveAgentModelCatalog.mockReturnValue({ models: [
             { key: 'default', name: 'host-model' }, { key: 'host-model', name: 'host-model' },
-        ]);
+        ], source: 'machine', codeDefaultModelKey: 'default', machineDefaultModelKey: null });
         const { startSession } = useStartSessionFromDraft();
         await expect(startSession()).resolves.toBe(true);
-        expect(mocks.getMachineModelModes).toHaveBeenCalledWith('claude', metadata, expect.any(Function), 'default');
+        expect(mocks.resolveAgentModelCatalog).toHaveBeenCalledWith({
+            flavor: 'claude',
+            translate: expect.any(Function),
+            machineMetadata: metadata,
+            configuredModelKey: 'default',
+        });
         expect(mocks.machineSpawnNewSession).toHaveBeenCalledWith(expect.objectContaining({ agent: 'claude', modelMode: undefined }));
         expect(mocks.sessionSetAgentModes).toHaveBeenCalledWith('session-1', expect.objectContaining({ modelMode: 'default' }));
     });

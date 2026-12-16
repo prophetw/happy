@@ -45,13 +45,84 @@ public enum AgentsPage {
     }
 
     static func sortedChoices(_ machines: [MachineRecord]) -> [MachineChoice] {
-        // Array.sort isn't stable; the index keeps ties in collect order, as
-        // JavaScript's stable sort does.
+        // Array.sort isn't stable; the index keeps ties in collect order.
+        // Online choices keep a deterministic name/id order between heartbeats;
+        // offline choices stay most-recent first. Matches happy-app's
+        // sortAgentSettingsMachineChoices.
         MachineChoice.collect(machines).enumerated().sorted { left, right in
             if left.element.online != right.element.online { return left.element.online }
-            if left.element.activeAt != right.element.activeAt { return left.element.activeAt > right.element.activeAt }
+            if !left.element.online, !right.element.online, left.element.activeAt != right.element.activeAt {
+                return left.element.activeAt > right.element.activeAt
+            }
+            if left.element.name != right.element.name { return left.element.name < right.element.name }
+            if left.element.id != right.element.id { return left.element.id < right.element.id }
             return left.offset < right.offset
         }.map(\.element)
+    }
+
+    /// Daemons refresh model catalogs every ~5 minutes; keep a recent one usable for up to 30.
+    static let catalogFreshnessMs: Int64 = 30 * 60 * 1000
+
+    public struct CatalogSource: Equatable, Sendable {
+        public var machineId: String
+        public var machineName: String
+        public var metadata: JSONValue
+        public var online: Bool
+        public var detectedAt: Int64?
+        public var fresh: Bool
+    }
+
+    static func hasAgentCatalog(_ metadata: JSONValue?, _ agent: AgentDefaults.Agent) -> Bool {
+        guard let metadata else { return false }
+        switch agent {
+        case .codex:
+            return !(metadata["codexModels"]?["options"]?.arrayValue ?? []).isEmpty
+        case .claude:
+            return metadata["claudeModels"] != nil && metadata["claudeModels"] != .null
+        case .agy:
+            return !(metadata["agyModels"]?["options"]?.arrayValue ?? []).isEmpty
+        case .gemini, .openclaw:
+            return false
+        }
+    }
+
+    static func catalogDetectedAt(_ metadata: JSONValue, _ agent: AgentDefaults.Agent) -> Int64? {
+        let value: JSONValue?
+        switch agent {
+        case .codex: value = metadata["codexModels"]?["detectedAt"]
+        case .claude: value = metadata["claudeModels"]?["detectedAt"]
+        case .agy: value = metadata["agyModels"]?["detectedAt"]
+        case .gemini, .openclaw: value = nil
+        }
+        guard let number = value?.numberValue else { return nil }
+        return Int64(number)
+    }
+
+    /// Preferred source when Settings has no target machine: online catalogs
+    /// first (an offline stale catalog never overrides an online one), fresh
+    /// before stale, then the deterministic online order.
+    static func selectCatalogSource(
+        _ machines: [MachineRecord],
+        agent: AgentDefaults.Agent,
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> CatalogSource? {
+        var candidates: [CatalogSource] = []
+        for choice in sortedChoices(machines) {
+            guard let machine = choice.happyMachine, let metadata = machine.metadata,
+                  hasAgentCatalog(metadata, agent) else { continue }
+            let detectedAt = catalogDetectedAt(metadata, agent)
+            candidates.append(CatalogSource(
+                machineId: machine.id,
+                machineName: choice.name,
+                metadata: metadata,
+                online: choice.online,
+                detectedAt: detectedAt,
+                fresh: detectedAt.map { now - $0 <= catalogFreshnessMs } ?? false
+            ))
+        }
+        let online = candidates.filter(\.online)
+        let pool = online.isEmpty ? candidates : online
+        return pool.first(where: \.fresh) ?? pool.first
     }
 
     /// One field row of an agent's group and the choices it opens.
@@ -77,14 +148,31 @@ public enum AgentsPage {
     public static func fields(
         _ agent: AgentDefaults.Agent,
         overrides: [String: JSONValue],
-        cliVersion: String?
+        cliVersion: String?,
+        machineMetadata: JSONValue? = nil
     ) -> [FieldRow] {
         let code = AgentDefaults.codeDefaults(agent, cliVersion: cliVersion)
         let effective = AgentDefaults.resolve(overrides, agent, cliVersion: cliVersion)
+        let modelOptions = ModelModeOptions.resolveModelCatalog(
+            flavor: agent.rawValue,
+            machineMetadata: machineMetadata,
+            sessionMetadata: nil,
+            configuredModelKey: effective.modelMode,
+            includeSession: false
+        ).models.filter { $0.key != "default" }.map {
+            AgentDefaults.Option($0.key, $0.name, $0.description)
+        }
+        let effortOptions = ModelModeOptions.effortLevelsForModel(
+            flavor: agent.rawValue,
+            modelKey: effective.modelMode,
+            machineMetadata: machineMetadata
+        ).map {
+            AgentDefaults.Option($0.key, $0.name, $0.description)
+        }
         let configs: [(AgentDefaults.Field, String, String, [AgentDefaults.Option])] = [
             (.permissionMode, "Permission", "shield-checkmark-outline", AgentDefaults.permissionModes(agent)),  // agents.tsx:253 "Permission", spelled out
-            (.modelMode, "Model", "hardware-chip-outline", AgentDefaults.modelModes(agent, configured: effective.modelMode)),  // agents.tsx:260 "Model", spelled out
-            (.effortLevel, "Effort", "speedometer-outline", AgentDefaults.effortLevels(agent, model: effective.modelMode)),  // agents.tsx:267 "Effort", spelled out
+            (.modelMode, "Model", "hardware-chip-outline", modelOptions),  // agents.tsx:260 "Model", spelled out
+            (.effortLevel, "Effort", "speedometer-outline", effortOptions),  // agents.tsx:267 "Effort", spelled out
         ]
         return configs.compactMap { field, title, icon, options in
             if field != .permissionMode && options.isEmpty { return nil }
@@ -170,15 +258,23 @@ extension AgentsPage {
         public var hasOverrides: Bool
         public var agents: [AgentGroup]
 
-        public init(overrides: [String: JSONValue], machines: [MachineRecord], open: OpenField?, online: String, offline: String) {
+        public init(
+            overrides: [String: JSONValue],
+            machines: [MachineRecord],
+            open: OpenField?,
+            online: String,
+            offline: String,
+            now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        ) {
             let sorted = AgentsPage.sortedChoices(machines)
             let cliVersion = AgentsPage.defaultsCLIVersion(sorted: sorted)
             self.machines = AgentsPage.machineRows(sorted: sorted, online: online, offline: offline)
             self.hasOverrides = !overrides.isEmpty
             self.agents = AgentDefaults.Agent.configurable.map { agent in
+                let catalog = AgentsPage.selectCatalogSource(machines, agent: agent, now: now)
                 AgentGroup(
                     agent: agent,
-                    fields: AgentsPage.fields(agent, overrides: overrides, cliVersion: cliVersion),
+                    fields: AgentsPage.fields(agent, overrides: overrides, cliVersion: cliVersion, machineMetadata: catalog?.metadata),
                     open: open?.agent == agent ? open?.field : nil
                 )
             }

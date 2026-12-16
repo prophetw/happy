@@ -254,7 +254,8 @@ public struct NewSessionChoices: Equatable, Sendable {
             rig: rigCreation,
             picks: ComposerPicks(permissionMode: draft.permissionMode, modelMode: draft.modelMode, effortLevel: draft.effortLevel),
             overrides: inputs.agentDefaultOverrides,
-            cliVersion: cliVersion
+            cliVersion: cliVersion,
+            machineMetadata: selectedChoice?.happyMachine?.metadata
         )
         permissionOptions = modes.permissions
         modelOptions = modes.models
@@ -293,7 +294,8 @@ public struct NewSessionChoices: Equatable, Sendable {
         rig: RigSessionCreation?,
         picks: ComposerPicks,
         overrides: [String: JSONValue],
-        cliVersion: String?
+        cliVersion: String?,
+        machineMetadata: JSONValue? = nil
     ) -> Modes {
         if let rig {
             let models = rig.models.map {
@@ -318,7 +320,8 @@ public struct NewSessionChoices: Equatable, Sendable {
             agentType: agent.rawValue,
             picks: picks,
             agentDefaultOverrides: overrides,
-            cliVersion: cliVersion
+            cliVersion: cliVersion,
+            machineMetadata: machineMetadata
         )
         return Modes(
             permissions: modes.availableModes.map(Option.init),
@@ -494,7 +497,14 @@ extension NewSessionLaunch {
         let picks = agentChanged
             ? ComposerPicks()
             : ComposerPicks(permissionMode: draft.permissionMode, modelMode: draft.modelMode, effortLevel: draft.effortLevel)
-        let modes = NewSessionChoices.modes(agent: agent, rig: rig, picks: picks, overrides: agentDefaultOverrides, cliVersion: cliVersion)
+        let modes = NewSessionChoices.modes(
+            agent: agent,
+            rig: rig,
+            picks: picks,
+            overrides: agentDefaultOverrides,
+            cliVersion: cliVersion,
+            machineMetadata: machine.metadata
+        )
         let permission = modes.permission
         let model = modes.model
         let effort = modes.effort

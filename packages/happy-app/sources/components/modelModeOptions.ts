@@ -459,6 +459,230 @@ export function getHardcodedModelModes(flavor: AgentFlavor, _translate: Translat
     return getClaudeModelModes();
 }
 
+export type ModelCatalogSource = 'rig' | 'machine' | 'session' | 'static';
+
+export type AgentModelCatalog = {
+    models: ModelMode[];
+    source: ModelCatalogSource;
+    /** Happy's code default for the agent; separate from the machine's own default. */
+    codeDefaultModelKey: string;
+    /** Codex app-server's reported default from machine metadata, when present. */
+    machineDefaultModelKey: string | null;
+};
+
+export type ResolveAgentModelCatalogInput = {
+    flavor: AgentFlavor;
+    translate: Translate;
+    machineMetadata?: MachineMetadata | null;
+    sessionMetadata?: Metadata | null;
+    configuredModelKey?: string | null;
+    /** Existing session composer: allow session-published models as a fallback. */
+    includeSession?: boolean;
+};
+
+function getRigModelModes(metadata: Metadata | null | undefined, selectedKey?: string | null): ModelMode[] {
+    if (!metadata) return [];
+    const models: ModelMode[] = sortRigModelsForPicker(getRigModels(metadata)).map((model) => ({
+        key: model.key,
+        name: model.name,
+        description: model.providerName,
+        modelId: model.id,
+        providerId: model.providerId,
+        providerName: model.providerName,
+        providerKind: model.providerKind,
+        contextWindow: model.contextWindow,
+        serviceTiers: model.serviceTiers,
+        thinkingLevels: model.thinkingLevels,
+        defaultThinkingLevel: model.defaultThinkingLevel,
+    }));
+    const current = getRigCurrentModel(metadata);
+    if (current?.unavailable && !models.some((model) => model.key === current.key)) {
+        models.push({
+            key: current.key,
+            name: current.name,
+            description: `${current.providerName} · unavailable`,
+            modelId: current.id,
+            providerId: current.providerId,
+            providerName: current.providerName,
+            providerKind: current.providerKind,
+            thinkingLevels: [],
+            serviceTiers: [],
+            unavailable: true,
+            disabled: true,
+        });
+    }
+    const locallySelectedKey = selectedKey ?? metadata?.modelMode;
+    if (locallySelectedKey && locallySelectedKey.includes(':') && !models.some((model) => model.key === locallySelectedKey)) {
+        const separator = locallySelectedKey.indexOf(':');
+        const providerId = locallySelectedKey.slice(0, separator);
+        const modelId = locallySelectedKey.slice(separator + 1);
+        models.push({
+            key: locallySelectedKey,
+            name: modelId,
+            description: `${providerId} · unavailable`,
+            modelId,
+            providerId,
+            providerName: providerId,
+            providerKind: 'custom',
+            unavailable: true,
+            disabled: true,
+        });
+    }
+    return models;
+}
+
+/**
+ * Single model-catalog resolver for settings, new sessions and existing
+ * sessions. Codex follows the selected/preferred machine's probe, then the
+ * session-published catalog (existing sessions only), then the static table.
+ */
+export function resolveAgentModelCatalog(input: ResolveAgentModelCatalogInput): AgentModelCatalog {
+    const { flavor, translate, includeSession = false } = input;
+    const sessionMetadata = input.sessionMetadata ?? null;
+    const machineMetadata = input.machineMetadata ?? null;
+    const configuredModelKey = input.configuredModelKey;
+    const codeDefaultModelKey = getCodeAgentDefaults(flavor).modelMode;
+
+    if (includeSession && isRigMetadataV1(sessionMetadata)) {
+        return {
+            models: getRigModelModes(sessionMetadata, configuredModelKey),
+            source: 'rig',
+            codeDefaultModelKey,
+            machineDefaultModelKey: null,
+        };
+    }
+
+    if (flavor === 'codex') {
+        const machineCatalog = machineMetadata?.codexModels;
+        if (machineCatalog?.options.length) {
+            return {
+                models: includeConfiguredModel(flavor, getCodexModelModes(machineCatalog), configuredModelKey),
+                source: 'machine',
+                codeDefaultModelKey,
+                machineDefaultModelKey: machineCatalog.currentCode ?? null,
+            };
+        }
+        if (includeSession) {
+            const metadataModels = mapMetadataOptions(sessionMetadata?.models);
+            if (metadataModels.length > 0) {
+                const models = metadataModels.some(model => model.key === 'default')
+                    ? metadataModels
+                    : [{ key: 'default', name: 'default model', description: null }, ...metadataModels];
+                return {
+                    models: includeConfiguredModel(flavor, models, configuredModelKey),
+                    source: 'session',
+                    codeDefaultModelKey,
+                    machineDefaultModelKey: null,
+                };
+            }
+        }
+        return {
+            models: includeConfiguredModel(flavor, getHardcodedModelModes(flavor, translate), configuredModelKey),
+            source: 'static',
+            codeDefaultModelKey,
+            machineDefaultModelKey: null,
+        };
+    }
+
+    if (includeSession) {
+        const metadataModels = mapMetadataOptions(sessionMetadata?.models);
+        if (flavor === 'agy') {
+            if (metadataModels.length > 0) {
+                const active = includeConfiguredModel(flavor, metadataModels, sessionMetadata?.currentModelCode);
+                const key = active.find(model => model.name === configuredModelKey)?.key ?? configuredModelKey;
+                return {
+                    models: includeConfiguredModel(flavor, active, key),
+                    source: 'session',
+                    codeDefaultModelKey,
+                    machineDefaultModelKey: null,
+                };
+            }
+            if (machineMetadata?.agyModels) {
+                return {
+                    models: includeConfiguredModel(flavor, getAgyModelModes(machineMetadata.agyModels), configuredModelKey),
+                    source: 'machine',
+                    codeDefaultModelKey,
+                    machineDefaultModelKey: machineMetadata.agyModels.currentCode ?? null,
+                };
+            }
+        }
+        const isClaude = !flavor || flavor === 'claude';
+        if (isClaude && (metadataModels.length > 0 || sessionMetadata?.currentModelCode)) {
+            const models: ModelMode[] = metadataModels.some(model => model.key === 'default')
+                ? metadataModels
+                : [{ key: 'default', name: 'Default model', description: 'Claude Code default' }, ...metadataModels];
+            // A running or locally selected model can outlive its host catalog.
+            // Keep it visible so the chip cannot say "default" while sending an
+            // old override. The ambient row lets the user explicitly reset it.
+            for (const key of [configuredModelKey, sessionMetadata?.currentModelCode]) {
+                if (key && !models.some(model => model.key === key)) {
+                    models.push({ key, name: key, description: 'Not in host model configuration', disabled: true, unavailable: true });
+                }
+            }
+            return { models, source: 'session', codeDefaultModelKey, machineDefaultModelKey: null };
+        }
+        if (metadataModels.length > 0) {
+            return { models: metadataModels, source: 'session', codeDefaultModelKey, machineDefaultModelKey: null };
+        }
+        return {
+            models: includeConfiguredModel(flavor, getHardcodedModelModes(flavor, translate), configuredModelKey),
+            source: 'static',
+            codeDefaultModelKey,
+            machineDefaultModelKey: null,
+        };
+    }
+
+    if (flavor !== 'rig' && normalizeAgentKey(flavor) === 'claude' && machineMetadata?.claudeModels) {
+        return {
+            models: getClaudeModelModes(machineMetadata.claudeModels),
+            source: 'machine',
+            codeDefaultModelKey,
+            machineDefaultModelKey: machineMetadata.claudeModels.currentCode ?? null,
+        };
+    }
+    if (flavor === 'agy' && machineMetadata?.agyModels) {
+        return {
+            models: includeConfiguredModel(flavor, getAgyModelModes(machineMetadata.agyModels), configuredModelKey),
+            source: 'machine',
+            codeDefaultModelKey,
+            machineDefaultModelKey: machineMetadata.agyModels.currentCode ?? null,
+        };
+    }
+    if (flavor === 'dsh') {
+        return {
+            models: getDshModelModes(getMachineDshModelCatalog(machineMetadata)),
+            source: machineMetadata?.dshModels ? 'machine' : 'static',
+            codeDefaultModelKey,
+            machineDefaultModelKey: machineMetadata?.dshModels?.currentCode ?? null,
+        };
+    }
+    if (flavor === 'codebuddy') {
+        const catalog = machineMetadata?.codebuddyOptions;
+        const models = mapMetadataOptions(catalog?.models);
+        const defaultName = models.find(model => model.key === catalog?.currentModelCode)?.name;
+        return {
+            models: [
+                { key: 'default', name: 'Default model', description: defaultName ? `CodeBuddy default (${defaultName})` : null },
+                ...models.filter(model => model.key !== 'default'),
+            ],
+            source: catalog ? 'machine' : 'static',
+            codeDefaultModelKey,
+            machineDefaultModelKey: catalog?.currentModelCode ?? null,
+        };
+    }
+    return {
+        models: includeConfiguredModel(flavor, getHardcodedModelModes(flavor, translate), configuredModelKey),
+        source: 'static',
+        codeDefaultModelKey,
+        machineDefaultModelKey: null,
+    };
+}
+
+/** Convenience wrapper for UI callers that only need the resolved rows. */
+export function getAgentModelModes(input: ResolveAgentModelCatalogInput): ModelMode[] {
+    return resolveAgentModelCatalog(input).models;
+}
+
 export function getAvailableModels(
     flavor: AgentFlavor,
     metadata: Metadata | null | undefined,
@@ -466,98 +690,14 @@ export function getAvailableModels(
     selectedKey?: string | null,
     machineMetadata?: MachineMetadata | null,
 ): ModelMode[] {
-    if (isRigMetadataV1(metadata)) {
-        const models: ModelMode[] = sortRigModelsForPicker(getRigModels(metadata)).map((model) => ({
-            key: model.key,
-            name: model.name,
-            description: model.providerName,
-            modelId: model.id,
-            providerId: model.providerId,
-            providerName: model.providerName,
-            providerKind: model.providerKind,
-            contextWindow: model.contextWindow,
-            serviceTiers: model.serviceTiers,
-            thinkingLevels: model.thinkingLevels,
-            defaultThinkingLevel: model.defaultThinkingLevel,
-        }));
-        const current = getRigCurrentModel(metadata);
-        if (current?.unavailable && !models.some((model) => model.key === current.key)) {
-            models.push({
-                key: current.key,
-                name: current.name,
-                description: `${current.providerName} · unavailable`,
-                modelId: current.id,
-                providerId: current.providerId,
-                providerName: current.providerName,
-                providerKind: current.providerKind,
-                thinkingLevels: [],
-                serviceTiers: [],
-                unavailable: true,
-                disabled: true,
-            });
-        }
-        const locallySelectedKey = selectedKey ?? metadata?.modelMode;
-        if (locallySelectedKey && locallySelectedKey.includes(':') && !models.some((model) => model.key === locallySelectedKey)) {
-            const separator = locallySelectedKey.indexOf(':');
-            const providerId = locallySelectedKey.slice(0, separator);
-            const modelId = locallySelectedKey.slice(separator + 1);
-            models.push({
-                key: locallySelectedKey,
-                name: modelId,
-                description: `${providerId} · unavailable`,
-                modelId,
-                providerId,
-                providerName: providerId,
-                providerKind: 'custom',
-                unavailable: true,
-                disabled: true,
-            });
-        }
-        return models;
-    }
-    if (flavor === 'codex' && machineMetadata?.codexModels?.options.length) {
-        return includeConfiguredModel(flavor, getCodexModelModes(machineMetadata.codexModels), selectedKey);
-    }
-    const metadataModels = mapMetadataOptions(metadata?.models);
-    if (flavor === 'agy') {
-        if (metadataModels.length > 0) {
-            const active = includeConfiguredModel(flavor, metadataModels, metadata?.currentModelCode);
-            const key = active.find(model => model.name === selectedKey)?.key ?? selectedKey;
-            return includeConfiguredModel(flavor, active, key);
-        }
-        if (machineMetadata?.agyModels) {
-            return includeConfiguredModel(flavor, getAgyModelModes(machineMetadata.agyModels), selectedKey);
-        }
-    }
-    const isClaude = !flavor || flavor === 'claude';
-    if (isClaude && (metadataModels.length > 0 || metadata?.currentModelCode)) {
-        const models: ModelMode[] = metadataModels.some(model => model.key === 'default')
-            ? metadataModels
-            : [{ key: 'default', name: 'Default model', description: 'Claude Code default' }, ...metadataModels];
-        // A running or locally selected model can outlive its host catalog.
-        // Keep it visible so the chip cannot say "default" while sending an
-        // old override. The ambient row lets the user explicitly reset it.
-        for (const key of [selectedKey, metadata?.currentModelCode]) {
-            if (key && !models.some(model => model.key === key)) {
-                models.push({ key, name: key, description: 'Not in host model configuration', disabled: true, unavailable: true });
-            }
-        }
-        return models;
-    }
-    if (metadataModels.length > 0) {
-        if (flavor === 'codex') {
-            const models = metadataModels.some(model => model.key === 'default')
-                ? metadataModels
-                : [{ key: 'default', name: 'default model', description: null }, ...metadataModels];
-            return includeConfiguredModel(flavor, models, selectedKey);
-        }
-        return metadataModels;
-    }
-    return includeConfiguredModel(
+    return resolveAgentModelCatalog({
         flavor,
-        getHardcodedModelModes(flavor, translate),
-        selectedKey,
-    );
+        translate,
+        machineMetadata,
+        sessionMetadata: metadata,
+        configuredModelKey: selectedKey,
+        includeSession: true,
+    }).models;
 }
 
 /** All session creation entrypoints must use the chosen machine's catalog. */
@@ -567,24 +707,14 @@ export function getMachineModelModes(
     translate: Translate,
     configuredModelKey?: string | null,
 ): ModelMode[] {
-    if (flavor === 'codex') {
-        return includeConfiguredModel(flavor, getCodexModelModes(metadata?.codexModels), configuredModelKey);
-    }
-    if (flavor !== 'rig' && normalizeAgentKey(flavor) === 'claude' && metadata?.claudeModels) {
-        return getClaudeModelModes(metadata.claudeModels);
-    }
-    if (flavor === 'agy' && metadata?.agyModels) return includeConfiguredModel(flavor, getAgyModelModes(metadata.agyModels), configuredModelKey);
-    if (flavor === 'dsh') return getDshModelModes(getMachineDshModelCatalog(metadata));
-    if (flavor === 'codebuddy') {
-        const catalog = metadata?.codebuddyOptions;
-        const models = mapMetadataOptions(catalog?.models);
-        const defaultName = models.find(model => model.key === catalog?.currentModelCode)?.name;
-        return [
-            { key: 'default', name: 'Default model', description: defaultName ? `CodeBuddy default (${defaultName})` : null },
-            ...models.filter(model => model.key !== 'default'),
-        ];
-    }
-    return includeConfiguredModel(flavor, getHardcodedModelModes(flavor, translate), configuredModelKey);
+    return resolveAgentModelCatalog({
+        flavor,
+        translate,
+        machineMetadata: metadata,
+        sessionMetadata: null,
+        configuredModelKey,
+        includeSession: false,
+    }).models;
 }
 
 export function getAvailablePermissionModes(

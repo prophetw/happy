@@ -122,15 +122,27 @@ public enum ModelModeOptions {
         return groups
     }
 
-    /// `mapMetadataOptions`: `{ code, value, description }` rows.
+    /// `mapMetadataOptions`: `{ code, value, description }` rows, keeping
+    /// the host's reasoning levels when it publishes them.
     public static func mapMetadataOptions(_ options: JSONValue?) -> [ModeOption] {
         (options?.arrayValue ?? []).compactMap { option in
             guard let code = option["code"]?.stringValue else { return nil }
             return ModeOption(
                 key: code,
                 name: option["value"]?.stringValue ?? code,
-                description: option["description"]?.stringValue
+                description: option["description"]?.stringValue,
+                thinkingLevels: option["thinkingLevels"]?.arrayValue?.compactMap(\.stringValue),
+                defaultThinkingLevel: option["defaultThinkingLevel"]?.stringValue
             )
+        }
+    }
+
+    private static func mapCodexMetadataOptions(_ options: JSONValue?) -> [ModeOption] {
+        mapMetadataOptions(options).map { model in
+            var model = model
+            model.providerId = "openai"
+            model.providerName = "OpenAI"
+            return model
         }
     }
 
@@ -204,70 +216,227 @@ public enum ModelModeOptions {
         modes.filter { modeSupportedByCli(sinceCliVersion: $0.sinceCliVersion, cliVersion: cliVersion) }
     }
 
-    // MARK: A session's options
+    // MARK: Model catalog
 
-    /// `getAvailableModels`. Happy Agent sessions list their own catalog
-    /// (keys `provider:model`), with the selected model kept, disabled, if
-    /// it left. Others prefer metadata models, then the hardcoded list.
-    public static func availableModels(flavor: String?, metadata: JSONValue?, selectedKey: String? = nil) -> [ModeOption] {
-        if RigCatalog.isRigV1(metadata) {
-            var models = RigCatalog.sortedForPicker(RigCatalog.models(metadata)).map { model in
-                ModeOption(
-                    key: model.key,
-                    name: model.name,
-                    description: model.providerName,
-                    modelId: model.id,
-                    providerId: model.providerId,
-                    providerName: model.providerName,
-                    providerKind: model.providerKind,
-                    contextWindow: model.contextWindow,
-                    serviceTiers: model.serviceTiers,
-                    thinkingLevels: model.thinkingLevels,
-                    defaultThinkingLevel: model.defaultThinkingLevel
+    public enum ModelCatalogSource: String, Equatable, Sendable {
+        case rig
+        case machine
+        case session
+        case staticFallback
+    }
+
+    public struct AgentModelCatalog: Equatable, Sendable {
+        public var models: [ModeOption]
+        public var source: ModelCatalogSource
+        /// Happy's code default; distinct from the machine's own Codex default.
+        public var codeDefaultModelKey: String
+        /// The Codex app-server model/list default published by the machine.
+        public var machineDefaultModelKey: String?
+
+        public init(models: [ModeOption], source: ModelCatalogSource, codeDefaultModelKey: String, machineDefaultModelKey: String?) {
+            self.models = models
+            self.source = source
+            self.codeDefaultModelKey = codeDefaultModelKey
+            self.machineDefaultModelKey = machineDefaultModelKey
+        }
+    }
+
+    private static func claudeModelModes(_ catalog: JSONValue) -> [ModeOption] {
+        let options = mapMetadataOptions(catalog["options"]).filter { $0.key != "default" }
+        let currentCode = catalog["currentCode"]?.stringValue
+        let currentName = options.first(where: { $0.key == currentCode })?.name ?? currentCode
+        let hasName = !(currentName ?? "").isEmpty
+        return [
+            ModeOption(key: "default", name: hasName ? currentName! : "Default model", description: "Claude Code default"),
+            ...options,
+        ]
+    }
+
+    private static func agyModelModes(_ catalog: JSONValue) -> [ModeOption] {
+        let options = mapMetadataOptions(catalog["options"]).filter { $0.key != "default" }
+        let currentCode = catalog["currentCode"]?.stringValue
+        let hasCurrent = !(currentCode ?? "").isEmpty
+        return [
+            ModeOption(key: "default", name: hasCurrent ? currentCode! : "Default model", description: "Agy default"),
+            ...options,
+        ]
+    }
+
+    private static func rigAvailableModels(_ metadata: JSONValue, selectedKey: String?) -> [ModeOption] {
+        var models = RigCatalog.sortedForPicker(RigCatalog.models(metadata)).map { model in
+            ModeOption(
+                key: model.key,
+                name: model.name,
+                description: model.providerName,
+                modelId: model.id,
+                providerId: model.providerId,
+                providerName: model.providerName,
+                providerKind: model.providerKind,
+                contextWindow: model.contextWindow,
+                serviceTiers: model.serviceTiers,
+                thinkingLevels: model.thinkingLevels,
+                defaultThinkingLevel: model.defaultThinkingLevel
+            )
+        }
+        if let current = RigCatalog.currentModel(metadata), current.isUnavailable,
+           !models.contains(where: { $0.key == current.key }) {
+            models.append(ModeOption(
+                key: current.key,
+                name: current.name,
+                description: "\(current.providerName) · unavailable",
+                isDisabled: true,
+                modelId: current.id,
+                providerId: current.providerId,
+                providerName: current.providerName,
+                providerKind: current.providerKind,
+                serviceTiers: [],
+                thinkingLevels: [],
+                isUnavailable: true
+            ))
+        }
+        let local = selectedKey ?? metadata["modelMode"]?.stringValue
+        if let local, let separator = local.firstIndex(of: ":"), !models.contains(where: { $0.key == local }) {
+            let providerId = String(local[..<separator])
+            let modelId = String(local[local.index(after: separator)...])
+            models.append(ModeOption(
+                key: local,
+                name: modelId,
+                description: "\(providerId) · unavailable",
+                isDisabled: true,
+                modelId: modelId,
+                providerId: providerId,
+                providerName: providerId,
+                providerKind: "custom",
+                isUnavailable: true
+            ))
+        }
+        return models
+    }
+
+    /// Single model-catalog resolver for settings, new sessions and existing
+    /// sessions. Codex follows the selected/preferred machine's probe, then the
+    /// session-published catalog (existing sessions only), then the static list.
+    public static func resolveModelCatalog(
+        flavor: String?,
+        machineMetadata: JSONValue? = nil,
+        sessionMetadata: JSONValue? = nil,
+        configuredModelKey: String? = nil,
+        includeSession: Bool = false
+    ) -> AgentModelCatalog {
+        let agent = AgentDefaults.Agent(flavor: flavor)
+        let codeDefault = AgentDefaults.codeDefaults(agent, cliVersion: nil).modelMode
+
+        if includeSession, let sessionMetadata, RigCatalog.isRigV1(sessionMetadata) {
+            return AgentModelCatalog(
+                models: rigAvailableModels(sessionMetadata, selectedKey: configuredModelKey),
+                source: .rig,
+                codeDefaultModelKey: codeDefault,
+                machineDefaultModelKey: nil
+            )
+        }
+
+        if flavor == "codex" {
+            let machineCodex = machineMetadata?["codexModels"]
+            if let options = machineCodex?["options"]?.arrayValue, !options.isEmpty {
+                let models = includeConfiguredModel(
+                    flavor: flavor,
+                    models: mapCodexMetadataOptions(machineCodex?["options"]),
+                    configured: configuredModelKey
+                )
+                return AgentModelCatalog(
+                    models: models,
+                    source: .machine,
+                    codeDefaultModelKey: codeDefault,
+                    machineDefaultModelKey: machineCodex?["currentCode"]?.stringValue
                 )
             }
-            if let current = RigCatalog.currentModel(metadata), current.isUnavailable,
-               !models.contains(where: { $0.key == current.key }) {
-                models.append(ModeOption(
-                    key: current.key,
-                    name: current.name,
-                    description: "\(current.providerName) · unavailable",
-                    isDisabled: true,
-                    modelId: current.id,
-                    providerId: current.providerId,
-                    providerName: current.providerName,
-                    providerKind: current.providerKind,
-                    serviceTiers: [],
-                    thinkingLevels: [],
-                    isUnavailable: true
-                ))
+            if includeSession {
+                let sessionModels = mapMetadataOptions(sessionMetadata?["models"])
+                if !sessionModels.isEmpty {
+                    var models = sessionModels
+                    if !models.contains(where: { $0.key == "default" }) {
+                        models.insert(ModeOption(key: "default", name: "default model"), at: 0)
+                    }
+                    return AgentModelCatalog(
+                        models: includeConfiguredModel(flavor: flavor, models: models, configured: configuredModelKey),
+                        source: .session,
+                        codeDefaultModelKey: codeDefault,
+                        machineDefaultModelKey: nil
+                    )
+                }
             }
-            let local = selectedKey ?? metadata?["modelMode"]?.stringValue
-            if let local, let separator = local.firstIndex(of: ":"), !models.contains(where: { $0.key == local }) {
-                let providerId = String(local[..<separator])
-                let modelId = String(local[local.index(after: separator)...])
-                models.append(ModeOption(
-                    key: local,
-                    name: modelId,
-                    description: "\(providerId) · unavailable",
-                    isDisabled: true,
-                    modelId: modelId,
-                    providerId: providerId,
-                    providerName: providerId,
-                    providerKind: "custom",
-                    isUnavailable: true
-                ))
-            }
-            return models
+            return AgentModelCatalog(
+                models: includeConfiguredModel(flavor: flavor, models: hardcodedModelModes(flavor: flavor), configured: configuredModelKey),
+                source: .staticFallback,
+                codeDefaultModelKey: codeDefault,
+                machineDefaultModelKey: nil
+            )
         }
-        let metadataModels = mapMetadataOptions(metadata?["models"])
-        if !metadataModels.isEmpty {
-            if flavor == "codex", !metadataModels.contains(where: { $0.key == "default" }) {
-                return [ModeOption(key: "default", name: "default model")] + metadataModels
+
+        if includeSession {
+            let metadataModels = mapMetadataOptions(sessionMetadata?["models"])
+            if !metadataModels.isEmpty {
+                return AgentModelCatalog(
+                    models: metadataModels,
+                    source: .session,
+                    codeDefaultModelKey: codeDefault,
+                    machineDefaultModelKey: nil
+                )
             }
-            return metadataModels
+            if flavor == "agy", let catalog = machineMetadata?["agyModels"] {
+                return AgentModelCatalog(
+                    models: includeConfiguredModel(flavor: flavor, models: agyModelModes(catalog), configured: configuredModelKey),
+                    source: .machine,
+                    codeDefaultModelKey: codeDefault,
+                    machineDefaultModelKey: catalog["currentCode"]?.stringValue
+                )
+            }
+            return AgentModelCatalog(
+                models: includeConfiguredModel(flavor: flavor, models: hardcodedModelModes(flavor: flavor), configured: configuredModelKey),
+                source: .staticFallback,
+                codeDefaultModelKey: codeDefault,
+                machineDefaultModelKey: nil
+            )
         }
-        return includeConfiguredModel(flavor: flavor, models: hardcodedModelModes(flavor: flavor), configured: selectedKey)
+        if flavor != "rig", AgentDefaults.Agent(flavor: flavor) == .claude, let catalog = machineMetadata?["claudeModels"] {
+            return AgentModelCatalog(
+                models: claudeModelModes(catalog),
+                source: .machine,
+                codeDefaultModelKey: codeDefault,
+                machineDefaultModelKey: catalog["currentCode"]?.stringValue
+            )
+        }
+        if flavor == "agy", let catalog = machineMetadata?["agyModels"] {
+            return AgentModelCatalog(
+                models: includeConfiguredModel(flavor: flavor, models: agyModelModes(catalog), configured: configuredModelKey),
+                source: .machine,
+                codeDefaultModelKey: codeDefault,
+                machineDefaultModelKey: catalog["currentCode"]?.stringValue
+            )
+        }
+        return AgentModelCatalog(
+            models: includeConfiguredModel(flavor: flavor, models: hardcodedModelModes(flavor: flavor), configured: configuredModelKey),
+            source: .staticFallback,
+            codeDefaultModelKey: codeDefault,
+            machineDefaultModelKey: nil
+        )
+    }
+
+    /// `availableModels`: existing-session compatibility wrapper around the
+    /// shared resolver.
+    public static func availableModels(
+        flavor: String?,
+        metadata: JSONValue?,
+        selectedKey: String? = nil,
+        machineMetadata: JSONValue? = nil
+    ) -> [ModeOption] {
+        resolveModelCatalog(
+            flavor: flavor,
+            machineMetadata: machineMetadata,
+            sessionMetadata: metadata,
+            configuredModelKey: selectedKey,
+            includeSession: true
+        ).models
     }
 
     /// `getAvailablePermissionModes`. Happy Agent sessions list their own
@@ -378,9 +547,30 @@ public enum ModelModeOptions {
         }
     }
 
+    private static func codexThinkingLevels(in metadata: JSONValue?, modelKey: String) -> [String]? {
+        let machineOptions = metadata?["codexModels"]?["options"]?.arrayValue ?? []
+        if let row = machineOptions.first(where: { $0["code"]?.stringValue == modelKey }),
+           let levels = row["thinkingLevels"]?.arrayValue {
+            return levels.compactMap(\.stringValue)
+        }
+        let sessionOptions = metadata?["models"]?.arrayValue ?? []
+        if let row = sessionOptions.first(where: { $0["code"]?.stringValue == modelKey }),
+           let levels = row["thinkingLevels"]?.arrayValue {
+            return levels.compactMap(\.stringValue)
+        }
+        return nil
+    }
+
     /// `getEffortLevelsForModel`: Happy Agent's levels for the model, else
-    /// the harness's; empty when the model has no effort.
-    public static func effortLevelsForModel(flavor: String?, modelKey: String, metadata: JSONValue? = nil) -> [ModeOption] {
+    /// the harness's; empty when the model has no effort. Codex follows the
+    /// machine probe's `thinkingLevels`, then session metadata, then its
+    /// static table.
+    public static func effortLevelsForModel(
+        flavor: String?,
+        modelKey: String,
+        metadata: JSONValue? = nil,
+        machineMetadata: JSONValue? = nil
+    ) -> [ModeOption] {
         if RigCatalog.isRigV1(metadata) {
             return RigCatalog.reasoningLevels(metadata, modelKey: modelKey).map {
                 ModeOption(key: $0, name: effortDisplayName($0))
@@ -388,7 +578,14 @@ public enum ModelModeOptions {
         }
         switch flavor {
         case "claude": return claudeEffortLevels()
-        case "codex": return codexEffortLevels(model: modelKey)
+        case "codex":
+            if let levels = codexThinkingLevels(in: machineMetadata, modelKey: modelKey) {
+                return effort(levels)
+            }
+            if let levels = codexThinkingLevels(in: metadata, modelKey: modelKey) {
+                return effort(levels)
+            }
+            return codexEffortLevels(model: modelKey)
         case "agy": return agyEffortLevels(model: modelKey)
         default: return []
         }

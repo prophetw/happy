@@ -58,10 +58,10 @@ import {
 import type { Session } from '@/sync/storageTypes';
 import {
     getEffortLevelsForModel,
-    getMachineModelModes,
     getMachinePermissionModes,
     getSupportsWorktree,
     groupModelModesByProvider,
+    resolveAgentModelCatalog,
     truncateModelLabel,
     type ModeOption,
 } from './modelModeOptions';
@@ -960,12 +960,12 @@ export const HomeDock = React.memo(({
     );
     // Model options follow the computer that will spawn the session.
     const modelOptions = React.useMemo(
-        () => rigCreation?.models ?? getMachineModelModes(
-            agentType,
-            selectedChoice?.happyMachine?.metadata,
-            t,
-            defaults.modelMode,
-        ),
+        () => rigCreation?.models ?? resolveAgentModelCatalog({
+            flavor: agentType,
+            translate: t,
+            machineMetadata: selectedChoice?.happyMachine?.metadata,
+            configuredModelKey: defaults.modelMode,
+        }).models,
         [agentType, selectedChoice, defaults.modelMode, rigCreation],
     );
     // The code default last: when the saved and configured modes were both

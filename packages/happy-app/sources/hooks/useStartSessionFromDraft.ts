@@ -18,9 +18,9 @@ import { resolveAbsolutePath } from '@/utils/pathUtils';
 import { createWorktree } from '@/utils/worktree';
 import {
     getEffortLevelsForModel,
-    getMachineModelModes,
     getMachinePermissionModes,
     getSupportsWorktree,
+    resolveAgentModelCatalog,
 } from '@/components/modelModeOptions';
 import { Modal } from '@/modal';
 import { t } from '@/text';
@@ -380,12 +380,12 @@ export function useStartSessionFromDraft() {
                 : [draft.permissionMode, defaults.permissionMode, rigCreation ? null : getCodeAgentDefaults(agentType, machine.metadata?.happyCliVersion).permissionMode],
         );
         const model = resolveOption<{ key: string }>(
-            rigCreation?.models ?? getMachineModelModes(
-                agentType,
-                machine.metadata,
-                t,
-                defaults.modelMode,
-            ),
+            rigCreation?.models ?? resolveAgentModelCatalog({
+                flavor: agentType,
+                translate: t,
+                machineMetadata: machine.metadata,
+                configuredModelKey: defaults.modelMode,
+            }).models,
             agentChanged
                 ? [defaults.modelMode]
                 : [retireModelMode(agentType, draft.modelMode), defaults.modelMode],

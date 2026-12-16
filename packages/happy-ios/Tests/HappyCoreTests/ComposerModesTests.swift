@@ -179,6 +179,95 @@ final class ModelModeOptionsTests: XCTestCase {
         XCTAssertEqual(Options.includeConfiguredModel(flavor: "openclaw", models: models, configured: "my-workspace-model"), models)
     }
 
+    private var liveCodexMachine: JSONValue {
+        json("""
+        {
+          "codexModels": {
+            "currentCode": "gpt-6.3-astra",
+            "detectedAt": 1000,
+            "options": [
+              { "code": "gpt-6.3-astra", "value": "GPT-6.3 Astra", "description": "Newest", "thinkingLevels": ["low", "high", "max"], "defaultThinkingLevel": "high" },
+              { "code": "gpt-6.2-sol", "value": "GPT-6.2 Sol", "description": null, "thinkingLevels": ["low", "medium", "high"], "defaultThinkingLevel": "medium" },
+              { "code": "gpt-9-unseen", "value": "GPT-9 Unseen", "description": "Future", "thinkingLevels": ["minimal", "ultra"], "defaultThinkingLevel": "ultra" }
+            ]
+          }
+        }
+        """)
+    }
+
+    func testResolvesLiveCodexCatalogWithMachineDefaultAndDynamicEfforts() {
+        let machine = liveCodexMachine
+        let catalog = Options.resolveModelCatalog(
+            flavor: "codex",
+            machineMetadata: machine,
+            configuredModelKey: "gpt-6.2-sol",
+            includeSession: false
+        )
+        XCTAssertEqual(catalog.source, .machine)
+        XCTAssertEqual(catalog.codeDefaultModelKey, "gpt-6.1-sol")
+        XCTAssertEqual(catalog.machineDefaultModelKey, "gpt-6.3-astra")
+        XCTAssertEqual(keys(catalog.models), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-9-unseen"])
+        XCTAssertEqual(catalog.models[0].name, "GPT-6.3 Astra")
+        XCTAssertEqual(catalog.models[0].thinkingLevels, ["low", "high", "max"])
+        XCTAssertEqual(catalog.models[0].defaultThinkingLevel, "high")
+        XCTAssertNil(catalog.models[1].description)
+        XCTAssertFalse(catalog.models.contains { $0.description == "custom model" })
+        XCTAssertEqual(keys(Options.effortLevelsForModel(flavor: "codex", modelKey: "gpt-9-unseen", machineMetadata: machine)), ["minimal", "ultra"])
+
+        let custom = Options.resolveModelCatalog(
+            flavor: "codex",
+            machineMetadata: machine,
+            configuredModelKey: "my-custom-model",
+            includeSession: false
+        )
+        XCTAssertEqual(custom.models.last, ModeOption(key: "my-custom-model", name: "my-custom-model", description: "custom model"))
+
+        let existing = Options.resolveModelCatalog(
+            flavor: "codex",
+            machineMetadata: machine,
+            sessionMetadata: json(#"{ "flavor": "codex", "models": [{ "code": "old", "value": "Old", "thinkingLevels": ["low"], "defaultThinkingLevel": "low" }] }"#),
+            configuredModelKey: "gpt-6.2-sol",
+            includeSession: true
+        )
+        XCTAssertEqual(keys(existing.models), keys(catalog.models))
+        let sessionFallback = Options.resolveModelCatalog(
+            flavor: "codex",
+            sessionMetadata: json(#"{ "flavor": "codex", "models": [{ "code": "gpt-6.2-sol", "value": "GPT-6.2 Sol", "thinkingLevels": ["low", "medium", "high"], "defaultThinkingLevel": "medium" }] }"#),
+            configuredModelKey: "gpt-6.2-sol",
+            includeSession: true
+        )
+        XCTAssertEqual(sessionFallback.source, .session)
+        XCTAssertEqual(keys(sessionFallback.models), ["default", "gpt-6.2-sol"])
+        XCTAssertEqual(Options.resolveModelCatalog(flavor: "codex", configuredModelKey: "gpt-6.1-sol").source, .staticFallback)
+    }
+
+    func testNewSessionUsesTheSelectedMachineCodexCatalog() {
+        let modes = ComposerModes.newSession(
+            agentType: "codex",
+            picks: ComposerPicks(modelMode: "gpt-6.2-sol", effortLevel: "high"),
+            agentDefaultOverrides: [:],
+            cliVersion: "1.2.6",
+            machineMetadata: liveCodexMachine
+        )
+        XCTAssertEqual(keys(modes.availableModels), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-9-unseen"])
+        XCTAssertEqual(modes.modelMode?.key, "gpt-6.2-sol")
+        XCTAssertNil(modes.modelMode?.description)
+        XCTAssertEqual(modes.availableEffortLevels.map(\.key), ["low", "medium", "high"])
+        XCTAssertEqual(modes.effortLevel?.key, "high")
+    }
+
+    func testExistingSessionUsesMachineCatalogBeforeSessionCache() {
+        let modes = ComposerModes(
+            metadata: json(#"{ "flavor": "codex", "models": [{ "code": "old", "value": "Old", "thinkingLevels": ["low"], "defaultThinkingLevel": "low" }] }"#),
+            picks: ComposerPicks(modelMode: "gpt-6.2-sol", effortLevel: "high"),
+            agentDefaultOverrides: [:],
+            machineMetadata: liveCodexMachine
+        )
+        XCTAssertEqual(keys(modes.availableModels), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-9-unseen"])
+        XCTAssertEqual(modes.modelMode?.key, "gpt-6.2-sol")
+        XCTAssertEqual(modes.availableEffortLevels.map(\.key), ["low", "medium", "high"])
+    }
+
     func testOnlyCurrentGenerationClaudeModels() {
         let models = Options.hardcodedModelModes(flavor: "claude")
         XCTAssertEqual(keys(models), [

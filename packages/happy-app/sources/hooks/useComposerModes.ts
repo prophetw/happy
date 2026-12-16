@@ -1,10 +1,10 @@
 import * as React from 'react';
 import {
     effortDisplayName,
-    getAvailableModels,
     getAvailablePermissionModes,
     getEffortLevelsForModel,
     getRigCurrentModelOptionKey,
+    resolveAgentModelCatalog,
     resolveCurrentOption,
     type EffortLevel,
 } from '@/components/modelModeOptions';
@@ -86,13 +86,14 @@ export function useComposerModes(
         ? metadata?.currentModelCode
         : undefined;
     const availableModels = React.useMemo(() => (
-        getAvailableModels(
+        resolveAgentModelCatalog({
             flavor,
-            metadata,
-            t,
-            sessionModelMode ?? (showExecution ? reportedModel : establishedAgyModel ?? (isRig ? null : effectiveAgentDefaults.modelMode)),
-            machine?.metadata,
-        )
+            translate: t,
+            machineMetadata: machine?.metadata,
+            sessionMetadata: metadata,
+            configuredModelKey: sessionModelMode ?? (showExecution ? reportedModel : establishedAgyModel ?? (isRig ? null : effectiveAgentDefaults.modelMode)),
+            includeSession: true,
+        }).models
     ), [flavor, metadata, sessionModelMode, reportedModel, showExecution, establishedAgyModel, effectiveAgentDefaults.modelMode, isRig, machine?.metadata]);
     const availableModes = React.useMemo(() => (
         getAvailablePermissionModes(flavor, metadata, t, session?.permissionMode ?? reportedPermissionMode)

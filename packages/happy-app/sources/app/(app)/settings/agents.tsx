@@ -6,9 +6,9 @@ import { ItemGroup } from '@/components/ItemGroup';
 import { ItemList } from '@/components/ItemList';
 import {
     getEffortLevelsForModel,
-    getMachineModelModes,
     getMachinePermissionModes,
     getHardcodedPermissionModes,
+    resolveAgentModelCatalog,
     type ModeOption,
 } from '@/components/modelModeOptions';
 import { collectDshModelCatalog, getDshModelCatalogDefaultName } from '@/sync/dshModelCatalog';
@@ -266,12 +266,12 @@ export default function AgentsSettingsScreen() {
                         name: option.value,
                         description: option.description ?? null,
                     }))
-                    : getMachineModelModes(
-                        agent,
-                        catalogMachine,
-                        t,
-                        effectiveDefaults.modelMode,
-                    ).filter((option) => agent === 'claude' || option.key !== 'default');
+                    : resolveAgentModelCatalog({
+                        flavor: agent,
+                        translate: t,
+                        machineMetadata: catalogMachine,
+                        configuredModelKey: effectiveDefaults.modelMode,
+                    }).models.filter((option) => agent === 'claude' || option.key !== 'default');
                 const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode, undefined, catalogMachine);
                 const fields: FieldConfig[] = [
                     {
