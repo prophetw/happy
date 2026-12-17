@@ -32,7 +32,7 @@ export const dotReceiptSchema = z.discriminatedUnion('method', [
 ]);
 type Identity = z.infer<typeof bindingIdentity>;
 type Selection = z.infer<typeof bindDotProjectSchema>;
-const requiredMethods = ['tasks.create', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'requests.get', 'options.list'] as const;
+export const requiredMethods = ['tasks.create', 'sessions.send', 'sessions.status', 'sessions.logs', 'sessions.result', 'requests.get', 'options.list'] as const;
 
 function revokeKey(userID: string, identity: Identity) {
     return 'dot-revoked:' + hash(canonicalBody([userID, identity.workspaceId, identity.dotId, identity.grantID]));

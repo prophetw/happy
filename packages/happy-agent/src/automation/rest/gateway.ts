@@ -13,7 +13,7 @@ import {
 } from './hostRead';
 import { ServiceTokens, isServiceAuthorization } from './serviceTokens';
 import { Grants, persistentDot, withoutCredential, type GrantScopeEdit } from './grants';
-import { DotProjects, taskPathSchema, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
+import { DotProjects, requiredMethods, taskPathSchema, bindDotProjectSchema, dotReceiptSchema, revokeDotProjectSchema } from './dotProjects';
 import { WorkerRegistry } from './workerRegistrations';
 import { MetadataStore } from './store';
 import { projectResponse } from './projection';
@@ -533,6 +533,7 @@ export function createGateway(options: GatewayOptions) {
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);
         limit(`host-read-machines:${userID}`, 120);
+        const scope = Object.keys(req.query as object).length ? dotIdentity.parse(req.query) : undefined;
         return ok({
             userID,
             workers: activeWorkers.filter(w => w.userID === userID).map(w => ({
@@ -542,6 +543,13 @@ export function createGateway(options: GatewayOptions) {
                 online: workerOnline(w.id),
                 hostReadSupported: hostReadWorkers.has(w.id),
                 ownerPaths: pathWorkers.has(w.id),
+                ...(scope && {
+                    protocol: w.protocol,
+                    taskBlocker: !workerOnline(w.id) ? 'WORKER_UNAVAILABLE'
+                        : limited(readAccess(store, userID, { ...scope, machineID: w.machineID })) ? 'DOT_EXECUTOR_NOT_ISOLATED'
+                        : !pathWorkers.has(w.id) || !hostReadWorkers.has(w.id) ? 'WORKER_HOST_READ_UPGRADE_REQUIRED'
+                        : !requiredMethods.every(m => w.methods.includes(m)) ? 'DOT_PROJECT_METHODS_UNAVAILABLE' : null,
+                }),
             })),
         });
     });
@@ -575,6 +583,25 @@ export function createGateway(options: GatewayOptions) {
         requireDotProjects();
         const catalog = dotProjects.options(userID, workerOnline, req.query);
         return ok({ ...catalog, workers: catalog.workers.map(w => ({ ...w, ownerPaths: true })) });
+    });
+    // No grant, credential, session or task is created by option discovery.
+    const taskOptions = taskPathSchema.omit({ grantID: true, credentialDigest: true });
+    app.post(`${base}/dot-projects/task-options`, async req => {
+        const userID = await owner(req);
+        requireDotProjects();
+        limit(`dot-task-options:${userID}`, 60);
+        const input = taskOptions.parse(req.body);
+        const worker = ownerWorker(userID, input.workerID, input.machineID);
+        const access = readAccess(store, userID, input);
+        assertDirectory(access, input.directory);
+        if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        if (!requiredMethods.every(m => worker.methods.includes(m))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
+        const result = await hostRead.inspectPath(worker, userID, input.directory, access, true);
+        if (ownerWorker(userID, input.workerID, input.machineID) !== worker
+            || readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
+        if (input.directory !== result.canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+        if (!result.catalog) throw new ApiError('UNSUPPORTED_VERSION', 426);
+        return ok({ ...input, catalog: result.catalog });
     });
     app.post(`${base}/dot-projects/task-path`, async req => {
         const userID = await owner(req);

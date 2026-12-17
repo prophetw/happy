@@ -23,6 +23,8 @@ import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
 import { confirmedAgyOptionsSchema, dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
+import { limited } from './dotAccess';
+import { requiredMethods } from './dotProjects';
 import { inspectWorkerHostPath, type HostReadInspectJob } from './hostRead';
 import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
@@ -1205,6 +1207,28 @@ export class ScopedWorker {
         }
         return undefined;
     }
+    // Directory preflight has no grant. Require matching Control and local
+    // ceilings and the same account visibility filter used by options.list.
+    async directoryCatalog(job: HostReadInspectJob) {
+        const { access, catalogPolicyDigest } = job.command;
+        if (!access || limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
+        const { launchOptions, machineID, methods } = this.registration;
+        if (catalogPolicyDigest !== hash(canonicalBody(launchOptions ?? null)) || !requiredMethods.every(m => methods.includes(m)))
+            throw new ApiError('SCOPE_DENIED', 403);
+        const machine = (await this.transport.machines()).find(m => m.id === machineID);
+        if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
+        const capabilities = await this.transport.rpc(machine, { version: 1, operation: 'capabilities' });
+        if (capabilities.version !== 1 || !Array.isArray(capabilities.operations)
+            || !['create', 'request', 'status', 'cancel', 'options'].every(op => (capabilities.operations as unknown[]).includes(op)))
+            throw new ApiError('UNSUPPORTED_VERSION', 426);
+        const reply = await this.transport.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
+        const catalog = optionCatalogSchema.safeParse(reply);
+        if (!catalog.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
+        const policy = await this.transport.dispatchModels?.(true);
+        if (this.transport.dispatchModels && !policy) throw new ApiError('OPTION_DENIED', 403);
+        return dispatchOptionCatalog(catalog.data, launchOptions, undefined, policy);
+    }
+
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
     private async queueReview(task: QueueTask) {
         const proof = await this.scheduler.reviewEvidence(task);
@@ -1970,7 +1994,9 @@ export class HTTPWorkerRunner {
             let reply: Record<string, unknown>;
             try {
                 const inspected = inspectWorkerHostPath(this.registration, job as HostReadInspectJob, this.now);
-                reply = { kind: 'inspect', inspect: inspected };
+                const catalog = job.command.catalogPolicyDigest && inspected.canonicalDirectory === job.command.path
+                    ? await this.worker.directoryCatalog(job as HostReadInspectJob) : undefined;
+                reply = { kind: 'inspect', inspect: { ...inspected, catalog } };
             } catch (error) {
                 const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
                 reply = { kind: 'inspect', inspect: { errorCode: code } };

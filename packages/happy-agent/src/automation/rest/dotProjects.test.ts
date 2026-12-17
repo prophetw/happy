@@ -315,6 +315,39 @@ it('observes an in-flight send after detachment, denies new work and reads only 
     expect(r.spawnCount).toBe(1);
 });
 
+it('preflights an unbound directory without credentials, tasks or a persistent grant', async () => {
+    const r = await setup({ directorySelection: false });
+    const { workspaceId, dotId, workerID, machineID } = selection().input;
+    const query = new URLSearchParams({ workspaceId, dotId });
+    const machines = async () => (await r.ownerRequest('/host-read/machines?' + query)).body.data.workers[0];
+    const check = (directory = r.projectB) => r.ownerRequest('/dot-projects/task-options', 'POST',
+        { workspaceId, dotId, machineID, workerID, directory });
+    expect((await check()).body.error.code).toBe('WORKER_UNAVAILABLE');
+    await r.startWorker();
+    expect(await machines()).toMatchObject({ protocol: 1, taskBlocker: null });
+    expect((await check()).body.data).toMatchObject({ machineID, workerID, directory: r.projectB,
+        catalog: { fixedAgent: true, defaultAgent: 'codex', agents: [{ agent: 'codex', models: [] }] } });
+    expect((await r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, roots: [r.project], revision: 0 })).status).toBe(200);
+    expect((await machines()).taskBlocker).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await check(r.project)).body.error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await check()).body.error.code).toBe('DOT_DIRECTORY_DENIED');
+    expect((await r.ownerRequest('/dispatch-targets')).body.data.targets).toEqual([]);
+    expect(r.spawnCount).toBe(0);
+    expect(r.queueTasks()).toHaveLength(0);
+});
+
+it('previews only locally authorized and visible models with the same policy as dispatch', async () => {
+    const r = await setup({
+        launchOptions: { version: 1, agents: [{ agent: 'claude', models: ['default', 'claude-opus-5'], permissionModes: ['default'] }] },
+        dispatchModels: async () => ({ version: 1, agents: [{ agent: 'claude', hiddenModels: ['claude-opus-5'], hiddenEfforts: {} }] }),
+    });
+    await r.startWorker();
+    const { workspaceId, dotId, workerID, machineID } = selection().input;
+    const result = await r.ownerRequest('/dot-projects/task-options', 'POST', { workspaceId, dotId, workerID, machineID, directory: r.projectB });
+    expect(result.body.data?.catalog.agents, JSON.stringify(result.body)).toMatchObject([{ agent: 'claude', models: ['default'] }]);
+    expect(r.spawnCount).toBe(0);
+});
+
 it('dispatches an unregistered owner directory and fences old credentials, sessions and queued sends', async () => {
     const r = await setup({ directorySelection: false, projectConcurrency: 1 });
     await r.startWorker();
@@ -358,6 +391,10 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     await r.startWorker();
     expect((await r.ownerRequest(route, 'POST', retry)).body.error.code).toBe('DOT_DIRECTORY_DENIED');
     expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: null, revision: 2 })).status).toBe(409);
+    const preflight = (directory: string) => r.ownerRequest('/dot-projects/task-options', 'POST',
+        { ...change, workerID: input.workerID, directory });
+    expect((await preflight(r.projectB)).body.error.code).toBe('DOT_DIRECTORY_DENIED');
+    expect((await preflight(r.project)).body.error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
     const restore = { ...change, roots: null, revision: 3, restoreDirectory: r.projectB };
     expect((await r.ownerRequest('/dot-access', 'POST', restore, 'B')).status).toBe(403);
     expect((await r.ownerRequest('/dot-access', 'POST', restore)).body.data.denied).toEqual([]);

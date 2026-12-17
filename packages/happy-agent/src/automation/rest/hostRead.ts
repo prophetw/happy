@@ -1,4 +1,8 @@
 import { assertDirectory, limited, rememberRevocation, type DotAccess } from './dotAccess';
+import { dispatchModelOptionsSchema } from '@slopus/happy-wire';
+import { codeBuddyOptionsDetailsSchema, optionCatalogSchema, optionCatalogEntrySchema } from './options';
+import { hash } from '../journal';
+import { canonicalBody } from './auth';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -28,8 +32,16 @@ export const hostReadGrantRevokeSchema = z.object({
 }).strict();
 
 export const workerHostReadCheckSchema = z.object({ jobID: identifier }).strict();
+const catalogSchema = optionCatalogSchema.omit({ version: true }).extend({
+    agents: z.array(optionCatalogEntrySchema.omit({ modelEfforts: true, currentModel: true, codebuddy: true })).max(8),
+    fixedAgent: z.literal(true).optional(),
+    modelOptions: dispatchModelOptionsSchema.optional(),
+    codebuddy: codeBuddyOptionsDetailsSchema.optional(),
+});
+type Inspection = { canonicalDirectory: string; catalog?: z.infer<typeof catalogSchema> };
 export const workerHostReadInspectResultSchema = z.object({
     canonicalDirectory: directoryPath.optional(),
+    catalog: catalogSchema.optional(),
     errorCode: z.enum([
         'DOT_DIRECTORY_DENIED', 'DOT_EXECUTOR_NOT_ISOLATED',
         'HOST_READ_INVALID_PATH',
@@ -39,7 +51,7 @@ export const workerHostReadInspectResultSchema = z.object({
         'DIRECTORY_NOT_FOUND',
         'NOT_A_DIRECTORY',
         'PERMISSION_DENIED',
-        'DIRECTORY_UNAVAILABLE',
+        'DIRECTORY_UNAVAILABLE', 'UNSUPPORTED_VERSION', 'SCOPE_DENIED', 'MACHINE_UNAVAILABLE', 'OPTION_DENIED',
     ]).optional(),
 }).strict();
 export const workerHostReadResultSchema = z.object({
@@ -86,6 +98,7 @@ export type HostReadInspectJob = Job & {
     command: {
         method: 'owner.host-read-inspect';
         access?: DotAccess;
+        catalogPolicyDigest?: string;
         userID: string;
         machineID: string;
         path: string;
@@ -288,7 +301,7 @@ export function inspectWorkerHostPath(
 type PendingInspect = {
     job: HostReadInspectJob;
     delivered: boolean;
-    resolve: (result: { canonicalDirectory: string }) => void;
+    resolve: (result: Inspection) => void;
     reject: (error: ApiError) => void;
     timer: ReturnType<typeof setTimeout>;
 };
@@ -334,18 +347,19 @@ export class HostReadManager {
         };
     }
 
-    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string, access?: DotAccess): Promise<{ canonicalDirectory: string }> {
+    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string, access?: DotAccess, options = false): Promise<Inspection> {
         if (worker.userID !== userID) throw new ApiError('SCOPE_DENIED', 403);
         if (this.pendingInspects.size >= 32) throw new ApiError('RATE_LIMITED', 429);
         const path = rawHostPathSchema.parse(rawPath);
         const id = randomUUID();
-        return new Promise<{ canonicalDirectory: string }>((resolve, reject) => {
+        return new Promise<Inspection>((resolve, reject) => {
             const job: HostReadInspectJob = {
                 id,
                 workerID: worker.id,
                 grantID: 'owner-host-read-inspect',
                 deadline: this.now() + this.inspectTimeoutMs,
-                command: { method: 'owner.host-read-inspect', userID, machineID: worker.machineID, path, ...(access && { access }) },
+                command: { method: 'owner.host-read-inspect', userID, machineID: worker.machineID, path, ...(access && { access }),
+                    ...(options && { catalogPolicyDigest: hash(canonicalBody(worker.launchOptions ?? null)) }) },
             };
             const timer = setTimeout(() => {
                 this.pendingInspects.delete(id);
@@ -417,7 +431,8 @@ export class HostReadManager {
         this.pendingInspects.delete(body.jobID);
         if (body.inspect.errorCode) {
             const code = body.inspect.errorCode;
-            const status = code === 'DIRECTORY_NOT_FOUND' ? 404 : code === 'NOT_A_DIRECTORY' || code === 'HOST_READ_INVALID_PATH' ? 400 : 403;
+            const status = code === 'UNSUPPORTED_VERSION' ? 426 : code === 'MACHINE_UNAVAILABLE' ? 503
+                : code === 'DIRECTORY_NOT_FOUND' ? 404 : code === 'NOT_A_DIRECTORY' || code === 'HOST_READ_INVALID_PATH' ? 400 : 403;
             inspect.reject(new ApiError(code, status));
             return;
         }
@@ -431,7 +446,7 @@ export class HostReadManager {
             inspect.reject(new ApiError(policy.code, 403));
             return;
         }
-        inspect.resolve({ canonicalDirectory });
+        inspect.resolve({ canonicalDirectory, ...(inspect.job.command.catalogPolicyDigest && { catalog: body.inspect.catalog }) });
     }
 
     revokeWorker(workerID: string) {
