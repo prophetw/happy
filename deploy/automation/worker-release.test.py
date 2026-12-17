@@ -743,6 +743,12 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
             self.assertEqual(switch.changed_sessions(), [123, 124])
 
     def test_end_to_end_two_stage_interruption_rollback_and_same_id_retry(self):
+        self.exercise_release(False)
+
+    def test_user_release_interruption_retry_and_rollback(self):
+        self.exercise_release(True)
+
+    def exercise_release(self, user_mode):
         with tempfile.TemporaryDirectory() as td:
             f = self._build_fixture(Path(td))
             dest_a = Path(td) / 'maint-a'
@@ -807,6 +813,9 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
 
             def fake_command(args, timeout=45):
                 cmd = list(args)
+                if cmd[:2] == ['systemctl', '--user']:
+                    self.assertTrue(user_mode)
+                    cmd.pop(1)
                 if cmd[:2] == ['systemctl', 'show']:
                     if '--value' in cmd and 'FragmentPath' in cmd:
                         return str(f.unit_frag)
@@ -878,6 +887,35 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                         return SimpleNamespace(returncode=0, stdout=json.dumps({'readersAgree': True}).encode(), stderr=b'')
                 raise AssertionError(f'Unexpected dev command: {c}')
 
+            f.env['userMode'] = user_mode
+
+            def fake_gate(stack):
+                self.assertTrue(user_mode)
+                lock = stack.enter_context(Path(f.env['locks'][0]['path']).open('rb'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def send(action, *args):
+                    self.assertFalse(lock.closed, 'lost lock during recovery')
+                    if action == 'hashes':
+                        return {str(p): sha_file(p) for p in f.dropin_dir.glob('*.conf')}
+                    if action in ('validate', 'install', 'remove'):
+                        name, version, commit, digest = args[:4]
+                        path = f.dropin_dir / name
+                        if action == 'install':
+                            source, = {p.read_bytes() for p in f.tmp.glob('maint-*/attempts/*/candidate-release.conf')
+                                       if sha_file(p) == digest and version in p.read_text() and commit in p.read_text()}
+                            path.write_bytes(source)
+                        elif action == 'remove':
+                            self.assertEqual(sha_file(path), digest)
+                            path.unlink()
+                        return True
+                    if action == 'reload':
+                        return fake_command(['systemctl', 'daemon-reload'])
+                    if action == 'stop':
+                        self.assertEqual(args, (str(sim['pid']), sim['invocationID']))
+                    return fake_command(['systemctl', action, sw.UNIT])
+                return send
+
             def fake_worker_env(pid):
                 return dict(sim['env'])
 
@@ -896,6 +934,7 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                  patch.object(sw, 'unit', side_effect=fake_unit), \
                  patch.object(sw, 'metadata', side_effect=fake_metadata), \
                  patch.object(sw, 'local', side_effect=fake_local), \
+                 patch.object(wr, 'worker_gate', side_effect=fake_gate), \
                  patch.object(wr, 'worker_env', side_effect=fake_worker_env), \
                  patch.object(wr.ReleaseTransaction, 'ready', fake_ready):
 
@@ -934,6 +973,7 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
                     launched = []
                     ctl_a.launch('stage-a', runner=lambda cmd, check=True: launched.append(cmd))
                     self.assertIn('--unit=happy-automation-maintenance-stage-a', launched[-1])
+                    self.assertEqual('--user' in launched[-1], user_mode)
                     res_a = ctl_a.activate('stage-a')
                     self.assertEqual(res_a['verdict'], 'passed')
                     self.assertEqual(f.global_cli.resolve(), (f.pkg_a / wr.CLI).resolve())
@@ -994,9 +1034,16 @@ class WorkerReleaseHardeningTest(unittest.TestCase):
 
                     # --- Explicit rollback after Stage B verified preserves new ledger and restores Stage A ---
                     (f.queue_dir / 'ledger.json').write_text('{"seq":3}\n')
-                    with patch.object(sw, 'verify_runtime_dependencies', side_effect=AssertionError('forward checks during recovery')):
+                    with patch.object(sw, 'verify_runtime_dependencies', wraps=sw.verify_runtime_dependencies) as dependencies:
                         rb_res = ctl_b.rollback('stage-b')
+                    self.assertEqual(dependencies.call_count, 1 if user_mode else 0)
                     self.assertEqual(rb_res['verdict'], 'rolled_back')
+                    if user_mode:
+                        # Resume after a new controller starts with only the persisted receipt.
+                        reopened = wr.ReleaseController(dest_b, env=f.env, run_as_dev=fake_run_as_dev)
+                        for rollback in (False, True):
+                            view = reopened.launch('stage-b', rollback=rollback, runner=self.fail)
+                            self.assertEqual(view['verdict'], 'rolled_back')
                     self.assertTrue((dest_b / 'attempts/attempt-2/queue-after-rollback.json').is_file())
                     timing = json.loads((dest_b / 'attempts/attempt-2/status.json').read_text())
                     self.assertGreaterEqual(timing['stopToReadyMs'], 0)

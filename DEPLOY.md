@@ -734,12 +734,22 @@ python3 -I -B deploy/automation/worker-release.py \
 
 所有维护指令始终用 `python3 -I` 显式路径加载并保留原请求目录与既往尝试记录（`attempts/attempt-<N>/`）。
 
-#### 3.1 何时需要用户实际权限
+<a id="linux-worker-maintenance"></a>
+#### 3.1 Linux 用户维护
 
-- **无需额外口头或双人审批**：发布工具已含的锁、冷备、兼容探针和同 ID 重试均自动校验，不要求虚构的“双人审批”。
-- **真正需要用户实际权限（宿主机 root / systemd / `/etc`）的时刻**：
-  1. 向 `/var/lib/happy-automation-maintenance/<stage-dir>` 安装、运行 `--check` / `--launch` / `--rollback-launch`（或通过已授权宿主机 WSL root 入口执行）。
-  2. 修改 `/etc/happy-control/worker.json` 中的能力策略（例如新增 CodeBuddy `fullAccess` 等注册配置字段）。
+4090Wsl2 使用 dev（UID 1000）和开启 linger 的用户管理器。维护器在独立用户单元中以 NoNewPrivileges 运行。Worker 仍由系统单元以 dev 身份运行，继续使用原 LoadCredential、KillMode=process、SendSIGKILL=no 和启动恢复配置。Worker 与 TestLoop 使用相同的四把锁。运行前检查 `systemctl is-active happy-worker-maintenance.socket`、`loginctl show-user dev -p Linger` 及 `/run/user/1000/bus`。
+
+系统套接字由 dev 独占。每个连接按需启动一个系统程序，持有原 Worker 发布锁直至连接关闭。只读接口提供既有 drop-in 摘要和模板预检。变更仅接收 dev 的独立维护单元，限定 Worker 进程身份与安全属性，停机后只允许写入固定模板或按摘要和 inode 撤销该模板，再重载并启动原单元。系统程序不执行仓库脚本、不接收自由命令或路径。注册策略和密钥变更另行维护。缺失用户总线、套接字、权限或有效证据时停止，不调用 sudo、PowerShell、wsl.exe 或 /mnt/c。
+
+首次初始化由授权系统维护者持原四锁，核验机器、运行身份、两份冷备、干净主线及已审阅文件的 SHA-256。只从管理员持有的已核验副本安装文件，禁止 root 执行用户目录脚本。下列文件相对于 deploy/automation。已安装时先核对所有权和摘要，冲突时保留原件。
+
+| 来源 | root 独占写入的安装位置 |
+| --- | --- |
+| worker-maintenance-gate.py | /usr/local/lib/happy-worker-maintenance/gate.py |
+| happy-worker-maintenance.socket | /etc/systemd/system/happy-worker-maintenance.socket |
+| happy-worker-maintenance@.service | /etc/systemd/system/happy-worker-maintenance@.service |
+
+文件权限 0644，目录 0755。核验 unit 后由系统管理员执行 `systemctl daemon-reload` 和 `systemctl enable --now happy-worker-maintenance.socket`，核对 Worker 调用标识未变化。dev 将 `happy-worker-lock.conf` 放到 `~/.config/user-tmpfiles.d/`，核对其他用户 tmpfiles 规则后启用 `systemctl --user enable --now systemd-tmpfiles-setup.service`。重启时按原路径补齐 TestLoop 临时锁。若要撤销通道，先确认无在途维护、连接数为零，管理员禁用并停止该 socket，保留原服务、所有版本配置和回执。不要直接撤销生效的 drop-in。
 
 #### 运行中交接
 
@@ -751,55 +761,28 @@ python3 -I -B deploy/automation/worker-release.py \
 
 #### 3.2 原请求目录安装、预检、启动、续办与回退命令
 
-在 WSL 的 AGY 命令终端中，PowerShell 启动可能等待光标位置应答。发布包装器中明确不读输入的
-内联命令可使用以下入口。示例只检查返回码，实际维护仍需先核对发行版、身份、脚本摘要和发布目标。
+以 dev 从 Happy 仓库执行。先更新发布清单对应的 Git 校验仓，确保其能解析个人 fork/main 最新提交。按 2 节核对清单和 AGY 回放。stage 使用既有清单中的 stageId。用户维护目录与旧系统维护目录各自保留，旧系统定时轮换不删除用户目录中的备份。
 
 ```bash
-bash deploy/automation/wsl-powershell.sh --no-stdin \
-  '& wsl.exe -d Ubuntu-22.04 --user dev --exec /bin/true; exit $LASTEXITCODE'
+tool=deploy/automation/worker-release.py
+MAINT_DIR="$HOME/.local/state/happy-worker-maintenance/$stage_id"
+python3 -I -B "$tool" --live
+python3 -I -B "$tool" --install --manifest "$worker_manifest_json" --stage "$stage_id"
+python3 -I -B "$MAINT_DIR/worker-release.py" --check --stage "$stage_id"
+python3 -I -B "$MAINT_DIR/worker-release.py" --launch --stage "$stage_id"
+python3 -I -B "$MAINT_DIR/worker-release.py" --status --stage "$stage_id"
+python3 -I -B "$tool" --live
 ```
 
-需要交互、管道或 `-Command -` 时保留原调用和输入，不加 `--no-stdin`。不要重定向整个会话。
-调用长时间无回执时先查对应进程、阶段记录和下方的 `--status`，不要重发发布命令。
+提交返回单元名，先查原单元及 `attempts/attempt-N/status.json`，等 `worker-verified` 且实际 PID、版本、CLI、队列留存与受保护进程一致再验收。预检后中断且确认没有提交时续用原目录 `--launch`。已经提交的操作只读取原进度。前置失败或确认原版恢复后使用原清单 `--install --retry`，再预检并启动新尝试。版本或身份不符、`recovery-unconfirmed`、无结论的切换须保留现场。
 
-以下命令由已授权的 WSL `root` 通道执行（示例以单个 `stage_id` 为例；两阶段时先完成 `stage-a` 再执行 `stage-b`）：
-
-```bash
-MAINT_DIR="/var/lib/happy-automation-maintenance/${unit_base}"
-
-# 首次安装并锁定脚本与清单摘要
-/usr/bin/python3 -I /absolute/deploy/automation/worker-release.py \
-  --install --manifest /absolute/worker-release-manifest.json \
-  --stage "$stage_id" --dest "$MAINT_DIR"
-
-# 在线预检与锁获取（记录 attempts/attempt-1/preflight.json）
-/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --check --stage "$stage_id"
-
-# 提交独立 systemd-run oneshot 单元执行切换（KillMode=process，独立于调用会话持续）
-/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --launch --stage "$stage_id"
-```
-
-- **失败原 ID 同目录续办**：若前置检查或切换中断并已自动恢复到基线（`phase` 为 `preflight-failed` 或 `original-worker-restored`），使用 `--install --retry` 校验原清单并保留 `attempts/attempt-1/*` 历史记录，随后继续 `--check` 与 `--launch`（自动使用 `attempt-2` 与 `<unitBase>-a2.service` 避免旧 `failed` 单元占名）：
-
-```bash
-/usr/bin/python3 -I /absolute/deploy/automation/worker-release.py \
-  --install --retry --manifest /absolute/worker-release-manifest.json \
-  --stage "$stage_id" --dest "$MAINT_DIR"
-/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --check --stage "$stage_id"
-/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --launch --stage "$stage_id"
-```
-
-- **显式回退（保留当前最新账本/队列状态，不覆盖新提交记录）**：回退仅在 `worker-verified` 后执行，由 `queue_rollback_guard` 核验回退目标可读取当前队列与 AGY 会话后，仅摘除本次新增 drop-in 并切回基线入口与全局 CLI：
-
-```bash
-/usr/bin/python3 -I "$MAINT_DIR/worker-release.py" --rollback-launch --stage "$stage_id"
-```
+主动回退由同一安装目录执行 `python3 -I -B "$MAINT_DIR/worker-release.py" --rollback-launch --stage "$stage_id"`，核对 `rollback-complete` 和 `--live`。回退重查现行账本、在途会话、AGY 兼容、旧版文件和生效配置，保留上线后的任务。历史 root 请求保留原始记录，若须从它切回前版，在用户目录按原始双侧 SHA 准备反向发布清单并走完整校验。当前 `req-sleep-854df5480983` 的反向 stage 为 `restore-sleep-854df5480983`，已预检未启动。实际回退时复核基线和授权，重新执行该 stage 的 `--check`，再按正向提交反向清单。不得对尚未发布的反向 stage 调用 `--rollback-launch`。
 
 #### 3.3 普通用户只读版本回读
 
 ```bash
 # 1) 读取跨尝试脱敏汇总（无密钥/私密配置）
-python3 -I -B /absolute/deploy/automation/worker-release.py --status --dest "$MAINT_DIR" --stage "$stage_id"
+python3 -I -B deploy/automation/worker-release.py --status --dest "$MAINT_DIR" --stage "$stage_id"
 # 或读取清单里配置的 publicStatusPath（0644）
 
 # 2) 核对实际服务 PID、生效入口、环境变量与全局 CLI 符号链接
@@ -814,7 +797,7 @@ cat /home/dev/.happy/daemon.state.json
 | --- | --- | --- |
 | `UNSAFE_RELEASE` | **安全边界（制品不在受控目录）** | 将发布包正式构建/物化到 `/home/dev/.local/share/happy-automation/releases/<name>` 后重跑 `--verify-manifest` |
 | `BASELINE_ROLLBACK_INCOMPATIBLE` / `TARGET_REPLAY_INCOMPATIBLE` | **真实兼容阻塞**（例如 `b9da6e064` 缺 AGY 完整回放） | 先走 `establish-compat-baseline` 阶段切到兼容基线（如 `0b928a698`），再切目标版 |
-| `RECOVERY_UNCONFIRMED_CANNOT_RETRY` / `recovery-unconfirmed` | **真实安全阻塞**（回退未确认） | 先以 root 核对实际服务、drop-in 与账本状态，确认回到明确基线后再处理 |
+| `RECOVERY_UNCONFIRMED_CANNOT_RETRY` / `recovery-unconfirmed` | **真实安全阻塞**（回退未确认） | 先用 --live、原回执及单元日志核对实际服务、drop-in 与账本状态，确认回到明确基线后再处理 |
 | `fork/main` 已新增纯 Web 提交、`worker-release.py` 报错 | 若使用旧 `worker-ops.py` 则是**工具历史局限**；新版使用祖先判定不会因此阻塞 | 改用 `worker-release.py` 与清单校验 |
 | 调用终端断开，但 `systemd-run` 单元仍在运行 | **已有正常特性**（独立单元持续执行） | 用 `--status` 与 `systemctl status <unit>` 查询结果，不要重复发起新单 |
 | 要求“双人审批 / approvalOwner” | **非规范限制**（无代码与规则依据） | 不添加该门槛；只检查客观技术前置与对应授权 |

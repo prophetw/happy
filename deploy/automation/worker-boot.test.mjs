@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
 const hasTmpfiles = spawnSync('systemd-tmpfiles', ['--version']).status === 0;
+
+test('the user boot rule creates the missing release lock and preserves its inode on replay',
+    { skip: !hasTmpfiles }, t => {
+    const runtime = mkdtempSync(join(tmpdir(), 'happy-boot-lock-'));
+    t.after(() => rmSync(runtime, { recursive: true, force: true }));
+    const lock = join(runtime, 'testloop-release-switch.lock');
+    const config = join(runtime, 'lock.conf');
+    copyFileSync(new URL('./happy-worker-lock.conf', import.meta.url), config);
+    const boot = () => execFileSync('systemd-tmpfiles', ['--user', '--create', '--boot', '--prefix=' + runtime, config],
+        { env: { ...process.env, XDG_RUNTIME_DIR: runtime } });
+    boot();
+    const info = statSync(lock);
+    assert.equal(info.uid, process.getuid());
+    assert.equal(info.mode & 0o777, 0o600);
+    boot();
+    assert.equal(statSync(lock).ino, info.ino);
+});
 
 test('a boot pass retires only this Happy home’s daemon ownership; a normal pass preserves it',
     { skip: !hasTmpfiles }, t => {

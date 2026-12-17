@@ -230,10 +230,12 @@ def snapshot_inventory(source, queue):
     return result
 
 
-def atomic(path, data, mode=0o600, uid=0, gid=0, identity=None):
+def atomic(path, data, mode=0o600, uid=None, gid=None, identity=None):
     fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=str(path.parent))
     try:
-        os.fchmod(fd, mode); os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        if uid is not None:
+            os.fchown(fd, uid, gid)
         if identity is not None:
             info = os.fstat(fd); identity.update({'dev': info.st_dev, 'ino': info.st_ino})
         with os.fdopen(fd, 'wb') as stream:
@@ -260,7 +262,7 @@ def process(pid):
 
 def unit():
     raw = command(['systemctl', 'show', UNIT, '-p', 'MainPID', '-p', 'ExecMainPID', '-p', 'ActiveState', '-p', 'SubState', '-p', 'KillMode', '-p', 'User', '-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic', '-p', 'DropInPaths'])
-    return dict(s.split('=', 1) for s in raw.splitlines())
+    return {'InvocationID': '', **dict(s.split('=', 1) for s in raw.splitlines())}
 
 
 def metadata():
@@ -296,14 +298,29 @@ class Switch:
     def queue_rollback_guard(self):
         pass
 
+    gate = None
+
+    def release_args(self):
+        return (self.dropin.name, pathlib.Path(self.plan['release']).name,
+                self.plan['sourceSHA'], self.plan['dropinSHA256'])
+
+    def manage(self, action, *args):
+        if self.gate:
+            self.gate(action, *args)
+        elif action == 'reload':
+            command(['systemctl', 'daemon-reload'])
+        else:
+            command(['systemctl', action, UNIT])
+
     def verify_base(self):
         if sha(self.plan['unitFragment']) != self.plan['unitSHA256']: raise RuntimeError('UNIT_CHANGED')
         u = unit()
         if u['KillMode'] != 'process' or u['User'] != 'dev': raise RuntimeError('UNIT_PROCESS_BOUNDARY_CHANGED')
         prior = self.plan.get('priorDropIns', [])
+        hashes = self.gate('hashes') if self.gate else None
         for existing in prior:
             path = pathlib.Path(existing['path']); info = path.lstat()
-            if path == self.dropin or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or sha(path) != existing['sha256']: raise RuntimeError('PRIOR_DROPIN_CHANGED')
+            if path == self.dropin or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or (hashes.get(str(path)) if self.gate else sha(path)) != existing['sha256']: raise RuntimeError('PRIOR_DROPIN_CHANGED')
         baseline = ' '.join(sorted(existing['path'] for existing in prior))
         installed = ' '.join(sorted([existing['path'] for existing in prior] + [str(self.dropin)]))
         expected = [baseline, installed] if self.install_attempted else [baseline]
@@ -412,12 +429,15 @@ class Switch:
         if not os.path.lexists(str(self.dropin)):
             self.installed = False; return
         info = self.dropin.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or info.st_dev != self.dropin_identity.get('dev') or info.st_ino != self.dropin_identity.get('ino') or sha(self.dropin) != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_OWNERSHIP_CHANGED')
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or info.st_dev != self.dropin_identity.get('dev') or info.st_ino != self.dropin_identity.get('ino') or (self.gate('hashes').get(str(self.dropin)) if self.gate else sha(self.dropin)) != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_OWNERSHIP_CHANGED')
         self.installed = True
 
     def stop(self, expected_entry):
         u = self.owned_unit(expected_entry); pid = int(u['MainPID'])
-        command(['systemctl', 'stop', UNIT], timeout=45)
+        if self.gate:
+            self.gate('stop', u['MainPID'], u['InvocationID'])
+        else:
+            command(['systemctl', 'stop', UNIT], timeout=45)
         if pid and process(pid): raise RuntimeError('WORKER_DID_NOT_EXIT')
         if os.path.lexists(str(STATE)) or os.path.lexists(str(LOCK)): raise RuntimeError('OWNER_METADATA_NOT_RELEASED')
         self.cold_snapshot('after-stop-' + str(pid))
@@ -457,7 +477,7 @@ class Switch:
         self.config_metadata()
         if sha(CONFIG) != self.plan['oldConfigSHA256'] or os.path.lexists(str(self.dropin)): raise RuntimeError('LIVE_CONFIG_CHANGED')
         me = process(os.getpid())
-        supervisor = dict(line.split('=', 1) for line in command(['systemctl', 'show', self.plan['supervisorUnit'], '-p', 'KillMode', '-p', 'MainPID', '-p', 'ControlGroup']).splitlines())
+        supervisor = dict(line.split('=', 1) for line in command(['systemctl', *(['--user'] if self.gate else []), 'show', self.plan['supervisorUnit'], '-p', 'KillMode', '-p', 'MainPID', '-p', 'ControlGroup']).splitlines())
         if not me or me['cgroup'] == old['cgroup'] or supervisor['KillMode'] != 'process' or int(supervisor['MainPID']) != os.getpid() or supervisor['ControlGroup'] not in [line.split(':', 2)[-1] for line in me['cgroup'].splitlines()]: raise RuntimeError('SUPERVISOR_NOT_ISOLATED')
         status = local(m['httpPort'], '/status')
         if not status.get('connected') or status.get('machineId') != self.plan['machineID']: raise RuntimeError('OLD_WORKER_NOT_READY')
@@ -474,9 +494,15 @@ class Switch:
         if self.plan.get('configChange') != 'none':
             atomic(CONFIG, config_bytes, self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
         self.dropin.parent.mkdir(mode=0o755, exist_ok=True); self.install_attempted = True
-        atomic(self.dropin, dropin_bytes, identity=self.dropin_identity); self.reconcile_dropin()
-        command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['newEntry']); self.record('starting-new-worker'); started_us = int(time.monotonic() * 1000000);
-        try: command(['systemctl', 'start', UNIT])
+        if self.gate:
+            self.gate('install', *self.release_args(), {})
+            info = self.dropin.lstat()
+            self.dropin_identity.update(dev=info.st_dev, ino=info.st_ino)
+        else:
+            atomic(self.dropin, dropin_bytes, identity=self.dropin_identity)
+        self.reconcile_dropin()
+        self.manage('reload'); self.effective_entry(self.plan['newEntry']); self.record('starting-new-worker'); started_us = int(time.monotonic() * 1000000);
+        try: self.manage('start')
         finally: self.capture_started(self.plan['newEntry'], started_us)
         fresh = self.ready(self.plan['newEntry'], self.plan['oldPID'])
         elapsed = round((time.monotonic() - switch_started) * 1000)
@@ -494,15 +520,20 @@ class Switch:
         switch_started = time.monotonic()
         self.stop(self.plan['newEntry'] if self.installed else self.plan['oldEntry'])
         if self.installed:
-            if self.dropin.is_symlink() or sha(self.dropin) != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_OWNERSHIP_CHANGED')
-            self.dropin.unlink(); sync(self.dropin.parent); self.installed = False; self.install_attempted = False
+            if self.dropin.is_symlink() or (self.gate('hashes').get(str(self.dropin)) if self.gate else sha(self.dropin)) != self.plan['dropinSHA256']: raise RuntimeError('DROPIN_OWNERSHIP_CHANGED')
+            if self.gate:
+                self.gate('remove', *self.release_args(), self.dropin_identity)
+            else:
+                self.dropin.unlink()
+                sync(self.dropin.parent)
+            self.installed = self.install_attempted = False
         # No credential or journal restore. Only this transaction's public registration delta is withdrawn.
         self.config_metadata()
         if sha(CONFIG) not in [self.plan['oldConfigSHA256'], self.plan['candidateConfigSHA256']]: raise RuntimeError('WORKER_CONFIG_OWNERSHIP_CHANGED')
         if self.plan.get('configChange') != 'none':
             atomic(CONFIG, (self.root / 'before-worker.json').read_bytes(), self.plan['configMode'], self.plan['configUID'], self.plan['configGID'])
-        command(['systemctl', 'daemon-reload']); self.effective_entry(self.plan['oldEntry']); started_us = int(time.monotonic() * 1000000);
-        try: command(['systemctl', 'start', UNIT])
+        self.manage('reload'); self.effective_entry(self.plan['oldEntry']); started_us = int(time.monotonic() * 1000000);
+        try: self.manage('start')
         finally: self.capture_started(self.plan['oldEntry'], started_us)
         restored = self.ready(self.plan['oldEntry'], self.plan['oldPID'])
         elapsed = round((time.monotonic() - switch_started) * 1000)

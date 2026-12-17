@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -95,9 +97,47 @@ def read_json(path):
     return json.loads(Path(path).read_text())
 
 
+SOCKET = '/run/happy-worker-maintenance.sock'
+USER_ROOT = Path('/home/dev/.local/state/happy-worker-maintenance')
+
+
+def user_manager():
+    require(os.geteuid() == 1000, 'DEV_USER_REQUIRED')
+    runtime = Path('/run/user/1000')
+    bus = runtime / 'bus'
+    require(bus.is_socket() and bus.lstat().st_uid == 1000, 'USER_MANAGER_UNAVAILABLE')
+    os.environ.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(bus),
+                      PATH='/home/dev/.local/share/pnpm/nodejs/22.22.0/bin:/usr/bin:/bin',
+                      GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes')
+    os.umask(0o077)
+
+
+def worker_gate(stack):
+    conn = stack.enter_context(socket.socket(socket.AF_UNIX))
+    conn.settimeout(65)
+    conn.connect(SOCKET)
+    require(struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == 0,
+            'UNTRUSTED_MAINTENANCE_SOCKET')
+    stream = stack.enter_context(conn.makefile('rb'))
+
+    def request(*args):
+        if args:
+            conn.sendall(json.dumps(args).encode() + b'\n')
+        line = stream.readline(256 * 1024)
+        require(line.endswith(b'\n'), 'MAINTENANCE_CONNECTION_LOST')
+        value = json.loads(line)
+        if isinstance(value, dict) and 'error' in value:
+            raise RuntimeError(value['error'])
+        return value
+
+    require(request() == {'locked': True}, 'RELEASE_LOCK_CHANGED')
+    return request
+
+
 def default_runtime_env():
     dev = Path('/home/dev')
     return {
+        'userMode': os.geteuid() != 0,
         'dev': dev,
         'profile': dev / '.happy',
         'globalCli': dev / '.local/bin/happy',
@@ -779,6 +819,7 @@ class ReleaseTransaction(m.Switch):
     def __init__(self, plan, *, env, queue_fn, dropin_sync_fn=None):
         super().__init__(plan)
         self.env = env
+        self.gate = env.get("gate")
         self.queue_fn = queue_fn
         self.dropin_sync_fn = dropin_sync_fn
 
@@ -895,6 +936,9 @@ class ReleaseTransaction(m.Switch):
                 processes_dir,
             )
             require(probe.get('ok'), 'ACP_RECORDS_REQUIRE_COMPATIBLE_WORKER')
+        if self.gate:
+            _verify_release_manifest(Path(self.plan['rollbackRelease']), self.plan['rollbackSHA'],
+                                     self.plan['rollbackManifestSHA256'])
         require(m.sha(self.plan['oldRestPath']) == self.plan['oldRestSHA256'], 'OLD_READER_CHANGED')
         self.queue_fn('compatibility', self.plan['queueDirectory'], self.plan)
 
@@ -909,6 +953,8 @@ class ReleaseController:
         self.verify_kw = verify_kw or {}
 
     def _default_run_as_dev(self, cmd, stdin_bytes=None, timeout=40):
+        if self.env.get('userMode'):
+            return subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
         # Installed probes live under a root-only directory beside the cold backup.
         # Pass only the pinned, self-contained public module source to Node. Keep
         # argv[2:] and stdin intact for the retention and handoff protocols.
@@ -938,8 +984,10 @@ class ReleaseController:
         if for_rollback:
             for num in reversed(nums):
                 status = self.root / 'attempts' / f'attempt-{num}' / 'status.json'
-                if status.is_file() and read_json(status).get('phase') == 'worker-verified':
-                    return num
+                if status.is_file():
+                    phase = read_json(status).get('phase')
+                    if phase == 'worker-verified' or (self.env.get('userMode') and phase == 'rollback-complete'):
+                        return num
             raise RuntimeError('ROLLBACK_NOT_OWNED')
         if for_launch:
             require(nums, 'PREFLIGHT_REQUIRED')
@@ -953,10 +1001,15 @@ class ReleaseController:
 
     def _acquire_locks(self, stack, manifest):
         locks = manifest.get('locks') or self.env['locks']
+        if self.env.get('userMode'):
+            require(locks == self.env['locks'], 'RELEASE_LOCK_CHANGED')
+            self.env['gate'] = worker_gate(stack)
+            locks = locks[1:]
         for item in locks:
             lock_path = Path(item['path'])
             expected_uid = item.get('expectedUid', 1000)
-            fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            create = os.O_CREAT if str(lock_path) == '/run/user/1000/testloop-release-switch.lock' else 0
+            fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | create, 0o600)
             file_obj = stack.enter_context(os.fdopen(fd, 'rb'))
             info = os.fstat(file_obj.fileno())
             require(stat.S_ISREG(info.st_mode) and info.st_uid == expected_uid and info.st_nlink == 1, 'RELEASE_LOCK_CHANGED')
@@ -1097,6 +1150,14 @@ class ReleaseController:
             f'Environment=HAPPY_CONTROL_REMOTE_REFS_FILE={pins_file}',
             '',
         ])
+        gate = self.env.get('gate')
+        if gate:
+            require(new_dir.parent == m.ALLOWED_RELEASE_ROOT, 'INVALID_RELEASE')
+            _verify_release_manifest(old_dir, stage['baseline']['sourceSHA'])
+            require(stage.get('configChange', 'none') == 'none', 'SYSTEM_CONFIG_CHANGE_REFUSED')
+            override = '# managed-user-release-v1\n' + override
+            gate('validate', dropin_name, new_dir.name, sha, hashlib.sha256(override.encode()).hexdigest())
+            hashes = gate('hashes')
         config_bytes = m.CONFIG.read_bytes()
         for filename in ('before-worker.json', 'candidate-worker.json'):
             m.atomic(attempt_dir / filename, config_bytes, mode=0o600, uid=os.geteuid(), gid=os.getegid())
@@ -1147,6 +1208,8 @@ class ReleaseController:
             'directory': str(attempt_dir),
             'release': str(new_dir),
             'rollbackRelease': str(old_dir),
+            'rollbackSHA': stage['baseline']['sourceSHA'],
+            'rollbackManifestSHA256': m.sha(old_dir / 'manifest.json'),
             'oldGlobalRelease': str(old_cli_dir),
             'supervisorUnit': unit_name,
             'dropin': str(new_dropin),
@@ -1181,7 +1244,7 @@ class ReleaseController:
             'candidateConfigSHA256': m.sha(attempt_dir / 'candidate-worker.json'),
             'dropinSHA256': m.sha(attempt_dir / 'candidate-release.conf'),
             'candidateProjects': reg['projects'],
-            'priorDropIns': [{'path': str(p), 'sha256': m.sha(p)} for p in unit_dropins],
+            'priorDropIns': [{'path': str(p), 'sha256': hashes[str(p)] if gate else m.sha(p)} for p in unit_dropins],
             'abandonedPreparations': [{'taskID': row['taskID'], 'sessionID': row['sessionID'], 'processID': row['processID']} for row in abandoned],
         }
         probe_switch = ReleaseTransaction(plan, env=self.env, queue_fn=self._queue_call)
@@ -1201,7 +1264,7 @@ class ReleaseController:
 
     @staticmethod
     def _preflight_identity(plan):
-        return {key: plan[key] for key in ('oldPID', 'oldStartTicks', 'oldInvocationID', 'oldConfigSHA256', 'dropinSHA256', 'fileHashes', 'knownGlobalHolder', 'abandonedPreparations')}
+        return {key: plan[key] for key in ('rollbackManifestSHA256', 'priorDropIns', 'oldPID', 'oldStartTicks', 'oldInvocationID', 'oldConfigSHA256', 'dropinSHA256', 'fileHashes', 'knownGlobalHolder', 'abandonedPreparations')}
 
     def check(self, stage_id, attempt=None):
         manifest, pins, stage = self._load_installed(stage_id)
@@ -1235,6 +1298,10 @@ class ReleaseController:
         manifest, pins, stage = self._load_installed(stage_id)
         attempt_num = self._resolve_attempt(attempt, for_launch=not rollback, for_rollback=rollback)
         attempt_dir = self.root / 'attempts' / f'attempt-{attempt_num}'
+        if self.env.get('userMode') and (attempt_dir / 'status.json').is_file():
+            phase = read_json(attempt_dir / 'status.json').get('phase')
+            if not rollback or phase != 'worker-verified':
+                return self.status(stage_id)
         if rollback:
             require(not (attempt_dir / 'retired.json').exists(), 'RELEASE_RETIRED')
             require(read_json(attempt_dir / 'status.json').get('phase') == 'worker-verified', 'ROLLBACK_NOT_OWNED')
@@ -1244,6 +1311,8 @@ class ReleaseController:
         mode_flag = '--rollback' if rollback else '--activate'
         runner([
             'systemd-run',
+            *(['--user', '--no-ask-password', '--no-block', '--property=NoNewPrivileges=yes',
+               '--property=UMask=0077'] if self.env.get('userMode') else []),
             f'--unit={unit_name}',
             '--property=Type=oneshot',
             '--property=KillMode=process',
@@ -1273,48 +1342,48 @@ class ReleaseController:
                 interrupted['fired'] = True
                 raise RuntimeError('MAINTENANCE_INTERRUPTED')
 
+        stack = ExitStack()
         old_int = signal.signal(signal.SIGINT, handle_signal)
         old_term = signal.signal(signal.SIGTERM, handle_signal)
         try:
             switch = None
             plan = None
             try:
-                with ExitStack() as stack:
-                    self._acquire_locks(stack, manifest)
-                    deadline = time.monotonic() + 120
-                    while True:
-                        try:
-                            plan, state = self._make_plan(manifest, stage, attempt_dir, unit_name)
-                            break
-                        except RuntimeError as error:
-                            if str(error) not in ('QUEUE_TRANSITION_PENDING', 'UNSAFE_PREPARATION_HANDOFF') or time.monotonic() >= deadline:
-                                raise
-                            time.sleep(2)
-                    require(self._preflight_identity(plan) == read_json(attempt_dir / 'preflight.json'), 'PREFLIGHT_IDENTITY_CHANGED')
-                    _atomic_json(attempt_dir / 'plan.json', plan, mode=0o600)
-                    switch = ReleaseTransaction(plan, env=self.env, queue_fn=self._queue_call)
-                    switch.status_sink = lambda _rep: _sync_summary(self.root, pins, manifest)
-                    switch.baseline = self._baseline_processes(state)
-                    require(switch.run(), 'SESSION_IDENTITY_CHANGED')
-                    self._verify_retention(plan, attempt_dir, plan['oldPID'], 'queue-after.json')
-                    current = m.process(switch.report['worker']['pid'])
-                    require(current and current['pid'] == int(m.LOCK.read_text()) and m.sha(m.CONFIG) == plan['oldConfigSHA256'], 'PROCESS_OR_CONFIG_CHANGED')
-                    live_env = worker_env(current['pid'])
-                    require(
-                        live_env.get('HAPPY_AUTOMATION_SOURCE_SHA') == plan['sourceSHA']
-                        and live_env.get('HAPPY_CONTROL_REMOTE_REFS_FILE') == str(Path(plan['release']) / 'remote-refs.json')
-                        and default_idle(live_env),
-                        'DEFAULT_IDLE_THRESHOLD_CHANGED',
-                    )
-                    self._replace_cli_link(Path(plan['oldCliEntry']), Path(plan['newCliEntry']))
-                    switch.record(
-                        'worker-verified',
-                        installedDropinIdentity=switch.dropin_identity,
-                        globalCLI=plan['newCliEntry'],
-                        dropin=plan['dropin'],
-                        idleThresholdMs=1800000,
-                    )
-                    return _sync_summary(self.root, pins, manifest)
+                self._acquire_locks(stack, manifest)
+                deadline = time.monotonic() + 120
+                while True:
+                    try:
+                        plan, state = self._make_plan(manifest, stage, attempt_dir, unit_name)
+                        break
+                    except RuntimeError as error:
+                        if str(error) not in ('QUEUE_TRANSITION_PENDING', 'UNSAFE_PREPARATION_HANDOFF') or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(2)
+                require(self._preflight_identity(plan) == read_json(attempt_dir / 'preflight.json'), 'PREFLIGHT_IDENTITY_CHANGED')
+                _atomic_json(attempt_dir / 'plan.json', plan, mode=0o600)
+                switch = ReleaseTransaction(plan, env=self.env, queue_fn=self._queue_call)
+                switch.status_sink = lambda _rep: _sync_summary(self.root, pins, manifest)
+                switch.baseline = self._baseline_processes(state)
+                require(switch.run(), 'SESSION_IDENTITY_CHANGED')
+                self._verify_retention(plan, attempt_dir, plan['oldPID'], 'queue-after.json')
+                current = m.process(switch.report['worker']['pid'])
+                require(current and current['pid'] == int(m.LOCK.read_text()) and m.sha(m.CONFIG) == plan['oldConfigSHA256'], 'PROCESS_OR_CONFIG_CHANGED')
+                live_env = worker_env(current['pid'])
+                require(
+                    live_env.get('HAPPY_AUTOMATION_SOURCE_SHA') == plan['sourceSHA']
+                    and live_env.get('HAPPY_CONTROL_REMOTE_REFS_FILE') == str(Path(plan['release']) / 'remote-refs.json')
+                    and default_idle(live_env),
+                    'DEFAULT_IDLE_THRESHOLD_CHANGED',
+                )
+                self._replace_cli_link(Path(plan['oldCliEntry']), Path(plan['newCliEntry']))
+                switch.record(
+                    'worker-verified',
+                    installedDropinIdentity=switch.dropin_identity,
+                    globalCLI=plan['newCliEntry'],
+                    dropin=plan['dropin'],
+                    idleThresholdMs=1800000,
+                )
+                return _sync_summary(self.root, pins, manifest)
             except Exception as error:
                 err_text = str(error)
                 err_head = err_text.split(':', 1)[0]
@@ -1339,6 +1408,7 @@ class ReleaseController:
                     switch.record('recovery-unconfirmed', rollback='operator-required', recoveryError=str(recovery_error))
                 raise
         finally:
+            stack.close()
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
 
@@ -1383,6 +1453,30 @@ class ReleaseController:
             switch.record('rollback-complete', globalCLI=plan['oldCliEntry'])
             return _sync_summary(self.root, pins, manifest)
 
+    def live(self):
+        with ExitStack() as stack:
+            self._acquire_locks(stack, {})
+            unit = m.unit()
+            pid = int(unit['MainPID'])
+            proc = m.process(pid)
+            state = m.metadata()
+            require(unit['ActiveState'] == 'active' and unit['User'] == 'dev' and unit['KillMode'] == 'process'
+                    and proc and proc['uid'] == 1000 and state and state['pid'] == pid == int(m.LOCK.read_text())
+                    and proc['exe'] == self.env['nodeExecutable'], 'WORKER_CHANGED')
+            release = m.verify_release_directory(Path('/proc', str(pid), 'cwd').resolve().parents[1])
+            require(str(release / WORKER).encode() in proc['args'], 'ENTRY_CHANGED')
+            self._verify_cli_link(release / CLI)
+            env = worker_env(pid)
+            sha = env['HAPPY_AUTOMATION_SOURCE_SHA']
+            require(COMMIT_RE.fullmatch(sha) and default_idle(env)
+                    and env.get('HAPPY_CONTROL_REMOTE_REFS_FILE') == str(release / 'remote-refs.json'), 'ENV_CHANGED')
+            files = _verify_release_manifest(release, sha)['files']
+            status = m.local(state['httpPort'], '/status')
+            require(status.get('connected') and status.get('machineId') == read_json(m.CONFIG)['registration']['machineID']
+                    and m.unit()['InvocationID'] == unit['InvocationID'], 'WORKER_NOT_READY')
+            return dict(pid=pid, release=str(release), sourceSHA=sha, connected=True, checkedFiles=len(files),
+                        globalCLI=str(release / CLI), systemDropIns=len(self.env['gate']('hashes')))
+
     def status(self, stage_id=None):
         manifest = read_json(_verify_regular_file(self.root / 'manifest.json', 'MANIFEST_UNREADABLE'))
         pins = read_json(_verify_regular_file(self.root / 'package-pins.json', 'PINS_UNREADABLE'))
@@ -1401,6 +1495,7 @@ def main(argv=None):
     group.add_argument('--activate', action='store_true', help='Internal unit entrypoint: execute switch & rollback')
     group.add_argument('--rollback-launch', action='store_true', help='Submit independent systemd rollback unit')
     group.add_argument('--rollback', action='store_true', help='Internal unit entrypoint: execute rollback')
+    group.add_argument('--live', action='store_true', help='Check installed Worker, CLI and connection under release locks')
     group.add_argument('--status', action='store_true', help='Read sanitized status summary across attempts')
     group.add_argument('--recovery-apply', action='store_true', help='Rotate verified excess Worker queue snapshots under maintenance locks')
     group.add_argument('--recovery-plan', action='store_true', help='Preview only verified duplicate cold queue snapshots')
@@ -1456,6 +1551,8 @@ def main(argv=None):
         print(json.dumps(result, indent=None if args.recovery_apply else 2))
         return 0
     if args.verify_manifest:
+        require(os.geteuid() != 0, 'DEV_USER_REQUIRED')
+        os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes')
         manifest_path = _verify_regular_file(args.verify_manifest, 'MANIFEST_UNREADABLE')
         manifest = read_json(manifest_path)
         machine_id = Path(env['machineIdFile']).read_text().strip()
@@ -1475,19 +1572,30 @@ def main(argv=None):
         print(json.dumps(result, indent=2))
         return 0 if result['verdict'] == 'passed' else 1
 
+    if args.status:
+        root = Path(args.dest) if args.dest else Path(__file__).resolve().parent
+        print(json.dumps(ReleaseController(root, env=env).status(args.stage), indent=2))
+        return 0
+    user_manager()
+    if args.live:
+        print(json.dumps(ReleaseController(USER_ROOT, env=env).live(), indent=2))
+        return 0
+    require(args.stage and STAGE_ID_RE.fullmatch(args.stage), 'STAGE_REQUIRED')
+    root = USER_ROOT / args.stage
+    if args.dest:
+        require(Path(args.dest) == root, 'MAINTENANCE_PATH_CHANGED')
     if args.install:
-        require(os.geteuid() == 0, 'ROOT_REQUIRED')
+        USER_ROOT.mkdir(mode=0o700, exist_ok=True)
+        require(USER_ROOT.resolve() == USER_ROOT and not USER_ROOT.stat().st_mode & 0o077, 'UNSAFE_USER_ROOT')
+        args.dest = str(root)
         require(args.manifest and args.stage and args.dest, 'INSTALL_ARGS_REQUIRED')
         result = install_stage(args.manifest, args.stage, args.dest, retry=args.retry, env=env)
         print(json.dumps(result, indent=2))
         return 0
 
-    root = Path(args.dest) if args.dest else Path(__file__).resolve().parent
-    if args.status:
-        print(json.dumps(ReleaseController(root, env=env).status(args.stage), indent=2))
-        return 0
-
-    require(os.geteuid() == 0 and root.lstat().st_uid == 0 and not (root.stat().st_mode & 0o077), 'MAINTENANCE_HOST_MISMATCH')
+    require(root.resolve(strict=True) == root and root.lstat().st_uid == os.geteuid()
+            and not (root.stat().st_mode & 0o077), 'MAINTENANCE_HOST_MISMATCH')
+    require(Path(__file__).resolve() == root / 'worker-release.py', 'RUN_INSTALLED_PACKAGE')
     require(Path(env['machineIdFile']).read_text().strip() == read_json(root / 'manifest.json')['machineID'], 'MAINTENANCE_HOST_MISMATCH')
     require(args.stage, 'STAGE_REQUIRED')
 

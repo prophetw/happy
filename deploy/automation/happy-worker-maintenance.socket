@@ -1,0 +1,12 @@
+[Unit]
+Description=Private maintenance socket for Happy Worker
+
+[Socket]
+ListenStream=/run/happy-worker-maintenance.sock
+SocketUser=dev
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

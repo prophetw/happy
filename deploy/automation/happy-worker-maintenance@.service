@@ -1,0 +1,19 @@
+[Unit]
+Description=Locked Happy Worker maintenance connection
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/happy-worker-maintenance/gate.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/systemd/system/happy-automation-worker.service.d
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

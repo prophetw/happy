@@ -12,6 +12,8 @@
 默认中文回复。优先复用项目已有实现和开源组件，只修改当前任务需要的内容。
 结论以代码、日志和实际验证为依据；没有验证的内容明确标为“未验证”。
 
+4090Wsl2 Worker 和全局 CLI 由 dev 在 Linux 内运行 `deploy/automation/worker-release.py`。按 [受管维护说明](DEPLOY.md#linux-worker-maintenance) 执行，先 `--live` 和验证清单，再安装、预检、提交独立用户单元并回读。禁止日常发布回退到 sudo、Windows 互操作或直接重启。保留当前会话、旧账本和至少两个可用恢复点。
+
 ## 1. 文档与操作入口
 
 - 本文件定义个人 Fork 的维护和发布约定。
