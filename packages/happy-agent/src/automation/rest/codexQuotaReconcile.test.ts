@@ -7,6 +7,7 @@ import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { hash, Journal } from '../journal';
 import { methods } from '../control';
 import { canonicalBody } from './auth';
+import { projectResponse } from './projection';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const roots: string[] = [];
@@ -179,6 +180,21 @@ describe('Codex quota failure, stale synthetic occupation, manual recovery, and 
         expect(await f.receipt('waiter')).toMatchObject({ executionState: 'waiting-resource', queueReason: 'session_turn', executionDispatched: false });
     }, 20000);
 
+    it('only projects the scoped queue review proof, never generic tokens or private fields', () => {
+        const review = { token: 'a'.repeat(64), canCancel: true, canResume: false };
+        const project = (overrides: object) => projectResponse(projectResponse({ version: 1, ok: true, data: {
+            requestID: 'queued', sessionID: 'session', executionState: 'blocked', executionDispatched: false,
+            queueReason: 'manual_turn_completed_review_required', token: 'private',
+            review: { ...review, text: 'private' }, ...overrides,
+        } })).data;
+        expect(project({})).toHaveProperty('review', review);
+        expect(project({})).not.toHaveProperty('token');
+        for (const overrides of [{ executionDispatched: true }, { turnID: 'actual' }, { seq: 2 },
+            { queueReason: 'turn_interrupted_awaiting_user' }, { review: { ...review, token: 'wrong' } }]) {
+            expect(project(overrides)).not.toHaveProperty('review');
+        }
+    });
+
     it.each(['ack', 'remove', 'resume'] as const)('reviews only the selected unsent item (%s)', async action => {
         const f = setup();
         const { sessionID } = await f.create('review-create');
@@ -193,7 +209,14 @@ describe('Codex quota failure, stale synthetic occupation, manual recovery, and 
         for (let i=1; i<246; i++) f.appendEvent(sessionID, {role:'session',content:{role:'agent',ev:{t:'text',text:'omitted'}}});
         manual('one', 'completed');
         await f.worker.scheduler.tick();
-        const initial = await f.receipt('first');
+        // Worker and Control both project the response before TestLoop sees it.
+        const receipt = async () => {
+            const raw = await f.call('requests.get', { requestID: 'first' });
+            const wire = projectResponse(projectResponse(raw));
+            expect(wire.data).toHaveProperty('review', raw.data.review);
+            return wire.data as typeof raw.data;
+        };
+        const initial = await receipt();
         expect(initial.review).toMatchObject({ turnID: 'one', seq: 249, state: 'completed', canResume: true });
         expect(initial.turnID).toBeUndefined();
         const command = (token: string, id = sessionID) => {
@@ -209,7 +232,7 @@ describe('Codex quota failure, stale synthetic occupation, manual recovery, and 
         f.release('independent-send');
         manual('two', 'completed');
         await expect(command(initial.review.token)).rejects.toThrow('TASK_REVIEW_CHANGED');
-        const { review } = await f.receipt('first');
+        const { review } = await receipt();
         expect(review.turnID).toBe('two');
         expect((await command(review.token, 'wrong').catch(() => ({ ok: false }))).ok).toBe(false);
         expect((await f.receipt('second')).queueReason).toBe('session_turn');

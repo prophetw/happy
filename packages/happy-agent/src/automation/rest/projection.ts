@@ -1,8 +1,17 @@
 import { dispatchModelOptionsSchema, sessionSleepStatusSchema, workspaceLocalMainSchema } from '@slopus/happy-wire';
+import { z } from 'zod';
 import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
-import { ApiError } from './schema';
+import { ApiError, identifier } from './schema';
 import { codeBuddyOptionsDetailsSchema, launchModelValue } from './options';
 import { remoteRefEvidenceSchema } from './remoteRefSchema';
+
+// Keep token out of the generic allowlist. Only the queued request receipt
+// carries this compare condition, including when Control projects it again.
+const queueReview = z.object({
+    token: z.string().regex(/^[a-f0-9]{64}$/), canCancel: z.boolean(), canResume: z.boolean(),
+    turnID: identifier.optional(), seq: z.number().int().positive().optional(),
+    state: z.enum(['completed', 'failed', 'cancelled']).optional(),
+});
 
 const fields = new Set(['version','ok','requestID','data','error','code','retryable','instruction','taskID','machineID','sessionID','state',
     'sendRequestID','targetTurnID','deliveryState','deliveryReason','messageID','seq','process','safeToRetrySameRequestID','hasMore','reconciliationCursor','machines','sessions','availability','activeAt',
@@ -38,6 +47,15 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
             delete projected.workspaceState;
             delete projected.retainedRef;
             delete projected.retainedCommit;
+        }
+        if (depth === 1 && key === 'data' && object?.ok === true && 'review' in value
+            && typeof projected.requestID === 'string' && typeof projected.sessionID === 'string'
+            && projected.executionState === 'blocked' && projected.executionDispatched === false
+            && projected.seq === undefined && !projected.messageID && !projected.turnID
+            && (projected.queueReason === 'manual_turn_completed_review_required'
+                || projected.queueReason === 'manual_turn_interrupted_review_required')) {
+            const proof = queueReview.safeParse(value.review);
+            if (proof.success) projected.review = proof.data;
         }
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)) {
             const data = value as Record<string, unknown>;
