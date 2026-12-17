@@ -103,7 +103,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [workFilter, setWorkFilter] = React.useState('');
     const [showDeliveries, setShowDeliveries] = React.useState(false);
     const [showTaskDetails, setShowTaskDetails] = React.useState(false);
-    type WorkAction = { binding: object; taskId: string; operation: 'cancel' | 'dismiss' | 'restore' | 'continue-archived' | 'stop-launch-watch' | 'continue-launch' };
+    const reviewLabels = { ack: '确认已人工完成', remove: '取消未派发任务', resume: '继续执行' };
+    type WorkAction = { binding: object; taskId: string; operation: keyof typeof reviewLabels | 'cancel' | 'dismiss' | 'restore' | 'continue-archived' | 'stop-launch-watch' | 'continue-launch' };
     const workActionLock = React.useRef<WorkAction | null>(null);
     const [workBusy, setWorkBusy] = React.useState<WorkAction | null>(null);
     const [workFeedback, setWorkFeedback] = React.useState<{ taskId: string; text: string; error?: true; pending?: true } | null>(null);
@@ -519,7 +520,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         if (!active || !own || !data.ready || workActionLock.current?.binding === memoryBinding) return;
         const sendRequestID = task.sendRequestID;
         const createRequestID = task.createRequestID;
-        if (operation === 'cancel' ? !sendRequestID || !task.canCancelQueued
+        const decision = operation === 'ack' || operation === 'remove' || operation === 'resume' ? operation : undefined;
+        if (decision ? !task.review || !sendRequestID || !task.executionSessionId || task.turnID || task.status !== 'blocked'
+            || !(decision === 'ack' ? task.review.canConfirm : decision === 'remove' ? task.review.canCancel : task.review.canResume)
+            : operation === 'cancel' ? !sendRequestID || !task.canCancelQueued
             : operation === 'continue-archived' ? !sendRequestID || !task.canContinueInNewSession || !!task.continuation
             : operation === 'stop-launch-watch' ? !createRequestID || !task.canCloseUnverifiedCreate || Boolean(task.executionSessionId) || Boolean(sendRequestID)
             : operation === 'continue-launch' ? !createRequestID || Boolean(sendRequestID) || !task.canContinueInNewSession || !!task.continuation
@@ -528,6 +532,24 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         workActionLock.current = attempt;
         const current = () => workActionLock.current === attempt && memoryCurrent.current.active && memoryBindingIsCurrent();
         try {
+            if (decision) {
+                const warning = decision === 'resume'
+                    ? '将重新排队并执行这条原请求一次，可能重复修改或部署。确认已核对人工操作，仍要继续吗？'
+                    : decision === 'ack' ? '请确认人工轮次已完成所需工作。仅记录你的核验并结束未派发请求，不读取人工正文，不代表业务验收。'
+                    : '只取消这条未派发请求，保留人工轮次，不会停止会话进程。';
+                const confirmed = await GlobalModal.confirm(reviewLabels[decision],
+                    '「' + task.title + '」' + warning + ' 本单结束后，同会话后单将按顺序重新检查。',
+                    { confirmText: decision === 'resume' ? '确认承担重跑风险并继续' : reviewLabels[decision], cancelText: '返回' });
+                if (!confirmed || !current() || selectedWorkId.current !== task.id) return;
+                setWorkFeedback(null);
+                setWorkBusy(attempt);
+                const status = await data.actOnWork({ operation: 'queue-review', dotId: metadata.dotId, dotSessionId: session.id,
+                    taskId: task.id, sendRequestID: sendRequestID!, executionSessionId: task.executionSessionId!, decision,
+                    token: task.review!.token, checkedAt: task.review!.checkedAt, confirmed: true });
+                if (current()) setWorkFeedback({ taskId: task.id, text: status === 'pending' ? '已提交，正在核对原请求，请勿重复操作。'
+                    : decision === 'ack' ? '已记录人工核验，原请求未派发。' : '已取消未派发任务。' });
+                return;
+            }
             if (operation === 'cancel') {
                 const confirmed = await GlobalModal.confirm('取消任务',
                     `仅取消「${task.title}」这条尚未派发的任务。同一会话的其他任务会继续。`,
@@ -547,7 +569,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 ? { ...binding, operation, sendRequestID: sendRequestID! }
                 : operation === 'stop-launch-watch' || operation === 'continue-launch'
                     ? { ...binding, operation, createRequestID: createRequestID! }
-                    : { ...binding, operation });
+                    : { ...binding, operation: operation as 'dismiss' | 'restore' });
             if (!current()) return;
             if (!workView && result === 'dismissed') setShowHistory(true);
             const isContinue = operation === 'continue-archived' || operation === 'continue-launch';
@@ -564,6 +586,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             if (!current()) return;
             const error = cause instanceof Error ? cause.message : '';
             const messages: Record<string, string> = {
+                hosted_task_review_changed: '轮次、授权或队列状态已变化，请刷新核对原任务。',
                 hosted_task_cancel_no_longer_queued: '任务已离开可取消的队列，请按最新状态处理。',
                 hosted_task_cancel_unavailable: '当前执行端不支持安全的按单取消。',
                 hosted_task_dismissal_unavailable: '任务状态已变化，当前仍需处理，无法移出待办。',
@@ -591,6 +614,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const canContinueWork = (task: Work) => task.canContinueInNewSession === true
         && (Boolean(task.sendRequestID) || Boolean(task.createRequestID)) && !task.continuation;
     const selectedWorkActions = selectedTask && <>
+        {own && selectedTask.review?.canConfirm && action(reviewLabels.ack, () => void runWorkAction(selectedTask, 'ack'), !data.ready || Boolean(workBusy))}
+        {own && selectedTask.review?.canCancel && action(reviewLabels.remove, () => void runWorkAction(selectedTask, 'remove'), !data.ready || Boolean(workBusy))}
+        {own && selectedTask.review?.canResume && action(reviewLabels.resume, () => void runWorkAction(selectedTask, 'resume'), !data.ready || Boolean(workBusy))}
         {own && canStopLaunchWatch(selectedTask) && action('核对并终止等待', () => void runWorkAction(selectedTask, 'stop-launch-watch'), !data.ready || Boolean(workBusy))}
         {own && canContinueWork(selectedTask) && action(t('dots.continueArchived'), () => void runWorkAction(selectedTask, selectedTask.sendRequestID ? 'continue-archived' : 'continue-launch'), !data.ready || Boolean(workBusy))}
         {canCancelWork(selectedTask) && action('取消任务', () => void runWorkAction(selectedTask, 'cancel'), Boolean(workBusy))}
@@ -895,8 +921,14 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {observationPanel(diagnosticMode)}
         </>)}
         {workSheetRow && (selectedTask ? active || taskRouteAfterDismiss : active) && sheet(selectedTask?.title ?? workSheetRow.title, () => { closeWorkTask(); setTaskRouteAfterDismiss(null); }, selectedTask ? <>
-            <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
+            <Text accessibilityLiveRegion="polite" style={body}>{selectedTask.workspaceCreation && !selectedTask.review ? '执行结果 · ' : ''}{cancelInFlight(selectedTask) ? '取消中' : testloopWorkStatus(selectedTask)}</Text>
             {staleWorkNotice}
+            {selectedTask.review && <>
+                {selectedTask.review.turnID && <Text selectable style={muted}>待核对人工轮次 · {selectedTask.review.turnID}</Text>}
+                <Text style={muted}>{selectedTask.recovery}</Text>
+                {!narrowIos && selectedWorkActions}
+                {!narrowIos && selectedWorkFeedback}
+            </>}
             {selectedTask.timing?.deliveredAt === undefined && selectedTask.notificationState !== 'accepted' &&
                 (selectedTask.notificationState === 'queued'
                     ? <Text style={muted}>原 Dot 已入队，等待执行器接收</Text>
@@ -948,10 +980,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     <Text testID="dot-work-worker-instructions-dot" selectable style={body}>{selectedTask.workerInstructions.dot.text}</Text>
                 </View>}
             </View>}
-            {selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
+            {!selectedTask.review && selectedTask.queueReason && <Text style={muted}>排队原因：{testloopWorkQueueReason(selectedTask.queueReason)}</Text>}
             {!compactPanel && taskDetails}
             <DotTaskTiming timing={selectedTask.timing} waitingSince={selectedTask.waitingSince} style={muted} />
-            {selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
+            {!selectedTask.review && selectedTask.recovery && <Text style={muted}>{selectedTask.recovery}</Text>}
             {selectedTask.continuation && <View style={{ gap: 8 }}>
                 <Text accessibilityRole="header" style={heading}>{t('dots.continuationTitle')}</Text>
                 <Text style={muted}>{t('dots.continuationStatus', { status: testloopWorkStatus({ ...selectedTask.continuation, needsReview: false }) })}</Text>
@@ -966,10 +998,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                     }))}
                 </>}
             </View>}
-            {!narrowIos && selectedWorkActions}
+            {!narrowIos && !selectedTask.review && selectedWorkActions}
             {selectedTask.cancelUnavailable && <Text style={muted}>当前执行端暂不支持按轮取消已派发的任务。</Text>}
-            {!narrowIos && selectedWorkFeedback}
-            {selectedTask.reason && <Text style={muted}>状态原因：{testloopWorkQueueReason(selectedTask.reason)}</Text>}
+            {!narrowIos && !selectedTask.review && selectedWorkFeedback}
+            {!selectedTask.review && selectedTask.reason && <Text style={muted}>状态原因：{testloopWorkQueueReason(selectedTask.reason)}</Text>}
             {selectedTask.nextWakeAt && <Text style={muted}>{selectedTask.queueID
                 ? Date.parse(selectedTask.nextWakeAt) < Date.now() ? '计划检查时间已过' : '下次状态检查'
                 : ['observing', 'creating', 'preparing', 'canceling'].includes(selectedTask.status)

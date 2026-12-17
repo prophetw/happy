@@ -178,6 +178,9 @@ export function projectMessage(
             kind: 'input' as const,
             ...(includeSchedulingEvidence && row.localId ? { localId: row.localId } : {}),
             ...(manual ? { manual: true as const } : {}),
+            ...(includeSchedulingEvidence && manual && !row.localId?.startsWith('automation:') && meta.deliveryMode !== 'steer'
+                && meta.dotSendRequestId === undefined && meta.dotTaskId === undefined && typeof meta.sentFrom === 'string'
+                ? { independentInput: true as const } : {}),
             ...(dotSendRequestId ? { dotSendRequestId } : {}),
             ...(dotTaskId ? { dotTaskId } : {}),
         };

@@ -4,7 +4,7 @@ import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
-import { TaskQueue, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TaskQueue, manualReview, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { continuationLink } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { sweepDotFiles } from './dotFile';
@@ -54,7 +54,7 @@ type TaskObservationCache = {
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
     latestQuotaFailure: boolean; boundQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
-    lastInputSeq: number; lastInputManual: boolean; lastInputDotSendRequestId?: string;
+    lastInputSeq: number; lastInputManual: boolean; independentInput: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
     startedCallTurn: Map<string, string>;
     endedTurns: Set<string>;
@@ -67,7 +67,7 @@ type TaskObservationCache = {
     latestTurnHasOwnWork: boolean;
     latestTurnLateCloseoutCalls: number;
     unmappedLateCloseoutCalls: Set<string>;
-    manualTurnAfterAdmit?: { turnID: string; state: Observation['outcome'] };
+    manualTurnAfterAdmit?: { turnID: string; state: Observation['outcome']; seq: number };
 };
 type QueueObservation = { requestID: string; sessionID: string; deadline: number };
 const reportTimeoutMs = 8_000, reportRetryMs = 30_000;
@@ -856,7 +856,7 @@ export class ScopedWorker {
         let lastInputLocalID: string | undefined;
         const link = interruptedTask(t)
             ? continuationLink(this.queue, t, t.turnID) : undefined;
-        let lastInputSeq = 0, lastInputManual = false, lastInputDotSendRequestId: string | undefined;
+        let lastInputSeq = 0, lastInputManual = false, independentInput = false, lastInputDotSendRequestId: string | undefined;
         let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
         let startedCallTurn = new Map<string, string>();
         let endedTurns = new Set<string>();
@@ -864,7 +864,7 @@ export class ScopedWorker {
         let inputSinceLastTurnEnd = false;
         let latestTurnStartSeq = 0, latestTurnHadUserInput = false, latestTurnHasOwnWork = false, latestTurnLateCloseoutCalls = 0;
         let unmappedLateCloseoutCalls = new Set<string>();
-        let manualTurnAfterAdmit: { turnID: string; state: Observation['outcome'] } | undefined;
+        let manualTurnAfterAdmit: { turnID: string; state: Observation['outcome']; seq: number } | undefined;
         let cursor = after, cacheBinding = '', sessionSeq = 0, contiguousThrough = after;
         // Reduce only unread pages from the validated cursor; a turn-end beyond page one
         // is authoritative and a historical running event is never treated as a live lease.
@@ -897,6 +897,7 @@ export class ScopedWorker {
                 boundStart = cached?.boundStart ?? 0;
                 lastInputSeq = cached?.lastInputSeq ?? 0;
                 lastInputManual = cached?.lastInputManual ?? false;
+                independentInput = cached?.independentInput ?? false;
                 lastInputDotSendRequestId = cached?.lastInputDotSendRequestId;
                 boundInputSeq = cached?.boundInputSeq ?? (sentSeq ?? 0);
                 boundTurnEndSeq = cached?.boundTurnEndSeq ?? 0;
@@ -924,6 +925,7 @@ export class ScopedWorker {
                         lastInputSeq = message.seq;
                         lastInputLocalID = message.localId;
                         lastInputManual = message.manual === true;
+                        independentInput = message.independentInput === true && !inputSinceLastTurnEnd;
                         lastInputDotSendRequestId = message.dotSendRequestId;
                         inputSinceLastTurnEnd = true;
                         continue;
@@ -986,7 +988,7 @@ export class ScopedWorker {
                             if (!t.dispatched) {
                                 if (lastInputManual && !lastInputDotSendRequestId && inputSinceLastTurnEnd && message.turnID
                                     && (message.time !== undefined ? message.time >= t.createdAt : false)) {
-                                    manualTurnAfterAdmit = { turnID: message.turnID, state: 'running' };
+                                    manualTurnAfterAdmit = { turnID: message.turnID, seq: message.seq, state: 'running' };
                                 } else if (inputSinceLastTurnEnd) {
                                     manualTurnAfterAdmit = undefined;
                                 }
@@ -1005,7 +1007,7 @@ export class ScopedWorker {
                             latestTurnLateCloseoutCalls = 0;
                             unmappedLateCloseoutCalls.clear();
                             if (manualTurnAfterAdmit && message.turnID === manualTurnAfterAdmit.turnID) {
-                                manualTurnAfterAdmit = { turnID: message.turnID, state: message.state };
+                                manualTurnAfterAdmit = { turnID: message.turnID, seq: message.seq, state: message.state };
                             }
                         }
                     }
@@ -1084,7 +1086,7 @@ export class ScopedWorker {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 endedBeforeStart: turnID ? undefined : endedBeforeStart,
                 latest, latestTurn, latestQuotaFailure, boundQuotaFailure, lastInput, lastStart, boundStart,
-                lastInputSeq, lastInputManual, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
+                lastInputSeq, lastInputManual, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
                 startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
                 inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnHadUserInput, latestTurnHasOwnWork,
                 latestTurnLateCloseoutCalls, unmappedLateCloseoutCalls, manualTurnAfterAdmit,
@@ -1093,7 +1095,7 @@ export class ScopedWorker {
         }
         const processID = local.daemonProcessID ?? (local.metadata as any)?.hostPid;
         // A resumed session can acquire a different PID. Never retarget an already committed send.
-        if (!t.dispatched && t.processID !== processID) this.queue.update(t.id, current => {
+        if (!t.dispatched && !manualReview(t) && t.processID !== processID) this.queue.update(t.id, current => {
             if (!current.dispatched && current.state !== 'canceling') current.processID = processID;
         });
         const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
@@ -1128,6 +1130,11 @@ export class ScopedWorker {
             quotaLimitExceeded: boundQuotaFailure,
             manualTurnCompletedAfterAdmission,
             manualTurnInterruptedAfterAdmission,
+            reviewTurn: manualTurnAfterAdmit && independentInput && !awaitingInput && !inputSinceLastTurnEnd
+                && manualTurnAfterAdmit.turnID === effectiveLatestTurn && manualTurnAfterAdmit.state === effectiveLatest
+                && (effectiveLatest === 'completed' || effectiveLatest === 'failed' || effectiveLatest === 'cancelled')
+                && manualTurnAfterAdmit.seq <= cursor && !data.hasMore && cursor >= (sessionSeq ?? 0)
+                ? { ...manualTurnAfterAdmit, state: effectiveLatest } : undefined,
             turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
             idleQuotaFailure: effectiveLatestQuotaFailure && effectiveLatestTurn === turnID && boundStart > 0 && boundStart === effectiveLastStart && !awaitingInput,
             // A confirmed process exit ends its ownership of all turns seen through this cursor.
@@ -1199,6 +1206,11 @@ export class ScopedWorker {
         return undefined;
     }
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
+    private async queueReview(task: QueueTask) {
+        const proof = await this.scheduler.reviewEvidence(task);
+        const token = hash(canonicalBody([task.fingerprint, task.cursor, task.reason, proof ?? null]));
+        return { token, ...(proof && { turnID: proof.turnID, seq: proof.seq, state: proof.state }) };
+    }
     private async run(job: Job, authorize: () => Promise<Connection>, internal = false,
         launch?: TaskLaunch, observeContext?: TaskObserveContext, target?: QueueTask,
         closeout?: { workspace: Workspace; signal: AbortSignal }): Promise<any> {
@@ -1267,7 +1279,19 @@ export class ScopedWorker {
             const task = this.queue.taskByRequest(live.id, job.command.requestID);
             if (task) {
                 const supplement = await steering().lookup(job.command.requestID);
-                await check(true); return { version: 1, ok: true, data: supplement ?? this.queue.receipt(task, this.checking()) };
+                let review;
+                if (!supplement && manualReview(task) && live.methods.includes('sessions.status')) {
+                    try {
+                        const proof = await this.queueReview(task);
+                        review = { ...proof, canCancel: live.methods.includes('sessions.cancel'),
+                            canResume: !!proof.turnID && live.methods.includes('sessions.send') };
+                    } catch (error) {
+                        if (error instanceof QueueLedgerError) throw error;
+                        // Keep the original receipt readable during loss of observation authority.
+                    }
+                }
+                await check(true);
+                return { version: 1, ok: true, data: supplement ?? { ...this.queue.receipt(task, this.checking()), ...(review && { review }) } };
             }
             const supplement = await steering().lookup(job.command.requestID);
             if (supplement) { await check(true); return { version: 1, ok: true, data: supplement }; }
@@ -1705,6 +1729,23 @@ export class ScopedWorker {
                     if (!accepted || !await steering().lookup(command.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
                 }
                 const original = this.queue.taskByRequest(live.id, parsed.data.sendRequestID);
+                // Control v1 has a strict schema. Reserve a non-turn target for queue review.
+                // Older workers reject it because an unsent item has no interrupted turn.
+                // This precondition never enters the turn journal, prompt or original receipt.
+                if (parsed.data.delivery === 'continue' && parsed.data.turnID?.startsWith('queue_review_')) {
+                    if (!original || original.sessionID !== sessionID || !manualReview(original)
+                        || original.workerID !== live.workerID || original.workspaceID !== w?.id || w?.retirement)
+                        throw new ApiError('TASK_REVIEW_CHANGED', 409);
+                    const proof = await this.queueReview(original);
+                    if (!proof.seq || parsed.data.turnID !== 'queue_review_' + proof.token
+                        || parsed.data.requestID !== 'resume_' + proof.token || parsed.data.text !== '继续执行')
+                        throw new ApiError('TASK_REVIEW_CHANGED', 409);
+                    await check(true);
+                    if (job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
+                    this.queue.resumeReviewed(original, proof.seq);
+                    return reply({ requestID: parsed.data.requestID, sendRequestID: original.requestID, sessionID,
+                        targetTurnID: parsed.data.turnID, deliveryState: 'pending', state: 'unknown', queueReason: 'manual_review_resumed' });
+                }
                 // An executor can start before the next periodic observation.
                 // Bind from the original input instead of trusting the latest session turn.
                 if (original?.state === 'running' && original.sessionID === sessionID
@@ -1752,7 +1793,24 @@ export class ScopedWorker {
             delete command.sendRequestID;
             delete command.queuedOnly;
             await check(true);
-            const tasks = await this.scheduler.cancel(live.id, String(command.sessionID), cancel.requestID, sendRequestID, queuedOnly);
+            const reviewRequest = queuedOnly && /^(ack|remove)_[a-f0-9]{64}$/.test(cancel.requestID);
+            const reviewed = queuedOnly && sendRequestID ? this.queue.taskByRequest(live.id, sendRequestID) : undefined;
+            const acknowledge = !!reviewRequest && cancel.requestID.startsWith('ack_');
+            if (reviewRequest && !this.queue.cancellation(live.id, cancel.requestID)) {
+                if (!reviewed || reviewed.sessionID !== command.sessionID || !manualReview(reviewed)) throw new ApiError('TASK_REVIEW_CHANGED', 409);
+                const proof = await this.queueReview(reviewed);
+                if (cancel.requestID !== (acknowledge ? 'ack_' : 'remove_') + proof.token
+                    || acknowledge && (proof.state !== 'completed' || reviewed.reason !== 'manual_turn_completed_review_required'))
+                    throw new ApiError('TASK_REVIEW_CHANGED', 409);
+                await check(true);
+                if (job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
+            } else if (reviewed && manualReview(reviewed)) {
+                await this.currentGrant(reviewed);
+                await check(true);
+            }
+            const tasks = reviewRequest
+                ? this.queue.cancel(live.id, String(command.sessionID), cancel.requestID, sendRequestID, true, reviewed ?? undefined, acknowledge)
+                : await this.scheduler.cancel(live.id, String(command.sessionID), cancel.requestID, sendRequestID, queuedOnly);
             if (tasks.length && sendRequestID) {
                 const { targeted: _targeted, ...receipt } = this.queue.cancellation(live.id, cancel.requestID)!;
                 return reply(receipt);

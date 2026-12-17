@@ -150,7 +150,10 @@ export const interruptedTask = (t: QueueTask): t is QueueTask & { seq: number; w
     && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
 // The send still owns its session and receipt while the runner is parked.
 // Cancelling that send must not acquire resources already given to a waiter.
-export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !['queued', 'waiting-resource'].includes(t.state)
+export const manualReview = (t: QueueTask) => !t.legacy && !t.dispatched && t.state === 'blocked'
+    && t.seq === undefined && !t.messageID && !t.turnID
+    && (t.reason === 'manual_turn_completed_review_required' || t.reason === 'manual_turn_interrupted_review_required');
+export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !manualReview(t) && !['queued', 'waiting-resource'].includes(t.state)
     && !(t.sleepLease?.phase === 'parked' && (interruptedTask(t) || t.state === 'canceling'));
 const cooperativePrefix = 'checkout-cooperative:';
 const checkoutPrefix = 'checkout:';
@@ -808,7 +811,18 @@ export class TaskQueue {
                 state: active.length || !c.sendRequestID ? 'cancel_requested' : 'cancelled', executionState: active.length || !c.sendRequestID ? 'canceling' : 'cancelled' };
         }, true);
     }
-    cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true) {
+    // The existing unsent cursor fences reviewed history across process restarts.
+    resumeReviewed(observed: QueueTask, through: number) {
+        this.update(observed.id, task => {
+            if (!manualReview(task) || task.fingerprint !== observed.fingerprint || task.cursor !== observed.cursor
+                || task.reason !== observed.reason || through <= task.cursor) throw new ApiError('TASK_REVIEW_CHANGED', 409);
+            task.cursor = through;
+            task.state = 'queued';
+            delete task.reason;
+            delete task.notBefore;
+        });
+    }
+    cancel(grantID: string, sessionID: string, mutationID: string, requestID?: string, queuedOnly?: true, reviewed?: QueueTask, acknowledged = false) {
         const wake = new Set<string>();
         const cancelled = this.transaction((s, cold) => {
             if (queuedOnly && !requestID) throw new ApiError('INVALID_REQUEST', 400);
@@ -830,7 +844,9 @@ export class TaskQueue {
             // Check inside the dispatch ledger lock. A stale UI receipt cannot turn
             // this request into a stop of the entire session or release a held checkout.
             if (queuedOnly && (tasks.length !== 1 || tasks[0]!.dispatched
-                || !['queued', 'waiting-resource', 'preparing'].includes(tasks[0]!.state)))
+                || (reviewed ? !manualReview(tasks[0]!) || tasks[0]!.fingerprint !== reviewed.fingerprint
+                    || tasks[0]!.cursor !== reviewed.cursor || tasks[0]!.reason !== reviewed.reason
+                    : !['queued', 'waiting-resource', 'preparing'].includes(tasks[0]!.state) && !manualReview(tasks[0]!))))
                 throw new ApiError('TASK_NO_LONGER_QUEUED', 409);
             if (!prior) s.cancellations.push({ requestID: mutationID, grantID, sessionID, sendRequestID: requestID, fingerprint, taskIDs: tasks.map(t => t.id) });
             for (const t of tasks) {
@@ -841,6 +857,7 @@ export class TaskQueue {
                     }
                 } else if (!t.dispatched) {
                     t.state = 'cancelled'; t.finishedAt = Date.now();
+                    if (reviewed) t.reason = acknowledged ? 'manual_completion_acknowledged' : 'manual_review_cancelled';
                     const source = releaseReview(s, t);
                     if (source) wake.add(source);
                     if (t.workspaceID) wake.add(t.workspaceID);
@@ -960,6 +977,9 @@ export class TaskQueue {
             // turn while this task was checking its own session.
             const pending = checking.some(other => pendingConflict(task, other));
             const reviewing = reviewBlockers(s, task).length > 0;
+            if (s.tasks.some(other => other.sessionID === task.sessionID && other.order < task.order && manualReview(other))) {
+                task.state = 'waiting-resource'; task.reason = 'session_turn'; return false;
+            }
             if (pending || reviewing || s.tasks.some(other => other.id !== id && occupiesSlot(other) && conflicts(task.resources, other.resources))) {
                 task.state = 'waiting-resource'; task.reason = pending ? 'legacy_observation' : reviewing ? 'candidate_review' : 'resource-wait'; return false;
             }
@@ -1070,7 +1090,9 @@ export class TaskQueue {
         else if (t.reason === 'machine-limit') recovery = '机器配置的执行名额已用满，任务结束后自动继续。';
         else if (t.reason === 'session_turn') {
             addBlocker({ kind: 'same_session', resource: 'session', sessionID: t.sessionID });
-            recovery = `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
+            recovery = s.tasks.some(other => other.sessionID === t.sessionID && other.order < t.order && manualReview(other))
+                ? '同一会话的前单尚未派发，正在等你核对人工轮次。请先处理前单，本单随后按顺序重新检查。'
+                : `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
         }
         else if (t.reason === 'session_archived' && t.state === 'failed' && !t.dispatched) recovery = '原会话已归档，本次未送达。';
         else if (t.reason === 'OPTION_DENIED' && t.state === 'failed' && !t.dispatched) recovery = '执行器或启动选项未通过当前允许范围校验（OPTION_DENIED），本次未送达。';
@@ -1083,8 +1105,8 @@ export class TaskQueue {
             ? '原工作项与会话已保留。执行进程已休眠，执行资源已释放，唤醒前会重新申请资源。'
             : '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
         else if (t.reason === 'usage_limit_exceeded') recovery = '模型额度耗尽导致当前轮次失败，原会话与上下文已保留；补充额度后可继续或直接手动续跑。';
-        else if (t.reason === 'manual_turn_completed_review_required') recovery = '入队后会话已完成人工继续轮次，为防重复执行或部署已暂停自动派发；请核对人工轮结果后取消排队或重新安排。';
-        else if (t.reason === 'manual_turn_interrupted_review_required') recovery = '入队后会话中的人工继续轮次失败或中断，为防现场冲突已暂停自动派发；请核对后取消排队或重新安排。';
+        else if (t.reason === 'manual_turn_completed_review_required') recovery = '入队后会话已完成人工继续轮次，为防重复执行或部署已暂停自动派发；请在工作详情核对后确认已人工完成、取消未派发任务或继续执行。';
+        else if (t.reason === 'manual_turn_interrupted_review_required') recovery = '入队后会话中的人工继续轮次失败或中断，为防现场冲突已暂停自动派发；请在工作详情核对后取消未派发任务或继续执行。';
         else if (t.reason === 'merged_into_target_send') recovery = '补充要求已合并至原排队交办，不重复派发。';
         else if (t.reason === 'session_process_unknown' || t.state === 'blocked') recovery = '正在核对原执行会话与原请求回执；不会重复派发，确认后自动继续。';
         else if (t.reason === 'execution_unavailable' || t.reason === 'observation_unavailable') recovery = '执行端暂时不可用，系统正在重试原请求的状态查询。';

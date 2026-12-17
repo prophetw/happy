@@ -817,6 +817,34 @@ it.each(['web', 'ios', 'android'])('resolves an interrupted task on direct entry
     await act(async () => renderer.unmount());
 });
 
+it.each(['web','ios'])('asks before resuming a reviewed queue entry on %s',async platform=>{
+    mocks.platform = platform;
+    const task={id:'11111111-1111-4111-8111-111111111111',title:'隔离代码任务',kind:'delegate',status:'queued',needsReview:false,projectID:'project',goalPhase:null,
+        instruction:'写入独立文件',runId:null,reason:null,nextWakeAt:null,finishedAt:null,executionSessionId:'actual-session',executionOutcome:null,businessVerification:'unverified',steps:[],result:null,resultTruncated:false,
+        queueReason:'execution_slot',canCancelQueued:true,cancelPending:false,sendRequestID:'original-send',execution:{mode:'worktree',directory:'/fixture/worktrees/task-a',branch:'dot-task/task-a',projectID:'project'}};
+    Object.assign(task,{status:'blocked',canCancelQueued:false,queueReason:'manual_turn_completed_review_required',
+        review:{canCancel:true,canResume:true,canConfirm:true,token:'a'.repeat(64),checkedAt:new Date().toISOString()}});
+    const snapshot={dots:[{id:'22222222-2222-4222-8222-222222222222',sessionId:'dot-session'}]},detail={dotId:'22222222-2222-4222-8222-222222222222',taskTotal:1,tasks:[task],memory:null};
+    mocks.data={projection:{snapshot,details:{'22222222-2222-4222-8222-222222222222':{asOf:'2026-11-09T00:00:00Z',data:detail}}}};
+    let request:any,renderer!:ReturnType<typeof create>;
+    const props={session:{id:'dot-session',presence:'online'} as any,active:true,metadata:{schemaVersion:1 as const,kind:'dot' as const,workspaceId:'11111111-1111-4111-8111-111111111111',workspaceSessionId:'workspace-session',dotId:'22222222-2222-4222-8222-222222222222'},children:(value:unknown)=>{request=value;return React.createElement('Composer');}};
+    await act(async()=>{renderer=create(React.createElement(DotSessionContent,props));});
+    await act(async()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityRole==='tab'&&node.findByType('Text').props.children==='工作').props.onPress());
+    const open=()=>renderer.root.findAllByType('Pressable').find((node:any)=>node.props.accessibilityLabel==='查看工作项：隔离代码任务')!;await act(async()=>open().props.onPress());
+    const text=()=>JSON.stringify(renderer.root.findAllByType('Text').map((node:any)=>node.props.children));
+    expect(text()).toContain('确认已人工完成');
+    expect(text()).toContain('取消未派发任务');
+    expect(text()).not.toContain('关联已完成轮次');
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    mocks.actOnWork.mockResolvedValue('pending');
+    await pressControl(renderer,'继续执行');
+    expect(mocks.actOnWork).not.toHaveBeenCalled();
+    await pressControl(renderer,'继续执行');
+    expect(mocks.actOnWork).toHaveBeenCalledWith(expect.objectContaining({operation:'queue-review', decision:'resume',
+        sendRequestID:'original-send', confirmed:true,executionSessionId:'actual-session'}));
+    await act(async()=>renderer.unmount());
+});
+
 it('shows queue/resource/location state and cancels by the original send without writing a conversation message',async()=>{
     const task={id:'11111111-1111-4111-8111-111111111111',title:'隔离代码任务',kind:'delegate',status:'queued',needsReview:false,projectID:'project',goalPhase:null,
         instruction:'写入独立文件',runId:null,reason:null,nextWakeAt:null,finishedAt:null,executionSessionId:'actual-session',executionOutcome:null,businessVerification:'unverified',steps:[],result:null,resultTruncated:false,

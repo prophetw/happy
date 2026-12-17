@@ -48,6 +48,7 @@ const reasons: Record<string, string> = {
 };
 
 export function canSupplement(task: Work) {
+    if (task.reason?.startsWith('manual_turn_') || task.reason === 'hosted_task_continuation_unverified' && !interrupted(task)) return false;
     return Boolean(task.executionSessionId && task.sendRequestID && !task.cancelPending && !task.dismissedAt
         && ['running', 'awaiting_user', 'preparing', 'observing', 'queued', 'waiting-resource'].includes(task.status));
 }
@@ -84,7 +85,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
     const [inputTooLong, setInputTooLong] = React.useState(false);
     const submit = async (delivery?: Delivery) => {
         const candidate = task.confirmableTurn;
-        if (delivery === 'confirm' && !candidate) return;
+        if (delivery === 'confirm' && (!resume || !candidate)) return;
         const draftText = input ? input.composer.current?.getMessage() ?? '' : draft;
         const text = delivery === 'confirm' ? '确认关联已完成轮次' : delivery === 'continue' && !draftText.trim() ? '请按原要求继续处理。' : draftText;
         if (input && delivery) setInputTooLong(text.length > 100000);
@@ -153,7 +154,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
             </Text>}
         {(pending || enabled) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {pending ? button(resume ? '核对续办回执' : '核对补充回执') : resume ? <>
-                {task.confirmableTurn && button('关联已完成轮次', 'confirm')}
+                {resume && task.confirmableTurn && button('关联已完成轮次', 'confirm')}
                 {button('继续原任务', 'continue')}
             </> : <>
                 {!input && button('立即补充', 'immediate')}

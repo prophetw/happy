@@ -197,6 +197,8 @@ export const dotSupplementReceipt = z.object({
 const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScopeSchema.optional(), workspaceCardTarget:workspaceCardTargetSchema.optional(),
     requestedCloseout:workspaceCloseoutChoice.optional(), createRequestID: z.string().max(200).optional(), sendRequestID:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), timing: workTiming.optional(), waitingSince: z.number().optional(), execution: executionLocation.optional(), queueID: z.string().optional(), queueReason: z.string().max(200).optional(), canCancel: z.boolean().optional(), canCancelQueued: z.boolean().optional(), canCloseUnverifiedCreate: z.boolean().optional(), canDismiss: z.boolean().optional(), cancelUnavailable: z.boolean().optional(), recovery: z.string().nullable().optional(), instruction: z.string().max(600), workerInstructions: hostedWorkerInstructions.optional(), runId: uuid.nullable(), reason: z.string().max(200).nullable(),
     turnID: z.string().min(1).max(200).optional(), lastSupplement: dotSupplementReceipt.optional(),
+    review: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), checkedAt: z.string().datetime(), canCancel: z.boolean(),
+        canConfirm: z.boolean(), canResume: z.boolean(), turnID: dispatchTargetID.optional(), state: z.enum(['completed','failed','cancelled']).optional() }).optional(),
     confirmableTurn: z.object({ turnID: dispatchTargetID, seq: z.number().int().positive() }).optional(),
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
@@ -392,8 +394,9 @@ type WorkStatus = { status: string; statusLabel?: string; cancelPending?: boolea
 const collectingLabel = '执行已结束，等待收齐结果';
 const changingWork = new Set(['preparing', 'creating', 'created', 'queued', 'waiting-resource', 'running', 'executing',
     'observing', 'canceling', 'reviewing', 'repairing', 'sending', 'prepared']);
-export function needsWorkRefresh(task: Pick<TestloopDotWork, 'status' | 'dismissedAt' | 'observationError' | 'notificationRetryAt' | 'timing' | 'cancelPending' | 'notificationState'>) {
+export function needsWorkRefresh(task: Pick<TestloopDotWork, 'status' | 'dismissedAt' | 'observationError' | 'notificationRetryAt' | 'timing' | 'cancelPending' | 'notificationState' | 'queueReason'>) {
     return !task.dismissedAt && !task.observationError && (task.cancelPending || changingWork.has(task.status)
+        || task.status === 'blocked' && task.queueReason?.startsWith('manual_turn_') === true
         || Boolean((task.notificationRetryAt || task.notificationState === 'queued' || task.notificationState === 'pending')
             && task.timing?.deliveredAt === undefined && task.notificationState !== 'accepted'));
 }
@@ -440,6 +443,9 @@ export function testloopWorkQueueReason(reason: string): string {
         CANDIDATE_CHANGED: '指定候选已经变化，验收无法继续。',
         integration_worktree_dirty: '原目录有已有改动；新版会保留改动并按原请求继续，无需清理目录。',
         INTEGRATION_WORKTREE_DIRTY: '原目录有已有改动；新版会保留改动并按原请求继续，无需清理目录。',
+        manual_turn_completed_review_required: '排队期间人工轮次已结束，等待核对',
+        manual_turn_interrupted_review_required: '人工轮次失败或中断，等待核对',
+        manual_completion_acknowledged: '用户已核验，原请求未派发', manual_review_cancelled: '已取消未派发任务',
         session_turn: '等待同会话前一交办结束', resource_lock: '等待排他资源', preparing_worktree: '准备独立工作目录',
         preparation_interrupted: '准备进程中断，需原请求恢复', session_process_unknown: '执行进程状态待确认', execution_unavailable: '等待执行端恢复',
         dispatch_receipt_unknown: '正在确认原交办是否送达，确认后自动继续；不会重复派发。',

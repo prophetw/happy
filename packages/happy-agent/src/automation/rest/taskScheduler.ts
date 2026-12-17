@@ -8,6 +8,7 @@ export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pend
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     quotaLimitExceeded?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
+    reviewTurn?: { turnID: string; seq: number; state: 'completed' | 'failed' | 'cancelled' };
     manualTurnInterruptedAfterAdmission?: boolean;
     /** Synchronous local owner recheck inside the same transaction as release. */
     idleCheckpoint?: () => { afterSeq: number; manualStartSeq: number; throughSeq: number } | undefined;
@@ -67,6 +68,12 @@ export class TaskScheduler {
         void work.catch(() => {});
         this.work.set(task.id, work);
         return work;
+    }
+    async reviewEvidence(task: QueueTask) {
+        if (task.workerID !== this.workerID) throw new ApiError('SCOPE_DENIED', 403);
+        const observation = await this.executor.observe(task);
+        if (observation.externalRunning || observation.archiveConfirmed || observation.archived || !observation.reviewTurn) return;
+        return { ...observation.reviewTurn, through: observation.cursor };
     }
     async refreshForSupplement(task: QueueTask) {
         // An in-flight observation may have snapshotted the session before
@@ -205,7 +212,8 @@ export class TaskScheduler {
             let before = await this.executor.observe(task);
             if (this.fenced) throw new DispatchSkipped();
             if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
-            if (!before.externalRunning && (before.manualTurnCompletedAfterAdmission || before.manualTurnInterruptedAfterAdmission)) {
+            const holdForReview = () => {
+                if (before.externalRunning || !(before.manualTurnCompletedAfterAdmission || before.manualTurnInterruptedAfterAdmission)) return false;
                 this.queue.update(task.id, t => {
                     if (t.state !== 'preparing' || t.dispatched) return;
                     t.state = 'blocked';
@@ -214,8 +222,9 @@ export class TaskScheduler {
                         : 'manual_turn_interrupted_review_required';
                     delete t.notBefore;
                 });
-                return;
-            }
+                return true;
+            };
+            if (holdForReview()) return;
             if (before.process === 'stopped') {
                 if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
                 // The exited process owns all turns through this cursor. Keep that
@@ -231,6 +240,7 @@ export class TaskScheduler {
                 await this.executor.authorize(task);
                 before = await this.executor.observe(task);
                 if (before.archiveConfirmed) return this.failBeforeDispatch(task, 'session_archived');
+                if (holdForReview()) return;
                 if (before.process !== 'running') return this.failBeforeDispatch(task, 'session_resume_unconfirmed');
             }
             if (before.archived || before.externalRunning || !(before.process === 'running' || before.process === 'unknown' && before.dispatchable === true)) {

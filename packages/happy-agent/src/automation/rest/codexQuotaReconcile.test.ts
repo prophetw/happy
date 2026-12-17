@@ -179,7 +179,63 @@ describe('Codex quota failure, stale synthetic occupation, manual recovery, and 
         expect(await f.receipt('waiter')).toMatchObject({ executionState: 'waiting-resource', queueReason: 'session_turn', executionDispatched: false });
     }, 20000);
 
-    it('holds queued tasks in manual_turn_interrupted_review_required when a post-admission manual turn fails instead of blindly dispatching', async () => {
+    it.each(['ack', 'remove', 'resume'] as const)('reviews only the selected unsent item (%s)', async action => {
+        const f = setup();
+        const { sessionID } = await f.create('review-create');
+        await f.send(sessionID, 'first');
+        await f.send(sessionID, 'second');
+        const manual = (turn: string, status: string) => {
+            f.appendEvent(sessionID, { role: 'user', content: { type: 'text', text: 'private' }, meta: { sentFrom: 'web' } });
+            for (const t of ['turn-start', 'turn-end'])
+                f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn, time: Date.now() + 1000, ev: { t, status } } });
+        };
+        f.appendEvent(sessionID, {role:'session',content:{role:'agent',turn:'old',ev:{t:'turn-start'}}});
+        for (let i=1; i<246; i++) f.appendEvent(sessionID, {role:'session',content:{role:'agent',ev:{t:'text',text:'omitted'}}});
+        manual('one', 'completed');
+        await f.worker.scheduler.tick();
+        const initial = await f.receipt('first');
+        expect(initial.review).toMatchObject({ turnID: 'one', seq: 249, state: 'completed', canResume: true });
+        expect(initial.turnID).toBeUndefined();
+        const command = (token: string, id = sessionID) => {
+            const target = { sessionID: id, requestID: action + '_' + token, sendRequestID: 'first' };
+            return action === 'resume'
+                ? f.call('sessions.send', { ...target, turnID: 'queue_review_' + token, delivery: 'continue', text: '继续执行' })
+                : f.call('sessions.cancel', { ...target, queuedOnly: true });
+        };
+        const other = await f.create('independent');
+        await f.send(other.sessionID, 'independent-send');
+        await f.worker.scheduler.tick();
+        expect((await f.receipt('independent-send')).executionDispatched).toBe(true);
+        f.release('independent-send');
+        manual('two', 'completed');
+        await expect(command(initial.review.token)).rejects.toThrow('TASK_REVIEW_CHANGED');
+        const { review } = await f.receipt('first');
+        expect(review.turnID).toBe('two');
+        expect((await command(review.token, 'wrong').catch(() => ({ ok: false }))).ok).toBe(false);
+        expect((await f.receipt('second')).queueReason).toBe('session_turn');
+        expect((await command(review.token)).ok).toBe(true);
+        if (action === 'resume') await expect(command(review.token)).rejects.toThrow('TASK_REVIEW_CHANGED');
+        else expect((await command(review.token)).ok).toBe(true);
+        const restarted = fixtureWorker(f.root);
+        await restarted.worker.scheduler.tick();
+        await restarted.worker.scheduler.tick();
+        expect(f.messages(sessionID).filter(m => m.localId?.startsWith('automation:'))).toHaveLength(action === 'resume' ? 1 : 0);
+        const result = await f.receipt('first');
+        expect(result.executionDispatched).toBe(action === 'resume');
+        expect((await f.receipt('second')).executionDispatched).toBe(false);
+        if (action === 'resume') {
+            expect(result.seq).toBeGreaterThan(review.seq);
+            await expect(f.call('sessions.cancel', { sessionID, requestID: 'remove_' + review.token,
+                sendRequestID: 'first', queuedOnly: true })).rejects.toThrow('TASK_REVIEW_CHANGED');
+            f.release('first');
+        } else {
+            expect(result.queueReason).toBe(action === 'ack' ? 'manual_completion_acknowledged' : 'manual_review_cancelled');
+            expect(result.seq).toBeUndefined();
+            expect(result.turnID).toBeUndefined();
+        }
+    }, 20000);
+
+    it.each(['failed','cancelled'])('holds queued tasks when a post-admission manual turn ends %s', async status => {
         const f = setup();
         const { sessionID } = await f.create('create-manual-fail');
         f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn: 'initial-turn', ev: { t: 'turn-start' } } });
@@ -190,14 +246,14 @@ describe('Codex quota failure, stale synthetic occupation, manual recovery, and 
         f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn: 'initial-turn', ev: { t: 'turn-end', status: 'cancelled' } } });
         f.appendEvent(sessionID, { role: 'user', content: { type: 'text', text: 'manual retry' }, meta: { sentFrom: 'web' } });
         f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn: 'manual-fail-turn', time: Date.now() + 1000, ev: { t: 'turn-start' } } });
-        f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn: 'manual-fail-turn', time: Date.now() + 2000, ev: { t: 'turn-end', status: 'failed' } } });
+        f.appendEvent(sessionID, { role: 'session', content: { role: 'agent', turn: 'manual-fail-turn', time: Date.now() + 2000, ev: { t: 'turn-end', status } } });
         await until(async () => {
             await f.worker.scheduler.tick();
             return (await f.receipt('queued-after-fail')).executionState === 'blocked';
         });
         expect(await f.receipt('queued-after-fail')).toMatchObject({
             executionState: 'blocked',
-            queueReason: 'manual_turn_interrupted_review_required',
+            queueReason: 'manual_turn_interrupted_review_required', review: { state: status, canResume: true },
             executionDispatched: false,
             canCancel: true,
         });
