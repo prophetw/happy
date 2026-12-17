@@ -3,9 +3,22 @@ import { Pressable, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { DOT_WORKER_INSTRUCTIONS_MAX_LENGTH } from '@slopus/happy-wire';
-import { dotWorkspaceInstruction, type TestloopDot } from '@/sync/testloopDots';
+import { dotWorkspaceInstruction, type DotDispatchChange, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
+import type { ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
+import { useAllMachines } from '@/sync/storage';
+import { machineLabels } from '@/sync/machineLabel';
 import { DotAvatar } from './DotAvatar';
+import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import {
+    buildDotDispatchUpdatePayload,
+    invalidDotDispatchChanges,
+    isLegacyMultiDispatchHost,
+    savedDotDispatchDefaults,
+    updateDotDispatchChanges,
+    useDotDispatchOptions,
+    type DotMachineDispatchDefault,
+} from './useDotDispatchOptions';
 import { dotPanelColors } from './dotPanelColors';
 import { useDotGlobalInstructions, useDotWorkerInstructions } from '@/sync/dotGlobalInstructions';
 
@@ -15,6 +28,32 @@ const executorNames: Record<string, string> = {
     codebuddy: 'CodeBuddy',
     agy: 'Antigravity',
 };
+const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
+const noopLoadDispatchOptions: ReadDotDispatchOptions = () => Promise.resolve({
+    schemaVersion: 1, ok: true, workspaceId: '00000000-0000-4000-8000-000000000000',
+    requestId: '00000000-0000-4000-8000-000000000000', dotId: '00000000-0000-4000-8000-000000000000', targets: [],
+});
+
+function dispatchSaveError(code: string | null | undefined) {
+    switch (code) {
+        case 'dot_edit_version_conflict':
+            return '此 Dot 配置已在其他位置更新。草稿已保留，请核对当前设置后再试。';
+        case 'assistant_dot_binding_changed':
+            return '此 Dot 的会话已变化。草稿已保留。';
+        case 'hosted_task_launch_options_unavailable':
+            return '暂时无法核验目标机器的派活选项。草稿已保留，请刷新派活选项后重试。';
+        case 'hosted_task_agent_unavailable':
+            return '所选执行器在目标机器上不可用或已被锁定。请刷新派活选项后重新选择。';
+        case 'hosted_task_dispatch_model_unavailable':
+            return '所选模型在目标机器上不可用。请刷新派活选项后重新选择。';
+        case 'hosted_task_dispatch_effort_unavailable':
+            return '所选推理强度在目标机器上不可用。请刷新派活选项后重新选择。';
+        case 'assistant_dots_dispatch_target_required':
+            return '请先选择目标机器后再保存默认派活设置。';
+        default:
+            return '默认派活设置未保存。草稿已保留，可以重试。';
+    }
+}
 
 type InstructionEditor = {
     scope: object;
@@ -30,32 +69,69 @@ type WorkerInstructionEditor = {
     resultFor: (requestId: string) => DotsWorkspaceCommandResult | undefined;
     checkReceipt: (requestId: string) => Promise<void>;
 };
+type DispatchDefaultsEditor = {
+    scope: object;
+    blocked: boolean;
+    scoped: boolean;
+    editVersion: string;
+    loadOptions: ReadDotDispatchOptions;
+    save: (
+        requestId: string,
+        expectedEditVersion: string,
+        payload: ReturnType<typeof buildDotDispatchUpdatePayload>,
+    ) => Promise<boolean>;
+    resultFor: (requestId: string) => DotsWorkspaceCommandResult | undefined;
+    checkReceipt: (requestId: string) => Promise<void>;
+};
 type Draft = { scope: object; original: string; text: string; requestId?: string; error?: string };
+type DispatchDraft = {
+    scope: object;
+    expectedEditVersion: string;
+    changes: DotDispatchChange[];
+    requestId?: string;
+    error?: string;
+};
 
-export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, hasMachineDefaults }: {
-    hasMachineDefaults?: boolean;
+export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machineDefaults, projects }: {
     dot: TestloopDot;
     editor?: InstructionEditor;
     global?: { server: string; token: string; openEditor: () => void };
     workerGlobal?: { server: string; token: string; openEditor: () => void };
     workerEditor?: WorkerInstructionEditor;
+    dispatchEditor?: DispatchDefaultsEditor;
+    machineDefaults?: readonly DotMachineDispatchDefault[];
+    projects?: readonly DotMachineProject[];
 }) {
     const { theme } = useUnistyles();
     const { colors } = theme;
+    const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
     const [expanded, setExpanded] = React.useState(false);
     const [workerExpanded, setWorkerExpanded] = React.useState(false);
     const [edit, setEdit] = React.useState<Draft | null>(null);
     const [workerEdit, setWorkerEdit] = React.useState<Draft | null>(null);
+    const [dispatchEdit, setDispatchEdit] = React.useState<DispatchDraft | null>(null);
     const globalInstructions = useDotGlobalInstructions(global?.server ?? '', global?.token);
     const workerAccountInstructions = useDotWorkerInstructions(workerGlobal?.server ?? '', workerGlobal?.token);
     const saving = React.useRef<string | null>(null);
     const workerSaving = React.useRef<string | null>(null);
+    const dispatchSaving = React.useRef<string | null>(null);
     const instruction = dot.instruction ?? '';
     const dotWorkerInstruction = dot.workerInstruction ?? '';
     const draft = editor && edit?.scope === editor.scope ? edit : null;
     const workerDraft = workerEditor && workerEdit?.scope === workerEditor.scope ? workerEdit : null;
+    const dispatchDraft = dispatchEditor && dispatchEdit?.scope === dispatchEditor.scope ? dispatchEdit : null;
     const result = draft?.requestId ? editor?.resultFor(draft.requestId) : undefined;
     const workerResult = workerDraft?.requestId ? workerEditor?.resultFor(workerDraft.requestId) : undefined;
+    const dispatchResult = dispatchDraft?.requestId ? dispatchEditor?.resultFor(dispatchDraft.requestId) : undefined;
+    const dispatchOptions = useDotDispatchOptions(
+        dispatchDraft ? dot.id : undefined,
+        dispatchEditor?.loadOptions ?? noopLoadDispatchOptions,
+    );
+    const dispatchTarget = dispatchOptions.target;
+    // Native menus may deliver a selection after their target has been replaced.
+    const activeDispatchTarget = React.useRef(dispatchTarget);
+    React.useLayoutEffect(() => { activeDispatchTarget.current = dispatchTarget; }, [dispatchTarget]);
+
     React.useEffect(() => {
         if (!draft?.requestId || !result) return;
         saving.current = null;
@@ -84,11 +160,52 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
             setWorkerEdit({ ...workerDraft, requestId: undefined, error });
         }
     }, [workerDraft, workerResult]);
+    React.useEffect(() => {
+        if (!dispatchDraft?.requestId || !dispatchResult) return;
+        dispatchSaving.current = null;
+        if (dispatchResult.status === 'applied') {
+            setDispatchEdit(null);
+        } else if (dispatchResult.status === 'rejected') {
+            setDispatchEdit({ ...dispatchDraft, requestId: undefined, error: dispatchSaveError(dispatchResult.error) });
+        }
+    }, [dispatchDraft, dispatchResult]);
+
     const parsed = draft ? dotWorkspaceInstruction.safeParse(draft.text) : undefined;
     const changed = draft?.original !== instruction;
     const normalizedWorkerDraft = workerDraft ? (workerDraft.text.trim() ? workerDraft.text : '') : '';
     const workerTooLong = workerDraft ? workerDraft.text.length > DOT_WORKER_INSTRUCTIONS_MAX_LENGTH : false;
     const workerOriginalChanged = workerDraft?.original !== dotWorkerInstruction;
+
+    const { savedEntry: savedMachineDispatch, savedDispatch } = savedDotDispatchDefaults(
+        dot,
+        machineDefaults,
+        dispatchTarget?.machineID,
+    );
+    const currentMachineDraft = dispatchDraft?.changes.find(row => row.machineID === dispatchTarget?.machineID);
+    const editingDispatchValue = currentMachineDraft ? currentMachineDraft.defaults : savedDispatch;
+    const setEditingDispatchValue = (defaults: DotDispatchValue) => {
+        if (!dispatchTarget || activeDispatchTarget.current !== dispatchTarget) return;
+        setDispatchEdit(current => current ? {
+            ...current,
+            error: undefined,
+            changes: updateDotDispatchChanges(current.changes, dispatchTarget, savedDispatch, defaults),
+        } : current);
+    };
+    const legacyMulti = isLegacyMultiDispatchHost(Boolean(dispatchEditor?.scoped), dispatchOptions.targets, projects);
+    const invalidDispatchChanges = invalidDotDispatchChanges(
+        dispatchDraft?.changes ?? [],
+        dispatchOptions.catalogFor,
+        legacyMulti,
+    );
+    const dispatchVersionChanged = Boolean(
+        dispatchDraft && dispatchEditor && dispatchDraft.expectedEditVersion !== dispatchEditor.editVersion,
+    );
+    const canSaveDispatch = Boolean(
+        dispatchEditor && !dispatchEditor.blocked && dispatchDraft && !dispatchDraft.requestId
+        && !dispatchVersionChanged && dispatchDraft.changes.length > 0
+        && !invalidDispatchChanges.length && !dispatchOptions.loading,
+    );
+
     const save = async () => {
         if (!editor || editor.blocked || !draft || saving.current || changed || !parsed?.success || parsed.data === draft.original) return;
         const requestId = randomUUID();
@@ -115,6 +232,36 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
         setWorkerEdit(current => current?.requestId === requestId && current.scope === workerDraft.scope
             ? { ...current, requestId: undefined, error: '接单补充未能提交。草稿已保留，可以重试。' } : current);
     };
+    const saveDispatch = async () => {
+        if (!canSaveDispatch || !dispatchEditor || !dispatchDraft || dispatchSaving.current) return;
+        const requestId = randomUUID();
+        dispatchSaving.current = requestId;
+        const payload = buildDotDispatchUpdatePayload(dispatchEditor.scoped, dispatchDraft.changes, dispatchTarget);
+        setDispatchEdit({ ...dispatchDraft, requestId, error: undefined });
+        try {
+            if (await dispatchEditor.save(requestId, dispatchDraft.expectedEditVersion, payload)) return;
+        } catch { /* Keep the draft when the command could not be started. */ }
+        if (dispatchSaving.current !== requestId) return;
+        dispatchSaving.current = null;
+        setDispatchEdit(current => current?.requestId === requestId && current.scope === dispatchDraft.scope
+            ? { ...current, requestId: undefined, error: '默认派活设置未能提交。草稿已保留，可以重试。' } : current);
+    };
+    const rebaseDispatchDraft = () => {
+        if (!dispatchDraft || !dispatchEditor) return;
+        const nextChanges = dispatchDraft.changes.filter(change => {
+            const latest = savedDotDispatchDefaults(dot, machineDefaults, change.machineID).savedDispatch;
+            return !(change.defaults?.agent === latest?.agent
+                && change.defaults?.model === latest?.model
+                && change.defaults?.effort === latest?.effort);
+        });
+        setDispatchEdit({
+            ...dispatchDraft,
+            expectedEditVersion: dispatchEditor.editVersion,
+            changes: nextChanges,
+            error: undefined,
+        });
+    };
+
     const preview = Array.from(instruction.split('\n').slice(0, 6).join('\n')).slice(0, 136).join('');
     const canExpand = preview !== instruction;
     const workerPreview = Array.from(dotWorkerInstruction.split('\n').slice(0, 6).join('\n')).slice(0, 136).join('');
@@ -123,14 +270,37 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
     const heading = { color: colors.text, fontSize: 17, fontWeight: '600' as const };
     const subheading = { color: colors.text, fontSize: 15, fontWeight: '600' as const };
     const muted = { color: dotPanelColors(theme).secondary, fontSize: 13, lineHeight: 21 };
+    const valueText = { color: colors.text, fontSize: 14, lineHeight: 22 };
+    const errorText = { color: colors.textDestructive, fontSize: 13, lineHeight: 21 };
     const control = { minHeight: 44, alignSelf: 'flex-start' as const, justifyContent: 'center' as const };
 
-    const editButton = (label: string, onPress: () => void, disabled = false, primary = false) =>
-        <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
+    const editButton = (label: string, onPress: () => void, disabled = false, primary = false, accessibilityLabel = label) =>
+        <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
             style={[control, { backgroundColor: primary ? colors.surfaceSelected : colors.surfaceHigh, borderRadius: 8,
                 opacity: disabled ? 0.5 : 1, paddingHorizontal: 12 }]}>
             <Text style={{ color: colors.text, fontSize: 13, fontWeight: primary ? '600' : '400' }}>{label}</Text>
         </Pressable>;
+
+    const renderDispatchSummaryCard = (value: DotDispatchValue, title?: string, key?: string) => (
+        <View key={key} style={title ? { gap: 6, padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.divider, backgroundColor: colors.surfaceHigh } : { gap: 6 }}>
+            {title && <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600', lineHeight: 20 }}>{title}</Text>}
+            {!value && <Text style={muted}>未单独配置，派活时使用执行端默认值。</Text>}
+            <View style={{ gap: 4 }}>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
+                    <Text style={muted}>执行器</Text>
+                    <Text style={value ? valueText : muted}>{value ? executorLabel(value.agent) : '沿用执行端默认'}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
+                    <Text style={muted}>模型</Text>
+                    <Text style={value?.model ? valueText : muted}>{value ? (value.model ?? '沿用执行器默认模型') : '沿用执行端默认'}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
+                    <Text style={muted}>推理强度</Text>
+                    <Text style={value?.effort ? valueText : muted}>{value ? (value.effort ?? '沿用执行器默认推理强度') : '沿用执行端默认'}</Text>
+                </View>
+            </View>
+        </View>
+    );
 
     const accountWorkerText = workerAccountInstructions.value?.text.trim() ? workerAccountInstructions.value.text : '';
     const accountWorkerVersion = workerAccountInstructions.value?.version;
@@ -189,6 +359,64 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 {editButton('编辑全局指令', global.openEditor)}
             </View>}
         </View>
+        <View testID="dot-about-dispatch-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <Text accessibilityRole="header" style={heading}>默认派活设置</Text>
+                {dispatchEditor && !dispatchDraft && editButton('编辑', () => {
+                    dispatchSaving.current = null;
+                    setDispatchEdit({
+                        scope: dispatchEditor.scope,
+                        expectedEditVersion: dispatchEditor.editVersion,
+                        changes: [],
+                    });
+                }, dispatchEditor.blocked, false, '编辑默认派活设置')}
+            </View>
+            <Text style={muted}>仅在派活未明确指定执行器、模型或推理强度时使用（首行 /dispatch 可单次覆盖），不影响本 Dot 自身对话模型。</Text>
+            {dispatchDraft ? <View testID="dot-about-dispatch-editor" style={{ gap: 12 }}>
+                <DotDispatchDefaultsFields
+                    key={JSON.stringify([dot.id, dispatchTarget?.machineID, dispatchTarget?.connectionID])}
+                    hideHeader
+                    showWorkspaceHint={false}
+                    restoreLabel="恢复沿用默认"
+                    value={editingDispatchValue}
+                    onChange={setEditingDispatchValue}
+                    legacy={Boolean(dot.dispatchDefaults && !savedMachineDispatch && !currentMachineDraft)}
+                    legacyMulti={legacyMulti}
+                    changes={dispatchDraft.changes}
+                    projects={projects ? [...projects] : undefined}
+                    projectsChanged={false}
+                    invalidChanges={invalidDispatchChanges}
+                    discardChange={machineID => setDispatchEdit(current => current ? {
+                        ...current,
+                        error: undefined,
+                        changes: current.changes.filter(row => row.machineID !== machineID),
+                    } : current)}
+                    options={dispatchOptions}
+                    disabled={Boolean(dispatchEditor?.blocked || dispatchDraft.requestId)}
+                />
+                {dispatchDraft.error && <Text accessibilityRole="alert" style={errorText}>{dispatchDraft.error}</Text>}
+                {dispatchVersionChanged && !dispatchDraft.requestId && <View style={{ gap: 8 }}>
+                    <Text accessibilityRole="alert" style={muted}>此 Dot 配置已在其他位置更新。草稿已保留，请核对最新设置后更新基准或取消。</Text>
+                    {editButton('以最新配置为基准继续编辑', rebaseDispatchDraft)}
+                </View>}
+                {dispatchDraft.requestId && <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主确认保存。</Text>}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                    {dispatchDraft.requestId && dispatchEditor
+                        ? editButton('核对保存结果', () => void dispatchEditor.checkReceipt(dispatchDraft.requestId!), false, false, '核对默认派活保存结果')
+                        : editButton('保存', () => void saveDispatch(), !canSaveDispatch, true, '保存默认派活设置')}
+                    {editButton('取消', () => setDispatchEdit(null), Boolean(dispatchDraft.requestId), false, '取消默认派活编辑')}
+                </View>
+            </View> : <View testID="dot-about-dispatch-summary" style={{ gap: 10 }}>
+                {machineDefaults && machineDefaults.length > 0 ? <>
+                    {machineDefaults.map(entry => renderDispatchSummaryCard(
+                        entry.defaults,
+                        `目标机器 · ${machineLabel(entry.machineID)}`,
+                        entry.machineID,
+                    ))}
+                    {dispatch && renderDispatchSummaryCard(dispatch, '其他机器 · 沿用旧共用默认值', '__legacy__')}
+                </> : renderDispatchSummaryCard(dispatch ?? null)}
+            </View>}
+        </View>
         {(workerGlobal || workerEditor || dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>接单指令（发给接单 Agent）</Text>
             <Text style={muted}>仅作执行指导在首次派发时附入接单正文；留空即不附，不改变执行器原生配置、权限、项目或机器边界。</Text>
@@ -243,20 +471,5 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 </> : <Text testID="dot-about-dot-worker-instructions" style={muted}>尚未设置（留空即不附）。</Text>}
             </View>}
         </View>}
-        <View style={{ gap: 9, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
-            <Text accessibilityRole="header" style={heading}>派活默认值</Text>
-            {hasMachineDefaults ? <Text style={muted}>已按目标机器设置。在「管理 Dot」中查看各机器的派活默认值。</Text> : dispatch ? <>
-                <View style={{ gap: 2 }}>
-                    <Text style={muted}>已配置的执行器</Text>
-                    <Text style={{ color: colors.text, fontSize: 14, lineHeight: 22 }}>
-                        {Object.hasOwn(executorNames, dispatch.agent) ? executorNames[dispatch.agent] : dispatch.agent}
-                    </Text>
-                </View>
-                <View style={{ gap: 2 }}>
-                    <Text style={muted}>模型</Text>
-                    <Text style={{ color: colors.text, fontSize: 14, lineHeight: 22 }}>{dispatch.model ?? '使用执行器默认模型'}</Text>
-                </View>
-            </> : <Text style={muted}>未单独配置，派活时使用执行端默认值。</Text>}
-        </View>
     </View>;
 }

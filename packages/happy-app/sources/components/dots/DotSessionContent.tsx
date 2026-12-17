@@ -455,9 +455,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const aboutSelected = panelTab === 'about';
     const canEditDotInAbout = active && !retired && isAuthenticated && credentials?.token && snapshot?.instructionEditor
         && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
+    const editVersion = profileDot ? snapshot?.editVersions?.[profileDot.id] : undefined;
     const aboutPanel = profileDot
         ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
-            hasMachineDefaults={!!snapshot?.dispatchByMachine?.[profileDot.id]?.length}
+            machineDefaults={snapshot?.dispatchByMachine?.[profileDot.id]}
+            projects={snapshot?.projectBindings?.[profileDot.id]}
             global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
                 openEditor: () => router.push('/settings/global-instructions' as Href) } : undefined}
             workerGlobal={isAuthenticated && credentials?.token ? { server, token: credentials.token,
@@ -470,6 +472,22 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                         return Promise.resolve(false);
                     return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
                         dotSessionId: session.id, expectedInstruction, instruction });
+                },
+            } : undefined}
+            dispatchEditor={canEditDotInAbout && editVersion ? {
+                scope: memoryBinding,
+                blocked: !!pending,
+                scoped: snapshot?.dispatchByMachine !== undefined,
+                editVersion,
+                loadOptions: data.loadDispatchOptions,
+                resultFor: data.resultFor,
+                checkReceipt: data.checkReceipt,
+                save: (requestId, expectedEditVersion, payload) => {
+                    const current = currentDots.current, directory = current.projection?.snapshot;
+                    if (!memoryIsCurrent() || !directory?.ok || directory.workspaceId !== metadata.workspaceId || current.pendingFor(profileDot.id))
+                        return Promise.resolve(false);
+                    return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
+                        dotSessionId: session.id, expectedEditVersion, ...payload });
                 },
             } : undefined}
             workerEditor={canEditDotInAbout && snapshot?.workerInstructionEditor ? {
@@ -776,7 +794,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {compactPanel && showTools && <View style={{ width: '100%', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{tools}</View>}
         </View>}
         <ScrollView key={workSelected && workView ? JSON.stringify([panelTab, historyPage?.offset, filter?.section, filter?.query])
-            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={todoSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
+            : compactPanel || aboutSelected ? panelTab : 'panel'} keyboardShouldPersistTaps={todoSelected || aboutSelected ? 'handled' : undefined} contentContainerStyle={{ padding: compactPanel ? 12 : 16, gap: compactPanel ? 10 : 14 }}>
             {!aboutSelected && !todoSelected && <>
                 {data.refreshing && (!compactPanel || workSelected && detail) && <Text accessibilityLiveRegion="polite" style={muted}>{compactPanel ? '正在刷新工作…' : '正在刷新工作与记忆…'}</Text>}
                 {pending && <Text accessibilityLiveRegion="polite" style={body}>{pending.message}</Text>}

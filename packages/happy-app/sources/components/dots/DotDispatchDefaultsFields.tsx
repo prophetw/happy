@@ -45,11 +45,12 @@ export function DotChoicePicker({ title, source, value, label, choices, disabled
 }
 
 export function DotDispatchDefaultsFields({ value, onChange, options, disabled, projectMachines, projectsChanged, discardChange,
-    projects, legacy, legacyMulti, changes, invalidChanges }: {
+    projects, legacy, legacyMulti, changes, invalidChanges, hideHeader = false, showWorkspaceHint = true, restoreLabel = '恢复继承此机器的默认值' }: {
     value: DotDispatchValue; onChange: (value: DotDispatchValue) => void; options: Options; disabled: boolean;
     projects?: DotMachineProject[]; legacy: boolean; legacyMulti: boolean; changes: DotDispatchChange[];
     projectMachines?: readonly { machineID: string; name: string }[]; projectsChanged: boolean;
     invalidChanges: DotDispatchChange[]; discardChange: (machineID: string) => void;
+    hideHeader?: boolean; showWorkspaceHint?: boolean; restoreLabel?: string;
 }) {
     const { theme } = useUnistyles();
     const [modelOpen, setModelOpen] = React.useState(false);
@@ -107,8 +108,10 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const reset = () => { closeModel(); onChange(null); };
 
     return <View style={{ gap: 10 }}>
-        <Text accessibilityRole="header" style={{ color: theme.colors.text, fontSize: 18, fontWeight: '600' }}>派活默认值</Text>
-        <Text style={text}>只用于此 Dot 在目标机器上的新任务。首行 /dispatch 可单次覆盖，不影响主对话。</Text>
+        {!hideHeader && <>
+            <Text accessibilityRole="header" style={{ color: theme.colors.text, fontSize: 18, fontWeight: '600' }}>派活默认值</Text>
+            <Text style={text}>只用于此 Dot 在目标机器上的新任务。首行 /dispatch 可单次覆盖，不影响主对话。</Text>
+        </>}
         {projectsChanged ? <Text accessibilityRole="alert" style={text}>项目草稿请单独保存，派活默认值可稍后修改。</Text> : <>
             {!!choices.length && <Text style={text}>目标机器</Text>}
             {choices.map(({ key, label }, index) => {
@@ -200,10 +203,10 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                     : agentState.invalid && legacy ? '旧设置与此机器不兼容。' : '此组合在当前机器上不可用。'}请重新选择或恢复继承。
             </Text>}
             {value && defaultAgent && !legacyMulti && <Pressable accessibilityRole="button" accessibilityLabel="恢复派活默认值" disabled={disabled} onPress={reset} style={styles.link}>
-                <Text style={{ color: theme.colors.textLink }}>恢复继承此机器的默认值</Text>
+                <Text style={{ color: theme.colors.textLink }}>{restoreLabel}</Text>
             </Pressable>}
         </>}
-        <Text style={text}>派发专属工作区时，可在指令首行写 /dispatch workspace=keep 创建并保留，workspace=reclaim 在报告可读后安全回收，或 workspace=deliver 按项目策略交付后回收。</Text>
+        {showWorkspaceHint && <Text style={text}>派发专属工作区时，可在指令首行写 /dispatch workspace=keep 创建并保留，workspace=reclaim 在报告可读后安全回收，或 workspace=deliver 按项目策略交付后回收。</Text>}
     </View>;
 }
 

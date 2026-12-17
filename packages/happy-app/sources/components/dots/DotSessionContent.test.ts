@@ -2,7 +2,7 @@ import * as React from 'react';
 // @ts-expect-error react-test-renderer has no declarations in this workspace.
 import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), data: null as any,
+const mocks = vi.hoisted(() => ({ navigate: vi.fn(), push: vi.fn(), platform: 'web', visibility: vi.fn(), confirm: vi.fn(), nativeAlert: vi.fn(), submit: vi.fn(), actOnWork: vi.fn(), ready: vi.fn(), rpc: vi.fn(), loadDispatchOptions: vi.fn(), data: null as any,
     credentials: { token: 'account', secret: 'secret' }, server: 'https://relay.example', authenticated: true,
     workerInstructions: { text: '账号接单默认\n  保留接单缩进', version: 2 } as { text: string; version: number } | null | undefined,
     modalMounts: 0, modalUnmounts: 0, selectWorkTask: vi.fn(), sessions: {} as Record<string, unknown> }));
@@ -14,6 +14,7 @@ vi.mock('react-native', async () => {
     };
     return { ...Object.fromEntries(['View', 'Text', 'Pressable', 'ActivityIndicator', 'ScrollView', 'TextInput'].map(name => [name, host(name)])),
         Modal, Alert: { alert: mocks.nativeAlert },
+        StyleSheet: { create: (value: unknown) => value },
         Platform: { get OS() { return mocks.platform; }, select: (values: Record<string, unknown>) => values[mocks.platform] ?? values.default } };
 });
 vi.mock('expo-router', () => ({ useRouter: () => ({ push: mocks.push }) }));
@@ -34,8 +35,26 @@ vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => moc
 vi.mock('@/hooks/useSessionVisibility', () => ({ useSessionVisibility: mocks.visibility }));
 vi.mock('react-native-mmkv', () => ({ MMKV: class { getString() { return undefined; } } }));
 vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-host' ? { id, metadata: {displayName: '工作站'} } : null,
+    useAllMachines: () => [
+        { id: 'machine-a', metadata: { displayName: 'MiniNeo' } },
+        { id: 'machine-b', metadata: { displayName: '4090Wsl2' } },
+    ],
     storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : mocks.sessions[id] ?? null }));
+vi.mock('@expo/vector-icons', async () => {
+    const module = await import('react'); return { Ionicons: (props: any) => module.createElement('Ionicons', props) };
+});
+vi.mock('@/components/NativeOptionsPicker', async () => {
+    const module = await import('react');
+    return { NativeOptionsPicker: (props: any) => module.createElement('NativeOptionsPicker', props, props.children) };
+});
+vi.mock('@/components/PickerSheet', async () => {
+    const module = await import('react');
+    return {
+        PickerSheet: (props: any) => props.visible ? module.createElement('PickerSheet', props, props.children) : null,
+        PickerSheetOption: (props: any) => module.createElement('PickerSheetOption', props),
+    };
+});
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
@@ -74,7 +93,7 @@ vi.mock('@/components/markdown/MarkdownView', async () => {
     const { createElement } = await import('react');
     return { MarkdownView: (props: { markdown: string }) => createElement('ReportMarkdown', props) };
 });
-vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, resultFor: () => undefined, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork, selectWorkTask: mocks.selectWorkTask,
+vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({ ready: true, resultFor: () => undefined, pendingFor: () => mocks.data?.pending, error: null, notice: null, refresh: vi.fn(), checkReceipt: vi.fn(), submit: mocks.submit, actOnWork: mocks.actOnWork, selectWorkTask: mocks.selectWorkTask, loadDispatchOptions: mocks.loadDispatchOptions,
     projection: { snapshot: { dots: [{ id: '22222222-2222-4222-8222-222222222222', sessionId: 'dot-session' }] }, details: { '22222222-2222-4222-8222-222222222222': { asOf: '2026-11-05T00:00:00Z',
         data: { dotId: '22222222-2222-4222-8222-222222222222', taskTotal: 0, tasks: [], memory: { access: ['read', 'write', 'forget'], total: 0, items: [], omittedCount: 0 } } } } },
     ...(mocks.data ?? {}),
@@ -110,6 +129,7 @@ beforeEach(() => {
     mocks.confirm.mockReset();
     mocks.nativeAlert.mockReset();
     mocks.submit.mockReset();
+    mocks.loadDispatchOptions.mockReset().mockResolvedValue({ targets: [] });
     mocks.actOnWork.mockReset();
     mocks.navigate.mockReset();
 });
@@ -1323,5 +1343,228 @@ it('shows understandable wait reason, stop-launch-watch and continue-launch cont
         operation: 'continue-launch', dotId, dotSessionId: 'dot-session',
         taskId: task.id, createRequestID: 'ht_first_unverified_1',
     });
+    await act(async () => renderer.unmount());
+});
+
+it('edits, saves, cancels, restores and isolates per-Dot default dispatch settings inline in DotAboutPanel', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const dotAId = '22222222-2222-4222-8222-222222222222';
+    const dotBId = '44444444-4444-4444-8444-444444444444';
+    const editVersionA = 'sha256:' + 'a'.repeat(64);
+    const editVersionA2 = 'sha256:' + 'b'.repeat(64);
+    const editVersionB = 'sha256:' + 'c'.repeat(64);
+    const dotA = {
+        id: dotAId, sessionId: 'dot-a-session', name: '测试助理 A', instruction: '仅给本 Dot A 的职责',
+        settings: { agent: 'codex' as const, model: 'chat-only-model', effort: 'high' as const },
+    };
+    const dotB = {
+        id: dotBId, sessionId: 'dot-b-session', name: '测试助理 B', instruction: '仅给本 Dot B 的职责',
+    };
+    const targetA = { connectionID: 'conn-a', machineID: 'machine-a', name: '授权连接 A' };
+    const targetB = { connectionID: 'conn-b', machineID: 'machine-b', name: '固定连接 B' };
+    const catalogA = {
+        defaultAgent: 'codex',
+        agents: [
+            { agent: 'codex', models: ['gpt-5-codex', 'gpt-5-mini'], defaultModel: 'gpt-5-codex', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+            { agent: 'claude', models: ['claude-sonnet-4-6', 'claude-opus-4-6'], defaultModel: 'claude-sonnet-4-6', efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+        ],
+    };
+    const catalogFixed = {
+        defaultAgent: 'codex',
+        fixedAgent: true as const,
+        agents: [
+            { agent: 'codex', models: ['gpt-5-codex'], defaultModel: 'gpt-5-codex', efforts: ['medium'], defaultEffort: 'medium' },
+        ],
+    };
+    mocks.loadDispatchOptions.mockImplementation(async (requestedDotId: string, selection?: { connectionID: string; machineID: string }) => {
+        if (requestedDotId === dotAId) {
+            return selection ? { catalog: catalogA } : { targets: [targetA] };
+        }
+        return selection ? { catalog: catalogFixed } : { targets: [targetB] };
+    });
+
+    const propsA = {
+        session: { id: dotA.sessionId, presence: 'online' } as const,
+        active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId: dotAId },
+        children: () => null,
+    };
+    const baseSnapshot = {
+        ok: true, workspaceId, instructionEditor: true, workerInstructionEditor: true,
+        editVersions: { [dotAId]: editVersionA, [dotBId]: editVersionB },
+        dispatchByMachine: {} as Record<string, { machineID: string; defaults: { agent: string; model?: string; effort?: string } | null }[]>,
+        dots: [dotA, dotB],
+    };
+    mocks.data = { projection: { snapshot: baseSnapshot, details: {} } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, propsA)); });
+    await pressControl(renderer, '本 Dot');
+
+    const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
+    const aboutPanel = renderer.root.find((n: any) => n.props?.testID === 'dot-about-panel');
+    const childTestIds = aboutPanel.props.children.filter(Boolean).map((child: any) => child?.props?.testID);
+    expect(childTestIds.indexOf('dot-about-dispatch-section')).toBeGreaterThan(-1);
+    expect(childTestIds.indexOf('dot-about-worker-section')).toBeGreaterThan(childTestIds.indexOf('dot-about-dispatch-section'));
+
+    // Read-only unset state clearly shows fallback and distinguishes from Dot's own chat model
+    expect(allTexts()).toContain('默认派活设置');
+    expect(allTexts()).toContain('不影响本 Dot 自身对话模型');
+    expect(allTexts()).toContain('未单独配置，派活时使用执行端默认值。');
+    expect(allTexts()).toContain('沿用执行端默认');
+    expect(allTexts()).not.toContain('chat-only-model');
+    expect(mocks.loadDispatchOptions).not.toHaveBeenCalled();
+
+    // Enter edit mode, select executor + model + effort, then cancel without saving
+    await pressControl(renderer, '编辑默认派活设置');
+    expect(mocks.loadDispatchOptions).toHaveBeenCalledWith(dotAId);
+    const picker = (title: string) => renderer.root.findAllByType('NativeOptionsPicker' as any).find((n: any) => n.props.title === title)!;
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(true);
+    await act(async () => { picker('派活执行器').props.onSelect('claude'); });
+    await pressControl(renderer, '派活模型');
+    const opusOption = renderer.root.findAllByType('PickerSheetOption' as any).find((n: any) => n.props.label === 'claude-opus-4-6')!;
+    await act(async () => { opusOption.props.onPress(); });
+    await act(async () => { picker('派活推理强度').props.onSelect('max'); });
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
+    await pressControl(renderer, '取消默认派活编辑');
+    expect(mocks.submit).not.toHaveBeenCalled();
+    expect(allTexts()).toContain('未单独配置，派活时使用执行端默认值。');
+
+    // Re-enter edit mode, select values, simulate rejection preserving draft, then succeed
+    await pressControl(renderer, '编辑默认派活设置');
+    await act(async () => { picker('派活执行器').props.onSelect('claude'); });
+    await pressControl(renderer, '派活模型');
+    const sonnetOption = renderer.root.findAllByType('PickerSheetOption' as any).find((n: any) => n.props.label === 'claude-sonnet-4-6')!;
+    await act(async () => { sonnetOption.props.onPress(); });
+    await act(async () => { picker('派活推理强度').props.onSelect('high'); });
+
+    mocks.submit.mockResolvedValueOnce(true);
+    await pressControl(renderer, '保存默认派活设置');
+    const req1 = mocks.submit.mock.calls[0][0];
+    expect(req1).toEqual({
+        schemaVersion: 1,
+        requestId: expect.any(String),
+        action: 'update',
+        dotId: dotAId,
+        dotSessionId: dotA.sessionId,
+        expectedEditVersion: editVersionA,
+        dispatchChanges: [{ connectionID: 'conn-a', machineID: 'machine-a', defaults: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' } }],
+    });
+
+    // Rejection preserves draft and displays actionable Chinese alert
+    mocks.data = {
+        projection: { snapshot: baseSnapshot, details: {} },
+        resultFor: (id: string) => id === req1.requestId ? { status: 'rejected', error: 'hosted_task_dispatch_model_unavailable' } : undefined,
+    };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    expect(allTexts()).toContain('所选模型在目标机器上不可用。请刷新派活选项后重新选择。');
+    expect(panelControl(renderer, '派活模型')!.props.accessibilityValue.text).toBe('claude-sonnet-4-6');
+
+    // Retry save (clear old mock receipt first since mocked randomUUID is constant) and receive applied receipt
+    mocks.data = { projection: { snapshot: baseSnapshot, details: {} } };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    mocks.submit.mockResolvedValueOnce(true);
+    await pressControl(renderer, '保存默认派活设置');
+    const req2 = mocks.submit.mock.calls[1][0];
+    const savedSnapshot = {
+        ...baseSnapshot,
+        editVersions: { [dotAId]: editVersionA2, [dotBId]: editVersionB },
+        dispatchByMachine: { [dotAId]: [{ machineID: 'machine-a', defaults: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' } }] },
+    };
+    mocks.data = {
+        projection: { snapshot: savedSnapshot, details: {} },
+        resultFor: (id: string) => id === req2.requestId ? { status: 'applied', snapshot: savedSnapshot } : undefined,
+    };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    expect(allTexts()).toContain('目标机器 · MiniNeo');
+    expect(allTexts()).toContain('Claude Code');
+    expect(allTexts()).toContain('claude-sonnet-4-6');
+    expect(allTexts()).toContain('high');
+
+    // Switch to Dot B: strictly isolated, no Dot A leak, and respects fixedAgent lock
+    const propsB = {
+        ...propsA,
+        session: { id: dotB.sessionId, presence: 'online' } as const,
+        metadata: { ...propsA.metadata, dotId: dotBId },
+    };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, propsB)));
+    expect(allTexts()).not.toContain('claude-sonnet-4-6');
+    expect(allTexts()).toContain('未单独配置，派活时使用执行端默认值。');
+    await pressControl(renderer, '编辑默认派活设置');
+    expect(allTexts()).toContain('此机器只允许使用固定默认值。');
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(true);
+
+    // Switch back to Dot A, restore to inherit default, and save defaults: null
+    await act(async () => renderer.update(React.createElement(DotSessionContent, propsA)));
+    await pressControl(renderer, '编辑默认派活设置');
+    await pressControl(renderer, '恢复派活默认值');
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
+    mocks.submit.mockResolvedValueOnce(true);
+    await pressControl(renderer, '保存默认派活设置');
+    expect(mocks.submit.mock.calls[2][0]).toEqual({
+        schemaVersion: 1,
+        requestId: expect.any(String),
+        action: 'update',
+        dotId: dotAId,
+        dotSessionId: dotA.sessionId,
+        expectedEditVersion: editVersionA2,
+        dispatchChanges: [{ connectionID: 'conn-a', machineID: 'machine-a', defaults: null }],
+    });
+    await act(async () => renderer.unmount());
+});
+
+it('handles dispatch options read failure and retry plus concurrent editVersion conflict in DotAboutPanel', async () => {
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    const dotId = '22222222-2222-4222-8222-222222222222';
+    const v1 = 'sha256:' + '1'.repeat(64);
+    const v2 = 'sha256:' + '2'.repeat(64);
+    const dot = { id: dotId, sessionId: 'dot-session', name: '故障助理', instruction: '职责' };
+    const target = { connectionID: 'conn-a', machineID: 'machine-a', name: '连接 A' };
+    mocks.loadDispatchOptions
+        .mockResolvedValueOnce({ targets: [target] })
+        .mockResolvedValueOnce({ unavailable: 'offline' })
+        .mockResolvedValueOnce({ targets: [target] })
+        .mockResolvedValueOnce({ catalog: { defaultAgent: 'codex', agents: [{ agent: 'codex', models: ['gpt-5-codex'], defaultModel: 'gpt-5-codex', efforts: ['medium', 'high'], defaultEffort: 'medium' }] } });
+
+    const props = {
+        session: { id: dot.sessionId, presence: 'online' } as const,
+        active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId },
+        children: () => null,
+    };
+    mocks.data = {
+        projection: {
+            snapshot: { ok: true, workspaceId, instructionEditor: true, editVersions: { [dotId]: v1 }, dispatchByMachine: {}, dots: [dot] },
+            details: {},
+        },
+    };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '本 Dot');
+    await pressControl(renderer, '编辑默认派活设置');
+
+    const allTexts = () => renderer.root.findAllByType('Text').flatMap((n: any) => Array.isArray(n.props.children) ? n.props.children : [n.props.children]).join(' ');
+    expect(allTexts()).toContain('机器离线或 Worker 暂不可用');
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(true);
+
+    // Retry loads options successfully
+    const retryBtn = renderer.root.findAllByType('Pressable').find((n: any) =>
+        n.findAllByType('Text').some((t: any) => t.props.children === '重试读取派活选项'))!;
+    await act(async () => { retryBtn.props.onPress(); });
+    const effortPicker = renderer.root.findAllByType('NativeOptionsPicker' as any).find((n: any) => n.props.title === '派活推理强度')!;
+    await act(async () => { effortPicker.props.onSelect('high'); });
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
+
+    // Remote editVersion changes while editing: disables save, keeps draft, offers rebase button
+    mocks.data = {
+        projection: {
+            snapshot: { ok: true, workspaceId, instructionEditor: true, editVersions: { [dotId]: v2 }, dispatchByMachine: {}, dots: [dot] },
+            details: {},
+        },
+    };
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(allTexts()).toContain('此 Dot 配置已在其他位置更新');
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(true);
+    await pressControl(renderer, '以最新配置为基准继续编辑');
+    expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
     await act(async () => renderer.unmount());
 });

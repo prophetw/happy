@@ -19,13 +19,13 @@ import { useDotDispatchModelsPolicy } from '@/sync/dotDispatchModels';
 import { dotConversationModels } from '@/sync/dotConversationModels';
 import { createTestloopDotsNavigationGuard, dotOpening } from '@/sync/testloopDotsNavigation';
 import { useDotsWorkspace } from './useDotsWorkspace';
-import { useDotDispatchOptions } from './useDotDispatchOptions';
+import { buildDotDispatchUpdatePayload, invalidDotDispatchChanges, isLegacyMultiDispatchHost, savedDotDispatchDefaults, updateDotDispatchChanges, useDotDispatchOptions } from './useDotDispatchOptions';
 import { DotChoicePicker, DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
 import { DotProjectFields, useDotProjectEditor } from './DotProjectFields';
 import { DotRestartControl } from './DotRestartControl';
 import { DotAvatar } from './DotAvatar';
 import type { Session } from '@/sync/storageTypes';
-import { dispatchModelEfforts, formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotDispatchChange, type DotDispatchValue, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
+import { formatDotProjectSummary, readTestloopDotsMetadata, testloopDotsLimitsText, testloopWorkStatus, type TestloopDot, type DotDispatchChange, type DotDispatchValue, type DotConversationAgent, type DotMachineProject } from '@/sync/testloopDots';
 
 function DotsErrorBanner({ message, children }: { message: string; children?: React.ReactNode }) {
     const { theme } = useUnistyles();
@@ -176,32 +176,22 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     // Native menus may deliver a selection after their target has been replaced.
     const activeTarget = React.useRef(target);
     React.useLayoutEffect(() => { activeTarget.current = target; }, [target]);
-    const saved = editing && snapshot?.dispatchByMachine?.[editing.id]?.find(row => row.machineID === target?.machineID);
-    const savedDispatch = saved ? saved.defaults : editing?.dispatchDefaults ?? null;
+    const { savedEntry: saved, savedDispatch } = savedDotDispatchDefaults(
+        editing,
+        editing ? snapshot?.dispatchByMachine?.[editing.id] : undefined,
+        target?.machineID,
+    );
     const draft = dispatchChanges.find(row => row.machineID === target?.machineID);
     const dispatch = draft ? draft.defaults : savedDispatch;
     const setDispatch = (defaults: DotDispatchValue) => {
         if (!target || activeTarget.current !== target) return;
-        const unchanged = defaults?.agent === savedDispatch?.agent && defaults?.model === savedDispatch?.model && defaults?.effort === savedDispatch?.effort;
-        setDispatchChanges(rows => {
-            const rest = rows.filter(row => row.machineID !== target.machineID);
-            return unchanged ? rest : [...rest, { ...target, defaults }];
-        });
+        setDispatchChanges(rows => updateDotDispatchChanges(rows, target, savedDispatch, defaults));
     };
     const selectedProjects = projects.draft?.catalog.projects.filter(project => project.selected)
         ?? (editing ? snapshot?.projectBindings?.[editing.id] : undefined);
-    const legacyMulti = !scoped && ((dispatchOptions.targets?.length ?? 0) > 1
-        || new Set(selectedProjects?.map(project => project.machineID)).size > 1);
+    const legacyMulti = isLegacyMultiDispatchHost(scoped, dispatchOptions.targets, selectedProjects);
     const launchChanged = dispatchChanges.length > 0;
-    const invalidChanges = dispatchChanges.filter(change => {
-        const catalog = dispatchOptions.catalogFor(change);
-        if (projects.changed || legacyMulti || !catalog) return true;
-        const value = change.defaults;
-        if (!value) return !catalog.agents.some(row => row.agent === catalog.defaultAgent);
-        const agent = catalog.agents.find(row => row.agent === value.agent);
-        return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
-            || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort));
-    });
+    const invalidChanges = invalidDotDispatchChanges(dispatchChanges, dispatchOptions.catalogFor, projects.changed || legacyMulti);
     const launchValid = !invalidChanges.length && !(launchChanged && dispatchOptions.loading);
     const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
@@ -229,10 +219,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     ...(workerInstructionChanged ? { workerInstruction: normalizedEditWorkerInstruction || null } : {}),
                     ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(projects.selection ? { projectSelection: projects.selection } : {}),
-                    ...(launchChanged ? scoped ? { dispatchChanges } : {
-                        dispatchDefaults: dispatchChanges[0].defaults,
-                        ...(dispatchChanges[0].defaults ? { dispatchTarget: dispatchOptions.target } : {}),
-                    } : {}) });
+                    ...(launchChanged ? buildDotDispatchUpdatePayload(scoped, dispatchChanges, dispatchOptions.target) : {}) });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),

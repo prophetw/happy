@@ -1,6 +1,69 @@
 import * as React from 'react';
 import type { DotDispatchCatalog, DotDispatchConnection, ReadDotDispatchOptions } from '@/sync/dotsWorkspaceRead';
-import type { DotDispatchTarget } from '@/sync/testloopDots';
+import { dispatchModelEfforts, type DotDispatchChange, type DotDispatchTarget, type DotDispatchValue, type DotMachineProject, type TestloopDot } from '@/sync/testloopDots';
+
+export type DotMachineDispatchDefault = { machineID: string; defaults: DotDispatchValue };
+
+export function savedDotDispatchDefaults(
+    dot: Pick<TestloopDot, 'dispatchDefaults'> | null | undefined,
+    machineDefaults: readonly DotMachineDispatchDefault[] | undefined,
+    machineID: string | undefined,
+): { savedEntry: DotMachineDispatchDefault | undefined; savedDispatch: DotDispatchValue } {
+    const savedEntry = machineID ? machineDefaults?.find(row => row.machineID === machineID) : undefined;
+    return { savedEntry, savedDispatch: savedEntry ? savedEntry.defaults : dot?.dispatchDefaults ?? null };
+}
+
+export function updateDotDispatchChanges(
+    rows: readonly DotDispatchChange[],
+    target: DotDispatchTarget,
+    savedDispatch: DotDispatchValue,
+    defaults: DotDispatchValue,
+): DotDispatchChange[] {
+    const unchanged = defaults?.agent === savedDispatch?.agent
+        && defaults?.model === savedDispatch?.model
+        && defaults?.effort === savedDispatch?.effort;
+    const rest = rows.filter(row => row.machineID !== target.machineID);
+    return unchanged ? rest : [...rest, { ...target, defaults }];
+}
+
+export function isLegacyMultiDispatchHost(
+    scoped: boolean,
+    targets: readonly DotDispatchConnection[] | null | undefined,
+    projects: readonly DotMachineProject[] | undefined,
+): boolean {
+    return !scoped && ((targets?.length ?? 0) > 1
+        || new Set(projects?.map(project => project.machineID)).size > 1);
+}
+
+export function invalidDotDispatchChanges(
+    changes: readonly DotDispatchChange[],
+    catalogFor: (target: DotDispatchTarget) => DotDispatchCatalog | null | undefined,
+    blocked: boolean,
+): DotDispatchChange[] {
+    return changes.filter(change => {
+        const catalog = catalogFor(change);
+        if (blocked || !catalog) return true;
+        const value = change.defaults;
+        if (!value) return !catalog.agents.some(row => row.agent === catalog.defaultAgent);
+        const agent = catalog.agents.find(row => row.agent === value.agent);
+        return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
+            || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort));
+    });
+}
+
+export function buildDotDispatchUpdatePayload(
+    scoped: boolean,
+    changes: readonly DotDispatchChange[],
+    fallbackTarget?: DotDispatchTarget,
+): { dispatchChanges: DotDispatchChange[] } | { dispatchDefaults: DotDispatchValue; dispatchTarget?: DotDispatchTarget } {
+    if (scoped) return { dispatchChanges: [...changes] };
+    const first = changes[0];
+    const target = fallbackTarget ?? { connectionID: first.connectionID, machineID: first.machineID };
+    return {
+        dispatchDefaults: first.defaults,
+        ...(first.defaults ? { dispatchTarget: target } : {}),
+    };
+}
 
 type ReadResult<T> = { request: object; value: T | null };
 type CatalogResult = ReadResult<DotDispatchCatalog> & {
