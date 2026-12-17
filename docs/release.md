@@ -198,7 +198,7 @@ CLI、系统 Worker、Control、Owner、Relay、单机镜像和 TestLoop 宿主�
 | 目标 | 验收后可回收 | 继续保留和恢复 |
 | --- | --- | --- |
 | Web | 发布时调用 TestLoop prepare-web，验收时调用 preview-web 和 accept-web，再核对在服清单，释放 Happy 构建副本 | TestLoop 负责暂存和首页冷备的退役。仍需其发布锁、原回执、前版首页及 gzip、网关资源。rollback 用原清单逐个复核在服文件，恢复原入口。下载区不清理 |
-| 8989 | 已验证的固定目录替代构建副本。沿旧提交与连续覆盖配置查找恢复点，仅轮换已完全被后续版本覆盖的受管旧目录及其专属覆盖文件 | 保留当前和至少两个已验可用前版。原入口、fixed-entry、清单、进程身份和三把切换锁均参与检查。回收不调用服务重启。回退后记录新的 InvocationID |
+| 8989 | 已验证的固定目录替代构建副本。沿旧提交与连续覆盖配置查找恢复点，仅轮换已完全被后续版本覆盖的旧固定目录及其专属用户 systemd 覆盖文件并执行 `daemon-reload` | 保留当前和最近 **1 个**已验可用前版（`HAPPY_8989_KEEP` 默认 2）。原入口、fixed-entry、清单、工作目录、活进程和三把切换锁均参与检查，跨 WSL 重启不再受 `InvocationID` 变化阻断。回收不调用服务重启 |
 | Windows、Android、iOS、TestFlight | 已验证的本机私有交付替代构建副本。沿 handoff 的前版名和完整文件哈希轮换更早的私有交付 | 保留当前和至少两个有效前版。公开下载、用户安装、签名材料和商店记录不动。Mac 无 Linux 占用检查时只登记并保留 |
 | 双端 OTA | 验收中核实当前和前两个 EAS 组、分支、平台、来源和 runtime，沿连续回执只回收更早的本地导出 | 保留当前和至少两个恢复点的原始导出与回执。不会删除远端更新。重发旧组后以回读的新组身份衔接下次回退。必须通过 accept 在线核验后才轮换 |
 
@@ -226,11 +226,16 @@ git -C "$RECOVERY/src" checkout --detach "$REV"
 
 ```bash
 scripts/happy-release disk
+scripts/happy-release maintain        # 跨目标只读维护预演（含低空间预警与跳过原因）
+scripts/happy-release maintain apply  # 跨目标受管维护执行（由 testloop-dot-lifecycle.service 定时调用）
 scripts/happy-release "$T" gc --request "$REQ"
 scripts/happy-release web-assets gc
 scripts/happy-release e2e gc
 scripts/happy-release containers gc
 ```
+
+- `scripts/happy-release maintain [apply]` 以分域容错方式统一覆盖 `web`、`8989`、`windows`、`android`、`ios`、`testflight`、失败/中断未发布构建（按 `build-status.json` 保留至少 24 小时后仅释 `artifact/` 并保留日志与状态）、`e2e`、`web-assets`（兼容 `web-retry*.json` 回执哈希）及一次性测试容器；单个目标锁忙或证据不全仅跳过该目标，不阻断其余目标。`web publish` 统一经 TestLoop `prepare-web` 暂存以防产生验收链空洞。
+- 低空间阈值可通过 `DOT_LOW_SPACE_WARN_GIB`（默认 100）与 `DOT_LOW_SPACE_CRIT_GIB`（默认 50）配置，仅写入维护输出，不向外发消息。
 
 - 建议每日盘点一次 E2E 与容器，每周盘点 Web 缓存。可以由现有调度器在已授权范围内执行，不自动安装定时任务。
 - Web 网关对 _expo 和 assets 使用一年 immutable 缓存。只考虑 TestLoop 已正式退役超过 **400 天**、文件也超过 400 天、无未退役或近期清单引用的 _expo/static/js/web 哈希 JS。再核对实际首页和连续两份冷备。保留其它静态资源、下载和未知文件。历史退役凭据矛盾会停止整批。

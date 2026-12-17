@@ -22,7 +22,10 @@ LIVE = HOME / 'code/happy-local/web'
 DOWNLOADS = HOME / '.local/share/happy-releases'
 FIXED = HOME / '.local/share/happy-dev-8989/releases'
 E2E = [HOME / 'code' / repo / '.e2e-artifacts' for repo in ('happy', 'testLoop')]
+LIFECYCLE_CONFIG = HOME / '.config/testloop/dot-lifecycle.json'
+TMPFS_SWITCH_LOCK = Path('/run/user') / str(os.getuid()) / 'testloop-release-switch.lock'
 DAY = 86400
+GIB = 1024 ** 3
 
 
 def emit(**values):
@@ -31,6 +34,99 @@ def emit(**values):
 
 def free():
     return shutil.disk_usage(HOME).free
+
+
+def _read_lifecycle_config():
+    try:
+        if LIFECYCLE_CONFIG.is_file() and not LIFECYCLE_CONFIG.is_symlink():
+            s = LIFECYCLE_CONFIG.lstat()
+            if s.st_uid == os.getuid() and s.st_size < 65536:
+                data = json.loads(LIFECYCLE_CONFIG.read_bytes())
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def _positive_number(raw, default):
+    if raw is None or raw == '':
+        return default
+    try:
+        val = float(raw)
+        if val > 0 and val == val and val != float('inf'):
+            return val
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def low_space_status(free_bytes=None):
+    cfg = _read_lifecycle_config()
+    warn_gib = _positive_number(
+        os.environ.get('DOT_LOW_SPACE_WARN_GIB') or os.environ.get('HAPPY_LOW_SPACE_WARN_GIB') or cfg.get('lowSpaceWarnGiB'),
+        100.0,
+    )
+    crit_gib = _positive_number(
+        os.environ.get('DOT_LOW_SPACE_CRIT_GIB') or os.environ.get('HAPPY_LOW_SPACE_CRIT_GIB') or cfg.get('lowSpaceCritGiB'),
+        min(50.0, warn_gib),
+    )
+    if crit_gib > warn_gib:
+        crit_gib = warn_gib
+    avail = free() if free_bytes is None else free_bytes
+    warn_bytes = int(warn_gib * GIB)
+    crit_bytes = int(crit_gib * GIB)
+    level = 'critical' if avail < crit_bytes else 'warning' if avail < warn_bytes else 'ok'
+    return {
+        'freeBytes': avail,
+        'warnThresholdBytes': warn_bytes,
+        'critThresholdBytes': crit_bytes,
+        'level': level,
+        'lowSpace': level != 'ok',
+    }
+
+
+def failed_retention_seconds():
+    cfg = _read_lifecycle_config()
+    hours = _positive_number(
+        os.environ.get('DOT_FAILED_RETENTION_HOURS') or os.environ.get('HAPPY_FAILED_RETENTION_HOURS') or cfg.get('failedRetentionHours'),
+        24.0,
+    )
+    return max(24.0, hours) * 3600.0
+
+
+def replace_json(path, obj, mode=0o600):
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def record_build_status(out, **fields):
+    path = out / 'build-status.json'
+    current = {}
+    if path.is_file() and not path.is_symlink():
+        try:
+            current = read(path)
+        except Exception:
+            current = {}
+    current.update(fields)
+    current['updatedAt'] = time.time()
+    replace_json(path, current)
+    return current
 
 
 def identity(path):
@@ -45,15 +141,28 @@ def private(path):
     return path
 
 
+def _allow_tmpfs_lock_create(path):
+    p = Path(path)
+    if p != TMPFS_SWITCH_LOCK:
+        return False
+    parent = p.parent
+    try:
+        ps = parent.lstat()
+        return parent.resolve(strict=True) == parent and stat.S_ISDIR(ps.st_mode) and ps.st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 @contextmanager
 def locked(paths, create=False):
     with ExitStack() as stack:
         for path in paths:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_CREAT if create else 0), 0o600)
+            allow_create = create or _allow_tmpfs_lock_create(path)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_CREAT if allow_create else 0), 0o600)
             stack.callback(os.close, fd)
             s = os.fstat(fd)
             require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and
-                    identity(path) == [s.st_dev, s.st_ino], '锁文件不安全')
+                    identity(Path(path)) == [s.st_dev, s.st_ino], '锁文件不安全')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
@@ -134,7 +243,26 @@ def disk():
     sizes = du(paths)
     for p, n in sizes.items():
         emit(path=str(p), allocatedBytes=n, retained=paths[p])
-    emit(scope='上述路径按 inode 去重，未含 Docker 层', allocatedBytes=sum(sizes.values()), freeBytes=free())
+    alert = low_space_status()
+    emit(scope='上述路径按 inode 去重，未含 Docker 层', allocatedBytes=sum(sizes.values()),
+         freeBytes=alert['freeBytes'], lowSpace=alert['lowSpace'], lowSpaceLevel=alert['level'],
+         warnThresholdBytes=alert['warnThresholdBytes'], critThresholdBytes=alert['critThresholdBytes'])
+
+
+def _path_mentioned(text_bytes, target_str):
+    pb = os.fsencode(target_str)
+    return bool(re.search(b'(?:^|[\\s"\'=:,\\x00])' + re.escape(pb) + b'(?:$|[\\s"\'=:,/\\x00])', text_bytes))
+
+
+def _lsof_mentions(lsof_bytes, target_str):
+    pb = os.fsencode(target_str)
+    for line in lsof_bytes.splitlines():
+        if not line.startswith(b'n'):
+            continue
+        name = line[1:]
+        if name == pb or name.startswith(pb + b'/'):
+            return True
+    return False
 
 
 def idle(paths):
@@ -164,13 +292,16 @@ def idle(paths):
     # Unreadable Docker overlay namespaces are outside these user paths.
     warnings = re.sub(rb"lsof: WARNING: can't stat\(\) (?:overlay file system /var/lib/docker/overlay2/[^\n]+|nsfs file system /run/docker/netns/[^\n]+)\n +Output information may be incomplete\.\n", b'', scan.stderr)
     require(not warnings, '打开文件检查不完整')
-    refs = scan.stdout + subprocess.check_output(['ps', '-eo', 'args='])
-    require(not any(os.fsencode(p) in refs for p in paths), '运行中或有打开文件')
+    ps_out = subprocess.check_output(['ps', '-eo', 'args='])
+    require(not any(_lsof_mentions(scan.stdout, p) or _path_mentioned(ps_out, p) for p in paths), '运行中或有打开文件')
     if TESTLOOP.exists():
         for d in TESTLOOP.iterdir():
-            if d.is_dir() and (d / 'receipt.json').exists():
-                raw = (d / 'receipt.json').read_text()
-                require(not any(p in raw for p in paths), 'TestLoop 回执引用')
+            if not d.is_dir() or d.is_symlink() or (d / 'retired.json').exists():
+                continue
+            for name in d.iterdir():
+                if name.is_file() and not name.is_symlink() and re.fullmatch(r'(?:receipt|(?:web|host)-retry(?:-\d+)?)\.json', name.name):
+                    raw = name.read_bytes()
+                    require(not any(_path_mentioned(raw, p) for p in paths), 'TestLoop 回执引用')
     task_refs(paths)
 
 
@@ -185,14 +316,17 @@ def task_refs(paths):
     require(r.returncode == 0, '任务或会话引用' if r.returncode == 2 else '任务引用检查不可用')
 
 
-def stamp(s):
+def stamp(s, allow_hardlinks=False):
+    if allow_hardlinks:
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns)
     return (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_ctime_ns, s.st_nlink)
 
 
-def snapshot(path, links=False):
-    """Allocated blocks, rejecting shared files, links outside, junctions and special files."""
+def snapshot(path, links=False, allow_hardlinks=False):
+    """Allocated blocks, rejecting shared files (unless allow_hardlinks for verified releases), links outside, junctions and special files."""
     dev = identity(path)[0]
     records, size = {}, 0
+    inodes = {}
     def visit(p):
         nonlocal size
         s = p.lstat()
@@ -201,20 +335,25 @@ def snapshot(path, links=False):
             for child in p.iterdir():
                 visit(child)
         else:
-            require(s.st_nlink == 1 and (stat.S_ISREG(s.st_mode) or
+            require((allow_hardlinks or s.st_nlink == 1) and (stat.S_ISREG(s.st_mode) or
                     (links and p.is_symlink() and p.resolve(strict=True).is_relative_to(path))), '共享文件或越界链接')
-        records[str(p.relative_to(path))] = stamp(s)
-        size += s.st_blocks * 512
+        records[str(p.relative_to(path))] = stamp(s, allow_hardlinks)
+        if stat.S_ISDIR(s.st_mode) or s.st_nlink == 1:
+            size += s.st_blocks * 512
+        elif allow_hardlinks:
+            key = (s.st_dev, s.st_ino)
+            prev = inodes.get(key)
+            inodes[key] = (s.st_nlink, s.st_blocks * 512, (prev[2] if prev else 0) + 1)
     visit(path)
-    return records, size
+    return records, size, inodes
 
 
-def erase(path, records):
+def erase(path, records, allow_hardlinks=False):
     """Only unlink known entries relative to pinned parent descriptors. Never follow a link."""
     def remove(fd, name, rel):
         s = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        require(stamp(s) == records[rel], '计划过时 ' + str(path))
-        n = s.st_blocks * 512
+        require(stamp(s, allow_hardlinks) == records[rel], '计划过时 ' + str(path))
+        n = s.st_blocks * 512 if (stat.S_ISDIR(s.st_mode) or s.st_nlink == 1) else 0
         if stat.S_ISDIR(s.st_mode):
             child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try:
@@ -240,32 +379,132 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def collect(plan, approval=None, automatic=False):
-    """plan returns a map of absolute paths to (proof, allow internal links). Caller holds locks."""
+def _job_flags(spec):
+    if len(spec) == 3:
+        return spec
+    return spec[0], spec[1], False
+
+
+def _shared_reclaimable(snapshots):
+    totals = {}
+    for _, _, inodes in snapshots.values():
+        for key, (nlink, blks, cnt) in inodes.items():
+            prev = totals.get(key)
+            totals[key] = (nlink, blks, (prev[2] if prev else 0) + cnt)
+    return sum(blks for nlink, blks, cnt in totals.values() if cnt >= nlink)
+
+
+def collect(plan, approval=None, automatic=False, return_details=False):
+    """plan returns a map of absolute paths to (proof, allow internal links[, allow hardlinks]). Caller holds locks."""
     jobs = plan()
     if not jobs:
         emit(estimatedBytes=0, retained='没有通过全部检查的候选')
-        return 0
+        return {'removedBytes': 0, 'estimatedBytes': 0, 'paths': [], 'plan': None} if return_details else 0
     idle(jobs)
-    snapshots = {p: snapshot(p, links) for p, (_, links) in jobs.items()}
-    token = fingerprint([(str(p), jobs[p], snapshots[p]) for p in sorted(jobs)])
-    for p, (_, size) in snapshots.items():
+    snapshots = {}
+    for p, spec in jobs.items():
+        _, links, hardlinks = _job_flags(spec)
+        snapshots[p] = snapshot(p, links, hardlinks)
+    token = fingerprint([(str(p), jobs[p], snapshots[p][0], snapshots[p][1]) for p in sorted(jobs)])
+    estimated = sum(size for _, size, _ in snapshots.values()) + _shared_reclaimable(snapshots)
+    for p, (_, size, _) in snapshots.items():
         emit(path=str(p), estimatedBytes=size, reason='已核验可回收')
-    emit(plan=token, estimatedTotalBytes=sum(n for _, n in snapshots.values()))
+    emit(plan=token, estimatedTotalBytes=estimated)
     if not automatic and not approval:
-        return 0
+        return {'removedBytes': 0, 'estimatedBytes': estimated, 'paths': [str(p) for p in sorted(snapshots)], 'plan': token} if return_details else 0
     require(automatic or approval == token, '计划过时')
     require(plan() == jobs, '回执、版本或引用变化')
-    for p, (_, links) in jobs.items():
-        require(snapshot(p, links) == snapshots[p], '路径身份或内容变化')
+    for p, spec in jobs.items():
+        _, links, hardlinks = _job_flags(spec)
+        require(snapshot(p, links, hardlinks)[:2] == snapshots[p][:2], '路径身份或内容变化')
     idle(jobs)
     start, removed = free(), 0
+    removed_paths = []
     try:
-        for p, (records, _) in snapshots.items():
-            removed += erase(p, records)
+        for p, (records, _, _) in snapshots.items():
+            _, _, hardlinks = _job_flags(jobs[p])
+            removed += erase(p, records, hardlinks)
+            removed_paths.append(str(p))
     finally:
         emit(removedAllocatedBytes=removed, freeDeltaBytes=free()-start, freeBytes=free())
+    if return_details:
+        return {'removedBytes': removed, 'estimatedBytes': estimated, 'paths': removed_paths, 'plan': token}
     return removed
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def failed_builds(targets, now=None, record_interrupted=False):
+    """Select artifact/ trees from failed or interrupted unpublished builds after >=24h."""
+    now = time.time() if now is None else now
+    retention = failed_retention_seconds()
+    jobs = {}
+    skipped = []
+    for target in targets:
+        builds = STATE / target / 'builds'
+        if not builds.exists() or builds.is_symlink() or not builds.is_dir():
+            continue
+        identity(builds)
+        for d in sorted(builds.iterdir()):
+            if d.is_symlink() or not d.is_dir():
+                continue
+            if d.name.startswith('happy-build-'):
+                skipped.append({'target': target, 'path': str(d), 'reason': '中断临时构建目录需单独核对源码后清理'})
+                continue
+            if os.path.lexists(d / '.keep'):
+                skipped.append({'target': target, 'path': str(d), 'reason': '已标记 .keep 保留'})
+                continue
+            if (d / 'published.json').exists() or (d / 'accepted.json').exists():
+                continue
+            artifact = d / 'artifact'
+            if not os.path.lexists(artifact):
+                continue
+            status_file = d / 'build-status.json'
+            if not status_file.is_file() or status_file.is_symlink():
+                skipped.append({'target': target, 'path': str(d), 'reason': '未发布且缺少 build-status.json，保留待核对'})
+                continue
+            try:
+                private(d)
+                identity(status_file)
+                rec = read(status_file)
+            except Exception as exc:
+                skipped.append({'target': target, 'path': str(d), 'reason': str(exc)})
+                continue
+            state = rec.get('state')
+            if state == 'building':
+                if _pid_alive(rec.get('pid')):
+                    skipped.append({'target': target, 'path': str(d), 'reason': '构建进程运行中'})
+                    continue
+                failed_at = rec.get('failedAt')
+                if not isinstance(failed_at, (int, float)):
+                    if record_interrupted:
+                        record_build_status(d, state='failed', failedAt=now, error='interrupted_process_exited')
+                    skipped.append({'target': target, 'path': str(d), 'reason': '中断构建首次发现，开始 24 小时保留期'})
+                    continue
+                state = 'failed'
+            if state != 'failed':
+                skipped.append({'target': target, 'path': str(d), 'reason': '已构建待发布或待验收，保留候选'})
+                continue
+            failed_at = rec.get('failedAt')
+            if not isinstance(failed_at, (int, float)):
+                skipped.append({'target': target, 'path': str(d), 'reason': '失败记录缺少 failedAt 时间戳'})
+                continue
+            if now - failed_at < retention:
+                remain_h = round((retention - (now - failed_at)) / 3600.0, 2)
+                skipped.append({'target': target, 'path': str(d), 'reason': f'失败构建保留未满 24 小时（剩余约 {remain_h}h）'})
+                continue
+            jobs[artifact] = (sha(status_file), target == '8989')
+    return jobs, skipped
 
 
 def finish(path):

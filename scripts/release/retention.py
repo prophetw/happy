@@ -151,8 +151,14 @@ def point(target, rid):
 def generated_only(root):
     # These transient outputs are intentionally excluded from the sealed Metro tree.
     for part, pattern in [
-        ('metro-8989', r'node-compile-cache/[\w.-]+/[0-9a-f]+'),
-        ('packages/happy-app/.expo', r'README.md|types/router.d.ts|web/cache/production/images/favicon/[\w.-]+/favicon-\d+.png')
+        ('metro-8989',
+         r'(?:node-compile-cache/[\w.-]+/[0-9a-f]+'
+         r'|metro-cache/[0-9a-f]{2}/[0-9a-f]+'
+         r'|metro-file-map-[0-9a-f]+-[0-9a-f]+'
+         r'|v8-compile-cache-\d+/[\w.-]+/[\w.@-]+\.(?:BLOB|MAP))'),
+        ('packages/happy-app/.expo',
+         r'(?:README\.md|devices\.json|types/router\.d\.ts'
+         r'|web/cache/production/images/favicon/[\w.-]+/favicon-\d+\.png)')
     ]:
         cache = root / part
         if cache.exists():
@@ -161,26 +167,81 @@ def generated_only(root):
                         '未知运行材料 ' + str(f))
 
 
+def keep_versions(target):
+    """8989 keeps current + 1 valid previous (2); official components keep current + 2 (3)."""
+    if target == '8989':
+        raw = os.environ.get('HAPPY_8989_KEEP', '2')
+        require(re.fullmatch(r'[2-9]|[1-9]\d', raw), 'Invalid HAPPY_8989_KEEP')
+        return int(raw)
+    raw = os.environ.get('DOT_RECOVERY_KEEP', '2')
+    require(re.fullmatch(r'[2-9]|[1-9]\d', raw), 'Invalid DOT_RECOVERY_KEEP')
+    return int(raw) + 1
+
+
+def _verify_8989_live(dest, r, state):
+    require(state['ActiveState'] == 'active'
+            and state['WorkingDirectory'] == str(dest / 'packages/happy-app')
+            and state['DropInPaths'].split()[-1] == r['drop']
+            and str(dest / 'launch-8989.py') in state['ExecStart'], '8989 版本变化')
+    pid = state.get('MainPID', '')
+    if pid.isdigit() and int(pid) > 0:
+        proc_dir = Path('/proc', pid)
+        try:
+            if proc_dir.is_dir() and proc_dir.stat().st_uid == os.getuid():
+                proc_cwd = proc_dir / 'cwd'
+                if proc_cwd.exists():
+                    resolved = proc_cwd.resolve()
+                    require(resolved == dest / 'packages/happy-app', '8989 活进程工作目录变化')
+        except (PermissionError, FileNotFoundError):
+            pass
+
+
+def _verify_8989_fixed_dir(dest, expected_sha=None):
+    require(re.fullmatch(r'[a-f0-9]{40}', dest.name) and not dest.is_symlink() and dest.is_dir(), '无效 8989 目录')
+    require(not os.path.lexists(dest / '.keep'), '发布被标记保留 ' + str(dest))
+    s.identity(dest)
+    source_file = dest / 'source-sha'
+    fixed_entry = dest / 'fixed-entry.sha256'
+    require(source_file.is_file() and not source_file.is_symlink()
+            and fixed_entry.is_file() and not fixed_entry.is_symlink(), '缺少 8989 清单')
+    commit = source_file.read_text().strip()
+    require(commit == dest.name and (expected_sha is None or commit == expected_sha), '8989 提交不匹配')
+    subprocess.run(['sha256sum', '--quiet', '-c', 'fixed-entry.sha256'], cwd=dest, check=True)
+    git('merge-base', '--is-ancestor', commit, 'main')
+    return commit
+
+
+def _receipt_hash_matches(directory, expected):
+    for f in directory.iterdir():
+        if f.is_file() and not f.is_symlink() and re.fullmatch(r'(?:receipt|web-retry(?:-\d+)?)\.json', f.name):
+            if sha(f) == expected:
+                return True
+    return False
+
+
 def versions(target, current, remote=None):
     """Only walk back along verified handoffs. Missing proof is a boundary."""
     jobs = {}
+    keep = keep_versions(target)
     root = directory(target, current).parent
     accepted = {}
-    for d in root.iterdir():
-        if d.is_symlink() or not d.is_dir() or not (d / 'accepted.json').is_file():
+    for d in sorted(root.iterdir()):
+        if not d.is_dir():
+            continue
+        if d.is_symlink() or not (d / 'accepted.json').is_file():
             s.emit(path=str(d), retained='未验收、失败或未知目录')
             continue
         rec = read(d / 'published.json')
         accepted[d.name] = rec['sourceSHA']
     head = point(target, current)
     out, dest, commit, r, proof = head
+    head_r, head_proof = r, proof
+    state = None
     if target == '8989':
         for pending in (s.STATE / target).glob('*.pending'):
             require(pending.with_suffix('.json').is_file(), '未完成的 8989 切换 ' + str(pending))
         state = preview.state()
-        require(state['ActiveState'] == 'active' and state['WorkingDirectory'] == str(dest / 'packages/happy-app')
-                and state['InvocationID'] == r['after'] and state['DropInPaths'].split()[-1] == r['drop']
-                and str(dest / 'launch-8989.py') in state['ExecStart'], '8989 版本变化')
+        _verify_8989_live(dest, r, state)
     elif target.endswith('-ota'):
         for pending in (s.STATE / target).glob('*.pending'):
             done = pending.name.removesuffix('.pending').removesuffix('.publish') + '.json'
@@ -194,30 +255,34 @@ def versions(target, current, remote=None):
             generated_only(candidate)
         require(s.identity(candidate) == read(out / 'release.json')['artifactIdentity'] and
                 inventory(candidate, target == '8989') == read(out / 'manifest.json'), '原构建副本变化')
-        jobs[candidate] = (proof, target == '8989')
+        jobs[candidate] = (proof, target == '8989', target == '8989')
     if target == 'web':
-        return jobs
+        return {p: (s.fingerprint([[proof], proof]), links, hardlinks) for p, (proof, links, hardlinks) in jobs.items()}
     seen, chain, pins = set(), set(), []
+    kept_drops = set()
+    kept_label = '当前及上一个有效版本' if target == '8989' and keep == 2 else f'当前及最近 {keep - 1} 个恢复点'
     while True:
         require(commit not in seen, '恢复链重复版本')
         seen.add(commit)
         pins.append(proof)
-        if len(seen) <= 3:
-            s.emit(path=str(dest), retained='当前及两个恢复点', sourceSHA=commit)
+        if len(seen) <= keep:
+            s.emit(path=str(dest), retained=kept_label, sourceSHA=commit)
+            if target == '8989':
+                kept_drops.add(r['drop'])
         else:
             if target == '8989':
                 # Only retire a fully shadowed, owned overlay together with its own tree.
                 drop = Path(r['drop'])
                 require(state['DropInPaths'].split().count(str(drop)) == 1 and
                         all(str(dest) not in Path(p).read_text() for p in state['DropInPaths'].split()
-                            if p != str(drop)), '其它覆盖仍引用')
+                            if p != str(drop) and Path(p).is_file()), '其它覆盖仍引用')
                 require(not any(p.name != out.name+'.json' and read(p).get('old') == commit and
                                 p.stem not in chain for p in (s.STATE / target).glob('*.json')), '额外回退引用')
                 generated_only(dest)
-                jobs[drop] = (proof, False)
-                jobs[dest] = (proof, True)
+                jobs[drop] = (proof, False, False)
+                jobs[dest] = (proof, True, True)
             elif target.endswith('-ota'):
-                jobs[dest] = (proof, False)
+                jobs[dest] = (proof, False, False)
             else:
                 require({p.name for p in dest.parent.iterdir()} ==
                         {'source-sha','release.json','manifest.json','artifact','handoff.json'}, '交付包含额外文件')
@@ -227,7 +292,7 @@ def versions(target, current, remote=None):
                     require(not p.is_symlink() and (read(p / 'handoff.json')['previous'] or {}).get('name') != out.name,
                             '额外交付引用')
                 # Keep the handoff receipt and all sealed metadata as delivery evidence.
-                jobs[dest] = (proof, False)
+                jobs[dest] = (proof, False, False)
         chain.add(out.name)
         if target == '8989' or target.endswith('-ota'):
             prior = r['old'] if target == '8989' else r['before']['gitCommitHash']
@@ -240,7 +305,7 @@ def versions(target, current, remote=None):
                 break
             name = r['previous']['name']
         parent = deployed(target, name, accepted[name])
-        if not parent.exists() and len(seen) >= 3:
+        if not parent.exists() and len(seen) >= keep:
             break
         prev = point(target, name)
         if target == '8989':
@@ -248,12 +313,63 @@ def versions(target, current, remote=None):
             require(drops.index(prev[3]['drop']) + 1 == drops.index(r['drop']) and
                     sha(prev[1] / 'fixed-entry.sha256') == r['rollback'], '8989 回退链不连续')
         elif target.endswith('-ota'):
-            require(r['before'] == prev[3]['after'] and (len(seen) > 2 or r['before'] in remote),
+            require(r['before'] == prev[3]['after'] and (len(seen) > keep - 1 or r['before'] in remote),
                     'OTA 回退组未核实')
         else:
             require(r['previous']['files'] == inventory(prev[1].parent), '交接冷备变化')
         out, dest, commit, r, proof = prev
-    return {p: (s.fingerprint([pins, proof]), links) for p, (proof, links) in jobs.items()}
+
+    # For 8989: if the immediately previous rollback version is an existing fixed release
+    # (e.g. published prior to managed builds/ tracking), verify its integrity and drop-in
+    # adjacency to establish the required kept pair (current + previous 1), then retire
+    # strictly older shadowed fixed releases under FIXED and OVERLAYS.
+    if target == '8989' and state:
+        drops = state['DropInPaths'].split()
+        if len(seen) < keep:
+            prior_commit = r['old']
+            prior_dest = s.FIXED / prior_commit
+            idx = drops.index(r['drop'])
+            if idx > 0 and prior_dest.exists() and prior_commit not in seen:
+                prior_drop = Path(drops[idx - 1])
+                try:
+                    _verify_8989_fixed_dir(prior_dest, prior_commit)
+                    require(sha(prior_dest / 'fixed-entry.sha256') == r['rollback']
+                            and prior_drop.parent == preview.OVERLAYS
+                            and not prior_drop.is_symlink()
+                            and prior_drop.read_text() == preview.overlay(prior_dest), '8989 上一版本回退凭据不符')
+                    seen.add(prior_commit)
+                    kept_drops.add(str(prior_drop))
+                    pins.append(sha(prior_dest / 'fixed-entry.sha256'))
+                    s.emit(path=str(prior_dest), retained=kept_label, sourceSHA=prior_commit)
+                except Exception as exc:
+                    s.emit(path=str(prior_dest), retained='8989 上一版本未通过核验，停止旧版轮换', reason=str(exc))
+        if len(seen) >= keep and kept_drops:
+            oldest_kept_idx = min(drops.index(d) for d in kept_drops)
+            kept_drop_texts = [Path(p).read_text() for p in kept_drops]
+            for old_dest in sorted(s.FIXED.iterdir()):
+                if old_dest.name in seen or old_dest in jobs:
+                    continue
+                if old_dest.is_symlink() or not old_dest.is_dir():
+                    s.emit(path=str(old_dest), retained='非固定目录，跳过')
+                    continue
+                try:
+                    _verify_8989_fixed_dir(old_dest)
+                    require(old_dest.name != head_r['old'], '当前回退目标保留')
+                    require(all(str(old_dest) not in txt for txt in kept_drop_texts), '保留覆盖仍引用')
+                    matched_drops = [Path(p) for p in drops if Path(p).is_file() and str(old_dest) in Path(p).read_text()]
+                    require(matched_drops, '缺少对应 8989 覆盖配置，保留待核对')
+                    for md in matched_drops:
+                        require(md.parent == preview.OVERLAYS and not md.is_symlink()
+                                and drops.index(str(md)) < oldest_kept_idx
+                                and all(k not in md.read_text() for k in seen), '覆盖配置超出可轮换边界')
+                    generated_only(old_dest)
+                    for md in matched_drops:
+                        jobs[md] = (head_proof, False, False)
+                    jobs[old_dest] = (head_proof, True, True)
+                except Exception as exc:
+                    s.emit(path=str(old_dest), retained='旧 8989 未通过安全核验，跳过', reason=str(exc))
+
+    return {p: (s.fingerprint([pins, proof]), links, hardlinks) for p, (proof, links, hardlinks) in jobs.items()}
 
 
 @contextmanager
@@ -278,15 +394,23 @@ def collect(args, automatic=False):
         s.emit(path=str(root), retained='无受管候选，历史版本保留', estimatedBytes=0)
         return 0
     with locks(target):
-        return s.collect(lambda: versions(target, args.request, getattr(args, 'remote', None)),
-                         args.apply, automatic)
+        detail = s.collect(lambda: versions(target, args.request, getattr(args, 'remote', None)),
+                           args.apply, automatic, return_details=True)
+        if target == '8989' and detail['removedBytes'] > 0 and any(
+                Path(p).parent == preview.OVERLAYS for p in detail['paths']):
+            preview.ctl('daemon-reload')
+        return detail['removedBytes']
 
 
 def assets():
     """Only immutable JS from owned, retired TestLoop stages. Never touch downloads."""
     held, expired, live = set(), {}, {}
     cutoff = time.time() - 400 * s.DAY
+    if not s.TESTLOOP.exists():
+        return {}
     for d in sorted(s.TESTLOOP.iterdir()):
+        if not d.is_dir() or d.is_symlink():
+            continue
         path = d / 'receipt.json'
         if not path.exists():
             continue
@@ -294,30 +418,36 @@ def assets():
         r = read(path)
         if r['component'] != 'web':
             continue
-        require(not r.get('activeStep') and not r.get('submission') and not r.get('retryOf')
-                and r['status'] not in ('deploying', 'blocked'), '存在待处理发布')
-        stage = Path(r['artifact'])
+        # Follow latest valid web-retry receipt if present.
+        retries = sorted([f for f in d.iterdir() if f.is_file() and not f.is_symlink()
+                          and re.fullmatch(r'web-retry(?:-\d+)?\.json', f.name)],
+                         key=lambda f: int(m.group(1)) if (m := re.search(r'-(\d+)\.json$', f.name)) else 2)
+        effective_path = retries[-1] if retries else path
+        r_eff = read(effective_path)
+        require(not r_eff.get('activeStep') and not r_eff.get('submission')
+                and r_eff['status'] not in ('deploying', 'blocked'), '存在待处理发布')
+        stage = Path(r_eff['artifact'])
         retired = d / 'retired.json'
         old = False
         if retired.exists():
             pin = read(retired)
-            if pin['state'] != 'retired' or pin['hash'] != sha(path):
+            if pin['state'] != 'retired' or not _receipt_hash_matches(d, pin['hash']):
                 s.emit(path=str(path), retained='退役记录与回执不一致，跳过 Web 资源回收')
                 return {}
             old = (pin.get('scope') == 'web' and pin['at']/1000 < cutoff and
                    stage == d / 'web-artifact' and retired.stat().st_mtime < cutoff)
         else:
             for k in ('target', 'rollbackTarget'):
-                held.update(f['path'] for f in (r.get(k) or {}).get('assets', []))
-            if (d / 'web-stage-result.json').exists() and r['direction'] == 'forward':
+                held.update(f['path'] for f in (r_eff.get(k) or {}).get('assets', []))
+            if (d / 'web-stage-result.json').exists() and r_eff['direction'] == 'forward':
                 accepted = read(d / 'web-stage-result.json')
-                if accepted['state'] == 'released' and accepted['receiptSHA256'] == sha(path):
-                    live.setdefault(r['target']['indexSHA256'], []).append(r)
+                if accepted['state'] == 'released' and accepted['receiptSHA256'] == sha(effective_path):
+                    live.setdefault(r_eff['target']['indexSHA256'], []).append(r_eff)
         manifest = stage / 'manifest.json'
         if not manifest.exists() and retired.exists() and not old:
             continue
         require(stage.resolve(strict=True) == stage and not manifest.is_symlink() and
-                sha(manifest) == r['pins']['manifestSHA256'], '历史清单缺失或变化 ' + str(manifest))
+                sha(manifest) == r_eff['pins']['manifestSHA256'], '历史清单缺失或变化 ' + str(manifest))
         for item in read(manifest):
             name = item['path']
             if not re.fullmatch(r'_expo/static/js/web/[\w.-]+-[0-9a-f]{32}\.js', name):
@@ -344,6 +474,183 @@ def assets():
             require(p.resolve(strict=True) == p and sha(p) == expired[name], '旧 JS 哈希变化')
             jobs[p] = (expired[name], False)
     return jobs
+
+
+def _latest_accepted_request(target):
+    builds = s.STATE / target / 'builds'
+    if not builds.exists() or builds.is_symlink() or not builds.is_dir():
+        return None
+    candidates = []
+    for d in builds.iterdir():
+        if d.is_symlink() or not d.is_dir():
+            continue
+        acc = d / 'accepted.json'
+        if not acc.is_file() or acc.is_symlink():
+            continue
+        try:
+            data = read(acc)
+            at = float(data.get('at', acc.stat().st_mtime))
+            candidates.append((at, d.name))
+        except Exception:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def maintain(apply=False, now=None):
+    """Fault-isolated cross-target maintenance sweep. Never lets one target block others."""
+    from types import SimpleNamespace
+    now = time.time() if now is None else now
+    before_free = s.free()
+    summary = {
+        'mode': 'apply' if apply else 'preview',
+        'at': now,
+        'reclaimedBytes': 0,
+        'estimatedReclaimableBytes': 0,
+        'reclaimedByCategory': {},
+        'estimatedByCategory': {},
+        'removedPaths': {},
+        'skipped': [],
+        'lowSpace': None,
+    }
+    release_targets = ('web', '8989', 'windows', 'android', 'ios', 'testflight')
+    for target in release_targets:
+        cat = 'release:' + target
+        summary['reclaimedByCategory'][cat] = 0
+        summary['estimatedByCategory'][cat] = 0
+        req = _latest_accepted_request(target)
+        if not req:
+            summary['skipped'].append({'category': cat, 'reason': '无已验收受管发布'})
+            continue
+        lock_file = s.STATE / target / 'release.lock'
+        if not lock_file.exists():
+            summary['skipped'].append({'category': cat, 'request': req, 'reason': '缺少受管发布锁'})
+            continue
+        try:
+            with s.locked([lock_file]), locks(target):
+                detail = s.collect(lambda t=target, q=req: versions(t, q, None),
+                                   automatic=apply, return_details=True)
+                summary['reclaimedByCategory'][cat] = detail['removedBytes']
+                summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+                summary['reclaimedBytes'] += detail['removedBytes']
+                summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                if detail['paths']:
+                    summary['removedPaths'][cat] = detail['paths']
+                    if target == '8989' and apply and detail['removedBytes'] > 0 and any(
+                            Path(p).parent == preview.OVERLAYS for p in detail['paths']):
+                        preview.ctl('daemon-reload')
+                if detail['estimatedBytes'] == 0:
+                    summary['skipped'].append({'category': cat, 'request': req, 'reason': '零可回收候选'})
+        except BlockingIOError:
+            summary['skipped'].append({'category': cat, 'request': req, 'reason': '发布锁被占用'})
+        except Exception as exc:
+            summary['skipped'].append({'category': cat, 'request': req, 'reason': str(exc)})
+
+    for ota_target in ('android-ota', 'ios-ota'):
+        summary['skipped'].append({'category': 'release:' + ota_target, 'reason': 'OTA 需在 accept 在线核验远端组后轮换'})
+
+    # Failed / abandoned unpublished builds (>=24h retention)
+    cat = 'failed-builds'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    all_targets = release_targets + ('android-ota', 'ios-ota')
+    try:
+        lock_paths = [s.STATE / t / 'release.lock' for t in all_targets if (s.STATE / t / 'release.lock').exists()]
+        with s.locked(lock_paths):
+            jobs, skipped_builds = s.failed_builds(all_targets, now=now, record_interrupted=apply)
+            for item in skipped_builds:
+                summary['skipped'].append({'category': cat, **item})
+            if jobs:
+                detail = s.collect(lambda: s.failed_builds(all_targets, now=now, record_interrupted=False)[0],
+                                   automatic=apply, return_details=True)
+                summary['reclaimedByCategory'][cat] = detail['removedBytes']
+                summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+                summary['reclaimedBytes'] += detail['removedBytes']
+                summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                if detail['paths']:
+                    summary['removedPaths'][cat] = detail['paths']
+                    if target == '8989' and apply and detail['removedBytes'] > 0 and any(
+                            Path(p).parent == preview.OVERLAYS for p in detail['paths']):
+                        preview.ctl('daemon-reload')
+                    if apply:
+                        for p in detail['paths']:
+                            s.record_build_status(Path(p).parent, artifactCleanedAt=now)
+    except BlockingIOError:
+        summary['skipped'].append({'category': cat, 'reason': '发布锁被占用'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # E2E disposable outputs
+    cat = 'e2e'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        detail = s.collect(s.tests, automatic=apply, return_details=True)
+        summary['reclaimedByCategory'][cat] = detail['removedBytes']
+        summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+        summary['reclaimedBytes'] += detail['removedBytes']
+        summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+        if detail['paths']:
+            summary['removedPaths'][cat] = detail['paths']
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # Web immutable JS assets (>400d retired)
+    cat = 'web-assets'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        with locks('web'):
+            detail = s.collect(assets, automatic=apply, return_details=True)
+            summary['reclaimedByCategory'][cat] = detail['removedBytes']
+            summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+            summary['reclaimedBytes'] += detail['removedBytes']
+            summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+            if detail['paths']:
+                summary['removedPaths'][cat] = detail['paths']
+    except BlockingIOError:
+        summary['skipped'].append({'category': cat, 'reason': 'Web 发布锁被占用'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # Disposable test containers (>7d exited code 0)
+    cat = 'containers'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        # Capture container selection safely without altering existing containers() contract
+        label = 'com.prophetw.happy.disposable'
+        ids = s.output('docker', 'ps', '-aq', '--no-trunc', '--filter', 'label=' + label + '=e2e-v1').split()
+        if not ids:
+            summary['skipped'].append({'category': cat, 'reason': '无一次性测试容器'})
+        else:
+            from io import StringIO
+            from contextlib import redirect_stdout
+            buf = StringIO()
+            with redirect_stdout(buf):
+                s.containers(None)
+            lines = [json.loads(l) for l in buf.getvalue().splitlines() if l.strip()]
+            plan_row = next((x for x in reversed(lines) if 'plan' in x), {})
+            chosen = plan_row.get('containers') or {}
+            est = int(plan_row.get('estimatedWritableBytes') or 0)
+            summary['estimatedByCategory'][cat] = est
+            summary['estimatedReclaimableBytes'] += est
+            if chosen and apply:
+                s.containers(plan_row['plan'])
+                summary['removedPaths'][cat] = list(chosen.keys())
+            elif not chosen:
+                summary['skipped'].append({'category': cat, 'reason': '无满 7 天且正常退出的测试容器'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    after_free = s.free()
+    summary['freeBeforeBytes'] = before_free
+    summary['freeAfterBytes'] = after_free
+    summary['freeDeltaBytes'] = after_free - before_free
+    summary['lowSpace'] = s.low_space_status(after_free)
+    return summary
 
 
 def matches(path, record, current, commit=None):

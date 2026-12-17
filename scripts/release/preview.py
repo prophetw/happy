@@ -115,6 +115,16 @@ def overlay(dest):
                     f'ExecStart=/usr/bin/python3 -I {dest}/launch-8989.py\nStandardOutput=journal\nStandardError=inherit\n')
 
 
+def open_lock(path):
+    allow_create = (path == RUN / 'testloop-release-switch.lock'
+                    and RUN.resolve(strict=True) == RUN and RUN.lstat().st_uid == os.getuid())
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_CREAT if allow_create else 0), 0o600)
+    f = os.fdopen(fd, 'rb')
+    info = os.fstat(fd)
+    require(os.path.realpath(path) == str(path) and info.st_uid == os.getuid() and info.st_nlink == 1, 'Unsafe lock: ' + str(path))
+    return f
+
+
 def switch(args, meta, receipt, write, inventory):
     commit = meta['sourceSHA']
     undo = args.action == 'rollback'
@@ -128,11 +138,14 @@ def switch(args, meta, receipt, write, inventory):
     require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
     with ExitStack() as stack:
         for path in locks():
-            fcntl.flock(stack.enter_context(path.open('r+')), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stack.enter_context(open_lock(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)
         if undo:
             r = read(receipt)
             import retention
-            require(r['seal'] == args.seal and retention.matches(receipt, r, state()['InvocationID'], commit),
+            cur = state()
+            same_release = (cur['DropInPaths'].split()[-1] == r['drop']
+                            and cur['WorkingDirectory'] == str(dest / 'packages/happy-app'))
+            require(r['seal'] == args.seal and (retention.matches(receipt, r, cur['InvocationID'], commit) or same_release),
                     'Later 8989 release')
             old, drop = r['old'], Path(r['drop'])
         else:

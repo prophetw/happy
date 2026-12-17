@@ -51,6 +51,7 @@ class Rotation(unittest.TestCase):
         out.chmod(0o700)
         (tree / 'file').write_text(self.rev)
         if target == '8989':
+            (tree/'source-sha').write_text(self.rev + '\n')
             (tree/'fixed-entry.sha256').write_text(m.sha(tree/'file')+'  file\n')
         (out / 'source-sha').write_text(self.rev)
         m.write(out / 'manifest.json', m.inventory(tree))
@@ -137,13 +138,20 @@ class Rotation(unittest.TestCase):
         baseline = s.FIXED/self.rev
         baseline.mkdir()
         (baseline/'file').write_text('old')
+        (baseline/'source-sha').write_text(self.rev + '\n')
         (baseline/'fixed-entry.sha256').write_text(m.sha(baseline/'file')+'  file\n')
         (p.OVERLAYS/'~000000-base.conf').write_text(p.overlay(baseline))
+        # Unverified extra dir must be safely retained without blocking valid 8989 rotation.
+        unverified = s.FIXED/('f'*40)
+        unverified.mkdir()
+        (unverified/'notes.txt').write_text('keep')
         self.pid = 0
+        self.inv_suffix = ''
         def state():
             drops = sorted(p.OVERLAYS.glob('*.conf'))
             config = dict(line.split('=',1) for line in drops[-1].read_text().splitlines() if '=' in line)
-            return dict(config, ActiveState='active', MainPID=str(self.pid), InvocationID='id'+str(self.pid),
+            return dict(config, ActiveState='active', MainPID=str(self.pid),
+                        InvocationID='id'+str(self.pid)+self.inv_suffix,
                         DropInPaths=' '.join(map(str,drops)))
         def ctl(action, *args):
             if action == 'restart':
@@ -161,13 +169,216 @@ class Rotation(unittest.TestCase):
                     return real(cmd, **kw)
             with patch.object(p.subprocess, 'run', side_effect=run):
                 versions = [self.release(i,'8989') for i in range(1,6)]
-                self.assertFalse((s.FIXED/('2'*40)).exists())
-                for i in (5,4):
-                    a = versions[i-1]
-                    self.rev = str(i)*40
-                    a.action='rollback'
-                    m.run(a)
-                    live(str(i-1)*40)
+                # 8989 retains current (5) + 1 valid previous (4), retiring 3, 2, 1, and baseline.
+                self.assertTrue((s.FIXED/('5'*40)).exists())
+                self.assertTrue((s.FIXED/('4'*40)).exists())
+                for retired_rev in ('3'*40, '2'*40, '1'*40, '0'*40):
+                    self.assertFalse((s.FIXED/retired_rev).exists(), retired_rev)
+                self.assertTrue(unverified.exists())
+                # Post-reboot InvocationID change must NOT break maintenance or rollback.
+                self.inv_suffix = '-post-reboot'
+                self.assertEqual(r.collect(versions[4], True), 0)
+                a = versions[4]
+                self.rev = '5'*40
+                a.action = 'rollback'
+                m.run(a)
+                live('4'*40)
+
+    def test_8989_shadowed_legacy_rotation(self):
+        s.FIXED.mkdir()
+        p.OVERLAYS.mkdir()
+        for lock in [self.root/'workspace-gray-x/happy-workspace-owner-8989-release.lock',
+                     self.root/'happy-web-static-publish.lock', self.root/'testloop-release-switch.lock']:
+            lock.parent.mkdir(exist_ok=True)
+            lock.touch()
+        pnpm_store = self.root / 'pnpm-store-file'
+        pnpm_store.write_bytes(b's' * 8192)
+        legacy = ['a'*40, 'b'*40, 'c'*40, 'd'*40]
+        for idx, rev in enumerate(legacy, 1):
+            d = s.FIXED / rev
+            d.mkdir(mode=0o700)
+            (d / 'file').write_text(rev)
+            (d / 'source-sha').write_text(rev + '\n')
+            if idx == 1:
+                (d / 'shared-old.js').write_bytes(b'z' * 8192)
+            elif idx == 2:
+                os.link(s.FIXED / legacy[0] / 'shared-old.js', d / 'shared-old.js')
+            elif idx == 3:
+                (d / 'node_modules').mkdir()
+                os.link(pnpm_store, d / 'node_modules/pkg.js')
+            (d / 'fixed-entry.sha256').write_text(m.sha(d / 'file') + '  file\n')
+            # Add realistic Metro/Expo/V8 runtime caches including @ in filename.
+            (d / 'metro-8989/metro-cache/00').mkdir(parents=True)
+            (d / 'metro-8989/metro-cache/00/abcdef01').write_text('cache')
+            (d / 'metro-8989/metro-file-map-1234abcd-5678ef01').write_text('map')
+            (d / 'metro-8989/v8-compile-cache-1000/11.3.244.8-node.29').mkdir(parents=True)
+            (d / 'metro-8989/v8-compile-cache-1000/11.3.244.8-node.29/yarn@1.22.22.MAP').write_text('v8')
+            (d / 'packages/happy-app/.expo').mkdir(parents=True)
+            (d / 'packages/happy-app/.expo/devices.json').write_text('{}')
+            (p.OVERLAYS / f'~00000{idx}-legacy.conf').write_text(p.overlay(d))
+        self.pid = 0
+        def state():
+            drops = sorted(p.OVERLAYS.glob('*.conf'))
+            config = dict(line.split('=',1) for line in drops[-1].read_text().splitlines() if '=' in line)
+            return dict(config, ActiveState='active', MainPID=str(self.pid),
+                        InvocationID='boot-' + str(self.pid),
+                        DropInPaths=' '.join(map(str,drops)))
+        def ctl(action, *args):
+            if action == 'restart':
+                self.pid += 1
+            return str(state())
+        def live(commit):
+            self.assertEqual(state()['WorkingDirectory'], str(s.FIXED/commit/'packages/happy-app'))
+            return state()
+        with patch.multiple(p, state=state, ctl=ctl, live=live, probe=lambda *a:None, idle=lambda:None,
+                            wait_port=lambda x:None), patch('time.sleep'):
+            real = p.subprocess.run
+            def run(cmd, **kw):
+                if cmd[0] != 'git':
+                    return real(cmd, **kw)
+            with patch.object(p.subprocess, 'run', side_effect=run):
+                a = self.make(5, '8989')
+                a.baseline = 'd'*40
+                m.run(a)
+                a.action = 'accept'
+                m.run(a)
+                self.assertTrue((s.FIXED/('5'*40)).exists())
+                self.assertTrue((s.FIXED/('d'*40)).exists())
+                for old_rev in ('a'*40, 'b'*40, 'c'*40):
+                    self.assertFalse((s.FIXED/old_rev).exists(), old_rev)
+                self.assertEqual(pnpm_store.read_bytes(), b's' * 8192)
+                self.assertEqual(len(list(p.OVERLAYS.glob('*.conf'))), 2)
+                # Idempotent second maintain run reclaims 0.
+                summary = r.maintain(apply=True)
+                self.assertEqual(summary['reclaimedByCategory']['release:8989'], 0)
+                # Rollback to kept previous version d*40 still works.
+                a.action = 'rollback'
+                self.rev = '5'*40
+                m.run(a)
+                live('d'*40)
+
+    def test_failed_build_24h_retention_and_inflight_protection(self):
+        now = 1_700_000_000.0
+        builds = s.STATE / 'windows/builds'
+        (s.STATE / 'windows').mkdir(parents=True)
+        (s.STATE / 'windows/release.lock').touch()
+
+        def mk(name, status_obj, age=0):
+            d = builds / name
+            art = d / 'artifact'
+            art.mkdir(parents=True, mode=0o700)
+            d.chmod(0o700)
+            (art / 'payload.bin').write_bytes(b'x' * 4096)
+            (d / 'build.log').write_text('log evidence')
+            if status_obj is not None:
+                m.write(d / 'build-status.json', status_obj)
+            if age:
+                ts = now - age
+                os.utime(art, (ts, ts))
+                os.utime(d, (ts, ts))
+            return d
+
+        recent_fail = mk('fail-recent', {'state': 'failed', 'failedAt': now - 3600})
+        old_fail = mk('fail-old', {'state': 'failed', 'failedAt': now - 90000})
+        running = mk('active-build', {'state': 'building', 'pid': os.getpid(), 'startedAt': now - 90000})
+        interrupted = mk('dead-build', {'state': 'building', 'pid': 99999999, 'startedAt': now - 90000})
+
+        with patch.object(s, 'output', return_value=''):
+            res1 = r.maintain(apply=True, now=now)
+        self.assertTrue((recent_fail / 'artifact').exists())
+        self.assertFalse((old_fail / 'artifact').exists())
+        self.assertTrue((old_fail / 'build.log').exists())
+        self.assertTrue((old_fail / 'build-status.json').exists())
+        self.assertTrue((running / 'artifact').exists())
+        # Interrupted build gets stamped failedAt on first sweep and kept for 24h.
+        self.assertTrue((interrupted / 'artifact').exists())
+        self.assertEqual(m.read(interrupted / 'build-status.json')['state'], 'failed')
+        self.assertGreater(res1['reclaimedByCategory']['failed-builds'], 0)
+
+        # After 24h+ from stamp, interrupted build artifact is reclaimed while log stays.
+        with patch.object(s, 'output', return_value=''):
+            res2 = r.maintain(apply=True, now=now + 90000)
+        self.assertFalse((interrupted / 'artifact').exists())
+        self.assertTrue((interrupted / 'build.log').exists())
+        self.assertGreater(res2['reclaimedByCategory']['failed-builds'], 0)
+
+    def test_web_assets_retry_receipt_hash(self):
+        import gzip
+        s.LIVE.mkdir()
+        hold = '_expo/static/js/web/lib-' + 'a'*32 + '.js'
+        expired = hold.replace('a'*32, 'b'*32)
+        for name in (hold, expired):
+            f = s.LIVE / name
+            f.parent.mkdir(exist_ok=True, parents=True)
+            f.write_text('hello')
+            os.utime(f, (1, 1))
+        (s.LIVE / 'index.html').write_text('3')
+        for i in range(1, 4):
+            rid = 'web-retry-case-' + str(i)
+            folder = s.TESTLOOP / rid
+            stage = folder / 'web-artifact'
+            stage.mkdir(parents=True)
+            folder.chmod(0o700)
+            old = str(i - 1).encode()
+            (folder / 'index.html').write_bytes(old)
+            (folder / 'index.html.gz').write_bytes(gzip.compress(old))
+            items = [dict(path=name, sha256=m.sha(s.LIVE / name), bytes=5)
+                     for name in ([expired, hold] if i == 1 else [hold])]
+            m.write(stage / 'manifest.json', items)
+            base_receipt = folder / 'receipt.json'
+            retry_receipt = folder / 'web-retry.json'
+            body = dict(requestId=rid, component='web', artifact=str(stage), direction='forward',
+                        status='deployed_pending_acceptance',
+                        pins=dict(manifestSHA256=m.sha(stage / 'manifest.json')),
+                        target=dict(indexSHA256=m.a.digest(str(i).encode())),
+                        rollbackTarget=dict(indexSHA256=m.a.digest(old), assets=items[-1:]))
+            m.write(base_receipt, dict(body, status='blocked' if i == 1 else body['status']))
+            if i == 1:
+                m.write(retry_receipt, body)
+                retired = folder / 'retired.json'
+                m.write(retired, dict(state='retired', hash=m.sha(retry_receipt), at=1000, scope='web'))
+                os.utime(retired, (1, 1))
+            else:
+                m.write(folder / 'web-stage-result.json', dict(state='released', receiptSHA256=m.sha(base_receipt)))
+        self.assertEqual(set(r.assets()), {s.LIVE / expired})
+
+    def test_maintain_fault_isolation_and_low_space_alert(self):
+        # Set up one locked target (windows) and one cleanable failed build (android).
+        self.release(1, 'windows')
+        (s.STATE / 'android').mkdir(parents=True)
+        (s.STATE / 'android/release.lock').touch()
+        d = s.STATE / 'android/builds/bad-1'
+        (d / 'artifact').mkdir(parents=True, mode=0o700)
+        d.chmod(0o700)
+        (d / 'artifact/a.apk').write_bytes(b'1' * 2048)
+        m.write(d / 'build-status.json', {'state': 'failed', 'failedAt': 100.0})
+
+        with patch.object(s, 'output', return_value=''), \
+             patch.dict(os.environ, {'DOT_LOW_SPACE_WARN_GIB': '200', 'DOT_LOW_SPACE_CRIT_GIB': '100'}), \
+             patch.object(s, 'free', return_value=80 * 1024**3), \
+             s.locked([s.DOWNLOADS / 'windows/.lock']):
+            res = r.maintain(apply=True, now=200_000.0)
+        self.assertTrue(any(x['category'] == 'release:windows' and '锁' in x['reason'] for x in res['skipped']))
+        self.assertFalse((d / 'artifact').exists())
+        self.assertGreater(res['reclaimedByCategory']['failed-builds'], 0)
+        self.assertEqual(res['lowSpace']['level'], 'critical')
+        self.assertTrue(res['lowSpace']['lowSpace'])
+
+    def test_tmpfs_switch_lock_creation(self):
+        run_dir = self.root / 'run-user'
+        run_dir.mkdir(mode=0o700)
+        lock_path = run_dir / 'testloop-release-switch.lock'
+        with patch.object(s, 'TMPFS_SWITCH_LOCK', lock_path):
+            with s.locked([lock_path]):
+                self.assertTrue(lock_path.is_file() and not lock_path.is_symlink())
+            lock_path.unlink()
+            # Symlink at lock path must be rejected.
+            target = self.root / 'victim'
+            target.write_text('x')
+            lock_path.symlink_to(target)
+            with self.assertRaises((OSError, ValueError)):
+                with s.locked([lock_path]):
+                    pass
 
     def test_expiry_and_stale_plan(self):
         parent = s.E2E[0]

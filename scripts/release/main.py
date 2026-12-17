@@ -132,66 +132,78 @@ def inspect(target, root, meta):
 
 
 def build(args, commit):
+    import storage as st
     target, out = args.target, args.out
     out.mkdir(mode=0o700)
+    st.record_build_status(out, target=target, request=args.request, sourceSHA=commit,
+                           state='building', pid=os.getpid(), startedAt=st.time.time())
     root = out / 'artifact'
     env = environment(target, commit)
     meta = dict(target=target, sourceSHA=commit, lock=sha(ROOT / 'pnpm-lock.yaml'), node='22.22.0', pnpm='10.11.0')
-    with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
-        src = Path(tmp) / 'src'
-        subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
-        app = src / 'packages/happy-app'
-        require(git('rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
-        def run(*cmd, cwd=src):
-            subprocess.run(cmd, cwd=cwd, env=env, check=True)
-        run('bash', 'scripts/release/prepare.sh', target)
-        require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Preparation changed checkout')
-        if target == '8989':
-            import preview
-            preview.prepare(src, root, commit, env)
-        elif target == 'windows':
-            meta['testloop'] = git('rev-parse', 'HEAD', cwd=PEER)
-            env['TESTLOOP_ROOT'] = str(PEER)
-            run('bash', 'deploy/win-client-worker/build-win-package.sh', '--output-dir', root)
-        elif target == 'web':
-            run('pnpm', 'exec', 'expo', 'export', '--platform', 'web', '--max-workers', '4', '--output-dir', root, cwd=app)
-            html = (root / 'index.html').read_bytes()
-            require(html.count(b'<head>') == 1 and b'window.__HAPPY_CONFIG__' not in html, 'Web head')
-            config = json.dumps(dict(serverUrl=RELAY), separators=(',', ':')).encode()
-            html = html.replace(b'<head>', b'<head><script>window.__HAPPY_CONFIG__=' + config + b';</script>')
-            (root / 'index.html').write_bytes(html)
-            (root / 'index.html.gz').write_bytes(gzip.compress(html, mtime=0))
-            file = root / a.apk_link()['url'].split('/happy/')[1]
-            file.parent.mkdir(exist_ok=True)
-            shutil.copyfile(args.apk, file)
-            if args.windows:
-                directory = root / 'assets/windows'
-                directory.mkdir()
-                for name in a.windows_downloads():
-                    shutil.copyfile(args.windows / name, directory / name)
-        else:
-            platform = 'android' if target.startswith('android') else 'ios'
-            c = json.loads(output('pnpm', 'exec', 'expo', 'config', '--json', cwd=app, env=env))
-            a.config(c, platform, commit)
-            if target == 'android':
-                meta['code'] = args.code
-                env.update(HAPPY_ANDROID_OUTPUT_DIR=str(root), EXPO_ANDROID_VERSION_CODE=str(args.code))
-                run('bash', 'packages/happy-app/scripts/build-android-internal.sh')
-            elif target.endswith('-ota'):
-                run('pnpm', 'exec', 'expo', 'export', '--platform', platform, '--max-workers', '4', '--output-dir', root, cwd=app)
+    try:
+        with TemporaryDirectory(prefix='happy-build-', dir=out.parent) as tmp:
+            src = Path(tmp) / 'src'
+            subprocess.run(['git', 'clone', '--quiet', '--single-branch', '--no-hardlinks', '-b', 'main', ROOT, src], check=True)
+            app = src / 'packages/happy-app'
+            require(git('rev-parse', 'HEAD', cwd=src) == commit, 'Source changed')
+            def run(*cmd, cwd=src):
+                subprocess.run(cmd, cwd=cwd, env=env, check=True)
+            run('bash', 'scripts/release/prepare.sh', target)
+            require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Preparation changed checkout')
+            if target == '8989':
+                import preview
+                preview.prepare(src, root, commit, env)
+            elif target == 'windows':
+                meta['testloop'] = git('rev-parse', 'HEAD', cwd=PEER)
+                env['TESTLOOP_ROOT'] = str(PEER)
+                run('bash', 'deploy/win-client-worker/build-win-package.sh', '--output-dir', root)
+            elif target == 'web':
+                run('pnpm', 'exec', 'expo', 'export', '--platform', 'web', '--max-workers', '4', '--output-dir', root, cwd=app)
+                html = (root / 'index.html').read_bytes()
+                require(html.count(b'<head>') == 1 and b'window.__HAPPY_CONFIG__' not in html, 'Web head')
+                config = json.dumps(dict(serverUrl=RELAY), separators=(',', ':')).encode()
+                html = html.replace(b'<head>', b'<head><script>window.__HAPPY_CONFIG__=' + config + b';</script>')
+                (root / 'index.html').write_bytes(html)
+                (root / 'index.html.gz').write_bytes(gzip.compress(html, mtime=0))
+                file = root / a.apk_link()['url'].split('/happy/')[1]
+                file.parent.mkdir(exist_ok=True)
+                shutil.copyfile(args.apk, file)
+                if args.windows:
+                    directory = root / 'assets/windows'
+                    directory.mkdir()
+                    for name in a.windows_downloads():
+                        shutil.copyfile(args.windows / name, directory / name)
             else:
-                import mobile
-                mobile.native(app, target, env, root, commit)
-        if target != '8989':
-            run('node', 'patches/verify.cjs', 'all')
-            require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Build changed source')
-    inspect(target, root, meta)
-    meta['artifactIdentity'] = [root.stat().st_dev, root.stat().st_ino]
-    write(out / 'manifest.json', inventory(root, target == '8989'))
-    (out / 'source-sha').write_text(commit + '\n')
-    meta['manifestSHA256'] = sha(out / 'manifest.json')
-    write(out / 'release.json', meta)
-    print('seal', sha(out / 'release.json'), flush=True)
+                platform = 'android' if target.startswith('android') else 'ios'
+                c = json.loads(output('pnpm', 'exec', 'expo', 'config', '--json', cwd=app, env=env))
+                a.config(c, platform, commit)
+                if target == 'android':
+                    meta['code'] = args.code
+                    env.update(HAPPY_ANDROID_OUTPUT_DIR=str(root), EXPO_ANDROID_VERSION_CODE=str(args.code))
+                    run('bash', 'packages/happy-app/scripts/build-android-internal.sh')
+                elif target.endswith('-ota'):
+                    run('pnpm', 'exec', 'expo', 'export', '--platform', platform, '--max-workers', '4', '--output-dir', root, cwd=app)
+                else:
+                    import mobile
+                    mobile.native(app, target, env, root, commit)
+            if target != '8989':
+                run('node', 'patches/verify.cjs', 'all')
+                require(not git('status', '--porcelain=v1', '-uall', cwd=src), 'Build changed source')
+        inspect(target, root, meta)
+        meta['artifactIdentity'] = [root.stat().st_dev, root.stat().st_ino]
+        write(out / 'manifest.json', inventory(root, target == '8989'))
+        (out / 'source-sha').write_text(commit + '\n')
+        meta['manifestSHA256'] = sha(out / 'manifest.json')
+        write(out / 'release.json', meta)
+        seal_val = sha(out / 'release.json')
+        st.record_build_status(out, state='built', finishedAt=st.time.time(), seal=seal_val)
+        print('seal', seal_val, flush=True)
+    except BaseException as exc:
+        try:
+            st.record_build_status(out, state='failed', failedAt=st.time.time(), error=str(exc)[:400])
+        except Exception:
+            pass
+        raise
 
 
 def verify(target, out, seal, commit, installed=None):
@@ -216,9 +228,9 @@ def verify(target, out, seal, commit, installed=None):
 
 def main():
     p = argparse.ArgumentParser(description='Happy personal releases. See docs/release.md.')
-    p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets'))
+    p.add_argument('target', choices=TARGETS + ('disk', 'e2e', 'containers', 'web-assets', 'maintain'))
     p.add_argument('action', nargs='?', default='plan',
-                   choices=['plan', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'finish'])
+                   choices=['plan', 'apply', 'build', 'check', 'rehearse', 'remote', 'publish', 'rollback', 'live', 'accept', 'gc', 'finish'])
     p.add_argument('--apply', metavar='PLAN_SHA256')
     for name in ['out', 'apk', 'windows', 'evidence']:
         p.add_argument('--' + name, type=lambda s: Path(os.path.abspath(s)))
@@ -234,6 +246,11 @@ def main():
     if target == 'disk':
         require(args.action == 'plan' and not args.apply, 'disk is read only')
         st.disk()
+        return
+    if target == 'maintain':
+        require(args.action in ('plan', 'apply') and not args.apply, 'maintain [plan|apply]')
+        result = retention.maintain(apply=args.action == 'apply')
+        st.emit(maintain=result)
         return
     if args.action == 'finish':
         require(target == args.confirm == 'e2e' and args.out, 'e2e finish --confirm e2e --out PATH')

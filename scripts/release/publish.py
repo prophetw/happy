@@ -137,9 +137,12 @@ def web(args, meta):
             preflight['pins']['manifestSHA256'] == meta['manifestSHA256'], 'Web preflight failed')
     verify(args.target, args.out, args.seal, commit)
     artifact = args.out
-    if args.out == STATE / 'web/builds' / request:
+    # Always stage into TestLoop's private web-artifact directory so every Web release
+    # participates in the verified acceptance & retirement chain without creating gaps.
+    stage_dir = receipt.parent / 'web-artifact'
+    if args.out != stage_dir:
         stage = Path(json.loads(output('node', PEER / 'scripts/dot-release-storage.mjs', 'prepare-web', request, cwd=PEER)))
-        require(stage == receipt.parent / 'web-artifact' and not any(stage.iterdir()), 'Wrong TestLoop stage')
+        require(stage == stage_dir and not any(stage.iterdir()), 'Wrong TestLoop stage')
         for name in ('release.json', 'manifest.json', 'source-sha'):
             shutil.copyfile(args.out / name, stage / name)
         shutil.copytree(root, stage / 'artifact')
