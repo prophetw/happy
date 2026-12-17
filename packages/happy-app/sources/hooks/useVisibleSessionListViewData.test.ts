@@ -22,7 +22,7 @@ vi.mock('@/sync/storage', () => ({
     },
 }));
 
-import { useHasArchivedSessions, useVisibleSessionListViewData } from './useVisibleSessionListViewData';
+import { countDormantSessions, useDormantSessionsCount, useHasArchivedSessions, useVisibleSessionListViewData } from './useVisibleSessionListViewData';
 
 // Only the fields the visibility filter reads; the real rows are built in
 // storage.ts.
@@ -174,5 +174,30 @@ describe('useVisibleSessionListViewData', () => {
         mocks.hideArchivedSessions = true;
 
         expect(useVisibleSessionListViewData()).toEqual(mocks.data);
+    });
+
+    it('deduplicates dormant session count across groups and hides/expands dormant-only projects together', () => {
+        const dormantDup = row('dup-1', { archived: true });
+        const sleeping = { ...row('sleep-1', { archived: true }), dormant: true, sleeping: true } as SessionRowData;
+        const legacy = { ...row('legacy-1', { archived: true }), dormant: true, legacyArchived: true } as SessionRowData;
+        mocks.data = [
+            { type: 'projects-header', source: 'happy' },
+            project('mixed', [row('live-1', { active: true }), sleeping, dormantDup]),
+            project('dormant-only', [legacy, dormantDup]),
+        ];
+
+        // Deduplicated: dup-1 + sleep-1 + legacy-1 = 3 (not 4)
+        expect(countDormantSessions(mocks.data)).toBe(3);
+        expect(useDormantSessionsCount()).toBe(3);
+
+        mocks.hideArchivedSessions = true;
+        const collapsed = useVisibleSessionListViewData()!;
+        expect(collapsed.filter(i => i.type === 'project').map(i => i.type === 'project' ? i.project.id : '')).toEqual(['mixed']);
+        expect(projectSessionIds(collapsed)).toEqual(['live-1']);
+
+        mocks.hideArchivedSessions = false;
+        const expanded = useVisibleSessionListViewData()!;
+        expect(expanded.filter(i => i.type === 'project').map(i => i.type === 'project' ? i.project.id : '')).toEqual(['mixed', 'dormant-only']);
+        expect(projectSessionIds(expanded)).toEqual(['live-1', 'sleep-1', 'dup-1', 'legacy-1', 'dup-1']);
     });
 });

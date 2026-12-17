@@ -78,6 +78,54 @@ async function responseJson(response: Response, signal: AbortSignal | undefined,
     return parseJson(new TextDecoder().decode(bytes));
 }
 
+export interface SessionDirectoryPageResult {
+    sessions: SessionHydrationRecord[];
+    hasNext: boolean;
+    nextCursor: string | null;
+}
+
+/** Fetches a single page from the v2 session directory without waking any sessions. */
+export async function fetchSessionDirectoryPage(options: {
+    serverUrl: string;
+    headers: Record<string, string>;
+    cursor?: string | null;
+    limit?: number;
+    signal?: AbortSignal;
+    isCurrent: () => boolean;
+}): Promise<SessionDirectoryPageResult> {
+    assertCurrent(options.signal, options.isCurrent);
+    const limit = Math.max(1, Math.min(PAGE_SIZE, options.limit ?? PAGE_SIZE));
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (options.cursor) query.set('cursor', options.cursor);
+    const response = await fetch(`${options.serverUrl.replace(/\/$/, '')}/v2/sessions?${query}`, {
+        headers: options.headers,
+        signal: options.signal,
+        redirect: 'error',
+    });
+    assertCurrent(options.signal, options.isCurrent);
+    if (!response.ok) {
+        throw new SessionDirectoryHttpError(`Failed to fetch session directory: ${response.status}`, response.status);
+    }
+    const parsed = page.safeParse(await responseJson(response, options.signal, options.isCurrent));
+    if (!parsed.success) throw new Error('Session directory response has an invalid shape');
+    const current = parsed.data;
+    if (current.hasNext !== (current.nextCursor !== null)) {
+        throw new Error('Session directory pagination is inconsistent');
+    }
+    const seen = new Set<string>();
+    const sessions: SessionHydrationRecord[] = [];
+    for (const session of current.sessions) {
+        if (seen.has(session.id)) continue;
+        seen.add(session.id);
+        sessions.push({ ...session, lastMessage: null });
+    }
+    return {
+        sessions,
+        hasNext: current.hasNext,
+        nextCursor: current.nextCursor,
+    };
+}
+
 /** Existing v2 cursor protocol; publish nothing until every page completes cleanly. */
 export async function fetchSessionDirectory(options: {
     serverUrl: string; headers: Record<string, string>; signal?: AbortSignal; isCurrent: () => boolean;

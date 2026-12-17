@@ -8,7 +8,7 @@ const actionMocks = vi.hoisted(() => ({
     handlers: [] as Array<() => Promise<void>>,
     sessions: {} as Record<string, Session>,
     machineBash: vi.fn(),
-    markArchiving: vi.fn(), unmarkArchiving: vi.fn(), sessionArchive: vi.fn(), sessionKill: vi.fn(),
+    markArchiving: vi.fn(), unmarkArchiving: vi.fn(), sessionArchive: vi.fn(), sessionKill: vi.fn(), sessionSleep: vi.fn(),
 }));
 
 vi.mock('react-native', () => ({
@@ -34,6 +34,21 @@ vi.mock('react', async (importOriginal) => {
         useCallback: <T,>(callback: T) => callback,
         useMemo: <T,>(factory: () => T) => factory(),
         useEffect: (effect: () => void | (() => void)) => { effect(); },
+        useSyncExternalStore: <T,>(_sub: unknown, getSnapshot: () => T) => getSnapshot(),
+    };
+});
+
+vi.mock('@/sync/sessionSleepAction', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/sync/sessionSleepAction')>();
+    return {
+        ...actual,
+        useSessionSleepOperation: (sessionId: string) => {
+            const state = actual.sessionSleepOperationStore.getState();
+            return {
+                inFlight: state.inFlight[sessionId] ?? null,
+                lastError: state.lastError[sessionId] ?? null,
+            };
+        },
     };
 });
 
@@ -52,6 +67,7 @@ vi.mock('@/components/MobileGlass', () => ({
 }));
 
 vi.mock('@/text', () => ({
+    getCurrentLanguage: () => 'zh-Hans',
     t: (key: string) => key,
 }));
 
@@ -72,6 +88,7 @@ vi.mock('@/sync/ops', () => ({
     machineResumeSession: vi.fn(),
     sessionArchive: actionMocks.sessionArchive,
     sessionKill: actionMocks.sessionKill,
+    sessionSleep: actionMocks.sessionSleep,
     sessionSetAgentModes: vi.fn(),
     forkAndSpawn: vi.fn(),
 }));
@@ -151,6 +168,7 @@ function createMockMachine(active = true): Machine {
 beforeEach(() => {
     actionMocks.sessions = {};
     actionMocks.machineBash.mockReset();
+    actionMocks.sessionSleep.mockReset();
     actionMocks.handlers.length = 0;
     actionMocks.markArchiving.mockClear();
     actionMocks.unmarkArchiving.mockClear();
@@ -176,7 +194,7 @@ describe('getResumeAvailability', () => {
         const result = getResumeAvailability(session, machine, false);
         expect(result.canResume).toBe(true);
         expect(result.canShowResume).toBe(true);
-        expect(result.message).toBe('sessionInfo.resumeSessionSubtitle');
+        expect(result.message).toBe('session.wakeSubtitle');
     });
 
     it('returns canResume: true for claude sessions with claudeSessionId and online machine', () => {
@@ -189,7 +207,7 @@ describe('getResumeAvailability', () => {
         const result = getResumeAvailability(session, machine, false);
         expect(result.canResume).toBe(true);
         expect(result.canShowResume).toBe(true);
-        expect(result.message).toBe('sessionInfo.resumeSessionSubtitle');
+        expect(result.message).toBe('session.wakeSubtitle');
     });
 
     it('returns canResume: true for codex sessions with codexThreadId and online machine', () => {
@@ -202,7 +220,7 @@ describe('getResumeAvailability', () => {
         const result = getResumeAvailability(session, machine, false);
         expect(result.canResume).toBe(true);
         expect(result.canShowResume).toBe(true);
-        expect(result.message).toBe('sessionInfo.resumeSessionSubtitle');
+        expect(result.message).toBe('session.wakeSubtitle');
     });
 
     it('returns canResume: false when backend resume ID is missing', () => {
@@ -272,20 +290,31 @@ describe('getResumeAvailability', () => {
     });
 });
 
-it('archives a sleeping Codex without a runner and keeps the worktree of another sleeping chat', async () => {
-    const session = createMockSession({ flavor: 'codex', lifecycleState: 'sleeping', path: '/repo/.dev/worktree/shared' });
-    actionMocks.sessions = { other: { ...session, id: 'other' } };
-    actionMocks.sessionArchive.mockResolvedValueOnce({ success: true });
-    useSessionQuickActions(session);
-
-    await actionMocks.handlers[1]();
-    expect(actionMocks.sessionArchive).toHaveBeenCalledWith(session.id, { wasSleeping: true });
+it('uses real sessionSleep receipt on idle sessions, never force-kills, and exposes wake on sleeping sessions', async () => {
+    const idleSession = {
+        ...createMockSession({ flavor: 'codex', lifecycleState: 'running', path: '/repo/demo' }),
+        active: true,
+        presence: 'online' as const,
+    };
+    actionMocks.sessions = { [idleSession.id]: idleSession };
+    actionMocks.sessionSleep.mockResolvedValueOnce({ success: false, block: 'handoff-declined', message: 'declined' });
+    const actions = useSessionQuickActions(idleSession);
+    expect(actions.actionItems.some(item => item.id === 'sleep')).toBe(true);
+    await expect(actionMocks.handlers[1]()).rejects.toThrow();
+    expect(actionMocks.sessionSleep).toHaveBeenCalledWith(idleSession.id);
     expect(actionMocks.sessionKill).not.toHaveBeenCalled();
-    expect(actionMocks.machineBash).not.toHaveBeenCalled();
+    expect(actionMocks.markArchiving).not.toHaveBeenCalled();
+
+    // Sleeping session offers wake (no archive/sleep action)
+    actionMocks.handlers.length = 0;
+    const sleepingSession = createMockSession({ flavor: 'codex', lifecycleState: 'sleeping', path: '/repo/demo' });
+    const sleepActions = useSessionQuickActions(sleepingSession);
+    expect(sleepActions.actionItems.some(item => item.id === 'wake')).toBe(true);
+    expect(sleepActions.actionItems.some(item => item.id === 'sleep')).toBe(false);
 });
 
 describe('Testloop Dots lifecycle guards', () => {
-    it.each(['dot', 'workspace'] as const)('hides and rejects generic archive for a valid %s before any visible effect', async kind => {
+    it.each(['dot', 'workspace'] as const)('hides and rejects generic sleep for a valid %s before any visible effect', async kind => {
         const session = createMockSession({ testloopDots: {
             schemaVersion: 1, kind, workspaceId: '11111111-1111-4111-8111-111111111111',
             ...(kind === 'dot' ? { workspaceSessionId: 'workspace-session', dotId: '55555555-5555-4555-8555-555555555555' } : {}),
@@ -294,13 +323,14 @@ describe('Testloop Dots lifecycle guards', () => {
         const actions = useSessionQuickActions(session, { onBeforeArchive });
 
         expect(actions.canArchive).toBe(false);
-        expect(actions.actionItems.some(item => item.id === 'archive')).toBe(false);
+        expect(actions.actionItems.some(item => item.id === 'sleep' || item.id === 'wake')).toBe(false);
         expect(actions.actionItems.some(item => item.id === 'details')).toBe(true);
         expect(actionMocks.handlers).toHaveLength(3);
         await expect(actionMocks.handlers[1]()).rejects.toThrow('Dots 工作台');
         expect(onBeforeArchive).not.toHaveBeenCalled();
         expect(actionMocks.markArchiving).not.toHaveBeenCalled();
         expect(actionMocks.sessionKill).not.toHaveBeenCalled();
+        expect(actionMocks.sessionSleep).not.toHaveBeenCalled();
         expect(actionMocks.sessionArchive).not.toHaveBeenCalled();
     });
 });

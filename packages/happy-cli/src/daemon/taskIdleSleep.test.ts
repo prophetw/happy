@@ -414,4 +414,76 @@ describe('task idle handoff', () => {
             setWin32ProcessProviderForTests(null);
         }
     });
+
+    it('manual sleep bypasses idle timeout and auto-sleep backoff, returning real receipt on success and failure', async () => {
+        const { client, sleep } = fixture();
+        // Start idle timer (at now=0), auto-sleep fails with process-check-unavailable
+        await sleep.trySleep(() => true, async () => true);
+        now += 30 * 60_000;
+        expect(await sleep.trySleep(() => true, async () => 'retry')).toBe(false);
+        // Backoff is active (5s), auto-sleep would skip at now+1s
+        now += 1_000;
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+
+        // Manual sleep bypasses backoff immediately; if daemon rejects, keeps running and reports failure
+        vi.mocked(requestCodexSessionSleep).mockResolvedValueOnce({ status: 'rejected', reason: 'busy' });
+        const waitSig = sleep.waitSignal(new AbortController().signal);
+        expect(waitSig.aborted).toBe(false);
+        const failPromise = sleep.requestManualSleep();
+        expect(waitSig.aborted).toBe(true);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(false);
+        const failReceipt = await failPromise;
+        expect(failReceipt.success).toBe(false);
+        expect(failReceipt.block).toBe('handoff-declined');
+        expect(sleep.closing).toBe(false);
+        expect(client.getMetadata().lifecycleState).toBe('running');
+
+        // Retrying manual sleep succeeds and returns real sleeping receipt
+        vi.mocked(requestCodexSessionSleep).mockResolvedValueOnce({ status: 'accepted' });
+        const okPromise = sleep.requestManualSleep();
+        // Concurrent request coalesces onto the same in-flight promise
+        expect(sleep.requestManualSleep()).toBe(okPromise);
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
+        const okReceipt = await okPromise;
+        expect(okReceipt).toMatchObject({ success: true, status: 'sleeping', afterSeq: 12, pid: process.pid });
+        expect(sleep.closing).toBe(true);
+    });
+
+    it('manual sleep refuses immediately when session is busy or new input arrives without interrupting work', async () => {
+        const { client, sleep } = fixture();
+        // Running work refuses immediately
+        const busyReceipt = await sleep.requestManualSleep(() => 'native-work');
+        expect(busyReceipt).toMatchObject({ success: false, block: 'native-work' });
+        expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+
+        // Pending approval refuses immediately
+        client.getAgentState.mockReturnValueOnce({ requests: { req1: {} } });
+        const approvalReceipt = await sleep.requestManualSleep();
+        expect(approvalReceipt).toMatchObject({ success: false, block: 'pending-approval' });
+
+        // New input arriving cancels pending manual sleep cleanly
+        const pendingPromise = sleep.requestManualSleep();
+        sleep.received(13);
+        const interruptedReceipt = await pendingPromise;
+        expect(interruptedReceipt).toMatchObject({ success: false, block: 'pending-input' });
+        expect(sleep.closing).toBe(false);
+    });
+
+    it('explicit wake without pending input clears wake confirmation and preserves completed checkpoint for re-sleep', async () => {
+        vi.stubEnv('HAPPY_WAKE_EXPLICIT', '1');
+        const { client, sleep } = fixture(12);
+        vi.mocked(notifyDaemonSessionStarted)
+            .mockResolvedValueOnce({ status: 'ok', wakeAfterSeq: 12 })
+            .mockResolvedValueOnce({ status: 'ok' });
+        await sleep.wake('original');
+        expect(sleep.wakeConfirmed).toBe(true);
+        expect(client.activateWakePresence).toHaveBeenCalledWith(12);
+        expect(client.resumeMessageReception).toHaveBeenCalledOnce();
+
+        // Immediately re-sleeping manually without a new turn succeeds on checkpoint 12
+        vi.mocked(requestCodexSessionSleep).mockResolvedValueOnce({ status: 'accepted' });
+        const manualPromise = sleep.requestManualSleep();
+        expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
+        expect(await manualPromise).toMatchObject({ success: true, status: 'sleeping', afterSeq: 12 });
+    });
 });

@@ -27,6 +27,7 @@ import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { OpenClawBackend } from './OpenClawBackend';
 import type { OpenClawGatewayConfig } from './openclawTypes';
@@ -320,6 +321,11 @@ export async function runOpenClaw(opts: RunOpenClawOptions): Promise<void> {
     clearPendingTurn(new Error('Session terminated'));
     await handleAbort();
   });
+  registerSleepSessionHandler(session.rpcHandlerManager, async () => ({
+    success: false,
+    reason: metadata.sleep?.reason ?? 'unsupported-executor',
+    message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
+  }));
 
   try {
     const started = await backend.startSession();

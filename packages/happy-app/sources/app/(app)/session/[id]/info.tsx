@@ -13,7 +13,7 @@ import { getSessionName, useSessionStatus, formatOSPlatform, formatPathRelativeT
 import { resolveSessionGitPresentation } from '@/utils/sessionGitPresentation';
 import * as Clipboard from 'expo-clipboard';
 import { Modal } from '@/modal';
-import { sessionArchive, sessionKill, sessionDelete } from '@/sync/ops';
+import { sessionKill, sessionDelete } from '@/sync/ops';
 import { maybeCleanupWorktree } from '@/hooks/useWorktreeCleanup';
 import { useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
@@ -29,7 +29,6 @@ import { getRigIdentity, isRigMetadata } from '@/sync/rig';
 import { MOBILE_GLASS_HEADER_HEIGHT } from '@/components/navigation/headerMetrics';
 import { navigateToSession } from '@/hooks/useNavigateToSession';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
-import { isSleepingSession } from '@/sync/sessionArchive';
 
 function formatSandboxMetadata(sandbox: unknown, homeDir?: string): string {
     if (sandbox === null || sandbox === undefined) {
@@ -97,19 +96,30 @@ function SessionInfoContent({ session }: { session: Session }) {
     const devModeEnabled = __DEV__;
     const sessionStatus = useSessionStatus(session);
     const isTestloopDotsSession = !!readTestloopDotsMetadata(session.metadata);
+    // Asked now rather than after sleep, which may hide the chat from the
+    // visible checkout once it becomes dormant.
+    const tabSuccessor = useWorktreeTabSuccessor(session.id);
+
     const {
-        canShowResume,
         canFork,
         forking,
         forkSession,
         openDuplicateSheet,
         resumeSession,
-        resumeSessionSubtitle,
-    } = useSessionQuickActions(session);
-
-    // Asked now rather than after the archive, which is what takes the chat out
-    // of the checkout it would have been measured against.
-    const tabSuccessor = useWorktreeTabSuccessor(session.id);
+        resumingSession,
+        sleepAction,
+        sleepSession,
+        sleepingSession,
+    } = useSessionQuickActions(session, {
+        onAfterSleep: () => {
+            router.back();
+            if (tabSuccessor) {
+                router.replace(`/session/${tabSuccessor}`);
+            } else {
+                router.back();
+            }
+        },
+    });
 
     const gitStatus = useSessionGitStatus(session.id);
     const gitStatusFiles = useSessionGitStatusFiles(session.id);
@@ -139,43 +149,20 @@ function SessionInfoContent({ session }: { session: Session }) {
         void copySessionMetadataAndLogsToClipboard(session);
     }, [session]);
 
-    // Use HappyAction for archiving - it handles errors automatically
-    const [archivingSession, performArchive] = useHappyAction(async () => {
-        if (readTestloopDotsMetadata(session.metadata)) {
-            throw new HappyError('请在 Dots 工作台中管理此 Dot 或工作台，不使用通用会话归档。', false);
-        }
-        // Prompt for worktree cleanup before killing (needs an active machine connection)
-        if (!session.metadata?.bot) {
-            await maybeCleanupWorktree(session.id, session.metadata?.path, session.metadata?.machineId);
-        }
-
-        // Try to kill the CLI process; if it's already dead, force-archive via server
-        const wasSleeping = isSleepingSession(session.metadata);
-        const killResult = wasSleeping ? undefined : await sessionKill(session.id);
-        if (!killResult?.success) {
-            if (session.metadata?.bot) {
-                throw new HappyError(killResult?.message || 'Connect to the bot’s machine to archive it.', false);
+    const handleSleepOrWakeAction = useCallback(() => {
+        if (sleepAction.kind === 'none') return;
+        if (sleepAction.disabled) {
+            if (sleepAction.reason) {
+                Modal.alert(sleepAction.label, sleepAction.reason);
             }
-            const result = await sessionArchive(session.id, { wasSleeping });
-            if (wasSleeping && !result.success) {
-                throw new HappyError(result.message || t('sessionInfo.failedToArchiveSession'), false);
-            }
+            return;
         }
-        // Leave this screen, then leave the chat behind it — unless the chat was
-        // one tab of a checkout, in which case its neighbour takes the tab over
-        // and the strip stays where it is. Dropping all the way to the top of
-        // the app with sibling chats still on screen is the wrong exit.
-        router.back();
-        if (tabSuccessor) {
-            router.replace(`/session/${tabSuccessor}`);
+        if (sleepAction.kind === 'wake') {
+            resumeSession();
         } else {
-            router.back();
+            sleepSession();
         }
-    });
-
-    const handleArchiveSession = useCallback(() => {
-        performArchive();
-    }, [performArchive]);
+    }, [resumeSession, sleepAction, sleepSession]);
 
     // Use HappyAction for deletion - kills session first if needed, then deletes
     const [deletingSession, performDelete] = useHappyAction(async () => {
@@ -263,14 +250,6 @@ function SessionInfoContent({ session }: { session: Session }) {
                             onPress={() => router.push(`/machine/${session.metadata?.machineId}`)}
                         />
                     )}
-                    {canShowResume && (
-                        <Item
-                            title={t('sessionInfo.resumeSession')}
-                            subtitle={resumeSessionSubtitle}
-                            icon={<Ionicons name="play-circle-outline" size={29} color="#007AFF" />}
-                            onPress={resumeSession}
-                        />
-                    )}
                     {canFork && (
                         <Item
                             title={t('session.forkAction')}
@@ -298,16 +277,32 @@ function SessionInfoContent({ session }: { session: Session }) {
                     )}
                     {isTestloopDotsSession ? <Item
                         title="Dots 管理"
-                        subtitle="请在 Dots 工作台中管理此 Dot 或工作台；此处保留只读详情与复制，不提供通用归档或永久删除。"
+                        subtitle="请在 Dots 工作台中管理此 Dot 或工作台；此处保留只读详情与复制，不提供通用休眠或永久删除。"
                         icon={<Ionicons name="settings-outline" size={29} color="#5856D6" />}
                         showChevron={false}
                     /> : <>
-                        <Item
-                            title={t('sessionInfo.archiveSession')}
-                            subtitle={t('sessionInfo.archiveSessionSubtitle')}
-                            icon={<Ionicons name="archive-outline" size={29} color="#FF3B30" />}
-                            onPress={handleArchiveSession}
-                        />
+                        {sleepAction.kind !== 'none' && (
+                            <Item
+                                title={sleepAction.label}
+                                subtitle={sleepAction.reason
+                                    ?? (sleepAction.kind === 'wake' ? t('session.wakeSubtitle') : t('session.sleepSubtitle'))}
+                                icon={
+                                    <Ionicons
+                                        name={sleepAction.icon}
+                                        size={29}
+                                        color={sleepAction.disabled
+                                            ? theme.colors.textSecondary
+                                            : sleepAction.kind === 'wake'
+                                                ? '#007AFF'
+                                                : sleepAction.isRetry
+                                                    ? '#FF9500'
+                                                    : '#5856D6'}
+                                    />
+                                }
+                                loading={sleepingSession || resumingSession}
+                                onPress={handleSleepOrWakeAction}
+                            />
+                        )}
                         {!session.metadata?.bot && <Item
                             title={t('sessionInfo.deleteSession')}
                             subtitle={t('sessionInfo.deleteSessionSubtitle')}

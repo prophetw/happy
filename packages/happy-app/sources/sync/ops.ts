@@ -1359,6 +1359,52 @@ export async function sessionRipgrep(
     }
 }
 
+export interface SessionSleepResponse {
+    success: boolean;
+    status?: 'sleeping' | 'already-sleeping';
+    afterSeq?: number;
+    pid?: number;
+    block?: string;
+    reason?: string;
+    processBlock?: {
+        reason: string;
+        process?: { pid: number; name: string };
+    };
+    message?: string;
+}
+
+/**
+ * Safely hibernate an idle session through its runner's real sleep handoff.
+ * Never force-kills or optimistically hides on failure.
+ */
+export async function sessionSleep(sessionId: string): Promise<SessionSleepResponse> {
+    try {
+        const response = await apiSocket.sessionRPC<SessionSleepResponse, {}>(
+            sessionId,
+            'sleepSession',
+            {},
+        );
+        if (!response || typeof response.success !== 'boolean') {
+            return {
+                success: false,
+                reason: 'unknown',
+                message: '未收到有效的休眠回执，请稍后重试。',
+            };
+        }
+        return response;
+    } catch (error) {
+        const raw = error instanceof Error ? error.message : 'Unknown error';
+        const unsupported = /method not found|not registered|unsupported|no handler/i.test(raw);
+        return {
+            success: false,
+            reason: unsupported ? 'unsupported' : 'unknown',
+            message: unsupported
+                ? '当前会话运行的 CLI 版本尚不支持手动休眠，请升级或重启会话后再试。'
+                : raw,
+        };
+    }
+}
+
 /**
  * Kill the session process immediately
  */

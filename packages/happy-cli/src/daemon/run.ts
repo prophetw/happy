@@ -1322,6 +1322,15 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         const pendingSleep = sleepingSessions.get(happySessionId);
         if (wakeup && pendingSleep !== wakeup.session) return { type: 'error', errorMessage: 'The sleep handoff changed.' };
         const parkedTask = pendingSleep?.codexSleep.task;
+        if (parkedTask && !task && !wakeup && authorizeTaskManualWake) {
+          const authorized = await authorizeTaskManualWake(happySessionId, parkedTask, pendingSleep.codexSleep.afterSeq, { allowExplicitWake: true });
+          if (!authorized) {
+            return { type: 'error', errorMessage: 'The parked task could not be authorized to wake.' };
+          }
+          return await authorized.run(() => resumeSessionAttempt(happySessionId, options, {
+            task: { ...authorized.task, metadata: authorized.task.metadata as Metadata },
+          }));
+        }
         if (parkedTask && (!task || task.workspace?.id !== parkedTask.workspaceID || task.grantID !== parkedTask.grantID
           || automationUserID !== parkedTask.userID || task.options?.agent !== pendingSleep.metadata.flavor)) {
           return { type: 'error', errorMessage: 'The parked task requires its original automation grant and executor.' };
@@ -1397,6 +1406,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           return { type: 'error', errorMessage: 'The sleep checkpoint is unavailable on this daemon. New messages are still saved on Relay.' };
         }
 
+        let explicitWake = false;
         if (sleeping) {
           if (configuration.serverUrl !== sleepRelayUrl || sleeping.codexSleep.relayUrl !== sleepRelayUrl) {
             return { type: 'error', errorMessage: 'The sleep handoff belongs to another Relay.' };
@@ -1405,6 +1415,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
           if (!usableSleepPage(happySessionId, sleeping, page)) {
             return { type: 'error', errorMessage: 'The sleep handoff could not be verified on Relay.' };
           }
+          explicitWake = !wakeup && !page.hasUserInput;
           metadata = page.metadata;
           encryption = { ...encryption, seq: page.sleepState.seq, metadataVersion: page.sleepState.metadataVersion, agentStateVersion: page.sleepState.agentStateVersion };
         }
@@ -1611,6 +1622,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
               ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
                 String(codexWake.session.codexSleep.afterSeq) }),
+              ...(codexWake && explicitWake && { HAPPY_WAKE_EXPLICIT: '1' }),
               ...(sleeping?.metadata.sleep && { HAPPY_SESSION_SLEEP_PREVIOUS: JSON.stringify(sleeping.metadata.sleep) }),
               ...((parkedTask || manualTaskSleep || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
                 && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),

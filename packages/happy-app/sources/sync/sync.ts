@@ -87,7 +87,7 @@ import { loadSessionAvatar } from './sessionAvatars';
 import { SessionAvatarHydrator } from './SessionAvatarHydrator';
 import { sessionAvatarDescriptorSchema, sessionAvatarRevisionSchema, sameSessionAvatar } from './sessionAvatarTypes';
 import { releaseSpawnedSession } from './spawnRequestId';
-import { fetchSessionById, fetchSessionDirectory, SessionDirectoryHttpError, type SessionHydrationRecord } from './sessionDirectory';
+import { fetchSessionById, fetchSessionDirectory, fetchSessionDirectoryPage, SessionDirectoryHttpError, type SessionHydrationRecord } from './sessionDirectory';
 import { readTestloopDotsMetadata } from './testloopDots';
 import { isSleepingSession } from './sessionArchive';
 import { SESSION_MESSAGE_BATCH_BYTES, SESSION_MESSAGE_HTTP_BODY_LIMIT, SESSION_MESSAGE_POST_MAX_COUNT } from '@slopus/happy-wire';
@@ -1853,6 +1853,9 @@ class Sync {
             lastTurnErrorCode: current[s.id]?.lastTurnErrorCode,
             lastTurnSeq: current[s.id]?.lastTurnSeq,
         })));
+        if (!loadDirectory && sessionId === undefined && !storage.getState().dormantDirectoryLoaded && sessions.length >= 150) {
+            storage.getState().setDormantDirectoryState({ dormantDirectoryHasMore: true });
+        }
         this.projectsSync.invalidate();
         log.log(`📥 fetchSessions completed - processed ${decryptedSessions.length} sessions`);
         this.attentionSync.invalidate();
@@ -1871,6 +1874,45 @@ class Sync {
 
     public refreshSessions = async () => {
         return this.sessionsSync.invalidateAndAwait();
+    }
+
+    /**
+     * Read-only paginated fetch of older dormant/archived sessions via /v2/sessions.
+     * Merges by session ID without waking any sessions.
+     */
+    public loadDormantSessionsPage = async (options?: { reset?: boolean; signal?: AbortSignal }): Promise<{ hasMore: boolean }> => {
+        if (!this.credentials) return { hasMore: false };
+        const state = storage.getState();
+        if (state.dormantDirectoryLoading) {
+            return { hasMore: state.dormantDirectoryHasMore };
+        }
+        const cursor = options?.reset ? null : state.dormantDirectoryCursor;
+        state.setDormantDirectoryState({ dormantDirectoryLoading: true });
+        try {
+            let pageResult: { hasNext: boolean; nextCursor: string | null } = { hasNext: false, nextCursor: null };
+            await this.fetchSessions(undefined, options?.signal, async (serverUrl, headers, requestSignal, isCurrent) => {
+                const page = await fetchSessionDirectoryPage({
+                    serverUrl,
+                    headers,
+                    cursor,
+                    signal: requestSignal,
+                    isCurrent,
+                });
+                pageResult = { hasNext: page.hasNext, nextCursor: page.nextCursor };
+                return page.sessions;
+            });
+            storage.getState().setDormantDirectoryState({
+                dormantDirectoryLoading: false,
+                dormantDirectoryLoaded: true,
+                dormantDirectoryHasMore: pageResult.hasNext,
+                dormantDirectoryCursor: pageResult.nextCursor,
+            });
+            return { hasMore: pageResult.hasNext };
+        } catch (error) {
+            storage.getState().setDormantDirectoryState({ dormantDirectoryLoading: false });
+            log.log(`⚠️ loadDormantSessionsPage failed: ${error instanceof Error ? error.message : String(error)}`);
+            return { hasMore: storage.getState().dormantDirectoryHasMore };
+        }
     }
 
     /** Dots discovery supplements the recent v1 list without changing ordinary account sync. */

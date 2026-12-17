@@ -1590,9 +1590,9 @@ function InactiveArchivedHint(props: {
         textAlign: 'left' as const,
     };
 
-    if (props.sleeping) {
-        return <Text style={[hintTextStyle, { paddingHorizontal: 8, paddingVertical: 10 }]}>{t('session.codexSleeping')}</Text>;
-    }
+    const hintMessage = props.sleeping
+        ? t('session.codexSleeping')
+        : t('session.inactiveArchived');
 
     return (
         <View style={{
@@ -1603,9 +1603,9 @@ function InactiveArchivedHint(props: {
         }}>
             <View style={{ paddingHorizontal: 8, gap: 4 }}>
                 <Text style={hintTextStyle}>
-                    {t('session.inactiveArchived')}
+                    {hintMessage}
                 </Text>
-                {props.canResume ? null : props.resumeCommandBlock && (
+                {props.canResume || props.sleeping ? null : props.resumeCommandBlock && (
                     <Text style={hintTextStyle}>
                         {t('session.resumeFromTerminal')}
                     </Text>
@@ -1615,6 +1615,7 @@ function InactiveArchivedHint(props: {
                 <Pressable
                     onPress={props.onResume}
                     disabled={props.resuming}
+                    testID="session-wake-button"
                     style={({ pressed }) => ({
                         height: Platform.select({ web: 40, default: 44 }),
                         borderRadius: Platform.select({ web: 10, default: 18 }),
@@ -1634,11 +1635,11 @@ function InactiveArchivedHint(props: {
                         <ActivityIndicator size="small" color={Platform.select({ web: theme.colors.button.primary.tint, default: theme.colors.text })} />
                     ) : (
                         <Text style={{ color: Platform.select({ web: theme.colors.button.primary.tint, default: theme.colors.text }), fontSize: 15, fontWeight: '600' }}>
-                            {t('sessionInfo.resumeSession')}
+                            {t('session.wakeAction')}
                         </Text>
                     )}
                 </Pressable>
-            ) : props.resumeCommandBlock && (
+            ) : !props.sleeping && props.resumeCommandBlock && (
                 <ResumeCommandCopyBlock resumeCommandBlock={props.resumeCommandBlock} />
             )}
         </View>

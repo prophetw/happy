@@ -72,8 +72,10 @@ function useApproved() {
  * install box is already ticked and the job is to get Happy running again.
  */
 export const LinkComputerChecklist = React.memo(function LinkComputerChecklist({
+    dormantCount = 0,
     onShowArchived,
 }: {
+    dormantCount?: number;
     /** Archive-only accounts keep a way to their archive while offline. */
     onShowArchived?: () => void;
 }) {
@@ -128,7 +130,7 @@ export const LinkComputerChecklist = React.memo(function LinkComputerChecklist({
                             <RoundButton
                                 size="normal"
                                 display="inverted"
-                                title={t('sidebar.showArchived')}
+                                title={dormantCount > 0 ? t('sidebar.showSleeping', { count: dormantCount }) : t('sidebar.showArchived')}
                                 onPress={onShowArchived}
                             />
                         </View>

@@ -23,12 +23,12 @@ export interface NavigatorPlatformLike {
 
 export type SessionActionShortcutId =
     | 'details'
-    | 'resume'
+    | 'wake'
     | 'fork'
     | 'duplicate'
     | 'copy-metadata'
     | 'copy-metadata-and-logs'
-    | 'archive';
+    | 'sleep';
 
 export type SidebarPickerShortcutId = 'changes' | 'allFiles' | 'newSideChat';
 
@@ -42,12 +42,12 @@ export interface ShortcutChord {
 
 export const SESSION_ACTION_SHORTCUTS: Readonly<Record<SessionActionShortcutId, ShortcutChord>> = {
     details: { key: 'o', code: 'KeyO', keyLabel: 'O', altKey: true },
-    resume: { key: 'r', code: 'KeyR', keyLabel: 'R', altKey: true },
+    wake: { key: 'r', code: 'KeyR', keyLabel: 'R', altKey: true },
     fork: { key: 'f', code: 'KeyF', keyLabel: 'F', altKey: true },
     duplicate: { key: 'd', code: 'KeyD', keyLabel: 'D', altKey: true, shiftKey: true },
     'copy-metadata': { key: 'm', code: 'KeyM', keyLabel: 'M', altKey: true },
     'copy-metadata-and-logs': { key: 'm', code: 'KeyM', keyLabel: 'M', altKey: true, shiftKey: true },
-    archive: { key: 'a', code: 'KeyA', keyLabel: 'A', shiftKey: true },
+    sleep: { key: 's', code: 'KeyS', keyLabel: 'S', shiftKey: true },
 };
 
 export const SIDEBAR_PICKER_SHORTCUTS: Readonly<Record<SidebarPickerShortcutId, ShortcutChord>> = {

@@ -37,6 +37,7 @@ import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
@@ -728,6 +729,20 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     messageQueue.close();
     await handleAbort();
   });
+  registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+    if (!taskSleep || !sleepScope || !nativeBackend) {
+      return {
+        success: false,
+        reason: sleepPolicy.reason,
+        message: sleepPolicyReasonMessage(sleepPolicy.reason),
+      };
+    }
+    return await taskSleep.requestManualSleep(() => {
+      if (thinking || nativeBackend.hasPendingTools()) return 'native-work';
+      if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
+      return undefined;
+    });
+  });
 
   let cancelActiveTitleSync: (() => void) | null = null;
 
@@ -1082,6 +1097,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
     unsubscribeQuota();
 
+    taskSleep?.cancelManual();
     backend.offMessage(onBackendMessage);
     if (taskSleep?.closing && nativeBackend) await nativeBackend.dispose(true);
     else await backend.dispose();

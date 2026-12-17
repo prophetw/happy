@@ -2,102 +2,129 @@ import * as React from 'react';
 import { SessionListViewItem, useSessionListViewData, useSetting } from '@/sync/storage';
 import { filterProjectGroupSessions } from '@/sync/projectGroups';
 
-/**
- * Applies the persistent archive-visibility preference to the session list.
- *
- * The rule is `session.archived`, never `!session.active`: a Rig session that
- * merely lost its connection is still live work and stays on screen, while a
- * session the agent actually retired hides. Both list shapes — the project
- * cards and the flat, date-grouped rows — run that one rule.
- *
- * Archived investigations reappear under their project. Other archived
- * chats reappear in the flat tail.
- *
- * The setting behind it is still stored as `hideInactiveSessions`: it is a
- * server-synced settings field (see sync/settings.ts) with no per-field rename
- * migration, so the key stays put and only the local naming reflects what it
- * actually does.
- */
-export function useVisibleSessionListViewData(): SessionListViewItem[] | null {
-    const data = useSessionListViewData();
-    const hideArchivedSessions = useSetting('hideInactiveSessions');
-
-    return React.useMemo(() => {
-        if (!data) {
-            return data;
-        }
-
-        const visibleProjects = new Map<number, SessionListViewItem>();
-        const visibleProjectSources = new Set<'rig' | 'happy'>();
-        data.forEach((item, index) => {
-            if (item.type !== 'project') return;
-            const project = hideArchivedSessions
-                ? filterProjectGroupSessions(item.project, (session) => !session.archived)
-                : item.project;
-            if (project) {
-                visibleProjects.set(index, { ...item, project });
-                visibleProjectSources.add(item.source);
-            }
-        });
-
-        const result: SessionListViewItem[] = [];
-        data.forEach((item, index) => {
-            if (item.type === 'projects-header') {
-                if (visibleProjectSources.has(item.source)) result.push(item);
-                return;
-            }
-            if (item.type === 'project') {
-                const project = visibleProjects.get(index);
-                if (project) result.push(project);
-                return;
-            }
-            if (item.type === 'dots') {
-                const sessions = hideArchivedSessions ? item.sessions.filter(session => !session.archived) : item.sessions;
-                if (sessions.length > 0) result.push({ ...item, sessions });
-                return;
-            }
-            if (item.type === 'active-sessions' || item.type === 'bots') result.push(item);
-        });
-
-        // Flat, date-grouped rows trail the project cards. A date header is
-        // held back until a row underneath it survives the filter, so hiding
-        // the archive never leaves a heading with nothing under it.
-        let pendingHeader: SessionListViewItem | null = null;
-        for (const item of data) {
-            if (item.type === 'header') {
-                pendingHeader = item;
-                continue;
-            }
-            if (item.type !== 'session') continue;
-            if (hideArchivedSessions && item.session.archived) continue;
-            if (pendingHeader) {
-                result.push(pendingHeader);
-                pendingHeader = null;
-            }
-            result.push(item);
-        }
-
-        return result;
-    }, [data, hideArchivedSessions]);
+function isRowDormant(session: { dormant?: boolean; archived: boolean }): boolean {
+    return Boolean(session.dormant ?? session.archived);
 }
 
 /**
- * Whether the archive-visibility control can change anything. Keyed off the
- * same `archived` flag the filter above uses so the control never appears
- * without changing what is on screen.
+ * Counts unique dormant (sleeping + historical archived) sessions in the raw
+ * session list view data. Always deduplicated by session ID.
+ */
+export function countDormantSessions(data: readonly SessionListViewItem[] | null): number {
+    if (!data) return 0;
+    const seen = new Set<string>();
+    for (const item of data) {
+        if (item.type === 'dots' || item.type === 'bots') {
+            for (const session of item.sessions) {
+                if (isRowDormant(session)) seen.add(session.id);
+            }
+            continue;
+        }
+        if (item.type === 'project') {
+            for (const workspace of item.project.workspaces) {
+                for (const session of workspace.sessions) {
+                    if (isRowDormant(session)) seen.add(session.id);
+                }
+            }
+            continue;
+        }
+        if (item.type === 'session' && isRowDormant(item.session)) {
+            seen.add(item.session.id);
+        }
+    }
+    return seen.size;
+}
+
+/**
+ * Applies the persistent dormant-visibility preference (`hideInactiveSessions`)
+ * to the session list.
+ *
+ * When hidden (default), both sleeping sessions and historical archived
+ * sessions are filtered out, including projects or branches that only contain
+ * dormant sessions. When revealed, every dormant session expands back into its
+ * original project and branch in one click.
+ */
+export function filterVisibleSessionListViewData(
+    data: SessionListViewItem[] | null,
+    hideDormantSessions: boolean,
+): SessionListViewItem[] | null {
+    if (!data) {
+        return data;
+    }
+
+    const visibleProjects = new Map<number, SessionListViewItem>();
+    const visibleProjectSources = new Set<'rig' | 'happy'>();
+    data.forEach((item, index) => {
+        if (item.type !== 'project') return;
+        const project = hideDormantSessions
+            ? filterProjectGroupSessions(item.project, (session) => !isRowDormant(session))
+            : item.project;
+        if (project) {
+            visibleProjects.set(index, { ...item, project });
+            visibleProjectSources.add(item.source);
+        }
+    });
+
+    const result: SessionListViewItem[] = [];
+    data.forEach((item, index) => {
+        if (item.type === 'projects-header') {
+            if (visibleProjectSources.has(item.source)) result.push(item);
+            return;
+        }
+        if (item.type === 'project') {
+            const project = visibleProjects.get(index);
+            if (project) result.push(project);
+            return;
+        }
+        if (item.type === 'dots' || item.type === 'bots') {
+            const sessions = hideDormantSessions
+                ? item.sessions.filter((session) => !isRowDormant(session))
+                : item.sessions;
+            if (sessions.length > 0) result.push({ ...item, sessions });
+            return;
+        }
+        if (item.type === 'active-sessions') result.push(item);
+    });
+
+    let pendingHeader: SessionListViewItem | null = null;
+    for (const item of data) {
+        if (item.type === 'header') {
+            pendingHeader = item;
+            continue;
+        }
+        if (item.type !== 'session') continue;
+        if (hideDormantSessions && isRowDormant(item.session)) continue;
+        if (pendingHeader) {
+            result.push(pendingHeader);
+            pendingHeader = null;
+        }
+        result.push(item);
+    }
+
+    return result;
+}
+
+export function useVisibleSessionListViewData(): SessionListViewItem[] | null {
+    const data = useSessionListViewData();
+    const hideDormantSessions = useSetting('hideInactiveSessions');
+
+    return React.useMemo(
+        () => filterVisibleSessionListViewData(data, hideDormantSessions),
+        [data, hideDormantSessions],
+    );
+}
+
+/**
+ * Deduplicated count of all sleeping and historical archived sessions.
+ */
+export function useDormantSessionsCount(): number {
+    const data = useSessionListViewData();
+    return React.useMemo(() => countDormantSessions(data), [data]);
+}
+
+/**
+ * Whether the dormant-visibility control can change anything.
  */
 export function useHasArchivedSessions(): boolean {
-    const data = useSessionListViewData();
-    return React.useMemo(() => {
-        if (!data) return false;
-        return data.some((item) => {
-            if (item.type === 'dots') return item.sessions.some(session => session.archived);
-            if (item.type === 'project') {
-                return item.project.workspaces.some((workspace) =>
-                    workspace.sessions.some((session) => session.archived),
-                );
-            }
-            return item.type === 'session' && item.session.archived;
-        });
-    }, [data]);
+    return useDormantSessionsCount() > 0;
 }

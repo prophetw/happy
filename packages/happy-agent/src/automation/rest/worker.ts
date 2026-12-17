@@ -581,6 +581,7 @@ export class ScopedWorker {
         sessionID: string,
         parked: { workspaceID: string; grantID: string; userID: string },
         afterSeq: number,
+        wakeOptions?: { allowExplicitWake?: boolean },
     ): Promise<{ task: import('../relay').TaskResumeContext & { metadata: Record<string, unknown> }; run: <T>(fn: () => Promise<T>) => Promise<T> } | null> {
         const sleepAgents = new Set(['codex', 'claude', 'agy', 'codebuddy']);
         if (parked.userID !== this.registration.userID) return null;
@@ -644,8 +645,8 @@ export class ScopedWorker {
                 || metadata.startedBy !== 'daemon' || metadata.startedFromDaemon !== true || metadata.flavor !== options.agent
                 || metadata.lifecycleState !== 'sleeping' || metadata.happyTaskRestriction !== expectedRestriction
                 || (metadata.happyTask !== undefined && obj(metadata.happyTask).taskId !== workspace.id)
-                || session.seq <= afterSeq) return null;
-            if (!await hasPendingManualWakeInput(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit))) return null;
+                || (wakeOptions?.allowExplicitWake ? session.seq < afterSeq : session.seq <= afterSeq)) return null;
+            if (!wakeOptions?.allowExplicitWake && !await hasPendingManualWakeInput(afterSeq, (cursor, limit) => this.transport.messages(session, cursor, limit))) return null;
             const revalidateLaunchOptions = async (currentLive: Connection, codeBuddySelection?: { model: string; effort: string }) => {
                 const machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
                 if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);

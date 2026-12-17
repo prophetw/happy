@@ -13,7 +13,7 @@ import { SessionActionsAnchor, SessionActionsPopover } from './SessionActionsPop
 import { SessionSelectedRail, sessionSelectedBackgroundColor } from './SessionSelectedRail';
 import { SessionShortcutHintBadge } from './ShortcutHints';
 import { useSessionPressHandlers } from '@/hooks/useNavigateToSession';
-import { useSessionActionAlert, useSessionArchiveAction } from '@/hooks/useSessionQuickActions';
+import { useSessionActionAlert, useSessionSleepSwipeAction } from '@/hooks/useSessionQuickActions';
 import type { FlatSessionRowData } from '@/utils/flatSessionList';
 import { formatSessionListTimestamp } from '@/utils/sessionListTimestamp';
 import type { Theme } from '@/theme';
@@ -61,15 +61,12 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
     const sessionPressHandlers = useSessionPressHandlers(session.id, !!session.testloopDotsKind);
     const opening = React.useSyncExternalStore(dotOpening.subscribe, () => dotOpening.target() === session.id, () => false);
     const swipeableRef = React.useRef<Swipeable | null>(null);
-    const swipeEnabled = Platform.OS !== 'web';
+    const { sleepAction, busy: sleepBusy, onPress: handleSleepSwipeAction } = useSessionSleepSwipeAction(session.id);
+    const swipeEnabled = Platform.OS !== 'web' && sleepAction.kind !== 'none';
     const [actionsAnchor, setActionsAnchor] = React.useState<SessionActionsAnchor | null>(null);
 
-    // Greying out is about the machine, not the session's own socket. A session
-    // idle since yesterday on a machine that is still up is ordinary work you
-    // can pick back up, and drawing it as dead makes a healthy list look like a
-    // graveyard. Only retired work, or work whose machine is actually gone,
-    // fades.
-    const faded = !!archived || session.machineOffline;
+    const isDormant = Boolean(archived || (session.dormant ?? session.archived));
+    const faded = isDormant || session.machineOffline;
 
     // SessionView clears the real unread state when the destination gains
     // focus. Keep only the row's visual badge around long enough for the
@@ -108,14 +105,10 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
         [session.lastActivityAt],
     );
 
-    // The same archive the row's own menu runs, so a swipe drops the row from
-    // the list on the release exactly as pressing Archive does.
-    const { archiveSession, archivingSession: archiving } = useSessionArchiveAction(session.id);
-
-    const handleArchive = React.useCallback(() => {
+    const handleSwipeAction = React.useCallback(() => {
         swipeableRef.current?.close();
-        archiveSession();
-    }, [archiveSession]);
+        handleSleepSwipeAction();
+    }, [handleSleepSwipeAction]);
 
     const handleContextMenu = React.useCallback((event: any) => {
         event.preventDefault?.();
@@ -181,6 +174,14 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
                         )}
                     </View>
                     {opening && <ActivityIndicator size="small" accessibilityLabel="正在打开" />}
+                    {isDormant && (
+                        <Ionicons
+                            name="moon-outline"
+                            size={14}
+                            color={theme.colors.textSecondary}
+                            style={{ marginLeft: 6, flexShrink: 0 }}
+                        />
+                    )}
                     <SessionShortcutHintBadge sessionId={session.id} style={styles.shortcutBadge} />
                     {showStatusBadge ? <SessionStatusBadge state={session.state} hasUnread={showUnreadDot} kind={session.attentionKind} /> : <View
                         style={styles.topRightStatus}
@@ -267,11 +268,20 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
         );
     }
 
+    const swipeColor = sleepAction.kind === 'wake'
+        ? '#007AFF'
+        : sleepAction.kind === 'sleep' && sleepAction.disabled
+            ? theme.colors.textSecondary
+            : sleepAction.kind === 'sleep' && sleepAction.isRetry
+                ? '#FF9500'
+                : '#5856D6';
+    const swipeIcon = sleepAction.icon;
+    const swipeLabel = sleepAction.label;
     const renderRightActions = () => (
-        <Pressable style={styles.swipeAction} onPress={handleArchive} disabled={archiving}>
-            <Ionicons name="archive-outline" size={20} color="#FFFFFF" />
+        <Pressable style={[styles.swipeAction, { backgroundColor: swipeColor }]} onPress={handleSwipeAction} disabled={sleepBusy}>
+            <Ionicons name={swipeIcon} size={20} color="#FFFFFF" />
             <Text style={styles.swipeActionText} numberOfLines={2}>
-                {t('sessionInfo.archiveSession')}
+                {swipeLabel}
             </Text>
         </Pressable>
     );
@@ -281,7 +291,7 @@ export const FlatSessionRow = React.memo(({ row, selected, showBorder, archived 
             ref={swipeableRef}
             renderRightActions={renderRightActions}
             overshootRight={false}
-            enabled={!archiving}
+            enabled={!sleepBusy}
         >
             {content}
         </Swipeable>

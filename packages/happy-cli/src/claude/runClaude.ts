@@ -27,6 +27,7 @@ import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/claude/utils/generateHookSettings';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { projectPath } from '../projectPath';
 import { resolve } from 'node:path';
 import { startOfflineReconnection, connectionState } from '@/utils/serverConnectionErrors';
@@ -1042,6 +1043,27 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // want the metadata stamped — it's the user explicitly choosing to
     // retire the session, not just disconnecting.
     registerKillSessionHandler(session.rpcHandlerManager, () => cleanup({ archive: true }));
+    registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+        if (!taskSleep || !sleepScope) {
+            return {
+                success: false,
+                reason: sleepPolicy.reason,
+                message: sleepPolicyReasonMessage(sleepPolicy.reason),
+            };
+        }
+        if (currentRunMode !== 'remote') {
+            return {
+                success: false,
+                reason: 'terminal',
+                message: 'Switch Claude to remote mode before putting this session to sleep.',
+            };
+        }
+        return await taskSleep.requestManualSleep(() => {
+            if (currentSession?.thinking || happyServer.busy?.()) return 'native-work';
+            if (messageQueue.size() > 0 || session.hasPendingAttachments() || pendingClaudeGoalAction) return 'pending-input';
+            return undefined;
+        });
+    });
 
     let idleClose: { close: NonNullable<ReturnType<typeof readWorkspaceIdleClose>>; threadID:string } | undefined;
     const noPendingInput=(sequence:number)=>lastUserSequence===sequence&&messageQueue.size()===0&&!session.hasPendingAttachments()
@@ -1078,6 +1100,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         },
         onAbort: resetCurrentModeDefaults,
         strictResume: wakeAfterSeq !== undefined,
+        sleepWaitSignal: taskSleep ? (signal) => taskSleep.waitSignal(signal) : undefined,
         onTurnIncomplete: taskSleep ? (sequence, reset) => {
             if (reset) taskSleep.resetToAwaitingTurn();
             else taskSleep.settledWithoutCheckpoint(sequence);
@@ -1136,6 +1159,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
 
     // Cleanup session resources (intervals, callbacks) - prevents memory leak
     // Note: currentSession is set by onSessionReady callback during loop()
+    if (taskSleep) taskSleep.cancelManual();
     (currentSession as Session | null)?.cleanup();
 
     // Send session death message

@@ -17,6 +17,8 @@ import {
 import { isTauri } from '@/utils/isTauri';
 import { useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
 import { getSessionShortcutIdsInDisplayOrder } from '@/utils/sessionDisplayOrder';
+import { getSessionName } from '@/utils/sessionUtils';
+import { isSessionDormant } from '@/sync/sessionArchive';
 import { t } from '@/text';
 
 const EMPTY_SESSION_IDS: readonly string[] = [];
@@ -100,19 +102,27 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
             },
         ];
 
-        // Add session-specific commands
-        const recentSessions = Object.values(sessions)
-            .sort((a, b) => b.updatedAt - a.updatedAt)
-            .slice(0, 5);
+        // Add searchable session commands (deduplicated, excluding side-chats,
+        // including dormant sessions without waking them on view).
+        const seenSessionIds = new Set<string>();
+        const searchableSessions = Object.values(sessions)
+            .filter(session => {
+                if (session.metadata?.isSideChat || seenSessionIds.has(session.id)) return false;
+                seenSessionIds.add(session.id);
+                return true;
+            })
+            .sort((a, b) => b.updatedAt - a.updatedAt);
 
-        recentSessions.forEach(session => {
-            const sessionName = session.metadata?.name || `Session ${session.id.slice(0, 6)}`;
+        searchableSessions.forEach(session => {
+            const dormant = isSessionDormant(session);
+            const sessionName = getSessionName(session);
+            const pathLabel = session.metadata?.path || 'Switch to session';
             cmds.push({
                 id: `session-${session.id}`,
-                title: sessionName,
-                subtitle: session.metadata?.path || 'Switch to session',
-                icon: 'time-outline',
-                category: 'Recent Sessions',
+                title: dormant ? `${sessionName} (${t('agentInput.usagePopup.asleep')})` : sessionName,
+                subtitle: pathLabel,
+                icon: dormant ? 'moon-outline' : 'time-outline',
+                category: dormant ? t('sidebar.showArchived') : 'Recent Sessions',
                 action: () => {
                     navigateToSession(session.id);
                 }

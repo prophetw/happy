@@ -113,21 +113,23 @@ describe('session action shortcuts', () => {
     it('defines a shortcut for every session action', () => {
         expect(Object.keys(SESSION_ACTION_SHORTCUTS)).toEqual([
             'details',
-            'resume',
+            'wake',
             'fork',
             'duplicate',
             'copy-metadata',
             'copy-metadata-and-logs',
-            'archive',
+            'sleep',
         ]);
     });
 
     it('formats Mac and non-Mac shortcut chords', () => {
         expect(formatShortcutChord('meta', SESSION_ACTION_SHORTCUTS.details)).toBe('⌥⌘O');
         expect(formatShortcutChord('meta', SESSION_ACTION_SHORTCUTS['copy-metadata-and-logs'])).toBe('⌥⇧⌘M');
-        expect(formatShortcutChord('meta', SESSION_ACTION_SHORTCUTS.archive)).toBe('⇧⌘A');
+        expect(formatShortcutChord('meta', SESSION_ACTION_SHORTCUTS.sleep)).toBe('⇧⌘S');
+        expect(formatShortcutChord('meta', SESSION_ACTION_SHORTCUTS.wake)).toBe('⌥⌘R');
         expect(formatShortcutChord('control', SESSION_ACTION_SHORTCUTS.details)).toBe('Ctrl+Alt+O');
-        expect(formatShortcutChord('control', SESSION_ACTION_SHORTCUTS.archive)).toBe('Ctrl+Shift+A');
+        expect(formatShortcutChord('control', SESSION_ACTION_SHORTCUTS.sleep)).toBe('Ctrl+Shift+S');
+        expect(formatShortcutChord('control', SESSION_ACTION_SHORTCUTS.wake)).toBe('Ctrl+Alt+R');
     });
 
     it('matches only the exact chord for the current platform', () => {

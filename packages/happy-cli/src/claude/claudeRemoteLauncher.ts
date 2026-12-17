@@ -36,6 +36,7 @@ export async function claudeRemoteLauncher(
     workspaceIdleClose?: WorkspaceIdleClose,
     strictResume = false,
     onTurnIncomplete?: (sequence?: number, reset?: boolean) => void,
+    sleepWaitSignal?: (signal: AbortSignal) => AbortSignal,
 ): Promise<'switch' | 'exit'> {
     logger.debug('[claudeRemoteLauncher] Starting remote launcher');
 
@@ -383,7 +384,8 @@ export async function claudeRemoteLauncher(
                                     return null; // Close SDK input normally after the settled turn.
                                 }
                             }
-                            const signal=canCheck()?AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]):controller.signal;
+                            const baseSignal = canCheck() ? AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) : controller.signal;
+                            const signal = canCheck() && sleepWaitSignal ? sleepWaitSignal(baseSignal) : baseSignal;
                             msg=await session.queue.waitForMessagesAndGetAsString(signal);
                             if(msg||controller.signal.aborted||!canCheck()||session.queue.isClosed())break;
                         }

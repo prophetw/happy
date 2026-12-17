@@ -23,6 +23,7 @@ import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { projectPath } from '@/projectPath';
 import { BasePermissionHandler, type PermissionResult } from '@/utils/BasePermissionHandler';
@@ -1156,6 +1157,20 @@ export async function runAcp(opts: {
     clearPendingTurn(new Error('Session terminated'));
     await handleAbort();
   });
+  registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+    if (!taskSleep || !sleepWorkspace) {
+      return {
+        success: false,
+        reason: sleepPolicy.reason,
+        message: sleepPolicyReasonMessage(sleepPolicy.reason),
+      };
+    }
+    return await taskSleep.requestManualSleep(() => {
+      if (thinking || pendingTurn || happyServer.busy?.()) return 'native-work';
+      if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
+      return undefined;
+    });
+  });
 
   try {
     if (wakeAfterSeq !== undefined && !await confirmCodeBuddyTranscript(opts.resumeSessionId!)) {
@@ -1338,6 +1353,7 @@ export async function runAcp(opts: {
       logger.debug(`[${opts.agentName}] Failed to reset permission handler:`, error);
     }
 
+    taskSleep?.cancelManual();
     backend.offMessage?.(onBackendMessage);
     await (shutdownBackend ?? backend.dispose());
 

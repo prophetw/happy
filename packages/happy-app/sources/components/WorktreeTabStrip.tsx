@@ -404,13 +404,18 @@ const WorktreeTab = React.memo(({ session, selected, neighbourId, onSelect, onAr
     const { theme } = useUnistyles();
     const working = session.state === 'thinking';
     const blocked = session.state === 'permission_required' || session.state === 'input_required';
-    const color = selected ? theme.colors.header.tint : theme.colors.textSecondary;
+    const isDormant = Boolean(session.dormant ?? session.archived);
+    const color = isDormant
+        ? theme.colors.textSecondary
+        : selected
+            ? theme.colors.header.tint
+            : theme.colors.textSecondary;
 
     const [actionsAnchor, setActionsAnchor] = React.useState<SessionActionsAnchor | null>(null);
-    const handleBeforeArchive = React.useCallback(() => {
+    const handleAfterSleep = React.useCallback(() => {
         onArchiving(session.id, neighbourId);
     }, [neighbourId, onArchiving, session.id]);
-    const showActions = useSessionActionAlert(session.id, { onBeforeArchive: handleBeforeArchive });
+    const showActions = useSessionActionAlert(session.id, { onAfterSleep: handleAfterSleep });
 
     const handleContextMenu = React.useCallback((event: any) => {
         event.preventDefault?.();
@@ -460,7 +465,9 @@ const WorktreeTab = React.memo(({ session, selected, neighbourId, onSelect, onAr
                         </Text>
                     )}
                 </View>
-                {blocked ? (
+                {isDormant ? (
+                    <Ionicons name="moon-outline" size={12} color={theme.colors.textSecondary} />
+                ) : blocked ? (
                     <StatusDot color="#FF9500" isPulsing size={7} />
                 ) : session.hasUnread && !selected ? (
                     <View style={styles.unread} />
@@ -469,7 +476,7 @@ const WorktreeTab = React.memo(({ session, selected, neighbourId, onSelect, onAr
             {Platform.OS === 'web' && (
                 <SessionActionsPopover
                     anchor={actionsAnchor}
-                    onBeforeArchive={handleBeforeArchive}
+                    onAfterArchive={handleAfterSleep}
                     onClose={() => setActionsAnchor(null)}
                     sessionId={session.id}
                     visible={!!actionsAnchor}
@@ -488,6 +495,7 @@ const WorktreeTab = React.memo(({ session, selected, neighbourId, onSelect, onAr
     && before.session.id === after.session.id
     && before.session.name === after.session.name
     && before.session.state === after.session.state
+    && (before.session.dormant ?? before.session.archived) === (after.session.dormant ?? after.session.archived)
     && before.session.hasUnread === after.session.hasUnread
 ));
 

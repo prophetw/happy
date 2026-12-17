@@ -10,7 +10,7 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { storage, useFriendRequests, useRealtimeStatus, useSettingMutable } from '@/sync/storage';
 import { SESSION_LIST_GROUPING_MODES, type SessionListGrouping } from '@/sync/settings';
 import { NativeSettingsMenu, type NativeSettingsMenuGroup } from './NativeSettingsMenu';
-import { useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { useDormantSessionsCount, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
 import { useIsTablet } from '@/utils/responsive';
 import { useRouter } from 'expo-router';
 import { EmptySessionsTablet } from './EmptySessionsTablet';
@@ -255,6 +255,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
 export const MainView = React.memo(({ variant }: MainViewProps) => {
     const { theme } = useUnistyles();
     const sessionListViewData = useVisibleSessionListViewData();
+    const dormantCount = useDormantSessionsCount();
     const sessionsReadError = storage(state => state.sessionsReadError);
     const isTablet = useIsTablet();
     const router = useRouter();
@@ -345,8 +346,9 @@ export const MainView = React.memo(({ variant }: MainViewProps) => {
             );
         }
 
-        // Empty state
-        if (sessionListViewData.length === 0) {
+        // Empty state — keep SessionsList mounted when dormant sessions exist so the
+        // bottom "Show sleeping (N)" toggle remains directly reachable.
+        if (sessionListViewData.length === 0 && dormantCount === 0) {
             return (
                 <View style={styles.sidebarContentContainer}>
                     <View style={styles.emptyStateContainer}>

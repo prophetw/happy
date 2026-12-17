@@ -143,9 +143,11 @@ const stylesheet = StyleSheet.create((theme) => ({
 
 export function EmptyMainScreen({
     hasArchivedSessions = false,
+    dormantCount = 0,
     onShowArchived,
 }: {
     hasArchivedSessions?: boolean;
+    dormantCount?: number;
     onShowArchived?: () => void;
 }) {
     const { connectTerminal, connectWithUrl, isLoading } = useConnectTerminal();
@@ -164,7 +166,9 @@ export function EmptyMainScreen({
                 pressed && styles.secondaryActionPressed,
             ]}
         >
-            <Text style={styles.secondaryActionText}>{t('sidebar.showArchived')}</Text>
+            <Text style={styles.secondaryActionText}>
+                {dormantCount > 0 ? t('sidebar.showSleeping', { count: dormantCount }) : t('sidebar.showArchived')}
+            </Text>
         </Pressable>
     ) : null;
     const enterUrlManually = React.useCallback(async () => {

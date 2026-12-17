@@ -4,7 +4,7 @@ import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { SessionsList } from './SessionsList';
 import { EmptyMainScreen } from './EmptyMainScreen';
 import { ProjectHomeList } from './ProjectHomeList';
-import { useHasArchivedSessions, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { useDormantSessionsCount, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
 import { SessionReadError } from './SessionReadError';
 import { storage, useAllMachines, useSetting, useSettingMutable } from '@/sync/storage';
 import { collectMachineChoices } from '@/sync/machineChoices';
@@ -54,7 +54,8 @@ export const SessionsListWrapper = React.memo(({
 }) => {
     const { theme } = useUnistyles();
     const sessionListViewData = useVisibleSessionListViewData();
-    const hasArchivedSessions = useHasArchivedSessions();
+    const dormantCount = useDormantSessionsCount();
+    const hasArchivedSessions = dormantCount > 0;
     const machines = useAllMachines({ includeOffline: true });
     const machineChoices = React.useMemo(() => collectMachineChoices(machines), [machines]);
     const onlineMachineCount = machineChoices.filter((machine) => machine.online).length;
@@ -97,6 +98,7 @@ export const SessionsListWrapper = React.memo(({
                 <View style={styles.emptyStateContainer}>
                     <View style={[styles.emptyStateContentContainer, { paddingTop: topContentInset, paddingBottom: bottomContentInset }]}>
                         <LinkComputerChecklist
+                            dormantCount={dormantCount}
                             onShowArchived={hasArchivedSessions ? () => setHideArchivedSessions(false) : undefined}
                         />
                     </View>
@@ -112,6 +114,7 @@ export const SessionsListWrapper = React.memo(({
                     <View style={[styles.emptyStateContentContainer, { paddingTop: topContentInset, paddingBottom: bottomContentInset }]}>
                         <EmptyMainScreen
                             hasArchivedSessions={hasArchivedSessions}
+                            dormantCount={dormantCount}
                             onShowArchived={() => setHideArchivedSessions(false)}
                         />
                     </View>

@@ -103,7 +103,22 @@ const stylesheet = StyleSheet.create((theme) => ({
         flexDirection: 'row',
         alignItems: 'center',
         paddingHorizontal: 16,
+        paddingVertical: 10,
         gap: 12,
+    },
+    menuItemDisabled: {
+        opacity: 0.55,
+    },
+    menuItemTextGroup: {
+        flex: 1,
+        minWidth: 0,
+    },
+    menuItemSubtitle: {
+        marginTop: 2,
+        fontSize: 12,
+        lineHeight: 16,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
     },
     // Translucent, so a press tints the glass instead of punching an opaque
     // patch through it.
@@ -194,6 +209,9 @@ export function SessionActionsPopover({
     }, [actions.length, anchor, windowHeight, windowWidth]);
 
     const handleActionPress = React.useCallback((action: SessionActionItem) => {
+        if (action.disabled) {
+            return;
+        }
         onClose();
         action.onPress();
     }, [onClose]);
@@ -204,7 +222,7 @@ export function SessionActionsPopover({
         }
 
         const handleKeyDown = (event: KeyboardEvent) => {
-            const action = actions.find((candidate) => matchesShortcutChord(
+            const action = actions.find((candidate) => !candidate.disabled && matchesShortcutChord(
                 event,
                 preferredModifier,
                 SESSION_ACTION_SHORTCUTS[candidate.id],
@@ -228,7 +246,11 @@ export function SessionActionsPopover({
 
     const actionItems = actions.map((action, index) => {
         const isLast = index === actions.length - 1;
-        const color = action.destructive ? theme.colors.status.error : theme.colors.text;
+        const color = action.disabled
+            ? theme.colors.textSecondary
+            : action.destructive
+                ? theme.colors.status.error
+                : theme.colors.text;
         const shortcutLabel = formatShortcutChord(
             preferredModifier,
             SESSION_ACTION_SHORTCUTS[action.id],
@@ -238,11 +260,14 @@ export function SessionActionsPopover({
             <Pressable
                 key={action.id}
                 accessibilityRole="button"
+                accessibilityState={{ disabled: !!action.disabled }}
+                disabled={!!action.disabled}
                 onPress={() => handleActionPress(action)}
                 style={({ pressed }) => [
                     styles.menuItem,
                     !isLast && styles.menuItemDivider,
-                    pressed && styles.menuItemPressed,
+                    action.disabled && styles.menuItemDisabled,
+                    !action.disabled && pressed && styles.menuItemPressed,
                 ]}
             >
                 <Ionicons
@@ -250,10 +275,17 @@ export function SessionActionsPopover({
                     name={action.icon as keyof typeof Ionicons.glyphMap}
                     size={18}
                 />
-                <Text numberOfLines={1} style={[styles.menuItemLabel, { color }]}>
-                    {action.label}
-                </Text>
-                {Platform.OS === 'web' && (
+                <View style={styles.menuItemTextGroup}>
+                    <Text numberOfLines={1} style={[styles.menuItemLabel, { color }]}>
+                        {action.label}
+                    </Text>
+                    {action.subtitle ? (
+                        <Text numberOfLines={2} style={styles.menuItemSubtitle}>
+                            {action.subtitle}
+                        </Text>
+                    ) : null}
+                </View>
+                {Platform.OS === 'web' && !action.disabled && (
                     <Text style={styles.menuItemShortcut}>{shortcutLabel}</Text>
                 )}
             </Pressable>

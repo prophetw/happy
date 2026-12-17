@@ -46,6 +46,7 @@ interface LoopOptions {
     onSessionReady?: (session: Session) => void
     onAbort?: () => void
     workspaceIdleClose?: WorkspaceIdleClose
+    sleepWaitSignal?: (signal: AbortSignal) => AbortSignal
     onTurnIncomplete?: (sequence?: number, reset?: boolean) => void
     strictResume?: boolean
     /** Path to temporary settings file with SessionStart hook (required for session tracking) */
@@ -99,7 +100,7 @@ export async function loop(opts: LoopOptions): Promise<number> {
             }
 
             case 'remote': {
-                const reason = await claudeRemoteLauncher(session, opts.workspaceIdleClose, opts.strictResume, opts.onTurnIncomplete);
+                const reason = await claudeRemoteLauncher(session, opts.workspaceIdleClose, opts.strictResume, opts.onTurnIncomplete, opts.sleepWaitSignal);
                 switch (reason) {
                     case 'exit':
                         return 0;

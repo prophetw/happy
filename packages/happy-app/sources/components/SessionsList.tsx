@@ -12,7 +12,8 @@ import { ProjectGroup } from './ProjectGroup';
 import { FlatSessionRow, flatListBackgroundColor } from './FlatSessionRow';
 import { buildFlatSessionRows, toFlatSessionRow, type FlatSessionRowData } from '@/utils/flatSessionList';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useHasArchivedSessions, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { useDormantSessionsCount, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { sync } from '@/sync/sync';
 import { Typography } from '@/constants/Typography';
 import { StatusDot } from './StatusDot';
 import { SessionStatusBadge } from './SessionStatusBadge';
@@ -52,8 +53,12 @@ type SessionListDisplayItem = SessionListViewItem | {
 } | {
     type: 'archive-toggle';
     hidden: boolean;
+    count: number;
     /** Sits inside the grey heading band rather than floating on the page. */
     banded?: boolean;
+} | {
+    type: 'load-more-dormant';
+    loading: boolean;
 } | {
     type: 'flat-session';
     row: FlatSessionRowData;
@@ -494,12 +499,25 @@ export function SessionsList({
     onScroll?: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
 } = {}) {
     const styles = stylesheet;
+    const { theme } = useUnistyles();
     const safeArea = useSafeAreaInsets();
     const sourceData = useVisibleSessionListViewData();
-    const hasArchivedSessions = useHasArchivedSessions();
+    const dormantCount = useDormantSessionsCount();
+    const hasDormantSessions = dormantCount > 0;
+    const dormantDirectoryLoading = storage((state) => state.dormantDirectoryLoading);
+    const dormantDirectoryHasMore = storage((state) => state.dormantDirectoryHasMore);
     // Stored under its original `hideInactiveSessions` key — synced settings
-    // have no rename migration — but it hides archived sessions only.
-    const [hideArchivedSessions, setHideArchivedSessions] = useSettingMutable('hideInactiveSessions');
+    // have no rename migration — and governs unified sleeping/archived visibility.
+    const [hideDormantSessions, setHideDormantSessions] = useSettingMutable('hideInactiveSessions');
+    const toggleDormantVisibility = React.useCallback((nextHidden: boolean) => {
+        setHideDormantSessions(nextHidden);
+        if (!nextHidden) {
+            const state = storage.getState();
+            if (!state.dormantDirectoryLoaded && state.dormantDirectoryHasMore) {
+                void sync.loadDormantSessionsPage();
+            }
+        }
+    }, [setHideDormantSessions]);
     // The activity-sorted chat list is the default; the project-card hierarchy
     // is offered back through the home filter menu for people who organized
     // around it.
@@ -536,34 +554,28 @@ export function SessionsList({
     const data = React.useMemo<SessionListDisplayItem[] | null>(() => {
         if (!sourceData) return sourceData;
 
-        // The archive is a flat, date-grouped tail rather than extra rows
-        // inside the project cards, so the toggle is the divider that opens
-        // it and always sits directly above those rows.
         const archivedRows = sourceData.filter((item) => (
             item.type === 'header' || item.type === 'session'
         ));
         const groupedRows = sourceData.filter((item) => (
             item.type !== 'header' && item.type !== 'session'
         ));
-        const archiveToggle: SessionListDisplayItem[] = hasArchivedSessions
-            ? [{ type: 'archive-toggle', hidden: hideArchivedSessions }]
+        const dormantToggle: SessionListDisplayItem[] = hasDormantSessions || (!hideDormantSessions && dormantDirectoryHasMore)
+            ? [{ type: 'archive-toggle', hidden: hideDormantSessions, count: dormantCount }]
+            : [];
+        const loadMoreRow: SessionListDisplayItem[] = !hideDormantSessions && dormantDirectoryHasMore
+            ? [{ type: 'load-more-dormant', loading: dormantDirectoryLoading }]
             : [];
 
         if (flatSessionList) {
-            // A chat list should always float the thing the user just replied
-            // to, so the canonical layout is ordered by recent activity.
             const dotsItems = groupedRows.filter(item => item.type === 'dots');
             const flatRows = buildFlatSessionRows(groupedRows.filter(item => item.type !== 'dots'), { sortByActivity: true });
             const flatItems = flatRows.map<SessionListDisplayItem>((row, index) => ({
                 type: 'flat-session',
                 row,
                 last: index === flatRows.length - 1,
+                archived: Boolean(row.session.dormant ?? row.session.archived),
             }));
-            // The archive is the same column, only retired: its rows get the
-            // flat row too rather than reverting to inset cards. The toggle
-            // joins the date headings in their grey band, so opening the
-            // archive extends that band instead of adding a second divider
-            // style above it.
             const flatArchived = archivedRows.map<SessionListDisplayItem>((item, index) => (
                 item.type === 'session'
                     ? {
@@ -574,10 +586,10 @@ export function SessionsList({
                     }
                     : item
             ));
-            const flatToggle = archiveToggle.map<SessionListDisplayItem>((item) => (
+            const flatToggle = dormantToggle.map<SessionListDisplayItem>((item) => (
                 item.type === 'archive-toggle' ? { ...item, banded: true } : item
             ));
-            return [...dotsItems, ...flatItems, ...flatToggle, ...flatArchived];
+            return [...dotsItems, ...flatItems, ...flatArchived, ...loadMoreRow, ...flatToggle];
         }
 
         const machineGroups = buildSessionProjectDisplayGroups(
@@ -586,7 +598,7 @@ export function SessionsList({
             t('status.unknown'),
         );
         if (machineGroups.length === 0) {
-            return [...groupedRows, ...archiveToggle, ...archivedRows];
+            return [...groupedRows, ...archivedRows, ...loadMoreRow, ...dormantToggle];
         }
 
         const machinesById = new Map(machines.map((machine) => [machine.id, machine]));
@@ -613,8 +625,8 @@ export function SessionsList({
         const legacyItems = groupedRows.filter((item) => (
             item.type !== 'project' && item.type !== 'projects-header'
         ));
-        return [...legacyItems, ...hierarchy, ...archiveToggle, ...archivedRows];
-    }, [collapsedMachineIds, flatSessionList, hasArchivedSessions, hideArchivedSessions, machines, sourceData]);
+        return [...legacyItems, ...hierarchy, ...archivedRows, ...loadMoreRow, ...dormantToggle];
+    }, [collapsedMachineIds, dormantCount, dormantDirectoryHasMore, dormantDirectoryLoading, flatSessionList, hasDormantSessions, hideDormantSessions, machines, sourceData]);
 
     // Early return if no data yet
     if (!data) {
@@ -630,6 +642,7 @@ export function SessionsList({
             case 'machine-header': return `machine-header-${JSON.stringify(item.machineId)}`;
             case 'machine-project': return `project-${item.item.source}-${item.item.project.machineId ?? 'unknown'}-${item.item.project.id}`;
             case 'archive-toggle': return 'archive-toggle';
+            case 'load-more-dormant': return 'load-more-dormant';
             case 'flat-session': return `flat-session-${item.row.session.id}`;
             case 'header': return `header-${item.title}-${index}`;
             case 'active-sessions': return 'active-sessions';
@@ -698,9 +711,10 @@ export function SessionsList({
             case 'archive-toggle':
                 return (
                     <Pressable
-                        onPress={() => setHideArchivedSessions(!item.hidden)}
+                        onPress={() => toggleDormantVisibility(!item.hidden)}
                         accessibilityRole="button"
                         accessibilityState={{ selected: !item.hidden }}
+                        testID="sessions-dormant-toggle"
                         style={({ pressed }) => [
                             styles.archiveToggle,
                             item.banded && styles.archiveToggleBanded,
@@ -708,8 +722,35 @@ export function SessionsList({
                         ]}
                     >
                         <View style={styles.archiveToggleLine} />
+                        <Ionicons
+                            name={item.hidden ? 'moon-outline' : 'moon'}
+                            size={13}
+                            color={theme.colors.textSecondary}
+                        />
                         <Text style={styles.archiveToggleText}>
-                            {item.hidden ? t('sidebar.showArchived') : t('sidebar.hideArchived')}
+                            {item.hidden
+                                ? t('sidebar.showSleeping', { count: item.count })
+                                : t('sidebar.hideSleeping')}
+                        </Text>
+                        <View style={styles.archiveToggleLine} />
+                    </Pressable>
+                );
+
+            case 'load-more-dormant':
+                return (
+                    <Pressable
+                        onPress={() => { void sync.loadDormantSessionsPage(); }}
+                        disabled={item.loading}
+                        accessibilityRole="button"
+                        testID="sessions-load-more-dormant"
+                        style={({ pressed }) => [
+                            styles.archiveToggle,
+                            pressed && !item.loading && styles.archiveTogglePressed,
+                        ]}
+                    >
+                        <View style={styles.archiveToggleLine} />
+                        <Text style={styles.archiveToggleText}>
+                            {item.loading ? t('sidebar.loadingSleeping') : t('sidebar.loadMoreSleeping')}
                         </Text>
                         <View style={styles.archiveToggleLine} />
                     </Pressable>

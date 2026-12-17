@@ -35,7 +35,8 @@ import {
     useSettingMutable,
     type SessionRowData,
 } from '@/sync/storage';
-import { useHasArchivedSessions, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { useDormantSessionsCount, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
+import { sync } from '@/sync/sync';
 import {
     buildProjectHomeRows,
     workspaceOrigin,
@@ -120,9 +121,8 @@ export const ProjectHomeList = React.memo((props: ProjectHomeListLayout) => {
     const data = useVisibleSessionListViewData();
     const machines = useAllMachines();
     const expanded = useLocalSetting('expandedProjects');
-    const hasArchivedSessions = useHasArchivedSessions();
-    // Stored under its original `hideInactiveSessions` key — synced settings
-    // have no rename migration — but it hides archived sessions only.
+    const dormantCount = useDormantSessionsCount();
+    const hasArchivedSessions = dormantCount > 0;
     const [archiveHidden, setArchiveHidden] = useSettingMutable('hideInactiveSessions');
 
     const rows = React.useMemo(() => buildProjectHomeRows({
@@ -132,11 +132,19 @@ export const ProjectHomeList = React.memo((props: ProjectHomeListLayout) => {
         expanded,
         labels: { bots: t('sidebar.bots'), projects: t('sidebar.projects') },
         hasArchivedSessions,
+        dormantCount,
         archiveHidden,
-    }), [archiveHidden, expanded, data, hasArchivedSessions, machines]);
+    }), [archiveHidden, dormantCount, expanded, data, hasArchivedSessions, machines]);
 
     const toggleArchive = React.useCallback(() => {
-        setArchiveHidden(!archiveHidden);
+        const nextHidden = !archiveHidden;
+        setArchiveHidden(nextHidden);
+        if (!nextHidden) {
+            const state = storage.getState();
+            if (!state.dormantDirectoryLoaded && state.dormantDirectoryHasMore) {
+                void sync.loadDormantSessionsPage();
+            }
+        }
     }, [archiveHidden, setArchiveHidden]);
 
     // Reads the record it is about to change from the store rather than closing
@@ -236,8 +244,15 @@ export const ProjectHomeListView = React.memo(({
                         style={({ pressed }) => [styles.archiveToggle, pressed && styles.pressed]}
                     >
                         <View style={styles.archiveToggleLine} />
+                        <Ionicons
+                            name={item.hidden ? 'moon-outline' : 'moon'}
+                            size={13}
+                            color={theme.colors.textSecondary}
+                        />
                         <Text style={styles.archiveToggleText}>
-                            {item.hidden ? t('sidebar.showArchived') : t('sidebar.hideArchived')}
+                            {item.hidden
+                                ? t('sidebar.showSleeping', { count: item.count })
+                                : t('sidebar.hideSleeping')}
                         </Text>
                         <View style={styles.archiveToggleLine} />
                     </Pressable>
@@ -510,9 +525,15 @@ const ProjectRow = React.memo(({ project }: {
                 {/* Drops the tree line from the avatar to the first worktree. */}
                 {showsTree && <View style={styles.projectTreeStem} />}
             </View>
-            <RowName text={title} working={project.working} style={styles.projectNameText} />
+            <RowName
+                text={title}
+                working={project.working}
+                style={[styles.projectNameText, project.allDormant && { color: theme.colors.textSecondary, opacity: 0.78 }]}
+            />
             <View style={styles.trailing}>
-                {project.blocked ? (
+                {project.allDormant ? (
+                    <Ionicons name="moon-outline" size={13} color={theme.colors.textSecondary} />
+                ) : project.blocked ? (
                     <StatusDot color="#FF9500" isPulsing size={7} />
                 ) : project.unread ? (
                     <View style={styles.unreadDot} />
@@ -542,6 +563,7 @@ const WorktreeRow = React.memo(({ worktree, last }: {
     last: boolean;
 }) => {
     const styles = stylesheet;
+    const { theme } = useUnistyles();
     const session = worktree.session;
     const pressHandlers = useSessionPressHandlers(session.id);
     const changes = useGitChanges(session);
@@ -558,9 +580,15 @@ const WorktreeRow = React.memo(({ worktree, last }: {
                 <View style={[styles.treeTrunk, last && styles.treeTrunkLast]} />
                 <View style={styles.treeElbow} />
             </View>
-            <RowName text={title} working={worktree.working} style={styles.worktreeNameText} />
+            <RowName
+                text={title}
+                working={worktree.working}
+                style={[styles.worktreeNameText, worktree.allDormant && { color: theme.colors.textSecondary, opacity: 0.78 }]}
+            />
             <View style={styles.trailing}>
-                {worktree.blocked ? (
+                {worktree.allDormant ? (
+                    <Ionicons name="moon-outline" size={13} color={theme.colors.textSecondary} />
+                ) : worktree.blocked ? (
                     <StatusDot color="#FF9500" isPulsing size={7} />
                 ) : worktree.unread ? (
                     <View style={styles.unreadDot} />
@@ -648,6 +676,7 @@ function sameWorktree(before: ProjectWorktree, after: ProjectWorktree): boolean 
         && before.working === after.working
         && before.blocked === after.blocked
         && before.live === after.live
+        && before.allDormant === after.allDormant
         && sameDrawnSession(before.session, after.session);
 }
 
@@ -659,6 +688,7 @@ function sameEntry(before: ProjectHomeEntry, after: ProjectHomeEntry): boolean {
         && before.working === after.working
         && before.blocked === after.blocked
         && before.live === after.live
+        && before.allDormant === after.allDormant
         && before.session?.id === after.session?.id
         // Also where a card without its own chat creates workspaces from.
         && before.avatarSession?.id === after.avatarSession?.id

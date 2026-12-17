@@ -39,6 +39,8 @@ export interface ProjectWorktree {
     blocked: boolean;
     /** A chat in here is running on a machine that is reachable. */
     live: boolean;
+    /** True when every chat in this checkout is currently dormant (sleeping or legacy archived). */
+    allDormant: boolean;
     machineId: string | null;
 }
 
@@ -78,6 +80,8 @@ export interface ProjectHomeEntry {
     working: boolean;
     blocked: boolean;
     live: boolean;
+    /** True when every chat under this project card is currently dormant. */
+    allDormant: boolean;
 }
 
 /**
@@ -121,7 +125,7 @@ export type ProjectHomeRow =
      * account has something archived, so the setting that reveals it always
      * has a control on this screen and never lands on a blank one.
      */
-    | { type: 'archiveToggle'; hidden: boolean }
+    | { type: 'archiveToggle'; hidden: boolean; count: number }
     /** A day heading over the archived chats that follow. */
     | { type: 'archiveHeader'; title: string }
     /**
@@ -144,6 +148,7 @@ interface BuildOptions {
      * has already been filtered out of it.
      */
     hasArchivedSessions?: boolean;
+    dormantCount?: number;
     /** The archive-visibility setting, as the toggle should report it. */
     archiveHidden?: boolean;
 }
@@ -200,6 +205,10 @@ function isLive(sessions: readonly SessionRowData[]): boolean {
     return sessions.some((session) => session.active && !session.machineOffline);
 }
 
+function isAllDormant(sessions: readonly SessionRowData[]): boolean {
+    return sessions.length > 0 && sessions.every((session) => Boolean(session.dormant ?? session.archived));
+}
+
 export function tabOrder(sessions: readonly SessionRowData[]): SessionRowData[] {
     return [...sessions].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
@@ -218,6 +227,7 @@ function toWorktree(project: ProjectGroupData, workspace: ProjectWorkspaceGroup)
         tabs: tabOrder(workspace.sessions),
         ...activityState(workspace.sessions),
         live: isLive(workspace.sessions),
+        allDormant: isAllDormant(workspace.sessions),
         machineId: project.machineId,
     };
 }
@@ -276,6 +286,7 @@ function projectRows(
     // answers for its own checkout and nothing else. What is held back is
     // answered for by the row that holds it back.
     const ownTabs = primary?.tabs ?? [];
+    const allProjectTabs = checkouts.flatMap((checkout) => checkout.tabs);
 
     rows.push({
         type: 'project',
@@ -288,6 +299,7 @@ function projectRows(
             worktreeCount: worktrees.length,
             ...activityState(ownTabs),
             live: isLive(ownTabs),
+            allDormant: isAllDormant(ownTabs.length > 0 ? ownTabs : allProjectTabs),
         },
     });
 
@@ -352,6 +364,7 @@ export function buildProjectHomeRows({
     expanded,
     labels,
     hasArchivedSessions = false,
+    dormantCount = 0,
     archiveHidden = true,
 }: BuildOptions): ProjectHomeRow[] {
     const rows: ProjectHomeRow[] = [];
@@ -425,8 +438,8 @@ export function buildProjectHomeRows({
         }
     }
 
-    if (hasArchivedSessions) {
-        rows.push({ type: 'archiveToggle', hidden: archiveHidden });
+    if (hasArchivedSessions || dormantCount > 0) {
+        rows.push({ type: 'archiveToggle', hidden: archiveHidden, count: dormantCount });
     }
     // The store already filtered these by the setting: while the archive is
     // hidden there are none to pass through. A day heading is only kept when

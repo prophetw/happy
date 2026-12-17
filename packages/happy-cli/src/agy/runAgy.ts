@@ -27,6 +27,7 @@ import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
@@ -276,6 +277,11 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     messageQueue.close();
     await handleAbort();
   });
+  registerSleepSessionHandler(session.rpcHandlerManager, async () => ({
+    success: false,
+    reason: metadata.sleep?.reason ?? 'unsupported-executor',
+    message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
+  }));
 
   try {
     await backend.startSession();

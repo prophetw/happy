@@ -28,6 +28,7 @@ import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import type { ApiSessionClient } from '@/api/apiSession';
@@ -414,6 +415,11 @@ export async function runGemini(opts: {
 
   session.rpcHandlerManager.registerHandler('abort', handleAbort);
   registerKillSessionHandler(session.rpcHandlerManager, handleKillSession);
+  registerSleepSessionHandler(session.rpcHandlerManager, async () => ({
+    success: false,
+    reason: metadata.sleep?.reason ?? 'unsupported-executor',
+    message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
+  }));
 
   //
   // Initialize Ink UI

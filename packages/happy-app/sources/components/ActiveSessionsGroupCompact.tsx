@@ -13,12 +13,10 @@ import { useAllMachines, useSessionGitStatus } from '@/sync/storage';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
 import { useSessionPressHandlers } from '@/hooks/useNavigateToSession';
-import { useHappyAction } from '@/hooks/useHappyAction';
-import { HappyError } from '@/utils/errors';
 import { SessionActionsAnchor, SessionActionsPopover } from './SessionActionsPopover';
 import { SessionSelectedRail, sessionSelectedBackgroundColor } from './SessionSelectedRail';
-import { useSessionActionAlert } from '@/hooks/useSessionQuickActions';
-import { sessionKill } from '@/sync/ops';
+import { useSessionActionAlert, useSessionSleepSwipeAction } from '@/hooks/useSessionQuickActions';
+import { useSessionSleepOperation } from '@/sync/sessionSleepAction';
 import { isWorktreePath, getRepoPath, getWorktreeName } from '@/utils/worktree';
 import { useNewSessionDraft } from '@/hooks/useNewSessionDraft';
 import { useRouter } from 'expo-router';
@@ -235,20 +233,17 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
         : baseStatus;
     const sessionPressHandlers = useSessionPressHandlers(session.id);
     const swipeableRef = React.useRef<Swipeable | null>(null);
-    const swipeEnabled = Platform.OS !== 'web';
+    const { sleepAction, busy: sleepBusy, onPress: handleSleepSwipeAction } = useSessionSleepSwipeAction(session.id);
+    const { lastError: sleepLastError } = useSessionSleepOperation(session.id);
+    const swipeEnabled = Platform.OS !== 'web' && sleepAction.kind !== 'none';
     const [actionsAnchor, setActionsAnchor] = React.useState<SessionActionsAnchor | null>(null);
+    const isDormant = Boolean(session.dormant ?? session.archived);
+    const hasSleepFailure = !isDormant && Boolean(session.sleepFailed || sleepLastError);
 
-    const [archivingSession, performArchive] = useHappyAction(async () => {
-        const result = await sessionKill(session.id);
-        if (!result.success) {
-            throw new HappyError(result.message || t('sessionInfo.failedToArchiveSession'), false);
-        }
-    });
-
-    const handleArchive = React.useCallback(() => {
+    const handleSwipeAction = React.useCallback(() => {
         swipeableRef.current?.close();
-        performArchive();
-    }, [performArchive]);
+        handleSleepSwipeAction();
+    }, [handleSleepSwipeAction]);
 
     const handleContextMenu = React.useCallback((event: any) => {
         event.preventDefault?.();
@@ -270,13 +265,29 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
     const renderTrailingIndicator = () => {
         let indicator: React.ReactNode = null;
 
-        if ((Platform.OS === 'web' || Platform.OS === 'ios') && !session.archived && !session.machineOffline
+        if (isDormant) {
+            indicator = (
+                <Ionicons
+                    name="moon-outline"
+                    size={13}
+                    color={theme.colors.textSecondary}
+                />
+            );
+        } else if ((Platform.OS === 'web' || Platform.OS === 'ios') && !session.machineOffline
             && (needsUserAction || session.state === 'thinking' || session.hasUnread)) {
             indicator = <SessionStatusBadge state={session.state} hasUnread={session.hasUnread} kind={session.attentionKind} />;
         } else if (needsUserAction) {
             indicator = <StatusDot color={status.dotColor} isPulsing={status.isPulsing} />;
         } else if (session.hasUnread) {
             indicator = <StatusDot color={status.dotColor} isPulsing={false} />;
+        } else if (hasSleepFailure) {
+            indicator = (
+                <Ionicons
+                    name="alert-circle-outline"
+                    size={14}
+                    color="#FF9500"
+                />
+            );
         } else if (session.state === 'waiting' && session.hasDraft) {
             indicator = (
                 <Ionicons
@@ -315,7 +326,11 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
                         style={[
                             styles.sessionTitle,
                             selected && styles.sessionTitleSelected,
-                            status.isConnected ? styles.sessionTitleConnected : styles.sessionTitleDisconnected
+                            isDormant
+                                ? styles.sessionTitleDormant
+                                : status.isConnected
+                                    ? styles.sessionTitleConnected
+                                    : styles.sessionTitleDisconnected,
                         ]}
                         numberOfLines={2}
                     >
@@ -345,15 +360,28 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
         );
     }
 
+    const swipeColor = sleepAction.kind === 'wake'
+        ? '#007AFF'
+        : sleepAction.kind === 'sleep' && sleepAction.disabled
+            ? theme.colors.textSecondary
+            : sleepAction.kind === 'sleep' && sleepAction.isRetry
+                ? '#FF9500'
+                : '#5856D6';
+    const swipeIcon = sleepAction.icon;
+    const swipeLabel = sleepAction.label;
     const renderRightActions = () => (
         <Pressable
-            style={styles.swipeAction}
-            onPress={handleArchive}
-            disabled={archivingSession}
+            style={[styles.swipeAction, { backgroundColor: swipeColor }]}
+            onPress={handleSwipeAction}
+            disabled={sleepBusy}
         >
-            <Ionicons name="archive-outline" size={20} color="#FFFFFF" />
+            <Ionicons
+                name={swipeIcon}
+                size={20}
+                color="#FFFFFF"
+            />
             <Text style={styles.swipeActionText} numberOfLines={2}>
-                {t('sessionInfo.archiveSession')}
+                {swipeLabel}
             </Text>
         </Pressable>
     );
@@ -363,7 +391,7 @@ export const CompactSessionRow = React.memo(({ session, selected, showBorder }: 
             ref={swipeableRef}
             renderRightActions={renderRightActions}
             overshootRight={false}
-            enabled={!archivingSession}
+            enabled={!sleepBusy}
         >
             {itemContent}
         </Swipeable>
@@ -520,6 +548,10 @@ const stylesheet = StyleSheet.create((theme) => ({
     },
     sessionTitleDisconnected: {
         color: theme.colors.textSecondary,
+    },
+    sessionTitleDormant: {
+        color: theme.colors.textSecondary,
+        opacity: 0.78,
     },
     // Ordinary dots keep their 18px slot; labelled Web badges can expand.
     trailingIndicatorSlot: {

@@ -49,7 +49,7 @@ vi.mock('@/sync/serverConfig', () => ({
 
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 59 }) }));
 vi.mock('@/utils/responsive', () => ({ useIsTablet: () => false }));
-vi.mock('@/hooks/useVisibleSessionListViewData', () => ({ useVisibleSessionListViewData: () => [] }));
+vi.mock('@/hooks/useVisibleSessionListViewData', () => ({ useVisibleSessionListViewData: () => [], useDormantSessionsCount: () => 0 }));
 vi.mock('@/hooks/useNewSessionDraft', () => ({ useNewSessionDraft: {} }));
 vi.mock('@/hooks/useStartSessionFromDraft', () => ({ useStartSessionFromDraft: () => ({ isStarting: false }) }));
 vi.mock('@/track', () => ({ trackFriendsSearch: vi.fn() }));

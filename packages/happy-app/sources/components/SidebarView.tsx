@@ -4,14 +4,15 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, type Href } from 'expo-router';
 import { useHeaderHeight } from '@/utils/responsive';
 import { VoiceAssistantStatusBar } from './VoiceAssistantStatusBar';
-import { useRealtimeStatus, useSettingMutable } from '@/sync/storage';
+import { useRealtimeStatus, useSettingMutable, storage } from '@/sync/storage';
+import { sync } from '@/sync/sync';
 import { MainView } from './MainView';
 import { StyleSheet } from 'react-native-unistyles';
 import { t } from '@/text';
 import { Ionicons } from '@expo/vector-icons';
 import { Typography } from '@/constants/Typography';
 import { ShortcutHintBadge, useShortcutHints } from './ShortcutHints';
-import { useHasArchivedSessions } from '@/hooks/useVisibleSessionListViewData';
+import { useDormantSessionsCount } from '@/hooks/useVisibleSessionListViewData';
 
 const stylesheet = StyleSheet.create((theme) => ({
     container: {
@@ -92,18 +93,24 @@ export const SidebarView = React.memo(() => {
     const router = useRouter();
     const headerHeight = useHeaderHeight();
     const realtimeStatus = useRealtimeStatus();
-    const hasArchivedSessions = useHasArchivedSessions();
-    // Stored under its original `hideInactiveSessions` key — synced settings
-    // have no rename migration — but it hides archived sessions only.
-    const [hideArchivedSessions, setHideArchivedSessions] = useSettingMutable('hideInactiveSessions');
+    const dormantCount = useDormantSessionsCount();
+    const hasDormantSessions = dormantCount > 0;
+    const [hideDormantSessions, setHideDormantSessions] = useSettingMutable('hideInactiveSessions');
     const { visible: shortcutHintsVisible } = useShortcutHints();
 
     const handleNewSession = React.useCallback(() => {
         router.navigate('/new');
     }, [router]);
-    const handleArchiveVisibility = React.useCallback(() => {
-        setHideArchivedSessions(!hideArchivedSessions);
-    }, [hideArchivedSessions, setHideArchivedSessions]);
+    const handleDormantVisibility = React.useCallback(() => {
+        const nextHidden = !hideDormantSessions;
+        setHideDormantSessions(nextHidden);
+        if (!nextHidden) {
+            const state = storage.getState();
+            if (!state.dormantDirectoryLoaded && state.dormantDirectoryHasMore) {
+                void sync.loadDormantSessionsPage();
+            }
+        }
+    }, [hideDormantSessions, setHideDormantSessions]);
     return (
         <View style={[styles.container, { paddingTop: safeArea.top + headerHeight }]}>
             <View style={styles.topControls}>
@@ -119,22 +126,22 @@ export const SidebarView = React.memo(() => {
                     <Text style={styles.newSessionText}>{t('sidebar.newSession')}</Text>
                     <ShortcutHintBadge shortcutKey="N" style={styles.shortcutBadgeInline} />
                 </Pressable>
-                {hasArchivedSessions && (
+                {hasDormantSessions && (
                     <Pressable
-                        onPress={handleArchiveVisibility}
-                        accessibilityLabel={hideArchivedSessions
-                            ? t('sidebar.showArchived')
-                            : t('sidebar.hideArchived')}
+                        onPress={handleDormantVisibility}
+                        accessibilityLabel={hideDormantSessions
+                            ? t('sidebar.showSleeping', { count: dormantCount })
+                            : t('sidebar.hideSleeping')}
                         accessibilityRole="button"
-                        accessibilityState={{ selected: !hideArchivedSessions }}
+                        accessibilityState={{ selected: !hideDormantSessions }}
                         style={({ pressed }) => [
                             styles.archiveButton,
-                            !hideArchivedSessions && styles.archiveButtonActive,
+                            !hideDormantSessions && styles.archiveButtonActive,
                             pressed && styles.newSessionButtonPressed,
                         ]}
                     >
                         <Ionicons
-                            name={hideArchivedSessions ? 'archive-outline' : 'archive'}
+                            name={hideDormantSessions ? 'moon-outline' : 'moon'}
                             size={18}
                             color={stylesheet.newSessionText.color}
                         />

@@ -8,7 +8,8 @@ import type { GitStatusFiles } from "./gitStatusFiles";
 import type { ProjectFilesList } from "./projectFiles";
 import { buildPathProjectGroups, buildProjectGroups, isProjectSession, isReadOnlyInvestigation, type ProjectGroupData } from "./projectGroups";
 import { buildTestloopDotsListItem, testloopDotsKind } from './testloopDotsList';
-import { isSessionArchived, isSleepingSession } from './sessionArchive';
+import { hasAutoSleepFailure, isLegacyArchivedSession, isSessionArchived, isSessionDormant, isSleepingSession } from './sessionArchive';
+import { sessionSleepOperationStore } from './sessionSleepAction';
 import {
     selectAgentFormCommunication,
     selectPendingCommunications,
@@ -152,6 +153,10 @@ export interface SessionRowData {
     hasDraft: boolean;
     active: boolean;
     archived: boolean;
+    dormant?: boolean;
+    sleeping?: boolean;
+    legacyArchived?: boolean;
+    sleepFailed?: boolean;
     machineId: string | null;
     machineName?: string | null;
     // True only when the machine this session runs on is known to be offline.
@@ -210,6 +215,10 @@ function buildSessionRowData(
     const dotsKind = testloopDotsKind(session);
     const readOnlyInvestigation = isReadOnlyInvestigation(session.metadata);
     const name = getSessionName(session);
+    const dormant = isSessionDormant(session, archivingSessionIds);
+    const sleeping = isSleepingSession(session.metadata);
+    const legacyArchived = isLegacyArchivedSession(session);
+    const sleepFailed = !dormant && hasAutoSleepFailure(session.metadata);
     return {
         ...(dotsKind ? { testloopDotsKind: dotsKind } : {}),
         ...(readOnlyInvestigation ? { readOnlyInvestigation } : {}),
@@ -239,7 +248,11 @@ function buildSessionRowData(
         ...(!active && { activeAt: session.activeAt }),
         hasDraft: !!session.draft,
         active,
-        archived: isSessionArchived(session, archivingSessionIds),
+        archived: dormant,
+        dormant,
+        sleeping,
+        legacyArchived,
+        sleepFailed,
         machineId,
         machineName: machine?.metadata?.displayName || machine?.metadata?.host || session.metadata?.host || null,
         machineOffline: machine ? !isMachineOnline(machine) : false,
@@ -384,6 +397,16 @@ interface StorageState {
     archivingSessionIds: Set<string>;
     markArchiving: (sessionId: string) => void;
     unmarkArchiving: (sessionId: string) => void;
+    dormantDirectoryLoading: boolean;
+    dormantDirectoryLoaded: boolean;
+    dormantDirectoryHasMore: boolean;
+    dormantDirectoryCursor: string | null;
+    setDormantDirectoryState: (patch: Partial<{
+        dormantDirectoryLoading: boolean;
+        dormantDirectoryLoaded: boolean;
+        dormantDirectoryHasMore: boolean;
+        dormantDirectoryCursor: string | null;
+    }>) => void;
 }
 
 // Helper function to build unified list view data from sessions and machines
@@ -405,7 +428,6 @@ function buildSessionListViewData(
     const dotSessions: Session[] = [];
     const rigPathSessions: Session[] = [];
     const happySessions: Session[] = [];
-    const archivedSessions: Session[] = [];
 
     Object.values(sessions).forEach(session => {
         // Side chats are hidden children of another session — they render only
@@ -413,11 +435,9 @@ function buildSessionListViewData(
         if (session.metadata?.isSideChat) {
             return;
         }
-        // Investigation history stays in its project when the archive is shown.
-        if (isSessionArchived(session, archivingSessionIds) && !isReadOnlyInvestigation(session.metadata)) {
-            archivedSessions.push(session);
-            return;
-        }
+        // Dormant sessions (sleeping + historical archived) stay inside their
+        // original project and branch groups so expanding "Show sleeping"
+        // reveals them in place without flattening or breaking project context.
         if (testloopDotsKind(session)) {
             dotSessions.push(session);
             return;
@@ -444,12 +464,14 @@ function buildSessionListViewData(
     const sortKey = getSessionActivityAt;
     const sortProjectSessions = (items: Session[]) => items.sort((a, b) => {
         const activeDelta = Number(isSessionActive(b)) - Number(isSessionActive(a));
-        return activeDelta !== 0 ? activeDelta : sortKey(b) - sortKey(a);
+        if (activeDelta !== 0) return activeDelta;
+        const dormantDelta = Number(isSessionDormant(a, archivingSessionIds)) - Number(isSessionDormant(b, archivingSessionIds));
+        if (dormantDelta !== 0) return dormantDelta;
+        return sortKey(b) - sortKey(a);
     });
     sortProjectSessions(rigProjectSessions);
     sortProjectSessions(rigPathSessions);
     sortProjectSessions(happySessions);
-    archivedSessions.sort((a, b) => sortKey(b) - sortKey(a));
 
     const listData: SessionListViewItem[] = [];
     const toRow = (session: Session) => buildSessionRowData(session, archivingSessionIds, unreadSessionIds, machines, projects);
@@ -489,19 +511,6 @@ function buildSessionListViewData(
         for (const project of happyProjects) {
             listData.push({ type: 'project', source: 'happy', project });
         }
-    }
-
-    // The archive trails everything as plain rows, newest first, split by the
-    // day they were last worked on.
-    let currentDay: number | null = null;
-    for (const session of archivedSessions) {
-        const timestamp = sortKey(session);
-        const day = new Date(timestamp).setHours(0, 0, 0, 0);
-        if (day !== currentDay) {
-            currentDay = day;
-            listData.push({ type: 'header', title: relativeDayTitle(timestamp) });
-        }
-        listData.push({ type: 'session', session: toRow(session) });
     }
 
     return listData;
@@ -554,6 +563,11 @@ export const storage = create<StorageState>()((set, get) => {
         appIsActive: true,
         currentViewingSessionId: null,
         archivingSessionIds: new Set<string>(),
+        dormantDirectoryLoading: false,
+        dormantDirectoryLoaded: false,
+        dormantDirectoryHasMore: false,
+        dormantDirectoryCursor: null,
+        setDormantDirectoryState: (patch) => set((state) => ({ ...state, ...patch })),
         isMutableToolCall: (sessionId: string, callId: string) => {
             const sessionMessages = get().sessionMessages[sessionId];
             if (!sessionMessages) {
@@ -862,7 +876,13 @@ export const storage = create<StorageState>()((set, get) => {
                 state.projects,
             );
 
-            for (const session of sessions) persistRigComposerDraft(mergedSessions[session.id]);
+            for (const session of sessions) {
+                const updated = mergedSessions[session.id];
+                if (updated && isSessionDormant(updated)) {
+                    sessionSleepOperationStore.getState().clearSession(session.id);
+                }
+                persistRigComposerDraft(updated);
+            }
 
             return {
                 ...state,
