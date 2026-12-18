@@ -923,3 +923,119 @@ it('shards intent:* records out of root state dir, migrates legacy files, and ca
     expect(existsSync(join(intentsDir, legacyFileName))).toBe(true);
     expect(r.gateway.store.get(legacyKey)).toMatchObject({ sessionID: legacySession });
 });
+
+describe('deterministic pre-create refusal (CANDIDATE_REQUIRED)', () => {
+    const readOnlyWithoutCandidate = (requestID: string) => ({
+        requestID,
+        machineID: 'machineA',
+        projectID: 'projectA',
+        options: { permissionMode: 'read-only' },
+        execution: { mode: 'read-only' },
+    });
+
+    it('returns dispatch:not_sent, settles intent across restart, preserves conflict checks, and supports receipt lookup', async () => {
+        const r = await setup({
+            timeoutMs: 3000,
+            launchOptions: { version: 1, agents: [{ agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'read-only'] }] },
+        }), grant = await r.connect();
+        await r.startWorker();
+
+        const reqID = 'ro-no-cand-1';
+        const res = await r.client.request('POST', '/tasks', readOnlyWithoutCandidate(reqID), grant);
+        expect(res).toEqual({
+            version: 1,
+            ok: false,
+            dispatch: 'not_sent',
+            requestID: reqID,
+            error: { code: 'CANDIDATE_REQUIRED', retryable: false },
+        });
+        expect(r.spawnCount).toBe(0);
+        const intentKey = `intent:${grant}:${reqID}`;
+        const savedIntent = r.gateway.store.get(intentKey);
+        expect(savedIntent).toMatchObject({
+            requestID: reqID,
+            method: 'tasks.create',
+            state: 'not_sent',
+            errorCode: 'CANDIDATE_REQUIRED',
+        });
+        expect(typeof savedIntent.claimID).toBe('string');
+        expect(savedIntent.sessionID).toBeUndefined();
+
+        // Replay same requestID with same body returns settled not_sent without hitting worker/spawn.
+        const replay = await r.client.request('POST', '/tasks', readOnlyWithoutCandidate(reqID), grant);
+        expect(replay).toEqual(res);
+        expect(r.spawnCount).toBe(0);
+
+        // Replay same requestID with a candidate MUST fail with REQUEST_ID_CONFLICT.
+        const conflict = await r.client.request('POST', '/tasks', {
+            ...readOnlyWithoutCandidate(reqID),
+            execution: { mode: 'read-only', candidate: { kind: 'commit', commit: 'a'.repeat(40) } },
+        }, grant);
+        expect(conflict).toMatchObject({ ok: false, error: { code: 'REQUEST_ID_CONFLICT' } });
+
+        // Receipt lookup before and after Gateway restart returns settled dispatch:not_sent.
+        expect(await r.client.request('GET', `/requests/${reqID}`, undefined, grant)).toEqual(res);
+        await r.restartGateway();
+        expect(await r.client.request('GET', `/requests/${reqID}`, undefined, grant)).toEqual(res);
+        expect(await r.client.request('POST', '/tasks', readOnlyWithoutCandidate(reqID), grant)).toEqual(res);
+        expect(r.spawnCount).toBe(0);
+    });
+
+    it('certifies legacy worker CANDIDATE_REQUIRED envelopes without dispatch, settles late replies, and blocks forged/reoffered/conflicting refusals', async () => {
+        const r = await setup({ timeoutMs: 200, offerRetryMs: 100 }), grant = await r.connect();
+        const poll = () => r.workerClient.request('POST', '/worker/poll', { protocol: 1 });
+        await poll();
+
+        // 1) Legacy worker omits dispatch on CANDIDATE_REQUIRED; gateway still certifies not_sent.
+        const legacyID = 'legacy-worker-ro';
+        const legacyPending = r.client.request('POST', '/tasks', readOnlyWithoutCandidate(legacyID), grant);
+        let legacyJob;
+        do { legacyJob = (await poll()).data; } while (!legacyJob);
+        expect((await r.workerClient.request('POST', '/worker/result', {
+            jobID: legacyJob.id,
+            result: { version: 1, ok: false, error: { code: 'CANDIDATE_REQUIRED', retryable: false } },
+        })).ok).toBe(true);
+        expect(await legacyPending).toEqual({
+            version: 1,
+            ok: false,
+            dispatch: 'not_sent',
+            requestID: legacyID,
+            error: { code: 'CANDIDATE_REQUIRED', retryable: false },
+        });
+
+        // 2) Timed-out POST + late worker CANDIDATE_REQUIRED still settles intent for GET /requests/:id.
+        const lateID = 'late-ro-refusal';
+        const latePending = r.client.request('POST', '/tasks', readOnlyWithoutCandidate(lateID), grant);
+        let lateJob;
+        do { lateJob = (await poll()).data; } while (!lateJob);
+        expect(await latePending).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE_OR_UNKNOWN' } });
+        expect((await r.workerClient.request('POST', '/worker/result', {
+            jobID: lateJob.id,
+            result: { version: 1, ok: false, error: { code: 'CANDIDATE_REQUIRED', retryable: false } },
+        })).ok).toBe(true);
+        expect(await r.client.request('GET', `/requests/${lateID}`, undefined, grant)).toEqual({
+            version: 1,
+            ok: false,
+            dispatch: 'not_sent',
+            requestID: lateID,
+            error: { code: 'CANDIDATE_REQUIRED', retryable: false },
+        });
+
+        // 3) Conflicting refusal (CANDIDATE_REQUIRED on legacy mode) and forged dispatch:not_sent on OPTION_DENIED are NEVER promoted.
+        for (const [id, body, workerResult] of [
+            ['conflict-legacy', { requestID: 'conflict-legacy', machineID: 'machineA', projectID: 'projectA' },
+                { version: 1, ok: false, dispatch: 'not_sent', error: { code: 'CANDIDATE_REQUIRED', retryable: false } }],
+            ['forged-option', { requestID: 'forged-option', machineID: 'machineA', projectID: 'projectA' },
+                { version: 1, ok: false, dispatch: 'not_sent', error: { code: 'OPTION_DENIED', retryable: false } }],
+        ] as const) {
+            const p = r.client.request('POST', '/tasks', body, grant);
+            let job;
+            do { job = (await poll()).data; } while (!job);
+            await r.workerClient.request('POST', '/worker/result', { jobID: job.id, result: workerResult });
+            const reply = await p;
+            expect(reply.ok).toBe(false);
+            expect(reply).not.toHaveProperty('dispatch');
+            expect(r.gateway.store.get(`intent:${grant}:${id}`).state).toBe('unknown');
+        }
+    });
+});

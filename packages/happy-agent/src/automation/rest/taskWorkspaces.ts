@@ -266,7 +266,7 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
     if (!workspace) {
         if (realpathSync(input.root) !== input.root) throw new ApiError('PROJECT_PATH_CHANGED',403);
         const candidate = execution.candidate;
-        if (execution.mode === 'read-only' && !candidate) throw new ApiError('CANDIDATE_REQUIRED', 409);
+        if (execution.mode === 'read-only' && !candidate) throw new ApiError('CANDIDATE_REQUIRED', 409, 'not_sent');
         let repository: string = input.root, baseCommit: string | undefined, candidateTree: string | undefined;
         try { repository = realpathSync(resolve(input.root,await gitAsync(input.root,['rev-parse','--git-common-dir']))); }
         catch { if (!['legacy','integration'].includes(execution.mode)) throw new ApiError('WORKTREE_REQUIRES_GIT'); repository = input.root; }

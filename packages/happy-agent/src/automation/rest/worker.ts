@@ -2009,7 +2009,19 @@ export class HTTPWorkerRunner {
         try { result = await this.worker.execute(job); }
         catch (error) {
             if (error instanceof QueueLedgerError) reportQueueError?.(error);
-            result = { version: 1, ok: false, error: { code: error instanceof ApiError || error instanceof ControlError ? error.code : 'UNAVAILABLE_OR_UNKNOWN', retryable: false } };
+            const code = error instanceof ApiError || error instanceof ControlError ? error.code : 'UNAVAILABLE_OR_UNKNOWN';
+            const execution = job.command.execution as { mode?: unknown; candidate?: unknown } | undefined;
+            const requestID = typeof job.command.requestID === 'string' ? job.command.requestID : undefined;
+            const preCreateNotSent = job.command.method === 'tasks.create'
+                && error instanceof ApiError && error.code === 'CANDIDATE_REQUIRED' && error.dispatch === 'not_sent'
+                && execution?.mode === 'read-only' && execution.candidate === undefined
+                && !!requestID && !this.worker.queue.workspaces(job.grantID).some(w => w.id === hash(`${job.grantID}\n${requestID}`));
+            result = {
+                version: 1,
+                ok: false,
+                ...(preCreateNotSent ? { dispatch: 'not_sent' as const, requestID } : {}),
+                error: { code, retryable: false },
+            };
         }
         const projected = projectResponse(result, job.command.method === 'projects.remote-ref');
         if (job.createAttempt && canonicalBody((result as {closedCreate?: unknown}).closedCreate) === canonicalBody(job.createAttempt))

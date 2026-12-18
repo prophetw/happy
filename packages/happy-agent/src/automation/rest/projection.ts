@@ -90,5 +90,9 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
         if (!evidence.success) throw new ApiError('INVALID_WORKER_RESPONSE', 502);
         return { version: 1, ok: true, data: evidence.data };
     }
-    return project(input,0) as Record<string, unknown>;
+    const projected = project(input,0) as Record<string, unknown>;
+    if (object.ok === false && (input as { dispatch?: unknown }).dispatch === 'not_sent') {
+        projected.dispatch = 'not_sent';
+    }
+    return projected;
 }

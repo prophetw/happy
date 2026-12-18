@@ -140,7 +140,7 @@ export const querySchema = z.object({
 export const sessionReadQuerySchema = querySchema.safeExtend({ view: z.literal('compact').optional() })
     .refine(q => !q.view || q.cursor === undefined && q.after_seq === undefined);
 export class ApiError extends Error {
-    constructor(readonly code: string, readonly status = 400) { super(code); }
+    constructor(readonly code: string, readonly status = 400, readonly dispatch?: 'not_sent') { super(code); }
 }
 export class WorkspaceAdmissionError extends ApiError {
     constructor(code: string) {

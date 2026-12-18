@@ -23,7 +23,7 @@ import { lockGateway } from './gatewayLock';
 import { retiredTextError, storedExecutionSchema } from './execution';
 import { ApiError, directoryProjectID, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
-export type Intent = { supplement?: { sendRequestID: string; turnID?: string; delivery?: string }; requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
+export type Intent = { supplement?: { sendRequestID: string; turnID?: string; delivery?: string }; requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; errorCode?: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
 export type SendAttempt = { id: string; digest: string; previous: string | null; sessionID: string };
 export type Job = { id: string; workerID: string; grantID: string; command: Record<string, unknown>; createAttempt?: CreateAttempt; sendAttempt?: SendAttempt; deadline: number };
 const fencedSend = 'send-v1:';
@@ -50,6 +50,19 @@ const failure = (code: string) => ({ version: 1, ok: false, error: { code, retry
 // Authorization, storage, and transport errors may also occur after the queue commit.
 const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
     'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED']);
+function isDeterministicPreCreateNotSent(command: Record<string, unknown>, result: Record<string, unknown>) {
+    if (command.method !== 'tasks.create' || result.ok !== false) return false;
+    const error = result.error as { code?: unknown; retryable?: unknown } | undefined;
+    if (error?.code !== 'CANDIDATE_REQUIRED' || error.retryable !== false) return false;
+    const execution = command.execution as { mode?: unknown; candidate?: unknown } | undefined;
+    return execution?.mode === 'read-only' && execution.candidate === undefined;
+}
+function settledPreCreateNotSent(intent: Intent) {
+    if (intent.method !== 'tasks.create' || intent.state !== 'not_sent'
+        || intent.errorCode !== 'CANDIDATE_REQUIRED' || intent.sessionID) return undefined;
+    return { version: 1, ok: false, dispatch: 'not_sent' as const, requestID: intent.requestID,
+        error: { code: intent.errorCode, retryable: false } };
+}
 function boundSendReceipt(grantID: string, command: Record<string, unknown>, result: Record<string, unknown>) {
     if (result.ok !== true || !result.data || typeof result.data !== 'object') return false;
     const data = result.data as Record<string, unknown>;
@@ -294,6 +307,12 @@ export function createGateway(options: GatewayOptions) {
             // A receipt must not certify an undelivered job that a later poll could still take.
             const waiting = [...jobs.values()].some(j => !j.delivered && j.grantID === c.id && j.intent?.requestID === requestID);
             if (waiting) return unknown();
+            const settledRejection = settledPreCreateNotSent(intent);
+            if (settledRejection) {
+                grants.checkMethod(c, intent.method);
+                if (intent.projectID && !scopeProjectIDs(c).includes(intent.projectID)) throw new ApiError('SCOPE_DENIED', 403);
+                return settledRejection;
+            }
             if (lookup && intent.claimID === null) {
                 grants.checkMethod(c, intent.method);
                 if (intent.projectID && !scopeProjectIDs(c).includes(intent.projectID)) throw new ApiError('SCOPE_DENIED', 403);
@@ -648,6 +667,8 @@ export function createGateway(options: GatewayOptions) {
         grants.checkMethod(c, method);
         const intent = store.get<Intent>(intentKey(c, requestID));
         if (!intent || intent.requestID !== requestID || intent.grantID !== grantID || intent.claimID === null) throw new ApiError('NOT_FOUND', 404);
+        const settledRejection = method === 'requests.get' ? settledPreCreateNotSent(intent) : undefined;
+        if (settledRejection) return settledRejection;
         if (method !== 'requests.get' && input.params.sessionID !== intent.sessionID) throw new ApiError('SCOPE_DENIED', 403);
         const command = method === 'requests.get' ? { version: 1, method, requestID } : { version: 1, method, ...input.params };
         const result = await dispatch(c, command, undefined, undefined, undefined, true);
@@ -776,7 +797,7 @@ export function createGateway(options: GatewayOptions) {
         if (body.machineID !== c.machineID || !scopeProjectIDs(c).includes(body.projectID)) throw new ApiError('SCOPE_DENIED', 403);
         const result = await invoke(c, { method: 'tasks.create', requestID: body.requestID, machineID: c.machineID, projectID: body.projectID,
             ...(body.title ? { title: body.title } : {}), ...(body.options ? { options: body.options } : {}), ...(body.execution ? { execution: body.execution } : {}) }, true, reply);
-        return reply.code(result?.ok ? 200 : result?.dispatch === 'not_sent' ? 503 : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
+        return reply.code(result?.ok ? 200 : result?.dispatch === 'not_sent' ? (result?.error?.code === 'CANDIDATE_REQUIRED' ? 409 : 503) : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
     });
     for (const [suffix, methodName] of [['messages', 'sessions.send'], ['cancel', 'sessions.cancel']] as const) {
         app.post<{ Params: { id: string } }>(`${base}/sessions/:id/${suffix}`, async (req, reply) => {
@@ -801,7 +822,10 @@ export function createGateway(options: GatewayOptions) {
     });
     app.get<{ Params: { id: string } }>(`${base}/requests/:id`, async (req, reply) => {
         const c = active(req, 'requests.get'), requestID = identifier.parse(req.params.id);
-        return invoke(c, { method: 'requests.get', requestID }, false, reply);
+        const result = await invoke(c, { method: 'requests.get', requestID }, false, reply);
+        if (result?.ok === false && result?.dispatch === 'not_sent' && result?.error?.code === 'CANDIDATE_REQUIRED')
+            return reply.code(409).send(result);
+        return result;
     });
     app.post(`${base}/worker/poll`, async req => {
         const p = proof(req, 'worker'), registration = p.registration as WorkerRegistration;
@@ -934,6 +958,8 @@ export function createGateway(options: GatewayOptions) {
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         jobGrant(job);
         const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
+        // Gateway alone certifies dispatch:'not_sent' for proven pre-admission refusals.
+        delete result.dispatch;
         if (job.command.method === 'sessions.send' && !boundSendReceipt(job.grantID, job.command, result)) {
             // Check or result transport can fail on either side of enqueue. A fault
             // is not an admission receipt. A definitive pre-admission refusal may
@@ -942,6 +968,20 @@ export function createGateway(options: GatewayOptions) {
             if (result.ok !== false || job.reoffered || !code || !sendPreAdmissionRefusals.has(code))
                 return ok({ accepted: true });
             if (code === 'QUEUE_CAPACITY_EXCEEDED') result.dispatch = 'not_sent';
+        }
+        if (job.command.method === 'tasks.create' && !job.reoffered && isDeterministicPreCreateNotSent(job.command, result)) {
+            const requestID = typeof job.command.requestID === 'string' ? job.command.requestID : undefined;
+            const key = requestID ? `intent:${job.grantID}:${requestID}` : undefined;
+            const record = key ? store.get<Intent>(key) : null;
+            if (!record || (record.claimID === job.id && !record.sessionID && (record.state === 'unknown' || record.state === 'not_sent'))) {
+                result.dispatch = 'not_sent';
+                if (requestID) result.requestID = requestID;
+                if (key && record && record.state === 'unknown') {
+                    record.state = 'not_sent';
+                    record.errorCode = 'CANDIDATE_REQUIRED';
+                    store.set(key, record);
+                }
+            }
         }
         const attempt = job.createAttempt;
         const closed = (body.result as { closedCreate?: unknown }).closedCreate;
