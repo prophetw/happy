@@ -5,6 +5,7 @@
         "cli": "pnpm --filter happy cli",
         "dot:up": "node ./scripts/dot-source.mjs up",
         "dot:down": "node ./scripts/dot-source.mjs down",
+        "dot:release": "node ./scripts/dot-quick-release.mjs",
         "release": "./scripts/happy-release",
         "web": "pnpm --filter happy-app web",
         "app-logs": "pnpm --filter happy-app-logs start",

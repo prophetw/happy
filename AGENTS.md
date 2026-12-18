@@ -1,6 +1,6 @@
 # 个人 Fork 维护说明（prophetw/happy）
 
-**所有 Agent 共用 [统一发布指南](docs/release.md) 和 `scripts/happy-release`。** 先读 DEPLOY.md 和 release 技能。默认 plan。Web、8989、Windows、Android、iOS 使用同一入口，回退也用原请求。不要把历史命令、临时脚本、已有 node_modules、手工 Expo 导出或跳过生命周期的安装当成发布流程。Worker、Relay 和宿主仍用指南指定的专用入口。保留构建时记录的 seal、来源、目标、验证和回执，切勿输出凭据。
+**所有 Agent 共用 [统一发布指南](docs/release.md) 和 `scripts/happy-release`；4090Wsl2 日常跨仓增量发布统一在 `/home/dev/code/happy` 或 `/home/dev/code/testLoop` 手动执行 `pnpm run dot:release`（只读预览加 `--dry-run`，结构化输出加 `--json`，不安装 Git 钩子）。** 先读 DEPLOY.md 和 release 技能。`pnpm run dot:release` 复用 `scripts/happy-release`、TestLoop `dot-deploy.mjs` 与 `worker-release.py` 等既有受管通道，自动完成全部 11 个组件的增量差异识别、依赖排序、构建复用、校验、冷备、切换、回读与失败回退（iOS/Android OTA 严格限现有预览/内部渠道并标待真机验收，原生 APK/IPA/Windows 与 TestFlight 仍按 `scripts/happy-release` 单独执行）。不要把历史命令、临时脚本或跳过门禁的手工命令当成发布流程。保留构建时记录的 seal、来源、目标、验证和回执，切勿输出凭据。
 
 客户端发布遵循 docs/release.md 的受管流程。复用干净检出，build 使用唯一 --request，保存原 seal。发布、live 和独立验收后执行同一请求的 accept，自动尝试按目标回收。保留当前和至少两个可恢复前版。只读盘点使用 scripts/happy-release disk 和按目标 gc。未授权不得执行 --apply、启用定时任务或删除历史目录。分别记录发布、验收、回收、空间变化和跳过原因。
 

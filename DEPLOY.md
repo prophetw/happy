@@ -1,6 +1,6 @@
 # 个人 Fork 部署入口（prophetw/happy）
 
-**当前个人发布以 [中文部署指南](docs/release.md) 为准**，从仓库根调用 `scripts/happy-release --help`。见[补丁、事故与入口审计](docs/release-audit.md)。以下日期记录仅供追溯。Web 使用同一个本机网关的公网和 Tailscale 两个入口，8989 单独发布。不得从历史记录复制切换命令。
+**当前个人发布以 [中文部署指南](docs/release.md) 为准**，单目标精细控制从仓库根调用 `scripts/happy-release --help`。日常 4090Wsl2 跨仓增量发布可在 `/home/dev/code/happy` 或 `/home/dev/code/testLoop` 任意一仓手动执行同一条命令 `pnpm run dot:release`（无必填参数，只读预览加 `--dry-run` / `--json`，不装 Git 钩子），由 `scripts/dot-quick-release.mjs` 统一委派至 TestLoop `scripts/dot-quick-release.mjs`，按线上基线增量发布 Relay、Control、Worker/CLI、Owner、Host/Producer、正式 Web（本机/公网/Tailscale）、8989、iOS preview OTA、Android internal OTA 与 `testloop-lifecycle`（OTA 严格限预览/内部渠道并标记待真机验收，原生包与 TestFlight 仍走 `scripts/happy-release`）。见[补丁、事故与入口审计](docs/release-audit.md)。以下日期记录仅供追溯。Web 使用同一个本机网关的公网和 Tailscale 两个入口，8989 单独发布。不得从历史记录复制切换命令。
 
 客户端发布遵循 docs/release.md 的受管流程。复用干净检出，build 使用唯一 --request，保存原 seal。发布、live 和独立验收后执行同一请求的 accept，自动尝试按目标回收。保留当前和至少两个可恢复前版。只读盘点使用 scripts/happy-release disk 和按目标 gc。未授权不得执行 --apply、启用定时任务或删除历史目录。分别记录发布、验收、回收、空间变化和跳过原因。
 
