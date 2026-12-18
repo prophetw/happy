@@ -99,9 +99,10 @@ export type HostReadInspectJob = Job & {
         method: 'owner.host-read-inspect';
         access?: DotAccess;
         catalogPolicyDigest?: string;
+        catalogOnly?: true;
         userID: string;
         machineID: string;
-        path: string;
+        path?: string;
     };
 };
 
@@ -250,6 +251,9 @@ export function inspectWorkerHostPath(
         || job.command.machineID !== registration.machineID || job.deadline <= now()) {
         throw new ApiError('SCOPE_DENIED', 403);
     }
+    if (typeof job.command.path !== 'string') {
+        throw new ApiError('HOST_READ_INVALID_PATH', 400);
+    }
     const home = options?.homeDir ?? homedir();
     const expanded = expandRawHostPath(job.command.path, home);
     const extraForbiddenDirs = options?.extraForbiddenDirs ?? defaultExtraForbiddenDirs();
@@ -347,10 +351,12 @@ export class HostReadManager {
         };
     }
 
-    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string, access?: DotAccess, options = false): Promise<Inspection> {
+    async inspectPath(worker: WorkerRegistration, userID: string, rawPath: string | undefined, access?: DotAccess, options = false): Promise<Inspection> {
         if (worker.userID !== userID) throw new ApiError('SCOPE_DENIED', 403);
         if (this.pendingInspects.size >= 32) throw new ApiError('RATE_LIMITED', 429);
-        const path = rawHostPathSchema.parse(rawPath);
+        const catalogOnly = rawPath === undefined;
+        if (catalogOnly && (!options || !access)) throw new ApiError('HOST_READ_INVALID_PATH', 400);
+        const path = catalogOnly ? undefined : rawHostPathSchema.parse(rawPath);
         const id = randomUUID();
         return new Promise<Inspection>((resolve, reject) => {
             const job: HostReadInspectJob = {
@@ -358,8 +364,14 @@ export class HostReadManager {
                 workerID: worker.id,
                 grantID: 'owner-host-read-inspect',
                 deadline: this.now() + this.inspectTimeoutMs,
-                command: { method: 'owner.host-read-inspect', userID, machineID: worker.machineID, path, ...(access && { access }),
-                    ...(options && { catalogPolicyDigest: hash(canonicalBody(worker.launchOptions ?? null)) }) },
+                command: {
+                    method: 'owner.host-read-inspect',
+                    userID,
+                    machineID: worker.machineID,
+                    ...(path !== undefined ? { path } : { catalogOnly: true as const }),
+                    ...(access && { access }),
+                    ...(options && { catalogPolicyDigest: hash(canonicalBody(worker.launchOptions ?? null)) }),
+                },
             };
             const timer = setTimeout(() => {
                 this.pendingInspects.delete(id);
@@ -434,6 +446,14 @@ export class HostReadManager {
             const status = code === 'UNSUPPORTED_VERSION' ? 426 : code === 'MACHINE_UNAVAILABLE' ? 503
                 : code === 'DIRECTORY_NOT_FOUND' ? 404 : code === 'NOT_A_DIRECTORY' || code === 'HOST_READ_INVALID_PATH' ? 400 : 403;
             inspect.reject(new ApiError(code, status));
+            return;
+        }
+        if (inspect.job.command.catalogOnly) {
+            if (!body.inspect.catalog) {
+                inspect.reject(new ApiError('UNSUPPORTED_VERSION', 426));
+                return;
+            }
+            inspect.resolve({ canonicalDirectory: '', catalog: body.inspect.catalog });
             return;
         }
         const canonicalDirectory = body.inspect.canonicalDirectory;

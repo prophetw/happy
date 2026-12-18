@@ -1,5 +1,20 @@
 import * as z from 'zod';
 
+const dispatchOverrideIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const dispatchOverrideOptionSchema = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
+const dispatchOverrideModelSchema = z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/);
+
+/** Authenticated single-turn dispatch override chosen near the Dot composer. */
+export const DotDispatchOverrideSchema = z.object({
+  machineID: dispatchOverrideIdSchema.optional(),
+  directory: z.string().min(2).max(4096).optional(),
+  agent: dispatchOverrideOptionSchema.optional(),
+  model: dispatchOverrideModelSchema.optional(),
+  effort: dispatchOverrideOptionSchema.optional(),
+  workspace: z.enum(['keep', 'reclaim', 'deliver']).optional(),
+}).strict();
+export type DotDispatchOverride = z.infer<typeof DotDispatchOverrideSchema>;
+
 export const MessageMetaSchema = z.object({
   sentFrom: z.string().optional(),
   /** The local-action reminder explicitly answered by this user message. */
@@ -7,6 +22,8 @@ export const MessageMetaSchema = z.object({
   /** Source Dot work-item identity when continuing an interrupted task from its execution session. */
   dotTaskId: z.string().min(1).max(128).optional(),
   dotSendRequestId: z.string().min(1).max(128).optional(),
+  /** Single-turn Dot dispatch override (applies to this message only, never mutates defaults). */
+  dispatchOverride: DotDispatchOverrideSchema.optional(),
   /** The sending client expects an agent acceptance or rejection receipt. */
   expectsAcceptance: z.boolean().optional(),
   /** The sending client observed an existing turn blocking this message. */

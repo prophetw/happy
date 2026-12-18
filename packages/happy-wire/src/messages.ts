@@ -1,6 +1,6 @@
 import * as z from 'zod';
 import { sessionEnvelopeSchema } from './sessionProtocol';
-import { MessageMetaSchema, type MessageMeta } from './messageMeta';
+import { DotDispatchOverrideSchema, MessageMetaSchema, type DotDispatchOverride, type MessageMeta } from './messageMeta';
 import { AgentMessageSchema, UserMessageSchema } from './legacyProtocol';
 
 export const SessionMessageContentSchema = z.object({
@@ -18,8 +18,8 @@ export const SessionMessageSchema = z.object({
   updatedAt: z.number(),
 });
 export type SessionMessage = z.infer<typeof SessionMessageSchema>;
-export { MessageMetaSchema };
-export type { MessageMeta };
+export { DotDispatchOverrideSchema, MessageMetaSchema };
+export type { DotDispatchOverride, MessageMeta };
 
 export const SessionProtocolMessageSchema = z.object({
   role: z.literal('session'),

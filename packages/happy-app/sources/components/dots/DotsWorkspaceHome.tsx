@@ -416,6 +416,30 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {editing?.settings && preferences.value && !modelOptions.some(option => option.code === editing.settings?.model
                         && option.thinkingLevels.includes(editing.settings.effort)) && <Text style={s.muted}>已保存的对话选择当前不可选。修改其他设置会保留原选择。</Text>}
                     </>}
+                    {editing && snapshot?.defaultMachines !== undefined ? (
+                        <View testID="dots-form-unified-machine-entry" style={{ gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh }}>
+                            <Text style={{ color: theme.colors.text, fontSize: 14, fontWeight: '600' }}>机器、默认派活与快捷目录</Text>
+                            <Text style={s.muted}>
+                                默认机器：{snapshot.defaultMachines[editing.id] ? machineLabel(snapshot.defaultMachines[editing.id]) : '未指定（按轮/自动）'}
+                                {' · '}可用机器：{snapshot.allowedMachines?.[editing.id] ? `已选 ${snapshot.allowedMachines[editing.id].length} 台` : '全部可见机器'}
+                                {' · '}快捷目录：{(snapshot.projectBindings?.[editing.id] ?? []).length} 个
+                            </Text>
+                            <Text style={s.muted}>常用机器启用、Agent 范围、按机默认模型与快捷目录已集中到该 Dot 的「本 Dot → 机器与派活」，避免重复配置。</Text>
+                            <Pressable
+                                testID="dots-form-open-dot-machines"
+                                accessibilityRole="button"
+                                accessibilityLabel="前往本 Dot 配置机器与派活"
+                                onPress={() => {
+                                    const targetDot = editing;
+                                    closeEdit();
+                                    void openDot(targetDot);
+                                }}
+                                style={[s.button, { alignSelf: 'flex-start' }]}
+                            >
+                                <Text style={{ color: theme.colors.textLink, fontWeight: '600' }}>打开「{editing.name}」配置机器与派活</Text>
+                            </Pressable>
+                        </View>
+                    ) : <>
                     {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing} machineLabel={machineLabel}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
@@ -425,6 +449,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         projects={selectedProjects} invalidChanges={invalidChanges}
                         discardChange={id => setDispatchChanges(rows => rows.filter(row => row.machineID !== id))}
                         options={dispatchOptions} disabled={!data.ready || Boolean(formPending)} />}
+                    </>}
                      <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
                         style={[s.input, { minHeight: 110, textAlignVertical: 'top' }]} />

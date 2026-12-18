@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { workspaceDiscardCreateSchema, workspaceDiscardTaskSchema } from '@slopus/happy-wire';
 import { apiSocket } from './apiSocket';
-import { dotSupplementReceipt, dotDispatchCatalog, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
+import { dotSupplementReceipt, dotDispatchCatalog, dotDispatchDefaults, dotDispatchTarget, dotMachineProject, dotProjectSummary, dotProjectKey, dotProjectRevision, TestloopDotsSnapshotSchema, type DotDispatchTarget, type TestloopDotsSnapshot } from './testloopDots';
 
 export type DotWorkGroupPage = { offset: number; key: string };
 export type DotWorkViewQuery = {
@@ -84,6 +84,92 @@ export async function readDotDispatchOptions(sessionId: string, workspaceId: str
         || (target ? !('target' in parsed.data) || parsed.data.target.connectionID !== target.connectionID
             || parsed.data.target.machineID !== target.machineID : !('targets' in parsed.data))) {
         throw new Error('dots_dispatch_read_unconfirmed');
+    }
+    return parsed.data;
+}
+
+const dotDispatchShortcutSchema = z.object({
+    machineID: dotMachineProject.shape.machineID,
+    projectID: dotMachineProject.shape.projectID,
+    directory: z.string().min(1).max(4096),
+    alias: z.string().max(48).optional(),
+});
+
+const dotDispatchMachineAccessSchema = z.object({
+    revision: z.number().int().nonnegative(),
+    roots: z.array(z.string()).nullable(),
+    denied: z.array(z.string()),
+});
+
+const dotDispatchMachineItemSchema = z.object({
+    workerID: dotMachineProject.shape.machineID,
+    machineID: dotMachineProject.shape.machineID,
+    name: z.string(),
+    isController: z.boolean(),
+    online: z.boolean(),
+    ownerPaths: z.boolean(),
+    hostReadSupported: z.boolean(),
+    enabled: z.boolean(),
+    isDefault: z.boolean(),
+    taskBlocker: z.string().nullable(),
+    controlBlocker: z.string().nullable().optional(),
+    defaultDirectory: z.string().max(4096).optional(),
+    directoryRoots: z.array(z.string().max(4096)).optional(),
+    allowedAgents: z.array(z.string()).nullable(),
+    defaultDispatch: dotDispatchDefaults.nullable(),
+    explicitDefaultDispatch: dotDispatchDefaults.nullable().optional(),
+    shortcuts: z.array(dotDispatchShortcutSchema),
+    access: dotDispatchMachineAccessSchema.optional(),
+    rawCatalog: dotDispatchCatalog.optional(),
+    catalog: dotDispatchCatalog.optional(),
+    catalogUnavailable: z.enum(['offline', 'blocked', 'denied', 'unknown']).optional(),
+});
+
+const dotDispatchConfigReply = z.object({
+    schemaVersion: z.literal(1),
+    workspaceId: z.string().uuid(),
+    requestId: z.string().uuid(),
+    dotId: z.string().uuid(),
+    ok: z.literal(true),
+    editVersion: dotProjectRevision,
+    controllerMachineID: dotMachineProject.shape.machineID.nullable(),
+    defaultMachineID: dotMachineProject.shape.machineID.nullable(),
+    allowedMachines: z.array(dotMachineProject.shape.machineID).nullable(),
+    hasLegacyDispatchDefaults: z.boolean(),
+    shortcuts: z.array(dotDispatchShortcutSchema),
+    machines: z.array(dotDispatchMachineItemSchema),
+});
+
+export type DotDispatchShortcut = z.infer<typeof dotDispatchShortcutSchema>;
+export type DotDispatchMachineItem = z.infer<typeof dotDispatchMachineItemSchema>;
+export type DotDispatchConfig = z.infer<typeof dotDispatchConfigReply>;
+export type ReadDotDispatchConfig = (dotId: string, probeMachineID?: string) => Promise<DotDispatchConfig>;
+
+export async function readDotDispatchConfig(
+    sessionId: string,
+    workspaceId: string,
+    requestId: string,
+    dotId: string,
+    probeMachineID?: string,
+): Promise<DotDispatchConfig> {
+    const reply = await requestWorkspaceRead(sessionId, {
+        schemaVersion: 1,
+        action: 'dot-dispatch-config',
+        workspaceId,
+        requestId,
+        dotId,
+        ...(probeMachineID ? { probeMachineID } : {}),
+    }, 20_000);
+    const err = (reply as { ok?: unknown; error?: unknown } | null)?.error;
+    if (err === 'workspace_invalid_request') {
+        throw new Error('dot_dispatch_config_unsupported');
+    }
+    if ((reply as { ok?: unknown } | null)?.ok === false && typeof err === 'string') {
+        throw new Error(err);
+    }
+    const parsed = dotDispatchConfigReply.safeParse(reply);
+    if (!parsed.success || parsed.data.workspaceId !== workspaceId || parsed.data.requestId !== requestId || parsed.data.dotId !== dotId) {
+        throw new Error('dots_dispatch_config_unconfirmed');
     }
     return parsed.data;
 }

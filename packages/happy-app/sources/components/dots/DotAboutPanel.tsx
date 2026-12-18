@@ -10,6 +10,7 @@ import { useAllMachines } from '@/sync/storage';
 import { machineLabels } from '@/sync/machineLabel';
 import { DotAvatar } from './DotAvatar';
 import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import { DotMachinesAndDispatchPanel, type DotMachinesDispatchEditor } from './DotMachinesAndDispatchPanel';
 import {
     buildDotDispatchUpdatePayload,
     invalidDotDispatchChanges,
@@ -92,13 +93,14 @@ type DispatchDraft = {
     error?: string;
 };
 
-export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machineDefaults, projects }: {
+export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
     dot: TestloopDot;
     editor?: InstructionEditor;
     global?: { server: string; token: string; openEditor: () => void };
     workerGlobal?: { server: string; token: string; openEditor: () => void };
     workerEditor?: WorkerInstructionEditor;
     dispatchEditor?: DispatchDefaultsEditor;
+    machinesDispatchEditor?: DotMachinesDispatchEditor;
     machineDefaults?: readonly DotMachineDispatchDefault[];
     projects?: readonly DotMachineProject[];
 }) {
@@ -107,6 +109,7 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
     const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
     const [expanded, setExpanded] = React.useState(false);
     const [workerExpanded, setWorkerExpanded] = React.useState(false);
+    const [unifiedUnsupported, setUnifiedUnsupported] = React.useState(false);
     const [edit, setEdit] = React.useState<Draft | null>(null);
     const [workerEdit, setWorkerEdit] = React.useState<Draft | null>(null);
     const [dispatchEdit, setDispatchEdit] = React.useState<DispatchDraft | null>(null);
@@ -359,6 +362,13 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 {editButton('编辑全局指令', global.openEditor)}
             </View>}
         </View>
+        {machinesDispatchEditor && !unifiedUnsupported ? (
+            <DotMachinesAndDispatchPanel
+                dotId={dot.id}
+                editor={machinesDispatchEditor}
+                onUnsupported={() => setUnifiedUnsupported(true)}
+            />
+        ) : (
         <View testID="dot-about-dispatch-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <Text accessibilityRole="header" style={heading}>默认派活设置</Text>
@@ -417,6 +427,7 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 </> : renderDispatchSummaryCard(dispatch ?? null)}
             </View>}
         </View>
+        )}
         {(workerGlobal || workerEditor || dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>接单指令（发给接单 Agent）</Text>
             <Text style={muted}>仅作执行指导在首次派发时附入接单正文；留空即不附，不改变执行器原生配置、权限、项目或机器边界。</Text>

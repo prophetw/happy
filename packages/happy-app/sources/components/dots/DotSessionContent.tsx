@@ -31,6 +31,9 @@ import { localMainStatus } from './workspaceLocalMainText';
 import { DotWorkspaceCloseout } from './DotWorkspaceCloseout';
 import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
+import { DotComposerDispatchBar } from './DotComposerDispatchBar';
+import type { DotDispatchOverride } from '@slopus/happy-wire';
+import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import { DotTodoPanel } from './DotTodoPanel';
 import { DotObservationPanel } from './DotObservationPanel';
 import { dotPanelColors, dotPanelRowAccent } from './dotPanelColors';
@@ -82,10 +85,27 @@ function taskWorkspaceSummary(execution?: {
     return execution.reclaimPolicy === 'automatic' ? '工作区可自动回收' : '工作区回收方式待确认';
 }
 
+const dispatchSourceLabels: Record<string, string> = {
+    override: '本轮单次覆盖',
+    directive: '首行 /dispatch',
+    spoken: '自然语言指定',
+    pending: '待办延续选择',
+    defaults: '本机默认配置',
+    worker: '跟随 Worker 默认',
+    tool: '工具参数',
+    ambient: '既有授权上下文',
+};
+
+export type DotComposerDispatchBridge = {
+    dispatchBar: React.ReactNode;
+    dispatchOverride: DotDispatchOverride | null;
+    onClearDispatchOverride: () => void;
+};
+
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
 export function DotSessionContent({ session, metadata, active, children, topInset = 0, retired = false }: {
     session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
-    children: (request: { id: string; text: string } | null) => React.ReactNode; topInset?: number;
+    children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge) => React.ReactNode; topInset?: number;
 }) {
     const { theme } = useUnistyles();
     const { credentials, isAuthenticated } = useAuth(), server = getServerUrl();
@@ -125,12 +145,43 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [notice, setNotice] = React.useState<string | null>(null);
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
+    const [dispatchOverride, setDispatchOverride] = React.useState<DotDispatchOverride | null>(null);
+    const [dispatchConfig, setDispatchConfig] = React.useState<DotDispatchConfig | null>(null);
+    const [dispatchConfigLoading, setDispatchConfigLoading] = React.useState(false);
+    const [dispatchConfigUnsupported, setDispatchConfigUnsupported] = React.useState(false);
     const wide = width >= 920;
     const workVisible = !retired && Boolean(taskId || (wide ? expanded && sideTab === 'work' : tab === 'work'));
     const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId, workVisible);
+    const loadDispatchConfig = typeof data.loadDispatchConfig === 'function' ? data.loadDispatchConfig : undefined;
     const pending = data.pendingFor(metadata.dotId);
     const currentDots = React.useRef(data);
     currentDots.current = data;
+    const dispatchConfigEpoch = React.useRef(0);
+    React.useEffect(() => {
+        setDispatchOverride(null);
+        setDispatchConfig(null);
+        setDispatchConfigUnsupported(false);
+    }, [session.id, metadata.dotId]);
+    const refreshDispatchConfig = React.useCallback(async () => {
+        if (retired || !active || !data.ready || !loadDispatchConfig || dispatchConfigUnsupported) return;
+        const epoch = ++dispatchConfigEpoch.current;
+        setDispatchConfigLoading(true);
+        try {
+            const loaded = await loadDispatchConfig(metadata.dotId);
+            if (dispatchConfigEpoch.current === epoch) setDispatchConfig(loaded);
+        } catch (cause) {
+            if (dispatchConfigEpoch.current === epoch && cause instanceof Error && cause.message === 'dot_dispatch_config_unsupported') {
+                setDispatchConfigUnsupported(true);
+            }
+        } finally {
+            if (dispatchConfigEpoch.current === epoch) setDispatchConfigLoading(false);
+        }
+    }, [retired, active, data.ready, loadDispatchConfig, metadata.dotId, dispatchConfigUnsupported]);
+    React.useEffect(() => {
+        if (!retired && active && data.ready && loadDispatchConfig && !dispatchConfig && !dispatchConfigUnsupported) {
+            void refreshDispatchConfig();
+        }
+    }, [retired, active, data.ready, loadDispatchConfig, dispatchConfig, dispatchConfigUnsupported, refreshDispatchConfig]);
     const compactPanel = Platform.OS === 'web' || Platform.OS === 'ios' || Platform.OS === 'android';
     const narrowIos = Platform.OS === 'ios' && !wide;
     const wideRef = React.useRef(wide);
@@ -174,8 +225,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const selectedWorkId = React.useRef(selectedTask?.id);
     selectedWorkId.current = selectedTask?.id;
     const sessionMachineID = useSession(selectedTask?.executionSessionId ?? '')?.metadata?.machineId;
-    const taskMachineID = selectedTask?.workspaceCreation?.machineID ?? sessionMachineID;
+    const taskMachineID = selectedTask?.executionMachineID ?? selectedTask?.workspaceCreation?.machineID ?? sessionMachineID;
+    const taskExecutionDirectory = selectedTask?.executionDirectory ?? selectedTask?.execution?.directory;
     const taskMachine = useMachine(taskMachineID ?? '');
+    const controllerMachineID = snapshot?.controllerMachineID ?? dispatchConfig?.controllerMachineID ?? undefined;
+    const isTaskController = Boolean(taskMachineID && controllerMachineID && taskMachineID === controllerMachineID);
     React.useEffect(() => {
         if (taskRouteAfterDismiss && !selectedTask) setTaskRouteAfterDismiss(null);
     }, [selectedTask, taskRouteAfterDismiss]);
@@ -491,6 +545,26 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                         dotSessionId: session.id, expectedEditVersion, ...payload });
                 },
             } : undefined}
+            machinesDispatchEditor={canEditDotInAbout && editVersion && loadDispatchConfig && !dispatchConfigUnsupported ? {
+                scope: memoryBinding,
+                workspaceSessionId: metadata.workspaceSessionId,
+                blocked: !!pending,
+                editVersion,
+                loadConfig: loadDispatchConfig,
+                resultFor: data.resultFor,
+                checkReceipt: data.checkReceipt,
+                onSavedConfig: setDispatchConfig,
+                onOpenConnections: () => setManagingConnections(true),
+                onOpenAutomationSettings: () => router.push('/settings/automation' as Href),
+                onOpenDispatchModelsSettings: () => router.push('/settings/dispatch-models' as Href),
+                save: (requestId, expectedEditVersion, payload) => {
+                    const current = currentDots.current, directory = current.projection?.snapshot;
+                    if (!memoryIsCurrent() || !directory?.ok || directory.workspaceId !== metadata.workspaceId || current.pendingFor(profileDot.id))
+                        return Promise.resolve(false);
+                    return current.submit({ schemaVersion: 1, requestId, action: 'update', dotId: profileDot.id,
+                        dotSessionId: session.id, expectedEditVersion, ...payload });
+                },
+            } : undefined}
             workerEditor={canEditDotInAbout && snapshot?.workerInstructionEditor ? {
                 scope: memoryBinding, blocked: !!pending, resultFor: data.resultFor, checkReceipt: data.checkReceipt,
                 save: (requestId, expectedWorkerInstruction, workerInstruction) => {
@@ -793,15 +867,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {deliveryToggle}
         </>}
     </>;
-    const taskDetails = selectedTask && (selectedTask.dispatchOptions || selectedTask.projectID || selectedTask.execution) && <>
+    const taskDetails = selectedTask && (selectedTask.dispatchOptions || selectedTask.dispatchSource || selectedTask.projectID || selectedTask.execution || taskExecutionDirectory) && <>
         {compactPanel && action(showTaskDetails ? '收起技术详情' : '查看技术详情', () => setShowTaskDetails(value => !value), false, true)}
         {(!compactPanel || showTaskDetails) && <>
             {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
                 selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
-            ].filter(Boolean).join(' / ')}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
+            ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? `（来源：${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}）` : ''}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
+            {!selectedTask.dispatchOptions && selectedTask.dispatchSource && <Text style={muted}>配置来源：{dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}</Text>}
             {selectedTask.projectID && <Text style={muted}>项目：{selectedTask.projectID}</Text>}
+            {taskExecutionDirectory && <Text selectable style={muted}>执行目录：{taskExecutionDirectory}</Text>}
             {selectedTask.execution && <>
-                <Text selectable style={muted}>执行位置：{selectedTask.execution.directory}</Text>
                 {selectedTask.execution.branch && <Text selectable style={muted}>分支：{selectedTask.execution.branch}</Text>}
                 {selectedTask.execution.resultCommit && <Text selectable style={muted}>提交：{selectedTask.execution.resultCommit}</Text>}
                 {selectedTask.execution.dirty && <Text style={muted}>存在未提交改动，现场已保留</Text>}
@@ -910,7 +985,23 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         <View style={{ flex: 1, minHeight: 0, flexDirection: 'row' }}>
             <View style={{ flex: 1, display: wide || tab === 'chat' ? 'flex' : 'none', minWidth: 0 }}>
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
-                <ToolCallRendererContext.Provider value={renderDotMemoryTool}>{children(composeRequest)}</ToolCallRendererContext.Provider>
+                <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
+                    {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
+                        dispatchBar: <DotComposerDispatchBar
+                            config={dispatchConfig}
+                            loading={dispatchConfigLoading}
+                            override={dispatchOverride}
+                            onChange={setDispatchOverride}
+                            onRefreshConfig={() => void refreshDispatchConfig()}
+                            onOpenSettings={() => {
+                                selectTab('about');
+                                if (wide) setExpanded(true);
+                            }}
+                        />,
+                        dispatchOverride,
+                        onClearDispatchOverride: () => setDispatchOverride(null),
+                    } : undefined)}
+                </ToolCallRendererContext.Provider>
             </View>
             <View style={{ width: wide ? 320 : '100%', display: wide ? expanded ? 'flex' : 'none' : tab === 'chat' ? 'none' : 'flex', borderLeftWidth: wide ? 1 : 0, borderLeftColor: colors.divider }}>{panel}</View>
         </View>
@@ -929,12 +1020,22 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 {!narrowIos && selectedWorkActions}
                 {!narrowIos && selectedWorkFeedback}
             </>}
-            {selectedTask.timing?.deliveredAt === undefined && selectedTask.notificationState !== 'accepted' &&
-                (selectedTask.notificationState === 'queued'
-                    ? <Text style={muted}>原 Dot 已入队，等待执行器接收</Text>
-                    : (selectedTask.notificationRetryAt || selectedTask.notificationState === 'pending') &&
-                        <Text style={muted}>尚未确认原 Dot 接收，等待通知重试</Text>)}
-            {taskMachineID && <Text selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}</Text>}
+            {(selectedTask.timing?.deliveredAt !== undefined || selectedTask.notificationState === 'accepted') ? (
+                <Text testID="dot-work-return-receipt" style={muted}>
+                    回传原 Dot · 已送达{selectedTask.timing?.deliveredAt ? `（${new Date(selectedTask.timing.deliveredAt).toLocaleString()}）` : ''}
+                </Text>
+            ) : selectedTask.notificationState === 'queued' ? (
+                <Text testID="dot-work-return-receipt" style={muted}>原 Dot 已入队，等待执行器接收</Text>
+            ) : (selectedTask.notificationRetryAt || selectedTask.notificationState === 'pending') ? (
+                <Text testID="dot-work-return-receipt" style={muted}>尚未确认原 Dot 接收，等待通知重试</Text>
+            ) : null}
+            {taskMachineID && <Text testID="dot-work-execution-machine" selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}{isTaskController ? ' [主控机]' : ''}</Text>}
+            {taskExecutionDirectory && <Text testID="dot-work-execution-directory" selectable style={muted}>执行目录 · {taskExecutionDirectory}</Text>}
+            {selectedTask.dispatchOptions && <Text testID="dot-work-execution-config" style={muted}>
+                {selectedTask.dispatchOptions.confirmed ? '实际执行配置（已确认）' : '派活配置'} · {[
+                    selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
+                ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? ` · ${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}` : ''}
+            </Text>}
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&
                 <Text style={muted}>{taskWorkspaceSummary(selectedTask.execution)}</Text>}
             {selectedTask.dismissedAt && <Text style={muted}>已移出待办 · 原状态和原因保留</Text>}

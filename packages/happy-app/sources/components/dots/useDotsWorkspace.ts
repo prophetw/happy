@@ -6,8 +6,8 @@ import { useSessionVisibility } from '@/hooks/useSessionVisibility';
 import { storage, useAppIsActive, useRealtimeStatus, useSessionMessages, useSocketStatus } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { sessionArchiveTestloopDot, sessionUpdateDotIdentity } from '@/sync/ops';
-import { readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
-    type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
+import { readDotDispatchConfig, readDotDispatchOptions, readDotsWorkspace, readDotProjectOptions, resolveDotProject,
+    type DotWorkGroupPage, type DotWorkViewQuery, type ReadDotDispatchConfig, type ReadDotDispatchOptions, type ReadDotProjectOptions, type ResolveDotProject } from '@/sync/dotsWorkspaceRead';
 import { discardDotsWorkspaceCommand, isPreEnqueueDotsRejection, isTerminalDotsWorkspaceResult, loadAbandonedDotsCommandIds,
     loadDotsWorkspaceCommandStates, loadReconciledDotArchives, readDotsWorkspaceCommandReceipt, requestDotsWorkspaceCommand, requestDotWorkAction,
     saveDotsWorkspaceCommand, saveReconciledDotArchive, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand,
@@ -216,6 +216,12 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         if (!ready || !active || !validBinding()) throw new Error('dots_dispatch_read_unconfirmed');
         const result = await readDotDispatchOptions(sessionId, workspaceId, randomUUID(), dotId, target);
         if (!validBinding()) throw new Error('dots_dispatch_read_unconfirmed');
+        return result;
+    }, [sessionId, workspaceId, active, ready, validBinding]);
+    const loadDispatchConfig = React.useCallback<ReadDotDispatchConfig>(async (dotId, probeMachineID) => {
+        if (!ready || !active || !validBinding()) throw new Error('dots_dispatch_config_unconfirmed');
+        const result = await readDotDispatchConfig(sessionId, workspaceId, randomUUID(), dotId, probeMachineID);
+        if (!validBinding()) throw new Error('dots_dispatch_config_unconfirmed');
         return result;
     }, [sessionId, workspaceId, active, ready, validBinding]);
     const loadProjectOptions = React.useCallback<ReadDotProjectOptions>(async dotId => {
@@ -854,7 +860,7 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         archiveIssues,
         archivePending: ready && archivePendingIds.length > 0,
         resultFor: (requestId: string) => ready ? states.find(state => state.command.requestId === requestId && visible(state.command))?.result : undefined,
-        submit, refresh, checkReceipt, abandonPending, retryArchive, loadDispatchOptions, loadProjectOptions, resolveProject,
+        submit, refresh, checkReceipt, abandonPending, retryArchive, loadDispatchOptions, loadDispatchConfig, loadProjectOptions, resolveProject,
         actOnWork, loadWorkPage, loadWorkView, selectWorkTask, loadMoreWork,
     };
 }

@@ -564,6 +564,8 @@ export function createGateway(options: GatewayOptions) {
                 ownerPaths: pathWorkers.has(w.id),
                 ...(scope && {
                     protocol: w.protocol,
+                    ...(w.projects[0]?.directory ? { defaultDirectory: w.projects[0].directory } : {}),
+                    ...(w.directorySelection?.roots ? { directoryRoots: w.directorySelection.roots } : {}),
                     taskBlocker: !workerOnline(w.id) ? 'WORKER_UNAVAILABLE'
                         : limited(readAccess(store, userID, { ...scope, machineID: w.machineID })) ? 'DOT_EXECUTOR_NOT_ISOLATED'
                         : !pathWorkers.has(w.id) || !hostReadWorkers.has(w.id) ? 'WORKER_HOST_READ_UPGRADE_REQUIRED'
@@ -604,7 +606,9 @@ export function createGateway(options: GatewayOptions) {
         return ok({ ...catalog, workers: catalog.workers.map(w => ({ ...w, ownerPaths: true })) });
     });
     // No grant, credential, session or task is created by option discovery.
-    const taskOptions = taskPathSchema.omit({ grantID: true, credentialDigest: true });
+    const taskOptions = taskPathSchema.omit({ grantID: true, credentialDigest: true }).extend({
+        directory: taskPathSchema.shape.directory.optional(),
+    });
     app.post(`${base}/dot-projects/task-options`, async req => {
         const userID = await owner(req);
         requireDotProjects();
@@ -612,13 +616,13 @@ export function createGateway(options: GatewayOptions) {
         const input = taskOptions.parse(req.body);
         const worker = ownerWorker(userID, input.workerID, input.machineID);
         const access = readAccess(store, userID, input);
-        assertDirectory(access, input.directory);
+        if (input.directory !== undefined) assertDirectory(access, input.directory);
         if (limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
         if (!requiredMethods.every(m => worker.methods.includes(m))) throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
         const result = await hostRead.inspectPath(worker, userID, input.directory, access, true);
         if (ownerWorker(userID, input.workerID, input.machineID) !== worker
             || readAccess(store, userID, input).revision !== access.revision) throw new ApiError('DOT_ACCESS_CHANGED', 409);
-        if (input.directory !== result.canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
+        if (input.directory !== undefined && input.directory !== result.canonicalDirectory) throw new ApiError('PROJECT_PATH_CHANGED', 403);
         if (!result.catalog) throw new ApiError('UNSUPPORTED_VERSION', 426);
         return ok({ ...input, catalog: result.catalog });
     });

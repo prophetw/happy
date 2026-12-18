@@ -34,6 +34,7 @@ import { syncCurrentPushToken } from './pushRegistration';
 import { Platform, AppState, type AppStateStatus } from 'react-native';
 import { isRunningOnMac } from '@/utils/platform';
 import { NormalizedMessage, normalizeRawMessage, RawRecord } from './typesRaw';
+import type { DotDispatchOverride } from '@slopus/happy-wire';
 import { applySettings, Settings, settingsDefaults, settingsParse, settingsToSyncPayload, SUPPORTED_SCHEMA_VERSION } from './settings';
 import { Profile, profileParse } from './profile';
 import { loadPendingSettings, savePendingSettings } from './persistence';
@@ -132,6 +133,7 @@ type SendMessageOptions = {
     displayText?: string;
     source?: MessageSentSource;
     dotExecution?: boolean;
+    dispatchOverride?: DotDispatchOverride;
     confirmationSeq?: number;
     /** Optional image attachments to send before the text message. */
     attachments?: AttachmentPreview[];
@@ -1324,6 +1326,7 @@ class Sync {
             meta: {
                 sentFrom,
                 ...(options?.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
+                ...(isDot && options?.dispatchOverride ? { dispatchOverride: options.dispatchOverride } : {}),
                 ...resolveMessageDeliveryMeta(sendingSession, source === 'new_session', hasPendingUserMessage),
                 appendSystemPrompt: systemPrompt,
                 ...(modeMeta.permissionMode !== undefined ? { permissionMode: modeMeta.permissionMode } : {}),

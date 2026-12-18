@@ -14,6 +14,7 @@ import {
     writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { InputItem, ThreadTurn } from './codexAppServerTypes';
 import type { HostedAttachmentRef } from './hostedDotState';
 import { detectSupportedImageType } from './utils/imageInput';
@@ -56,20 +57,37 @@ export function isTransientAttachmentError(error: unknown): boolean {
     return false;
 }
 
+export function formatHostedDispatchOverridePrefix(override?: DotDispatchOverride): string {
+    if (!override) return '';
+    const parts = [
+        override.machineID ? `machineID=${override.machineID}` : null,
+        override.directory ? `directory=${override.directory}` : null,
+        override.agent ? `agent=${override.agent}` : null,
+        override.model ? `model=${override.model}` : null,
+        override.effort ? `effort=${override.effort}` : null,
+        override.workspace ? `workspace=${override.workspace}` : null,
+    ].filter(Boolean);
+    if (!parts.length) return '';
+    return `【本轮单次派活指定】${parts.join(' ')}（仅本轮生效，未指定项沿用默认，不得改派其他机器或模型）`;
+}
+
 /** Keep original text when non-empty; normalize whitespace-only + image prompts to empty string. */
-export function hostedPromptText(text: string, hasImages: boolean): string {
-    return text.trim().length > 0 ? text : (hasImages ? '' : text);
+export function hostedPromptText(text: string, hasImages: boolean, dispatchOverride?: DotDispatchOverride): string {
+    const base = text.trim().length > 0 ? text : (hasImages ? '' : text);
+    const prefix = formatHostedDispatchOverridePrefix(dispatchOverride);
+    if (!prefix) return base;
+    return base ? `${prefix}\n${base}` : prefix;
 }
 
 /** Match a Codex native turn against a Hosted Dot input across text-only, image+text, and image-only turns. */
 export function turnMatchesHostedInput(
     turn: ThreadTurn,
-    row: { text: string; attachments?: HostedAttachmentRef[] },
+    row: { text: string; attachments?: HostedAttachmentRef[]; dispatchOverride?: DotDispatchOverride },
 ): boolean {
     const expectedPaths = (row.attachments ?? [])
         .map(att => att.localPath)
         .filter((path): path is string => typeof path === 'string' && path.length > 0);
-    const promptText = hostedPromptText(row.text, expectedPaths.length > 0);
+    const promptText = hostedPromptText(row.text, expectedPaths.length > 0, row.dispatchOverride);
     const requireText = promptText.length > 0 || expectedPaths.length === 0;
 
     return (turn.items ?? []).some(item => {

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { codeBuddyOptionsDetailsSchema } from 'happy-agent/automation'
-import type { Update, UpdateMachineBody } from '@slopus/happy-wire';
+import { DotDispatchOverrideSchema, type Update, type UpdateMachineBody } from '@slopus/happy-wire';
 import { UsageSchema } from '@/claude/types'
 import type { SandboxConfig } from '@/persistence'
 import type { HumanIntervention, HumanInterventionReply } from '@slopus/happy-wire';
@@ -256,6 +256,7 @@ export const MessageMetaSchema = z.object({
   humanInterventionId: z.string().min(1).optional(),
   dotTaskId: z.string().min(1).max(128).optional(),
   dotSendRequestId: z.string().min(1).max(128).optional(),
+  dispatchOverride: DotDispatchOverrideSchema.optional(),
   deliveryMode: z.enum(['queue', 'steer']).optional(),
   // Any string is accepted so a newer app can name a mode this CLI does not
   // know yet without the whole message failing safeParse and being dropped.

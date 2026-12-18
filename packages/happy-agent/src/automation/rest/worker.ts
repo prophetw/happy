@@ -1997,10 +1997,20 @@ export class HTTPWorkerRunner {
             if (!checked.ok || !checked.data?.active || canonicalBody(checked.data.job) !== canonicalBody(job)) throw new ApiError('JOB_UNAVAILABLE', 403);
             let reply: Record<string, unknown>;
             try {
-                const inspected = inspectWorkerHostPath(this.registration, job as HostReadInspectJob, this.now);
-                const catalog = job.command.catalogPolicyDigest && inspected.canonicalDirectory === job.command.path
-                    ? await this.worker.directoryCatalog(job as HostReadInspectJob) : undefined;
-                reply = { kind: 'inspect', inspect: { ...inspected, catalog } };
+                if ((job as HostReadInspectJob).command.catalogOnly) {
+                    const inspectJob = job as HostReadInspectJob;
+                    if (inspectJob.workerID !== this.registration.id || inspectJob.command.userID !== this.registration.userID
+                        || inspectJob.command.machineID !== this.registration.machineID || inspectJob.deadline <= this.now()) {
+                        throw new ApiError('SCOPE_DENIED', 403);
+                    }
+                    const catalog = await this.worker.directoryCatalog(inspectJob);
+                    reply = { kind: 'inspect', inspect: { catalog } };
+                } else {
+                    const inspected = inspectWorkerHostPath(this.registration, job as HostReadInspectJob, this.now);
+                    const catalog = job.command.catalogPolicyDigest && inspected.canonicalDirectory === job.command.path
+                        ? await this.worker.directoryCatalog(job as HostReadInspectJob) : undefined;
+                    reply = { kind: 'inspect', inspect: { ...inspected, catalog } };
+                }
             } catch (error) {
                 const code = error instanceof ApiError ? error.code : 'DIRECTORY_UNAVAILABLE';
                 reply = { kind: 'inspect', inspect: { errorCode: code } };

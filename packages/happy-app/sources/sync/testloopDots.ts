@@ -24,11 +24,29 @@ export const dotDispatchDefaults = z.object({ agent: launchID, model: launchMode
 const dispatchTargetID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const dotDispatchTarget = z.object({ connectionID: dispatchTargetID, machineID: dispatchTargetID }).strict();
 export type DotDispatchTarget = z.infer<typeof dotDispatchTarget>;
+const uniqueStrings = (rows: readonly string[]) => new Set(rows).size === rows.length;
 const machineDefault = z.object({ machineID: dispatchTargetID, defaults: dotDispatchDefaults.nullable() }).strict();
 const uniqueMachines = (rows: { machineID: string }[]) => new Set(rows.map(row => row.machineID)).size === rows.length;
 const dispatchChange = machineDefault.extend({ connectionID: dispatchTargetID });
 export type DotDispatchChange = z.infer<typeof dispatchChange>;
+export type DotMachineDispatchChange = z.infer<typeof machineDefault>;
 export type DotDispatchValue = DotDispatchChange['defaults'];
+export const dotMachineAgents = z.object({
+    machineID: dispatchTargetID,
+    agents: z.array(launchID).max(32).refine(uniqueStrings),
+}).strict();
+export type DotMachineAgents = z.infer<typeof dotMachineAgents>;
+export const dotAllowedAgentsChange = z.object({
+    machineID: dispatchTargetID,
+    agents: z.array(launchID).max(32).refine(uniqueStrings).nullable(),
+}).strict();
+export type DotAllowedAgentsChange = z.infer<typeof dotAllowedAgentsChange>;
+export const dotShortcutInput = z.object({
+    machineID: dispatchTargetID,
+    directory: z.string().trim().min(2).max(4096),
+    alias: z.string().trim().max(48).optional(),
+}).strict();
+export type DotShortcutInput = z.infer<typeof dotShortcutInput>;
 export const dotDispatchCatalog = z.object({
     defaultAgent: launchID, fixedAgent: z.literal(true).optional(),
     agents: z.array(z.object({
@@ -85,6 +103,13 @@ const projectErrors: Record<string, string> = {
     dot_project_limit: '每个 Dot 最多绑定 16 个项目。请先取消其他项目。',
     dot_project_legacy_migration_required: '原项目绑定暂不可用。请刷新项目，核对机器及目录后再保存。',
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
+    dot_shortcut_invalid_path: '快捷目录必须是有效的绝对路径（不能含相对跳转或控制字符）。',
+    DOT_MACHINE_NOT_ALLOWED: '该机器未在此 Dot 启用，无法设为默认机器或派活。',
+    DOT_AGENT_NOT_ALLOWED: '所选默认 Agent 不在此 Dot 为该机器勾选的可用范围内。',
+    DOT_EXECUTOR_NOT_ISOLATED: '该机器当前启用了目录限制或保留了目录撤销，但执行器无法隔离目录，已被拦截。',
+    DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
+    WORKER_UNAVAILABLE: '目标机器当前离线或 Worker 未响应，暂无法校验默认执行器配置。',
+    hosted_task_override_mismatch: '单次指定的机器、目录或模型与实际派活参数不一致。',
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
 
@@ -109,13 +134,23 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
         expectedWorkerInstruction: z.string().max(2000).optional(),
         dispatchDefaults: dotDispatchDefaults.nullable().optional(), dispatchTarget: dotDispatchTarget.optional(),
         dispatchChanges: z.array(dispatchChange).min(1).max(32).refine(uniqueMachines).optional(),
+        defaultMachineID: dispatchTargetID.nullable().optional(),
+        allowedMachines: z.array(dispatchTargetID).max(64).refine(uniqueStrings).nullable().optional(),
+        allowedAgentsChanges: z.array(dotAllowedAgentsChange).min(1).max(32).refine(uniqueMachines).optional(),
+        machineDispatchChanges: z.array(machineDefault).min(1).max(32).refine(uniqueMachines).optional(),
+        shortcuts: z.array(dotShortcutInput).max(16).optional(),
         projectSelection: dotProjectSelection.optional() }).strict()
         .refine(value => {
-            if (value.dispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection)) return false;
+            if (value.dispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget || value.projectSelection || value.machineDispatchChanges)) return false;
+            if (value.machineDispatchChanges && (value.dispatchDefaults !== undefined || value.dispatchTarget)) return false;
+            const hasUnifiedMachineConfig = value.defaultMachineID !== undefined || value.allowedMachines !== undefined
+                || value.allowedAgentsChanges !== undefined || value.machineDispatchChanges !== undefined || value.shortcuts !== undefined;
             if (value.expectedEditVersion) return !!value.dotSessionId && value.expectedInstruction === undefined
                 && value.expectedWorkerInstruction === undefined && (!value.dispatchTarget || value.dispatchDefaults !== undefined)
                 && [value.name, value.instruction, value.workerInstruction, value.settings, value.dispatchChanges,
-                    value.dispatchDefaults, value.projectSelection].some(field => field !== undefined);
+                    value.dispatchDefaults, value.projectSelection, value.defaultMachineID, value.allowedMachines,
+                    value.allowedAgentsChanges, value.machineDispatchChanges, value.shortcuts].some(field => field !== undefined);
+            if (hasUnifiedMachineConfig) return false;
             if (value.dispatchChanges && value.name === undefined) return false;
             if (value.name !== undefined) {
                 return value.instruction !== undefined && value.dotSessionId === undefined
@@ -203,7 +238,11 @@ const workDetail = workSummary.extend({ workspaceCreation: workspaceCreationScop
     canContinueInNewSession: z.boolean().optional(), continuationOfTaskId: uuid.optional(), continuation: continuation.optional(),
     createdAt: z.string().optional(), updatedAt: z.string().optional(),
     canRestore: z.boolean().optional(), workSection: z.enum(['attention', 'current', 'history']).optional(),
-    dispatchOptions: dispatchOptions.optional(), nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
+    dispatchOptions: dispatchOptions.optional(),
+    dispatchSource: z.enum(['override', 'directive', 'spoken', 'pending', 'defaults', 'worker', 'tool', 'ambient']).optional(),
+    executionMachineID: dispatchTargetID.optional(),
+    executionDirectory: z.string().max(4096).optional(),
+    nextWakeAt: z.string().nullable(), finishedAt: z.string().nullable(), executionSessionId: sessionId.nullable(),
     executionOutcome: z.string().max(80).nullable(), businessVerification: z.string().max(80),
     observationError: z.string().max(200).nullish(), notificationRetryAt: z.string().nullish(),
     resultCollecting: z.boolean().nullish(), notificationState: z.string().max(80).nullish(),
@@ -248,8 +287,12 @@ export const TestloopDotsSnapshotSchema = z.object({
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
     editVersions: z.record(uuid, dotProjectRevision).optional(),
+    controllerMachineID: dispatchTargetID.optional(),
     projectBindings: z.record(uuid, z.array(dotProjectSummary)).optional(),
     dispatchByMachine: z.record(uuid, z.array(machineDefault).max(256).refine(uniqueMachines)).optional(),
+    defaultMachines: z.record(uuid, dispatchTargetID).optional(),
+    allowedMachines: z.record(uuid, z.array(dispatchTargetID).max(64).refine(uniqueStrings)).optional(),
+    allowedAgentsByMachine: z.record(uuid, z.array(dotMachineAgents).max(64).refine(uniqueMachines)).optional(),
     dots: z.array(z.object({ id: uuid, name: z.string().min(1).max(80), instruction: z.string().max(2000),
         workerInstruction: z.string().max(2000).optional(), workerInstructionVersion: z.number().int().positive().optional(),
         sessionId, conversationEpoch: z.number().int().nonnegative().optional(), status: z.literal('active'), settings: modelSettings.optional(), dispatchDefaults: dotDispatchDefaults.optional() }).strict()).max(1000),

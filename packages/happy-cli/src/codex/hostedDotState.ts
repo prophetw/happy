@@ -2,7 +2,7 @@ import { existsSync, lstatSync, openSync, closeSync, fsyncSync, readFileSync, wr
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { SessionEnvelope } from '@slopus/happy-wire';
+import { DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
 import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, assertHostedStorageReadyForStart, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS } from './hostedDotStorage';
 
 export const HOSTED_STATE_MAX_BYTES = 128 * 1024 * 1024;
@@ -127,6 +127,7 @@ export const HostedAttachmentRef = z.object({
 });
 export type HostedAttachmentRef = z.infer<typeof HostedAttachmentRef>;
 const Input = z.object({ epoch: z.number().int().nonnegative().default(0), delivery: z.enum(['queue', 'steer']).default('queue'), origin: z.enum(['user','task-result']).optional(), seq: z.number().int().positive().optional(), id: z.string(), text: z.string(), permissionMode: z.string().optional(),
+    dispatchOverride: DotDispatchOverrideSchema.optional(),
     attachments: z.array(HostedAttachmentRef).max(HOSTED_MAX_ATTACHMENTS_PER_MESSAGE).optional(),
     droppedAttachments: z.number().int().positive().optional(),
     status: z.enum(['queued', 'dispatching', 'accepted', 'completed', 'interrupted', 'failed', 'unknown', 'rejected']),

@@ -90,6 +90,7 @@ import { AnimatedFade } from '@/components/AnimatedOverlay';
 import { DotsWorkspacePanel, DotWorkspaceHeaderLink } from './DotsWorkspacePanel';
 import { DotExecutionSupplement } from '@/components/dots/DotWorkSupplement';
 import { DotSessionContent } from '@/components/dots/DotSessionContent';
+import type { DotDispatchOverride } from '@slopus/happy-wire';
 import { readTestloopDotsMetadata, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { isSleepingSession } from '@/sync/sessionArchive';
 import { MessageView } from '@/components/MessageView';
@@ -576,7 +577,16 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             metadata={testloopDots} active={isFocused} retired={Boolean(retiredDot)}
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}>
-                            {request => session && <SessionViewLoaded sessionId={sessionId} session={session} active={isFocused} parentHandlesInsets composeRequest={request} />}
+                            {(request, dotDispatch) => session && <SessionViewLoaded
+                                sessionId={sessionId}
+                                session={session}
+                                active={isFocused}
+                                parentHandlesInsets
+                                composeRequest={request}
+                                dotDispatchBar={dotDispatch?.dispatchBar}
+                                dotDispatchOverride={dotDispatch?.dispatchOverride}
+                                onClearDotDispatchOverride={dotDispatch?.onClearDispatchOverride}
+                            />}
                         </DotSessionContent> : <SessionViewLoaded
                             key={routeId}
                             sessionId={sessionId}
@@ -866,6 +876,9 @@ export function SessionViewLoaded({
     headerAccessoryHeight = 0,
     onHeaderBackdropVisibilityChange,
     composeRequest,
+    dotDispatchBar,
+    dotDispatchOverride,
+    onClearDotDispatchOverride,
 }: {
     /** Null until the chat exists. */
     sessionId: string | null;
@@ -889,6 +902,9 @@ export function SessionViewLoaded({
     headerAccessoryHeight?: number;
     onHeaderBackdropVisibilityChange?: (visible: boolean) => void;
     composeRequest?: { id: string; text: string } | null;
+    dotDispatchBar?: React.ReactNode;
+    dotDispatchOverride?: DotDispatchOverride | null;
+    onClearDotDispatchOverride?: () => void;
 }) {
     const { theme } = useUnistyles();
     const router = useRouter();
@@ -1147,11 +1163,17 @@ export function SessionViewLoaded({
                     // blocked, then dismiss the forms. This keeps the regular text
                     // available as the user's custom response before the agent is
                     // allowed to continue its turn.
+                    const activeDotDispatchOverride = dotDispatchOverride && (
+                        dotDispatchOverride.machineID || dotDispatchOverride.directory
+                        || dotDispatchOverride.agent || dotDispatchOverride.model
+                        || dotDispatchOverride.effort || dotDispatchOverride.workspace
+                    ) ? dotDispatchOverride : undefined;
                     const accepted = await sync.sendMessage(sessionId, message.text, {
                         displayText: message.displayText,
                         deliveryMode,
                         source: 'chat',
                         dotExecution,
+                        dispatchOverride: activeDotDispatchOverride,
                         attachments,
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
@@ -1162,6 +1184,7 @@ export function SessionViewLoaded({
                                 if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
+                                if (activeDotDispatchOverride) onClearDotDispatchOverride?.();
                                 if (selectedFile) removeFile();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
                             }
@@ -1185,7 +1208,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution, dotDispatchOverride, onClearDotDispatchOverride]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {
@@ -1377,6 +1400,11 @@ export function SessionViewLoaded({
                     <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>{supplement ? '切换到普通消息' : mode === 'checking' ? '核对原任务' : mode === 'continue' ? '切换到继续原任务' : '切换到原任务补充'}</Text>
                 </Pressable>}
             </CenteredInputWidth>}
+            {!supplement && dotDispatchBar && (
+                <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                    {dotDispatchBar}
+                </CenteredInputWidth>
+            )}
             <ChatComposer
                 composerHandleRef={composerHandleRef}
                 placeholder={supplement ? mode === 'checking' ? '正在核对原任务' : mode === 'continue' ? '输入续办说明' : '补充到原任务' : t('session.inputPlaceholder')}

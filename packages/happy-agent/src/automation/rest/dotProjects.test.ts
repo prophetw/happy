@@ -403,3 +403,40 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     expect(access.body.data.workers[0].denied).toEqual([]);
     expect(r.gateway.grants.find(input.grantID)?.state).toBe('revoked');
 });
+
+it('probes machine launch catalog without directory or project binding and still blocks non-isolated restricted machines', async () => {
+    const r = await setup({
+        directorySelection: false,
+        launchOptions: { version: 1, agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default'] }] },
+        catalog: () => [{
+            agent: 'codex',
+            models: ['gpt-5', 'gpt-5-mini'],
+            permissionModes: ['default'],
+            efforts: ['low', 'high'],
+            defaultModel: 'gpt-5',
+            defaultPermissionMode: 'default',
+            defaultEffort: 'high',
+        }],
+    });
+    const { workspaceId, dotId, workerID, machineID } = selection().input;
+    const probe = () => r.ownerRequest('/dot-projects/task-options', 'POST', { workspaceId, dotId, machineID, workerID });
+    expect((await probe()).body.error.code).toBe('WORKER_UNAVAILABLE');
+    await r.startWorker();
+    const res = await probe();
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data).toMatchObject({
+        machineID,
+        workerID,
+        catalog: { agents: [expect.objectContaining({ agent: 'codex', models: ['gpt-5', 'gpt-5-mini'] })] },
+    });
+    expect(res.body.data.directory).toBeUndefined();
+    const machinesRes = await r.ownerRequest('/host-read/machines?' + new URLSearchParams({ workspaceId, dotId }));
+    expect(machinesRes.body.data.workers[0]).toMatchObject({
+        machineID,
+        defaultDirectory: r.project,
+    });
+    expect((await r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, roots: [r.project], revision: 0 })).status).toBe(200);
+    expect((await probe()).body.error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect(r.spawnCount).toBe(0);
+    expect(r.queueTasks()).toHaveLength(0);
+});

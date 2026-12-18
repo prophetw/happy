@@ -1,0 +1,473 @@
+import * as React from 'react';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useUnistyles } from 'react-native-unistyles';
+import type { DotDispatchOverride } from '@slopus/happy-wire';
+import type { DotDispatchConfig, DotDispatchMachineItem } from '@/sync/dotsWorkspaceRead';
+import { dispatchModelEfforts } from '@/sync/testloopDots';
+import { machineLabels } from '@/sync/machineLabel';
+import { useAllMachines } from '@/sync/storage';
+import { dotPanelColors } from './dotPanelColors';
+
+const executorNames: Record<string, string> = {
+    codex: 'Codex',
+    claude: 'Claude Code',
+    codebuddy: 'CodeBuddy',
+    agy: 'Antigravity',
+};
+const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
+
+function shortDir(dir: string): string {
+    const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+    return parts.at(-1) ?? dir;
+}
+
+function unavailableMachineReason(machine: DotDispatchMachineItem): string | null {
+    if (!machine.online) return '离线';
+    if (machine.controlBlocker === 'DOT_EXECUTOR_NOT_ISOLATED') return '目录隔离受阻';
+    if (machine.controlBlocker === 'WORKER_HOST_READ_UPGRADE_REQUIRED') return '需升级 Worker';
+    if (machine.controlBlocker === 'DOT_PROJECT_METHODS_UNAVAILABLE') return '权限未就绪';
+    if (!machine.enabled) return '本 Dot 已停用';
+    if (machine.allowedAgents && machine.allowedAgents.length === 0) return '无可用 Agent';
+    return null;
+}
+
+export function hasActiveDotDispatchOverride(value: DotDispatchOverride | null | undefined): value is DotDispatchOverride {
+    return Boolean(value && (value.machineID || value.directory || value.agent || value.model || value.effort || value.workspace));
+}
+
+export function DotComposerDispatchBar({
+    config,
+    loading,
+    override,
+    onChange,
+    onRefreshConfig,
+    onOpenSettings,
+}: {
+    config: DotDispatchConfig | null;
+    loading?: boolean;
+    override: DotDispatchOverride | null;
+    onChange: (next: DotDispatchOverride | null) => void;
+    onRefreshConfig?: () => void;
+    onOpenSettings?: () => void;
+}) {
+    const { theme } = useUnistyles();
+    const { colors } = theme;
+    const secondary = dotPanelColors(theme).secondary;
+    const machineLabel = machineLabels(useAllMachines({ includeOffline: true }));
+
+    const [open, setOpen] = React.useState(false);
+    const [draft, setDraft] = React.useState<DotDispatchOverride>({});
+    const [customDir, setCustomDir] = React.useState('');
+
+    const openPicker = () => {
+        setDraft(override ? { ...override } : {});
+        setCustomDir(override?.directory ?? '');
+        setOpen(true);
+        if (!config && onRefreshConfig) onRefreshConfig();
+    };
+
+    const machines = config?.machines ?? [];
+    const defaultMachine = config?.defaultMachineID
+        ? machines.find(m => m.machineID === config.defaultMachineID)
+        : (machines.filter(m => !unavailableMachineReason(m)).length === 1
+            ? machines.find(m => !unavailableMachineReason(m))
+            : undefined);
+
+    const activeOverride = hasActiveDotDispatchOverride(override) ? override : null;
+    const selectedMachineForSummary = activeOverride?.machineID
+        ? machines.find(m => m.machineID === activeOverride.machineID)
+        : defaultMachine;
+
+    const summaryText = React.useMemo(() => {
+        if (activeOverride) {
+            const parts: string[] = [];
+            if (activeOverride.machineID) {
+                const m = machines.find(row => row.machineID === activeOverride.machineID);
+                parts.push(m ? machineLabel(m.machineID, m.name) : activeOverride.machineID.slice(0, 8));
+            }
+            if (activeOverride.directory) parts.push(shortDir(activeOverride.directory));
+            const exec = [
+                activeOverride.agent ? executorLabel(activeOverride.agent) : undefined,
+                activeOverride.model,
+                activeOverride.effort,
+            ].filter(Boolean).join('/');
+            if (exec) parts.push(exec);
+            return `本次：${parts.join(' · ')}`;
+        }
+        if (selectedMachineForSummary) {
+            const name = machineLabel(selectedMachineForSummary.machineID, selectedMachineForSummary.name);
+            const exec = selectedMachineForSummary.defaultDispatch
+                ? [executorLabel(selectedMachineForSummary.defaultDispatch.agent), selectedMachineForSummary.defaultDispatch.model, selectedMachineForSummary.defaultDispatch.effort].filter(Boolean).join('/')
+                : '跟随 Worker';
+            return `默认：${name}${selectedMachineForSummary.isController ? ' [主控]' : ''} · ${exec}`;
+        }
+        return '单次派活选择（可选）';
+    }, [activeOverride, machines, machineLabel, selectedMachineForSummary]);
+
+    // Effective machine in modal: explicit draft.machineID or fallback defaultMachine
+    const draftMachine = draft.machineID
+        ? machines.find(m => m.machineID === draft.machineID)
+        : defaultMachine;
+    const draftCatalog = draftMachine?.catalog ?? draftMachine?.rawCatalog;
+    const draftAgents = draftCatalog?.agents ?? [];
+    const draftAgentEntry = draftAgents.find(a => a.agent === (draft.agent ?? draftMachine?.defaultDispatch?.agent ?? draftCatalog?.defaultAgent))
+        ?? draftAgents[0];
+    const draftModels = draftAgentEntry?.models ?? [];
+    const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draft.model ?? draftMachine?.defaultDispatch?.model);
+    const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
+
+    const applyDraft = () => {
+        const dir = customDir.trim();
+        const next: DotDispatchOverride = {
+            ...(draft.machineID ? { machineID: draft.machineID } : {}),
+            ...(dir ? { directory: dir } : {}),
+            ...(draft.agent ? { agent: draft.agent } : {}),
+            ...(draft.model ? { model: draft.model } : {}),
+            ...(draft.effort ? { effort: draft.effort } : {}),
+            ...(draft.workspace ? { workspace: draft.workspace } : {}),
+        };
+        onChange(hasActiveDotDispatchOverride(next) ? next : null);
+        setOpen(false);
+    };
+
+    const chip = (label: string, onPress: () => void, opts?: { key?: string; selected?: boolean; disabled?: boolean; testID?: string; destructive?: boolean }) => (
+        <Pressable
+            key={opts?.key}
+            testID={opts?.testID}
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            accessibilityState={{ selected: opts?.selected, disabled: opts?.disabled }}
+            disabled={opts?.disabled}
+            onPress={onPress}
+            style={[
+                styles.chip,
+                {
+                    borderColor: opts?.selected ? colors.textLink : colors.divider,
+                    backgroundColor: opts?.selected ? colors.surfaceSelected : colors.surfaceHigh,
+                    opacity: opts?.disabled ? 0.45 : 1,
+                },
+            ]}
+        >
+            <Text style={{
+                color: opts?.destructive ? colors.textDestructive : opts?.selected ? colors.textLink : colors.text,
+                fontSize: 13,
+                fontWeight: opts?.selected ? '600' : '400',
+            }}>
+                {label}
+            </Text>
+        </Pressable>
+    );
+
+    return (
+        <View testID="dot-composer-dispatch-bar" style={[styles.bar, { borderColor: activeOverride ? colors.textLink : colors.divider, backgroundColor: colors.surfaceHigh }]}>
+            <Pressable
+                testID="dot-composer-dispatch-trigger"
+                accessibilityRole="button"
+                accessibilityLabel={activeOverride ? `修改单次派活指定：${summaryText}` : '打开单次派活选择'}
+                onPress={openPicker}
+                style={styles.barTrigger}
+            >
+                <Text numberOfLines={1} style={{ flex: 1, color: activeOverride ? colors.textLink : secondary, fontSize: 12, fontWeight: activeOverride ? '600' : '400' }}>
+                    {summaryText}
+                </Text>
+                <Text style={{ color: colors.textLink, fontSize: 12, fontWeight: '600' }}>
+                    {activeOverride ? '修改' : '单次指定 ▾'}
+                </Text>
+            </Pressable>
+            {activeOverride && (
+                <Pressable
+                    testID="dot-composer-dispatch-clear"
+                    accessibilityRole="button"
+                    accessibilityLabel="清除单次派活指定"
+                    onPress={() => onChange(null)}
+                    style={styles.clearBtn}
+                >
+                    <Text style={{ color: secondary, fontSize: 12 }}>清除</Text>
+                </Pressable>
+            )}
+
+            <Modal visible={open} transparent animationType="none" onRequestClose={() => setOpen(false)}>
+                <View style={styles.backdrop}>
+                    <View
+                        testID="dot-composer-dispatch-sheet"
+                        accessibilityViewIsModal
+                        style={[styles.sheet, { backgroundColor: colors.surface, borderColor: colors.divider }]}
+                    >
+                        <View style={[styles.sheetHeader, { borderBottomColor: colors.divider }]}>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                                <Text accessibilityRole="header" style={{ color: colors.text, fontSize: 16, fontWeight: '600' }}>本轮单次派活指定</Text>
+                                <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>仅对即将发送的这一条消息生效，发送后自动清空，不改本 Dot 长期默认。</Text>
+                            </View>
+                            <Pressable accessibilityRole="button" accessibilityLabel="关闭单次派活选择" onPress={() => setOpen(false)} style={styles.closeBtn}>
+                                <Text style={{ color: colors.textLink, fontSize: 13 }}>关闭</Text>
+                            </Pressable>
+                        </View>
+
+                        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 14 }}>
+                            {loading && !config && (
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                    <ActivityIndicator size="small" />
+                                    <Text style={{ color: secondary, fontSize: 13 }}>正在读取机器与模型列表…</Text>
+                                </View>
+                            )}
+
+                            {/* 1. Machine */}
+                            <View style={{ gap: 8 }}>
+                                <View style={styles.rowBetween}>
+                                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>执行机器</Text>
+                                    {onRefreshConfig && (
+                                        <Pressable accessibilityRole="button" onPress={onRefreshConfig}>
+                                            <Text style={{ color: colors.textLink, fontSize: 12 }}>刷新状态</Text>
+                                        </Pressable>
+                                    )}
+                                </View>
+                                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                    {chip('沿用默认/消息指定', () => {
+                                        setDraft(prev => ({ ...prev, machineID: undefined, agent: undefined, model: undefined, effort: undefined }));
+                                    }, { selected: !draft.machineID, testID: 'dot-override-machine-default' })}
+                                    {machines.map(m => {
+                                        const reason = unavailableMachineReason(m);
+                                        const name = machineLabel(m.machineID, m.name);
+                                        const label = `${name}${m.isController ? ' [主控]' : ''}${m.isDefault ? ' [默认]' : ''}${reason ? `（${reason}）` : ''}`;
+                                        return chip(label, () => {
+                                            setDraft(prev => ({
+                                                ...prev,
+                                                machineID: m.machineID,
+                                                agent: undefined,
+                                                model: undefined,
+                                                effort: undefined,
+                                            }));
+                                        }, {
+                                            key: m.machineID,
+                                            selected: draft.machineID === m.machineID,
+                                            disabled: Boolean(reason),
+                                            testID: `dot-override-machine-${m.machineID}`,
+                                        });
+                                    })}
+                                </View>
+                                {machines.some(m => unavailableMachineReason(m)) && (
+                                    <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
+                                        离线、受阻或已停用的机器不可单次点选（不会偷偷换机）；如需调整请前往「本 Dot → 机器与派活」。
+                                    </Text>
+                                )}
+                            </View>
+
+                            {/* 2. Target Directory */}
+                            <View style={{ gap: 8 }}>
+                                <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>目标目录（可选）</Text>
+                                {draftShortcuts.length > 0 && (
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {chip('不指定目录', () => setCustomDir(''), { selected: !customDir.trim() })}
+                                        {draftShortcuts.map(sc => chip(
+                                            sc.alias ? `${sc.alias} (${shortDir(sc.directory)})` : sc.directory,
+                                            () => setCustomDir(sc.directory),
+                                            { key: sc.directory, selected: customDir.trim() === sc.directory, testID: `dot-override-dir-${sc.directory}` },
+                                        ))}
+                                    </View>
+                                )}
+                                <TextInput
+                                    testID="dot-override-dir-input"
+                                    accessibilityLabel="本轮目标目录路径"
+                                    placeholder="留空或输入绝对路径（如 /home/dev/code/app）"
+                                    placeholderTextColor={secondary}
+                                    value={customDir}
+                                    onChangeText={setCustomDir}
+                                    autoCapitalize="none"
+                                    autoCorrect={false}
+                                    style={[styles.input, { borderColor: colors.divider, color: colors.text, backgroundColor: colors.surfaceHigh }]}
+                                />
+                            </View>
+
+                            {/* 3. Agent */}
+                            {draftAgents.length > 0 && !draftCatalog?.fixedAgent && (
+                                <View style={{ gap: 8 }}>
+                                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>执行 Agent（可选）</Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {chip('沿用默认', () => setDraft(prev => ({ ...prev, agent: undefined, model: undefined, effort: undefined })), {
+                                            selected: !draft.agent,
+                                            testID: 'dot-override-agent-default',
+                                        })}
+                                        {draftAgents.map(a => chip(executorLabel(a.agent), () => setDraft(prev => ({
+                                            ...prev,
+                                            agent: a.agent,
+                                            model: undefined,
+                                            effort: undefined,
+                                        })), {
+                                            key: a.agent,
+                                            selected: draft.agent === a.agent,
+                                            testID: `dot-override-agent-${a.agent}`,
+                                        }))}
+                                    </View>
+                                </View>
+                            )}
+
+                            {/* 4. Model */}
+                            {draftModels.length > 0 && !draftCatalog?.fixedAgent && (
+                                <View style={{ gap: 8 }}>
+                                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>模型（可选）</Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {chip('沿用默认', () => setDraft(prev => ({ ...prev, model: undefined })), {
+                                            selected: !draft.model,
+                                            testID: 'dot-override-model-default',
+                                        })}
+                                        {draftModels.slice(0, 12).map(modelId => chip(modelId, () => setDraft(prev => ({
+                                            ...prev,
+                                            agent: prev.agent ?? draftAgentEntry?.agent,
+                                            model: modelId,
+                                        })), {
+                                            key: modelId,
+                                            selected: draft.model === modelId,
+                                            testID: `dot-override-model-${modelId}`,
+                                        }))}
+                                    </View>
+                                </View>
+                            )}
+
+                            {/* 5. Effort */}
+                            {draftReasoning.values.length > 0 && !draftCatalog?.fixedAgent && (
+                                <View style={{ gap: 8 }}>
+                                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>推理强度（可选）</Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {chip('沿用默认', () => setDraft(prev => ({ ...prev, effort: undefined })), {
+                                            selected: !draft.effort,
+                                            testID: 'dot-override-effort-default',
+                                        })}
+                                        {draftReasoning.values.map(val => chip(val, () => setDraft(prev => ({
+                                            ...prev,
+                                            agent: prev.agent ?? draftAgentEntry?.agent,
+                                            effort: val,
+                                        })), {
+                                            key: val,
+                                            selected: draft.effort === val,
+                                            testID: `dot-override-effort-${val}`,
+                                        }))}
+                                    </View>
+                                </View>
+                            )}
+
+                            {onOpenSettings && (
+                                <Pressable
+                                    accessibilityRole="button"
+                                    onPress={() => {
+                                        setOpen(false);
+                                        onOpenSettings();
+                                    }}
+                                    style={{ paddingVertical: 4 }}
+                                >
+                                    <Text style={{ color: colors.textLink, fontSize: 12 }}>管理机器、快捷目录与长期默认值 → 本 Dot</Text>
+                                </Pressable>
+                            )}
+                        </ScrollView>
+
+                        <View style={[styles.sheetFooter, { borderTopColor: colors.divider }]}>
+                            {chip('清空本轮指定', () => {
+                                setDraft({});
+                                setCustomDir('');
+                                onChange(null);
+                                setOpen(false);
+                            }, { testID: 'dot-override-reset' })}
+                            <Pressable
+                                testID="dot-override-apply"
+                                accessibilityRole="button"
+                                accessibilityLabel="应用本轮单次派活指定"
+                                onPress={applyDraft}
+                                style={[styles.applyBtn, { backgroundColor: colors.textLink }]}
+                            >
+                                <Text style={{ color: '#fff', fontSize: 13, fontWeight: '600' }}>仅本轮生效</Text>
+                            </Pressable>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
+        </View>
+    );
+}
+
+const styles = StyleSheet.create({
+    bar: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        borderWidth: 1,
+        borderRadius: 10,
+        marginBottom: 6,
+        paddingHorizontal: 10,
+        minHeight: 34,
+        gap: 8,
+    },
+    barTrigger: {
+        flex: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingVertical: 6,
+        minWidth: 0,
+    },
+    clearBtn: {
+        paddingVertical: 6,
+        paddingHorizontal: 4,
+    },
+    backdrop: {
+        flex: 1,
+        backgroundColor: '#00000066',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 14,
+    },
+    sheet: {
+        width: '100%',
+        maxWidth: 520,
+        maxHeight: '86%',
+        borderRadius: 16,
+        borderWidth: 1,
+        overflow: 'hidden',
+    },
+    sheetHeader: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 12,
+        paddingHorizontal: 16,
+        paddingVertical: 14,
+        borderBottomWidth: 1,
+    },
+    closeBtn: {
+        paddingVertical: 4,
+        paddingHorizontal: 6,
+    },
+    rowBetween: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 8,
+    },
+    chip: {
+        minHeight: 36,
+        paddingHorizontal: 11,
+        paddingVertical: 6,
+        borderRadius: 10,
+        borderWidth: 1,
+        justifyContent: 'center',
+    },
+    input: {
+        minHeight: 42,
+        borderWidth: 1,
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        fontSize: 13,
+    },
+    sheetFooter: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+        borderTopWidth: 1,
+        gap: 10,
+    },
+    applyBtn: {
+        minHeight: 38,
+        paddingHorizontal: 16,
+        borderRadius: 10,
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+});

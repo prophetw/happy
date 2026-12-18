@@ -39,6 +39,12 @@ export function DotsConnectionsPanel({ sessionId, workspaceId, dotId, onClose }:
                     </View>
                 </View>
                 <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 20, gap: 16 }}>
+                    {dotId && <View style={{ padding: 12, borderRadius: 10, backgroundColor: theme.colors.surfaceHigh, gap: 4 }}>
+                        <Text style={{ color: theme.colors.text, fontSize: 13, fontWeight: '600' }}>机器与派活常用设置已合并到「本 Dot → 机器与派活」</Text>
+                        <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 19 }}>
+                            此处用于高级目录访问范围限制/撤销、只读授权记录与外部 MCP 连接，与「机器与派活」共享同一份底层数据。
+                        </Text>
+                    </View>}
                         <DotDirectoryAccess sessionId={sessionId} dotId={dotId} current={current} />
                         <DotsHostReadGrantsSection sessionId={sessionId} dotId={dotId} current={current} />
                         <DotsMcpPanel sessionId={sessionId} dotId={dotId} current={current} />

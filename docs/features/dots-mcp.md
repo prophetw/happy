@@ -124,3 +124,15 @@ Dot 对话离线时显示“一键恢复”，调用当前 Relay 的 `POST /v1/d
 2026-11-08私网Web/宿主恢复服务及[个人preview iOS OTA](https://expo.dev/accounts/prophetwayen/projects/happy/updates/3ba69aa4-47b2-40d7-9346-21a85595fd06)已发布，runtime21，来源82509012；启动包哈希与实际manifest已回读。真机是否加载仍未验证。
 
 并行执行与排队契约、机器额度、资源声明和升级边界见 [Dot 持久队列与机器级并行任务](dot-parallel-tasks.md)。
+
+## 统一「本 Dot → 机器与派活」与单次覆盖（手机优先兼顾 Web）
+
+在「本 Dot → 机器与派活」（`DotMachinesAndDispatchPanel`）集中完成常用机器与派活管理，并与旧入口同源收口，避免重复配置：
+
+1. **机器列表与状态直览**：直接展示账号下全部可见机器，无需先建项目或先派单；每台机器卡片展示 `[主控机]`、`[默认]`、在线/离线与接单能力状态。对目录隔离拦截（`DOT_EXECUTOR_NOT_ISOLATED`）或已撤销目录提供卡片内原位处理按钮（解除限制 / 恢复目录），并明确说明主控机本地 Agent 经本机已有 SSH 授权运维远端私有环境与目标机 Happy Worker 执行的边界，两者授权互不推导。
+2. **可选按 Dot 范围与按机默认**：支持按 Dot 选用机器范围（默认全部沿用原权限，不强制逐台勾选）、可选默认派活机器、按机器勾选可用 Agent 子集、按机器保存默认 Agent/模型/推理强度（支持跟随 Worker 与恢复默认），以及仅用于定位的快捷目录管理（增删快捷目录不改目录权限）。所有保存通过 `expectedEditVersion` 走同一更新命令并核对回执，一个 Dot 的修改不影响其他 Dot。
+3. **输入框轻量单次派活选择（`DotComposerDispatchBar`）**：聊天输入框上方提供 1 行状态条 + 弹层（兼容 390px 手机与桌面 Web），可单次指定机器、目录（快捷目录或手填路径）、Agent、模型和推理强度。离线、受阻或停用机器明确置灰并注明原因（不会静默换机）；发送后通过 `meta.dispatchOverride` 仅作用于本轮并自动清空，不改本 Dot 长期默认。
+4. **旧入口整合与工作详情核对**：升级后的宿主在 `DotsWorkspaceHome` 的「管理 Dot」弹窗内展示摘要卡片与直达本 Dot 的跳转入口，`DotsConnectionsPanel` 顶部提示常用配置已集中到各 Dot（保留高级目录权限与旧版连接管理）；工作详情明确展示执行机器（含 `[主控机]`）、执行目录、实际执行配置（已确认）与配置来源及回传原 Dot 送达回执。
+5. **后端协议扩展**：`@slopus/happy-wire` 新增可选 `meta.dispatchOverride`；`happy-agent` Control `POST /dot-projects/task-options` 支持无目录的 `catalogOnly` 探测（保持既有 `ownerWorker`、`DOT_EXECUTOR_NOT_ISOLATED` 与方法边界）并在 `/host-read/machines` 补充 `defaultDirectory`/`directoryRoots`；`happy-cli` 托管运行时在 journal 与本轮 prompt 中持久化并透传 `dispatchOverride`。
+
+上述能力已在两仓隔离单测、类型检查与本地隔离浏览器（桌面 1365×900 与手机 390×844）夹具中验证；真实线上部署、真机 OTA 与真实远端多机/SSH 业务验收尚未执行。

@@ -1864,3 +1864,47 @@ it('forwards mandate wakeup events as task-result turns without status-notice su
         }));
     } finally { await f.stop(); }
 });
+
+it('persists single-turn dispatchOverride metadata and injects explicit prompt prefix only for that turn', async () => {
+    h.send.mockImplementation(async (text: string) => {
+        const turn = `override-turn-${h.send.mock.calls.length}`;
+        emit('turn/started', { turn: { id: turn } });
+        h.event({ type: 'agent_message', turn_id: turn, item_id: turn, message: 'ok:' + text });
+        emit('turn/completed', { turn: { id: turn, status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        h.rows.push({
+            id: '1',
+            seq: 1,
+            body: {
+                role: 'user',
+                content: { type: 'text', text: '在指定机跑单测' },
+                meta: {
+                    deliveryMode: 'queue',
+                    dispatchOverride: {
+                        machineID: 'node-b',
+                        directory: '/srv/app',
+                        agent: 'codex',
+                        model: 'gpt-5',
+                        effort: 'high',
+                    },
+                },
+            },
+        });
+        h.rows.push(row(2, '普通对话不带单次指定'));
+        await vi.waitFor(() => expect(f.state().inputs.filter((r: any) => r.status === 'completed')).toHaveLength(2), { timeout: 4000 });
+        expect(f.state().inputs[0].dispatchOverride).toEqual({
+            machineID: 'node-b',
+            directory: '/srv/app',
+            agent: 'codex',
+            model: 'gpt-5',
+            effort: 'high',
+        });
+        expect(f.state().inputs[1].dispatchOverride).toBeUndefined();
+        expect(h.send.mock.calls[0][0]).toContain('【本轮单次派活指定】machineID=node-b directory=/srv/app agent=codex model=gpt-5 effort=high');
+        expect(h.send.mock.calls[0][0]).toContain('在指定机跑单测');
+        expect(h.send.mock.calls[1][0]).toBe('普通对话不带单次指定');
+    } finally { await f.stop(); }
+});
