@@ -679,10 +679,21 @@ export async function machineResumeSession(options: ResumeSessionOptions & { mod
 
     try {
         const { fallback, reason } = buildResumeFallback(sessionId, machineId);
-        const result = await apiSocket.machineRPC<SpawnSessionResult | { error: string }, { sessionId: string; model?: string; permissionMode?: string; fallback?: unknown; fallbackReason?: string }>(
+        const sessionSleep = storage.getState().sessions[sessionId]?.metadata?.sleep;
+        const manualSleep = sessionSleep?.manual === true ? true : undefined;
+        const nativeContinuity = sessionSleep?.nativeContinuity;
+        const result = await apiSocket.machineRPC<SpawnSessionResult | { error: string }, {
+            sessionId: string;
+            model?: string;
+            permissionMode?: string;
+            fallback?: unknown;
+            fallbackReason?: string;
+            manualSleep?: boolean;
+            nativeContinuity?: 'native' | 'fresh-context';
+        }>(
             machineId,
             'resume-happy-session',
-            { sessionId, model, permissionMode, fallback, fallbackReason: reason },
+            { sessionId, model, permissionMode, fallback, fallbackReason: reason, manualSleep, nativeContinuity },
         );
         if ('error' in result) {
             return { type: 'error', errorMessage: result.error };

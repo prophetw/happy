@@ -1404,7 +1404,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         }
         const fallbackSleep = (fallback?.metadata as Metadata | undefined)?.sleep;
         const manualSleepWake = !sleeping && !task && Boolean(
-          metadata.sleep?.manual || fallbackSleep?.manual,
+          metadata.sleep?.manual
+          || fallbackSleep?.manual
+          || options?.manualSleep
+          || manuallySleptSessions.has(happySessionId),
         );
         if (!sleeping && !manualSleepWake && (metadata.lifecycleState === 'sleeping' || fallback?.metadata.lifecycleState === 'sleeping')) {
           return { type: 'error', errorMessage: 'The sleep checkpoint is unavailable on this daemon. New messages are still saved on Relay.' };
@@ -1424,9 +1427,23 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
               && sameHostPath(latestPage.metadata.path, metadata.path)
               && latestPage.metadata.flavor === metadata.flavor) {
               metadata = { ...metadata, ...latestPage.metadata };
+              if (tracked) {
+                tracked.happySessionMetadataFromLocalWebhook = metadata;
+              }
             }
           } else {
             manualWakeAfterSeq = encryption.seq;
+          }
+          if (!metadata.sleep?.manual && fallbackSleep?.manual) {
+            metadata = { ...metadata, sleep: fallbackSleep };
+          }
+          if (options?.nativeContinuity === 'fresh-context' && metadata.sleep?.nativeContinuity !== 'fresh-context') {
+            metadata = {
+              ...metadata,
+              sleep: metadata.sleep
+                ? { ...metadata.sleep, manual: true, nativeContinuity: 'fresh-context' }
+                : { applicable: false, reason: 'disabled', manual: true, nativeContinuity: 'fresh-context' },
+            };
           }
         }
 
@@ -1693,8 +1710,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             logger.debug(`[DAEMON RUN] Native resume failed for manual-sleep session ${happySessionId}, retrying with fresh native context: ${firstAttempt.errorMessage}`);
             freshContextWake = true;
             const freshLaunch = buildLaunchForWake(true);
-            return await spawnWithLaunch(freshLaunch, true);
+            const secondAttempt = await spawnWithLaunch(freshLaunch, true);
+            if (secondAttempt.type === 'success') manuallySleptSessions.delete(happySessionId);
+            return secondAttempt;
           }
+          if (firstAttempt.type === 'success') manuallySleptSessions.delete(happySessionId);
           return firstAttempt;
         });
       } catch (error) {
@@ -1906,6 +1926,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     };
 
     const manualSleepsInFlight = new Map<string, Promise<ManualSleepSessionResult>>();
+    const manuallySleptSessions = new Set<string>();
     const waitForPidExitBounded = async (
       pid: number,
       timeoutMs: number,
@@ -1930,6 +1951,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       if (existing) return existing;
       const run = (async (): Promise<ManualSleepSessionResult> => {
         logger.debug(`[DAEMON RUN] Manual sleep resource release requested for session ${sessionId}`);
+        manuallySleptSessions.add(sessionId);
         if (resumesInFlight.has(sessionId)) cancelledResumes.add(sessionId);
         const sleeping = sleepingSessions.get(sessionId);
         if (sleeping && !sleeping.codexSleep.task && sleeping.codexSleep.phase !== 'dispatching') {

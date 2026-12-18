@@ -137,7 +137,14 @@ export const ResumeFallbackSchema = z.object({
 
 export type ResumeFallback = z.infer<typeof ResumeFallbackSchema>;
 
-export type ResumeSessionOptions = { model?: string; permissionMode?: string; fallback?: ResumeFallback; fallbackReason?: string };
+export type ResumeSessionOptions = {
+    model?: string;
+    permissionMode?: string;
+    fallback?: ResumeFallback;
+    fallbackReason?: string;
+    manualSleep?: boolean;
+    nativeContinuity?: 'native' | 'fresh-context';
+};
 
 export type ManualSleepSessionResult = {
     success: boolean;
@@ -498,7 +505,7 @@ export class ApiMachineClient {
         if (this.resumeSessionHandler) {
             if (!this.rpcHandlerManager.hasHandler(method)) {
                 this.rpcHandlerManager.registerHandler(method, async (params: any) => {
-                    const { sessionId, model, permissionMode, fallback, fallbackReason } = params || {};
+                    const { sessionId, model, permissionMode, fallback, fallbackReason, manualSleep, nativeContinuity } = params || {};
 
                     if (!sessionId || typeof sessionId !== 'string') {
                         throw new Error('Session ID is required');
@@ -521,6 +528,9 @@ export class ApiMachineClient {
                         // Free-form, client-supplied and only ever echoed back
                         // in an error message, so it is bounded, not trusted.
                         fallbackReason: typeof fallbackReason === 'string' ? fallbackReason.slice(0, 64) : undefined,
+                        manualSleep: typeof manualSleep === 'boolean' ? manualSleep : undefined,
+                        nativeContinuity: nativeContinuity === 'native' || nativeContinuity === 'fresh-context'
+                            ? nativeContinuity : undefined,
                     });
                     switch (result.type) {
                         case 'success':
