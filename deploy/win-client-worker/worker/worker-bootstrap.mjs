@@ -16,7 +16,7 @@
  *   pair           --config <json> --account-file <json>     Non-interactive isolated pairing helper
  *   run            --config <json>                           Start real Happy Automation Worker via packages/happy-cli/dist/daemon/automationMain.mjs
  */
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -64,8 +64,13 @@ function parseArgs(argv) {
   const flags = {};
   for (let i = 1; i < argv.length; i += 1) {
     const k = argv[i];
-    if (k.startsWith('--') && argv[i + 1] !== undefined) {
-      flags[k.slice(2)] = argv[++i];
+    if (k.startsWith('--')) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        flags[k.slice(2)] = argv[++i];
+      } else {
+        flags[k.slice(2)] = true;
+      }
     }
   }
   return { cmd, flags };
@@ -112,6 +117,12 @@ async function readPrivateJson(filePath) {
     fd = await open(filePath, flags);
   } catch (err) {
     if (err.code === 'ENOENT') return null;
+    if (IS_WIN && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      const wrapped = new Error(`STATE_ACL_EPERM:${filePath}`);
+      wrapped.code = err.code;
+      wrapped.cause = err;
+      throw wrapped;
+    }
     throw err;
   }
   try {
@@ -144,20 +155,123 @@ function getCurrentWindowsUserSid() {
   return cachedWindowsUserSid;
 }
 
-function hardenWindowsPrivateDirectoryAcl(dirPath) {
-  if (!IS_WIN) return { hardened: false, method: 'posix-mode' };
+function resolveAclHelperScript(cfg = {}) {
+  const candidates = [
+    resolve(runtimeRoot, '..', 'scripts', 'acl-helpers.ps1'),
+    cfg.windowsRuntimeDir ? resolve(cfg.windowsRuntimeDir, '..', 'scripts', 'acl-helpers.ps1') : '',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function repairWindowsPrivateStateAcl(dirPath, { verifyOnly = false, createIfMissing = false, cfg = {} } = {}) {
+  if (!IS_WIN) {
+    return {
+      ok: true,
+      code: 'OK',
+      method: 'posix-0700',
+      repairedDirs: 0,
+      repairedFiles: 0,
+      unreadableFiles: [],
+      foreignOwnerPaths: [],
+      skippedReparsePoints: [],
+    };
+  }
+  const helperPath = resolveAclHelperScript(cfg);
+  if (helperPath) {
+    const psCmd = [
+      `$ErrorActionPreference = 'Stop'`,
+      `. $env:HAPPY_ACL_HELPER`,
+      `$res = Repair-WindowsPrivateStateAcl -DirPath $env:HAPPY_ACL_TARGET ${verifyOnly ? '-VerifyOnly' : ''} ${createIfMissing ? '-CreateIfMissing' : ''}`,
+      `$res | ConvertTo-Json -Depth 6 -Compress`,
+    ].join('; ');
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      {
+        encoding: 'utf8',
+        timeout: 20000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          HAPPY_ACL_HELPER: helperPath,
+          HAPPY_ACL_TARGET: dirPath,
+        },
+      },
+    ).trim();
+    const parsed = JSON.parse(out);
+    return { method: 'ntfs-dotnet-acl', ...parsed };
+  }
+  // Fallback when helper script is unavailable: ONLY harden root dir (NEVER /T with (OI)(CI) on files!)
   const sid = getCurrentWindowsUserSid();
-  execFileSync('icacls.exe', [dirPath, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], {
-    encoding: 'utf8',
-    timeout: 10000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  return { hardened: true, method: 'ntfs-icacls', ownerSid: sid };
+  if (!verifyOnly) {
+    execFileSync('icacls.exe', [dirPath, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], {
+      encoding: 'utf8',
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  }
+  return {
+    ok: true,
+    code: 'OK',
+    method: 'ntfs-icacls-root',
+    ownerSid: sid,
+    repairedDirs: verifyOnly ? 0 : 1,
+    repairedFiles: 0,
+    unreadableFiles: [],
+    foreignOwnerPaths: [],
+    skippedReparsePoints: [],
+  };
+}
+
+function hardenWindowsPrivateDirectoryAcl(dirPath, cfg = {}) {
+  if (!IS_WIN) return { hardened: false, method: 'posix-mode' };
+  const result = repairWindowsPrivateStateAcl(dirPath, { verifyOnly: false, createIfMissing: true, cfg });
+  if (!result.ok) {
+    throw new Error(`STATE_ACL_HARDEN_FAILED:${result.code || 'UNKNOWN'}`);
+  }
+  return {
+    hardened: true,
+    method: result.method || 'ntfs-dotnet-acl',
+    ownerSid: result.ownerSid || getCurrentWindowsUserSid(),
+    repairedDirs: result.repairedDirs || 0,
+    repairedFiles: result.repairedFiles || 0,
+  };
+}
+
+function listUnreadableCriticalStateFiles(dirPath) {
+  const relativeFiles = [
+    join('credentials', 'identity.json'),
+    join('credentials', 'worker.pem'),
+    join('credentials', 'worker-passphrase'),
+    'registration.json',
+    'owner.json',
+    'enrollment.json',
+    'providers.json',
+    'worker.json',
+    join('happy', 'access.key'),
+    join('happy', 'settings.json'),
+  ];
+  const unreadable = [];
+  for (const rel of relativeFiles) {
+    const full = join(dirPath, rel);
+    if (!existsSync(full)) continue;
+    try {
+      accessSync(full, constants.R_OK);
+    } catch {
+      unreadable.push(rel);
+    }
+  }
+  return unreadable;
 }
 
 function verifyWindowsPrivateDirectoryAcl(dirPath) {
-  if (!IS_WIN) return { ok: true, method: 'posix-0700' };
+  if (!IS_WIN) return { ok: true, method: 'posix-0700', unreadableFiles: [] };
+  const unreadableFiles = listUnreadableCriticalStateFiles(dirPath);
   try {
     const out = execFileSync('icacls.exe', [dirPath], {
       encoding: 'utf8',
@@ -166,10 +280,17 @@ function verifyWindowsPrivateDirectoryAcl(dirPath) {
       windowsHide: true,
     });
     const broadPattern = /(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users|\\Users:)/i;
-    const ok = !broadPattern.test(out);
-    return { ok, method: 'ntfs-icacls' };
+    const rootClean = !broadPattern.test(out);
+    const ok = rootClean && unreadableFiles.length === 0;
+    return {
+      ok,
+      method: 'ntfs-icacls',
+      rootClean,
+      unreadableFiles,
+      reason: !rootClean ? 'BROAD_ACL' : (unreadableFiles.length > 0 ? 'UNREADABLE_STATE_FILES' : null),
+    };
   } catch {
-    return { ok: false, method: 'ntfs-icacls-error' };
+    return { ok: false, method: 'ntfs-icacls-error', rootClean: false, unreadableFiles, reason: 'ACL_CHECK_ERROR' };
   }
 }
 
@@ -353,7 +474,7 @@ function ensurePrivateStateDir(cfg, { hardenAcl = false } = {}) {
     }
     const real = realpathSync(resolved);
     if (hardenAcl || !existed) {
-      hardenWindowsPrivateDirectoryAcl(real);
+      hardenWindowsPrivateDirectoryAcl(real, cfg);
     }
     return real;
   }
@@ -936,13 +1057,57 @@ async function writeExportedFiles(cfg, registration, statusObj, enrollmentObj) {
   }
 }
 
+async function queryDaemonConnectionStatus(stateDir, proc) {
+  if (!proc?.running) {
+    return { checked: false, connected: false, machineId: null, daemonPort: null };
+  }
+  const daemonStateFile = join(stateDir, 'happy', 'daemon.state.json');
+  if (!existsSync(daemonStateFile)) {
+    return { checked: false, connected: false, machineId: null, daemonPort: null };
+  }
+  let daemonPort = null;
+  try {
+    const ds = JSON.parse(readFileSync(daemonStateFile, 'utf8'));
+    if (Number.isInteger(ds?.httpPort) && ds.httpPort > 0 && ds.httpPort <= 65535) {
+      daemonPort = ds.httpPort;
+    }
+  } catch {
+    return { checked: false, connected: false, machineId: null, daemonPort: null };
+  }
+  if (!daemonPort) {
+    return { checked: false, connected: false, machineId: null, daemonPort: null };
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemonPort}/status`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) {
+      return { checked: true, connected: false, machineId: null, daemonPort, httpStatus: res.status };
+    }
+    const body = await res.json();
+    return {
+      checked: true,
+      connected: Boolean(body?.connected),
+      machineId: typeof body?.machineId === 'string' ? body.machineId : null,
+      daemonPort,
+    };
+  } catch {
+    return { checked: true, connected: false, machineId: null, daemonPort };
+  }
+}
+
 async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
   const owner = await readPrivateJson(join(stateDir, 'owner.json'));
   const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
   const providersState = await loadProvidersState(stateDir, cfg);
   const executors = await probeExecutors(stateDir, cfg);
   const proc = isWorkerRunning(stateDir);
-  const paired = existsSync(join(stateDir, 'happy', 'access.key')) && Boolean(owner?.userID);
+  const relayConnection = await queryDaemonConnectionStatus(stateDir, proc);
+  const hasAccessKey = existsSync(join(stateDir, 'happy', 'access.key'));
+  const hasOwner = Boolean(owner?.userID);
+  const paired = hasAccessKey && hasOwner;
+  const bindingState = paired ? 'paired' : (hasAccessKey || hasOwner ? 'partial_credentials' : 'unpaired');
   const userID = owner?.userID || cfg.userID || 'UNSET_USER_ID';
   const registration = await buildRegistration({ ...cfg, userID }, identity, projectInfo, stateDir);
   const aclStatus = verifyWindowsPrivateDirectoryAcl(stateDir);
@@ -965,7 +1130,10 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
     controlEndpoint: cfg.controlEndpoint || (cfg.remoteOrigin ? `${cfg.remoteOrigin}/happy-control/v1` : ''),
     projectMapping: projectInfo,
     paired,
+    bindingState,
+    pairedAt: owner?.pairedAt || null,
     workerProcess: proc,
+    relayConnection,
     executors,
     providers: providersState,
     enrollment: enrollment || null,
@@ -1152,15 +1320,85 @@ async function cmdSetModelKey(cfg, keyFile) {
   logEvent('MODEL_KEY_SAVED', { model: data.model || cfg.model || 'gpt-6.1-sol', hasCustomBase: Boolean(data.modelApiBase) });
 }
 
+async function cmdRepairAcl(cfg) {
+  const stateDir = ensurePrivateStateDir(cfg, { hardenAcl: false });
+  const repairResult = repairWindowsPrivateStateAcl(stateDir, { verifyOnly: false, createIfMissing: true, cfg });
+  let statusObj = null;
+  let postError = null;
+  if (repairResult.ok) {
+    try {
+      const projectInfo = resolveProjectPath(cfg);
+      const identity = await loadOrCreateIdentity(stateDir);
+      const built = await buildStatusSummary(cfg, stateDir, identity, projectInfo);
+      statusObj = built.statusObj;
+      await writeExportedFiles(cfg, built.registration, built.statusObj);
+    } catch (err) {
+      postError = err?.message || String(err);
+    }
+  }
+  process.stdout.write(JSON.stringify({
+    ok: Boolean(repairResult.ok) && !postError,
+    runtimeMode: IS_WIN ? 'windows' : 'wsl2',
+    stateDir,
+    repair: repairResult,
+    postError,
+    preserved: statusObj ? {
+      machineID: statusObj.machineID,
+      workerID: statusObj.workerID,
+      paired: statusObj.paired,
+      userID: statusObj.userID,
+    } : null,
+  }, null, 2) + '\n');
+  if (!repairResult.ok || postError) {
+    process.exitCode = 1;
+  }
+}
+
+async function backupExistingStateFiles(stateDir, label, relativePaths) {
+  const existing = relativePaths.filter((rel) => existsSync(join(stateDir, rel)));
+  if (existing.length === 0) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupDir = join(stateDir, 'backups', `${label}-${stamp}`);
+  await mkdir(backupDir, { recursive: true, mode: 0o700 });
+  for (const rel of existing) {
+    const src = join(stateDir, rel);
+    const dst = join(backupDir, rel);
+    await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
+    copyFileSync(src, dst);
+  }
+  return backupDir;
+}
+
+async function fetchRelayAccountId(relayURL, token) {
+  const res = await fetch(`${relayURL.replace(/\/+$/, '')}/v1/account/profile`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    throw new Error(`ACCOUNT_PROFILE_HTTP_${res.status}`);
+  }
+  const profile = await res.json();
+  const id = typeof profile?.id === 'string' ? profile.id.trim() : '';
+  if (!id) throw new Error('ACCOUNT_PROFILE_ID_MISSING');
+  return id;
+}
+
 /**
  * Reuses existing Happy terminal Web pairing (/v1/auth/request + /terminal/connect#key=...)
  * and automationMetadataMain (--preflight) to automatically fetch userID & machineID.
  */
-async function cmdWebPair(cfg, timeoutMs = 180000) {
+async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {}) {
   const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
-  const identity = await loadOrCreateIdentity(stateDir);
+  // Pre-verify critical state files are readable BEFORE starting a pairing flow
+  let identity = await loadOrCreateIdentity(stateDir);
+  await readPrivateJson(join(stateDir, 'registration.json'));
+  const existingOwner = await readPrivateJson(join(stateDir, 'owner.json'));
+  const accessKeyPath = join(stateDir, 'happy', 'access.key');
+  const existingAccess = await readPrivateJson(accessKeyPath);
+
   const relayURL = (cfg.relayURL || `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}`).replace(/\/+$/, '');
   if (!relayURL.startsWith('https://')) throw new Error('HTTPS_RELAY_REQUIRED');
 
@@ -1177,7 +1415,11 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
       body: JSON.stringify({ publicKey: pubBase64, supportsV2: true }),
       signal: AbortSignal.timeout(12000),
     });
-    if (!res.ok) throw new Error(`AUTH_REQUEST_HTTP_${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`AUTH_REQUEST_HTTP_${res.status}`);
+      err.httpStatus = res.status;
+      throw err;
+    }
     return res.json();
   };
 
@@ -1190,9 +1432,28 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
 
   const deadline = Date.now() + Number(timeoutMs || 180000);
   let authorized = null;
+  let consecutiveTransientErrors = 0;
   while (Date.now() < deadline) {
     await delay(1000);
-    const polled = await reqInit();
+    let polled;
+    try {
+      polled = await reqInit();
+      consecutiveTransientErrors = 0;
+    } catch (err) {
+      const status = err?.httpStatus;
+      const isFatalHttp = typeof status === 'number' && status >= 400 && status < 500 && status !== 429;
+      if (isFatalHttp) throw err;
+      consecutiveTransientErrors += 1;
+      logEvent('PAIR_POLL_TRANSIENT_ERROR', {
+        attempt: consecutiveTransientErrors,
+        message: err?.message || String(err),
+      });
+      if (consecutiveTransientErrors >= 8) {
+        throw new Error(`PAIR_POLL_FAILED:${err?.message || String(err)}`);
+      }
+      await delay(Math.min(3000, consecutiveTransientErrors * 500));
+      continue;
+    }
     if (polled?.state === 'authorized' && polled.token && polled.response) {
       authorized = polled;
       break;
@@ -1207,9 +1468,59 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
   const decrypted = tweetnacl.box.open(cipher, nonce, ephPub, keypair.secretKey);
   if (!decrypted) throw new Error('PAIR_DECRYPT_FAILED');
 
+  // Verify incoming account BEFORE modifying any local credentials
+  const incomingUserID = await fetchRelayAccountId(relayURL, authorized.token);
+  let existingUserID = existingOwner?.userID || '';
+  if (!existingUserID && existingAccess?.token) {
+    try {
+      existingUserID = await fetchRelayAccountId(relayURL, existingAccess.token);
+    } catch {}
+  }
+
+  const isDifferentAccount = Boolean(existingUserID && existingUserID !== incomingUserID);
+  if (isDifferentAccount && !forceRebind) {
+    throw new Error(`PAIR_ACCOUNT_CONFLICT:existing=${existingUserID},incoming=${incomingUserID},machineID=${identity.machineID}`);
+  }
+
   const happyHomeDirectory = join(stateDir, 'happy');
   await mkdir(happyHomeDirectory, { recursive: true, mode: 0o700 });
   const canonicalHappyHome = realpathSync(happyHomeDirectory);
+
+  if (isDifferentAccount && forceRebind) {
+    const runningProc = isWorkerRunning(stateDir);
+    if (runningProc.running) {
+      throw new Error(`WORKER_RUNNING_BEFORE_REBIND:pid=${runningProc.pid}`);
+    }
+    await backupExistingStateFiles(stateDir, 'rebind-account', [
+      'owner.json',
+      'enrollment.json',
+      'registration.json',
+      join('credentials', 'identity.json'),
+      join('happy', 'access.key'),
+      join('happy', 'settings.json'),
+    ]);
+    // Allocate fresh machineID so Relay's globally unique Machine.id does not collide with previous account
+    rmSync(accessKeyPath, { force: true });
+    rmSync(join(stateDir, 'happy', 'settings.json'), { force: true });
+    rmSync(join(stateDir, 'enrollment.json'), { force: true });
+    rmSync(join(stateDir, 'owner.json'), { force: true });
+    const updatedIdentity = {
+      ...identity,
+      machineID: randomUUID(),
+      machineKey: randomBytes(32).toString('base64'),
+      reboundAt: new Date().toISOString(),
+    };
+    await writePrivate(join(stateDir, 'credentials', 'identity.json'), JSON.stringify(updatedIdentity, null, 2) + '\n');
+    identity = await loadOrCreateIdentity(stateDir);
+  } else if (existsSync(accessKeyPath)) {
+    // Same account re-pair / credential refresh: back up old session token and preserve machineID & identity!
+    await backupExistingStateFiles(stateDir, 'repair-same-account', [
+      'owner.json',
+      join('happy', 'access.key'),
+    ]);
+    rmSync(accessKeyPath, { force: true });
+  }
+
   process.env.HAPPY_HOME_DIR = canonicalHappyHome;
   process.env.HAPPY_SERVER_URL = relayURL;
 
@@ -1249,7 +1560,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000) {
   const { registration, statusObj } = await buildStatusSummary({ ...cfg, userID }, stateDir, identity, projectInfo, 'paired');
   await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
   await writeExportedFiles(cfg, registration, statusObj);
-  logEvent('PAIRED', { workerID: registration.id, machineID, userID, method: 'web-terminal-pair' });
+  logEvent('PAIRED', { workerID: registration.id, machineID, userID, method: 'web-terminal-pair', rebound: isDifferentAccount });
 }
 
 /**
@@ -1561,7 +1872,8 @@ try {
   const cfg = JSON.parse(readFileSync(flags.config, 'utf8'));
   if (cmd === 'init') await cmdInit(cfg);
   else if (cmd === 'probe') await cmdProbe(cfg);
-  else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms']);
+  else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
+  else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enroll') await cmdEnroll(cfg);
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
@@ -1573,7 +1885,7 @@ try {
   else if (cmd === 'run') await cmdRun(cfg);
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
-  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker> --config <path>');
+  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker> --config <path>');
 } catch (err) {
   logEvent('ERROR', { message: err?.message || String(err) });
   process.stderr.write((err?.stack || String(err)) + '\n');

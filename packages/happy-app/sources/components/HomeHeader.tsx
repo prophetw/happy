@@ -3,7 +3,7 @@ import { Header } from './navigation/Header';
 import { Platform, Pressable, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useSegments, type Href } from 'expo-router';
-import { getServerInfo } from '@/sync/serverConfig';
+import { getServerInfo, isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { Image } from 'expo-image';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Typography } from '@/constants/Typography';
@@ -107,10 +107,37 @@ function HeaderRightNotAuth() {
     const { theme } = useUnistyles();
     const styles = stylesheet;
 
+    const localWinWeb = Platform.OS === 'web' && isLocalClientWeb();
+
     // Same gear the signed-in home uses: this is a settings action, and the
     // server-rack glyph named an object most people have never seen.
     return (
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            {localWinWeb && (
+                <Pressable
+                    onPress={() => { openLocalClientSetup(); }}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel="本机控制台"
+                    testID="home-not-auth-local-setup-btn"
+                    style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: theme.colors.divider,
+                        backgroundColor: theme.colors.surface,
+                    }}
+                >
+                    <Ionicons name="construct-outline" size={16} color={theme.colors.header.tint} />
+                    <Text style={{ fontSize: 13, color: theme.colors.header.tint, ...Typography.default('semiBold') }}>
+                        本机控制台
+                    </Text>
+                </Pressable>
+            )}
             {Platform.OS === 'web' && (
                 <Pressable
                     onPress={() => router.push('/connect-mobile' as Href)}

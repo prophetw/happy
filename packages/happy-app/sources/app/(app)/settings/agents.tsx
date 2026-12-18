@@ -29,7 +29,9 @@ import { Modal } from '@/modal';
 import { preferredAgentMachineIds, selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from '@/sync/agentSettingsCatalog';
 import { collectMachineChoices } from '@/sync/machineChoices';
 import { isMachineOnline } from '@/utils/machineUtils';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { useRouter } from 'expo-router';
+import { Platform } from 'react-native';
 
 type ExpandedField = {
     agent: AgentKey;
@@ -200,17 +202,29 @@ export default function AgentsSettingsScreen() {
         );
     };
 
+    const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
+
     return (
         <ItemList style={{ paddingTop: 0 }}>
             <ItemGroup title="Machines">
                 {machineChoices.length === 0 ? (
-                    <Item
-                        title="No connected machines"
-                        subtitle="Run Happy on a computer to connect it"
-                        icon={<Ionicons name="desktop-outline" size={29} color={theme.colors.textSecondary} />}
-                        disabled
-                        showChevron={false}
-                    />
+                    isLocalWinWeb ? (
+                        <Item
+                            testID="agents-open-local-setup"
+                            title="未发现已连接机器 — 前往本机 Worker 控制台"
+                            subtitle="点击打开 /client-setup 完成本机一键配对并启动 Worker，完成后当前电脑将自动上线"
+                            icon={<Ionicons name="construct-outline" size={29} color="#007AFF" />}
+                            onPress={() => { openLocalClientSetup(); }}
+                        />
+                    ) : (
+                        <Item
+                            title="No connected machines"
+                            subtitle="Run Happy on a computer to connect it"
+                            icon={<Ionicons name="desktop-outline" size={29} color={theme.colors.textSecondary} />}
+                            disabled
+                            showChevron={false}
+                        />
+                    )
                 ) : machineChoices.map((choice) => {
                     const machine = choice.happyMachine ?? choice.rigMachine;
                     const platform = machine?.metadata?.platform?.trim();
@@ -242,6 +256,15 @@ export default function AgentsSettingsScreen() {
                         />
                     );
                 })}
+                {isLocalWinWeb && machineChoices.length > 0 && (
+                    <Item
+                        testID="agents-local-setup-entry"
+                        title="本机 Worker 控制台 (/client-setup)"
+                        subtitle="管理本机配对、启动/重启 Worker、原地修复权限与网关连通性探测"
+                        icon={<Ionicons name="construct-outline" size={29} color="#007AFF" />}
+                        onPress={() => { openLocalClientSetup(); }}
+                    />
+                )}
             </ItemGroup>
 
             <ItemGroup

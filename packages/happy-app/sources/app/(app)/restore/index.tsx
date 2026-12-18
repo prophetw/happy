@@ -8,6 +8,8 @@ import { Typography } from '@/constants/Typography';
 import { encodeBase64 } from '@/encryption/base64';
 import { generateAuthKeyPair, authQRStart } from '@/auth/authQRStart';
 import { authQRWait } from '@/auth/authQRWait';
+import { classifyAuthError } from '@/auth/authError';
+import { isLocalClientWeb } from '@/sync/serverConfig';
 import { Modal } from '@/modal';
 import { t } from '@/text';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
@@ -114,7 +116,8 @@ export default function Restore() {
             } catch (error) {
                 if (!isCancelledRef.current) {
                     console.error('QR Auth error:', error);
-                    Modal.alert(t('common.error'), t('errors.authenticationFailed'));
+                    const classified = classifyAuthError(error, 'qr');
+                    Modal.alert(classified.title, classified.message);
                 }
             } finally {
                 if (!isCancelledRef.current) {
@@ -153,7 +156,7 @@ export default function Restore() {
                 <RoundButton
                     size="normal"
                     display="inverted"
-                    title={t('onboarding.restoreUseKey')}
+                    title={Platform.OS === 'web' && isLocalClientWeb() ? '使用恢复密钥登录（无需手机）' : t('onboarding.restoreUseKey')}
                     onPress={() => router.push(target ? { pathname: '/restore/manual', params: { returnSessionId: target } } : '/restore/manual')}
                 />
             </View>

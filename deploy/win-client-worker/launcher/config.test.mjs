@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -224,10 +225,13 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
 
         const indexHtml = await (await fetch(`${launcher.origin}/`)).text();
         expect(indexHtml).toContain('"runtimeMode":"windows"');
+        expect(indexHtml).toContain('"localSetupAvailable":true');
 
         const setupHtml = await (await fetch(`${launcher.origin}/client-setup`)).text();
         expect(setupHtml).toContain('Windows 原生');
         expect(setupHtml).toContain("workerAction('restart')");
+        expect(setupHtml).toContain('repairAcl()');
+        expect(setupHtml).toContain('普通本地会话无需此项');
 
         const upd = await (await fetch(`${launcher.origin}/api/local/config`, {
           method: 'POST',
@@ -241,6 +245,144 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         await launcher.stop();
       }
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries transient Relay 502 once transparently, preserves persistent 502 failures, exposes probeError/ACL diagnosis, and distinguishes optional Control enrollment', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'happy-launcher-probe-'));
+    let relayHits = 0;
+    let relayMode = 'transient502';
+    const mockGateway = http.createServer((req, res) => {
+      if (req.url === '/home-relay/health') {
+        relayHits += 1;
+        if (relayMode === 'transient502' && relayHits === 1) {
+          res.writeHead(502, { 'Content-Type': 'text/plain' });
+          res.end('Bad Gateway');
+          return;
+        }
+        if (relayMode === 'persistent502') {
+          res.writeHead(502, { 'Content-Type': 'text/plain' });
+          res.end('Bad Gateway');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      if (req.url === '/happy-control/v1/compatibility') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { workerRegistrations: 1 } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise((r) => mockGateway.listen(0, '127.0.0.1', r));
+    const gwPort = mockGateway.address().port;
+
+    try {
+      const installDir = join(root, 'install');
+      const webDir = join(installDir, 'web');
+      const runtimeDir = join(root, 'runtime');
+      const configPath = join(installDir, 'config.json');
+      mkdirSync(webDir, { recursive: true });
+      mkdirSync(runtimeDir, { recursive: true });
+      writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><head></head><body>ok</body></html>');
+
+      // Fake worker-bootstrap that simulates EPERM on probe when EPERM flag file exists
+      const epermMarker = join(root, 'sim-eperm');
+      writeFileSync(
+        join(runtimeDir, 'worker-bootstrap.mjs'),
+        [
+          "import fs from 'node:fs';",
+          `const marker = ${JSON.stringify(epermMarker)};`,
+          "if (process.argv[2] === 'probe' && fs.existsSync(marker)) {",
+          "  process.stderr.write('Error: STATE_ACL_EPERM:state\\\\credentials\\\\identity.json\\n');",
+          "  process.exit(1);",
+          "}",
+          "if (process.argv[2] === 'stop-worker') { process.stdout.write('STOPPED\\n'); process.exit(0); }",
+          "process.stdout.write('{}\\n');",
+        ].join('\n'),
+      );
+
+      // Write a cached worker-status.json (paired, stopped)
+      writeFileSync(join(installDir, 'worker-status.json'), JSON.stringify({
+        paired: true,
+        userID: 'u-test-1',
+        machineID: 'm-test-1',
+        workerProcess: { running: false, pid: null },
+        aclStatus: { ok: true },
+        enrollment: null,
+      }, null, 2));
+
+      const freePort = await getFreePort();
+      writeFileSync(configPath, JSON.stringify({
+        version: 2,
+        runtimeMode: 'wsl2',
+        instanceName: 'probe-test',
+        port: freePort,
+        remoteOrigin: `http://127.0.0.1:${gwPort}`,
+        relayPath: '/home-relay',
+        controlPath: '/happy-control',
+        relayURL: `http://127.0.0.1:${gwPort}/home-relay`,
+        wslDistro: '__local__',
+        wslRuntimeDir: runtimeDir,
+        wslStateDir: join(root, 'state'),
+      }, null, 2) + '\n');
+
+      const launcher = await startLauncher({ configPath, webDir, port: freePort });
+      try {
+        // 1. Health exposes installDir and pid
+        const health = await (await fetch(`${launcher.origin}/api/local/health`)).json();
+        expect(health.installDir).toBe(installDir);
+        expect(typeof health.pid).toBe('number');
+
+        // 2. Transient 502 recovers on retry and reports firstAttempt transparently
+        const st1 = await (await fetch(`${launcher.origin}/api/local/status`)).json();
+        expect(st1.remoteProbe.relay.ok).toBe(true);
+        expect(st1.remoteProbe.relay.status).toBe(200);
+        expect(st1.remoteProbe.relay.attempts).toBe(2);
+        expect(st1.remoteProbe.relay.transientRecovered).toBe(true);
+        expect(st1.remoteProbe.relay.firstAttempt.status).toBe(502);
+        expect(st1.stateDiagnosis.code).toBe('paired_stopped');
+        expect(st1.stateDiagnosis.controlEnrollment.optional).toBe(true);
+        expect(st1.stateDiagnosis.controlEnrollment.requiredForLocalSessions).toBe(false);
+
+        // 3. Persistent 502 is NOT hidden
+        relayMode = 'persistent502';
+        const st2 = await (await fetch(`${launcher.origin}/api/local/status`)).json();
+        expect(st2.remoteProbe.relay.ok).toBe(false);
+        expect(st2.remoteProbe.relay.status).toBe(502);
+        expect(st2.remoteProbe.relay.attempts).toBe(2);
+        expect(st2.remoteProbe.control.ok).toBe(true);
+        expect(st2.remoteProbe.control.status).toBe(200);
+
+        // 4. Probe EPERM is surfaced clearly (never silently swallowed to stale unpaired)
+        relayMode = 'ok';
+        writeFileSync(epermMarker, '1');
+        const st3 = await (await fetch(`${launcher.origin}/api/local/status?probe=1`)).json();
+        expect(st3.probeError).toBeTruthy();
+        expect(st3.probeError.code).toBe('STATE_ACL_EPERM');
+        expect(st3.stateDiagnosis.code).toBe('acl_error');
+
+        // 5. Explicit worker stop persists launcher-state.json and surfaces paired_stopped_explicit
+        rmSync(epermMarker, { force: true });
+        writeFileSync(join(installDir, 'launcher-state.json'), JSON.stringify({
+          workerDesired: 'stopped',
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'test',
+        }));
+        const st4 = await (await fetch(`${launcher.origin}/api/local/status?probe=1`)).json();
+        expect(st4.probeError).toBeNull();
+        expect(st4.launcherIntent.workerDesired).toBe('stopped');
+        expect(st4.stateDiagnosis.code).toBe('paired_stopped_explicit');
+      } finally {
+        await launcher.stop();
+      }
+    } finally {
+      await new Promise((r) => mockGateway.close(r));
       rmSync(root, { recursive: true, force: true });
     }
   });

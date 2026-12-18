@@ -259,15 +259,23 @@ function Copy-TreeSafe([string]$Src, [string]$Dst) {
     }
 }
 
+. (Join-Path $PSScriptRoot "acl-helpers.ps1")
+
 function Harden-WindowsPrivateDirAcl([string]$DirPath) {
-    New-Item -ItemType Directory -Path $DirPath -Force | Out-Null
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    if (-not $sid) { throw "Could not resolve current Windows user SID for ACL protection." }
-    $aclOut = & icacls.exe $DirPath /inheritance:r /grant:r "*${sid}:(OI)(CI)F" /T /C 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply NTFS private ACL on '$DirPath': $aclOut"
+    $res = Repair-WindowsPrivateStateAcl -DirPath $DirPath -CreateIfMissing
+    if (-not $res.ok) {
+        $extra = @()
+        if ($res.foreignOwnerPaths.Count -gt 0) { $extra += "foreignOwner=$($res.foreignOwnerPaths -join ';')" }
+        if ($res.unreadableFiles.Count -gt 0) { $extra += "unreadable=$($res.unreadableFiles -join ';')" }
+        throw "Failed to verify/apply NTFS private ACL on '$DirPath' ($($res.code)): $($extra -join ' ')"
     }
-    return $sid
+    if ($res.repairedFiles -gt 0 -or $res.repairedDirs -gt 0) {
+        Write-Host "  - Repaired/hardened NTFS private ACLs safely in-place: $($res.repairedDirs) dir(s), $($res.repairedFiles) file(s) (existing identity/config preserved)"
+    }
+    if ($res.skippedReparsePoints.Count -gt 0) {
+        Write-Warning "Skipped $($res.skippedReparsePoints.Count) reparse point(s) inside '$DirPath' (link targets untouched)."
+    }
+    return $res.ownerSid
 }
 
 function Run-NodeWithOptionalCa([string]$NodeExe, [string[]]$NodeArgs, [string]$CaPath) {
@@ -1031,12 +1039,15 @@ if ($resolvedRuntimeMode -eq "windows") {
 }
 
 Write-Host "[6/6] Creating Windows launch, CLI, and management entrypoints..."
-$startCmd     = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-$stopCmd      = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\stop.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-$restartCmd   = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\restart.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
-$statusCmd    = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\status.ps1`" -InstallDir `"%~dp0.`" %*`r`nif `"%HAPPY_NON_INTERACTIVE%`"==""`" pause`r`n"
-$openWebCmd   = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser`r`n"
-$uninstallCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\uninstall.ps1`" -InstallDir `"%~dp0.`" %*`r`n"
+$cmdErrorTail = "set `"EXIT_CODE=%ERRORLEVEL%`"`r`nif not `"%EXIT_CODE%`"==`"0`" (`r`n  echo.`r`n  echo [ERROR] Command failed with exit code %EXIT_CODE%.`r`n  if `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`n)`r`nexit /b %EXIT_CODE%`r`n"
+$startCmd      = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
+$stopCmd       = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\stop.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
+$restartCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\restart.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
+$statusCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\status.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
+$openWebCmd    = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenBrowser %*`r`n$cmdErrorTail"
+$openConsoleCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\start.ps1`" -InstallDir `"%~dp0.`" -OpenConsole -LauncherOnly %*`r`n$cmdErrorTail"
+$repairCmd     = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\repair.ps1`" -InstallDir `"%~dp0.`" %*`r`nset `"EXIT_CODE=%ERRORLEVEL%`"`r`nif `"%HAPPY_NON_INTERACTIVE%`"==`"`" pause`r`nexit /b %EXIT_CODE%`r`n"
+$uninstallCmd  = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0scripts\uninstall.ps1`" -InstallDir `"%~dp0.`" %*`r`n$cmdErrorTail"
 
 if ($resolvedRuntimeMode -eq "windows") {
     $happyCliCmd = "@echo off`r`nsetlocal`r`nif `"%HAPPY_HOME_DIR%`"==""`" set `"HAPPY_HOME_DIR=%~dp0state\happy`"`r`nset `"PATH=%~dp0runtime-win;%~dp0runtime-win\codex\bin;%~dp0runtime-win\codex\codex-path;%PATH%`"`r`n`"%~dp0runtime-win\node.exe`" `"%~dp0worker-win\packages\happy-cli\bin\happy.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
@@ -1049,6 +1060,8 @@ Write-Utf8NoBomAtomic (Join-Path $InstallDir "Stop-Happy.cmd") $stopCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Restart-Happy.cmd") $restartCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Status-Happy.cmd") $statusCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Web.cmd") $openWebCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Open-Happy-Console.cmd") $openConsoleCmd
+Write-Utf8NoBomAtomic (Join-Path $InstallDir "Repair-Happy.cmd") $repairCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "happy.cmd") $happyCliCmd
 
@@ -1069,7 +1082,11 @@ if (-not $NoDesktopShortcut) {
 }
 
 if (-not $SkipStart) {
-    & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:(-not $NoOpenBrowser) -StartWorker:$wasWorkerRunning
+    if ($wasWorkerRunning) {
+        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:(-not $NoOpenBrowser) -StartWorker
+    } else {
+        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:(-not $NoOpenBrowser) -NoAutoWorker
+    }
 }
 
 Write-Host ""
@@ -1082,6 +1099,7 @@ Write-Host "  ConnectMob  : http://127.0.0.1:$chosenPort/connect-mobile"
 Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/client-setup"
 Write-Host "  Relay URL   : $(if ($cleanRelayUrl) { $cleanRelayUrl } else { '<unconfigured>' })"
 Write-Host "  CLI Entry   : $(Join-Path $InstallDir 'happy.cmd')"
+Write-Host "  Daily Ops   : Open-Happy-Web.cmd | Open-Happy-Console.cmd | Start-Happy.cmd | Stop-Happy.cmd | Restart-Happy.cmd | Status-Happy.cmd | Repair-Happy.cmd"
 if ($resolvedRuntimeMode -eq "windows") {
     Write-Host "  ProjectDir  : $ProjectDir (Native Windows)"
     Write-Host "  StateDir    : $winStateDir (NTFS ACL protected)"

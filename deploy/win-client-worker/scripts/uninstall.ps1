@@ -59,8 +59,8 @@ foreach ($dirName in @("web", "launcher", "runtime-win", "worker-win", "logs")) 
 }
 foreach ($fileName in @(
     "Start-Happy.cmd", "Stop-Happy.cmd", "Restart-Happy.cmd", "Status-Happy.cmd",
-    "Open-Happy-Web.cmd", "Uninstall-Happy.cmd", "happy.cmd",
-    "VERSION", "defaults.json", "README-WINDOWS.md", "launcher.pid",
+    "Open-Happy-Web.cmd", "Open-Happy-Console.cmd", "Repair-Happy.cmd", "Uninstall-Happy.cmd", "happy.cmd",
+    "VERSION", "defaults.json", "README-WINDOWS.md", "launcher.pid", "launcher-state.json",
     "worker-registration.json", "worker-status.json", "worker-enrollment.json", "config.json.bak"
 )) {
     $p = Join-Path $InstallDir $fileName

@@ -71,6 +71,9 @@ export function setVerifiedRelayIdentity(serverUrl: string, identity: VerifiedRe
 export interface HappyInjectedConfig {
     serverUrl?: string;
     publicRelayUrl?: string;
+    localProvidersApi?: boolean;
+    localSetupAvailable?: boolean;
+    runtimeMode?: 'windows' | 'wsl2';
     mobileDownloads?: {
         androidStoreUrl?: string;
         androidApkUrl?: string;
@@ -82,6 +85,22 @@ export interface HappyInjectedConfig {
 export function getInjectedHappyConfig(): HappyInjectedConfig | undefined {
     const cfg = (globalThis as { __HAPPY_CONFIG__?: unknown }).__HAPPY_CONFIG__;
     return cfg && typeof cfg === 'object' ? (cfg as HappyInjectedConfig) : undefined;
+}
+
+/**
+ * Returns true when Happy Web is served by the local Windows client launcher
+ * (where /client-setup and /api/local/* are available on the same loopback origin).
+ */
+export function isLocalClientWeb(): boolean {
+    if (typeof window === 'undefined') return false;
+    const cfg = getInjectedHappyConfig();
+    return Boolean(cfg && (cfg.localSetupAvailable === true || cfg.localProvidersApi === true));
+}
+
+export function openLocalClientSetup(): boolean {
+    if (!isLocalClientWeb() || typeof window === 'undefined') return false;
+    window.location.assign('/client-setup');
+    return true;
 }
 
 export function isLoopbackServerUrl(url: string): boolean {

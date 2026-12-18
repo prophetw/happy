@@ -14,7 +14,7 @@ import { ItemList } from '@/components/ItemList';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
 import { useEntitlement, useLocalSettingMutable, useSetting } from '@/sync/storage';
 import { sync } from '@/sync/sync';
-import { getServerUrl, isUsingCustomServer, subscribeServerUrl } from '@/sync/serverConfig';
+import { getServerUrl, isLocalClientWeb, isUsingCustomServer, openLocalClientSetup, subscribeServerUrl } from '@/sync/serverConfig';
 import { trackPaywallButtonClicked, trackWhatsNewClicked } from '@/track';
 import { Modal } from '@/modal';
 import { useMultiClick } from '@/hooks/useMultiClick';
@@ -236,6 +236,15 @@ export const SettingsView = React.memo(function SettingsView({
                     icon={<Ionicons name="server-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/server')}
                 />
+                {Platform.OS === 'web' && isLocalClientWeb() && (
+                    <Item
+                        testID="settings-local-setup-entry"
+                        title="本机 Worker 控制台"
+                        subtitle="配对本机、启停/重启 Worker、修复权限与探测网关 (/client-setup)"
+                        icon={<Ionicons name="construct-outline" size={29} color="#007AFF" />}
+                        onPress={() => { openLocalClientSetup(); }}
+                    />
+                )}
                 {Platform.OS === 'web' && (
                     <Item
                         title="下载与访问"

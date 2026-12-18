@@ -1,7 +1,10 @@
 param(
     [string]$InstallDir = "",
     [switch]$OpenBrowser,
-    [switch]$StartWorker
+    [switch]$OpenConsole,
+    [switch]$StartWorker,
+    [switch]$LauncherOnly,
+    [switch]$WorkerOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,9 +12,13 @@ $ErrorActionPreference = "Stop"
 if (-not $InstallDir) { $InstallDir = Split-Path -Parent $PSScriptRoot }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $configPath = Join-Path $InstallDir "config.json"
-if (-not (Test-Path $configPath)) { throw "Missing config.json in $InstallDir" }
-$cfg = Get-Content -Raw -Encoding UTF8 $configPath | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    throw "Missing config.json in $InstallDir"
+}
 
+. (Join-Path $PSScriptRoot "acl-helpers.ps1")
+
+$cfg = Get-Content -Raw -Encoding UTF8 $configPath | ConvertFrom-Json
 $runtimeMode = "windows"
 if ($cfg.runtimeMode -eq "wsl2") {
     $runtimeMode = "wsl2"
@@ -19,11 +26,12 @@ if ($cfg.runtimeMode -eq "wsl2") {
     $runtimeMode = "wsl2"
 }
 
+$intentBefore = Get-LauncherIntentState $InstallDir
 $wasWorkerRunning = $false
 if ($runtimeMode -eq "windows") {
     $nodeExe = Join-Path $InstallDir "runtime-win\node.exe"
     $bootScript = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-    if ((Test-Path $nodeExe) -and (Test-Path $bootScript)) {
+    if ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $bootScript -PathType Leaf)) {
         $st = (& $nodeExe $bootScript worker-status --config $configPath 2>$null | Out-String).Trim()
         if ($st -like "RUNNING:*") { $wasWorkerRunning = $true }
     }
@@ -34,22 +42,32 @@ if ($runtimeMode -eq "windows") {
     if ($st -like "RUNNING:*") { $wasWorkerRunning = $true }
 }
 
-& (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir
+if ($WorkerOnly) {
+    & (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -WorkerOnly -PreserveWorkerIntent
+    & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -StartWorker
+    exit 0
+}
+
+& (Join-Path $InstallDir "scripts\stop.ps1") -InstallDir $InstallDir -LauncherOnly:$LauncherOnly -PreserveWorkerIntent
 
 $deadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $deadline) {
-    $listener = $null
-    try {
-        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, [int]$cfg.port)
-        $listener.Start()
-        $listener.Stop()
-        break
-    } catch {
-        Start-Sleep -Milliseconds 200
-    } finally {
-        if ($listener) { $listener.Stop() }
-    }
+    $portInfo = Get-LoopbackPortOwnerInfo ([int]$cfg.port)
+    if (-not $portInfo.inUse) { break }
+    Start-Sleep -Milliseconds 200
 }
 
-$shouldStartWorker = [bool]($StartWorker -or $wasWorkerRunning)
-& (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -StartWorker:$shouldStartWorker
+if ($LauncherOnly) {
+    & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -LauncherOnly -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole
+} else {
+    $shouldStartWorker = [bool]($StartWorker -or $wasWorkerRunning)
+    if ($shouldStartWorker) {
+        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole -StartWorker
+    } else {
+        # Respect explicit stop (or unpaired state) by restarting launcher without forcing worker start
+        if ($intentBefore.workerDesired -eq "stopped") {
+            Write-Host "Respecting previous explicit Worker stop; restarting Web Launcher only."
+        }
+        & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenBrowser:$OpenBrowser -OpenConsole:$OpenConsole -NoAutoWorker
+    }
+}

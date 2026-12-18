@@ -66,6 +66,7 @@ export const RoundButton = React.memo((props: {
     textStyle?: StyleProp<TextStyle>,
     disabled?: boolean,
     loading?: boolean,
+    testID?: string,
     onPress?: () => void,
     action?: () => Promise<any>,
 }) => {
@@ -134,6 +135,7 @@ export const RoundButton = React.memo((props: {
 
     return (
         <Pressable
+            testID={props.testID}
             disabled={doLoading || props.disabled}
             hitSlop={size.hitSlop}
             accessibilityRole="button"

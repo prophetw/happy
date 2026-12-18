@@ -5,6 +5,9 @@ import { useRouter } from 'expo-router';
 import { Typography } from '@/constants/Typography';
 import { RoundButton } from '@/components/RoundButton';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
+import { useAuth } from '@/auth/AuthContext';
+import { classifyAuthError, type ClassifiedAuthError } from '@/auth/authError';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { Ionicons } from '@expo/vector-icons';
 import { ItemList } from '@/components/ItemList';
 import { ItemGroup } from '@/components/ItemGroup';
@@ -13,12 +16,25 @@ import { t } from '@/text';
 
 export default function TerminalConnectScreen() {
     const router = useRouter();
+    const auth = useAuth();
+    const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
     const [publicKey, setPublicKey] = useState<string | null>(null);
     const [hashProcessed, setHashProcessed] = useState(false);
+    const [connectState, setConnectState] = useState<'idle' | 'approved' | 'error'>('idle');
+    const [connectError, setConnectError] = useState<ClassifiedAuthError | null>(null);
     const { processAuthUrl, isLoading } = useConnectTerminal({
         onSuccess: () => {
-            router.back();
-        }
+            setConnectError(null);
+            if (Platform.OS === 'web') {
+                setConnectState('approved');
+            } else {
+                router.back();
+            }
+        },
+        onError: (err) => {
+            setConnectError(classifyAuthError(err, 'terminal-connect'));
+            setConnectState('error');
+        },
     });
 
     // Extract key from hash on web platform
@@ -39,14 +55,23 @@ export default function TerminalConnectScreen() {
     }, [hashProcessed]);
 
     const handleConnect = async () => {
-        if (publicKey) {
-            // Convert the hash key format to the expected happy:// URL format
-            const authUrl = `happy://terminal?${publicKey}`;
-            await processAuthUrl(authUrl);
-        }
+        if (!publicKey) return;
+        setConnectError(null);
+        setConnectState('idle');
+        // Convert the hash key format to the expected happy:// URL format
+        const authUrl = `happy://terminal?${publicKey}`;
+        await processAuthUrl(authUrl);
     };
 
     const handleReject = () => {
+        if (Platform.OS === 'web') {
+            if (isLocalWinWeb) {
+                openLocalClientSetup();
+            } else {
+                router.replace('/');
+            }
+            return;
+        }
         router.back();
     };
 
@@ -108,6 +133,114 @@ export default function TerminalConnectScreen() {
         );
     }
 
+    // Require signed-in browser session before approving terminal/worker connection
+    if (!auth.isAuthenticated || !auth.credentials) {
+        return (
+            <ItemList>
+                <ItemGroup>
+                    <View testID="terminal-connect-login-required" style={{
+                        alignItems: 'center',
+                        paddingVertical: 32,
+                        paddingHorizontal: 16,
+                        gap: 12,
+                    }}>
+                        <Ionicons name="person-circle-outline" size={52} color="#F59E0B" />
+                        <Text style={{
+                            ...Typography.default('semiBold'),
+                            fontSize: 18,
+                            textAlign: 'center',
+                        }}>
+                            请先登录 Happy 账号再批准本机连接
+                        </Text>
+                        <Text style={{
+                            ...Typography.default(),
+                            fontSize: 14,
+                            color: '#666',
+                            textAlign: 'center',
+                            lineHeight: 20,
+                            maxWidth: 420,
+                        }}>
+                            当前浏览器尚未登录。请先使用恢复密钥（免手机）或账号登录，再返回本机控制台重新发起配对。
+                        </Text>
+                        <View style={{ width: '100%', maxWidth: 320, gap: 10, marginTop: 8 }}>
+                            <RoundButton
+                                title="使用恢复密钥登录（免手机）"
+                                size="large"
+                                onPress={() => router.push('/restore/manual')}
+                            />
+                            <RoundButton
+                                title="返回首页登录"
+                                size="normal"
+                                display="inverted"
+                                onPress={() => router.replace('/')}
+                            />
+                        </View>
+                    </View>
+                </ItemGroup>
+            </ItemList>
+        );
+    }
+
+    // Show explicit confirmation screen after approving on web (target="_blank" tabs have no router.back history)
+    if (connectState === 'approved') {
+        return (
+            <ItemList>
+                <ItemGroup>
+                    <View testID="terminal-connect-success" style={{
+                        alignItems: 'center',
+                        paddingVertical: 32,
+                        paddingHorizontal: 16,
+                        gap: 12,
+                    }}>
+                        <Ionicons name="checkmark-circle" size={56} color="#16A34A" />
+                        <Text style={{
+                            ...Typography.default('semiBold'),
+                            fontSize: 20,
+                            textAlign: 'center',
+                        }}>
+                            已批准本机连接！
+                        </Text>
+                        <Text style={{
+                            ...Typography.default(),
+                            fontSize: 14,
+                            color: '#666',
+                            textAlign: 'center',
+                            lineHeight: 20,
+                            maxWidth: 440,
+                        }}>
+                            加密授权回执已发送到 Relay，本机 Worker 将在 1–2 秒内完成凭据写入与机器登记。请返回本机控制台确认状态并启动 Worker，即可在 Happy Web 新建本地会话。
+                        </Text>
+                        <View style={{ width: '100%', maxWidth: 340, gap: 10, marginTop: 10 }}>
+                            {isLocalWinWeb && (
+                                <RoundButton
+                                    testID="terminal-connect-back-setup-btn"
+                                    title="返回本机 Worker 控制台 (/client-setup)"
+                                    size="large"
+                                    onPress={() => { openLocalClientSetup(); }}
+                                />
+                            )}
+                            <RoundButton
+                                testID="terminal-connect-open-home-btn"
+                                title="打开 Happy Web 首页"
+                                size="large"
+                                display={isLocalWinWeb ? 'inverted' : 'default'}
+                                onPress={() => router.replace('/')}
+                            />
+                            {typeof window !== 'undefined' && (
+                                <RoundButton
+                                    title="关闭此标签页"
+                                    size="normal"
+                                    display="inverted"
+                                    onPress={() => { window.close(); }}
+                                />
+                            )}
+                        </View>
+                    </View>
+                </ItemGroup>
+            </ItemList>
+        );
+    }
+
     // Show error if no key found
     if (!publicKey) {
         return (
@@ -116,20 +249,20 @@ export default function TerminalConnectScreen() {
                     <View style={{ 
                         alignItems: 'center',
                         paddingVertical: 32,
-                        paddingHorizontal: 16
+                        paddingHorizontal: 16,
+                        gap: 10,
                     }}>
                         <Ionicons 
                             name="warning-outline" 
                             size={48} 
                             color="#FF3B30" 
-                            style={{ marginBottom: 16 }} 
+                            style={{ marginBottom: 6 }} 
                         />
                         <Text style={{ 
                             ...Typography.default('semiBold'), 
                             fontSize: 16, 
                             color: '#FF3B30',
                             textAlign: 'center',
-                            marginBottom: 8 
                         }}>
                             {t('terminal.invalidConnectionLink')}
                         </Text>
@@ -142,6 +275,15 @@ export default function TerminalConnectScreen() {
                         }}>
                             {t('terminal.invalidConnectionLinkDescription')}
                         </Text>
+                        {isLocalWinWeb && (
+                            <View style={{ width: '100%', maxWidth: 320, marginTop: 8 }}>
+                                <RoundButton
+                                    title="返回本机 Worker 控制台 (/client-setup)"
+                                    size="normal"
+                                    onPress={() => { openLocalClientSetup(); }}
+                                />
+                            </View>
+                        )}
                     </View>
                 </ItemGroup>
             </ItemList>
@@ -200,6 +342,23 @@ export default function TerminalConnectScreen() {
                 />
             </ItemGroup>
 
+            {connectState === 'error' && connectError && (
+                <ItemGroup>
+                    <View testID="terminal-connect-error" style={{
+                        paddingHorizontal: 16,
+                        paddingVertical: 14,
+                        gap: 6,
+                    }}>
+                        <Text style={{ ...Typography.default('semiBold'), fontSize: 15, color: '#DC2626' }}>
+                            {connectError.title}
+                        </Text>
+                        <Text style={{ ...Typography.default(), fontSize: 13, color: '#666', lineHeight: 19 }}>
+                            {connectError.message}
+                        </Text>
+                    </View>
+                </ItemGroup>
+            )}
+
             {/* Action Buttons */}
             <ItemGroup>
                 <View style={{ 
@@ -208,14 +367,15 @@ export default function TerminalConnectScreen() {
                     gap: 12 
                 }}>
                     <RoundButton
-                        title={isLoading ? t('terminal.connecting') : t('terminal.acceptConnection')}
+                        testID="terminal-connect-accept-btn"
+                        title={isLoading ? t('terminal.connecting') : (connectState === 'error' ? '重试批准连接' : t('terminal.acceptConnection'))}
                         onPress={handleConnect}
                         size="large"
                         disabled={isLoading}
                         loading={isLoading}
                     />
                     <RoundButton
-                        title={t('terminal.reject')}
+                        title={isLocalWinWeb ? '返回本机控制台' : t('terminal.reject')}
                         onPress={handleReject}
                         size="large"
                         display="inverted"

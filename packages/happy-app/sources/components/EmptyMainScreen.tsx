@@ -9,6 +9,7 @@ import { t } from '@/text';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useAllMachines } from '@/sync/storage';
 import { collectMachineChoices } from '@/sync/machineChoices';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { useRouter } from 'expo-router';
 
 const stylesheet = StyleSheet.create((theme) => ({
@@ -201,17 +202,33 @@ export function EmptyMainScreen({
         );
     }
 
+    const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
+
     return (
         <ScrollView contentContainerStyle={[styles.container, { flexGrow: 1, flex: undefined, paddingVertical: 24 }]}>
-            <Text style={styles.title}>{t('components.emptyMainScreen.connectComputer')}</Text>
+            <Text style={styles.title}>{isLocalWinWeb ? '配对并启动本机 Worker' : t('components.emptyMainScreen.connectComputer')}</Text>
             <Text style={styles.stateDescription}>
-                {t('components.emptyMainScreen.desktopSetupInstructions')}
-                {'\n\n'}{t('components.emptyMainScreen.harnessDescription')}
+                {isLocalWinWeb
+                    ? '当前电脑已运行 Happy 本地客户端，但本机 Worker 尚未配对或未启动。打开本机控制台完成一键配对与启动，即可立刻开始本地会话（无需手机，也无需远端 Control 登记）。'
+                    : (
+                        <>
+                            {t('components.emptyMainScreen.desktopSetupInstructions')}
+                            {'\n\n'}{t('components.emptyMainScreen.harnessDescription')}
+                        </>
+                    )}
             </Text>
-            <RoundButton
-                title={t('components.emptyMainScreen.getDesktop')}
-                action={async () => { await Linking.openURL('https://happy.engineering'); }}
-            />
+            {isLocalWinWeb ? (
+                <RoundButton
+                    testID="empty-main-local-setup-btn"
+                    title="打开本机 Worker 控制台 (/client-setup)"
+                    onPress={() => { openLocalClientSetup(); }}
+                />
+            ) : (
+                <RoundButton
+                    title={t('components.emptyMainScreen.getDesktop')}
+                    action={async () => { await Linking.openURL('https://happy.engineering'); }}
+                />
+            )}
             <Pressable
                 onPress={() => setShowManualSetup(value => !value)}
                 accessibilityRole="button"

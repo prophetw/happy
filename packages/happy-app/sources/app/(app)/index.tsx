@@ -1,9 +1,10 @@
 import { RoundButton } from "@/components/RoundButton";
 import { useAuth } from "@/auth/AuthContext";
-import { Platform } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import * as React from 'react';
 import { encodeBase64 } from "@/encryption/base64";
 import { authGetToken } from "@/auth/authGetToken";
+import { classifyAuthError, type ClassifiedAuthError } from "@/auth/authError";
 import { useRouter } from "expo-router";
 import { getRandomBytesAsync } from "expo-crypto";
 import { trackAccountCreated, trackAccountRestored } from '@/track';
@@ -14,8 +15,69 @@ import { OnboardingScreen } from "@/components/onboarding/OnboardingScreen";
 import { WelcomeContent } from "@/components/onboarding/OnboardingContent";
 import { shouldShowFirstRunInstall } from "@/components/onboarding/firstRunOnboarding";
 import { useAllMachines, useIsDataReady } from "@/sync/storage";
+import { isLocalClientWeb, openLocalClientSetup } from "@/sync/serverConfig";
+import { Modal } from "@/modal";
+import { Typography } from "@/constants/Typography";
+import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { t } from '@/text';
 import { isRunningOnMac } from '@/utils/platform';
+
+const welcomeStyles = StyleSheet.create((theme) => ({
+    localHintBox: {
+        marginTop: 14,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.divider,
+        backgroundColor: theme.colors.surface,
+        gap: 6,
+    },
+    localHintText: {
+        ...Typography.default(),
+        fontSize: 13,
+        lineHeight: 19,
+        color: theme.colors.textSecondary,
+    },
+    errorBox: {
+        marginTop: 14,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: '#DC2626',
+        backgroundColor: 'rgba(220, 38, 38, 0.10)',
+        gap: 8,
+    },
+    errorTitle: {
+        ...Typography.default('semiBold'),
+        fontSize: 14,
+        color: '#DC2626',
+    },
+    errorMessage: {
+        ...Typography.default(),
+        fontSize: 13,
+        lineHeight: 19,
+        color: theme.colors.text,
+    },
+    actionRow: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 10,
+        marginTop: 4,
+    },
+    inlineLink: {
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+        backgroundColor: theme.colors.surface,
+    },
+    inlineLinkText: {
+        ...Typography.default('semiBold'),
+        fontSize: 13,
+        color: theme.colors.text,
+    },
+}));
 
 export default function Home() {
     const auth = useAuth();
@@ -50,9 +112,25 @@ function Authenticated() {
 export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string }) {
     const auth = useAuth();
     const router = useRouter();
+    useUnistyles();
     const isMobile = Platform.OS === 'android' || Platform.OS === 'ios';
+    const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
+    const [authError, setAuthError] = React.useState<ClassifiedAuthError | null>(null);
+
+    const openManualRestore = () => {
+        setAuthError(null);
+        trackAccountRestored();
+        router.push(returnSessionId ? { pathname: '/restore/manual', params: { returnSessionId } } : '/restore/manual');
+    };
+
+    const openRestore = () => {
+        setAuthError(null);
+        trackAccountRestored();
+        router.push(returnSessionId ? { pathname: '/restore', params: { returnSessionId } } : '/restore');
+    };
 
     const createAccount = async () => {
+        setAuthError(null);
         try {
             const secret = await getRandomBytesAsync(32);
             const token = await authGetToken(secret);
@@ -62,29 +140,98 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
             }
         } catch (error) {
             console.error('Error creating account', error);
+            const classified = classifyAuthError(error, 'create');
+            setAuthError(classified);
+            const buttons: Array<{ text: string; onPress?: () => void; style?: 'cancel' | 'default' | 'destructive' }> = [];
+            if (classified.suggestRestoreKey) {
+                buttons.push({ text: '使用恢复密钥登录', onPress: openManualRestore });
+            }
+            if (classified.suggestServerCheck) {
+                buttons.push({ text: '服务器配置', onPress: () => router.push('/server') });
+            }
+            buttons.push({ text: t('common.ok'), style: 'cancel' });
+            Modal.alert(classified.title, classified.message, buttons);
         }
-    }
-
-    const openRestore = () => {
-        trackAccountRestored();
-        router.push(returnSessionId ? { pathname: '/restore', params: { returnSessionId } } : '/restore');
     };
 
-    // One filled action and one quiet text action underneath it. On a phone
-    // the restore path is rare, so it reads as a footnote; in a browser the
-    // usual way in is an account that already lives on a phone.
+    const content = (
+        <View>
+            <WelcomeContent />
+            {isLocalWinWeb && (
+                <View style={welcomeStyles.localHintBox} testID="welcome-local-desktop-guide">
+                    <Text style={welcomeStyles.localHintText}>
+                        纯电脑使用无需手机：已有或受邀账号请直接点击「使用恢复密钥登录（免手机）」，重开浏览器将自动保持登录；也可在下方首次创建新账号，或按需再连接手机。
+                    </Text>
+                    <View style={welcomeStyles.actionRow}>
+                        <Pressable
+                            accessibilityRole="button"
+                            testID="welcome-mobile-qr-optional-btn"
+                            onPress={openRestore}
+                            style={welcomeStyles.inlineLink}
+                        >
+                            <Text style={welcomeStyles.inlineLinkText}>用手机扫码登录（可选）</Text>
+                        </Pressable>
+                        <Pressable
+                            accessibilityRole="button"
+                            testID="welcome-open-local-setup-btn"
+                            onPress={() => { openLocalClientSetup(); }}
+                            style={welcomeStyles.inlineLink}
+                        >
+                            <Text style={welcomeStyles.inlineLinkText}>本机 Worker 控制台</Text>
+                        </Pressable>
+                    </View>
+                </View>
+            )}
+            {authError && (
+                <View style={welcomeStyles.errorBox} testID="welcome-auth-error">
+                    <Text style={welcomeStyles.errorTitle}>{authError.title}</Text>
+                    <Text style={welcomeStyles.errorMessage}>{authError.message}</Text>
+                    <View style={welcomeStyles.actionRow}>
+                        {authError.suggestRestoreKey && (
+                            <Pressable
+                                accessibilityRole="button"
+                                testID="welcome-error-restore-key-btn"
+                                onPress={openManualRestore}
+                                style={welcomeStyles.inlineLink}
+                            >
+                                <Text style={welcomeStyles.inlineLinkText}>使用恢复密钥登录（免手机）</Text>
+                            </Pressable>
+                        )}
+                        {isLocalWinWeb && (
+                            <Pressable
+                                accessibilityRole="button"
+                                testID="welcome-error-local-setup-btn"
+                                onPress={() => { openLocalClientSetup(); }}
+                                style={welcomeStyles.inlineLink}
+                            >
+                                <Text style={welcomeStyles.inlineLinkText}>打开本机控制台</Text>
+                            </Pressable>
+                        )}
+                    </View>
+                </View>
+            )}
+        </View>
+    );
+
+    // On local Windows launcher web: desktop-first (secret key restore without phone as primary,
+    // explicit new account creation as secondary, optional mobile QR in guide above).
+    // On mobile / remote web: keep existing primary/secondary layout while surfacing auth errors.
     return (
         <OnboardingScreen
             header={<HomeHeaderNotAuth />}
-            content={<WelcomeContent />}
+            content={content}
             primary={isMobile ? (
                 <RoundButton title={t('onboarding.createAccount')} action={createAccount} />
+            ) : isLocalWinWeb ? (
+                <RoundButton testID="welcome-restore-key-primary-btn" title="使用恢复密钥登录（免手机）" onPress={openManualRestore} />
             ) : (
                 <RoundButton title={t('welcome.loginWithMobileApp')} onPress={openRestore} />
             )}
             secondary={isMobile
                 ? { title: t('onboarding.restoreExisting'), onPress: openRestore }
-                : { title: t('welcome.createAccount'), action: createAccount }}
+                : isLocalWinWeb
+                    ? { title: '纯电脑首次使用（创建新账号）', action: createAccount }
+                    : { title: t('welcome.createAccount'), action: createAccount }}
         />
     );
 }

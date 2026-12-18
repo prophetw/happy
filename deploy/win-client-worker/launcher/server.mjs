@@ -27,6 +27,7 @@ function parseArgs(argv) {
     if (k === '--web-dir' && argv[i + 1]) { out.webDir = argv[++i]; continue; }
     if (k === '--port' && argv[i + 1]) { out.port = Number(argv[++i]); continue; }
     if (k === '--instance' && argv[i + 1]) { out.instance = argv[++i]; continue; }
+    if (k === '--log-file' && argv[i + 1]) { out.logFile = argv[++i]; continue; }
   }
   return out;
 }
@@ -39,6 +40,55 @@ const configPath = path.resolve(
   process.env.HAPPY_WIN_CONFIG ||
   path.join(defaultInstallRoot, 'config.json')
 );
+const installDir = path.dirname(configPath);
+const launcherStatePath = path.join(installDir, 'launcher-state.json');
+const logFilePath = args.logFile ? path.resolve(args.logFile) : '';
+
+function appendLauncherLog(level, message) {
+  const line = `[${new Date().toISOString()}] [${level}] ${String(message || '').trim()}\n`;
+  if (level === 'ERROR') {
+    process.stderr.write(line);
+  }
+  if (!logFilePath) return;
+  try {
+    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    fs.appendFileSync(logFilePath, line, 'utf8');
+  } catch {}
+}
+
+function readLauncherIntent() {
+  try {
+    if (!fs.existsSync(launcherStatePath)) {
+      return { workerDesired: 'auto', updatedAt: '', updatedBy: '' };
+    }
+    const parsed = JSON.parse(fs.readFileSync(launcherStatePath, 'utf8'));
+    const desired = ['running', 'stopped', 'auto'].includes(parsed?.workerDesired) ? parsed.workerDesired : 'auto';
+    return {
+      workerDesired: desired,
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : '',
+      updatedBy: typeof parsed?.updatedBy === 'string' ? parsed.updatedBy : '',
+    };
+  } catch {
+    return { workerDesired: 'auto', updatedAt: '', updatedBy: '' };
+  }
+}
+
+function writeLauncherIntent(workerDesired, updatedBy = 'launcher') {
+  const payload = {
+    workerDesired: ['running', 'stopped', 'auto'].includes(workerDesired) ? workerDesired : 'auto',
+    updatedAt: new Date().toISOString(),
+    updatedBy,
+  };
+  try {
+    fs.mkdirSync(path.dirname(launcherStatePath), { recursive: true });
+    const tmp = `${launcherStatePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, launcherStatePath);
+  } catch (err) {
+    appendLauncherLog('ERROR', `Failed to persist launcher-state.json: ${err.message}`);
+  }
+  return payload;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -494,10 +544,33 @@ function runWorkerBootstrap(cfg, bootstrapArgs, timeoutMs = 20000) {
 }
 
 // Active web-pair background state (in-memory only, zero credentials cached here)
-let pairState = { status: 'idle', connectUrl: '', mobileUrl: '', userID: '', machineID: '', error: '', updatedAt: '' };
+let pairState = {
+  status: 'idle',
+  connectUrl: '',
+  mobileUrl: '',
+  userID: '',
+  machineID: '',
+  error: '',
+  errorCode: '',
+  transientWarning: '',
+  rebound: false,
+  updatedAt: '',
+};
 let pairChild = null;
 
-function startWebPairing(cfg, localOrigin) {
+function extractBootstrapErrorCode(rawMessage) {
+  const text = String(rawMessage || '');
+  if (/STATE_ACL_EPERM/i.test(text) || /\bEPERM\b/i.test(text)) return 'STATE_ACL_EPERM';
+  if (/PAIR_ACCOUNT_CONFLICT/i.test(text)) return 'PAIR_ACCOUNT_CONFLICT';
+  if (/WORKER_RUNNING_BEFORE_REBIND/i.test(text)) return 'WORKER_RUNNING_BEFORE_REBIND';
+  if (/PAIR_TIMEOUT/i.test(text)) return 'PAIR_TIMEOUT';
+  if (/AUTH_REQUEST_HTTP_403/i.test(text)) return 'AUTH_REQUEST_HTTP_403';
+  if (/SINGLE_HOST_WORKER_ACCOUNT_CHANGED/i.test(text)) return 'PAIR_ACCOUNT_CONFLICT';
+  if (/ETIMEDOUT|timeout/i.test(text)) return 'TIMEOUT';
+  return 'BOOTSTRAP_ERROR';
+}
+
+function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
   return new Promise((resolve, reject) => {
     if (!cfg.remoteOrigin) {
       reject(new Error('REMOTE_ORIGIN_REQUIRED'));
@@ -508,6 +581,7 @@ function startWebPairing(cfg, localOrigin) {
       pairChild = null;
     }
     const mode = resolveRuntimeMode(cfg);
+    const extraPairArgs = forceRebind ? ['--force-rebind'] : [];
     let child;
     if (mode === 'windows') {
       let nodeBin;
@@ -519,7 +593,7 @@ function startWebPairing(cfg, localOrigin) {
         reject(err);
         return;
       }
-      child = spawn(nodeBin, [script, 'web-pair', '--config', configPath, '--timeout-ms', '180000'], {
+      child = spawn(nodeBin, [script, 'web-pair', '--config', configPath, '--timeout-ms', '180000', ...extraPairArgs], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: buildWinBootstrapEnv(cfg),
         windowsHide: true,
@@ -528,7 +602,7 @@ function startWebPairing(cfg, localOrigin) {
       const wslCfg = toWslPath(configPath);
       const script = `${cfg.wslRuntimeDir}/worker-bootstrap.mjs`;
       const env = { ...process.env, ...(cfg.wslCaCertPath ? { NODE_EXTRA_CA_CERTS: cfg.wslCaCertPath } : {}) };
-      child = spawn(process.execPath, [script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000'], {
+      child = spawn(process.execPath, [script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000', ...extraPairArgs], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env,
       });
@@ -537,13 +611,24 @@ function startWebPairing(cfg, localOrigin) {
       const nodeBin = `${cfg.wslRuntimeDir}/node/bin/node`;
       const script = `${cfg.wslRuntimeDir}/worker-bootstrap.mjs`;
       const envArgs = cfg.wslCaCertPath ? ['env', `NODE_EXTRA_CA_CERTS=${cfg.wslCaCertPath}`] : [];
-      child = spawn('wsl.exe', ['-d', cfg.wslDistro, '--', ...envArgs, nodeBin, script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000'], {
+      child = spawn('wsl.exe', ['-d', cfg.wslDistro, '--', ...envArgs, nodeBin, script, 'web-pair', '--config', wslCfg, '--timeout-ms', '180000', ...extraPairArgs], {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
     }
     pairChild = child;
-    pairState = { status: 'starting', connectUrl: '', mobileUrl: '', userID: '', machineID: '', error: '', updatedAt: new Date().toISOString() };
+    pairState = {
+      status: 'starting',
+      connectUrl: '',
+      mobileUrl: '',
+      userID: '',
+      machineID: '',
+      error: '',
+      errorCode: '',
+      transientWarning: '',
+      rebound: false,
+      updatedAt: new Date().toISOString(),
+    };
 
     let settled = false;
     let buf = '';
@@ -571,9 +656,18 @@ function startWebPairing(cfg, localOrigin) {
               userID: '',
               machineID: '',
               error: '',
+              errorCode: '',
+              transientWarning: '',
+              rebound: false,
               updatedAt: new Date().toISOString(),
             };
             if (!settled) { settled = true; clearTimeout(timer); resolve(pairState); }
+          } else if (ev.code === 'PAIR_POLL_TRANSIENT_ERROR') {
+            pairState = {
+              ...pairState,
+              transientWarning: `轮询遇瞬态波动（第 ${ev.attempt || 1} 次），正在自动重试：${ev.message || 'network'}`,
+              updatedAt: new Date().toISOString(),
+            };
           } else if (ev.code === 'PAIRED') {
             pairState = {
               ...pairState,
@@ -581,11 +675,21 @@ function startWebPairing(cfg, localOrigin) {
               userID: ev.userID || '',
               machineID: ev.machineID || '',
               error: '',
+              errorCode: '',
+              transientWarning: '',
+              rebound: Boolean(ev.rebound),
               updatedAt: new Date().toISOString(),
             };
           } else if (ev.code === 'ERROR') {
-            pairState = { ...pairState, status: 'error', error: ev.message || 'PAIR_FAILED', updatedAt: new Date().toISOString() };
-            if (!settled) { settled = true; clearTimeout(timer); reject(new Error(ev.message || 'PAIR_FAILED')); }
+            const msg = ev.message || 'PAIR_FAILED';
+            pairState = {
+              ...pairState,
+              status: 'error',
+              error: msg,
+              errorCode: extractBootstrapErrorCode(msg),
+              updatedAt: new Date().toISOString(),
+            };
+            if (!settled) { settled = true; clearTimeout(timer); reject(new Error(msg)); }
           }
         } catch {}
       }
@@ -594,7 +698,14 @@ function startWebPairing(cfg, localOrigin) {
     child.on('exit', code => {
       if (pairChild === child) pairChild = null;
       if (pairState.status === 'waiting' || pairState.status === 'starting') {
-        pairState = { ...pairState, status: 'error', error: errBuf.trim() || `EXIT_${code}`, updatedAt: new Date().toISOString() };
+        const msg = errBuf.trim() || `EXIT_${code}`;
+        pairState = {
+          ...pairState,
+          status: 'error',
+          error: msg,
+          errorCode: extractBootstrapErrorCode(msg),
+          updatedAt: new Date().toISOString(),
+        };
       }
       if (!settled) { settled = true; clearTimeout(timer); reject(new Error(pairState.error || `EXIT_${code}`)); }
     });
@@ -828,7 +939,12 @@ function readWorkerSummaryFiles() {
 async function probeRemote(cfg) {
   if (!cfg.remoteOrigin) return { configured: false };
   const ca = loadCaOption(cfg);
-  const check = (suffix) => new Promise((resolve) => {
+  const proxyEnvDetected = Boolean(
+    process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY ||
+    process.env.https_proxy || process.env.http_proxy || process.env.all_proxy
+  );
+  const singleAttempt = (suffix) => new Promise((resolve) => {
+    const started = Date.now();
     const target = new URL(suffix, cfg.remoteOrigin);
     const mod = target.protocol === 'https:' ? https : http;
     const req = mod.request(target, {
@@ -843,23 +959,160 @@ async function probeRemote(cfg) {
         let json = null;
         try { json = JSON.parse(text); } catch {}
         resolve({
+          url: target.toString(),
           ok: reply.statusCode >= 200 && reply.statusCode < 300,
           status: reply.statusCode,
+          latencyMs: Date.now() - started,
           body: text.slice(0, 512),
           json,
         });
       });
     });
-    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'timeout' }); });
-    req.on('error', (err) => resolve({ ok: false, error: err.message }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ url: target.toString(), ok: false, status: null, latencyMs: Date.now() - started, error: 'timeout' });
+    });
+    req.on('error', (err) => {
+      resolve({ url: target.toString(), ok: false, status: null, latencyMs: Date.now() - started, error: err.message });
+    });
     req.end();
   });
+
+  const isTransient = (r) => !r.ok && (r.status === null || r.status === 502 || r.status === 503 || r.status === 504);
+
+  const checkWithTransientRetry = async (suffix) => {
+    const first = await singleAttempt(suffix);
+    if (!isTransient(first)) {
+      return {
+        ...first,
+        attempts: 1,
+        transientRecovered: false,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    await new Promise(r => setTimeout(r, 400));
+    const second = await singleAttempt(suffix);
+    return {
+      ...second,
+      attempts: 2,
+      transientRecovered: Boolean(second.ok),
+      firstAttempt: {
+        status: first.status ?? null,
+        error: first.error || null,
+        latencyMs: first.latencyMs,
+      },
+      checkedAt: new Date().toISOString(),
+    };
+  };
+
   const [relay, control] = await Promise.all([
-    check(`${cfg.relayPath}/health`),
-    check(`${cfg.controlPath}/v1/compatibility`),
+    checkWithTransientRetry(`${cfg.relayPath}/health`),
+    checkWithTransientRetry(`${cfg.controlPath}/v1/compatibility`),
   ]);
   const supportsDynamicWorkerReg = control?.json?.data?.workerRegistrations === 1;
-  return { configured: true, remoteOrigin: cfg.remoteOrigin, relay, control, supportsDynamicWorkerReg };
+  return {
+    configured: true,
+    remoteOrigin: cfg.remoteOrigin,
+    checkedAt: new Date().toISOString(),
+    proxyEnvDetected,
+    relay,
+    control,
+    supportsDynamicWorkerReg,
+  };
+}
+
+function buildStateDiagnosis({ cfg, worker, probeError, launcherIntent }) {
+  const st = worker?.status || null;
+  const enr = st?.enrollment || worker?.enrollment || null;
+  const controlEnrollment = {
+    optional: true,
+    requiredForLocalSessions: false,
+    state: enr?.state || 'not_enrolled',
+    id: enr?.id || null,
+  };
+
+  if (probeError?.code === 'STATE_ACL_EPERM' || (st?.aclStatus && st.aclStatus.ok === false && Array.isArray(st.aclStatus.unreadableFiles) && st.aclStatus.unreadableFiles.length > 0)) {
+    return {
+      code: 'acl_error',
+      severity: 'error',
+      title: '私有状态文件权限受损（EPERM）',
+      detail: probeError?.message || `无法读取私有状态文件：${(st?.aclStatus?.unreadableFiles || []).join(', ')}。无需重装或删数据，点击「原地安全修复权限」即可恢复当前用户访问并保留全部身份与配对。`,
+      canRepairAcl: resolveRuntimeMode(cfg) === 'windows',
+      controlEnrollment,
+    };
+  }
+  if (probeError) {
+    return {
+      code: 'probe_error',
+      severity: 'error',
+      title: '本机状态探测失败（暂不采信旧缓存状态）',
+      detail: `读取本机 Worker 状态失败（${probeError.code}）：${probeError.message}。请先处理该错误或运行 Repair-Happy.cmd / 重试刷新探测。`,
+      canRepairAcl: resolveRuntimeMode(cfg) === 'windows',
+      controlEnrollment,
+    };
+  }
+  if (!st || !st.paired) {
+    if (st?.bindingState === 'partial_credentials') {
+      return {
+        code: 'partial_credentials',
+        severity: 'warn',
+        title: '检测到不完整的配对状态',
+        detail: '本地凭据文件不完整（可能是上次配对中断或权限报错导致）。请重新点击「配对本机 Worker」，同账号将自动补全并保留本机身份。',
+        canRepairAcl: false,
+        controlEnrollment,
+      };
+    }
+    return {
+      code: 'unpaired',
+      severity: 'warn',
+      title: '本机 Worker 尚未配对',
+      detail: '先在 Happy Web 完成登录（免手机恢复密钥或新建账号），再点击「配对本机 Worker」并在网页确认授权。',
+      canRepairAcl: false,
+      controlEnrollment,
+    };
+  }
+
+  const running = Boolean(st.workerProcess?.running);
+  if (!running) {
+    if (launcherIntent?.workerDesired === 'stopped') {
+      return {
+        code: 'paired_stopped_explicit',
+        severity: 'warn',
+        title: '已配对，Worker 已手动停止',
+        detail: '当前尊重你的显式停止操作（重开网页不会自动拉起）。如需在 Happy Web 使用本机并新建会话，点击「启动本机 Worker」即可上线。',
+        canRepairAcl: false,
+        controlEnrollment,
+      };
+    }
+    return {
+      code: 'paired_stopped',
+      severity: 'warn',
+      title: '已配对，Worker 尚未启动',
+      detail: '本机已完成账号配对，但 Worker 进程未运行，因此 Happy Web 会显示机器离线/不可达。点击「启动本机 Worker」即可立即上线（普通本地会话无需远端 Control 登记）。',
+      canRepairAcl: false,
+      controlEnrollment,
+    };
+  }
+
+  const relayConn = st.relayConnection || {};
+  if (relayConn.checked && relayConn.connected) {
+    return {
+      code: 'running_online',
+      severity: 'ok',
+      title: '本机 Worker 已运行并连接到 Relay',
+      detail: `PID=${st.workerProcess.pid} · 机器已在线，可直接前往 Happy Web 新建本地会话。`,
+      canRepairAcl: false,
+      controlEnrollment,
+    };
+  }
+  return {
+    code: 'running_connecting',
+    severity: 'warn',
+    title: 'Worker 进程已启动，正在连接或尚未连上 Relay',
+    detail: `PID=${st.workerProcess.pid} · 若数秒后仍未在 Happy Web 上线，请检查上方 Relay 连通性或查看 logs/worker.log 并重启 Worker。`,
+    canRepairAcl: false,
+    controlEnrollment,
+  };
 }
 
 function readVersionInfo() {
@@ -916,23 +1169,33 @@ function renderSetupHtml(cfg, localOrigin) {
 
   <div class="card">
     <div class="row" style="justify-content: space-between;">
-      <strong>快速操作</strong>
+      <strong>快速操作（网页启动器运行中 · 无需重装即可启停、重启或修复）</strong>
       <div class="row">
-        <a class="btn" href="/">1. 打开 Happy Web 登录</a>
-        <a class="btn secondary" href="/connect-mobile">连接手机（Android / iOS）</a>
-        <button onclick="startPair()">2. 一键配对本机 Worker</button>
-        <button onclick="enrollWorker()">3. 申请登记到远端 Control</button>
-        <a class="btn secondary" href="/settings/automation">4. 去 Happy Web 审批</a>
-        <button class="secondary" onclick="workerAction('start')">启动 Worker</button>
+        <a class="btn" href="/">1. 打开 Happy Web（免手机恢复密钥/登录）</a>
+        <button onclick="startPair(false)">2. 配对本机 Worker</button>
+        <button onclick="workerAction('start')">3. 启动本机 Worker</button>
         <button class="secondary" onclick="workerAction('restart')">重启 Worker</button>
         <button class="danger" onclick="workerAction('stop')">停止 Worker</button>
         <button class="secondary" onclick="refreshStatus(true)">刷新探测</button>
+        <button class="secondary" onclick="repairAcl()">原地修复权限</button>
       </div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <a class="btn secondary" href="/connect-mobile">可选：连接手机（Android / iOS）</a>
+      <button class="secondary" onclick="enrollWorker()">可选：申请远端 Control / Dot 登记</button>
+      <a class="btn secondary" href="/settings/automation">可选：去 Happy Web 审批 Control 登记</a>
     </div>
     <div id="actionMsg" class="msg"></div>
     <div id="pairBox" style="margin-top:10px;display:none;" class="check">
-      <div><strong>等待你在 Happy Web 批准设备绑定：</strong><span id="pairText"></span></div>
+      <div><strong>等待你在 Happy Web 批准本机绑定：</strong><span id="pairText"></span></div>
       <a id="pairLink" class="btn" href="#" target="_blank" rel="noopener noreferrer">打开批准页面</a>
+    </div>
+    <div id="rebindBox" style="margin-top:10px;display:none;" class="check">
+      <div><strong>检测到已有账号绑定冲突：</strong><span id="rebindText"></span></div>
+      <button class="danger" onclick="confirmForceRebind()">停止 Worker 并确认换绑到新账号</button>
+    </div>
+    <div class="msg" style="color:#94a3b8;font-size:12px;">
+      提示：网页启动器（本页面所在进程）与本机 Worker（后台执行机）相互独立。日常无需重跑安装程序：在安装目录双击 <code>Open-Happy-Web.cmd</code> 打开网页，<code>Open-Happy-Console.cmd</code> 打开本控制台，<code>Restart-Happy.cmd</code> / <code>Stop-Happy.cmd</code> 管理启停，<code>Repair-Happy.cmd</code> 原地安全修复权限。
     </div>
   </div>
 
@@ -1080,30 +1343,65 @@ async function refreshStatus(liveProbe = false) {
     const rp = data.remoteProbe || {};
     const st = data.worker?.status || {};
     const ex = st.executors || {};
+    const diag = data.stateDiagnosis || null;
+    const probeError = data.probeError || null;
+    const intent = data.launcherIntent || {};
     const rows = [];
     const mode = data.runtimeMode || st.runtimeMode || 'windows';
     const isWsl = mode === 'wsl2';
-    const aclOk = st.aclStatus ? st.aclStatus.ok !== false : true;
+    const aclOk = !probeError || probeError.code !== 'STATE_ACL_EPERM' ? (st.aclStatus ? st.aclStatus.ok !== false : true) : false;
+
+    if (diag) {
+      const diagCls = diag.severity === 'ok' ? 'ok' : (diag.severity === 'error' ? 'err' : 'warn');
+      let diagAction = null;
+      if (diag.code === 'acl_error') diagAction = { label: '原地安全修复权限', onClick: repairAcl };
+      else if (diag.code === 'probe_error') diagAction = { label: '重试探测', onClick: () => refreshStatus(true) };
+      else if (diag.code === 'unpaired' || diag.code === 'partial_credentials') diagAction = { label: '配对本机 Worker', onClick: () => startPair(false) };
+      else if (diag.code === 'paired_stopped' || diag.code === 'paired_stopped_explicit') diagAction = { label: '启动本机 Worker', onClick: () => workerAction('start') };
+      else if (diag.code === 'running_online') diagAction = { label: '打开 Happy Web 开始会话', href: '/' };
+      else if (diag.code === 'running_connecting') diagAction = { label: '重启 Worker', onClick: () => workerAction('restart') };
+      rows.push(makeCheckRow('当前状态总览', diag.detail, diag.title, diagCls, diagAction));
+    }
+
     const capNotes = [];
     if (st.capabilities?.sessionSleep?.supported === false) capNotes.push('休眠接管暂不支持');
     if (st.capabilities?.crossRestartHandoff?.supported === false) capNotes.push('跨重启子会话接管暂不支持');
+    const unreadable = Array.isArray(st.aclStatus?.unreadableFiles) ? st.aclStatus.unreadableFiles : [];
     rows.push(makeCheckRow(
       '0. 运行环境与私有状态保护',
       (isWsl ? ('WSL2 Linux (' + (data.config.wslDistro || '-') + ') · ' + (st.wslStateDir || data.config.wslStateDir || '-')) : ('Windows 原生（零 WSL2 依赖） · ' + (st.windowsStateDir || data.config.windowsStateDir || '-')))
+        + (unreadable.length ? (' · 不可读文件：' + unreadable.join(', ')) : '')
         + (capNotes.length ? (' · 能力标注：' + capNotes.join('，')) : ''),
-      aclOk ? (isWsl ? 'WSL2' : 'Windows 原生') : 'ACL 异常',
-      aclOk ? 'ok' : 'err'
+      aclOk ? (isWsl ? 'WSL2' : '权限正常') : '权限受损',
+      aclOk ? 'ok' : 'err',
+      (!aclOk && !isWsl) ? { label: '原地修复权限', onClick: repairAcl } : null
     ));
+
     const relayOk = rp.configured && rp.relay?.ok;
     const ctrlOk = rp.configured && rp.control?.ok;
+    const relayDetail = !rp.configured
+      ? '尚未设置远端 Relay 地址，请在下方填写后保存。'
+      : ('Relay 探测: ' + (rp.relay?.url || '-') + ' → '
+          + (rp.relay?.ok
+              ? ('HTTP ' + rp.relay.status + ' (' + (rp.relay.latencyMs ?? '-') + 'ms)' + (rp.relay.transientRecovered ? ' [首次遇瞬态 ' + (rp.relay.firstAttempt?.status || rp.relay.firstAttempt?.error || '异常') + '，自动重试后已恢复]' : ''))
+              : ('失败: ' + (rp.relay?.status ? ('HTTP ' + rp.relay.status) : (rp.relay?.error || 'unreachable')) + ' (已尝试 ' + (rp.relay?.attempts || 1) + ' 次)'))
+          + ' | 可选 Control: ' + (rp.control?.ok ? ('HTTP ' + rp.control.status) : (rp.control?.status ? ('HTTP ' + rp.control.status) : (rp.control?.error || '不可达')))
+          + (rp.proxyEnvDetected ? ' · 检测到代理环境变量' : '')
+          + (rp.checkedAt ? (' · 探测时间 ' + rp.checkedAt) : ''));
+    const gwBadge = !rp.configured
+      ? '需配置'
+      : (relayOk
+          ? (rp.relay?.transientRecovered ? 'Relay 瞬态恢复' : (ctrlOk ? 'Relay/Control 正常' : 'Relay 正常'))
+          : ('Relay 异常 (' + (rp.relay?.status || rp.relay?.error || 'ERR') + ')'));
+    const gwCls = !rp.configured ? 'warn' : (relayOk ? 'ok' : 'err');
     rows.push(makeCheckRow(
-      '1. 远端网关连通性',
-      rp.configured
-        ? ((data.publicRelayUrl || rp.remoteOrigin) + ' · Relay=' + (rp.relay?.status || rp.relay?.error) + ' · Control=' + (rp.control?.status || rp.control?.error) + (rp.supportsDynamicWorkerReg ? ' · 支持在线审批登记' : ' · 仅静态登记'))
-        : '尚未设置远端 Relay 地址，请在下方填写后保存。',
-      (relayOk && ctrlOk) ? '已连通' : '需配置',
-      (relayOk && ctrlOk) ? 'ok' : 'warn'
+      '1. 远端网关连通性（Relay 为核心，Control 为可选）',
+      relayDetail,
+      gwBadge,
+      gwCls,
+      { label: '重新探测', cls: 'secondary', onClick: () => refreshStatus(true) }
     ));
+
     const pm = st.projectMapping || {};
     rows.push(makeCheckRow(
       isWsl ? '2. 授权目录映射' : '2. 授权项目目录（原生 Windows）',
@@ -1113,21 +1411,49 @@ async function refreshStatus(liveProbe = false) {
       pm.writable === false ? '不可写' : '已授权',
       pm.writable === false ? 'err' : 'ok'
     ));
+
+    const pairBadge = probeError
+      ? '读取失败'
+      : (st.paired ? '已配对' : (st.bindingState === 'partial_credentials' ? '配对未完成' : '待配对'));
+    const pairCls = probeError ? 'err' : (st.paired ? 'ok' : 'warn');
+    const pairDesc = probeError
+      ? ('无法确认配对状态（' + probeError.code + '）：' + probeError.message)
+      : (st.paired
+          ? ('已配对 userID=' + st.userID + ' · machineID=' + st.machineID)
+          : '尚未配对：先在 Happy Web 登录（可使用恢复密钥免手机登录），再点「配对本机 Worker」。');
     rows.push(makeCheckRow(
-      '3. Happy 账号与设备配对',
-      st.paired ? ('已配对 userID=' + st.userID + ' · machineID=' + st.machineID) : '尚未配对：先在 Happy Web 登录，再点「一键配对本机 Worker」。',
-      st.paired ? '已配对' : '待配对',
-      st.paired ? 'ok' : 'warn',
-      st.paired ? null : { label: '一键配对', onClick: startPair }
+      '3. Happy 账号与本机配对',
+      pairDesc,
+      pairBadge,
+      pairCls,
+      probeError
+        ? (probeError.code === 'STATE_ACL_EPERM' ? { label: '修复权限', onClick: repairAcl } : { label: '重试探测', onClick: () => refreshStatus(true) })
+        : (st.paired ? { label: '刷新/重新配对', cls: 'secondary', onClick: () => startPair(false) } : { label: '一键配对', onClick: () => startPair(false) })
     ));
-    const enr = st.enrollment || data.worker?.enrollment;
+
+    const running = Boolean(st.workerProcess?.running);
+    const relayConn = st.relayConnection || {};
+    const workerBadge = probeError
+      ? '状态未知'
+      : (running
+          ? (relayConn.checked && relayConn.connected ? '运行中 · 已上线' : '运行中 · 连接中')
+          : (intent.workerDesired === 'stopped' ? '已手动停止' : '未启动'));
+    const workerCls = probeError ? 'err' : (running && relayConn.connected ? 'ok' : 'warn');
+    const workerDetail = probeError
+      ? ('由于状态读取失败，无法确认 Worker 状态：' + probeError.message)
+      : (running
+          ? ('PID=' + st.workerProcess.pid + (relayConn.checked ? (relayConn.connected ? ' · Relay 已连接（可在 Happy Web 新建会话）' : ' · 正在连接 Relay（暂离线）') : '') + (st.customCaActive ? ' · 已启用自定义 CA' : ''))
+          : (st.paired
+              ? (intent.workerDesired === 'stopped' ? '已配对，但你此前手动停止了 Worker；点击右侧可重新启动。' : '已配对但未启动，点击右侧「启动」即可让本机在 Happy Web 上线。')
+              : '完成第 3 步配对后即可启动 Worker。'));
     rows.push(makeCheckRow(
-      '4. Control Worker 登记状态',
-      enr ? ('申请 ID=' + enr.id + ' · 状态=' + enr.state + ' · 指纹=' + (enr.workerFingerprint || '').slice(0, 16) + '...') : (rp.supportsDynamicWorkerReg ? '尚未提交登记申请；配对后可点击「申请登记到远端 Control」，再到 Happy Web 批准。' : '远端 Control 不支持动态登记，请复制下方 worker-registration.json 手动登记。'),
-      enr?.state === 'approved' ? '已批准' : (enr ? enr.state : '待登记'),
-      enr?.state === 'approved' ? 'ok' : 'warn',
-      enr?.state === 'pending' ? { label: '去批准', href: '/settings/automation' } : { label: '申请登记', onClick: enrollWorker }
+      isWsl ? '4. WSL2 Worker 进程（普通本地会话必需）' : '4. Windows 原生 Worker 进程（普通本地会话必需）',
+      workerDetail,
+      workerBadge,
+      workerCls,
+      running ? { label: '停止', cls: 'danger', onClick: () => workerAction('stop') } : { label: '启动', onClick: () => workerAction('start') }
     ));
+
     const formatExec = (name, info) => {
       if (!info) return name + ': 尚未探测';
       if (!info.installed) return name + ': 未发现' + (info.unavailableReason ? ' (' + info.unavailableReason + ')' : '');
@@ -1148,18 +1474,24 @@ async function refreshStatus(liveProbe = false) {
       anyExecutable ? '有可执行项' : '待登录/填 Key',
       anyExecutable ? 'ok' : 'warn'
     ));
-    const running = Boolean(st.workerProcess?.running);
+
+    const enr = st.enrollment || data.worker?.enrollment;
     rows.push(makeCheckRow(
-      isWsl ? '6. WSL2 Worker 进程' : '6. Windows 原生 Worker 进程',
-      running ? ('运行中 PID=' + st.workerProcess.pid + (st.customCaActive ? ' · 已启用自定义 CA (Node+Codex)' : '')) : '未运行',
-      running ? '运行中' : '已停止',
-      running ? 'ok' : 'warn',
-      running ? { label: '停止', cls: 'danger', onClick: () => workerAction('stop') } : { label: '启动', onClick: () => workerAction('start') }
+      '6. 可选：远端 Control / Dot 自动派活登记（普通本地会话无需此项）',
+      enr
+        ? ('申请 ID=' + enr.id + ' · 状态=' + enr.state + ' · 指纹=' + (enr.workerFingerprint || '').slice(0, 16) + '...')
+        : (rp.supportsDynamicWorkerReg
+            ? '仅当你需要通过远端 Dot 自动派活到此电脑时才需登记；日常 Happy Web 直接聊天不受此项影响。'
+            : '远端 Control 未启用动态登记（不影响普通本地会话）。'),
+      enr?.state === 'approved' ? '已批准' : (enr ? enr.state : '可选 · 未登记'),
+      enr?.state === 'approved' ? 'ok' : 'ok',
+      enr?.state === 'pending' ? { label: '去批准', href: '/settings/automation' } : { label: '按需申请登记', cls: 'secondary', onClick: enrollWorker }
     ));
+
     rows.push(makeCheckRow(
-      '7. 手机端多终端连接',
-      data.publicRelayUrl ? ('手机可达 Relay：' + data.publicRelayUrl + '（不依赖本机 127.0.0.1 回环）') : '尚未配置非回环公网 Relay 地址，手机暂不可直接连接。',
-      data.publicRelayUrl ? '可扫码连接' : '待配置',
+      '7. 可选：手机端多终端连接',
+      data.publicRelayUrl ? ('手机可达 Relay：' + data.publicRelayUrl + '（纯电脑使用无需手机，可随时在需要时连接）') : '尚未配置非回环公网 Relay 地址，手机暂不可直接连接。',
+      data.publicRelayUrl ? '可选 · 可扫码' : '待配置',
       data.publicRelayUrl ? 'ok' : 'warn',
       { label: '连接手机', href: '/connect-mobile' }
     ));
@@ -1169,29 +1501,77 @@ async function refreshStatus(liveProbe = false) {
     list.textContent = '状态读取失败: ' + e.message;
   }
 }
-async function startPair() {
+async function repairAcl() {
   const msg = document.getElementById('actionMsg');
-  msg.textContent = '正在创建终端配对请求...';
-  const res = await fetch('/api/local/pair/start', { method: 'POST' });
+  msg.textContent = '正在原地安全修复当前用户私有状态权限（保留全部身份、配对与配置）...';
+  try {
+    const res = await fetch('/api/local/repair-acl', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      const r = data.repair || {};
+      msg.textContent = '✅ 权限已安全修复（目录 ' + (r.repairedDirs || 0) + ' 个，文件 ' + (r.repairedFiles || 0) + ' 个；身份与配对均已保留）。';
+      refreshStatus(true);
+    } else {
+      msg.textContent = '❌ 权限修复失败: ' + (data.error || data.postError || res.status);
+    }
+  } catch (e) {
+    msg.textContent = '❌ 权限修复请求异常: ' + e.message;
+  }
+}
+async function confirmForceRebind() {
+  if (!window.confirm('确认停止当前 Worker、备份旧账号绑定并重新配对到新账号吗？')) return;
+  document.getElementById('rebindBox').style.display = 'none';
+  await workerAction('stop');
+  await startPair(true);
+}
+async function startPair(forceRebind = false) {
+  const msg = document.getElementById('actionMsg');
+  document.getElementById('rebindBox').style.display = 'none';
+  msg.textContent = forceRebind ? '正在创建换绑配对请求...' : '正在创建本机配对请求...';
+  const res = await fetch('/api/local/pair/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ forceRebind: Boolean(forceRebind) }),
+  });
   const data = await res.json();
-  if (!res.ok) { msg.textContent = '发起配对失败: ' + (data.error || res.status); return; }
+  if (!res.ok) {
+    msg.textContent = '发起配对失败: ' + (data.error || res.status);
+    return;
+  }
   document.getElementById('pairBox').style.display = 'flex';
   document.getElementById('pairLink').href = data.connectUrl;
   document.getElementById('pairText').textContent = data.connectUrl;
-  msg.textContent = '已生成配对链接，请点击右侧按钮在已登录的 Happy Web 页面确认绑定。';
+  msg.textContent = '已生成配对链接，请点击右侧按钮在已登录的 Happy Web 页面确认绑定（批准后本页面会自动同步）。';
   if (pairTimer) clearInterval(pairTimer);
   pairTimer = setInterval(async () => {
-    const r = await fetch('/api/local/pair/status');
-    const s = await r.json();
-    if (s.status === 'paired') {
-      clearInterval(pairTimer);
-      document.getElementById('pairBox').style.display = 'none';
-      msg.textContent = '配对成功！已自动获取 userID=' + s.userID + '，machineID=' + s.machineID;
-      refreshStatus(true);
-    } else if (s.status === 'error') {
-      clearInterval(pairTimer);
-      msg.textContent = '配对失败: ' + s.error;
-    }
+    try {
+      const r = await fetch('/api/local/pair/status');
+      const s = await r.json();
+      if (s.transientWarning && s.status === 'waiting') {
+        msg.textContent = '等待批准中（' + s.transientWarning + '）';
+      }
+      if (s.status === 'paired') {
+        clearInterval(pairTimer);
+        document.getElementById('pairBox').style.display = 'none';
+        msg.textContent = '✅ 配对成功！userID=' + s.userID + '，machineID=' + s.machineID + '。现在点击「启动本机 Worker」即可上线！';
+        refreshStatus(true);
+      } else if (s.status === 'error') {
+        clearInterval(pairTimer);
+        document.getElementById('pairBox').style.display = 'none';
+        if (s.errorCode === 'PAIR_ACCOUNT_CONFLICT') {
+          document.getElementById('rebindBox').style.display = 'flex';
+          document.getElementById('rebindText').textContent = '当前实例已绑定到旧账号，未覆盖已有凭据（' + s.error + '）。如确需切换账号，请点击右侧按钮显式确认换绑。';
+          msg.textContent = '⚠️ 检测到账号绑定冲突，已保护现有绑定未被覆盖。';
+        } else if (s.errorCode === 'STATE_ACL_EPERM') {
+          msg.textContent = '❌ 读写本地状态文件遇到权限错误（EPERM），请先点击「原地修复权限」再重试配对。';
+        } else if (s.errorCode === 'PAIR_TIMEOUT') {
+          msg.textContent = '⏱️ 配对等待超时（3 分钟），请重新点击「配对本机 Worker」并在网页中批准。';
+        } else {
+          msg.textContent = '❌ 配对失败: ' + s.error;
+        }
+        refreshStatus(true);
+      }
+    } catch {}
   }, 1500);
 }
 async function enrollWorker() {
@@ -1379,6 +1759,7 @@ function injectHappyConfig(htmlBuffer, cfg, localOrigin) {
     ...(publicRelayUrl ? { publicRelayUrl } : {}),
     mobileDownloads,
     localProvidersApi: true,
+    localSetupAvailable: true,
     runtimeMode: resolveRuntimeMode(cfg),
   };
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
@@ -1510,6 +1891,8 @@ const server = http.createServer(async (req, res) => {
       service: 'happy-windows-client-launcher',
       runtimeMode: resolveRuntimeMode(cfg),
       instanceName: cfg.instanceName,
+      installDir,
+      pid: process.pid,
       port: listenPort,
       localOrigin,
       remoteOrigin: cfg.remoteOrigin,
@@ -1521,25 +1904,52 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/local/status' && req.method === 'GET') {
+    let probeError = null;
     if (parsed.searchParams.get('probe') === '1') {
-      await runWorkerBootstrap(cfg, ['probe'], 15000).catch(() => {});
+      try {
+        await runWorkerBootstrap(cfg, ['probe'], 15000);
+      } catch (err) {
+        const msg = err?.message || String(err);
+        probeError = {
+          code: extractBootstrapErrorCode(msg),
+          message: msg.slice(0, 600),
+        };
+      }
     }
     const [remoteProbe, worker] = await Promise.all([
       probeRemote(cfg),
       Promise.resolve(readWorkerSummaryFiles()),
     ]);
+    const launcherIntent = readLauncherIntent();
+    const stateDiagnosis = buildStateDiagnosis({ cfg, worker, probeError, launcherIntent });
     sendJson(res, 200, {
       ok: true,
       runtimeMode: resolveRuntimeMode(cfg),
       localOrigin,
+      installDir,
       config: cfg,
       effectiveWebRelayUrl: computeWebRelayUrl(cfg, localOrigin),
       publicRelayUrl: computePublicRelayUrl(cfg),
       mobileDownloads: resolveMobileDownloads(cfg, readPackageDefaults()),
       remoteProbe,
       worker,
+      probeError,
+      launcherIntent,
+      stateDiagnosis,
       pairState,
     });
+    return;
+  }
+
+  if (pathname === '/api/local/repair-acl' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      const { stdout } = await runWorkerBootstrap(cfg, ['repair-acl'], 25000);
+      const parsedOut = parseBootstrapJsonOutput(stdout, 'REPAIR_ACL_INVALID_OUTPUT');
+      sendJson(res, parsedOut.ok ? 200 : 400, parsedOut);
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
+    }
     return;
   }
 
@@ -1559,10 +1969,11 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/pair/start' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
-      const state = await startWebPairing(cfg, localOrigin);
+      const body = await readJsonBody(req).catch(() => ({}));
+      const state = await startWebPairing(cfg, localOrigin, { forceRebind: Boolean(body?.forceRebind) });
       sendJson(res, 200, { ok: true, ...state });
     } catch (err) {
-      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message, errorCode: extractBootstrapErrorCode(err.message) });
     }
     return;
   }
@@ -1588,9 +1999,10 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const output = await startWorkerProcess(cfg);
+      writeLauncherIntent('running', 'api-start');
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
-      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message, errorCode: extractBootstrapErrorCode(err.message) });
     }
     return;
   }
@@ -1599,6 +2011,7 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const output = await stopWorkerProcess(cfg);
+      writeLauncherIntent('stopped', 'api-stop');
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
@@ -1610,9 +2023,10 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const output = await restartWorkerProcess(cfg);
+      writeLauncherIntent('running', 'api-restart');
       sendJson(res, 200, { ok: true, output });
     } catch (err) {
-      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message, errorCode: extractBootstrapErrorCode(err.message) });
     }
     return;
   }
@@ -1747,7 +2161,16 @@ server.on('upgrade', (req, socket, head) => {
   proxyUpgrade(req, socket, head, cfg);
 });
 
+server.on('error', (err) => {
+  const msg = err?.code === 'EADDRINUSE'
+    ? `Port 127.0.0.1:${listenPort} is already in use (${err.message})`
+    : `Launcher server failed on 127.0.0.1:${listenPort}: ${err?.message || String(err)}`;
+  appendLauncherLog('ERROR', msg);
+  process.exit(1);
+});
+
 server.listen(listenPort, '127.0.0.1', () => {
+  appendLauncherLog('INFO', `Launcher ready on http://127.0.0.1:${listenPort}/ (instance=${initialConfig.instanceName}, installDir=${installDir})`);
   process.stdout.write(JSON.stringify({
     event: 'happy-win-launcher-ready',
     port: listenPort,

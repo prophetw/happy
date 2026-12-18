@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Platform, View, Text, TextInput, ScrollView, KeyboardAvoidingView } from 'react-native';
+import { Platform, View, Text, TextInput, ScrollView, KeyboardAvoidingView, Pressable } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { returnSessionId, sessionAfterLogin } from '@/auth/webSessionLink';
 import { useAuth } from '@/auth/AuthContext';
+import { classifyAuthError, type ClassifiedAuthError } from '@/auth/authError';
 import { RoundButton } from '@/components/RoundButton';
 import { Typography } from '@/constants/Typography';
 import { normalizeSecretKey } from '@/auth/secretKeyBackup';
@@ -11,7 +12,7 @@ import { decodeBase64 } from '@/encryption/base64';
 import { layout } from '@/components/layout';
 import { Modal } from '@/modal';
 import { t } from '@/text';
-import { isDotSetupWeb } from '@/sync/serverConfig';
+import { isDotSetupWeb, isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
 const stylesheet = StyleSheet.create((theme) => ({
@@ -37,7 +38,19 @@ const stylesheet = StyleSheet.create((theme) => ({
         fontSize: 17,
         lineHeight: 22,
         color: theme.colors.textSecondary,
-        marginBottom: 20,
+        marginBottom: 14,
+    },
+    localNote: {
+        ...Typography.default(),
+        fontSize: 14,
+        lineHeight: 20,
+        color: theme.colors.textSecondary,
+        marginBottom: 16,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.divider,
+        backgroundColor: theme.colors.groupped.background,
     },
     textInput: {
         backgroundColor: Platform.select({ web: theme.colors.input.background, default: theme.colors.surfaceHigh }),
@@ -49,7 +62,45 @@ const stylesheet = StyleSheet.create((theme) => ({
         minHeight: 120,
         textAlignVertical: 'top',
         color: theme.colors.input.text,
-        marginBottom: 24,
+        marginBottom: 18,
+    },
+    errorBox: {
+        marginBottom: 18,
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: '#DC2626',
+        backgroundColor: 'rgba(220, 38, 38, 0.10)',
+        gap: 6,
+    },
+    errorTitle: {
+        ...Typography.default('semiBold'),
+        fontSize: 14,
+        color: '#DC2626',
+    },
+    errorMessage: {
+        ...Typography.default(),
+        fontSize: 13,
+        lineHeight: 19,
+        color: theme.colors.text,
+    },
+    footerActions: {
+        marginTop: 16,
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 12,
+    },
+    footerLink: {
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.divider,
+    },
+    footerLinkText: {
+        ...Typography.default('semiBold'),
+        fontSize: 13,
+        color: theme.colors.textSecondary,
     },
 }));
 
@@ -61,12 +112,23 @@ export default function Restore() {
     const params = useLocalSearchParams();
     const target = Platform.OS === 'web' ? returnSessionId(params.returnSessionId) : undefined;
     const [restoreKey, setRestoreKey] = useState('');
+    const [restoreError, setRestoreError] = useState<ClassifiedAuthError | null>(null);
+    const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
 
     const handleRestore = async () => {
         const trimmedKey = restoreKey.trim();
+        setRestoreError(null);
 
         if (!trimmedKey) {
-            Modal.alert(t('common.error'), t('connect.enterSecretKey'));
+            const emptyErr: ClassifiedAuthError = {
+                kind: 'invalid_secret_key',
+                title: t('common.error'),
+                message: t('connect.enterSecretKey'),
+                suggestRestoreKey: false,
+                suggestServerCheck: false,
+            };
+            setRestoreError(emptyErr);
+            Modal.alert(emptyErr.title, emptyErr.message);
             return;
         }
 
@@ -94,7 +156,9 @@ export default function Restore() {
 
         } catch (error) {
             console.error('Restore error:', error);
-            Modal.alert(t('common.error'), t('connect.invalidSecretKey'));
+            const classified = classifyAuthError(error, 'restore');
+            setRestoreError(classified);
+            Modal.alert(classified.title, classified.message);
         }
     };
 
@@ -111,12 +175,22 @@ export default function Restore() {
                 <View style={styles.contentWrapper}>
                     <Text style={styles.instruction}>{t('onboarding.secretKeyBody')}</Text>
 
+                    {isLocalWinWeb && (
+                        <Text style={styles.localNote} testID="restore-manual-local-note">
+                            无需手机即可登录：粘贴已有或管理员提供的恢复密钥后点击恢复，本机浏览器会保存登录态，下次重开无需重复输入。登录后请前往本机控制台（/client-setup）配对并启动 Worker。
+                        </Text>
+                    )}
+
                     <TextInput
+                        testID="restore-manual-key-input"
                         style={styles.textInput}
                         placeholder="XXXXX-XXXXX-XXXXX..."
                         placeholderTextColor={theme.colors.input.placeholder}
                         value={restoreKey}
-                        onChangeText={setRestoreKey}
+                        onChangeText={(value) => {
+                            setRestoreKey(value);
+                            if (restoreError) setRestoreError(null);
+                        }}
                         autoCapitalize="characters"
                         autoCorrect={false}
                         autoFocus
@@ -124,10 +198,37 @@ export default function Restore() {
                         numberOfLines={4}
                     />
 
+                    {restoreError && (
+                        <View style={styles.errorBox} testID="restore-manual-error">
+                            <Text style={styles.errorTitle}>{restoreError.title}</Text>
+                            <Text style={styles.errorMessage}>{restoreError.message}</Text>
+                        </View>
+                    )}
+
                     <RoundButton
+                        testID="restore-manual-submit-btn"
                         title={t('onboarding.restoreButton')}
                         action={handleRestore}
                     />
+
+                    {isLocalWinWeb && (
+                        <View style={styles.footerActions}>
+                            <Pressable
+                                accessibilityRole="button"
+                                onPress={() => { openLocalClientSetup(); }}
+                                style={styles.footerLink}
+                            >
+                                <Text style={styles.footerLinkText}>打开本机 Worker 控制台 (/client-setup)</Text>
+                            </Pressable>
+                            <Pressable
+                                accessibilityRole="button"
+                                onPress={() => router.push('/server')}
+                                style={styles.footerLink}
+                            >
+                                <Text style={styles.footerLinkText}>检查 Relay 服务配置</Text>
+                            </Pressable>
+                        </View>
+                    )}
                 </View>
             </ScrollView>
         </KeyboardAvoidingView>

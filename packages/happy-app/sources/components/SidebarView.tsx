@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Typography } from '@/constants/Typography';
 import { ShortcutHintBadge, useShortcutHints } from './ShortcutHints';
 import { useDormantSessionsCount } from '@/hooks/useVisibleSessionListViewData';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 
 const stylesheet = StyleSheet.create((theme) => ({
     container: {
@@ -167,6 +168,18 @@ export const SidebarView = React.memo(() => {
                 <Ionicons name="grid-outline" size={18} color={stylesheet.settingsText.color} />
                 <Text style={styles.settingsText}>Dots 工作台</Text>
             </Pressable>
+            {Platform.OS === 'web' && isLocalClientWeb() && (
+                <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="本机 Worker 控制台"
+                    testID="sidebar-local-setup-entry"
+                    onPress={() => { openLocalClientSetup(); }}
+                    style={styles.settingsRow}
+                >
+                    <Ionicons name="construct-outline" size={18} color={stylesheet.settingsText.color} />
+                    <Text style={styles.settingsText}>本机 Worker 控制台</Text>
+                </Pressable>
+            )}
             {Platform.OS === 'web' && (
                 <Pressable
                     accessibilityRole="button"

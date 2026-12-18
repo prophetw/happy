@@ -1,5 +1,8 @@
 param(
-    [string]$InstallDir = ""
+    [string]$InstallDir = "",
+    [switch]$LauncherOnly,
+    [switch]$WorkerOnly,
+    [switch]$PreserveWorkerIntent
 )
 
 $ErrorActionPreference = "Continue"
@@ -8,20 +11,43 @@ if (-not $InstallDir) { $InstallDir = Split-Path -Parent $PSScriptRoot }
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $configPath = Join-Path $InstallDir "config.json"
 
-$pidFile = Join-Path $InstallDir "launcher.pid"
-if (Test-Path $pidFile) {
-    $lpid = (Get-Content -Raw $pidFile).Trim()
-    if ($lpid -match '^\d+$') {
-        $p = Get-Process -Id ([int]$lpid) -ErrorAction SilentlyContinue
-        if ($p) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            Write-Host "Stopped Happy Web Launcher (PID $lpid)"
-        }
+. (Join-Path $PSScriptRoot "acl-helpers.ps1")
+
+$stopLauncher = (-not $WorkerOnly)
+$stopWorker = (-not $LauncherOnly)
+
+if ($stopLauncher) {
+    $stoppedPids = New-Object System.Collections.Generic.List[int]
+    $launchers = @(Find-HappyInstanceLaunchers $InstallDir)
+    foreach ($lp in $launchers) {
+        try {
+            Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue
+            $stoppedPids.Add($lp.ProcessId)
+        } catch {}
     }
-    Remove-Item -Force $pidFile -ErrorAction SilentlyContinue
+    $pidFile = Join-Path $InstallDir "launcher.pid"
+    if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
+        $lpid = (Get-Content -Raw $pidFile -ErrorAction SilentlyContinue)
+        if ($lpid -and $lpid.Trim() -match '^\d+$') {
+            $idNum = [int]$lpid.Trim()
+            if (-not $stoppedPids.Contains($idNum)) {
+                $p = Get-Process -Id $idNum -ErrorAction SilentlyContinue
+                if ($p -and $p.ProcessName -ieq "node") {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    $stoppedPids.Add($p.Id)
+                }
+            }
+        }
+        Remove-Item -Force $pidFile -ErrorAction SilentlyContinue
+    }
+    if ($stoppedPids.Count -gt 0) {
+        Write-Host "Stopped Happy Web Launcher (PID $($stoppedPids -join ', '))"
+    } else {
+        Write-Host "Happy Web Launcher: ALREADY_STOPPED"
+    }
 }
 
-if (Test-Path $configPath) {
+if ($stopWorker -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
     $cfg = Get-Content -Raw -Encoding UTF8 $configPath | ConvertFrom-Json
     $runtimeMode = "windows"
     if ($cfg.runtimeMode -eq "wsl2") {
@@ -30,10 +56,14 @@ if (Test-Path $configPath) {
         $runtimeMode = "wsl2"
     }
 
+    if (-not $PreserveWorkerIntent) {
+        try { Set-LauncherIntentState $InstallDir "stopped" "stop.ps1" } catch {}
+    }
+
     if ($runtimeMode -eq "windows") {
         $nodeExe = Join-Path $InstallDir "runtime-win\node.exe"
         $bootScript = Join-Path $InstallDir "worker-win\worker-bootstrap.mjs"
-        if ((Test-Path $nodeExe) -and (Test-Path $bootScript)) {
+        if ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $bootScript -PathType Leaf)) {
             $out = (& $nodeExe $bootScript stop-worker --config $configPath 2>&1 | Out-String).Trim()
             Write-Host "Windows Native Worker: $out"
         } else {

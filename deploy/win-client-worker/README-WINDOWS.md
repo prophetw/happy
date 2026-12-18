@@ -37,17 +37,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -R
 
 默认内置 Relay：`https://szsp.suitbim.com.cn:7100/home-relay/`（安装时可用 `-RelayUrl` 覆盖，或在本地控制台 `/client-setup` 随时修改）。
 
-## 3. 安装目录与日常运维命令
+## 3. 安装目录与日常运维命令（区分网页启动器与 Worker，无需重装即可恢复）
 
-默认安装到 `%LOCALAPPDATA%\HappyClientWorker\<instance>`，安装后会生成以下入口：
+默认安装到 `%LOCALAPPDATA%\HappyClientWorker\<instance>`，网页启动器（本地 Web 与控制台 `http://127.0.0.1:<port>/`）与本机 Worker（后台执行机）相互独立。日常使用**无需重新运行安装程序**，直接使用安装目录中的以下入口：
 
-- `Open-Happy-Web.cmd`：启动并打开本地 Happy Web (`http://127.0.0.1:<port>/`)
-- `Start-Happy.cmd`：启动本地 Web 启动器（加 `-StartWorker` 同时拉起 Worker）
-- `Stop-Happy.cmd`：优雅停止本地启动器与 Worker（原生模式先发 Daemon `/stop`，不误杀独立子会话，支持跨重启安全接管）
-- `Restart-Happy.cmd`：平滑重启启动器与运行中的 Worker
-- `Status-Happy.cmd`：查看当前 `RuntimeMode`、启动器与 Worker 状态
-- `happy.cmd`：内置便携 Happy CLI 入口（原生模式直接使用内置 `runtime-win\node.exe`，无需系统 Node.js）
-- `Uninstall-Happy.cmd`：停止并卸载当前实例（默认保留私有状态目录；加 `-RemoveState` 或 `-RemoveWslState` 一并清除状态）
+- `Open-Happy-Web.cmd`：启动并打开本地 Happy Web (`http://127.0.0.1:<port>/`)；若本机已配对且未手动停止 Worker，会自动拉起 Worker（若此前执行过手动停止，则尊重显式停止，不会擅自拉起；重复双击幂等安全）。
+- `Open-Happy-Console.cmd`：仅确保本地网页启动器运行并直接打开本机控制台 (`http://127.0.0.1:<port>/client-setup`)，不强制启动 Worker。
+- `Start-Happy.cmd`：启动本地网页启动器（已配对且未手动停止时同时恢复 Worker；加 `-LauncherOnly` 仅启启动器，加 `-StartWorker` 显式启动 Worker）。
+- `Stop-Happy.cmd`：优雅停止本地启动器与 Worker，并记录 Worker 为“显式停止”（支持 `-WorkerOnly` 仅停 Worker 或 `-LauncherOnly` 仅停启动器；原生模式先发 Daemon `/stop`，不误杀独立子会话）。
+- `Restart-Happy.cmd`：平滑重启启动器与运行中的 Worker（若 Worker 此前已显式停止则仅重启启动器；支持 `-LauncherOnly`、`-WorkerOnly`、`-StartWorker`）。
+- `Status-Happy.cmd`：查看当前 `RuntimeMode`、网页启动器（含端口占用检测）、私有状态 ACL 健康度与 Worker 状态。
+- `Repair-Happy.cmd`：原地安全修复 `state` 目录的当前用户 NTFS ACL 权限并校验身份/配对完整性，不删除、不重置，也不接管他人文件或跟随链接目标。
+- `happy.cmd`：内置便携 Happy CLI 入口（原生模式直接使用内置 `runtime-win\node.exe`，无需系统 Node.js）。
+- `Uninstall-Happy.cmd`：停止并卸载当前实例（默认保留私有状态目录；加 `-RemoveState` 或 `-RemoveWslState` 一并清除状态）。
 
 ## 4. Windows 原生空闲休眠、唤醒与跨重启安全接管
 
@@ -68,9 +70,12 @@ Worker 仅在**当前所选运行环境**内自动探测本地执行器（`codex
   4. `实际可执行 (executable)` 及明确的 `unavailableReason`
 - **双端下拉一致**：同一台配对机器上，电脑 Web 与移动端共享同一套机器元数据与目录刷新逻辑；未登录的 CLI 不会在活跃派活/新建会话下拉中误显示为就绪，配置或登录后实时刷新。
 
-## 6. 配对、审批与安全边界
+## 6. 首次使用、配对、可选 Control 登记与安全边界
 
-1. 打开 `http://127.0.0.1:<port>/` 登录 Happy 账号；
-2. 打开 `http://127.0.0.1:<port>/client-setup` 点击 **「一键配对本机 Worker」** 并在 Happy Web 批准设备绑定；
-3. 点击 **「申请登记到远端 Control」**，随后前往 `/settings/automation` 核对 Worker Ed25519 指纹并批准；
-4. 点击 **「启动 Worker」**，即可开始接收经授权项目目录的任务执行。
+1. 打开 `http://127.0.0.1:<port>/`（或双击 `Open-Happy-Web.cmd`）登录 Happy 账号：
+   - **已有账号 / 管理员开通的受邀账号（免手机）**：直接点 **「使用恢复密钥登录（免手机）」** 输入恢复密钥登录；重开浏览器会自动保持登录状态。
+   - **纯电脑首次使用**：点 **「纯电脑首次使用（创建新账号）」**（若远端 Relay 开启了账号白名单返回 403，界面会明确提示，改用恢复密钥登录或联系管理员开通）。
+   - **可选连接手机**：随时可在右上角或设置中进入「下载与访问 / 连接手机」。
+2. 打开 `http://127.0.0.1:<port>/client-setup`（或从 Happy Web 侧边栏 / 设置 / Agents 页点击「本机 Worker 控制台」），点击 **「配对本机 Worker」** 并在 Happy Web 批准设备绑定；批准页面会给出明确成功反馈与返回控制台入口。
+3. 点击 **「启动本机 Worker」**，机器上线后即可在 Happy Web 新建并运行本地会话。
+4. **（可选）远端 Control / Dot 自动派活登记**：普通 Happy Web 本地会话**无需**此步骤。仅当需要通过远端 Dot 自动派活到此电脑时，再点击「申请远端 Control / Dot 登记」并在 `/settings/automation` 核对 Ed25519 指纹批准。
