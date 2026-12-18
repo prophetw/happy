@@ -974,6 +974,9 @@ it('mounts the dedicated memory gateway on an existing thread without replacing 
         expect(instructions).toMatch(/自然语言分轮选择.*分组点名.*\/dispatch/);
         expect(instructions).toMatch(/userLaunchRequest 可选，不要求逐字引用/);
         expect(instructions).toMatch(/交给你决定.*本 Dot 默认值、Worker 默认值.*两者都不可用才按任务从授权目录选择/);
+        expect(instructions).toMatch(/结构化 machineID.*区分执行机与接收目标或目录名如 minineo-ssh/);
+        expect(instructions).toMatch(/仅唯一可选机器可直接选，多台不明确时先请用户选择/);
+        expect(instructions).toMatch(/排队绝不能说正在执行.*机器名、实际执行目录、模型.*相对路径会话链接.*工作项ID.*缺失项绝不猜测/);
         expect(instructions).not.toMatch(/happy_host_(disk_usage|scan_status|scan_cancel)/);
         expect(instructions).toContain('只有用户级(user)和当前Dot级(dot)两层');
         expect(instructions).toContain('缺省保守使用dot');
