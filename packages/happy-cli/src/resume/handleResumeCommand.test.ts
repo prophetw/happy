@@ -215,6 +215,46 @@ describe('buildResumeLaunch', () => {
             },
         })).toThrow('Happy session session-3 uses unsupported flavor "gemini".');
     });
+
+    it('builds fresh-context wake launches without native checkpoint IDs when allowFreshContext is true', () => {
+        const baseMeta = {
+            path: '/tmp/repo',
+            host: 'localhost',
+            homeDir: '/tmp',
+            happyHomeDir: '/tmp/.happy',
+            happyLibDir: '/tmp/happy',
+            happyToolsDir: '/tmp/happy/tools',
+        };
+        expect(buildResumeLaunch({
+            id: 'agy-no-checkpoint',
+            active: false,
+            metadata: { ...baseMeta, flavor: 'agy', agyEngine: 'stream-json', dangerouslySkipPermissions: true },
+        }, { startedBy: 'daemon', allowFreshContext: true })).toEqual({
+            cwd: '/tmp/repo',
+            args: ['agy', '--started-by', 'daemon', '--permission-mode', 'bypassPermissions'],
+        });
+        expect(buildResumeLaunch({
+            id: 'codex-fresh-wake',
+            active: false,
+            metadata: {
+                ...baseMeta,
+                flavor: 'codex',
+                codexThreadId: 'stale-thread',
+                sleep: { applicable: false, reason: 'disabled', manual: true, nativeContinuity: 'fresh-context' },
+            },
+        }, { startedBy: 'daemon', allowFreshContext: true })).toEqual({
+            cwd: '/tmp/repo',
+            args: ['codex', '--started-by', 'daemon'],
+        });
+        expect(buildResumeLaunch({
+            id: 'gemini-fresh-wake',
+            active: false,
+            metadata: { ...baseMeta, flavor: 'gemini' },
+        }, { startedBy: 'daemon', allowFreshContext: true })).toEqual({
+            cwd: '/tmp/repo',
+            args: ['gemini', '--started-by', 'daemon'],
+        });
+    });
 });
 
 describe('formatResumeHelp', () => {

@@ -37,7 +37,13 @@ import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
-import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
+import {
+  applyManualSleepMetadata,
+  applyManualWakeMetadata,
+  FRESH_CONTEXT_WAKE_NOTICE,
+  registerSleepSessionHandler,
+  sleepPolicyReasonMessage,
+} from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
@@ -186,6 +192,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
   const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
   const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
+  const freshContextWake = process.env.HAPPY_WAKE_FRESH_CONTEXT === '1';
+  delete process.env.HAPPY_WAKE_FRESH_CONTEXT;
   const { policy: sleepPolicy, scope: sleepScope } = backendIdleSleep(metadata, !settings.sandboxConfig?.enabled, native);
   metadata.sleep = sleepPolicy;
   const wakeAfterSeq = taskWakeAfterSeq(sleepScope, reconnectSessionId, initialConversationId);
@@ -244,11 +252,22 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     if (native && deliveredSeq === null && wakeAfterSeq === undefined) session.skipExistingMessages();
   }
   if (reconnecting && wakeAfterSeq === undefined) {
-    session.updateMetadata(current => ({
-      ...current, hostPid: metadata.hostPid, lifecycleState: 'running', lifecycleStateSince: Date.now(), archivedBy: undefined,
-      ...(metadata.automationTask && { automationTask: true }),
-      ...(!acp && { currentModelCode: initialModel, currentThoughtLevelCode: reportedEffort(initialModel) }),
-    }));
+    session.updateMetadata(current => {
+      const woken = applyManualWakeMetadata({
+        ...current,
+        hostPid: metadata.hostPid,
+        lifecycleState: 'running',
+        lifecycleStateSince: Date.now(),
+        archivedBy: undefined,
+        ...(metadata.automationTask && { automationTask: true }),
+        ...(!acp && { currentModelCode: initialModel, currentThoughtLevelCode: reportedEffort(initialModel) }),
+      }, { freshContext: freshContextWake });
+      if (freshContextWake) {
+        delete woken.agyConversationId;
+        delete woken.agyAcpSessionId;
+      }
+      return woken;
+    });
   }
 
   const notifySession = (kind: SessionNotificationKind, data: Record<string, unknown>) => {
@@ -729,7 +748,38 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     messageQueue.close();
     await handleAbort();
   });
-  registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+  let manualForceSleep = false;
+  registerSleepSessionHandler(session.rpcHandlerManager, async (params) => {
+    if (params?.force) {
+      const wasActive = thinking || Boolean(nativeBackend?.hasPendingTools()) || Object.keys(session.getAgentState()?.requests ?? {}).length > 0;
+      const interrupted = wasActive || params.interrupted === true;
+      manualForceSleep = true;
+      shouldExit = true;
+      session.pauseMessageReception();
+      messageQueue.close();
+      if (interrupted) {
+        await handleAbort();
+      }
+      const hasNativeId = Boolean(acpBackend ? metadata.agyAcpSessionId : (metadata.agyConversationId || backend.getConversationId()));
+      try {
+        await session.updateMetadata(current => applyManualSleepMetadata(current, {
+          policy: sleepPolicy,
+          interrupted,
+          nativeContinuity: current.sleep?.nativeContinuity ?? (hasNativeId ? 'native' : 'fresh-context'),
+        }), true);
+      } catch (error) {
+        logger.debug('[agy] Failed to stamp forced manual sleep metadata:', error);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return {
+        success: true,
+        status: 'sleeping',
+        pid: process.pid,
+        forced: true,
+        interrupted,
+        message: 'Session is entering manual sleep.',
+      };
+    }
     if (!taskSleep || !sleepScope || !nativeBackend) {
       return {
         success: false,
@@ -758,6 +808,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       await taskSleep.wake(initialConversationId!);
     }
     log('Backend ready');
+    if (reconnecting && freshContextWake) {
+      sendEnvelopes([createEnvelope('agent', { t: 'service', text: FRESH_CONTEXT_WAKE_NOTICE })]);
+    }
     session.sendSessionEvent({ type: 'ready' });
 
     while (!shouldExit) {
@@ -766,8 +819,10 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !nativeBackend.hasPendingTools(),
         async id => {
           const pid = nativeBackend.idleProcessPID();
-          if (!pid || !await nativeBackend.hasSavedConversation(id)) return false;
-          const processes = await taskBackendIdle(sleepScope, pid);
+          const noChildIdle = pid === undefined && nativeBackend.isIdleWithoutChild();
+          if (pid === undefined && !noChildIdle) return false;
+          if (!await nativeBackend.hasSavedConversation(id)) return false;
+          const processes = await taskBackendIdle(sleepScope, pid ?? null);
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
             return processes;
@@ -1104,14 +1159,19 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     inkInstance?.unmount();
 
     try {
-      if (!taskSleep?.closing && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => ({
-        ...currentMetadata,
-        lifecycleState: 'archived',
-        lifecycleStateSince: Date.now(),
-        archivedBy: 'cli',
-        archiveReason: 'Session ended',
-      }));
-      session.sendSessionDeath(taskSleep?.closing);
+      const sleepingExit = Boolean(taskSleep?.closing || manualForceSleep || session.getMetadata()?.lifecycleState === 'sleeping');
+      if (!sleepingExit && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => (
+        currentMetadata.lifecycleState === 'sleeping'
+          ? currentMetadata
+          : {
+            ...currentMetadata,
+            lifecycleState: 'archived',
+            lifecycleStateSince: Date.now(),
+            archivedBy: 'cli',
+            archiveReason: 'Session ended',
+          }
+      ));
+      session.sendSessionDeath(sleepingExit);
       await session.flush();
       await session.close();
     } catch (error) {

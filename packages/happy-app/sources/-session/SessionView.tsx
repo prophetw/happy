@@ -999,7 +999,7 @@ export function SessionViewLoaded({
     const sessionUsage = useSessionUsage(sessionId ?? '');
     const alwaysShowContextSize = useSetting('alwaysShowContextSize');
     const experiments = useSetting('experiments');
-    const { canResume, resumeSession, resumingSession } = useSessionQuickActions(sessionOrMissing, { dotExecution, dotTaskId, dotSendRequestId });
+    const { canResume, resumeSession, resumingSession, willStartFreshContext } = useSessionQuickActions(sessionOrMissing, { dotExecution, dotTaskId, dotSendRequestId });
     const isDisconnected = !sessionStatus.isConnected;
     // A quota popup may ask an AGY session to re-read its account quota. Never
     // wake or wait on a chat that is offline or asleep; the popup says so and
@@ -1452,6 +1452,8 @@ export function SessionViewLoaded({
             <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <InactiveArchivedHint
                     sleeping={isSleepingSession(session.metadata)}
+                    sleepMeta={session.metadata?.sleep}
+                    willStartFreshContext={willStartFreshContext}
                     resumeCommandBlock={resumeCommandBlock}
                     canResume={canResume}
                     resuming={resumingSession}
@@ -1599,6 +1601,8 @@ export function SessionViewLoaded({
 
 function InactiveArchivedHint(props: {
     sleeping: boolean;
+    sleepMeta?: Session['metadata'] extends { sleep?: infer S } | null | undefined ? S : undefined;
+    willStartFreshContext?: boolean;
     resumeCommandBlock: NonNullable<ReturnType<typeof getResumeCommandBlock>> | null;
     canResume: boolean;
     resuming: boolean;
@@ -1612,9 +1616,24 @@ function InactiveArchivedHint(props: {
         textAlign: 'left' as const,
     };
 
-    const hintMessage = props.sleeping
-        ? t('session.codexSleeping')
-        : t('session.inactiveArchived');
+    const sleepMeta = props.sleepMeta;
+    const hintMessage = (() => {
+        if (!props.sleeping) return t('session.inactiveArchived');
+        const notes: string[] = [];
+        if (sleepMeta?.releaseState === 'pending-offline') {
+            notes.push('会话已手动休眠（宿主机离线，待恢复在线后释放残留进程）。');
+        } else if (sleepMeta?.releaseState === 'releasing') {
+            notes.push('会话已手动休眠，正在等待目标进程退出确认。');
+        } else if (sleepMeta?.releaseState === 'failed') {
+            notes.push('会话已手动休眠，但进程释放未确认，可在会话详情页重试释放。');
+        } else if (sleepMeta?.interrupted) {
+            notes.push('会话已手动休眠（上次执行已中断，唤醒后不会自动重放旧请求）。');
+        }
+        if (props.willStartFreshContext || sleepMeta?.nativeContinuity === 'fresh-context') {
+            notes.push('无原生检查点：唤醒后将在原会话与原目录内开启新的原生上下文继续对话，原有聊天历史完整保留。');
+        }
+        return notes.length > 0 ? notes.join(' ') : t('session.codexSleeping');
+    })();
 
     return (
         <View style={{

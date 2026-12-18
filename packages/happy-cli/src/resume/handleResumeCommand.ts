@@ -19,6 +19,13 @@ export type ResumeLaunch = {
 export type ResumeLaunchOptions = {
     claudeStartingMode?: 'local' | 'remote';
     startedBy?: 'daemon' | 'terminal';
+    /**
+     * When true, allows waking a Happy session in its original directory even
+     * if no native backend checkpoint ID is available (or nativeContinuity is
+     * marked fresh-context), starting a fresh native context inside the same
+     * Happy session without replaying old messages.
+     */
+    allowFreshContext?: boolean;
 };
 
 export function parseResumeCommandArgs(args: string[]): { showHelp: boolean; sessionId: string } {
@@ -42,7 +49,7 @@ export function parseResumeCommandArgs(args: string[]): { showHelp: boolean; ses
     };
 }
 
-function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'agy' | 'codebuddy' | null {
+function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'agy' | 'codebuddy' | 'gemini' | 'openclaw' | null {
     if (metadata.flavor === 'codebuddy') return 'codebuddy';
     if (metadata.flavor === 'codex' || metadata.codexThreadId) {
         return 'codex';
@@ -53,18 +60,29 @@ function resolveFlavor(metadata: Metadata): 'codex' | 'claude' | 'agy' | 'codebu
     if (metadata.flavor === 'agy' || metadata.agyConversationId || metadata.agyAcpSessionId) {
         return 'agy';
     }
+    if (metadata.flavor === 'gemini') {
+        return 'gemini';
+    }
+    if (metadata.flavor === 'openclaw') {
+        return 'openclaw';
+    }
     return null;
 }
 
 export function buildResumeLaunch(session: ResumableHappySession, options: ResumeLaunchOptions = {}): ResumeLaunch {
     const { metadata } = session;
     const flavor = resolveFlavor(metadata);
+    const allowFresh = options.allowFreshContext === true;
+    const forceFresh = allowFresh && metadata.sleep?.nativeContinuity === 'fresh-context';
 
     if (flavor === 'codex') {
-        if (!metadata.codexThreadId) {
+        if (!metadata.codexThreadId && !allowFresh) {
             throw new Error(`Happy session ${session.id} is missing its Codex thread ID.`);
         }
-        const args = ['codex', '--resume', metadata.codexThreadId];
+        const args = ['codex'];
+        if (metadata.codexThreadId && !forceFresh) {
+            args.push('--resume', metadata.codexThreadId);
+        }
         if (options.startedBy) {
             args.push('--started-by', options.startedBy);
         }
@@ -75,7 +93,7 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
     }
 
     if (flavor === 'claude') {
-        if (!metadata.claudeSessionId) {
+        if (!metadata.claudeSessionId && !allowFresh) {
             throw new Error(`Happy session ${session.id} is missing its Claude session ID.`);
         }
         const args = ['claude'];
@@ -85,7 +103,9 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         if (options.startedBy) {
             args.push('--started-by', options.startedBy);
         }
-        args.push('--resume', metadata.claudeSessionId);
+        if (metadata.claudeSessionId && !forceFresh) {
+            args.push('--resume', metadata.claudeSessionId);
+        }
         return {
             cwd: metadata.path,
             args,
@@ -99,13 +119,15 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
         }
         const engine = savedAgyEngine(metadata);
         const id = engine === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId;
-        if (!id) throw new Error(`Happy session ${session.id} is missing its native AGY session ID.`);
-        args.push('--resume', id);
+        if (!id && !allowFresh) throw new Error(`Happy session ${session.id} is missing its native AGY session ID.`);
+        if (id && !forceFresh) {
+            args.push('--resume', id);
+        }
         if (engine !== 'stream-json') args.push('--engine', engine);
         if (engine === 'acp') {
             const mode = savedAgyAcpPermissionMode(metadata);
-            if (!mode) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
-            args.push('--permission-mode', mode);
+            if (!mode && !allowFresh) throw new Error(`Happy session ${session.id} has no confirmed AGY ACP permission mode.`);
+            if (mode) args.push('--permission-mode', mode);
             if (metadata.currentThoughtLevelCode && metadata.thoughtLevels?.length !== 0) {
                 args.push('--effort', metadata.currentThoughtLevelCode);
             }
@@ -122,12 +144,21 @@ export function buildResumeLaunch(session: ResumableHappySession, options: Resum
     }
 
     if (flavor === 'codebuddy') {
-        if (!metadata.codebuddySessionId) {
+        if (!metadata.codebuddySessionId && !allowFresh) {
             throw new Error(`Happy session ${session.id} has no loadable CodeBuddy session ID.`);
         }
-        const args = ['codebuddy', '--resume', metadata.codebuddySessionId];
+        const args = ['codebuddy'];
+        if (metadata.codebuddySessionId && !forceFresh) {
+            args.push('--resume', metadata.codebuddySessionId);
+        }
         const selection = metadata.codebuddyConfirmedEffort;
         if (selection?.model && selection.effort) args.push('--model', selection.model, '--effort', selection.effort);
+        if (options.startedBy) args.push('--started-by', options.startedBy);
+        return { cwd: metadata.path, args };
+    }
+
+    if (allowFresh && (flavor === 'gemini' || flavor === 'openclaw')) {
+        const args: string[] = [flavor];
         if (options.startedBy) args.push('--started-by', options.startedBy);
         return { cwd: metadata.path, args };
     }

@@ -81,9 +81,39 @@ export function SessionSleepDetails({ session }: { session: Pick<Session, 'metad
         awake: label('Resumed', '已唤醒'),
         monitoring: label('Monitoring', '监测中'),
     }[summary.phase];
+    const sleepMeta = session.metadata?.sleep;
+    const releaseLabel = sleepMeta?.releaseState === 'released'
+        ? label('Released', '已释放')
+        : sleepMeta?.releaseState === 'releasing'
+            ? label('Releasing (exit pending)', '释放中（等待进程退出）')
+            : sleepMeta?.releaseState === 'pending-offline'
+                ? label('Pending (host offline)', '宿主机离线，待上线释放')
+                : sleepMeta?.releaseState === 'failed'
+                    ? label('Unconfirmed (retry available)', '未确认（可重试释放）')
+                    : undefined;
+    const continuityLabel = sleepMeta?.nativeContinuity === 'fresh-context'
+        ? label('Fresh native context on wake (history kept)', '唤醒时开启新原生上下文（保留聊天历史）')
+        : sleepMeta?.nativeContinuity === 'native'
+            ? label('Resume native thread', '原生线程续接')
+            : undefined;
     return (
         <ItemGroup title={label('Idle sleep', '空闲休眠')}>
             <Item title={label('State', '状态')} subtitle={phase} showChevron={false} />
+            {sleepMeta?.manual && (
+                <Item title={label('Sleep mode', '休眠方式')} subtitle={label('Manual sleep', '手动休眠')} showChevron={false} />
+            )}
+            {releaseLabel && (
+                <Item title={label('Process release', '资源释放进度')} subtitle={releaseLabel} showChevron={false} />
+            )}
+            {sleepMeta?.releaseError && (
+                <Item title={label('Release note', '释放说明')} subtitle={sleepMeta.releaseError} showChevron={false} />
+            )}
+            {continuityLabel && (
+                <Item title={label('Wake continuity', '唤醒续接方式')} subtitle={continuityLabel} showChevron={false} />
+            )}
+            {sleepMeta?.interrupted && (
+                <Item title={label('Interruption', '中断记录')} subtitle={label('Previous active turn was interrupted by manual sleep', '手动休眠已中断上次执行，唤醒不会重放旧请求')} showChevron={false} />
+            )}
             {'applicable' in summary && <>
                 <Item title={label('Applicability', '适用性')} showChevron={false}
                     subtitle={label(...reasons[summary.reason])} />

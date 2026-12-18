@@ -22,3 +22,28 @@ it('removes obsolete process and retry details on exit or permission change', ()
         expect(status).toMatchObject({ processBlock: undefined, blockedSince: undefined, retryAt: undefined });
     }
 });
+
+it('projects manual sleep metadata as sleeping even when auto-sleep is inapplicable', () => {
+    const manualSleep = {
+        applicable: false,
+        reason: 'unsupported-executor',
+        manual: true,
+        sleepingAt: 1000,
+        releaseState: 'released',
+        nativeContinuity: 'fresh-context',
+        interrupted: true,
+    };
+    const parsed = sessionSleepSchema.parse(manualSleep);
+    expect(parsed).toMatchObject({
+        manual: true,
+        releaseState: 'released',
+        nativeContinuity: 'fresh-context',
+        interrupted: true,
+    });
+    expect(projectSessionSleep({ lifecycleState: 'sleeping', sleep: manualSleep })).toMatchObject({
+        phase: 'sleeping',
+        manual: true,
+        releaseState: 'released',
+        nativeContinuity: 'fresh-context',
+    });
+});

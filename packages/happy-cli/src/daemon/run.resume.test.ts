@@ -1541,4 +1541,84 @@ describe('daemon resume fallback', () => {
     await vi.waitFor(() => expect(mocks.persisted['old-session'].codexSleep).toMatchObject({ phase: 'confirmed', dispatchPid: 23456, afterSeq: 12, task }));
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
   });
+
+  it('wakes a manually-slept session without codexSleep using HAPPY_RECONNECT_AFTER_SEQ and fresh context when native checkpoint is missing', async () => {
+    await boot();
+    const manualFallback = {
+      ...fallback,
+      seq: 37,
+      metadata: {
+        path: '/project',
+        machineId: 'machine-1',
+        flavor: 'agy',
+        agyEngine: 'stream-json',
+        dangerouslySkipPermissions: true,
+        lifecycleState: 'sleeping',
+        sleep: {
+          applicable: true,
+          reason: 'managed-task',
+          manual: true,
+          sleepingAt: 1700000000000,
+          releaseState: 'released',
+          nativeContinuity: 'fresh-context',
+        },
+      },
+    };
+    mocks.spawn.mockImplementationOnce((_args, options) => {
+      const pid = 24680;
+      queueMicrotask(() => mocks.webhook(options.env.HAPPY_RECONNECT_SESSION_ID, { ...manualFallback.metadata, hostPid: pid, lifecycleState: 'running' }, { ...manualFallback, encryptionKey: dataKey }));
+      return Object.assign(new EventEmitter(), { pid });
+    });
+    const res = await mocks.handlers.resumeSession('manual-agy-session', { fallback: manualFallback });
+    expect(res).toMatchObject({ type: 'success', sessionId: 'manual-agy-session' });
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    const [args, spawnOpts] = mocks.spawn.mock.calls[0];
+    expect(args).toEqual(['agy', '--started-by', 'daemon', '--permission-mode', 'bypassPermissions']);
+    expect(spawnOpts.env).toMatchObject({
+      HAPPY_RECONNECT_SESSION_ID: 'manual-agy-session',
+      HAPPY_RECONNECT_AFTER_SEQ: '37',
+      HAPPY_WAKE_FRESH_CONTEXT: '1',
+    });
+  });
+
+  it('manualSleepSession stops a tracked process once, coalesces concurrent requests, and reports already-exited cleanly', async () => {
+    await boot();
+    let alive = true;
+    const child = Object.assign(new EventEmitter(), {
+      pid: 31415,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(),
+    });
+    vi.mocked(process.kill).mockImplementation((pid: number, sig?: string | number) => {
+      if (sig === 0) {
+        if (pid === 31415 && alive) return true;
+        const err = new Error('ESRCH') as NodeJS.ErrnoException;
+        err.code = 'ESRCH';
+        throw err;
+      }
+      if (pid === -31415 || pid === 31415) {
+        alive = false;
+        child.signalCode = 'SIGTERM';
+        queueMicrotask(() => child.emit('exit', null, 'SIGTERM'));
+      }
+      return true;
+    });
+    mocks.spawn.mockImplementationOnce(() => {
+      queueMicrotask(() => mocks.webhook('live-manual-session', { ...metadata, hostPid: 31415 }, { ...fallback, encryptionKey: dataKey }));
+      return child;
+    });
+    await mocks.handlers.resumeSession('live-manual-session', { fallback });
+
+    const [r1, r2] = await Promise.all([
+      mocks.handlers.manualSleepSession('live-manual-session'),
+      mocks.handlers.manualSleepSession('live-manual-session'),
+    ]);
+    expect(r1).toMatchObject({ success: true, releaseState: 'released', pid: 31415 });
+    expect(r2).toEqual(r1);
+
+    // Calling again after exit reports alreadyExited cleanly without killing anything else
+    const r3 = await mocks.handlers.manualSleepSession('live-manual-session');
+    expect(r3).toMatchObject({ success: true, releaseState: 'released', alreadyExited: true });
+  });
 });

@@ -27,7 +27,13 @@ import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/claude/utils/generateHookSettings';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
-import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
+import {
+    applyManualSleepMetadata,
+    applyManualWakeMetadata,
+    FRESH_CONTEXT_WAKE_NOTICE,
+    registerSleepSessionHandler,
+    sleepPolicyReasonMessage,
+} from '@/daemon/registerSleepSessionHandler';
 import { projectPath } from '../projectPath';
 import { resolve } from 'node:path';
 import { startOfflineReconnection, connectionState } from '@/utils/serverConnectionErrors';
@@ -195,6 +201,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     const reconnectMetadataVersion = process.env.HAPPY_RECONNECT_METADATA_VERSION;
     const reconnectAgentStateVersion = process.env.HAPPY_RECONNECT_AGENT_STATE_VERSION;
 
+    const freshContextWake = process.env.HAPPY_WAKE_FRESH_CONTEXT === '1';
+    delete process.env.HAPPY_WAKE_FRESH_CONTEXT;
     const { policy: sleepPolicy, scope: sleepScope } = backendIdleSleep(metadata, options.startingMode === 'remote');
     metadata.sleep = sleepPolicy;
     const resumeArg = options.claudeArgs?.indexOf('--resume') ?? -1;
@@ -350,12 +358,22 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     if (reconnectSessionId) session.suppressNextArchiveSignal();
     if (reconnectSessionId && wakeAfterSeq === undefined) {
         if (deliveryCursor === null) session.skipExistingMessages();
-        session.updateMetadata((meta) => ({
-            ...meta,
-            dotSteerVersion: metadata.dotSteerVersion,
-            lifecycleState: 'running',
-            archivedBy: undefined,
-        }));
+        session.updateMetadata((meta) => {
+            const woken = applyManualWakeMetadata({
+                ...meta,
+                dotSteerVersion: metadata.dotSteerVersion,
+                lifecycleState: 'running',
+                lifecycleStateSince: Date.now(),
+                archivedBy: undefined,
+            }, { freshContext: freshContextWake });
+            if (freshContextWake) {
+                delete woken.claudeSessionId;
+            }
+            return woken;
+        });
+        if (freshContextWake) {
+            session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
+        }
     }
 
     // Fork backfill: when this Happy session was just spawned as a fork
@@ -970,21 +988,26 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             // like a network blip: active=false via missed keepalives,
             // but the session stays visible and resumable in the app.
             if (session) {
-                if (opts.archive ?? true) {
-                    session.updateMetadata((currentMetadata) => ({
-                        ...currentMetadata,
-                        lifecycleState: 'archived',
-                        lifecycleStateSince: Date.now(),
-                        archivedBy: 'cli',
-                        archiveReason: 'User terminated'
-                    }));
+                const sleepingExit = session.getMetadata()?.lifecycleState === 'sleeping';
+                if ((opts.archive ?? true) && !sleepingExit) {
+                    session.updateMetadata((currentMetadata) => (
+                        currentMetadata.lifecycleState === 'sleeping'
+                            ? currentMetadata
+                            : {
+                                ...currentMetadata,
+                                lifecycleState: 'archived',
+                                lifecycleStateSince: Date.now(),
+                                archivedBy: 'cli',
+                                archiveReason: 'User terminated'
+                            }
+                    ));
                 }
 
                 // Cleanup session resources (intervals, callbacks)
                 currentSession?.cleanup();
 
                 // Send session death message
-                session.sendSessionDeath();
+                session.sendSessionDeath(sleepingExit);
 
                 // Belt-and-braces: also POST /v1/sessions/<id>/archive so
                 // the server flips active=false even if the socket emit
@@ -1043,7 +1066,34 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     // want the metadata stamped — it's the user explicitly choosing to
     // retire the session, not just disconnecting.
     registerKillSessionHandler(session.rpcHandlerManager, () => cleanup({ archive: true }));
-    registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+    registerSleepSessionHandler(session.rpcHandlerManager, async (params) => {
+        if (params?.force) {
+            const wasActive = Boolean(
+                currentSession?.thinking || happyServer.busy?.()
+                || Object.keys(session.getAgentState()?.requests ?? {}).length > 0,
+            );
+            const interrupted = wasActive || params.interrupted === true;
+            session.pauseMessageReception();
+            const hasNativeId = Boolean(session.getMetadata()?.claudeSessionId || nativeId);
+            try {
+                await session.updateMetadata(current => applyManualSleepMetadata(current, {
+                    policy: sleepPolicy,
+                    interrupted,
+                    nativeContinuity: current.sleep?.nativeContinuity ?? (hasNativeId ? 'native' : 'fresh-context'),
+                }), true);
+            } catch (error) {
+                logger.debug('[Claude] Failed to stamp forced manual sleep metadata:', error);
+            }
+            setImmediate(() => { void cleanup({ archive: false }); });
+            return {
+                success: true,
+                status: 'sleeping',
+                pid: process.pid,
+                forced: true,
+                interrupted,
+                message: 'Session is entering manual sleep.',
+            };
+        }
         if (!taskSleep || !sleepScope) {
             return {
                 success: false,

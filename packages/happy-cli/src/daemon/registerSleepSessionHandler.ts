@@ -1,12 +1,80 @@
 import type { SessionSleep, SessionSleepBlock } from '@slopus/happy-wire';
+import type { Metadata } from '@/api/types';
 import { RpcHandlerManager } from '@/api/rpc/RpcHandlerManager';
 import { logger } from '@/ui/logger';
+
+export const FRESH_CONTEXT_WAKE_NOTICE =
+    '会话已在原工作目录唤醒。未找到可续接的原生检查点，已开启新的原生上下文继续对话，原有聊天记录完整保留且不会重放旧请求。';
+
+export function applyManualSleepMetadata(
+    current: Metadata,
+    opts?: {
+        policy?: SessionSleep;
+        interrupted?: boolean;
+        nativeContinuity?: 'native' | 'fresh-context';
+    },
+): Metadata {
+    const now = Date.now();
+    const baseSleep: SessionSleep = current.sleep ?? opts?.policy ?? { applicable: false, reason: 'disabled' };
+    return {
+        ...current,
+        lifecycleState: 'sleeping',
+        lifecycleStateSince: now,
+        sleep: {
+            ...baseSleep,
+            manual: true,
+            sleepingAt: current.sleep?.sleepingAt ?? now,
+            releaseState: 'released',
+            releaseError: undefined,
+            nativeContinuity: opts?.nativeContinuity ?? current.sleep?.nativeContinuity,
+            interrupted: opts?.interrupted ? true : current.sleep?.interrupted,
+            block: undefined,
+            blockedSince: undefined,
+            processBlock: undefined,
+            retryAt: undefined,
+            idleSince: undefined,
+            dueAt: undefined,
+        },
+    };
+}
+
+export function applyManualWakeMetadata(
+    current: Metadata,
+    opts?: { freshContext?: boolean },
+): Metadata {
+    if (!current.sleep) return current;
+    return {
+        ...current,
+        sleep: {
+            ...current.sleep,
+            manual: undefined,
+            releaseState: undefined,
+            releaseError: undefined,
+            interrupted: undefined,
+            nativeContinuity: opts?.freshContext ? 'fresh-context' : undefined,
+            wokeAt: Date.now(),
+            block: undefined,
+            blockedSince: undefined,
+            processBlock: undefined,
+            retryAt: undefined,
+            idleSince: undefined,
+            dueAt: undefined,
+        },
+    };
+}
+
+export interface SleepSessionRequest {
+    force?: boolean;
+    interrupted?: boolean;
+}
 
 export interface SleepSessionResponse {
     success: boolean;
     status?: 'sleeping' | 'already-sleeping';
     afterSeq?: number;
     pid?: number;
+    forced?: boolean;
+    interrupted?: boolean;
     block?: SessionSleepBlock;
     reason?: SessionSleep['reason'] | 'busy' | 'unsupported' | 'unknown';
     processBlock?: SessionSleep['processBlock'];
@@ -84,22 +152,40 @@ export function sleepBlockMessage(
 
 /**
  * Registers the session-scoped `sleepSession` RPC with single-flight coalescing.
- * Concurrent or repeated requests share the in-flight attempt instead of racing
- * or interrupting active work.
+ * Concurrent or repeated requests of the same mode share the in-flight attempt;
+ * an explicit `force: true` manual sleep request coalesces separately so user
+ * confirmation is never blocked behind an earlier safe-sleep probe.
  */
 export function registerSleepSessionHandler(
     rpcHandlerManager: RpcHandlerManager,
-    sleepThisHappy: () => Promise<SleepSessionResponse>,
+    sleepThisHappy: (params?: SleepSessionRequest) => Promise<SleepSessionResponse>,
 ) {
-    let inFlight: Promise<SleepSessionResponse> | null = null;
-    rpcHandlerManager.registerHandler<Record<string, never>, SleepSessionResponse>('sleepSession', async () => {
-        logger.debug('Sleep session RPC request received');
-        if (inFlight) {
-            return await inFlight;
+    let safeInFlight: Promise<SleepSessionResponse> | null = null;
+    let forceInFlight: Promise<SleepSessionResponse> | null = null;
+    rpcHandlerManager.registerHandler<SleepSessionRequest | Record<string, never>, SleepSessionResponse>('sleepSession', async (rawParams) => {
+        const params: SleepSessionRequest = rawParams && typeof rawParams === 'object'
+            ? {
+                force: (rawParams as SleepSessionRequest).force === true,
+                interrupted: (rawParams as SleepSessionRequest).interrupted === true,
+            }
+            : {};
+        const forced = params.force === true;
+        logger.debug('Sleep session RPC request received', { forced });
+        if (forced) {
+            if (forceInFlight) {
+                return await forceInFlight;
+            }
+        } else {
+            if (forceInFlight) {
+                return await forceInFlight;
+            }
+            if (safeInFlight) {
+                return await safeInFlight;
+            }
         }
         let resultPromise: Promise<SleepSessionResponse>;
         try {
-            resultPromise = Promise.resolve(sleepThisHappy());
+            resultPromise = Promise.resolve(sleepThisHappy(params));
         } catch (error) {
             resultPromise = Promise.reject(error);
         }
@@ -110,11 +196,19 @@ export function registerSleepSessionHandler(
                 message: error instanceof Error ? error.message : 'Failed to put session to sleep.',
             }))
             .finally(() => {
-                if (inFlight === run) {
-                    inFlight = null;
+                if (forced) {
+                    if (forceInFlight === run) {
+                        forceInFlight = null;
+                    }
+                } else if (safeInFlight === run) {
+                    safeInFlight = null;
                 }
             });
-        inFlight = run;
+        if (forced) {
+            forceInFlight = run;
+        } else {
+            safeInFlight = run;
+        }
         return await run;
     });
 }

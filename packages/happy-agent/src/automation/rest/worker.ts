@@ -208,13 +208,15 @@ export class ScopedWorker {
         throw new ApiError('NOT_FOUND', 404);
     }
     private dispatchSessionState(session: TransportSession, observed: string) {
-        const lifecycle = (session.metadata as { lifecycleState?: string } | null)?.lifecycleState;
+        const meta = session.metadata as { lifecycleState?: string; sleep?: { manual?: boolean } } | null;
+        const lifecycle = meta?.lifecycleState;
+        const manualSleeping = lifecycle === 'sleeping' && meta?.sleep?.manual === true;
         const archived = lifecycle === 'archived' || lifecycle === 'archiveRequested'
             || session.active === false && lifecycle !== 'sleeping';
         // The public status of an external launch may be unknown. Its local
         // daemon can still prove that the previous boot or process group ended.
         const stopped = observed === 'unknown' && archived && this.transport.localSessionStopped?.(session.id);
-        return { archived, archiveConfirmed: lifecycle === 'archived', process: stopped ? 'stopped' : observed };
+        return { archived, archiveConfirmed: lifecycle === 'archived', manualSleeping, process: stopped ? 'stopped' : observed };
     }
     private schedulingProof(session: TransportSession, process: string) {
         // A resumed session retains its Relay turn binding while the local child gets a new PID.
@@ -1611,7 +1613,9 @@ export class ScopedWorker {
             if (allowed.data?.process === 'running') return reply({ sessionID });
             const session = await this.localSession(sessionID);
             assertSession(session);
-            if (this.dispatchSessionState(session, allowed.data?.process ?? 'unknown').process !== 'stopped') return reply({});
+            const dispatchState = this.dispatchSessionState(session, allowed.data?.process ?? 'unknown');
+            if (dispatchState.manualSleeping) return reply({});
+            if (dispatchState.process !== 'stopped') return reply({});
             if (paused && (!this.transport.resumeSession || obj(session.metadata).lifecycleState !== 'sleeping'
                 || !this.transport.taskSleepState?.(sessionID,session.metadata))) return reply({});
             const directory = (session.metadata as { path: string }).path;

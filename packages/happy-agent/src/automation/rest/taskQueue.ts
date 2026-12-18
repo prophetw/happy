@@ -1094,6 +1094,7 @@ export class TaskQueue {
                 ? '同一会话的前单尚未派发，正在等你核对人工轮次。请先处理前单，本单随后按顺序重新检查。'
                 : `等待同一执行会话的前一轮结束，随后自动交办。 占用会话：/session/${t.sessionID}`;
         }
+        else if (t.reason === 'session_sleeping') recovery = '原会话已手动休眠，排队请求已保留，等待手动唤醒后继续执行。';
         else if (t.reason === 'session_archived' && t.state === 'failed' && !t.dispatched) recovery = '原会话已归档，本次未送达。';
         else if (t.reason === 'OPTION_DENIED' && t.state === 'failed' && !t.dispatched) recovery = '执行器或启动选项未通过当前允许范围校验（OPTION_DENIED），本次未送达。';
         else if (t.reason === 'SCOPE_DENIED' && t.state === 'failed' && !t.dispatched) recovery = '目标项目、机器或操作超出当前连接授权范围（SCOPE_DENIED），本次未送达。';

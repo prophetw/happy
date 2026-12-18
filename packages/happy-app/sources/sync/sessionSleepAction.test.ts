@@ -93,8 +93,8 @@ describe('unified session sleep classification & action state machine', () => {
         expect(isSessionDormant(archivedHoldingResource)).toBe(false);
     });
 
-    it('resolves idle, running-disabled, auto-sleep failure retry, manual failure retry, and dormant wake actions', () => {
-        // 1. Idle live session -> 手动休眠 (enabled)
+    it('keeps manual sleep clickable across idle, running, offline, and no-checkpoint states with accurate risk metadata', () => {
+        // 1. Idle live session with native checkpoint -> 1-click 手动休眠 (no client-known risk)
         const idleAction = resolveSessionSleepAction({
             session: makeSession(),
             machine: onlineMachine,
@@ -104,9 +104,9 @@ describe('unified session sleep classification & action state machine', () => {
             lastError: null,
             canWake: false,
         });
-        expect(idleAction).toMatchObject({ kind: 'sleep', label: '手动休眠', disabled: false, isRetry: false });
+        expect(idleAction).toMatchObject({ kind: 'sleep', label: '手动休眠', disabled: false, isRetry: false, risk: null });
 
-        // 2. Running session -> 手动休眠 (disabled with clear reason)
+        // 2. Running session -> 手动休眠 stays clickable with running risk for single confirmation
         const runningAction = resolveSessionSleepAction({
             session: makeSession({ thinking: true }),
             machine: onlineMachine,
@@ -116,8 +116,10 @@ describe('unified session sleep classification & action state machine', () => {
             lastError: null,
             canWake: false,
         });
-        expect(runningAction).toMatchObject({ kind: 'sleep', label: '手动休眠', disabled: true });
+        expect(runningAction).toMatchObject({ kind: 'sleep', label: '手动休眠', disabled: false });
         expect(runningAction.kind === 'sleep' && runningAction.reason).toContain('执行中');
+        expect(runningAction.kind === 'sleep' && runningAction.risk?.interrupted).toBe(true);
+        expect(runningAction.kind === 'sleep' && runningAction.risk?.confirmMessage).toContain('中断当前执行');
 
         // 3. Auto-sleep failure block -> 重新休眠 (enabled with reason)
         const autoFailedSession = makeSession({
@@ -143,7 +145,29 @@ describe('unified session sleep classification & action state machine', () => {
         expect(autoFailedAction).toMatchObject({ kind: 'sleep', label: '重新休眠', disabled: false, isRetry: true });
         expect(autoFailedAction.kind === 'sleep' && autoFailedAction.reason).toContain('后台进程');
 
-        // 4. Manual failure error -> 重新休眠 (enabled with error reason)
+        // 4. Missing native checkpoint -> clickable with no-checkpoint risk
+        const noCheckpointSession = makeSession({
+            metadata: {
+                ...makeSession().metadata!,
+                codexThreadId: undefined,
+                flavor: 'agy',
+                sleep: { applicable: true, reason: 'managed-task', block: 'native-session-unavailable' },
+            } as any,
+        });
+        const noCheckpointAction = resolveSessionSleepAction({
+            session: noCheckpointSession,
+            machine: onlineMachine,
+            sessionState: 'waiting',
+            isConnected: true,
+            inFlight: null,
+            lastError: null,
+            canWake: false,
+        });
+        expect(noCheckpointAction).toMatchObject({ kind: 'sleep', disabled: false });
+        expect(noCheckpointAction.kind === 'sleep' && noCheckpointAction.risk?.noNativeCheckpoint).toBe(true);
+        expect(noCheckpointAction.kind === 'sleep' && noCheckpointAction.risk?.confirmMessage).toContain('原生检查点');
+
+        // 5. Manual failure error -> 重新休眠 (enabled with error reason)
         const manualFailedAction = resolveSessionSleepAction({
             session: makeSession(),
             machine: onlineMachine,
@@ -156,7 +180,7 @@ describe('unified session sleep classification & action state machine', () => {
         expect(manualFailedAction).toMatchObject({ kind: 'sleep', label: '重新休眠', disabled: false, isRetry: true });
         expect(manualFailedAction.kind === 'sleep' && manualFailedAction.reason).toContain('拒绝交接');
 
-        // 5. Sleeping / legacy archived session -> 唤醒会话
+        // 6. Sleeping / legacy archived session -> 唤醒会话
         const sleeping = makeSession({
             active: false,
             metadata: { ...makeSession().metadata!, lifecycleState: 'sleeping' },
@@ -171,6 +195,32 @@ describe('unified session sleep classification & action state machine', () => {
             canWake: true,
         });
         expect(wakeAction).toMatchObject({ kind: 'wake', label: '唤醒会话', disabled: false, isLegacyArchived: false });
+
+        // 7. Sleeping session with offline pending release exposes retry flag
+        const offlineSleeping = makeSession({
+            active: false,
+            metadata: {
+                ...makeSession().metadata!,
+                lifecycleState: 'sleeping',
+                sleep: { applicable: false, reason: 'disabled', manual: true, sleepingAt: 1000, releaseState: 'pending-offline', nativeContinuity: 'fresh-context' },
+            } as any,
+        });
+        const offlineWakeAction = resolveSessionSleepAction({
+            session: offlineSleeping,
+            machine: onlineMachine,
+            sessionState: 'disconnected',
+            isConnected: false,
+            inFlight: null,
+            lastError: null,
+            canWake: true,
+            willStartFreshContext: true,
+        });
+        expect(offlineWakeAction).toMatchObject({
+            kind: 'wake',
+            disabled: false,
+            needsReleaseRetry: true,
+            willStartFreshContext: true,
+        });
 
         const legacyArchived = makeSession({
             active: false,

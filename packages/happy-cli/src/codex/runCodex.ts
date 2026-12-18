@@ -37,7 +37,15 @@ import { readAutomationCreateBinding } from '@/daemon/automationCreate';
 import { encodeBase64, decodeBase64 } from '@/api/encryption';
 import type { Metadata, Session as ApiSession, UserMessage } from '@/api/types';
 import { registerKillSessionHandler } from "@/claude/registerKillSessionHandler";
-import { registerSleepSessionHandler, sleepBlockMessage, sleepPolicyReasonMessage, type SleepSessionResponse } from '@/daemon/registerSleepSessionHandler';
+import {
+    applyManualSleepMetadata,
+    applyManualWakeMetadata,
+    FRESH_CONTEXT_WAKE_NOTICE,
+    registerSleepSessionHandler,
+    sleepBlockMessage,
+    sleepPolicyReasonMessage,
+    type SleepSessionResponse,
+} from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import type { PermissionMode } from '@/api/types';
@@ -250,6 +258,8 @@ export async function runCodex(opts: {
     delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
     const explicitWake = process.env.HAPPY_WAKE_EXPLICIT === '1';
     delete process.env.HAPPY_WAKE_EXPLICIT;
+    const freshContextWake = process.env.HAPPY_WAKE_FRESH_CONTEXT === '1';
+    delete process.env.HAPPY_WAKE_FRESH_CONTEXT;
     const wakeAfterSeq = rawWakeAfterSeq === undefined ? undefined : Number(rawWakeAfterSeq);
     const previousSleep = wakeAfterSeq === undefined ? undefined : previousSleepSummary();
     if (wakeAfterSeq !== undefined && ((!sleepSupported && !taskSleepSupported) || !reconnecting || !opts.resumeThreadId
@@ -319,7 +329,7 @@ export async function runCodex(opts: {
         const slashCommands = new Set(current.slashCommands ?? []);
         if (sleepSupported && isOrdinarySleepSession(current)) slashCommands.add(SLEEP_COMMAND_NAME);
         else slashCommands.delete(SLEEP_COMMAND_NAME);
-        return {
+        const woken = applyManualWakeMetadata({
             ...current,
             hostPid: metadata.hostPid,
             dotSteerVersion: 1,
@@ -327,7 +337,11 @@ export async function runCodex(opts: {
             lifecycleStateSince: Date.now(),
             archivedBy: undefined,
             ...(slashCommands.size || current.slashCommands ? { slashCommands: [...slashCommands] } : {}),
-        };
+        }, { freshContext: freshContextWake });
+        if (freshContextWake) {
+            delete woken.codexThreadId;
+        }
+        return woken;
     };
 
     if (reconnecting) {
@@ -336,6 +350,9 @@ export async function runCodex(opts: {
             // Manual reconnect retains its existing behavior of skipping old rows.
             session.skipExistingMessages();
             session.updateMetadata(runningMetadata);
+            if (freshContextWake) {
+                session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
+            }
         }
     }
 
@@ -703,16 +720,23 @@ export async function runCodex(opts: {
         try {
             // Update lifecycle state to archived before closing
             if (session) {
-                session.updateMetadata((currentMetadata) => ({
-                    ...currentMetadata,
-                    lifecycleState: 'archived',
-                    lifecycleStateSince: Date.now(),
-                    archivedBy: 'cli',
-                    archiveReason: 'User terminated'
-                }));
-                
+                const sleepingExit = session.getMetadata()?.lifecycleState === 'sleeping';
+                if (!sleepingExit) {
+                    session.updateMetadata((currentMetadata) => (
+                        currentMetadata.lifecycleState === 'sleeping'
+                            ? currentMetadata
+                            : {
+                                ...currentMetadata,
+                                lifecycleState: 'archived',
+                                lifecycleStateSince: Date.now(),
+                                archivedBy: 'cli',
+                                archiveReason: 'User terminated'
+                            }
+                    ));
+                }
+
                 // Send session death message
-                session.sendSessionDeath();
+                session.sendSessionDeath(sleepingExit);
                 await session.flush();
                 await session.close();
             }
@@ -1452,7 +1476,41 @@ export async function runCodex(opts: {
         };
     };
 
-    registerSleepSessionHandler(session.rpcHandlerManager, async (): Promise<SleepSessionResponse> => {
+    registerSleepSessionHandler(session.rpcHandlerManager, async (params): Promise<SleepSessionResponse> => {
+        if (params?.force) {
+            const wasActive = Boolean(
+                thinking || client.turnId || happyServer?.busy?.() || abortInProgress
+                || pendingGoalActions > 0 || codexActiveSubagents.size > 0
+                || permissionHandler.hasPendingRequests() || communicationHandler?.hasPendingQuestions(),
+            );
+            const interrupted = wasActive || params.interrupted === true;
+            cancelIdleSleep();
+            sleepHandoff = true;
+            shouldExit = true;
+            session.pauseMessageReception();
+            if (wasActive) {
+                await handleAbort();
+            }
+            const hasNativeId = Boolean(client.threadId || session.getMetadata()?.codexThreadId);
+            try {
+                await session.updateMetadata(current => applyManualSleepMetadata(current, {
+                    policy: sleepPolicy,
+                    interrupted,
+                    nativeContinuity: current.sleep?.nativeContinuity ?? (hasNativeId ? 'native' : 'fresh-context'),
+                }), true);
+            } catch (error) {
+                logger.debug('[Codex] Failed to stamp forced manual sleep metadata:', error);
+            }
+            setImmediate(() => manualSleepExitController.abort());
+            return {
+                success: true,
+                status: 'sleeping',
+                pid: process.pid,
+                forced: true,
+                interrupted,
+                message: 'Session is entering manual sleep.',
+            };
+        }
         if (sleepHandoff) {
             return {
                 success: true,

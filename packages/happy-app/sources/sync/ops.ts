@@ -1364,6 +1364,8 @@ export interface SessionSleepResponse {
     status?: 'sleeping' | 'already-sleeping';
     afterSeq?: number;
     pid?: number;
+    forced?: boolean;
+    interrupted?: boolean;
     block?: string;
     reason?: string;
     processBlock?: {
@@ -1373,16 +1375,59 @@ export interface SessionSleepResponse {
     message?: string;
 }
 
+export interface SessionSleepOptions {
+    force?: boolean;
+    interrupted?: boolean;
+    timeoutMs?: number;
+}
+
+export interface MachineManualSleepResult {
+    success: boolean;
+    releaseState: 'released' | 'releasing' | 'failed';
+    alreadyExited?: boolean;
+    pid?: number;
+    errorCode?: string;
+    message?: string;
+}
+
+function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number | undefined, timeoutValue: T): Promise<T> {
+    if (!timeoutMs || timeoutMs <= 0) return promise;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+        promise.finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+        }),
+        new Promise<T>((resolve) => {
+            timer = setTimeout(() => resolve(timeoutValue), timeoutMs);
+        }),
+    ]);
+}
+
 /**
- * Safely hibernate an idle session through its runner's real sleep handoff.
- * Never force-kills or optimistically hides on failure.
+ * Safely hibernate an idle session through its runner's real sleep handoff,
+ * or cooperatively request confirmed manual sleep when `options.force` is true.
  */
-export async function sessionSleep(sessionId: string): Promise<SessionSleepResponse> {
+export async function sessionSleep(
+    sessionId: string,
+    options?: SessionSleepOptions,
+): Promise<SessionSleepResponse> {
     try {
-        const response = await apiSocket.sessionRPC<SessionSleepResponse, {}>(
+        const payload: { force?: boolean; interrupted?: boolean } = options?.force
+            ? { force: true, ...(options.interrupted ? { interrupted: true } : {}) }
+            : {};
+        const rpc = apiSocket.sessionRPC<SessionSleepResponse, { force?: boolean; interrupted?: boolean }>(
             sessionId,
             'sleepSession',
-            {},
+            payload,
+        );
+        const response = await withRpcTimeout<SessionSleepResponse | null>(
+            rpc,
+            options?.timeoutMs,
+            {
+                success: false,
+                reason: 'unknown',
+                message: '等待会话响应超时。',
+            },
         );
         if (!response || typeof response.success !== 'boolean') {
             return {
@@ -1402,6 +1447,144 @@ export async function sessionSleep(sessionId: string): Promise<SessionSleepRespo
                 ? '当前会话运行的 CLI 版本尚不支持手动休眠，请升级或重启会话后再试。'
                 : raw,
         };
+    }
+}
+
+/**
+ * Ask the host daemon to boundedly stop and verify exit of a verified session
+ * process for confirmed manual sleep. Falls back to `stop-session` on older
+ * daemons that do not expose `manual-sleep-session`.
+ */
+export async function machineManualSleepSession(
+    machineId: string,
+    sessionId: string,
+    timeoutMs: number = 10_000,
+): Promise<MachineManualSleepResult> {
+    try {
+        const rpc = apiSocket.machineRPC<MachineManualSleepResult, { sessionId: string }>(
+            machineId,
+            'manual-sleep-session',
+            { sessionId },
+        );
+        const response = await withRpcTimeout<MachineManualSleepResult>(
+            rpc,
+            timeoutMs,
+            {
+                success: true,
+                releaseState: 'releasing',
+                errorCode: 'timeout',
+                message: '等待宿主机确认进程退出超时，可稍后重试释放。',
+            },
+        );
+        if (!response || typeof response.releaseState !== 'string') {
+            return {
+                success: false,
+                releaseState: 'failed',
+                errorCode: 'invalid-response',
+                message: '宿主机未返回有效的释放回执。',
+            };
+        }
+        return response;
+    } catch (error) {
+        const raw = error instanceof Error ? error.message : 'Unknown error';
+        if (/method not found|not registered|unsupported|no handler/i.test(raw)) {
+            const stopped = await machineStopSession(machineId, sessionId);
+            if (stopped.success) {
+                return {
+                    success: true,
+                    releaseState: 'released',
+                    message: stopped.message || 'Session stopped.',
+                };
+            }
+            if (/not found/i.test(stopped.message ?? '')) {
+                return {
+                    success: true,
+                    releaseState: 'released',
+                    alreadyExited: true,
+                    message: 'Session process is not running.',
+                };
+            }
+            return {
+                success: false,
+                releaseState: 'failed',
+                errorCode: 'stop-failed',
+                message: stopped.message || '未能停止目标会话进程。',
+            };
+        }
+        return {
+            success: false,
+            releaseState: 'failed',
+            errorCode: 'rpc-error',
+            message: raw,
+        };
+    }
+}
+
+/**
+ * Persist manual sleep intent and release progress in encrypted Relay session
+ * metadata before or after bounded host resource release.
+ */
+export async function sessionUpdateManualSleepMetadata(
+    sessionId: string,
+    patch: {
+        sleepingAt?: number;
+        releaseState: 'released' | 'releasing' | 'pending-offline' | 'failed';
+        nativeContinuity?: 'native' | 'fresh-context';
+        interrupted?: boolean;
+        releaseError?: string;
+    },
+): Promise<void> {
+    const now = patch.sleepingAt ?? Date.now();
+    await sessionUpdateMetadata(sessionId, current => {
+        const existingSleep = (current.sleep && typeof current.sleep === 'object' && !Array.isArray(current.sleep))
+            ? current.sleep as Record<string, unknown>
+            : { applicable: false, reason: 'disabled' };
+        const sanitizedError = typeof patch.releaseError === 'string'
+            ? patch.releaseError.replace(/[\r\n]+/g, ' ').trim().slice(0, 180) || undefined
+            : undefined;
+        return {
+            ...current,
+            lifecycleState: 'sleeping',
+            lifecycleStateSince: current.lifecycleState === 'sleeping' && typeof current.lifecycleStateSince === 'number'
+                ? current.lifecycleStateSince
+                : now,
+            sleep: {
+                ...existingSleep,
+                manual: true,
+                sleepingAt: typeof existingSleep.sleepingAt === 'number' ? existingSleep.sleepingAt : now,
+                releaseState: patch.releaseState,
+                nativeContinuity: patch.nativeContinuity ?? existingSleep.nativeContinuity,
+                interrupted: patch.interrupted !== undefined ? (patch.interrupted || undefined) : existingSleep.interrupted,
+                releaseError: sanitizedError,
+                block: undefined,
+                blockedSince: undefined,
+                processBlock: undefined,
+                retryAt: undefined,
+                idleSince: undefined,
+                dueAt: undefined,
+            },
+        };
+    });
+}
+
+/**
+ * Mark a session inactive (`active: false`) on Relay without incrementing
+ * `archiveVersion` or mutating its `sleeping` lifecycle metadata.
+ */
+export async function sessionDeactivateOnly(
+    sessionId: string,
+): Promise<{ success: boolean; message?: string }> {
+    try {
+        const response = await apiSocket.request(`/v1/sessions/${sessionId}/archive`, {
+            method: 'POST',
+            headers: { 'x-happy-deactivate-only': '1' },
+        });
+        if (!response.ok) {
+            return { success: false, message: `Server error: ${response.status}` };
+        }
+        return { success: true };
+    } catch (error) {
+        return { success: false, message: error instanceof Error ? error.message : 'Unknown error' };
     }
 }
 

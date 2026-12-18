@@ -3,9 +3,12 @@ import { useHappyAction } from '@/hooks/useHappyAction';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
 import { Modal } from '@/modal';
 import {
+    machineManualSleepSession,
     machineResumeSession,
+    sessionDeactivateOnly,
     sessionSetAgentModes,
     sessionSleep,
+    sessionUpdateManualSleepMetadata,
     forkAndSpawn,
     type ForkSource,
 } from '@/sync/ops';
@@ -13,7 +16,7 @@ import { storage, useLocalSetting, useMachine, useSetting, useSession } from '@/
 import { Machine, Session } from '@/sync/storageTypes';
 import { sync } from '@/sync/sync';
 import { resolveMessageModeMeta, UnsupportedPermissionModeError } from '@/sync/messageMeta';
-import { t } from '@/text';
+import { getCurrentLanguage, t } from '@/text';
 import { HappyError } from '@/utils/errors';
 import { copySessionMetadataToClipboard, copySessionMetadataAndLogsToClipboard } from '@/utils/copySessionMetadataToClipboard';
 import { useSessionStatus } from '@/utils/sessionUtils';
@@ -24,13 +27,15 @@ import { DuplicateSheet } from '@/components/DuplicateSheet';
 import type { SessionActionShortcutId } from '@/keyboard/shortcuts';
 import { isRigMetadata } from '@/sync/rig';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
-import { isSessionDormant } from '@/sync/sessionArchive';
+import { isSessionDormant, isSleepingSession } from '@/sync/sessionArchive';
 import {
-    formatSleepBlockReason,
-    formatSleepPolicyReason,
+    assessClientManualSleepRisk,
+    assessRuntimeManualSleepRisk,
+    hasNativeResumeCheckpoint,
     resolveSessionSleepAction,
     sessionSleepOperationStore,
     useSessionSleepOperation,
+    type ManualSleepRisk,
     type ResolvedSessionSleepAction,
 } from '@/sync/sessionSleepAction';
 
@@ -60,9 +65,12 @@ interface UseSessionQuickActionsOptions {
 export type ResumeAvailability = {
     canResume: boolean;
     canShowResume: boolean;
+    willStartFreshContext: boolean;
     subtitle: string;
     message: string;
 };
+
+const WAKEABLE_FLAVORS = new Set(['claude', 'codex', 'agy', 'codebuddy', 'gemini', 'openclaw']);
 
 export function getResumeAvailability(
     session: Session,
@@ -73,6 +81,7 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: false,
+            willStartFreshContext: false,
             subtitle: '',
             message: '',
         };
@@ -81,6 +90,7 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: false,
+            willStartFreshContext: false,
             subtitle: '',
             message: '',
         };
@@ -92,25 +102,27 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: true,
+            willStartFreshContext: false,
             subtitle: message,
             message,
         };
     }
 
-    const hasBackendResumeId = Boolean(
-        session.metadata?.claudeSessionId ||
-        session.metadata?.codexThreadId ||
-        session.metadata?.agyConversationId ||
-        session.metadata?.agyAcpSessionId ||
-        session.metadata?.codebuddySessionId
+    const hasBackendResumeId = hasNativeResumeCheckpoint(session.metadata);
+    const flavor = session.metadata?.flavor ?? 'claude';
+    const supportsFreshContextWake = Boolean(
+        session.metadata?.path
+        && session.metadata?.sleep?.manual === true
+        && (WAKEABLE_FLAVORS.has(flavor) || Boolean(session.metadata?.flavor)),
     );
-    if (!hasBackendResumeId) {
+    if (!hasBackendResumeId && !supportsFreshContextWake) {
         const message = session.metadata?.flavor === 'codebuddy'
             ? 'CodeBuddy CLI did not supply a loadable session ID.'
             : t('sessionInfo.resumeSessionMissingBackendId');
         return {
             canResume: false,
             canShowResume: true,
+            willStartFreshContext: false,
             subtitle: message,
             message,
         };
@@ -121,6 +133,7 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: true,
+            willStartFreshContext: false,
             subtitle: message,
             message,
         };
@@ -130,6 +143,7 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: true,
+            willStartFreshContext: false,
             subtitle: t('sessionInfo.resumeSessionMachineOffline'),
             message: t('sessionInfo.resumeSessionMachineOffline'),
         };
@@ -139,16 +153,25 @@ export function getResumeAvailability(
         return {
             canResume: false,
             canShowResume: false,
+            willStartFreshContext: false,
             subtitle: '',
             message: '',
         };
     }
 
+    const willStartFreshContext = !hasBackendResumeId || session.metadata?.sleep?.nativeContinuity === 'fresh-context';
+    const language = getCurrentLanguage();
+    const zh = language === 'zh-Hans' || language === 'zh-Hant';
+    const subtitle = willStartFreshContext
+        ? (zh ? '在原会话与原目录开启新原生上下文继续对话' : 'Wake in original directory with a fresh native context')
+        : t('session.wakeSubtitle');
+
     return {
         canResume: true,
         canShowResume: true,
-        subtitle: t('session.wakeSubtitle'),
-        message: t('session.wakeSubtitle'),
+        willStartFreshContext,
+        subtitle,
+        message: subtitle,
     };
 }
 
@@ -186,6 +209,7 @@ export function useSessionQuickActions(
             lastError,
             canWake: resumeAvailability.canResume,
             wakeUnavailableReason: resumeAvailability.message || undefined,
+            willStartFreshContext: resumeAvailability.willStartFreshContext,
         }),
         [
             inFlight,
@@ -193,6 +217,7 @@ export function useSessionQuickActions(
             machine,
             resumeAvailability.canResume,
             resumeAvailability.message,
+            resumeAvailability.willStartFreshContext,
             session,
             sessionStatus.isConnected,
             sessionStatus.state,
@@ -297,6 +322,114 @@ export function useSessionQuickActions(
         }
     });
 
+    const executeConfirmedManualSleep = React.useCallback(async (
+        liveSession: Session,
+        risk: ManualSleepRisk,
+    ) => {
+        const opStore = sessionSleepOperationStore.getState();
+        if (opStore.inFlight[liveSession.id]) {
+            return;
+        }
+        opStore.setInFlight(liveSession.id, 'sleeping');
+        try {
+            const liveMachineId = liveSession.metadata?.machineId ?? machineId;
+            const liveMachine = liveMachineId ? storage.getState().machines[liveMachineId] ?? machine : machine;
+            const machineOnline = Boolean(liveMachineId && liveMachine && isMachineOnline(liveMachine));
+            const sleepingAt = Date.now();
+            const nativeContinuity = risk.noNativeCheckpoint ? 'fresh-context' as const : 'native' as const;
+
+            // 1. Persist manual sleep intent on Relay first so reloads and
+            //    workers immediately honor the user's decision.
+            await sessionUpdateManualSleepMetadata(liveSession.id, {
+                sleepingAt,
+                releaseState: machineOnline ? 'releasing' : 'pending-offline',
+                nativeContinuity,
+                interrupted: risk.interrupted,
+            });
+
+            // 2. Bounded host resource release.
+            let finalReleaseState: 'released' | 'releasing' | 'pending-offline' | 'failed' = machineOnline ? 'releasing' : 'pending-offline';
+            let releaseError: string | undefined;
+
+            if (!machineOnline) {
+                await sessionDeactivateOnly(liveSession.id).catch(() => {});
+            } else {
+                // Cooperative forced manual sleep first if the runner is online:
+                // cleanly interrupts active turns and flushes state before exit.
+                if (liveSession.active) {
+                    await sessionSleep(liveSession.id, {
+                        force: true,
+                        interrupted: risk.interrupted,
+                        timeoutMs: 4_000,
+                    }).catch(() => undefined);
+                }
+
+                // Verify or enforce bounded process exit through the host daemon.
+                const daemonResult = await machineManualSleepSession(liveMachineId, liveSession.id);
+                finalReleaseState = daemonResult.releaseState;
+                if (finalReleaseState !== 'released' && daemonResult.message) {
+                    releaseError = daemonResult.message;
+                }
+
+                await sessionUpdateManualSleepMetadata(liveSession.id, {
+                    sleepingAt,
+                    releaseState: finalReleaseState,
+                    nativeContinuity,
+                    interrupted: risk.interrupted,
+                    releaseError,
+                }).catch(() => {});
+
+                if (finalReleaseState === 'released') {
+                    await sessionDeactivateOnly(liveSession.id).catch(() => {});
+                }
+            }
+
+            sessionSleepOperationStore.getState().setError(liveSession.id, null);
+            await sync.refreshSessions();
+            onAfterSleep?.();
+            onAfterArchive?.();
+        } finally {
+            sessionSleepOperationStore.getState().setInFlight(liveSession.id, null);
+        }
+    }, [machine, machineId, onAfterArchive, onAfterSleep]);
+
+    const [retryingRelease, performRetrySleepRelease] = useHappyAction(async () => {
+        const liveSession = storage.getState().sessions[session.id] ?? session;
+        if (!isSleepingSession(liveSession.metadata)) return;
+        const liveMachineId = liveSession.metadata?.machineId ?? machineId;
+        const liveMachine = liveMachineId ? storage.getState().machines[liveMachineId] ?? machine : machine;
+        const language = getCurrentLanguage();
+        const zh = language === 'zh-Hans' || language === 'zh-Hant';
+        if (!liveMachineId || !liveMachine || !isMachineOnline(liveMachine)) {
+            throw new HappyError(
+                zh ? '宿主机仍离线，请待宿主机恢复在线后再重试释放进程。' : 'Host machine is still offline; retry once it reconnects.',
+                false,
+            );
+        }
+        const opStore = sessionSleepOperationStore.getState();
+        if (opStore.inFlight[liveSession.id]) return;
+        opStore.setInFlight(liveSession.id, 'sleeping');
+        try {
+            const result = await machineManualSleepSession(liveMachineId, liveSession.id);
+            await sessionUpdateManualSleepMetadata(liveSession.id, {
+                sleepingAt: liveSession.metadata?.sleep?.sleepingAt,
+                releaseState: result.releaseState,
+                nativeContinuity: liveSession.metadata?.sleep?.nativeContinuity,
+                interrupted: liveSession.metadata?.sleep?.interrupted,
+                releaseError: result.releaseState === 'released' ? undefined : result.message,
+            });
+            if (result.releaseState === 'released') {
+                await sessionDeactivateOnly(liveSession.id).catch(() => {});
+            }
+            await sync.refreshSessions();
+            if (result.releaseState !== 'released') {
+                throw new HappyError(result.message || (zh ? '进程尚未完全退出，请稍后再试。' : 'Process has not exited yet; try again shortly.'), false);
+            }
+        } finally {
+            sessionSleepOperationStore.getState().setInFlight(liveSession.id, null);
+        }
+    });
+
     const [sleepingSession, performSleep] = useHappyAction(async () => {
         const liveSession = storage.getState().sessions[session.id] ?? session;
         if (readTestloopDotsMetadata(liveSession.metadata)) {
@@ -313,29 +446,65 @@ export function useSessionQuickActions(
             throw new HappyError(sleepAction.reason || t('session.failedToSleepSession'), false);
         }
 
-        opStore.setInFlight(session.id, 'sleeping');
-        try {
-            const receipt = await sessionSleep(session.id);
-            if (!receipt.success) {
-                const reasonText = receipt.block
-                    ? formatSleepBlockReason(receipt.block, receipt.processBlock as any)
-                    : receipt.reason && receipt.reason !== 'unknown' && receipt.reason !== 'unsupported'
-                        ? formatSleepPolicyReason(receipt.reason)
-                        : (receipt.message || t('session.failedToSleepSession'));
-                sessionSleepOperationStore.getState().setError(session.id, {
-                    message: reasonText,
-                    block: receipt.block,
-                    at: Date.now(),
-                });
-                throw new HappyError(reasonText, false);
+        const language = getCurrentLanguage();
+        const zh = language === 'zh-Hans' || language === 'zh-Hant';
+        const confirmTitle = zh ? '确认手动休眠' : 'Confirm sleep';
+        const confirmText = zh ? '确认休眠' : 'Sleep now';
+
+        const liveMachineId = liveSession.metadata?.machineId ?? machineId;
+        const liveMachine = liveMachineId ? storage.getState().machines[liveMachineId] ?? machine : machine;
+        const clientRisk = assessClientManualSleepRisk({
+            session: liveSession,
+            machine: liveMachine,
+            sessionState: sessionStatus.state,
+        });
+
+        if (clientRisk) {
+            const confirmed = await Modal.confirm(confirmTitle, clientRisk.confirmMessage, {
+                cancelText: t('common.cancel'),
+                confirmText,
+                destructive: clientRisk.destructive,
+            });
+            if (!confirmed) {
+                return;
             }
-            sessionSleepOperationStore.getState().setError(session.id, null);
-            await sync.refreshSessions();
-            onAfterSleep?.();
-            onAfterArchive?.();
-        } finally {
-            sessionSleepOperationStore.getState().setInFlight(session.id, null);
+            await executeConfirmedManualSleep(liveSession, clientRisk);
+            return;
         }
+
+        // Fast 1-click safe sleep when no client-known risks exist.
+        opStore.setInFlight(liveSession.id, 'sleeping');
+        let receipt;
+        try {
+            receipt = await sessionSleep(liveSession.id, { timeoutMs: 6_000 });
+            if (receipt.success) {
+                sessionSleepOperationStore.getState().setError(liveSession.id, null);
+                await sync.refreshSessions();
+                onAfterSleep?.();
+                onAfterArchive?.();
+                return;
+            }
+        } finally {
+            sessionSleepOperationStore.getState().setInFlight(liveSession.id, null);
+        }
+
+        // Safe sleep returned a runtime blocker: ask ONCE with actual consequences,
+        // never show a dead-end error modal with only OK.
+        const latestSession = storage.getState().sessions[liveSession.id] ?? liveSession;
+        if (isSessionDormant(latestSession)) {
+            return;
+        }
+        const machineOffline = Boolean(liveMachine && !isMachineOnline(liveMachine));
+        const runtimeRisk = assessRuntimeManualSleepRisk(latestSession, receipt, machineOffline);
+        const confirmed = await Modal.confirm(confirmTitle, runtimeRisk.confirmMessage, {
+            cancelText: t('common.cancel'),
+            confirmText,
+            destructive: runtimeRisk.destructive,
+        });
+        if (!confirmed) {
+            return;
+        }
+        await executeConfirmedManualSleep(latestSession, runtimeRisk);
     });
 
     const sleepSessionAction = React.useCallback(() => {
@@ -435,12 +604,18 @@ export function useSessionQuickActions(
         Modal.alert(t('session.actionsTitle'), hint, buttons);
     }, [actionItems, sleepAction]);
 
+    const retrySleepRelease = React.useCallback(() => {
+        performRetrySleepRelease();
+    }, [performRetrySleepRelease]);
+
     return {
         actionItems,
         showActionAlert,
         sleepAction,
         sleepSession: sleepSessionAction,
         sleepingSession: sleepingSession || inFlight === 'sleeping',
+        retrySleepRelease,
+        retryingRelease,
         // Legacy aliases kept for internal callers
         archiveSession: sleepSessionAction,
         archivingSession: sleepingSession || inFlight === 'sleeping',
@@ -448,6 +623,7 @@ export function useSessionQuickActions(
         canCopySessionMetadata,
         canResume: resumeAvailability.canResume,
         canShowResume: resumeAvailability.canShowResume,
+        willStartFreshContext: resumeAvailability.willStartFreshContext,
         canFork,
         copySessionMetadata,
         copySessionMetadataAndLogs,

@@ -39,7 +39,7 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
   if (isFresh && !configuredEngine && !opts.forceEngine
       && await defaultAgyLaunchEngine(cwd, configuredEngine, permissionMode) === 'acp') engine = 'acp';
   if (engine === 'acp') {
-    if (process.env.HAPPY_RECONNECT_SESSION_ID && !opts.resumeConversationId) {
+    if (process.env.HAPPY_RECONNECT_SESSION_ID && !opts.resumeConversationId && process.env.HAPPY_WAKE_FRESH_CONTEXT !== '1') {
       throw new Error('The saved AGY ACP session has no native session ID.');
     }
     if (opts.resumeConversationId && !opts.permissionMode) {

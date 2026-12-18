@@ -4,7 +4,7 @@ import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
-    archived?: boolean; archiveConfirmed?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
+    archived?: boolean; archiveConfirmed?: boolean; manualSleeping?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
     quotaLimitExceeded?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
@@ -225,6 +225,15 @@ export class TaskScheduler {
                 return true;
             };
             if (holdForReview()) return;
+            if (before.manualSleeping) {
+                this.queue.update(task.id, t => {
+                    if (t.state !== 'preparing' || t.dispatched) return;
+                    t.state = 'waiting-resource';
+                    t.reason = 'session_sleeping';
+                    t.notBefore = Date.now() + 2000;
+                });
+                return;
+            }
             if (before.process === 'stopped') {
                 if (!this.executor.resume) return this.failBeforeDispatch(task, 'session_resume_unavailable');
                 // The exited process owns all turns through this cursor. Keep that

@@ -7,7 +7,7 @@ import type { AgentMessage } from '@/agent/core';
 import { AcpBackend, USER_CANCELLED_DETAIL, type AcpPermissionHandler } from './AcpBackend';
 import { DefaultTransport, type TransportHandler } from '@/agent/transport';
 import { AcpSessionManager } from './AcpSessionManager';
-import { defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
+import { createEnvelope, defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -23,7 +23,13 @@ import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
-import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
+import {
+  applyManualSleepMetadata,
+  applyManualWakeMetadata,
+  FRESH_CONTEXT_WAKE_NOTICE,
+  registerSleepSessionHandler,
+  sleepPolicyReasonMessage,
+} from '@/daemon/registerSleepSessionHandler';
 import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { projectPath } from '@/projectPath';
 import { BasePermissionHandler, type PermissionResult } from '@/utils/BasePermissionHandler';
@@ -562,6 +568,8 @@ export async function runAcp(opts: {
     sandbox: settings.sandboxConfig,
   });
   const reconnectId = isCodeBuddy ? process.env.HAPPY_RECONNECT_SESSION_ID : undefined;
+  const freshContextWake = process.env.HAPPY_WAKE_FRESH_CONTEXT === '1';
+  delete process.env.HAPPY_WAKE_FRESH_CONTEXT;
   const { policy: sleepPolicy, scope: sleepWorkspace } = backendIdleSleep(metadata, isCodeBuddy, isCodeBuddy);
   metadata.sleep = sleepPolicy;
   const wakeAfterSeq = isCodeBuddy ? taskWakeAfterSeq(sleepWorkspace, reconnectId, opts.resumeSessionId) : undefined;
@@ -570,7 +578,7 @@ export async function runAcp(opts: {
   if (reconnectId) {
     const key = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
     const variant = process.env.HAPPY_RECONNECT_ENCRYPTION_VARIANT;
-    if (!key || (variant !== 'legacy' && variant !== 'dataKey') || !opts.resumeSessionId) {
+    if (!key || (variant !== 'legacy' && variant !== 'dataKey') || (!opts.resumeSessionId && !freshContextWake)) {
       throw new Error('CodeBuddy resume is missing the saved session information.');
     }
     response = {
@@ -1157,7 +1165,42 @@ export async function runAcp(opts: {
     clearPendingTurn(new Error('Session terminated'));
     await handleAbort();
   });
-  registerSleepSessionHandler(session.rpcHandlerManager, async () => {
+  let manualForceSleep = false;
+  registerSleepSessionHandler(session.rpcHandlerManager, async (params) => {
+    if (params?.force) {
+      const wasActive = Boolean(
+        thinking || pendingTurn || happyServer.busy?.()
+        || Object.keys(session.getAgentState()?.requests ?? {}).length > 0,
+      );
+      const interrupted = wasActive || params.interrupted === true;
+      manualForceSleep = true;
+      shouldExit = true;
+      session.pauseMessageReception();
+      messageQueue.close();
+      clearPendingTurn(new Error('Session entering manual sleep'));
+      if (wasActive) {
+        await handleAbort();
+      }
+      const hasNativeId = Boolean(session.getMetadata()?.codebuddySessionId || opts.resumeSessionId);
+      try {
+        await session.updateMetadata(current => applyManualSleepMetadata(current, {
+          policy: sleepPolicy,
+          interrupted,
+          nativeContinuity: current.sleep?.nativeContinuity ?? (hasNativeId ? 'native' : 'fresh-context'),
+        }), true);
+      } catch (error) {
+        logger.debug(`[${opts.agentName}] Failed to stamp forced manual sleep metadata:`, error);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return {
+        success: true,
+        status: 'sleeping',
+        pid: process.pid,
+        forced: true,
+        interrupted,
+        message: 'Session is entering manual sleep.',
+      };
+    }
     if (!taskSleep || !sleepWorkspace) {
       return {
         success: false,
@@ -1192,17 +1235,23 @@ export async function runAcp(opts: {
         if (started.providerSessionId !== opts.resumeSessionId) throw new Error('CodeBuddy loaded a different native session.');
         await taskSleep.wake(started.providerSessionId!);
       } else {
-        await session.updateMetadata(current => ({
-          ...current,
-          hostPid: metadata.hostPid,
-          version: metadata.version,
-          lifecycleState: 'running',
-          lifecycleStateSince: Date.now(),
-          codebuddySessionId: started.supportsResume ? started.providerSessionId : undefined,
-          archivedBy: undefined,
-          archiveReason: undefined,
-        }));
+        await session.updateMetadata(current => {
+          const woken = applyManualWakeMetadata({
+            ...current,
+            hostPid: metadata.hostPid,
+            version: metadata.version,
+            lifecycleState: 'running',
+            lifecycleStateSince: Date.now(),
+            codebuddySessionId: started.supportsResume ? started.providerSessionId : undefined,
+            archivedBy: undefined,
+            archiveReason: undefined,
+          }, { freshContext: freshContextWake });
+          return woken;
+        });
         await reportSessionStarted(response, session.getMetadata() ?? metadata);
+        if (reconnectId && freshContextWake) {
+          sendEnvelopes([createEnvelope('agent', { t: 'service', text: FRESH_CONTEXT_WAKE_NOTICE })]);
+        }
       }
     }
     if (verbose) {
@@ -1364,14 +1413,19 @@ export async function runAcp(opts: {
     }
 
     try {
-      if (!taskSleep?.closing && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => ({
-        ...currentMetadata,
-        lifecycleState: 'archived',
-        lifecycleStateSince: Date.now(),
-        archivedBy: 'cli',
-        archiveReason: 'Session ended',
-      }));
-      session.sendSessionDeath(taskSleep?.closing);
+      const sleepingExit = Boolean(taskSleep?.closing || manualForceSleep || session.getMetadata()?.lifecycleState === 'sleeping');
+      if (!sleepingExit && taskSleep?.wakeConfirmed !== false) session.updateMetadata((currentMetadata) => (
+        currentMetadata.lifecycleState === 'sleeping'
+          ? currentMetadata
+          : {
+            ...currentMetadata,
+            lifecycleState: 'archived',
+            lifecycleStateSince: Date.now(),
+            archivedBy: 'cli',
+            archiveReason: 'Session ended',
+          }
+      ));
+      session.sendSessionDeath(sleepingExit);
       await session.flush();
       await session.close();
     } catch (error) {

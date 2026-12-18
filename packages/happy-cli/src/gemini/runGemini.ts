@@ -28,7 +28,7 @@ import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
-import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
+import { applyManualSleepMetadata, registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import type { ApiSessionClient } from '@/api/apiSession';
@@ -386,15 +386,22 @@ export async function runGemini(opts: {
 
     try {
       if (session) {
-        session.updateMetadata((currentMetadata) => ({
-          ...currentMetadata,
-          lifecycleState: 'archived',
-          lifecycleStateSince: Date.now(),
-          archivedBy: 'cli',
-          archiveReason: 'User terminated'
-        }));
+        const sleepingExit = session.getMetadata()?.lifecycleState === 'sleeping';
+        if (!sleepingExit) {
+          session.updateMetadata((currentMetadata) => (
+            currentMetadata.lifecycleState === 'sleeping'
+              ? currentMetadata
+              : {
+                ...currentMetadata,
+                lifecycleState: 'archived',
+                lifecycleStateSince: Date.now(),
+                archivedBy: 'cli',
+                archiveReason: 'User terminated'
+              }
+          ));
+        }
 
-        session.sendSessionDeath();
+        session.sendSessionDeath(sleepingExit);
         await session.flush();
         await session.close();
       }
@@ -415,11 +422,35 @@ export async function runGemini(opts: {
 
   session.rpcHandlerManager.registerHandler('abort', handleAbort);
   registerKillSessionHandler(session.rpcHandlerManager, handleKillSession);
-  registerSleepSessionHandler(session.rpcHandlerManager, async () => ({
-    success: false,
-    reason: metadata.sleep?.reason ?? 'unsupported-executor',
-    message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
-  }));
+  registerSleepSessionHandler(session.rpcHandlerManager, async (params) => {
+    if (params?.force) {
+      const interrupted = Boolean(thinking || params.interrupted === true);
+      session.pauseMessageReception();
+      try {
+        await session.updateMetadata(current => applyManualSleepMetadata(current, {
+          policy: metadata.sleep,
+          interrupted,
+          nativeContinuity: 'fresh-context',
+        }), true);
+      } catch (error) {
+        logger.debug('[Gemini] Failed to stamp forced manual sleep metadata:', error);
+      }
+      setImmediate(() => { void handleKillSession(); });
+      return {
+        success: true,
+        status: 'sleeping',
+        pid: process.pid,
+        forced: true,
+        interrupted,
+        message: 'Session is entering manual sleep.',
+      };
+    }
+    return {
+      success: false,
+      reason: metadata.sleep?.reason ?? 'unsupported-executor',
+      message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
+    };
+  });
 
   //
   // Initialize Ink UI

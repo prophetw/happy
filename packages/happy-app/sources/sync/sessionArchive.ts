@@ -20,7 +20,7 @@ export const SLEEP_BUSY_BLOCKS = new Set([
 
 export function isSleepingSession(metadata: Session['metadata'] | undefined): boolean {
     return metadata?.lifecycleState === 'sleeping'
-        && SLEEP_FLAVORS.has(metadata.flavor ?? '');
+        && (SLEEP_FLAVORS.has(metadata.flavor ?? '') || metadata.sleep?.manual === true);
 }
 
 /**

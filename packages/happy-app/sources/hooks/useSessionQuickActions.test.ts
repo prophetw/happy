@@ -7,8 +7,14 @@ vi.hoisted(() => {
 const actionMocks = vi.hoisted(() => ({
     handlers: [] as Array<() => Promise<void>>,
     sessions: {} as Record<string, Session>,
+    machines: {} as Record<string, Machine>,
     machineBash: vi.fn(),
     markArchiving: vi.fn(), unmarkArchiving: vi.fn(), sessionArchive: vi.fn(), sessionKill: vi.fn(), sessionSleep: vi.fn(),
+    machineManualSleepSession: vi.fn(),
+    sessionUpdateManualSleepMetadata: vi.fn(),
+    sessionDeactivateOnly: vi.fn(),
+    modalConfirm: vi.fn(),
+    modalAlert: vi.fn(),
 }));
 
 vi.mock('react-native', () => ({
@@ -72,23 +78,26 @@ vi.mock('@/text', () => ({
 }));
 
 vi.mock('@/modal', () => ({
-    Modal: { alert: vi.fn(), confirm: vi.fn() },
+    Modal: { alert: actionMocks.modalAlert, confirm: actionMocks.modalConfirm },
 }));
 
 vi.mock('@/sync/storage', () => ({
-    useMachine: () => null,
+    useMachine: (machineId: string) => actionMocks.machines[machineId] ?? null,
     useSetting: () => true,
     useLocalSetting: () => false,
-    storage: { getState: () => ({ settings: {}, sessions: actionMocks.sessions, markArchiving: actionMocks.markArchiving,
+    storage: { getState: () => ({ settings: {}, sessions: actionMocks.sessions, machines: actionMocks.machines, markArchiving: actionMocks.markArchiving,
         unmarkArchiving: actionMocks.unmarkArchiving }) },
 }));
 
 vi.mock('@/sync/ops', () => ({
     machineBash: actionMocks.machineBash,
+    machineManualSleepSession: actionMocks.machineManualSleepSession,
     machineResumeSession: vi.fn(),
     sessionArchive: actionMocks.sessionArchive,
+    sessionDeactivateOnly: actionMocks.sessionDeactivateOnly,
     sessionKill: actionMocks.sessionKill,
     sessionSleep: actionMocks.sessionSleep,
+    sessionUpdateManualSleepMetadata: actionMocks.sessionUpdateManualSleepMetadata,
     sessionSetAgentModes: vi.fn(),
     forkAndSpawn: vi.fn(),
 }));
@@ -167,8 +176,14 @@ function createMockMachine(active = true): Machine {
 
 beforeEach(() => {
     actionMocks.sessions = {};
+    actionMocks.machines = {};
     actionMocks.machineBash.mockReset();
     actionMocks.sessionSleep.mockReset();
+    actionMocks.machineManualSleepSession.mockReset();
+    actionMocks.sessionUpdateManualSleepMetadata.mockReset();
+    actionMocks.sessionDeactivateOnly.mockReset();
+    actionMocks.modalConfirm.mockReset();
+    actionMocks.modalAlert.mockReset();
     actionMocks.handlers.length = 0;
     actionMocks.markArchiving.mockClear();
     actionMocks.unmarkArchiving.mockClear();
@@ -223,16 +238,25 @@ describe('getResumeAvailability', () => {
         expect(result.message).toBe('session.wakeSubtitle');
     });
 
-    it('returns canResume: false when backend resume ID is missing', () => {
-        const session = createMockSession({
+    it('returns canResume: false for legacy non-manual sessions missing backend resume ID, but allows fresh-context wake for manually-slept sessions', () => {
+        const legacySession = createMockSession({
             flavor: 'agy',
         });
         const machine = createMockMachine(true);
+        const legacyResult = getResumeAvailability(legacySession, machine, false);
+        expect(legacyResult.canResume).toBe(false);
+        expect(legacyResult.canShowResume).toBe(true);
 
-        const result = getResumeAvailability(session, machine, false);
-        expect(result.canResume).toBe(false);
-        expect(result.canShowResume).toBe(true);
-        expect(result.message).toBe('sessionInfo.resumeSessionMissingBackendId');
+        const manualSleepSession = createMockSession({
+            flavor: 'agy',
+            lifecycleState: 'sleeping',
+            sleep: { applicable: true, reason: 'managed-task', manual: true, sleepingAt: 1000, releaseState: 'released', nativeContinuity: 'fresh-context' },
+        } as any);
+        const manualResult = getResumeAvailability(manualSleepSession, machine, false);
+        expect(manualResult.canResume).toBe(true);
+        expect(manualResult.canShowResume).toBe(true);
+        expect(manualResult.willStartFreshContext).toBe(true);
+        expect(manualResult.message).toContain('新原生上下文');
     });
 
     it('returns canResume: false when machine is offline', () => {
@@ -290,27 +314,92 @@ describe('getResumeAvailability', () => {
     });
 });
 
-it('uses real sessionSleep receipt on idle sessions, never force-kills, and exposes wake on sleeping sessions', async () => {
+it('sleeps idle session in one click, shows one confirm modal on runtime block with cancel=no-op and confirm=manual sleep, and exposes wake on sleeping sessions', async () => {
+    const machine = createMockMachine(true);
+    actionMocks.machines = { [machine.id]: machine };
     const idleSession = {
-        ...createMockSession({ flavor: 'codex', lifecycleState: 'running', path: '/repo/demo' }),
+        ...createMockSession({ flavor: 'codex', codexThreadId: 'thread-1', lifecycleState: 'running', path: '/repo/demo' }),
         active: true,
         presence: 'online' as const,
     };
     actionMocks.sessions = { [idleSession.id]: idleSession };
-    actionMocks.sessionSleep.mockResolvedValueOnce({ success: false, block: 'handoff-declined', message: 'declined' });
-    const actions = useSessionQuickActions(idleSession);
-    expect(actions.actionItems.some(item => item.id === 'sleep')).toBe(true);
-    await expect(actionMocks.handlers[1]()).rejects.toThrow();
-    expect(actionMocks.sessionSleep).toHaveBeenCalledWith(idleSession.id);
-    expect(actionMocks.sessionKill).not.toHaveBeenCalled();
-    expect(actionMocks.markArchiving).not.toHaveBeenCalled();
 
-    // Sleeping session offers wake (no archive/sleep action)
+    // 1. Clean idle session -> 1 click, no confirm modal
+    actionMocks.sessionSleep.mockResolvedValueOnce({ success: true, status: 'sleeping' });
+    const cleanActions = useSessionQuickActions(idleSession);
+    expect(cleanActions.actionItems.some(item => item.id === 'sleep')).toBe(true);
+    await actionMocks.handlers[2]();
+    expect(actionMocks.sessionSleep).toHaveBeenCalledWith(idleSession.id, { timeoutMs: 6_000 });
+    expect(actionMocks.modalConfirm).not.toHaveBeenCalled();
+
+    // 2. Runtime blocker (native-session-unavailable) -> 1 confirm modal; cancel has NO side effects
+    actionMocks.handlers.length = 0;
+    actionMocks.sessionSleep.mockReset();
+    actionMocks.sessionSleep.mockResolvedValueOnce({ success: false, block: 'native-session-unavailable', message: 'unavailable' });
+    actionMocks.modalConfirm.mockResolvedValueOnce(false);
+    useSessionQuickActions(idleSession);
+    await actionMocks.handlers[2]();
+    expect(actionMocks.modalConfirm).toHaveBeenCalledTimes(1);
+    expect(actionMocks.modalConfirm.mock.calls[0][1]).toContain('原生检查点');
+    expect(actionMocks.sessionUpdateManualSleepMetadata).not.toHaveBeenCalled();
+    expect(actionMocks.machineManualSleepSession).not.toHaveBeenCalled();
+
+    // 3. Same runtime blocker -> user confirms -> persists sleep intent FIRST, stops process, updates releaseState
+    actionMocks.handlers.length = 0;
+    actionMocks.sessionSleep.mockReset();
+    actionMocks.modalConfirm.mockReset();
+    actionMocks.sessionSleep
+        .mockResolvedValueOnce({ success: false, block: 'native-session-unavailable', message: 'unavailable' })
+        .mockResolvedValueOnce({ success: true, status: 'sleeping', forced: true });
+    actionMocks.modalConfirm.mockResolvedValueOnce(true);
+    actionMocks.sessionUpdateManualSleepMetadata.mockResolvedValue(undefined);
+    actionMocks.machineManualSleepSession.mockResolvedValueOnce({ success: true, releaseState: 'released', pid: 4321 });
+    actionMocks.sessionDeactivateOnly.mockResolvedValueOnce({ success: true });
+    useSessionQuickActions(idleSession);
+    await actionMocks.handlers[2]();
+    expect(actionMocks.modalConfirm).toHaveBeenCalledTimes(1);
+    expect(actionMocks.sessionUpdateManualSleepMetadata).toHaveBeenNthCalledWith(1, idleSession.id, expect.objectContaining({
+        releaseState: 'releasing',
+        nativeContinuity: 'fresh-context',
+    }));
+    expect(actionMocks.sessionSleep).toHaveBeenNthCalledWith(2, idleSession.id, expect.objectContaining({ force: true }));
+    expect(actionMocks.machineManualSleepSession).toHaveBeenCalledWith(machine.id, idleSession.id);
+    expect(actionMocks.sessionUpdateManualSleepMetadata).toHaveBeenNthCalledWith(2, idleSession.id, expect.objectContaining({
+        releaseState: 'released',
+        nativeContinuity: 'fresh-context',
+    }));
+    expect(actionMocks.sessionDeactivateOnly).toHaveBeenCalledWith(idleSession.id);
+    expect(actionMocks.sessionKill).not.toHaveBeenCalled();
+
+    // 4. Sleeping session offers wake (no sleep action)
     actionMocks.handlers.length = 0;
     const sleepingSession = createMockSession({ flavor: 'codex', lifecycleState: 'sleeping', path: '/repo/demo' });
     const sleepActions = useSessionQuickActions(sleepingSession);
     expect(sleepActions.actionItems.some(item => item.id === 'wake')).toBe(true);
     expect(sleepActions.actionItems.some(item => item.id === 'sleep')).toBe(false);
+});
+
+it('persists pending-offline sleep intent when host machine is offline after confirmation', async () => {
+    const offlineMachine = createMockMachine(false);
+    actionMocks.machines = { [offlineMachine.id]: offlineMachine };
+    const session = {
+        ...createMockSession({ flavor: 'agy', agyConversationId: '09e2e90d-89f9-4b03-ac04-198a405377d2', lifecycleState: 'running', path: '/repo/demo' }),
+        active: true,
+        presence: 'online' as const,
+    };
+    actionMocks.sessions = { [session.id]: session };
+    actionMocks.modalConfirm.mockResolvedValueOnce(true);
+    actionMocks.sessionUpdateManualSleepMetadata.mockResolvedValueOnce(undefined);
+    actionMocks.sessionDeactivateOnly.mockResolvedValueOnce({ success: true });
+
+    useSessionQuickActions(session);
+    await actionMocks.handlers[2]();
+    expect(actionMocks.modalConfirm).toHaveBeenCalledTimes(1);
+    expect(actionMocks.modalConfirm.mock.calls[0][1]).toContain('离线');
+    expect(actionMocks.sessionUpdateManualSleepMetadata).toHaveBeenCalledWith(session.id, expect.objectContaining({
+        releaseState: 'pending-offline',
+    }));
+    expect(actionMocks.machineManualSleepSession).not.toHaveBeenCalled();
 });
 
 describe('Testloop Dots lifecycle guards', () => {
@@ -325,8 +414,8 @@ describe('Testloop Dots lifecycle guards', () => {
         expect(actions.canArchive).toBe(false);
         expect(actions.actionItems.some(item => item.id === 'sleep' || item.id === 'wake')).toBe(false);
         expect(actions.actionItems.some(item => item.id === 'details')).toBe(true);
-        expect(actionMocks.handlers).toHaveLength(3);
-        await expect(actionMocks.handlers[1]()).rejects.toThrow('Dots 工作台');
+        expect(actionMocks.handlers).toHaveLength(4);
+        await expect(actionMocks.handlers[2]()).rejects.toThrow('Dots 工作台');
         expect(onBeforeArchive).not.toHaveBeenCalled();
         expect(actionMocks.markArchiving).not.toHaveBeenCalled();
         expect(actionMocks.sessionKill).not.toHaveBeenCalled();

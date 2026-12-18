@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import type { SessionSleep, SessionSleepBlock } from '@slopus/happy-wire';
+import type { SessionSleep, SessionSleepBlock, SessionSleepReleaseState } from '@slopus/happy-wire';
 import type { Machine, Session } from './storageTypes';
+import type { SessionSleepResponse } from './ops';
 import {
     hasAutoSleepFailure,
     isArchivedWithLiveResource,
@@ -134,6 +135,180 @@ export function formatSleepPolicyReason(reason: SessionSleep['reason'] | string 
     }
 }
 
+export type ManualSleepRiskKind =
+    | 'running'
+    | 'pending-approval'
+    | 'pending-input'
+    | 'no-checkpoint'
+    | 'machine-offline'
+    | 'background-process'
+    | 'handoff-declined'
+    | 'other';
+
+export interface ManualSleepRisk {
+    kinds: ManualSleepRiskKind[];
+    confirmMessage: string;
+    interrupted: boolean;
+    noNativeCheckpoint: boolean;
+    machineOffline: boolean;
+    destructive: boolean;
+}
+
+export function hasNativeResumeCheckpoint(metadata: Session['metadata'] | undefined): boolean {
+    if (!metadata) return false;
+    return Boolean(
+        metadata.claudeSessionId
+        || metadata.codexThreadId
+        || metadata.agyConversationId
+        || metadata.agyAcpSessionId
+        || metadata.codebuddySessionId,
+    );
+}
+
+export function formatSleepReleaseState(
+    releaseState: SessionSleepReleaseState | undefined,
+    zh: boolean = isZh(),
+): string | undefined {
+    switch (releaseState) {
+        case 'released':
+            return zh ? '执行进程已释放' : 'Execution process released';
+        case 'releasing':
+            return zh ? '正在等待进程退出确认' : 'Waiting for process exit confirmation';
+        case 'pending-offline':
+            return zh ? '宿主机离线，待恢复在线后释放残留进程' : 'Host offline; pending release when back online';
+        case 'failed':
+            return zh ? '进程释放未确认，可在详情页重试释放' : 'Process release unconfirmed; retry in details';
+        default:
+            return undefined;
+    }
+}
+
+export function buildManualSleepConfirmMessage(kinds: readonly ManualSleepRiskKind[]): string {
+    const zh = isZh();
+    const parts: string[] = [];
+    const has = (k: ManualSleepRiskKind) => kinds.includes(k);
+    if (has('running')) {
+        parts.push(zh
+            ? '当前任务正在执行，确认休眠将中断当前执行并释放进程，唤醒后不会自动重放旧请求。'
+            : 'A task is running. Confirming sleep will interrupt it and stop the process without replaying it on wake.');
+    }
+    if (has('pending-approval')) {
+        parts.push(zh
+            ? '当前有待确认的审批或提问，确认休眠将中断等待并释放进程。'
+            : 'There is a pending approval or question. Confirming sleep will interrupt it and stop the process.');
+    }
+    if (has('pending-input')) {
+        parts.push(zh
+            ? '当前有排队或待处理消息，确认休眠会释放进程并暂停执行（不会丢弃排队请求，直到手动唤醒）。'
+            : 'There is queued input. Confirming sleep pauses execution without dropping queued requests until you wake the session.');
+    }
+    if (has('no-checkpoint')) {
+        parts.push(zh
+            ? '当前缺少可用的原生检查点，确认休眠会直接释放进程；唤醒后保留原会话历史与工作目录，但将开启新的原生上下文继续对话。'
+            : 'No native checkpoint is available. Waking will preserve Happy history and directory but start a fresh native context.');
+    }
+    if (has('machine-offline')) {
+        parts.push(zh
+            ? '宿主机当前离线，确认休眠会先移入已休眠列表，待宿主机恢复在线后再释放残留进程或重试。'
+            : 'The host machine is offline. Confirming moves the session to sleeping now and defers process release until it reconnects.');
+    }
+    if (has('background-process')) {
+        parts.push(zh
+            ? '检测到该会话仍有后台进程，确认休眠将直接停止该会话进程并移入已休眠列表。'
+            : 'Background processes are still running in this session. Confirming will stop the session process group and move it to sleeping.');
+    }
+    if (has('handoff-declined')) {
+        parts.push(zh
+            ? '当前存在未结工作项或排队任务，确认休眠将直接释放进程并移入已休眠列表（保留排队请求，不自动拉起）。'
+            : 'There are pending work items or queued tasks. Confirming will release the process and park the session without dropping queued tasks.');
+    }
+    if (parts.length === 0) {
+        parts.push(zh
+            ? '当前未能通过安全休眠前置校验，确认休眠将直接释放该会话进程并移入已休眠列表，保留历史与工作目录；唤醒时如无法续接原生线程将开启新上下文。'
+            : 'Standard idle sleep checks did not pass. Confirming will release the session process and move it to sleeping while preserving history and directory.');
+    }
+    return parts.slice(0, 2).join('\n');
+}
+
+export function assessClientManualSleepRisk(params: {
+    session: Session;
+    machine: Machine | null | undefined;
+    sessionState: string;
+}): ManualSleepRisk | null {
+    const { session, machine, sessionState } = params;
+    const kinds: ManualSleepRiskKind[] = [];
+    const sleepMeta = session.metadata?.sleep;
+
+    const hasPendingApproval = sessionState === 'permission_required'
+        || sessionState === 'input_required'
+        || Object.keys(session.agentState?.requests ?? {}).length > 0
+        || sleepMeta?.block === 'pending-approval';
+    const isRunning = session.thinking
+        || sessionState === 'thinking'
+        || sleepMeta?.block === 'native-work';
+    const hasPendingInput = sleepMeta?.block === 'pending-input';
+    const machineOffline = Boolean(machine && !isMachineOnline(machine));
+    const unsupportedNative = Boolean(sleepMeta && !sleepMeta.applicable && sleepMeta.reason !== 'disabled');
+    const missingCheckpoint = !hasNativeResumeCheckpoint(session.metadata)
+        || sleepMeta?.block === 'awaiting-completed-turn'
+        || unsupportedNative;
+
+    if (isRunning) kinds.push('running');
+    if (hasPendingApproval) kinds.push('pending-approval');
+    if (hasPendingInput) kinds.push('pending-input');
+    if (missingCheckpoint) kinds.push('no-checkpoint');
+    if (machineOffline) kinds.push('machine-offline');
+
+    if (kinds.length === 0) return null;
+    return {
+        kinds,
+        confirmMessage: buildManualSleepConfirmMessage(kinds),
+        interrupted: isRunning || hasPendingApproval,
+        noNativeCheckpoint: missingCheckpoint,
+        machineOffline,
+        destructive: isRunning || hasPendingApproval,
+    };
+}
+
+export function assessRuntimeManualSleepRisk(
+    session: Session,
+    receipt: SessionSleepResponse,
+    machineOffline = false,
+): ManualSleepRisk {
+    const kinds: ManualSleepRiskKind[] = [];
+    const block = receipt.block;
+    if (block === 'native-work') kinds.push('running');
+    else if (block === 'pending-approval') kinds.push('pending-approval');
+    else if (block === 'pending-input') kinds.push('pending-input');
+    else if (
+        block === 'native-session-unavailable'
+        || block === 'awaiting-completed-turn'
+        || receipt.reason === 'unsupported-executor'
+        || receipt.reason === 'unsupported'
+        || !hasNativeResumeCheckpoint(session.metadata)
+    ) {
+        kinds.push('no-checkpoint');
+    } else if (block === 'background-process' || block === 'process-check-unavailable') {
+        kinds.push('background-process');
+    } else if (block === 'handoff-declined') {
+        kinds.push('handoff-declined');
+    } else {
+        kinds.push('other');
+    }
+    if (machineOffline) kinds.push('machine-offline');
+
+    const interrupted = kinds.includes('running') || kinds.includes('pending-approval');
+    const noNativeCheckpoint = kinds.includes('no-checkpoint') || !hasNativeResumeCheckpoint(session.metadata);
+    return {
+        kinds,
+        confirmMessage: buildManualSleepConfirmMessage(kinds),
+        interrupted,
+        noNativeCheckpoint,
+        machineOffline,
+        destructive: interrupted,
+    };
+}
+
 export type ResolvedSessionSleepAction =
     | { kind: 'none' }
     | {
@@ -145,6 +320,8 @@ export type ResolvedSessionSleepAction =
         inFlight: boolean;
         reason?: string;
         isLegacyArchived: boolean;
+        needsReleaseRetry?: boolean;
+        willStartFreshContext?: boolean;
     }
     | {
         kind: 'sleep';
@@ -155,6 +332,7 @@ export type ResolvedSessionSleepAction =
         inFlight: boolean;
         isRetry: boolean;
         reason?: string;
+        risk?: ManualSleepRisk | null;
         hasLiveArchivedResource?: boolean;
     };
 
@@ -167,6 +345,7 @@ export function resolveSessionSleepAction(params: {
     lastError: SessionSleepErrorState | null;
     canWake: boolean;
     wakeUnavailableReason?: string;
+    willStartFreshContext?: boolean;
 }): ResolvedSessionSleepAction {
     const {
         session,
@@ -176,6 +355,7 @@ export function resolveSessionSleepAction(params: {
         lastError,
         canWake,
         wakeUnavailableReason,
+        willStartFreshContext,
     } = params;
     const zh = isZh();
 
@@ -187,6 +367,26 @@ export function resolveSessionSleepAction(params: {
     if (dormant) {
         const waking = inFlight === 'waking';
         const sleeping = isSleepingSession(session.metadata);
+        const releaseState = session.metadata?.sleep?.releaseState;
+        const needsReleaseRetry = Boolean(
+            sleeping
+            && releaseState
+            && releaseState !== 'released',
+        );
+        const freshContext = Boolean(
+            willStartFreshContext
+            || session.metadata?.sleep?.nativeContinuity === 'fresh-context'
+            || !hasNativeResumeCheckpoint(session.metadata),
+        );
+        const releaseNote = needsReleaseRetry ? formatSleepReleaseState(releaseState, zh) : undefined;
+        const wakeReason = waking
+            ? (zh ? '正在原工作目录唤醒会话…' : 'Waking session in its original directory…')
+            : !canWake
+                ? (wakeUnavailableReason || t('sessionInfo.resumeSessionMachineOffline'))
+                : releaseNote
+                    ?? (freshContext
+                        ? (zh ? '无原生检查点：唤醒将在原会话内开启新上下文继续对话' : 'No native checkpoint: wake starts a fresh native context in this session')
+                        : undefined);
         return {
             kind: 'wake',
             id: 'wake',
@@ -194,10 +394,10 @@ export function resolveSessionSleepAction(params: {
             icon: 'sunny-outline',
             disabled: waking || !canWake,
             inFlight: waking,
-            reason: waking
-                ? (zh ? '正在原工作目录唤醒会话…' : 'Waking session in its original directory…')
-                : (!canWake ? (wakeUnavailableReason || t('sessionInfo.resumeSessionMachineOffline')) : undefined),
+            reason: wakeReason,
             isLegacyArchived: !sleeping,
+            needsReleaseRetry,
+            willStartFreshContext: freshContext,
         };
     }
 
@@ -212,56 +412,7 @@ export function resolveSessionSleepAction(params: {
             disabled: true,
             inFlight: true,
             isRetry: false,
-            reason: zh ? '正在核验空闲状态并安全释放执行资源…' : 'Verifying idle state and releasing resources…',
-            hasLiveArchivedResource,
-        };
-    }
-
-    const hasPendingApproval = sessionState === 'permission_required'
-        || sessionState === 'input_required'
-        || Object.keys(session.agentState?.requests ?? {}).length > 0
-        || session.metadata?.sleep?.block === 'pending-approval';
-    if (hasPendingApproval) {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: t('session.sleepAction'),
-            icon: 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: false,
-            reason: formatSleepBlockReason('pending-approval'),
-            hasLiveArchivedResource,
-        };
-    }
-
-    const isRunning = session.thinking
-        || sessionState === 'thinking'
-        || session.metadata?.sleep?.block === 'native-work';
-    if (isRunning) {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: t('session.sleepAction'),
-            icon: 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: false,
-            reason: formatSleepBlockReason('native-work'),
-            hasLiveArchivedResource,
-        };
-    }
-
-    if (session.metadata?.sleep?.block === 'pending-input') {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: t('session.sleepAction'),
-            icon: 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: false,
-            reason: formatSleepBlockReason('pending-input'),
+            reason: zh ? '正在休眠并释放执行资源…' : 'Sleeping and releasing resources…',
             hasLiveArchivedResource,
         };
     }
@@ -281,56 +432,26 @@ export function resolveSessionSleepAction(params: {
     }
 
     const sleepMeta = session.metadata?.sleep;
-    if (sleepMeta && !sleepMeta.applicable && sleepMeta.reason !== 'disabled') {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: t('session.sleepAction'),
-            icon: 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: false,
-            reason: formatSleepPolicyReason(sleepMeta.reason),
-            hasLiveArchivedResource,
-        };
-    }
-
-    if (sleepMeta?.block === 'awaiting-completed-turn') {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: t('session.sleepAction'),
-            icon: 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: false,
-            reason: formatSleepBlockReason('awaiting-completed-turn'),
-            hasLiveArchivedResource,
-        };
-    }
-
-    if (machine && !isMachineOnline(machine)) {
-        return {
-            kind: 'sleep',
-            id: 'sleep',
-            label: lastError || hasAutoSleepFailure(session.metadata) ? t('session.retrySleepAction') : t('session.sleepAction'),
-            icon: lastError || hasAutoSleepFailure(session.metadata) ? 'refresh-outline' : 'moon-outline',
-            disabled: true,
-            inFlight: false,
-            isRetry: Boolean(lastError || hasAutoSleepFailure(session.metadata)),
-            reason: zh ? '宿主机离线，无法核验进程并安全休眠' : 'Machine is offline; cannot verify and hibernate safely',
-            hasLiveArchivedResource,
-        };
-    }
-
+    const risk = assessClientManualSleepRisk({ session, machine, sessionState });
     const autoFailed = hasAutoSleepFailure(session.metadata);
     const busyBlock = sleepMeta?.block && SLEEP_BUSY_BLOCKS.has(sleepMeta.block);
     const isRetry = Boolean(lastError || (autoFailed && !busyBlock));
     const reason = lastError?.message
-        ?? (autoFailed ? formatSleepBlockReason(sleepMeta?.block, sleepMeta?.processBlock) : undefined)
-        ?? (hasLiveArchivedResource
-            ? (zh ? '历史归档会话仍占用执行资源，空闲时可安全休眠释放' : 'Archived session still holds active resources; hibernate when idle')
-            : undefined);
+        ?? (risk?.kinds.includes('running')
+            ? (zh ? '执行中 · 点击后确认即可中断并休眠' : 'Running · confirm to interrupt and sleep')
+            : risk?.kinds.includes('pending-approval')
+                ? (zh ? '待确认 · 点击后确认即可中断并休眠' : 'Pending approval · confirm to interrupt and sleep')
+                : risk?.kinds.includes('pending-input')
+                    ? (zh ? '有排队输入 · 点击后确认即可休眠' : 'Queued input · confirm to sleep')
+                    : risk?.kinds.includes('machine-offline')
+                        ? (zh ? '宿主机离线 · 点击后确认可先休眠' : 'Host offline · confirm to park session')
+                        : risk?.kinds.includes('no-checkpoint')
+                            ? (zh ? '无原生检查点 · 点击后确认即可休眠' : 'No native checkpoint · confirm to sleep')
+                            : autoFailed
+                                ? formatSleepBlockReason(sleepMeta?.block, sleepMeta?.processBlock)
+                                : hasLiveArchivedResource
+                                    ? (zh ? '历史归档会话仍占用执行资源，可手动休眠释放' : 'Archived session still holds active resources; sleep to release')
+                                    : undefined);
 
     return {
         kind: 'sleep',
@@ -341,6 +462,7 @@ export function resolveSessionSleepAction(params: {
         inFlight: false,
         isRetry,
         reason,
+        risk,
         hasLiveArchivedResource,
     };
 }

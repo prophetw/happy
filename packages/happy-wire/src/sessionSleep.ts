@@ -22,6 +22,14 @@ const processBlockSchema = z.object({
     }).optional(),
 });
 
+export const sessionSleepReleaseStateSchema = z.enum([
+    'released', 'releasing', 'pending-offline', 'failed',
+]);
+
+export const sessionSleepNativeContinuitySchema = z.enum([
+    'native', 'fresh-context',
+]);
+
 /** Only sanitized, scoped telemetry is encrypted with the session. Wake credentials stay on the host. */
 export const sessionSleepSchema = z.object({
     applicable: z.boolean(),
@@ -36,10 +44,17 @@ export const sessionSleepSchema = z.object({
     processBlock: processBlockSchema.optional().catch(undefined),
     sleepingAt: z.number().int().positive().optional(),
     wokeAt: z.number().int().positive().optional(),
+    manual: z.boolean().optional().catch(undefined),
+    releaseState: sessionSleepReleaseStateSchema.optional().catch(undefined),
+    nativeContinuity: sessionSleepNativeContinuitySchema.optional().catch(undefined),
+    interrupted: z.boolean().optional().catch(undefined),
+    releaseError: z.string().max(200).optional().catch(undefined),
 });
 
 export type SessionSleep = z.infer<typeof sessionSleepSchema>;
 export type SessionSleepBlock = z.infer<typeof sessionSleepBlockSchema>;
+export type SessionSleepReleaseState = z.infer<typeof sessionSleepReleaseStateSchema>;
+export type SessionSleepNativeContinuity = z.infer<typeof sessionSleepNativeContinuitySchema>;
 
 export const sessionSleepStatusSchema = z.union([
     sessionSleepSchema.extend({ phase: z.enum(['unknown', 'unavailable', 'inactive', 'monitoring', 'handoff', 'sleeping', 'awake']) }),
@@ -52,8 +67,8 @@ export function projectSessionSleep(metadata: { sleep?: unknown; lifecycleState?
     if (!parsed.success) return { phase: 'unknown' } as const;
     const sleep = parsed.data;
     const phase = metadata.lifecycleState === 'archived' || metadata.lifecycleState === 'archiveRequested' ? 'inactive'
+        : metadata.lifecycleState === 'sleeping' ? (sleep.sleepingAt || sleep.manual ? 'sleeping' : 'handoff')
         : !sleep.applicable ? 'unavailable'
-        : metadata.lifecycleState === 'sleeping' ? sleep.sleepingAt ? 'sleeping' : 'handoff'
         : metadata.lifecycleState === 'running' ? observations.active === false ? 'inactive'
             : sleep.wokeAt ? 'awake' : 'monitoring' : 'unknown';
     if (phase !== 'awake' && phase !== 'monitoring') {

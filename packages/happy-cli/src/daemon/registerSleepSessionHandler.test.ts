@@ -46,4 +46,35 @@ describe('registerSleepSessionHandler', () => {
         expect(retried).toMatchObject({ success: true, status: 'sleeping', afterSeq: 5 });
         expect(sleepFn).toHaveBeenCalledTimes(2);
     });
+
+    it('lets force:true bypass an in-flight safe probe and coalesces duplicate force calls', async () => {
+        let handler: ((params: Record<string, unknown>) => Promise<SleepSessionResponse>) | undefined;
+        const manager = {
+            registerHandler: vi.fn((method: string, fn: any) => {
+                if (method === 'sleepSession') handler = fn;
+            }),
+        } as unknown as RpcHandlerManager;
+
+        let resolveSafe!: (res: SleepSessionResponse) => void;
+        let resolveForce!: (res: SleepSessionResponse) => void;
+        const sleepFn = vi.fn((params?: { force?: boolean }) => new Promise<SleepSessionResponse>(resolve => {
+            if (params?.force) resolveForce = resolve;
+            else resolveSafe = resolve;
+        }));
+        registerSleepSessionHandler(manager, sleepFn);
+
+        const safeFlight = handler!({});
+        const force1 = handler!({ force: true, interrupted: true });
+        const force2 = handler!({ force: true });
+        expect(sleepFn).toHaveBeenCalledTimes(2);
+        expect(sleepFn).toHaveBeenNthCalledWith(2, { force: true, interrupted: true });
+
+        resolveForce({ success: true, status: 'sleeping', forced: true, interrupted: true, pid: 222, message: 'forced' });
+        const [f1, f2] = await Promise.all([force1, force2]);
+        expect(f1).toEqual(f2);
+        expect(f1).toMatchObject({ success: true, forced: true, interrupted: true });
+
+        resolveSafe({ success: false, block: 'native-session-unavailable', message: 'blocked' });
+        expect(await safeFlight).toMatchObject({ success: false, block: 'native-session-unavailable' });
+    });
 });

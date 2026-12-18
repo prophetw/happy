@@ -107,6 +107,8 @@ function SessionInfoContent({ session }: { session: Session }) {
         openDuplicateSheet,
         resumeSession,
         resumingSession,
+        retrySleepRelease,
+        retryingRelease,
         sleepAction,
         sleepSession,
         sleepingSession,
@@ -301,6 +303,15 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 }
                                 loading={sleepingSession || resumingSession}
                                 onPress={handleSleepOrWakeAction}
+                            />
+                        )}
+                        {sleepAction.kind === 'wake' && sleepAction.needsReleaseRetry && (
+                            <Item
+                                title="重试释放进程"
+                                subtitle="向宿主机再次确认并释放该休眠会话的残留执行进程"
+                                icon={<Ionicons name="refresh-outline" size={29} color="#FF9500" />}
+                                loading={retryingRelease}
+                                onPress={retrySleepRelease}
                             />
                         )}
                         {!session.metadata?.bot && <Item

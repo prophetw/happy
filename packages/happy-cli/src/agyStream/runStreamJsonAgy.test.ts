@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => {
       getMetadata: vi.fn(() => currentMetadata),
       suppressNextArchiveSignal: vi.fn(),
       skipExistingMessages: vi.fn(),
+      pauseMessageReception: vi.fn(),
       getAgentState: () => agentState,
       updateMetadata: vi.fn((update: any) => { currentMetadata = update(currentMetadata); }),
       updateAgentState: vi.fn((update: any) => { agentState = update(agentState); }),
@@ -37,6 +38,7 @@ const mocks = vi.hoisted(() => {
   };
   const backend = {
     startSession: vi.fn(async () => ({})),
+    getConversationId: vi.fn(() => undefined),
     sendPrompt: vi.fn(),
     cancel: vi.fn(),
     dispose: vi.fn(async () => {}),
@@ -790,5 +792,48 @@ describe('AGY session push notifications', () => {
 
     readSpy.mockRestore();
     scheduleSpy.mockRestore();
+  });
+
+  it('handles forced manual sleep during an active turn without overwriting sleeping metadata to archived', async () => {
+    let finishTurn!: () => void;
+    mocks.backend.sendPrompt.mockImplementationOnce(() => new Promise<void>(resolve => { finishTurn = resolve; }));
+    mocks.backend.cancel.mockImplementationOnce(async () => { finishTurn?.(); });
+    await start();
+    await send('Long running task');
+    await vi.waitFor(() => expect(mocks.backend.sendPrompt).toHaveBeenCalledTimes(1));
+
+    const sleepRes = await mocks.rpcHandlers.get('sleepSession')!({ force: true, interrupted: true });
+    expect(sleepRes).toMatchObject({ success: true, status: 'sleeping', forced: true, interrupted: true });
+    expect(mocks.backend.cancel).toHaveBeenCalled();
+
+    await running;
+    const finalMeta = session.getMetadata() as Record<string, any>;
+    expect(finalMeta.lifecycleState).toBe('sleeping');
+    expect(finalMeta.sleep).toMatchObject({
+      manual: true,
+      interrupted: true,
+      releaseState: 'released',
+    });
+    expect(session.sendSessionDeath).toHaveBeenCalledWith(true);
+  });
+
+  it('wakes into a fresh native context with clear notice when HAPPY_WAKE_FRESH_CONTEXT=1', async () => {
+    vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', 'session-1');
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_KEY', Buffer.alloc(32, 7).toString('base64'));
+    vi.stubEnv('HAPPY_RECONNECT_ENCRYPTION_VARIANT', 'dataKey');
+    vi.stubEnv('HAPPY_WAKE_FRESH_CONTEXT', '1');
+    try {
+      await start();
+      const notices = session.sendSessionProtocolMessage.mock.calls
+        .map(([env]) => env)
+        .filter(env => env.ev.t === 'service' && typeof env.ev.text === 'string')
+        .map(env => env.ev.text);
+      expect(notices.some(text => text.includes('新的原生上下文'))).toBe(true);
+      expect((session.getMetadata() as Record<string, any>).lifecycleState).toBe('running');
+      await send('Continue in same Happy session');
+      await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed']));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

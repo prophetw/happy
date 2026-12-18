@@ -315,3 +315,25 @@ it('explicitly cancels an interrupted task once the session process stops', asyn
     await f.scheduler.tick();
     expect(f.queue.tasks()[0]).toMatchObject({ state: 'cancelled' });
 });
+
+it('preserves queued tasks in waiting-resource without auto-resuming a manually sleeping session', async () => {
+    let resumeCalls = 0;
+    const f = fixture(async () => {
+        resumeCalls += 1;
+        return 'session';
+    });
+    f.observe({ process: 'stopped', cursor: 10, manualSleeping: true });
+    await f.scheduler.tick();
+    expect(resumeCalls).toBe(0);
+    expect(f.counts().sends).toBe(0);
+    expect(f.queue.tasks()[0]).toMatchObject({
+        state: 'waiting-resource',
+        reason: 'session_sleeping',
+        dispatched: false,
+    });
+    expect(f.queue.receipt(f.queue.tasks()[0]!)).toMatchObject({
+        executionState: 'waiting-resource',
+        queueReason: 'session_sleeping',
+        recovery: '原会话已手动休眠，排队请求已保留，等待手动唤醒后继续执行。',
+    });
+});

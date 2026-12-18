@@ -29,7 +29,7 @@ import { randomBytes } from 'node:crypto';
 
 import { ApiClient } from '@/api/api';
 import { requireAutomationRelayUrl, verifyAutomationWorkerOwner } from '@/api/automationIdentity';
-import type { ApiMachineClient } from '@/api/apiMachine';
+import type { ApiMachineClient, ManualSleepSessionResult } from '@/api/apiMachine';
 import { TrackedSession, SessionEncryptionData, type CodexSessionSleepRequest, type CodexSessionSleepDecision } from './types';
 import { MachineMetadata, DaemonState, Metadata } from '@/api/types';
 import { spawnAgents, type SpawnSessionOptions, type SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
@@ -1402,8 +1402,32 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             metadata = latest;
           }
         }
-        if (!sleeping && (metadata.lifecycleState === 'sleeping' || fallback?.metadata.lifecycleState === 'sleeping')) {
+        const fallbackSleep = (fallback?.metadata as Metadata | undefined)?.sleep;
+        const manualSleepWake = !sleeping && !task && Boolean(
+          metadata.sleep?.manual || fallbackSleep?.manual,
+        );
+        if (!sleeping && !manualSleepWake && (metadata.lifecycleState === 'sleeping' || fallback?.metadata.lifecycleState === 'sleeping')) {
           return { type: 'error', errorMessage: 'The sleep checkpoint is unavailable on this daemon. New messages are still saved on Relay.' };
+        }
+        let manualWakeAfterSeq: number | undefined;
+        if (manualSleepWake) {
+          const latestPage = await readCodexSleepPage(configuration.serverUrl, credentials.token, happySessionId, 0, 1, encryption).catch(() => undefined);
+          if (latestPage?.kind === 'page') {
+            manualWakeAfterSeq = Math.max(encryption.seq, latestPage.sleepState.seq);
+            encryption = {
+              ...encryption,
+              seq: latestPage.sleepState.seq,
+              metadataVersion: latestPage.sleepState.metadataVersion,
+              agentStateVersion: latestPage.sleepState.agentStateVersion,
+            };
+            if (latestPage.metadata.machineId === metadata.machineId
+              && sameHostPath(latestPage.metadata.path, metadata.path)
+              && latestPage.metadata.flavor === metadata.flavor) {
+              metadata = { ...metadata, ...latestPage.metadata };
+            }
+          } else {
+            manualWakeAfterSeq = encryption.seq;
+          }
         }
 
         let explicitWake = false;
@@ -1507,47 +1531,69 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         const codeBuddySelection = flavor === 'codebuddy'
           && (!codeBuddyModelOverride || metadata.codebuddyConfirmedEffort?.model === codeBuddyModelOverride)
           ? metadata.codebuddyConfirmedEffort : undefined;
-        const launch = buildResumeLaunch(
-          { id: happySessionId, active: true, metadata: codeBuddySelection === metadata.codebuddyConfirmedEffort
-            ? metadata : { ...metadata, codebuddyConfirmedEffort: undefined } },
-          { startedBy: 'daemon', claudeStartingMode: 'remote' },
+        const hasNativeResumeId = Boolean(
+          flavor === 'claude' ? metadata.claudeSessionId
+            : flavor === 'codex' ? metadata.codexThreadId
+            : flavor === 'agy' ? (savedAgyEngine(metadata) === 'acp' ? metadata.agyAcpSessionId : metadata.agyConversationId)
+            : flavor === 'codebuddy' ? metadata.codebuddySessionId
+            : false,
         );
+        const allowFreshContextWake = manualSleepWake;
+        let freshContextWake = allowFreshContextWake && (
+          !hasNativeResumeId || metadata.sleep?.nativeContinuity === 'fresh-context'
+        );
+        const buildLaunchForWake = (useFreshContext: boolean) => {
+          const effectiveMetadata: Metadata = useFreshContext
+            ? {
+                ...metadata,
+                sleep: metadata.sleep
+                  ? { ...metadata.sleep, nativeContinuity: 'fresh-context' }
+                  : { applicable: false, reason: 'disabled', manual: true, nativeContinuity: 'fresh-context' },
+              }
+            : metadata;
+          const nextLaunch = buildResumeLaunch(
+            { id: happySessionId, active: true, metadata: codeBuddySelection === metadata.codebuddyConfirmedEffort
+              ? effectiveMetadata : { ...effectiveMetadata, codebuddyConfirmedEffort: undefined } },
+            { startedBy: 'daemon', claudeStartingMode: 'remote', allowFreshContext: useFreshContext },
+          );
+          const resumeAgyAcp = flavor === 'agy' && savedAgyEngine(metadata) === 'acp';
+          if (sleeping && flavor === 'agy' && !nextLaunch.args.includes('--engine')) nextLaunch.args.push('--engine', 'stream-json');
 
-        const resumeAgyAcp = flavor === 'agy' && savedAgyEngine(metadata) === 'acp';
-        if (sleeping && flavor === 'agy' && !launch.args.includes('--engine')) launch.args.push('--engine', 'stream-json');
-
-        if (task) {
-          if (metadata.machineId !== machineId || !sameHostPath(launch.cwd, task.directory) || !launch.args.includes('--resume')
-              || (task.options && launch.args[0] !== task.options.agent)) {
-            throw new Error('Automation resume requires the original directory and native agent session.');
+          if (task) {
+            if (metadata.machineId !== machineId || !sameHostPath(nextLaunch.cwd, task.directory) || !nextLaunch.args.includes('--resume')
+                || (task.options && nextLaunch.args[0] !== task.options.agent)) {
+              throw new Error('Automation resume requires the original directory and native agent session.');
+            }
+            appendDaemonSpawnModeArgs(nextLaunch.args, { directory: nextLaunch.cwd, modelMode: codeBuddySelection ? undefined : task.options?.model,
+              permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode,
+              effortLevel: flavor === 'codebuddy' ? undefined
+                : flavor === 'claude' ? resolveClaudeResumeEffort(metadata, task.options?.effort)
+                : task.options?.effort }, nextLaunch.args[0]);
+          } else if (flavor === 'codebuddy') {
+            const resume = sleeping?.codexSleep.resume;
+            appendDaemonSpawnModeArgs(nextLaunch.args, { directory: nextLaunch.cwd,
+              modelMode: codeBuddySelection ? undefined : codeBuddyModelOverride ?? resume?.model,
+              permissionMode: options?.permissionMode ?? resume?.permissionMode }, flavor);
+          } else if (sleeping?.codexSleep.resume) {
+            appendDaemonSpawnModeArgs(nextLaunch.args, { directory: nextLaunch.cwd, modelMode: sleeping.codexSleep.resume.model,
+              permissionMode: resumeAgyAcp ? undefined : sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, nextLaunch.args[0]);
+            if (nextLaunch.args[0] === 'claude' && sleeping.codexSleep.resume.permissionMode === 'default') {
+              nextLaunch.args.push('--permission-mode', 'default');
+            }
+          } else {
+            if (options?.model) {
+              nextLaunch.args.push('--model', options.model);
+            } else if (isTaskExecution(metadata)) {
+              appendDaemonSpawnModeArgs(nextLaunch.args, { directory: nextLaunch.cwd, modelMode: metadata.currentModelCode,
+                effortLevel: flavor === 'claude' ? resolveClaudeResumeEffort(metadata) : metadata.currentThoughtLevelCode }, nextLaunch.args[0]);
+            }
+            if (!resumeAgyAcp && shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
+              nextLaunch.args.push('--permission-mode', options.permissionMode);
+            }
           }
-          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: codeBuddySelection ? undefined : task.options?.model,
-            permissionMode: resumeAgyAcp ? undefined : task.options?.permissionMode,
-            effortLevel: flavor === 'codebuddy' ? undefined
-              : flavor === 'claude' ? resolveClaudeResumeEffort(metadata, task.options?.effort)
-              : task.options?.effort }, launch.args[0]);
-        } else if (flavor === 'codebuddy') {
-          const resume = sleeping?.codexSleep.resume;
-          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd,
-            modelMode: codeBuddySelection ? undefined : codeBuddyModelOverride ?? resume?.model,
-            permissionMode: options?.permissionMode ?? resume?.permissionMode }, flavor);
-        } else if (sleeping?.codexSleep.resume) {
-          appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: sleeping.codexSleep.resume.model,
-            permissionMode: resumeAgyAcp ? undefined : sleeping.codexSleep.resume.permissionMode, effortLevel: sleeping.codexSleep.resume.effort }, launch.args[0]);
-          if (launch.args[0] === 'claude' && sleeping.codexSleep.resume.permissionMode === 'default') {
-            launch.args.push('--permission-mode', 'default');
-          }
-        } else {
-          if (options?.model) {
-            launch.args.push('--model', options.model);
-          } else if (isTaskExecution(metadata)) {
-            appendDaemonSpawnModeArgs(launch.args, { directory: launch.cwd, modelMode: metadata.currentModelCode,
-              effortLevel: flavor === 'claude' ? resolveClaudeResumeEffort(metadata) : metadata.currentThoughtLevelCode }, launch.args[0]);
-          }
-          if (!resumeAgyAcp && shouldForwardDaemonPermissionMode(metadata.flavor ?? 'claude', options?.permissionMode)) {
-            launch.args.push('--permission-mode', options.permissionMode);
-          }
-        }
+          return nextLaunch;
+        };
+        const launch = buildLaunchForWake(freshContextWake);
 
         if (sleeping && !(await fs.stat(launch.cwd)).isDirectory()) throw new Error('The saved session path is not a directory.');
         await fs.access(launch.cwd, sleeping ? constants.R_OK | constants.X_OK : undefined);
@@ -1608,36 +1654,48 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             saveSleepingSession(happySessionId, dispatch);
             codexWake = { session: dispatch, previous: sleeping };
           }
-          return spawnTrackedHappyProcess({
-            args: launch.args,
-            cwd: launch.cwd,
-            reconnect: { happySessionId, happySessionMetadataFromLocalWebhook: metadata, encryption },
-            codexWake,
-            env: buildSessionChildEnvironment(ambientEnvironment, {
-              HAPPY_RECONNECT_SESSION_ID: happySessionId,
-              HAPPY_RECONNECT_ENCRYPTION_KEY: encodeBase64(encryption.encryptionKey),
-              HAPPY_RECONNECT_ENCRYPTION_VARIANT: encryption.encryptionVariant,
-              HAPPY_RECONNECT_SEQ: String(encryption.seq),
-              HAPPY_RECONNECT_METADATA_VERSION: String(encryption.metadataVersion),
-              HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
-              ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
-                String(codexWake.session.codexSleep.afterSeq) }),
-              ...(codexWake && explicitWake && { HAPPY_WAKE_EXPLICIT: '1' }),
-              ...(sleeping?.metadata.sleep && { HAPPY_SESSION_SLEEP_PREVIOUS: JSON.stringify(sleeping.metadata.sleep) }),
-              ...((parkedTask || manualTaskSleep || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
-                && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
-              ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
-              ...((task || isTaskExecution(metadata)) && { HAPPY_AUTOMATION_EXECUTION: '1' }),
-              ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
-                HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(launch.cwd, workspace.id, workspace.temporaryDirectory) }),
-              ...(taskID && { HAPPY_TASK_ID: taskID }),
-              ...(restriction && { HAPPY_TASK_RESTRICTION: restriction }),
-              ...(metadata.happyTask && {
-                HAPPY_TASK_ROOT: metadata.happyTask.origin.path,
-                HAPPY_TASK_TITLE: metadata.happyTask.displayTitle,
+          const spawnWithLaunch = (selectedLaunch: ReturnType<typeof buildLaunchForWake>, useFreshContext: boolean) =>
+            spawnTrackedHappyProcess({
+              args: selectedLaunch.args,
+              cwd: selectedLaunch.cwd,
+              reconnect: { happySessionId, happySessionMetadataFromLocalWebhook: metadata, encryption },
+              codexWake,
+              env: buildSessionChildEnvironment(ambientEnvironment, {
+                HAPPY_RECONNECT_SESSION_ID: happySessionId,
+                HAPPY_RECONNECT_ENCRYPTION_KEY: encodeBase64(encryption.encryptionKey),
+                HAPPY_RECONNECT_ENCRYPTION_VARIANT: encryption.encryptionVariant,
+                HAPPY_RECONNECT_SEQ: String(encryption.seq),
+                HAPPY_RECONNECT_METADATA_VERSION: String(encryption.metadataVersion),
+                HAPPY_RECONNECT_AGENT_STATE_VERSION: String(encryption.agentStateVersion),
+                ...(codexWake && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_WAKE_AFTER_SEQ' : 'HAPPY_TASK_WAKE_AFTER_SEQ']:
+                  String(codexWake.session.codexSleep.afterSeq) }),
+                ...(codexWake && explicitWake && { HAPPY_WAKE_EXPLICIT: '1' }),
+                ...(useFreshContext && { HAPPY_WAKE_FRESH_CONTEXT: '1' }),
+                ...(sleeping?.metadata.sleep && { HAPPY_SESSION_SLEEP_PREVIOUS: JSON.stringify(sleeping.metadata.sleep) }),
+                ...((parkedTask || manualTaskSleep || (workspace?.idleSleep && (!restriction || (metadata.flavor === 'codex' && task?.options?.permissionMode === 'read-only'))))
+                  && { [metadata.flavor === 'codex' ? 'HAPPY_CODEX_TASK_SLEEP' : 'HAPPY_TASK_IDLE_SLEEP']: '1' }),
+                ...(task && !codexWake && { HAPPY_RECONNECT_AFTER_SEQ: String(task.afterSeq) }),
+                ...(!task && !codexWake && manualWakeAfterSeq !== undefined && { HAPPY_RECONNECT_AFTER_SEQ: String(manualWakeAfterSeq) }),
+                ...((task || isTaskExecution(metadata)) && { HAPPY_AUTOMATION_EXECUTION: '1' }),
+                ...(workspace && { TMPDIR: workspace.temporaryDirectory, TMP: workspace.temporaryDirectory, TEMP: workspace.temporaryDirectory,
+                  HAPPY_TASK_PORT: String(workspace.port), ...managedWorkspaceCacheEnvironment(selectedLaunch.cwd, workspace.id, workspace.temporaryDirectory) }),
+                ...(taskID && { HAPPY_TASK_ID: taskID }),
+                ...(restriction && { HAPPY_TASK_RESTRICTION: restriction }),
+                ...(metadata.happyTask && {
+                  HAPPY_TASK_ROOT: metadata.happyTask.origin.path,
+                  HAPPY_TASK_TITLE: metadata.happyTask.displayTitle,
+                }),
               }),
-            }),
-          });
+            });
+
+          const firstAttempt = await spawnWithLaunch(launch, freshContextWake);
+          if (firstAttempt.type === 'error' && allowFreshContextWake && !freshContextWake && !cancelledResumes.has(happySessionId)) {
+            logger.debug(`[DAEMON RUN] Native resume failed for manual-sleep session ${happySessionId}, retrying with fresh native context: ${firstAttempt.errorMessage}`);
+            freshContextWake = true;
+            const freshLaunch = buildLaunchForWake(true);
+            return await spawnWithLaunch(freshLaunch, true);
+          }
+          return firstAttempt;
         });
       } catch (error) {
         if (task && error instanceof ApiError) throw error;
@@ -1847,6 +1905,201 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       return cancellingResume || stoppedSleep;
     };
 
+    const manualSleepsInFlight = new Map<string, Promise<ManualSleepSessionResult>>();
+    const waitForPidExitBounded = async (
+      pid: number,
+      timeoutMs: number,
+      onEscalate?: () => void,
+      escalateAfterMs = 3_500,
+    ): Promise<boolean> => {
+      const started = Date.now();
+      let escalated = false;
+      while (Date.now() - started < timeoutMs) {
+        if (!isPidAlive(pid)) return true;
+        if (onEscalate && !escalated && Date.now() - started >= escalateAfterMs) {
+          escalated = true;
+          onEscalate();
+        }
+        await new Promise<void>(resolve => setTimeout(resolve, 100));
+      }
+      return !isPidAlive(pid);
+    };
+
+    const manualSleepSession = (sessionId: string): Promise<ManualSleepSessionResult> => {
+      const existing = manualSleepsInFlight.get(sessionId);
+      if (existing) return existing;
+      const run = (async (): Promise<ManualSleepSessionResult> => {
+        logger.debug(`[DAEMON RUN] Manual sleep resource release requested for session ${sessionId}`);
+        if (resumesInFlight.has(sessionId)) cancelledResumes.add(sessionId);
+        const sleeping = sleepingSessions.get(sessionId);
+        if (sleeping && !sleeping.codexSleep.task && sleeping.codexSleep.phase !== 'dispatching') {
+          try {
+            saveSleepingSession(sessionId, { ...sleeping, codexSleep: undefined });
+          } catch {
+            logger.warn(`[DAEMON RUN] Could not clear non-task sleep record for session ${sessionId}`);
+          }
+        }
+
+        const tracked = findTrackedSessionById(sessionId);
+        if (tracked) {
+          const pid = tracked.pid;
+          if (!isPidAlive(pid)) {
+            onChildExited(pid);
+            return {
+              success: true,
+              releaseState: 'released',
+              alreadyExited: true,
+              pid,
+              message: 'Session process has already exited.',
+            };
+          }
+          if (tracked.handoff && !tracked.handoff.valid()) {
+            return {
+              success: false,
+              releaseState: 'failed',
+              pid,
+              errorCode: 'identity-mismatch',
+              message: '无法核验目标进程身份，未停止进程。',
+            };
+          }
+          if (tracked.taskWorkspaceID && tracked.childProcess && tracked.happySessionId) {
+            const owner = readPersistedSession(tracked.happySessionId)?.taskOwner;
+            if (owner && !isDeepStrictEqual(owner.identity, readHostProcess(pid, owner.identity.cwd))) {
+              return {
+                success: false,
+                releaseState: 'failed',
+                pid,
+                errorCode: 'identity-mismatch',
+                message: '无法核验目标进程身份，未停止进程。',
+              };
+            }
+          }
+          const signalled = stopSession(sessionId);
+          if (!signalled && isPidAlive(pid)) {
+            return {
+              success: false,
+              releaseState: 'failed',
+              pid,
+              errorCode: 'stop-failed',
+              message: '未能向目标会话进程发送停止信号。',
+            };
+          }
+          const exited = await waitForPidExitBounded(pid, 5_000, () => {
+            if (process.platform === 'win32') return;
+            if (pidToTrackedSession.get(pid) !== tracked) return;
+            if (tracked.startedBy === 'daemon' && tracked.childProcess && !tracked.handoff
+              && tracked.childProcess.exitCode === null && tracked.childProcess.signalCode === null) {
+              try {
+                process.kill(-pid, 'SIGKILL');
+                logger.debug(`[DAEMON RUN] Escalated manual sleep stop to SIGKILL for session ${sessionId} (PID ${pid})`);
+              } catch { /* process may have just exited */ }
+            }
+          });
+          if (exited) {
+            if (pidToTrackedSession.has(pid)) onChildExited(pid);
+            return {
+              success: true,
+              releaseState: 'released',
+              pid,
+              message: 'Session process stopped and resources released.',
+            };
+          }
+          return {
+            success: true,
+            releaseState: 'releasing',
+            pid,
+            message: '已发送停止信号，目标进程仍在退出中，可稍后核对或重试释放。',
+          };
+        }
+
+        // Not tracked by this daemon instance: check persisted process record safely.
+        const saved = readPersistedSessionProcess(sessionId);
+        if (!saved || saved.metadata.machineId !== machineId
+          || observePersistedProcess(saved, machineId, bootTimeMs) === 'stopped') {
+          return {
+            success: true,
+            releaseState: 'released',
+            alreadyExited: true,
+            message: 'Session process is not running.',
+          };
+        }
+
+        const pid = saved.metadata.hostPid;
+        const fullSaved = readPersistedSession(sessionId);
+        if (!pid || !Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) {
+          return {
+            success: true,
+            releaseState: 'released',
+            alreadyExited: true,
+            message: 'Session process has already exited.',
+          };
+        }
+
+        const savedPath = fullSaved?.metadata.path;
+        const savedFlavor = fullSaved?.metadata.flavor;
+        const verifiedTask = savedPath
+          ? readPreviousCodexTaskProcess(pid, savedPath, savedFlavor, win32LaunchBindings)
+          : undefined;
+        const verifiedOrdinary = !verifiedTask && savedPath && fullSaved?.sleepGeneration
+          ? readOrdinarySleepProcess(pid, savedPath, fullSaved.sleepGeneration, win32LaunchBindings)
+          : undefined;
+        if (!verifiedTask && !verifiedOrdinary) {
+          return {
+            success: false,
+            releaseState: 'failed',
+            pid,
+            errorCode: 'unowned-process',
+            message: '无法核验旧守护进程遗留进程的归属，未停止进程。',
+          };
+        }
+
+        if (process.platform === 'win32') {
+          try {
+            spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          } catch {
+            return {
+              success: false,
+              releaseState: 'failed',
+              pid,
+              errorCode: 'stop-failed',
+              message: '未能停止已核验的旧会话进程。',
+            };
+          }
+        } else {
+          try {
+            process.kill(-pid, 'SIGTERM');
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+              return {
+                success: false,
+                releaseState: 'failed',
+                pid,
+                errorCode: 'stop-failed',
+                message: '未能停止已核验的旧会话进程。',
+              };
+            }
+          }
+        }
+
+        const exited = await waitForPidExitBounded(pid, 5_000, () => {
+          if (process.platform === 'win32' || !savedPath) return;
+          const stillVerified = verifiedTask
+            ? isDeepStrictEqual(readPreviousCodexTaskProcess(pid, savedPath, savedFlavor, win32LaunchBindings), verifiedTask)
+            : isDeepStrictEqual(readOrdinarySleepProcess(pid, savedPath, fullSaved?.sleepGeneration, win32LaunchBindings), verifiedOrdinary);
+          if (stillVerified) {
+            try { process.kill(-pid, 'SIGKILL'); } catch { /* exited */ }
+          }
+        });
+        return exited
+          ? { success: true, releaseState: 'released', pid, message: 'Verified previous session process stopped.' }
+          : { success: true, releaseState: 'releasing', pid, message: '已发送停止信号，目标进程仍在退出中，可稍后核对或重试释放。' };
+      })().finally(() => {
+        manualSleepsInFlight.delete(sessionId);
+      });
+      manualSleepsInFlight.set(sessionId, run);
+      return run;
+    };
+
     // Handle child process exit — preserve session data for resume
     const onChildExited = (pid: number) => {
       pidToSpawnFailure.get(pid)?.(`Session process ${pid} exited before connecting.`);
@@ -2030,6 +2283,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       spawnSession,
       resumeSession,
       wakeSleepingCodex: requestWakeCheck,
+      manualSleepSession,
       stopSession,
       requestShutdown: () => requestShutdown('happy-app')
     };

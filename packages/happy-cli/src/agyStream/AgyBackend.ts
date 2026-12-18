@@ -663,6 +663,22 @@ export class AgyBackend implements AgentBackend {
     return undefined;
   }
 
+  /**
+   * True when the persistent AGY subprocess has already exited cleanly (for
+   * example after an idle abort or EOF) while no turn, restart, or unconfirmed
+   * cancellation is active. In this state the runner still holds the saved
+   * conversation ID and can safely sleep once process-group checks pass.
+   */
+  isIdleWithoutChild(): boolean {
+    return !this.child
+      && !this.isStartingChild
+      && !this.isTurnRunning
+      && !this.pendingModelRestart
+      && !this.stopping
+      && !this.cancellationUnconfirmed
+      && !this.hasPendingTools();
+  }
+
   hasPendingTools(): boolean {
     return Array.from(this.liveParsers.values()).some(parser => parser.hasPendingTools);
   }
@@ -705,7 +721,7 @@ export class AgyBackend implements AgentBackend {
 export async function hasSavedAgyConversation(cwd: string, id: string): Promise<boolean> {
   if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
   const { stdout } = await promisify(execFile)(resolveAgyBin(), ['conversations', 'list', '--limit', '0'], {
-    cwd, timeout: 5000, maxBuffer: 1024 * 1024,
+    cwd, timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
   });
   return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
 }

@@ -319,7 +319,7 @@ async function win32TaskRunnerProcessesIdle(
 
 async function win32TaskBackendIdle(
     scope: RunnerScope,
-    backend: number | string,
+    backend: number | string | null,
     bridge?: { entrypoint: string; url: string },
 ): Promise<ProcessProbe> {
     const runnerPID = process.pid;
@@ -347,25 +347,27 @@ async function win32TaskBackendIdle(
         }
 
         let backendProc: Win32ProcessRecord | undefined;
-        for (const child of descendants) {
-            if (child.parentPid !== runnerPID) continue;
-            const matches = typeof backend === 'number'
-                ? child.pid === backend
-                : Boolean(child.executablePath && sameHostPath(child.executablePath, backend, 'win32'));
-            if (matches) {
-                backendProc = child;
-                break;
+        if (backend !== null) {
+            for (const child of descendants) {
+                if (child.parentPid !== runnerPID) continue;
+                const matches = typeof backend === 'number'
+                    ? child.pid === backend
+                    : Boolean(child.executablePath && sameHostPath(child.executablePath, backend, 'win32'));
+                if (matches) {
+                    backendProc = child;
+                    break;
+                }
+            }
+            if (!backendProc || (backendProc.ownerSid && backendProc.ownerSid !== snapshot.currentOwnerSid)) {
+                return blocked('transport-missing', pid);
             }
         }
-        if (!backendProc || (backendProc.ownerSid && backendProc.ownerSid !== snapshot.currentOwnerSid)) {
-            return blocked('transport-missing', pid);
-        }
 
-        const allowedOwners = new Set<number>([runnerPID, backendProc.pid]);
+        const allowedOwners = new Set<number>(backendProc ? [runnerPID, backendProc.pid] : [runnerPID]);
         for (const child of descendants) {
-            if (child.pid === backendProc.pid) continue;
+            if (backendProc && child.pid === backendProc.pid) continue;
             pid = child.pid;
-            if (bridge && child.parentPid === backendProc.pid && isWin32BridgeProcess(child, bridge.entrypoint, bridge.url)) {
+            if (bridge && backendProc && child.parentPid === backendProc.pid && isWin32BridgeProcess(child, bridge.entrypoint, bridge.url)) {
                 allowedOwners.add(child.pid);
                 continue;
             }
@@ -564,9 +566,12 @@ export async function taskRunnerProcessesIdle(
     }
 }
 
-export function taskBackendIdle(scope: RunnerScope, backend: number | string, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
+export function taskBackendIdle(scope: RunnerScope, backend: number | string | null, bridge?: { entrypoint: string; url: string }): Promise<ProcessProbe> {
     if (isWin32HostOrTest()) {
         return win32TaskBackendIdle(scope, backend, bridge);
+    }
+    if (backend === null) {
+        return taskProcessesIdle(scope, null);
     }
     return taskProcessesIdle(scope, (pid, path) => typeof backend === 'number'
         ? Promise.resolve(pid === backend)
@@ -574,7 +579,7 @@ export function taskBackendIdle(scope: RunnerScope, backend: number | string, br
 }
 
 async function taskProcessesIdle(
-    scope: RunnerScope, isBackend: (pid: number, path: string) => Promise<boolean>,
+    scope: RunnerScope, isBackend: ((pid: number, path: string) => Promise<boolean>) | null,
     companion?: { entrypoint: string; url: string; parent: number },
 ): Promise<ProcessProbe> {
     const runnerPID = process.pid;
@@ -598,7 +603,7 @@ async function taskProcessesIdle(
                 const child = await readLiveProcess(pid);
                 if (!child) continue;
                 parents.add(child.parent);
-                if (!transport && child.parent === runnerPID && child.group === runnerPID && await isBackend(pid, path)) {
+                if (isBackend && !transport && child.parent === runnerPID && child.group === runnerPID && await isBackend(pid, path)) {
                     if (child.start < runnerStartedAt) return blocked('transport-owner');
                     transport = child;
                     continue;
@@ -621,12 +626,14 @@ async function taskProcessesIdle(
                 if (!gone(error) || await readLiveProcess(pid)) return blocked('process-read', pid);
             }
         }
-        if (!transport) return blocked('transport-missing');
-        if (!await stillSame(transport) || !await isBackend(transport.pid, procPath(transport.pid))) return blocked('identity-changed');
-        for (const bridge of bridges) {
-            if (bridge.start < transport.start) return blocked('transport-owner');
-            if (parents.has(bridge.pid)) return blocked('helper-active', bridge.pid);
-            if (!await stillSame(bridge)) return blocked('identity-changed');
+        if (isBackend) {
+            if (!transport) return blocked('transport-missing');
+            if (!await stillSame(transport) || !await isBackend(transport.pid, procPath(transport.pid))) return blocked('identity-changed');
+            for (const bridge of bridges) {
+                if (bridge.start < transport.start) return blocked('transport-owner');
+                if (parents.has(bridge.pid)) return blocked('helper-active', bridge.pid);
+                if (!await stillSame(bridge)) return blocked('identity-changed');
+            }
         }
         return { idle: true };
     } catch {

@@ -139,10 +139,20 @@ export type ResumeFallback = z.infer<typeof ResumeFallbackSchema>;
 
 export type ResumeSessionOptions = { model?: string; permissionMode?: string; fallback?: ResumeFallback; fallbackReason?: string };
 
+export type ManualSleepSessionResult = {
+    success: boolean;
+    releaseState: 'released' | 'releasing' | 'failed';
+    alreadyExited?: boolean;
+    pid?: number;
+    errorCode?: string;
+    message: string;
+};
+
 type MachineRpcHandlers = {
     automationControl?: (input: unknown) => Promise<unknown>;
     modelProviders?: (input: unknown) => Promise<unknown>;
     wakeSleepingCodex?: (sessionId: string) => void;
+    manualSleepSession?: (sessionId: string) => Promise<ManualSleepSessionResult>;
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
     resumeSession?: (sessionId: string, options?: ResumeSessionOptions) => Promise<SpawnSessionResult>;
     stopSession: (sessionId: string) => boolean;
@@ -248,6 +258,7 @@ export class ApiMachineClient {
         automationControl,
         modelProviders,
         wakeSleepingCodex,
+        manualSleepSession,
         spawnSession,
         resumeSession,
         stopSession,
@@ -258,6 +269,13 @@ export class ApiMachineClient {
         if (wakeSleepingCodex) this.rpcHandlerManager.registerHandler('wake-sleeping-codex', params => {
             wakeSleepingCodex(requireNonEmptyString(params?.sessionId, 'sessionId'));
             return { received: true };
+        });
+        if (manualSleepSession) this.rpcHandlerManager.registerHandler('manual-sleep-session', async (params: any) => {
+            const sessionId = requireNonEmptyString(params?.sessionId, 'sessionId');
+            if (sessionId.length > 256) {
+                throw new Error('sessionId is invalid');
+            }
+            return await manualSleepSession(sessionId);
         });
         this.resumeSessionHandler = resumeSession ?? null;
 

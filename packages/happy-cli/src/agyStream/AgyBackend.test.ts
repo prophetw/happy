@@ -1092,6 +1092,23 @@ describe('stream-json transport termination', () => {
       await expect(pending).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed', message: expect.stringContaining('未能确认') });
       await expect(backend.sendPrompt('/work', 'continue')).rejects.toMatchObject({ errorCode: 'agyTurnUnconfirmed' });
       expect(spawn).toHaveBeenCalledOnce();
+      expect(backend.isIdleWithoutChild()).toBe(false);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('reports isIdleWithoutChild() after a completed turn when the persistent child exits cleanly via idle abort', async () => {
+    const { backend, pending, child, stdout, result } = await fixture();
+    (child as any).pid = 4242;
+    stdout.emit('data', result + '\n');
+    await pending;
+    expect(backend.idleProcessPID()).toBe(4242);
+    expect(backend.isIdleWithoutChild()).toBe(false);
+
+    // Simulate idle abort (as in real case cmxrl920a1ac4lg16pyjq6qfz)
+    await backend.cancel();
+    child.emit('exit', null, 'SIGTERM');
+    expect(backend.idleProcessPID()).toBeUndefined();
+    expect(backend.isIdleWithoutChild()).toBe(true);
+    expect(backend.getConversationId()).toBe('fixture');
   });
 });

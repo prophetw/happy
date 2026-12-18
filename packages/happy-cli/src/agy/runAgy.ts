@@ -27,7 +27,7 @@ import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
 import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
-import { registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
+import { applyManualSleepMetadata, registerSleepSessionHandler, sleepPolicyReasonMessage } from '@/daemon/registerSleepSessionHandler';
 import { connectionState } from '@/utils/serverConnectionErrors';
 import { MessageBuffer } from '@/ui/ink/messageBuffer';
 import { AgyDisplay } from '@/ui/ink/AgyDisplay';
@@ -277,11 +277,40 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     messageQueue.close();
     await handleAbort();
   });
-  registerSleepSessionHandler(session.rpcHandlerManager, async () => ({
-    success: false,
-    reason: metadata.sleep?.reason ?? 'unsupported-executor',
-    message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
-  }));
+  let manualForceSleep = false;
+  registerSleepSessionHandler(session.rpcHandlerManager, async (params) => {
+    if (params?.force) {
+      const interrupted = Boolean(thinking || params.interrupted === true);
+      manualForceSleep = true;
+      shouldExit = true;
+      session.pauseMessageReception();
+      messageQueue.close();
+      if (thinking) await handleAbort();
+      try {
+        await session.updateMetadata(current => applyManualSleepMetadata(current, {
+          policy: metadata.sleep,
+          interrupted,
+          nativeContinuity: 'fresh-context',
+        }), true);
+      } catch (error) {
+        logger.debug('[agy] Failed to stamp forced manual sleep metadata:', error);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return {
+        success: true,
+        status: 'sleeping',
+        pid: process.pid,
+        forced: true,
+        interrupted,
+        message: 'Session is entering manual sleep.',
+      };
+    }
+    return {
+      success: false,
+      reason: metadata.sleep?.reason ?? 'unsupported-executor',
+      message: sleepPolicyReasonMessage(metadata.sleep?.reason ?? 'unsupported-executor'),
+    };
+  });
 
   try {
     await backend.startSession();
@@ -335,14 +364,21 @@ export async function runAgy(opts: RunAgyOptions): Promise<void> {
     inkInstance?.unmount();
 
     try {
-      session.updateMetadata((currentMetadata) => ({
-        ...currentMetadata,
-        lifecycleState: 'archived',
-        lifecycleStateSince: Date.now(),
-        archivedBy: 'cli',
-        archiveReason: 'Session ended',
-      }));
-      session.sendSessionDeath();
+      const sleepingExit = Boolean(manualForceSleep || session.getMetadata()?.lifecycleState === 'sleeping');
+      if (!sleepingExit) {
+        session.updateMetadata((currentMetadata) => (
+          currentMetadata.lifecycleState === 'sleeping'
+            ? currentMetadata
+            : {
+              ...currentMetadata,
+              lifecycleState: 'archived',
+              lifecycleStateSince: Date.now(),
+              archivedBy: 'cli',
+              archiveReason: 'Session ended',
+            }
+        ));
+      }
+      session.sendSessionDeath(sleepingExit);
       await session.flush();
       await session.close();
     } catch (error) {
