@@ -13,7 +13,7 @@ import { discardDotsWorkspaceCommand, isPreEnqueueDotsRejection, isTerminalDotsW
     saveDotsWorkspaceCommand, saveReconciledDotArchive, settleDotsWorkspaceCommand, subscribeDotsWorkspaceCommand,
     type DotsWorkspaceCommandState, type DotWorkAction, type ReconciledDotArchive } from '@/sync/dotsWorkspaceCommand';
 import { getServerUrl } from '@/sync/serverConfig';
-import { dotProjectError, dotsWorkspaceCommandTarget, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
+import { dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, retiredDotSessionIds, projectTestloopDotsMessages, readTestloopDotsMetadata,
     isOlderDotsWorkspaceSnapshot, mergeDotsWorkspaceRead, mergeDotsWorkspaceReceipt, needsWorkRefresh, type TestloopDotsSnapshot, type DotsWorkspaceCommand } from '@/sync/testloopDots';
 
 export type PendingReceiptStatus = 'pending' | 'queued' | 'processing' | 'unknown' | 'unconfirmed';
@@ -40,7 +40,13 @@ type ReceiptCheck = {
     exhausted: boolean;
     nextRetryAt: number | null;
 };
-type CommandFeedback = { target: string | undefined; error?: string; notice?: string };
+type CommandFeedback = {
+    target: string | undefined;
+    error?: string;
+    notice?: string;
+    warnings?: string[];
+    clonedDotId?: string;
+};
 type Deletion = { requestId: string; revision: number; id: string; sessionId: string };
 const emptyJournal: DotsWorkspaceCommandState[] = [];
 const emptyReconciledArchives: ReconciledDotArchive[] = [];
@@ -822,7 +828,10 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         ? Object.values(archiveIssuesByDot).map(issue => ({ ...issue, pending: archivePendingIds.includes(issue.dotId) }))
         : [];
 
-    const feedback = ready ? states.flatMap<CommandFeedback>(({ command, result }) => {
+    const observedOrder = [...observed];
+    const orderedStates = [...states].sort((left, right) =>
+        observedOrder.indexOf(left.command.requestId) - observedOrder.indexOf(right.command.requestId));
+    const rawFeedback = ready ? orderedStates.flatMap<CommandFeedback>(({ command, result }) => {
         if (!result || !visible(command) || !observed.has(command.requestId)
             || command.action === 'update' && command.dotSessionId && !command.expectedEditVersion) return [];
         const target = dotsWorkspaceCommandTarget(command);
@@ -839,11 +848,29 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
                 ? [{ target, notice: '已清空旧聊天并重置模型上下文；长期记忆、Dot 身份、模型设置、授权和独立任务保留。' }]
                 : [{ target, error: '后台已接受清空，但最新列表尚未确认原 Dot 与会话仍存在，请刷新核对。' }];
         }
+        if (command.action === 'clone') {
+            const cloneResult = result.snapshot?.cloneResult;
+            const warnings = cloneResult?.warnings?.length ? cloneResult.warnings.map(formatDotCloneWarning) : undefined;
+            const clonedDotId = cloneResult?.clonedDotId;
+            return [{
+                target,
+                notice: `已复制创建「${command.name}」。`,
+                ...(warnings ? { warnings } : {}),
+                ...(clonedDotId ? { clonedDotId } : {}),
+            }];
+        }
         if (command.action === 'update' && !command.name) return [{ target, notice: '已更新 Dot 设置。' }];
         return [{ target, notice: command.action === 'create' ? `已创建「${command.name}」。` : `已更新「${command.name}」。` }];
     }) : [];
+    const latestFeedbackByTarget = new Map<string | undefined, CommandFeedback>();
+    for (const item of rawFeedback) {
+        latestFeedbackByTarget.delete(item.target);
+        latestFeedbackByTarget.set(item.target, item);
+    }
+    const feedback = [...latestFeedbackByTarget.values()];
+    const latestNotice = feedback.findLast(result => result.notice);
     const workspaceError = error ?? (ready ? readError : null);
-    const errorFor = (dotId?: string) => feedback.find(result => result.target === dotId)?.error ?? workspaceError;
+    const errorFor = (dotId?: string) => latestFeedbackByTarget.get(dotId)?.error ?? workspaceError;
     const refresh = () => {
         if (!ready) {
             setReload(value => value + 1);
@@ -855,7 +882,9 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
         ready, projection: ready ? raw : null, pendingCommands, pendingFor, refreshing: ready && refreshing,
         stale: ready && (!online || readError !== null || staleWork),
         error: feedback.findLast(result => result.error)?.error ?? workspaceError, errorFor,
-        notice: feedback.findLast(result => result.notice)?.notice ?? null,
+        notice: latestNotice?.notice ?? null,
+        warnings: latestNotice?.warnings ?? [],
+        clonedDotId: latestNotice?.clonedDotId ?? null,
         archiveError: archiveIssues[0]?.message ?? null,
         archiveIssues,
         archivePending: ready && archivePendingIds.length > 0,

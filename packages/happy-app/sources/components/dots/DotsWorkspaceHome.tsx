@@ -36,9 +36,106 @@ function DotsErrorBanner({ message, children }: { message: string; children?: Re
     </View>;
 }
 
-function DotRow({ dot, projects, machineLabel, onOpen, onEdit, disabled }: {
+function DotsWarningBanner({ messages }: { messages: readonly string[] }) {
+    const { theme } = useUnistyles();
+    return <View testID="dots-clone-warning-banner" accessibilityLiveRegion="polite" style={{ gap: 6, padding: 12, borderRadius: 10, borderWidth: 1,
+        backgroundColor: theme.colors.box.warning.background, borderColor: theme.colors.box.warning.border }}>
+        <Text style={{ color: theme.colors.box.warning.text, fontSize: 13, fontWeight: '600', lineHeight: 19 }}>部分配置降级提醒</Text>
+        {messages.map((message, index) => (
+            <Text key={`${index}:${message}`} style={{ color: theme.colors.box.warning.text, fontSize: 13, lineHeight: 20 }}>{message}</Text>
+        ))}
+    </View>;
+}
+
+const DOT_CLONE_COPIED_ITEMS = [
+    '指令与接单补充',
+    '派活策略',
+    'MCP 与项目授权',
+    'Dot 级长期记忆',
+] as const;
+
+function DotCloneSummaryCard({ sourceName }: { sourceName: string }) {
+    const { theme } = useUnistyles();
+    return <View testID="dots-clone-summary-card" style={{ gap: 10, padding: 14, borderRadius: 12, borderWidth: 1,
+        borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh }}>
+        <Text style={{ color: theme.colors.text, fontSize: 14, fontWeight: '600', lineHeight: 20 }}>
+            基于「{sourceName}」复制，原 Dot 保持不动
+        </Text>
+        <View style={{ gap: 6 }}>
+            <Text style={{ color: theme.colors.textSecondary, fontSize: 12, fontWeight: '600' }}>默认复制</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {DOT_CLONE_COPIED_ITEMS.map(item => (
+                    <View key={item} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4,
+                        borderRadius: 8, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surface }}>
+                        <Ionicons name="checkmark-circle-outline" size={14} color={theme.colors.textLink} />
+                        <Text style={{ color: theme.colors.text, fontSize: 12 }}>{item}</Text>
+                    </View>
+                ))}
+            </View>
+        </View>
+        <Text style={{ color: theme.colors.textSecondary, fontSize: 12, lineHeight: 18 }}>
+            不复制：TODO、聊天记录、历史任务、临时只读授权
+        </Text>
+    </View>;
+}
+
+function truncateCodePointSafe(text: string, maxUnits: number): string {
+    if (text.length <= maxUnits) return text;
+    let out = '';
+    for (const ch of text) {
+        if (out.length + ch.length > maxUnits) break;
+        out += ch;
+    }
+    return out.trimEnd();
+}
+
+export function suggestClonedDotName(sourceName: string, existingNames: readonly string[]): string {
+    const trimmed = sourceName.trim() || 'Dot';
+    const taken = new Set(existingNames.map(item => item.trim()));
+    for (let index = 1; ; index++) {
+        const suffix = index === 1 ? ' 副本' : ` 副本 ${index}`;
+        const maxBase = Math.max(1, 80 - suffix.length);
+        const base = truncateCodePointSafe(trimmed, maxBase) || 'Dot';
+        const candidate = `${base}${suffix}`;
+        if (!taken.has(candidate)) return candidate;
+    }
+}
+
+export function resolveClonedChatSettings(
+    sourceSettings: TestloopDot['settings'] | undefined,
+    availableAgents: readonly DotConversationAgent[],
+    catalogFor: (targetAgent: DotConversationAgent) => { options: { code: string; thinkingLevels: string[]; defaultThinkingLevel: string }[]; model: string; effort: string },
+): { agent: DotConversationAgent; model: string; effort: string } {
+    const preferredAgent = sourceSettings?.agent ?? 'codex';
+    const candidates = availableAgents.length ? availableAgents : (['codex'] as const);
+    const hasOptions = (targetAgent: DotConversationAgent) => catalogFor(targetAgent).options.length > 0;
+    const nextAgent: DotConversationAgent = candidates.includes(preferredAgent) && hasOptions(preferredAgent)
+        ? preferredAgent
+        : candidates.find(hasOptions) ?? (candidates.includes(preferredAgent) ? preferredAgent : candidates[0]);
+    const catalog = catalogFor(nextAgent);
+    if (!catalog.options.length) {
+        return {
+            agent: nextAgent,
+            model: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.model : 'gpt-6.1-sol',
+            effort: sourceSettings && nextAgent === sourceSettings.agent ? sourceSettings.effort : 'xhigh',
+        };
+    }
+    if (sourceSettings && nextAgent === sourceSettings.agent) {
+        const matched = catalog.options.find(option => option.code === sourceSettings.model);
+        if (matched) {
+            return {
+                agent: nextAgent,
+                model: matched.code,
+                effort: matched.thinkingLevels.includes(sourceSettings.effort) ? sourceSettings.effort : matched.defaultThinkingLevel,
+            };
+        }
+    }
+    return { agent: nextAgent, model: catalog.model, effort: catalog.effort };
+}
+
+function DotRow({ dot, projects, machineLabel, onOpen, onEdit, onClone, disabled }: {
     machineLabel: ReturnType<typeof machineLabels>;
-    dot: TestloopDot; projects?: DotMachineProject[]; onOpen: () => void; onEdit: () => void; disabled: boolean;
+    dot: TestloopDot; projects?: DotMachineProject[]; onOpen: () => void; onEdit: () => void; onClone?: () => void; disabled: boolean;
 }) {
     const { theme } = useUnistyles();
     const session = useSession(dot.sessionId);
@@ -56,6 +153,10 @@ function DotRow({ dot, projects, machineLabel, onOpen, onEdit, disabled }: {
                 <Text style={{ color: session?.thinking ? theme.colors.textLink : theme.colors.textSecondary, fontSize: 12 }}>{status}{dot.settings ? ` · ${dot.settings.agent} / ${dot.settings.model} / ${dot.settings.effort}` : ''}</Text>
             </View><Ionicons name="chevron-forward" size={17} color={theme.colors.textSecondary} />
         </Pressable>
+        {onClone && <Pressable accessibilityRole="button" accessibilityLabel={`复制 ${dot.name}`} disabled={disabled} onPress={onClone}
+            style={({ pressed }) => ({ padding: 12, opacity: disabled || pressed ? 0.5 : 1 })}>
+            <Ionicons name="copy-outline" size={19} color={theme.colors.textSecondary} />
+        </Pressable>}
         <Pressable accessibilityRole="button" accessibilityLabel={`管理 ${dot.name}`} disabled={disabled} onPress={onEdit}
             style={({ pressed }) => ({ padding: 12, opacity: disabled || pressed ? 0.5 : 1 })}>
             <Ionicons name="create-outline" size={19} color={theme.colors.textSecondary} />
@@ -87,6 +188,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const [model, setModel] = React.useState('gpt-6.1-sol'), [effort, setEffort] = React.useState('xhigh');
     const [dispatchChanges, setDispatchChanges] = React.useState<DotDispatchChange[]>([]);
     const [editing, setEditing] = React.useState<TestloopDot | null>(null);
+    const [cloning, setCloning] = React.useState<TestloopDot | null>(null);
+    const [cloneName, setCloneName] = React.useState('');
     const dispatchOptions = useDotDispatchOptions(active ? editing?.id : undefined, data.loadDispatchOptions);
     const editingRef = React.useRef<TestloopDot | null>(null);
     editingRef.current = editing;
@@ -96,7 +199,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const [openError, setOpenError] = React.useState<string | null>(null);
     const [deleteConfirming, setDeleteConfirming] = React.useState(false);
     const formSubmitting = React.useRef(new Set<string | undefined>());
-    const createId = React.useRef<string | null>(null), deleteId = React.useRef<string | null>(null);
+    const createId = React.useRef<string | null>(null), cloneId = React.useRef<string | null>(null), deleteId = React.useRef<string | null>(null);
     const updateIds = React.useRef(new Map<string, string>());
     const compact = width < 760;
     useFocusEffect(React.useCallback(() => {
@@ -106,6 +209,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     React.useEffect(() => {
         if (createId.current && data.projection?.receipts[createId.current]?.ok) {
             createId.current = null; setName(''); setInstruction(''); setWorkerInstruction(''); setCreating(false);
+        }
+    }, [data.projection]);
+    React.useEffect(() => {
+        if (cloneId.current && data.projection?.receipts[cloneId.current]?.ok) {
+            cloneId.current = null; setCloneName(''); setCloning(null);
         }
     }, [data.projection]);
     React.useEffect(() => {
@@ -149,6 +257,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     };
     const [editVersion, setEditVersion] = React.useState<string>();
     const openEdit = React.useCallback((dot: TestloopDot) => {
+        setCreating(false);
+        setCloning(null);
+        setCloneName('');
         setEditVersion(currentData.current.projection?.snapshot?.editVersions?.[dot.id]);
         setAgent(dot.settings?.agent ?? 'codex');
         setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
@@ -159,6 +270,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const openedManagement = React.useRef<string | null>(null);
     const snapshot = data.projection?.snapshot;
     const supportsProjectSelection = snapshot?.projectSelectionEditor === 1;
+    const supportsCloneDot = snapshot?.cloneDotEditor === 1;
     const projects = useDotProjectEditor(Boolean(active && data.ready && supportsProjectSelection && (creating || editing)),
         editing?.id, data.loadProjectOptions, data.resolveProject);
     React.useEffect(() => {
@@ -199,8 +311,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const normalizedEditWorkerInstruction = editWorkerInstruction.trim() ? editWorkerInstruction : '';
     const workerInstructionChanged = supportsWorkerInstruction && !!editing && normalizedEditWorkerInstruction !== savedWorkerInstruction;
     const workerInstructionInput = editing ? editWorkerInstruction : workerInstruction;
-    const workerInstructionTooLong = supportsWorkerInstruction && workerInstructionInput.length > 2000;
+    const workerInstructionTooLong = !cloning && supportsWorkerInstruction && workerInstructionInput.length > 2000;
     const closeEdit = () => { setEditing(null); setEditName(''); setEditInstruction(''); setEditWorkerInstruction(''); };
+    const closeClone = () => { setCloning(null); setCloneName(''); };
     const saveForm = async () => {
         const target = editing?.id;
         if (!canSubmit || !currentData.current.ready || formSubmitting.current.has(target) || currentData.current.pendingFor(target)) return;
@@ -220,6 +333,23 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     ...(chatSettingsChanged ? { settings: { agent: lockedAgent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}),
                     ...(projects.selection ? { projectSelection: projects.selection } : {}),
                     ...(launchChanged ? buildDotDispatchUpdatePayload(scoped, dispatchChanges, dispatchOptions.target) : {}) });
+            } else if (cloning) {
+                cloneId.current = requestId;
+                await currentData.current.submit({
+                    schemaVersion: 1,
+                    requestId,
+                    action: 'clone',
+                    sourceDotId: cloning.id,
+                    name: cloneName.trim(),
+                    settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] },
+                    copyModules: {
+                        instructions: true,
+                        dispatch: true,
+                        mcpAndProjects: true,
+                        memory: true,
+                        todos: false,
+                    },
+                });
             } else {
                 createId.current = requestId;
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
@@ -300,13 +430,33 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         if (!option.thinkingLevels.includes(effort)) setEffort(option.defaultThinkingLevel);
     };
     const openCreate = () => {
+        closeEdit();
+        closeClone();
         selectAgent('codex');
         setWorkerInstruction('');
         setCreating(true);
     };
+    const openClone = (dot: TestloopDot) => {
+        setCreating(false);
+        closeEdit();
+        const existingNames = (currentData.current.projection?.snapshot?.dots ?? []).map(item => item.name);
+        const availableAgents = agentChoices
+            .map(choice => choice.key as DotConversationAgent)
+            .filter(item => !(item === 'agy' && snapshot?.hostedAgentBlocks?.agy));
+        const resolved = resolveClonedChatSettings(dot.settings, availableAgents, chatCatalog);
+        setCloneName(suggestClonedDotName(dot.name, existingNames));
+        setAgent(resolved.agent);
+        setModel(resolved.model);
+        setEffort(resolved.effort);
+        setCloning(dot);
+    };
     const canSubmit = active && data.ready && !formPending && !workerInstructionTooLong && !projects.unfinished && (editing
         ? !!editName.trim() && !!editInstruction.trim() && !editUnchanged && launchValid
-        : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
+        : cloning
+            ? !!cloneName.trim()
+            : !!name.trim() && !!instruction.trim()) && Boolean(chatSettingsValid);
+    const clonedDot = data.clonedDotId ? snapshot?.dots.find(item => item.id === data.clonedDotId) : undefined;
+    const cloneWarnings = data.warnings ?? [];
     const attention = snapshot?.workbench?.dots.flatMap(dot => dot.tasks
         .filter(task => !task.dismissedAt && (task.needsReview || ['awaiting_user', 'awaiting_approval', 'blocked', 'failed'].includes(task.status)))
         .map(task => ({ ...task, dot: snapshot.dots.find(item => item.id === dot.id)! }))) ?? [];
@@ -352,11 +502,26 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         borderWidth: 1, borderColor: theme.colors.box.error.border, justifyContent: 'center', alignItems: 'center' }}>
                     <Text style={{ color: theme.colors.box.error.text, fontWeight: '600' }}>{data.archivePending ? '正在归档…' : '重试本地归档'}</Text></Pressable>
             </DotsErrorBanner>}
-            {data.notice && <Text accessibilityLiveRegion="polite" style={s.muted}>{data.notice}</Text>}
+            {data.notice && <View style={{ gap: 10 }}>
+                <View style={[s.row, { justifyContent: 'space-between' }]}>
+                    <Text accessibilityLiveRegion="polite" style={[s.muted, { flex: 1, minWidth: 160 }]}>{data.notice}</Text>
+                    {clonedDot && <Pressable
+                        testID="dots-clone-quick-open"
+                        accessibilityRole="button"
+                        accessibilityLabel={`立即打开 ${clonedDot.name}`}
+                        disabled={opening === clonedDot.sessionId}
+                        onPress={() => void openDot(clonedDot)}
+                        style={[s.button, { backgroundColor: '#6650b7', opacity: opening === clonedDot.sessionId ? 0.5 : 1 }]}
+                    >
+                        <Text style={{ color: '#fff', fontWeight: '600' }}>立即打开「{clonedDot.name}」</Text>
+                    </Pressable>}
+                </View>
+                {cloneWarnings.length > 0 && <DotsWarningBanner messages={cloneWarnings} />}
+            </View>}
             {data.refreshing && <View style={s.row}><ActivityIndicator /><Text style={s.muted}>正在刷新{snapshot ? '，当前显示上次读取的内容' : ' Dots 列表'}…</Text></View>}
             {data.pendingCommands.map(({ request, message, checking, canAbandon }) => {
                 const name = 'dotId' in request ? snapshot?.dots.find(dot => dot.id === request.dotId)?.name ?? 'Dot' : request.name;
-                const operation = { create: '创建', update: '更新', clear: '清空对话', delete: '删除' }[request.action];
+                const operation = { create: '创建', clone: '复制', update: '更新', clear: '清空对话', delete: '删除' }[request.action];
                 const label = `${operation}「${name}」`;
                 return <View style={s.row} key={request.requestId}>
                     <Text accessibilityLiveRegion="polite" style={s.muted}>{label}。{message}</Text>
@@ -371,6 +536,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {!snapshot ? <Text style={s.muted}>{workspaceError ? 'Dots 列表暂不可用' : '正在读取 Dots 列表…'}</Text> : !snapshot.dots.length ? <Text style={[s.muted, { paddingVertical: 24 }]}>还没有 Dot，创建第一个助理开始交办。</Text>
                         : snapshot.dots.map(dot => <DotRow key={dot.id} dot={dot} machineLabel={machineLabel} projects={snapshot.projectBindings?.[dot.id]}
                             disabled={opening === dot.sessionId} onOpen={() => void openDot(dot)}
+                            onClone={supportsCloneDot ? () => openClone(dot) : undefined}
                             onEdit={() => openEdit(dot)} />)}
                 </View>
                 <View style={[s.attention, { width: compact ? '100%' : 280 }]}><Text style={s.heading}>需要你处理</Text>
@@ -389,12 +555,12 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
             <DotsWorkspacesPanel key={`${session.id}:${workspaceId}`} sessionId={session.id} workspaceId={workspaceId} onClose={() => setManagingWorkspaces(false)} />
         </RNModal>}
         {managingConnections && active && <DotsConnectionsPanel key={`${session.id}:${workspaceId}`} sessionId={session.id} workspaceId={workspaceId} onClose={() => setManagingConnections(false)} />}
-        <RNModal visible={creating || editing !== null} transparent animationType="fade" onRequestClose={() => { setCreating(false); closeEdit(); }}>
+        <RNModal visible={creating || editing !== null || cloning !== null} transparent animationType="fade" onRequestClose={() => { setCreating(false); closeEdit(); closeClone(); }}>
             <View style={{ flex: 1, backgroundColor: '#00000066', justifyContent: 'center', alignItems: 'center', padding: 18 }}>
                 <ScrollView keyboardShouldPersistTaps="handled" style={{ width: '100%', maxWidth: 520, maxHeight: '90%', backgroundColor: theme.colors.surface, borderRadius: 18 }} contentContainerStyle={{ padding: 24, gap: 18 }}>
-                    <Text accessibilityRole="header" style={s.heading}>{editing ? '管理 Dot' : '创建一个 Dot'}</Text>
-                    <Text style={s.muted}>名称</Text><TextInput accessibilityLabel="Dot 名称" value={editing ? editName : name}
-                        onChangeText={editing ? setEditName : setName} maxLength={80} editable={!formPending} style={s.input} />
+                    <Text accessibilityRole="header" style={s.heading}>{editing ? '管理 Dot' : cloning ? '复制 Dot' : '创建一个 Dot'}</Text>
+                    <Text style={s.muted}>名称</Text><TextInput accessibilityLabel="Dot 名称" value={editing ? editName : cloning ? cloneName : name}
+                        onChangeText={editing ? setEditName : cloning ? setCloneName : setName} maxLength={80} editable={!formPending} style={s.input} />
                     {(!editing || editing.settings) && <>
                     {!editing && (claudeAvailable || agyAvailable) && <>
                         <Text style={s.muted}>对话后端</Text>
@@ -416,6 +582,9 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {editing?.settings && preferences.value && !modelOptions.some(option => option.code === editing.settings?.model
                         && option.thinkingLevels.includes(editing.settings.effort)) && <Text style={s.muted}>已保存的对话选择当前不可选。修改其他设置会保留原选择。</Text>}
                     </>}
+                    {cloning ? (
+                        <DotCloneSummaryCard sourceName={cloning.name} />
+                    ) : <>
                     {editing && snapshot?.defaultMachines !== undefined ? (
                         <View testID="dots-form-unified-machine-entry" style={{ gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh }}>
                             <Text style={{ color: theme.colors.text, fontSize: 14, fontWeight: '600' }}>机器、默认派活与快捷目录</Text>
@@ -467,6 +636,18 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         : !supportsProjectSelection && <Text style={s.muted}>{legacyCreateNotice}</Text>}
                     {editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
                         disabled={!data.ready || Boolean(formPending) || deleteConfirming} />}
+                    {editing && supportsCloneDot && <Pressable
+                        testID="dots-form-clone-entry"
+                        accessibilityRole="button"
+                        accessibilityLabel="复制此 Dot"
+                        disabled={!data.ready || Boolean(formPending) || deleteConfirming}
+                        onPress={() => openClone(editing)}
+                        style={[s.button, { flexDirection: 'row', gap: 8, borderWidth: 1, borderColor: theme.colors.divider,
+                            opacity: !data.ready || formPending || deleteConfirming ? 0.5 : 1 }]}
+                    >
+                        <Ionicons name="copy-outline" size={17} color={theme.colors.text} />
+                        <Text style={{ color: theme.colors.text, fontWeight: '600' }}>复制此 Dot</Text>
+                    </Pressable>}
                     {editing && <View style={{ gap: 10, paddingTop: 16, borderTopWidth: 1, borderTopColor: theme.colors.divider }}>
                         <Text style={s.heading}>危险操作</Text>
                         <Text style={s.muted}>删除会逻辑停用 Dot 并解除本地 REST/MCP 绑定；不会删除 Happy 会话、旧聊天或历史审计。</Text>
@@ -476,6 +657,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                             <Text style={{ color: '#c43c32', fontWeight: '600' }}>{deleteConfirming ? '等待确认…' : '删除 Dot'}</Text>
                         </Pressable>
                     </View>}
+                    </>}
                     {data.refreshing && <View style={s.row}><ActivityIndicator /><Text style={s.muted}>正在刷新{snapshot ? '，当前显示上次读取的内容' : ' Dots 列表'}…</Text></View>}
                     {formPending && <View style={{ gap: 10 }}>
                         <Text accessibilityLiveRegion="polite" style={s.muted}>{formPending.message}</Text>
@@ -483,14 +665,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                             <Pressable accessibilityRole="button" accessibilityLabel="核对编辑表单的回执" disabled={formPending.checking}
                                 onPress={() => void data.checkReceipt(formPending.request.requestId)} style={s.button}><Text style={s.muted}>核对回执</Text></Pressable>
                             {formPending.canAbandon && <Pressable accessibilityRole="button" accessibilityLabel="放弃编辑表单的本地等待" disabled={formPending.checking}
-                                onPress={() => void confirmAbandonPending(formPending.request.requestId, editing ? `更新「${editing.name}」` : '创建 Dot')} style={s.button}><Text style={s.muted}>放弃等待</Text></Pressable>}
+                                onPress={() => void confirmAbandonPending(formPending.request.requestId, editing ? `更新「${editing.name}」` : cloning ? `复制「${cloning.name}」` : '创建 Dot')} style={s.button}><Text style={s.muted}>放弃等待</Text></Pressable>}
                         </View>
                     </View>}
                     {formError && <DotsErrorBanner message={formError} />}
-                    <Pressable accessibilityRole="button" accessibilityLabel={editing ? '保存 Dot' : '创建 Dot'} disabled={!canSubmit} onPress={() => void saveForm()}
-                        style={[s.button, { backgroundColor: '#6650b7', opacity: canSubmit ? 1 : 0.5 }]}><Text style={{ color: '#fff' }}>{editing ? '保存修改' : '创建 Dot'}</Text></Pressable>
-                    <Pressable accessibilityRole="button" accessibilityLabel={editing ? '关闭编辑表单' : '关闭创建表单'}
-                        onPress={() => { setCreating(false); closeEdit(); }} style={s.button}><Text style={s.muted}>关闭</Text></Pressable>
+                    <Pressable accessibilityRole="button" accessibilityLabel={editing ? '保存 Dot' : cloning ? '复制 Dot' : '创建 Dot'} disabled={!canSubmit} onPress={() => void saveForm()}
+                        style={[s.button, { backgroundColor: '#6650b7', opacity: canSubmit ? 1 : 0.5 }]}><Text style={{ color: '#fff' }}>{editing ? '保存修改' : cloning ? '确认复制' : '创建 Dot'}</Text></Pressable>
+                    <Pressable accessibilityRole="button" accessibilityLabel={editing ? '关闭编辑表单' : cloning ? '关闭复制表单' : '关闭创建表单'}
+                        onPress={() => { setCreating(false); closeEdit(); closeClone(); }} style={s.button}><Text style={s.muted}>关闭</Text></Pressable>
                 </ScrollView>
             </View>
         </RNModal>

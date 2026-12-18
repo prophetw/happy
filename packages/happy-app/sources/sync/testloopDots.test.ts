@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
+import { dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
     TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkQueueReason, testloopWorkStatus } from './testloopDots';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
@@ -411,4 +411,58 @@ it('maps pre-dispatch denial reasons concretely without misattributing them to a
     expect(testloopWorkQueueReason('PROJECT_PATH_CHANGED')).toContain('项目目录路径');
     expect(testloopWorkQueueReason('WORKTREE_BINDING_CHANGED')).toContain('工作目录绑定');
     expect(testloopWorkQueueReason('authorization_revoked')).toContain('执行授权已失效');
+});
+
+it('validates clone commands, snapshot cloneResult/cloneDotEditor, shared create target slot, and Chinese error/warning mappings', () => {
+    const cloneReq = {
+        schemaVersion: 1 as const,
+        requestId: otherRequest,
+        action: 'clone' as const,
+        sourceDotId: dot.id,
+        name: '写作助理 副本',
+        settings: { agent: 'claude' as const, model: 'claude-sonnet', effort: 'high' as const },
+        copyModules: { instructions: true, dispatch: true, mcpAndProjects: true, memory: true, todos: false },
+    };
+    expect(TestloopDotsRequestSchema.parse(cloneReq)).toEqual(cloneReq);
+    expect(dotsWorkspaceCommandTarget(cloneReq)).toBeUndefined();
+    expect(() => TestloopDotsRequestSchema.parse({ ...cloneReq, extraField: 1 })).toThrow();
+    expect(() => TestloopDotsRequestSchema.parse({ ...cloneReq, name: 'x'.repeat(81) })).toThrow();
+    expect(() => TestloopDotsRequestSchema.parse({ ...cloneReq, sourceDotId: 'not-a-uuid' })).toThrow();
+
+    const clonedDot = {
+        id: '66666666-6666-4666-8666-666666666666',
+        name: '写作助理 副本',
+        instruction: dot.instruction,
+        sessionId: 'dot-session-clone',
+        status: 'active' as const,
+        settings: cloneReq.settings,
+    };
+    const projected = projectTestloopDotsMessages([agent(snapshot({
+        revision: 2,
+        requestId: otherRequest,
+        cloneDotEditor: 1,
+        dots: [dot, clonedDot],
+        cloneResult: {
+            sourceDotId: dot.id,
+            clonedDotId: clonedDot.id,
+            copiedModules: ['instructions', 'dispatch', 'mcpAndProjects', 'memory'],
+            skippedModules: ['todos'],
+            warnings: [{ module: 'mcpAndProjects', code: 'dot_access_clone_fallback_restricted', message: '4090Wsl2' }],
+        },
+    }))], workspaceId);
+    expect(projected.snapshot?.cloneDotEditor).toBe(1);
+    expect(projected.snapshot?.cloneResult).toEqual({
+        sourceDotId: dot.id,
+        clonedDotId: clonedDot.id,
+        copiedModules: ['instructions', 'dispatch', 'mcpAndProjects', 'memory'],
+        skippedModules: ['todos'],
+        warnings: [{ module: 'mcpAndProjects', code: 'dot_access_clone_fallback_restricted', message: '4090Wsl2' }],
+    });
+
+    expect(dotProjectError('dot_clone_source_not_found')).toContain('源 Dot');
+    expect(dotProjectError('dot_clone_unsupported')).toContain('尚未支持复制');
+    expect(dotProjectError('dot_clone_control_unavailable')).toContain('Control');
+    expect(dotProjectError('dot_access_clone_fallback_restricted')).toContain('降级为受限状态');
+    expect(formatDotCloneWarning({ module: 'mcpAndProjects', code: 'dot_access_clone_fallback_restricted' })).toContain('降级为受限状态');
+    expect(formatDotCloneWarning({ module: 'memory', code: 'custom_code', message: '2 条记忆跳过' })).toBe('Dot 级长期记忆：2 条记忆跳过');
 });

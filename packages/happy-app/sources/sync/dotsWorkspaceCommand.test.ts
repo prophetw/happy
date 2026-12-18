@@ -299,5 +299,81 @@ it('persists reconciled archive markers per account/scope idempotently and class
     mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'assistant_dots_operation_failed' });
     await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, command))
         .rejects.toSatisfy((err: unknown) => err instanceof DotsWorkspaceCommandRejectedError && !isPreEnqueueDotsRejection(err));
+    for (const cloneRejection of ['dot_clone_source_not_found', 'dot_clone_unsupported', 'dot_clone_control_unavailable']) {
+        mocks.rpc.mockResolvedValueOnce({ ok: false, error: cloneRejection });
+        await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, command))
+            .rejects.toSatisfy((err: unknown) => err instanceof DotsWorkspaceCommandRejectedError && isPreEnqueueDotsRejection(err));
+    }
     off();
+});
+
+it('isolates clone commands under dot-clone: prefix, shares create concurrency slot, and validates cloneResult receipts', async () => {
+    const bound = scope();
+    const scopePrefix = JSON.stringify([bound.encryption.anonID, bound.serverUrl, bound.sessionId, workspaceId]);
+    const clonedDotId = '55555555-5555-4555-8555-555555555555';
+    const cloneCommand = {
+        schemaVersion: 1 as const,
+        requestId: otherRequest,
+        action: 'clone' as const,
+        sourceDotId: dotId,
+        name: '助理 副本',
+        settings: { agent: 'claude' as const, model: 'claude-sonnet', effort: 'high' as const },
+        copyModules: { instructions: true, dispatch: true, mcpAndProjects: true, memory: true, todos: false },
+    };
+
+    // Pending create blocks clone on shared undefined target slot
+    await saveDotsWorkspaceCommand(bound, command);
+    await expect(saveDotsWorkspaceCommand(bound, cloneCommand)).rejects.toThrow('dots_command_pending');
+    await settleDotsWorkspaceCommand(bound, command, applied);
+
+    // Clone persists under dot-clone: prefix without touching legacy create keys
+    const legacyKeysBefore = [...mocks.values.keys()].filter(k => k === scopePrefix || k.startsWith(scopePrefix + ':'));
+    await expect(saveDotsWorkspaceCommand(bound, cloneCommand)).resolves.toBe(true);
+    const legacyKeysAfter = [...mocks.values.keys()].filter(k => k === scopePrefix || k.startsWith(scopePrefix + ':'));
+    expect(legacyKeysAfter).toEqual(legacyKeysBefore);
+    expect([...mocks.values.keys()]).toContain(`dot-clone:${scopePrefix}:create`);
+    await expect(loadDotsWorkspaceCommandStates(bound)).resolves.toContainEqual({ command: cloneCommand });
+
+    // Pending clone blocks concurrent create
+    await expect(saveDotsWorkspaceCommand(bound, { ...command, requestId: clonedDotId })).rejects.toThrow('dots_command_pending');
+
+    // Validate cloneResult checks on applied receipts
+    const clonedDot = { id: clonedDotId, name: '助理 副本', instruction: '整理通知', sessionId: 'dot-session-clone', status: 'active' as const };
+    const validCloneApplied = {
+        schemaVersion: 1 as const,
+        workspaceId,
+        requestId: cloneCommand.requestId,
+        status: 'applied' as const,
+        error: null,
+        snapshot: {
+            ...snapshot,
+            requestId: cloneCommand.requestId,
+            revision: 2,
+            dots: [dot, clonedDot],
+            cloneResult: {
+                sourceDotId: dotId,
+                clonedDotId,
+                copiedModules: ['instructions', 'dispatch', 'mcpAndProjects', 'memory'] as ('instructions' | 'dispatch' | 'mcpAndProjects' | 'memory' | 'todos')[],
+                skippedModules: ['todos'] as ('instructions' | 'dispatch' | 'mcpAndProjects' | 'memory' | 'todos')[],
+            },
+        },
+    };
+    mocks.rpc.mockResolvedValueOnce({ ok: true, data: validCloneApplied });
+    await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, cloneCommand)).resolves.toEqual(validCloneApplied);
+
+    // Mismatched sourceDotId or missing clonedDotId in snapshot.dots must be rejected
+    for (const badCloneResult of [
+        { sourceDotId: workspaceId, clonedDotId, copiedModules: ['instructions'] },
+        { sourceDotId: dotId, clonedDotId: workspaceId, copiedModules: ['instructions'] },
+    ]) {
+        mocks.rpc.mockResolvedValueOnce({
+            ok: true,
+            data: { ...validCloneApplied, snapshot: { ...validCloneApplied.snapshot, cloneResult: badCloneResult } },
+        });
+        await expect(requestDotsWorkspaceCommand(bound.sessionId, workspaceId, cloneCommand)).rejects.toThrow('dots_command_invalid_response');
+    }
+
+    await settleDotsWorkspaceCommand(bound, cloneCommand, validCloneApplied);
+    const loaded = await loadDotsWorkspaceCommandStates(bound);
+    expect(loaded.find(item => item.command.requestId === cloneCommand.requestId)?.result).toEqual(validCloneApplied);
 });

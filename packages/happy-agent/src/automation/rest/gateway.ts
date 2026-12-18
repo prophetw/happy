@@ -3,7 +3,7 @@ import { createPublicKey, randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { hash, type CreateAttempt } from '../journal';
 import { canonicalBody, serviceClientFingerprint, verifyProof } from './auth';
-import { accessChange, assertDirectory, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
+import { accessChange, accessClone, assertDirectory, cloneAccess, dotIdentity, readAccess, writeAccess, rememberRevocation, rememberGrantRevocation, limited } from './dotAccess';
 import { DirectorySelections, resolveDirectoriesSchema } from './directories';
 import {
     HostReadManager,
@@ -548,6 +548,12 @@ export function createGateway(options: GatewayOptions) {
         }
         if (!activeWorkers.includes(worker)) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
         return ok(writeAccess(store, userID, input));
+    });
+    app.post(`${base}/dot-access/clone`, async req => {
+        const userID = await owner(req);
+        limit(`dot-access-clone:${userID}`, 60);
+        const input = accessClone.parse(req.body);
+        return ok(cloneAccess(store, userID, input));
     });
     app.get(`${base}/host-read/machines`, async req => {
         const userID = await owner(req);

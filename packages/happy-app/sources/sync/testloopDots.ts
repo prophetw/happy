@@ -75,6 +75,30 @@ const dispatchOptions = dotDispatchDefaults.partial().extend({ confirmed: z.bool
 const dotAgentSchema = z.enum(['codex', 'claude', 'agy']);
 export type DotConversationAgent = z.infer<typeof dotAgentSchema>;
 const modelSettings = z.object({ agent: dotAgentSchema.default('codex'), model: z.string().min(1), effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']) }).strict();
+export const dotCloneModuleSchema = z.enum(['instructions', 'dispatch', 'mcpAndProjects', 'memory', 'todos']);
+export type DotCloneModule = z.infer<typeof dotCloneModuleSchema>;
+export const dotCloneModulesSchema = z.object({
+    instructions: z.boolean().optional(),
+    dispatch: z.boolean().optional(),
+    mcpAndProjects: z.boolean().optional(),
+    memory: z.boolean().optional(),
+    todos: z.boolean().optional(),
+}).strict();
+export type DotCloneModules = z.infer<typeof dotCloneModulesSchema>;
+export const dotCloneWarningSchema = z.object({
+    module: dotCloneModuleSchema,
+    code: z.string().min(1).max(120),
+    message: z.string().min(1).max(300).optional(),
+}).strict();
+export type DotCloneWarning = z.infer<typeof dotCloneWarningSchema>;
+export const dotCloneResultSchema = z.object({
+    sourceDotId: uuid,
+    clonedDotId: uuid,
+    copiedModules: z.array(dotCloneModuleSchema).max(8),
+    skippedModules: z.array(dotCloneModuleSchema).max(8).optional(),
+    warnings: z.array(dotCloneWarningSchema).max(16).optional(),
+}).strict();
+export type DotCloneResult = z.infer<typeof dotCloneResultSchema>;
 const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
@@ -110,8 +134,25 @@ const projectErrors: Record<string, string> = {
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
     WORKER_UNAVAILABLE: '目标机器当前离线或 Worker 未响应，暂无法校验默认执行器配置。',
     hosted_task_override_mismatch: '单次指定的机器、目录或模型与实际派活参数不一致。',
+    dot_clone_source_not_found: '未找到要复制的源 Dot，可能已被删除，请刷新列表后重试。',
+    dot_clone_unsupported: '当前宿主版本尚未支持复制 Dot，请升级宿主后重试。',
+    dot_clone_control_unavailable: '无法连接 Control 服务复制项目目录授权，请检查控制服务状态后重试。',
+    dot_access_clone_fallback_restricted: '部分机器目录访问限制未能自动复制，已降级为受限状态；请在新 Dot 中重新核对机器目录授权。',
 };
 export const dotProjectError = (code: string) => Object.hasOwn(projectErrors, code) ? projectErrors[code] : undefined;
+const dotCloneModuleLabels: Record<DotCloneModule, string> = {
+    instructions: '指令与接单补充',
+    dispatch: '派活策略',
+    mcpAndProjects: 'MCP 与项目授权',
+    memory: 'Dot 级长期记忆',
+    todos: 'TODO',
+};
+export function formatDotCloneWarning(warning: DotCloneWarning): string {
+    const mapped = dotProjectError(warning.code);
+    if (mapped) return mapped;
+    if (warning.message) return `${dotCloneModuleLabels[warning.module]}：${warning.message}`;
+    return `${dotCloneModuleLabels[warning.module]}未能完整复制（${warning.code}）。`;
+}
 
 const dotProjectSelection = z.object({
     revision: dotProjectRevision,
@@ -126,6 +167,9 @@ export const TestloopDotsRequestSchema = z.discriminatedUnion('action', [
         name: z.string().trim().min(1).max(80), instruction: dotWorkspaceInstruction,
         workerInstruction: dotWorkspaceWorkerInstruction.optional(), settings: modelSettings.optional(),
         projectSelection: z.union([dotProjectSelection, z.object({ projects: z.tuple([]) }).strict()]).optional() }).strict(),
+    z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('clone'),
+        sourceDotId: uuid, name: z.string().trim().min(1).max(80), settings: modelSettings,
+        copyModules: dotCloneModulesSchema.optional() }).strict(),
     z.object({ schemaVersion: z.literal(1), requestId: uuid, action: z.literal('update'), dotId: uuid,
         name: z.string().trim().min(1).max(80).optional(), instruction: dotWorkspaceInstruction.optional(),
         workerInstruction: dotWorkspaceWorkerInstruction.nullable().optional(), settings: modelSettings.optional(),
@@ -184,9 +228,9 @@ export function isDotsWorkspaceCommand(request: TestloopDotsRequest): request is
     return request.action !== 'list' && request.action !== 'inspect';
 }
 
-// Creation uses the workspace's capacity. Updates, deletes and clears conflict on their Dot ID.
+// Creation and cloning use the workspace's capacity. Updates, deletes and clears conflict on their Dot ID.
 export function dotsWorkspaceCommandTarget(command: DotsWorkspaceCommand) {
-    return command.action === 'create' ? undefined : command.dotId;
+    return command.action === 'create' || command.action === 'clone' ? undefined : command.dotId;
 }
 
 export function testloopDotsCommand(raw: TestloopDotsRequest): string {
@@ -286,6 +330,8 @@ export const TestloopDotsSnapshotSchema = z.object({
     ok: z.boolean(), error: z.string().max(1000).optional(), instructionEditor: z.literal(true).optional(),
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
+    cloneDotEditor: z.literal(1).optional(),
+    cloneResult: dotCloneResultSchema.optional(),
     editVersions: z.record(uuid, dotProjectRevision).optional(),
     controllerMachineID: dispatchTargetID.optional(),
     projectBindings: z.record(uuid, z.array(dotProjectSummary)).optional(),

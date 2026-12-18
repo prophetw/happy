@@ -65,7 +65,7 @@ vi.mock('./useDotsWorkspace', () => ({ useDotsWorkspace: () => ({
     ...(mocks.data ?? {}),
 }) }));
 
-import { DotsWorkspacePanel } from './DotsWorkspaceHome';
+import { DotsWorkspacePanel, resolveClonedChatSettings, suggestClonedDotName } from './DotsWorkspaceHome';
 
 beforeAll(() => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -923,5 +923,145 @@ it('renders per-Dot archive issues distinctly from active Dot pending commands a
     // Also exposed inside the edit modal so user can unblock editing directly
     await press(button(renderer, '管理 写作助理'));
     expect(button(renderer, '放弃编辑表单的本地等待')).toBeDefined();
+    await act(async () => renderer.unmount());
+});
+
+it('generates deduplicated code-point-safe clone names and falls back chat settings smoothly', () => {
+    expect(suggestClonedDotName('写作助理', ['写作助理'])).toBe('写作助理 副本');
+    expect(suggestClonedDotName('写作助理', ['写作助理', '写作助理 副本'])).toBe('写作助理 副本 2');
+    expect(suggestClonedDotName('写作助理', ['写作助理', '写作助理 副本', '写作助理 副本 2'])).toBe('写作助理 副本 3');
+
+    const emojiName = '🤖'.repeat(40); // 80 UTF-16 code units, 40 surrogate pairs
+    const truncated = suggestClonedDotName(emojiName, [emojiName]);
+    expect(truncated.length).toBeLessThanOrEqual(80);
+    expect(truncated.endsWith(' 副本')).toBe(true);
+    // Ensure no unpaired UTF-16 surrogates
+    expect([...truncated].every(ch => !/^[\uD800-\uDFFF]$/.test(ch))).toBe(true);
+
+    const catalogs = {
+        codex: {
+            options: [{ code: 'gpt-6.1-sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
+            model: 'gpt-6.1-sol',
+            effort: 'xhigh',
+        },
+        claude: {
+            options: [{ code: 'sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
+            model: 'sonnet',
+            effort: 'high',
+        },
+        agy: { options: [], model: '', effort: '' },
+    };
+    // Preserves valid source settings
+    expect(resolveClonedChatSettings({ agent: 'claude', model: 'sonnet', effort: 'low' }, ['codex', 'claude'], a => catalogs[a]))
+        .toEqual({ agent: 'claude', model: 'sonnet', effort: 'low' });
+    // Falls back effort when source effort is unavailable
+    expect(resolveClonedChatSettings({ agent: 'claude', model: 'sonnet', effort: 'max' }, ['codex', 'claude'], a => catalogs[a]))
+        .toEqual({ agent: 'claude', model: 'sonnet', effort: 'high' });
+    // Falls back model when source model is unavailable
+    expect(resolveClonedChatSettings({ agent: 'claude', model: 'deleted-model', effort: 'high' }, ['codex', 'claude'], a => catalogs[a]))
+        .toEqual({ agent: 'claude', model: 'sonnet', effort: 'high' });
+    // Falls back agent when source agent is unavailable / blocked
+    expect(resolveClonedChatSettings({ agent: 'agy', model: 'agy-model', effort: 'low' }, ['codex', 'claude'], a => catalogs[a]))
+        .toEqual({ agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' });
+});
+
+it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches agent/model/effort, submits explicit copyModules, and shows warning + quick-open', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    const sourceDot = {
+        ...dot,
+        settings: { agent: 'codex' as const, model: 'gpt-6.1-sol', effort: 'xhigh' as const },
+    };
+    const clonedDot = {
+        id: '77777777-7777-4777-8777-777777777777',
+        name: '写作助理 副本',
+        instruction: dot.instruction,
+        sessionId: 'dot-session-cloned',
+        status: 'active' as const,
+        settings: { agent: 'claude' as const, model: 'sonnet', effort: 'low' as const },
+    };
+    const baseSnapshot = {
+        schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list-1', ok: true,
+        dots: [sourceDot],
+        hostedAgentBlocks: { agy: 'agy_hosted_acp_unverified' },
+        modelOptions: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
+        agentModelOptions: {
+            codex: [{ code: 'gpt-6.1-sol', value: 'GPT 6.1 Sol', thinkingLevels: ['high', 'xhigh'], defaultThinkingLevel: 'xhigh' }],
+            claude: [{ code: 'sonnet', value: 'Claude Sonnet', thinkingLevels: ['low', 'high'], defaultThinkingLevel: 'high' }],
+        },
+    };
+
+    // 1. Without cloneDotEditor=1, neither row copy button nor Manage modal clone button is shown
+    mocks.data = { projection: { snapshot: baseSnapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    expect(button(renderer, '复制 写作助理')).toBeUndefined();
+    await press(button(renderer, '管理 写作助理'));
+    expect(button(renderer, '复制此 Dot')).toBeUndefined();
+    await press(button(renderer, '关闭编辑表单'));
+
+    // 2. With cloneDotEditor=1, both entries appear; test entering from Manage modal -> switch to Clone modal
+    const cloneEnabledSnapshot = { ...baseSnapshot, cloneDotEditor: 1 as const };
+    mocks.data = { projection: { snapshot: cloneEnabledSnapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(button(renderer, '复制 写作助理')).toBeDefined();
+
+    await press(button(renderer, '管理 写作助理'));
+    expect(button(renderer, '复制此 Dot')).toBeDefined();
+    await press(button(renderer, '复制此 Dot'));
+    expect(management(renderer).props.visible).toBe(true);
+    expect(texts(renderer)).toContain('复制 Dot');
+    expect(renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')?.props.value).toBe('写作助理 副本');
+    const summaryText = texts(renderer).join(' ');
+    expect(summaryText).toContain('基于「');
+    expect(summaryText).toContain('原 Dot 保持不动');
+    expect(summaryText).toContain('指令与接单补充');
+    expect(summaryText).toContain('派活策略');
+    expect(summaryText).toContain('MCP 与项目授权');
+    expect(summaryText).toContain('Dot 级长期记忆');
+    expect(summaryText).toContain('TODO、聊天记录、历史任务、临时只读授权');
+    expect(summaryText).toContain('AGY（Antigravity）主对话暂不可用');
+    await press(button(renderer, '关闭复制表单'));
+    expect(management(renderer).props.visible).toBe(false);
+
+    // 3. Open from DotRow copy button, switch to Claude Sonnet / low, guard double-press, and verify payload
+    let resolveSubmit!: (value: boolean) => void;
+    mocks.submit.mockImplementationOnce(() => new Promise<boolean>(resolve => { resolveSubmit = resolve; }));
+    await press(button(renderer, '复制 写作助理'));
+    await pick(renderer, '对话后端', 'claude');
+    await pick(renderer, '对话推理强度', 'low');
+    const submitBtn = button(renderer, '复制 Dot');
+    await act(async () => { submitBtn.props.onPress(); submitBtn.props.onPress(); });
+    expect(mocks.submit).toHaveBeenCalledTimes(1);
+    expect(mocks.submit).toHaveBeenCalledWith({
+        schemaVersion: 1,
+        requestId: deleteRequest.requestId,
+        action: 'clone',
+        sourceDotId: sourceDot.id,
+        name: '写作助理 副本',
+        settings: { agent: 'claude', model: 'sonnet', effort: 'low' },
+        copyModules: { instructions: true, dispatch: true, mcpAndProjects: true, memory: true, todos: false },
+    });
+    await act(async () => resolveSubmit(true));
+
+    // 4. Applied receipt closes modal, stays on workspace list, shows success + yellow warning + quick-open button
+    mocks.data = {
+        notice: '已复制创建「写作助理 副本」。',
+        warnings: ['部分机器目录访问限制未能自动复制，已降级为受限状态；请在新 Dot 中重新核对机器目录授权。'],
+        clonedDotId: clonedDot.id,
+        projection: {
+            snapshot: { ...cloneEnabledSnapshot, revision: 2, dots: [sourceDot, clonedDot] },
+            receipts: { [deleteRequest.requestId]: { ok: true } },
+            deletions: {}, details: {}, pendingRequests: [],
+        },
+    };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(management(renderer).props.visible).toBe(false);
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    const warningBanner = renderer.root.findAllByType('View').find((n: any) => n.props.testID === 'dots-clone-warning-banner');
+    expect(warningBanner).toBeDefined();
+    expect(warningBanner!.props.style).toMatchObject({ backgroundColor: '#fff8f0', borderColor: '#ff9500' });
+    expect(texts(renderer).join('\n')).toContain('已复制创建「写作助理 副本」');
+    expect(texts(renderer).join('\n')).toContain('降级为受限状态');
+    expect(button(renderer, '立即打开 写作助理 副本')).toBeDefined();
     await act(async () => renderer.unmount());
 });

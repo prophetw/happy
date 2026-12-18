@@ -25,10 +25,13 @@ const scopeKey = (scope: DotsWorkspaceCommandScope) => JSON.stringify([
 ]);
 // Old clients abort workspace loading on any unrecognised command in their key range.
 const editPrefix = 'dot-edit:';
+const clonePrefix = 'dot-clone:';
 const archivePrefix = 'dot-archived:';
 const abandonedPrefix = 'dot-abandoned:';
 const targetKey = (scope: DotsWorkspaceCommandScope, command: DotsWorkspaceCommand) => {
-    const prefix = command.action === 'update' && (command.expectedEditVersion || 'renewProject' in command) ? editPrefix : '';
+    const prefix = command.action === 'clone' ? clonePrefix
+        : command.action === 'update' && (command.expectedEditVersion || 'renewProject' in command) ? editPrefix
+        : '';
     return `${prefix}${scopeKey(scope)}:${dotsWorkspaceCommandTarget(command) ?? 'create'}`;
 };
 const archiveKey = (scope: DotsWorkspaceCommandScope, dotId: string, dotSessionId: string) =>
@@ -65,6 +68,9 @@ const PRE_ENQUEUE_REJECTION_CODES = new Set([
     'dot_project_setup_required',
     'agy_hosted_acp_unverified',
     'assistant_dots_request_limit',
+    'dot_clone_source_not_found',
+    'dot_clone_unsupported',
+    'dot_clone_control_unavailable',
 ]);
 
 export class DotsWorkspaceCommandRejectedError extends Error {
@@ -129,9 +135,9 @@ async function loadState(scope: DotsWorkspaceCommandScope, key: string): Promise
 /** A newer target record supersedes v1 for that target. Other targets leave the v1 intent intact. */
 export async function loadDotsWorkspaceCommandStates(scope: DotsWorkspaceCommandScope): Promise<DotsWorkspaceCommandState[]> {
     const key = scopeKey(scope);
-    // Both ranges use the same scope lock and logical target conflict checks.
+    // All ranges use the same scope lock and logical target conflict checks.
     const [legacy, ...others] = await Promise.all([key, ...pending.getAllKeys().filter(stored =>
-        stored.startsWith(`${key}:`) || stored.startsWith(`${editPrefix}${key}:`))]
+        stored.startsWith(`${key}:`) || stored.startsWith(`${editPrefix}${key}:`) || stored.startsWith(`${clonePrefix}${key}:`))]
         .map(stored => loadState(scope, stored)));
     const states = others.filter(state => state !== null);
     if (legacy && !states.some(state => targetKey(scope, state.command) === targetKey(scope, legacy.command))) states.unshift(legacy);
@@ -280,10 +286,14 @@ export async function loadReconciledDotArchives(scope: DotsWorkspaceCommandScope
 
 function checkedResult(result: DotsWorkspaceCommandResult, workspaceId: string, command: DotsWorkspaceCommand): DotsWorkspaceCommandResult {
     const snapshot = result.snapshot;
+    const invalidCloneResult = result.status === 'applied' && command.action === 'clone' && snapshot?.cloneResult !== undefined
+        && (snapshot.cloneResult.sourceDotId !== command.sourceDotId
+            || !snapshot.dots.some(dot => dot.id === snapshot.cloneResult!.clonedDotId));
     if (result.workspaceId !== workspaceId || result.requestId !== command.requestId
         || snapshot && (snapshot.workspaceId !== workspaceId || snapshot.requestId !== command.requestId)
         || result.status === 'applied' && (!snapshot?.ok || result.error !== null)
         || result.status === 'applied' && command.action === 'delete' && snapshot?.deletedDot?.id !== command.dotId
+        || invalidCloneResult
         || result.status === 'rejected' && (!result.error || snapshot?.ok === true)
         || !isTerminalDotsWorkspaceResult(result) && snapshot !== undefined)
         throw new Error('dots_command_invalid_response');

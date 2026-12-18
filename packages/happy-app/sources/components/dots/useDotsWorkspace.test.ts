@@ -762,3 +762,88 @@ it('handles late applied receipt, queued receipt, network failure, and legacy ch
     expect(mocks.values[0].pendingCommands).toEqual([]);
     await act(async () => legacyRenderer.unmount());
 });
+
+it('exposes clone notice, mapped warnings, and clonedDotId on applied clone receipts and clears them on newer create', async () => {
+    const clonedDotId = '77777777-7777-4777-8777-777777777777';
+    const cloneReqId = '88888888-8888-4888-8888-888888888888';
+    const createReqId = '99999999-9999-4999-8999-999999999999';
+    const clonedDot = {
+        id: clonedDotId,
+        name: '写作助理 副本',
+        instruction: dot.instruction,
+        sessionId: 'dot-session-clone',
+        status: 'active' as const,
+        settings: { agent: 'claude' as const, model: 'claude-sonnet', effort: 'high' as const },
+    };
+    const cloneCmd = {
+        schemaVersion: 1 as const,
+        requestId: cloneReqId,
+        action: 'clone' as const,
+        sourceDotId: dotId,
+        name: '写作助理 副本',
+        settings: { agent: 'claude' as const, model: 'claude-sonnet', effort: 'high' as const },
+        copyModules: { instructions: true, dispatch: true, mcpAndProjects: true, memory: true, todos: false },
+    };
+    mocks.read.mockResolvedValue({
+        schemaVersion: 1, workspaceId, revision: 1, requestId: listId, ok: true, dots: [dot], cloneDotEditor: 1,
+    });
+    const renderer = await render();
+
+    // First test pre-enqueue rejection maps cleanly
+    const failedReqId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    mocks.rpc.mockResolvedValueOnce({ ok: false, error: 'dot_clone_source_not_found' });
+    await act(async () => {
+        await mocks.values[0].submit({ ...cloneCmd, requestId: failedReqId });
+    });
+    expect(mocks.values[0].errorFor(undefined)).toContain('源 Dot');
+
+    // Now test applied clone with degraded warning -> supersedes previous error on undefined slot
+    const cloneAppliedSnapshot = {
+        schemaVersion: 1 as const,
+        workspaceId,
+        revision: 2,
+        requestId: cloneReqId,
+        ok: true,
+        cloneDotEditor: 1 as const,
+        dots: [dot, clonedDot],
+        cloneResult: {
+            sourceDotId: dotId,
+            clonedDotId,
+            copiedModules: ['instructions', 'dispatch', 'mcpAndProjects', 'memory'] as const,
+            skippedModules: ['todos'] as const,
+            warnings: [{ module: 'mcpAndProjects' as const, code: 'dot_access_clone_fallback_restricted' }],
+        },
+    };
+    mocks.rpc.mockResolvedValueOnce({
+        ok: true,
+        data: { schemaVersion: 1, workspaceId, requestId: cloneReqId, status: 'applied', error: null, snapshot: cloneAppliedSnapshot },
+    });
+    mocks.read.mockResolvedValue(cloneAppliedSnapshot);
+    await act(async () => {
+        await mocks.values[0].submit(cloneCmd);
+    });
+    expect(mocks.values[0].errorFor(undefined)).toBeNull();
+    expect(mocks.values[0].notice).toContain('写作助理 副本');
+    expect(mocks.values[0].clonedDotId).toBe(clonedDotId);
+    expect(mocks.values[0].warnings).toHaveLength(1);
+    expect(mocks.values[0].warnings[0]).toContain('降级为受限状态');
+
+    // Subsequent create supersedes clone notice, warnings, and clonedDotId
+    const createdDot = { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', name: '新助理', instruction: '职责', sessionId: 'dot-session-new', status: 'active' as const };
+    const createAppliedSnapshot = {
+        schemaVersion: 1 as const, workspaceId, revision: 3, requestId: createReqId, ok: true, cloneDotEditor: 1 as const,
+        dots: [dot, clonedDot, createdDot],
+    };
+    mocks.rpc.mockResolvedValueOnce({
+        ok: true,
+        data: { schemaVersion: 1, workspaceId, requestId: createReqId, status: 'applied', error: null, snapshot: createAppliedSnapshot },
+    });
+    mocks.read.mockResolvedValue(createAppliedSnapshot);
+    await act(async () => {
+        await mocks.values[0].submit({ schemaVersion: 1, requestId: createReqId, action: 'create', name: '新助理', instruction: '职责' });
+    });
+    expect(mocks.values[0].notice).toContain('已创建「新助理」');
+    expect(mocks.values[0].warnings).toEqual([]);
+    expect(mocks.values[0].clonedDotId).toBeNull();
+    await act(async () => renderer.unmount());
+});

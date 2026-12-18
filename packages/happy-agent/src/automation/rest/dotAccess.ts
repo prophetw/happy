@@ -8,12 +8,29 @@ const directories = z.array(directoryPath).max(16).refine(paths => new Set(paths
 export const accessChange = dotIdentity.extend({
     machineID: identifier, revision: z.number().int().nonnegative(), roots: directories.nullable(), restoreDirectory: directoryPath.optional(),
 });
+export const accessClone = z.strictObject({
+    workspaceId: z.uuid(),
+    sourceDotId: z.uuid(),
+    targetDotId: z.uuid(),
+    machineID: identifier,
+}).refine(value => value.sourceDotId !== value.targetDotId, {
+    message: 'sourceDotId must differ from targetDotId',
+});
 const policy = accessChange.pick({ revision: true, roots: true }).extend({ denied: z.array(directoryPath) });
 export type DotAccess = z.infer<typeof policy>;
+export type DotAccessCloneResult = { ok: true; copied: boolean; access: DotAccess };
 type Target = z.infer<typeof dotIdentity> & { machineID: string };
 
 function key(userID: string, target: Target) {
     return 'dot-access:' + hash(JSON.stringify([userID, target.workspaceId, target.dotId, target.machineID]));
+}
+
+function samePathList(left: readonly string[], right: readonly string[]) {
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function sameRoots(left: readonly string[] | null, right: readonly string[] | null) {
+    return left === right || (left !== null && right !== null && samePathList(left, right));
 }
 
 // null follows the local identity. An empty allowlist explicitly denies everything.
@@ -32,6 +49,30 @@ export function writeAccess(store: MetadataStore, userID: string, change: z.infe
         denied: current.denied.filter(dir => dir !== change.restoreDirectory) };
     store.set(key(userID, change), next);
     return next;
+}
+export function cloneAccess(store: MetadataStore, userID: string, input: z.infer<typeof accessClone>): DotAccessCloneResult {
+    const source = readAccess(store, userID, { workspaceId: input.workspaceId, dotId: input.sourceDotId, machineID: input.machineID });
+    if (!limited(source)) {
+        return { ok: true, copied: false, access: { revision: 0, roots: null, denied: [] } };
+    }
+    const targetKey = key(userID, { workspaceId: input.workspaceId, dotId: input.targetDotId, machineID: input.machineID });
+    const existingRaw = store.get(targetKey);
+    if (existingRaw !== null) {
+        const parsed = policy.safeParse(existingRaw);
+        if (!parsed.success) throw new ApiError('STORE_UNAVAILABLE', 503);
+        const existing = parsed.data;
+        if (sameRoots(existing.roots, source.roots) && samePathList(existing.denied, source.denied)) {
+            return { ok: true, copied: true, access: existing };
+        }
+        throw new ApiError('DOT_ACCESS_CONFLICT', 409);
+    }
+    const next: DotAccess = {
+        revision: 1,
+        roots: source.roots ? [...source.roots] : null,
+        denied: [...source.denied],
+    };
+    store.set(targetKey, next);
+    return { ok: true, copied: true, access: next };
 }
 
 export function rememberGrantRevocation(store: MetadataStore, grant: Connection) {
