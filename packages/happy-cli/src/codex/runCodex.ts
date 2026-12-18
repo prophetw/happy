@@ -38,6 +38,7 @@ import { encodeBase64, decodeBase64 } from '@/api/encryption';
 import type { Metadata, Session as ApiSession, UserMessage } from '@/api/types';
 import { registerKillSessionHandler } from "@/claude/registerKillSessionHandler";
 import {
+    activateManualWakePresence,
     applyManualSleepMetadata,
     applyManualWakeMetadata,
     FRESH_CONTEXT_WAKE_NOTICE,
@@ -349,7 +350,7 @@ export async function runCodex(opts: {
             session.suppressNextArchiveSignal();
             // Manual reconnect retains its existing behavior of skipping old rows.
             session.skipExistingMessages();
-            session.updateMetadata(runningMetadata);
+            void Promise.resolve(session.updateMetadata(runningMetadata)).then(() => activateManualWakePresence(session));
             if (freshContextWake) {
                 session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
             }

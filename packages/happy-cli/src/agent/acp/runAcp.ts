@@ -7,7 +7,7 @@ import type { AgentMessage } from '@/agent/core';
 import { AcpBackend, USER_CANCELLED_DETAIL, type AcpPermissionHandler } from './AcpBackend';
 import { DefaultTransport, type TransportHandler } from '@/agent/transport';
 import { AcpSessionManager } from './AcpSessionManager';
-import { createEnvelope, defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
+import { defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -24,6 +24,7 @@ import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { ensureSessionDeliveryCursor, readSessionDeliveryCursor } from '@/claude/sessionDeliveryCursor';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
 import {
+  activateManualWakePresence,
   applyManualSleepMetadata,
   applyManualWakeMetadata,
   FRESH_CONTEXT_WAKE_NOTICE,
@@ -1248,9 +1249,10 @@ export async function runAcp(opts: {
           }, { freshContext: freshContextWake });
           return woken;
         });
+        await activateManualWakePresence(session);
         await reportSessionStarted(response, session.getMetadata() ?? metadata);
         if (reconnectId && freshContextWake) {
-          sendEnvelopes([createEnvelope('agent', { t: 'service', text: FRESH_CONTEXT_WAKE_NOTICE })]);
+          session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
         }
       }
     }

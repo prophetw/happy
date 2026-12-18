@@ -496,7 +496,8 @@ export function sessionRoutes(app: Fastify) {
             select: { id: true },
         });
         if (!owned) return reply.code(404).send({ error: 'Session not found' });
-        activityCache.clearSessionUpdates(sessionId);
+        const deactivateOnly = request.headers['x-happy-deactivate-only'] === '1';
+        activityCache.clearSessionUpdates(sessionId, deactivateOnly);
         const at = Date.now();
         const result = await inTx(async tx => {
             const updated = await tx.session.updateMany({
@@ -505,7 +506,7 @@ export function sessionRoutes(app: Fastify) {
             });
             if (updated.count) {
                 await archiveSessionAttention(tx, userId, sessionId, at);
-                if (request.headers['x-happy-deactivate-only'] !== '1') await recordSessionArchive(tx, userId, sessionId);
+                if (!deactivateOnly) await recordSessionArchive(tx, userId, sessionId);
             }
             return updated;
         });

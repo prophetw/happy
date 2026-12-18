@@ -63,6 +63,26 @@ export function applyManualWakeMetadata(
     };
 }
 
+/**
+ * Lift Relay's wakeable stop fence immediately after a manually-slept session
+ * reconnects and publishes `lifecycleState: 'running'`, so `session-alive`
+ * heartbeats take effect without waiting for Relay's 60s STOPPED_TTL.
+ */
+export async function activateManualWakePresence(
+    session: { activateWakePresence?: (afterSeq: number) => Promise<void> },
+): Promise<void> {
+    if (!process.env.HAPPY_RECONNECT_SESSION_ID) return;
+    if (process.env.HAPPY_TASK_WAKE_AFTER_SEQ || process.env.HAPPY_CODEX_WAKE_AFTER_SEQ) return;
+    if (typeof session.activateWakePresence !== 'function') return;
+    const rawAfterSeq = process.env.HAPPY_RECONNECT_AFTER_SEQ;
+    const parsedAfterSeq = rawAfterSeq && /^\d+$/.test(rawAfterSeq) ? Number(rawAfterSeq) : 0;
+    try {
+        await session.activateWakePresence(parsedAfterSeq);
+    } catch (error) {
+        logger.debug('[SLEEP] Optional manual wake presence activation skipped:', error);
+    }
+}
+
 export interface SleepSessionRequest {
     force?: boolean;
     interrupted?: boolean;

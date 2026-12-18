@@ -356,12 +356,14 @@ export function useSessionQuickActions(
             } else {
                 // Cooperative forced manual sleep first if the runner is online:
                 // cleanly interrupts active turns and flushes state before exit.
+                let cooperativeSlept = false;
                 if (liveSession.active) {
-                    await sessionSleep(liveSession.id, {
+                    const cooperativeReceipt = await sessionSleep(liveSession.id, {
                         force: true,
                         interrupted: risk.interrupted,
                         timeoutMs: 4_000,
                     }).catch(() => undefined);
+                    cooperativeSlept = Boolean(cooperativeReceipt?.success);
                 }
 
                 // Verify or enforce bounded process exit through the host daemon.
@@ -379,7 +381,10 @@ export function useSessionQuickActions(
                     releaseError,
                 }).catch(() => {});
 
-                if (finalReleaseState === 'released') {
+                // Only call deactivate-only when cooperative sleep did not already emit
+                // a wakeable `session-end(sleeping=true)` on Relay; otherwise archive's
+                // non-wakeable presence fence would suppress heartbeats on immediate wake.
+                if (finalReleaseState === 'released' && !cooperativeSlept) {
                     await sessionDeactivateOnly(liveSession.id).catch(() => {});
                 }
             }

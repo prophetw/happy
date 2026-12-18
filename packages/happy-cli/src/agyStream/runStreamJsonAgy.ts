@@ -38,6 +38,7 @@ import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
 import { decodeBase64, encodeBase64 } from '@/api/encryption';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
 import {
+  activateManualWakePresence,
   applyManualSleepMetadata,
   applyManualWakeMetadata,
   FRESH_CONTEXT_WAKE_NOTICE,
@@ -252,7 +253,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     if (native && deliveredSeq === null && wakeAfterSeq === undefined) session.skipExistingMessages();
   }
   if (reconnecting && wakeAfterSeq === undefined) {
-    session.updateMetadata(current => {
+    await Promise.resolve(session.updateMetadata(current => {
       const woken = applyManualWakeMetadata({
         ...current,
         hostPid: metadata.hostPid,
@@ -267,7 +268,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         delete woken.agyAcpSessionId;
       }
       return woken;
-    });
+    })).then(() => activateManualWakePresence(session));
   }
 
   const notifySession = (kind: SessionNotificationKind, data: Record<string, unknown>) => {
@@ -809,7 +810,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
     log('Backend ready');
     if (reconnecting && freshContextWake) {
-      sendEnvelopes([createEnvelope('agent', { t: 'service', text: FRESH_CONTEXT_WAKE_NOTICE })]);
+      session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
     }
     session.sendSessionEvent({ type: 'ready' });
 

@@ -368,7 +368,7 @@ it('sleeps idle session in one click, shows one confirm modal on runtime block w
         releaseState: 'released',
         nativeContinuity: 'fresh-context',
     }));
-    expect(actionMocks.sessionDeactivateOnly).toHaveBeenCalledWith(idleSession.id);
+    expect(actionMocks.sessionDeactivateOnly).not.toHaveBeenCalled();
     expect(actionMocks.sessionKill).not.toHaveBeenCalled();
 
     // 4. Sleeping session offers wake (no sleep action)

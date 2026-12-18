@@ -28,6 +28,7 @@ import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/claude/utils/generateHookSettings';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
 import {
+    activateManualWakePresence,
     applyManualSleepMetadata,
     applyManualWakeMetadata,
     FRESH_CONTEXT_WAKE_NOTICE,
@@ -358,7 +359,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
     if (reconnectSessionId) session.suppressNextArchiveSignal();
     if (reconnectSessionId && wakeAfterSeq === undefined) {
         if (deliveryCursor === null) session.skipExistingMessages();
-        session.updateMetadata((meta) => {
+        void Promise.resolve(session.updateMetadata((meta) => {
             const woken = applyManualWakeMetadata({
                 ...meta,
                 dotSteerVersion: metadata.dotSteerVersion,
@@ -370,7 +371,7 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
                 delete woken.claudeSessionId;
             }
             return woken;
-        });
+        })).then(() => activateManualWakePresence(session));
         if (freshContextWake) {
             session.sendSessionEvent({ type: 'message', message: FRESH_CONTEXT_WAKE_NOTICE });
         }
