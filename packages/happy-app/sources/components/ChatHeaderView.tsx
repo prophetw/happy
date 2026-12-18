@@ -12,6 +12,10 @@ import { BubblePressable } from './BubblePressable';
 import { GitLineChanges } from './GitLineChanges';
 import type { VisibleRigGitLineChanges } from '@/utils/rigGitLineChanges';
 import {
+    resolveSessionHeaderSegmentLayout,
+    type SessionHeaderTitlePart,
+} from '@/utils/sessionHeaderTitle';
+import {
     MOBILE_GLASS_CONTROL_RADIUS,
     MOBILE_GLASS_CONTROL_SIZE,
     MOBILE_GLASS_HEADER_HEIGHT,
@@ -25,6 +29,8 @@ import {
 
 interface ChatHeaderViewProps {
     title: string;
+    /** Ordered machine / project / branch segments for execution sessions. */
+    titleSegments?: readonly SessionHeaderTitlePart[] | null;
     /** Workspace name when available, otherwise the git branch. */
     subtitle?: string;
     gitChanges?: VisibleRigGitLineChanges | null;
@@ -44,6 +50,7 @@ interface ChatHeaderViewProps {
 // the controls into content.
 export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     title,
+    titleSegments = null,
     subtitle,
     gitChanges = null,
     extraPathSegment,
@@ -58,6 +65,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     const isTablet = useIsTablet();
     const showBackButton = !isTablet && !!onBackPress;
     const hasExtra = !!extraPathSegment;
+    const hasTitleSegments = !!titleSegments && titleSegments.length > 0;
     const glassEnabled = !isTablet && Platform.OS === 'ios' && !isRunningOnMac();
     const contentHeight = glassEnabled ? Math.max(headerHeight, MOBILE_GLASS_HEADER_HEIGHT) : headerHeight;
     const subtitleColor = glassEnabled
@@ -66,10 +74,21 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     // The right control's width follows whatever it is carrying, so it is
     // measured rather than assumed; the left one is a fixed-size button.
     const [rightSlotWidth, setRightSlotWidth] = React.useState(0);
-    const titlePillInset = resolveTitlePillInset({
+    const [titleAreaWidth, setTitleAreaWidth] = React.useState(0);
+    const pillHorizontalPadding = hasTitleSegments ? 12 : 14;
+    const titlePillInset = HEADER_HORIZONTAL_PADDING + resolveTitlePillInset({
         leftControlWidth: showBackButton ? MOBILE_GLASS_CONTROL_SIZE : 0,
         rightControlWidth: rightSlot ? Math.max(rightSlotWidth, MOBILE_GLASS_CONTROL_SIZE) : 0,
+        gap: hasTitleSegments ? MOBILE_SEGMENTED_TITLE_PILL_GAP : undefined,
     });
+    const segmentLayout = React.useMemo(
+        () => hasTitleSegments ? resolveSessionHeaderSegmentLayout(titleSegments!, titleAreaWidth) : null,
+        [hasTitleSegments, titleSegments, titleAreaWidth],
+    );
+    const handleTitleAreaLayout = React.useCallback((width: number) => {
+        const nextWidth = Math.max(0, Math.floor(width));
+        setTitleAreaWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }, []);
     // Drives the scrim's dim layer only. The backdrop container itself stays
     // fully opaque so the native blur keeps sampling live content.
     const backdropStrength = React.useRef(new Animated.Value(
@@ -93,18 +112,64 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
 
     const titleBody = (
         <>
-            <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[
-                    styles.title,
-                    Platform.OS === 'web' && styles.webTitle,
-                    glassEnabled && styles.mobileTitleText,
-                    { color: theme.colors.header.tint, ...Typography.default('semiBold') },
-                ]}
-            >
-                {title || subtitle}
-            </Text>
+            {hasTitleSegments && segmentLayout ? (
+                <View
+                    testID="chat-header-title"
+                    accessibilityLabel={title || titleSegments!.map((part) => part.value).join(' · ')}
+                    style={[styles.titleSegmentsRow, glassEnabled && styles.mobileTitleSegmentsRow]}
+                >
+                    {titleSegments!.flatMap((part, index) => {
+                        const nodes: React.ReactNode[] = [];
+                        if (index > 0) {
+                            nodes.push(
+                                <Text
+                                    key={`${part.kind}-sep`}
+                                    style={[
+                                        styles.titleSegmentSeparator,
+                                        Platform.OS === 'web' && styles.webTitle,
+                                        glassEnabled && styles.mobileSegmentedTitleText,
+                                        { color: subtitleColor, ...Typography.default('semiBold') },
+                                    ]}
+                                >
+                                    {' · '}
+                                </Text>,
+                            );
+                        }
+                        nodes.push(
+                            <Text
+                                key={part.kind}
+                                testID={`chat-header-title-${part.kind}`}
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                                style={[
+                                    styles.titleSegment,
+                                    Platform.OS === 'web' && styles.webTitle,
+                                    glassEnabled && styles.mobileSegmentedTitleText,
+                                    segmentLayout[part.kind],
+                                    { color: theme.colors.header.tint, ...Typography.default('semiBold') },
+                                ]}
+                            >
+                                {part.value}
+                            </Text>,
+                        );
+                        return nodes;
+                    })}
+                </View>
+            ) : (
+                <Text
+                    testID="chat-header-title"
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={[
+                        styles.title,
+                        Platform.OS === 'web' && styles.webTitle,
+                        glassEnabled && styles.mobileTitleText,
+                        { color: theme.colors.header.tint, ...Typography.default('semiBold') },
+                    ]}
+                >
+                    {title || subtitle}
+                </Text>
+            )}
             {(subtitle || gitChanges || hasExtra) && (
                 <View style={[styles.subtitleRow, glassEnabled && styles.mobileSubtitleRow]}>
                     {!!subtitle && (
@@ -152,7 +217,12 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                                 <Ionicons name="arrow-back" size={24} color={theme.colors.header.tint} />
                             </Pressable>
                         )}
-                        <Pressable style={styles.titleContainer} onPress={onTitlePress} disabled={!onTitlePress}>
+                        <Pressable
+                            style={styles.titleContainer}
+                            onPress={onTitlePress}
+                            disabled={!onTitlePress}
+                            onLayout={(event) => handleTitleAreaLayout(event.nativeEvent.layout.width)}
+                        >
                             {titleBody}
                         </Pressable>
                         {rightSlot ? <View style={styles.webRightSlot}>{rightSlot}</View> : null}
@@ -176,7 +246,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                 nativeEffect
                 material="static"
                 intensity={76}
-                style={styles.mobileTitlePillGlass}
+                style={[styles.mobileTitlePillGlass, hasTitleSegments && styles.mobileTitlePillGlassCompact]}
             >
                 {titleBody}
             </MobileGlassSurface>
@@ -243,12 +313,16 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                                     styles.mobileTitleOverlay,
                                     { left: titlePillInset, right: titlePillInset },
                                 ]}
+                                onLayout={(event) => handleTitleAreaLayout(event.nativeEvent.layout.width - pillHorizontalPadding * 2)}
                             >
                                 {nativeTitle}
                             </View>
                         </>
                     ) : (
-                        <View style={styles.titlePillContainer}>
+                        <View
+                            style={styles.titlePillContainer}
+                            onLayout={(event) => handleTitleAreaLayout(event.nativeEvent.layout.width)}
+                        >
                             {nativeTitle}
                         </View>
                     )}
@@ -271,6 +345,9 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
         </View>
     );
 };
+
+const HEADER_HORIZONTAL_PADDING = 16;
+const MOBILE_SEGMENTED_TITLE_PILL_GAP = 8;
 
 const styles = StyleSheet.create((theme) => ({
     container: {
@@ -308,6 +385,7 @@ const styles = StyleSheet.create((theme) => ({
         justifyContent: 'center',
         alignItems: 'flex-start',
         minWidth: 0,
+        overflow: 'hidden',
     },
     titlePillContainer: {
         flex: 1,
@@ -356,12 +434,41 @@ const styles = StyleSheet.create((theme) => ({
         shadowRadius: 20,
         elevation: 0,
     },
+    mobileTitlePillGlassCompact: {
+        paddingHorizontal: 12,
+    },
     // No text shadow inside the capsule: the glass is the contrast now, and the
     // shadow only existed to hold text legible against bare content.
     mobileTitleText: {
         width: 'auto',
         maxWidth: '100%',
         textAlign: 'center',
+    },
+    titleSegmentsRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        maxWidth: '100%',
+        minWidth: 0,
+        overflow: 'hidden',
+    },
+    mobileTitleSegmentsRow: {
+        justifyContent: 'center',
+    },
+    titleSegment: {
+        fontSize: 16,
+        lineHeight: 20,
+        fontWeight: '600',
+        minWidth: 0,
+    },
+    titleSegmentSeparator: {
+        fontSize: 16,
+        lineHeight: 20,
+        fontWeight: '600',
+        flexShrink: 0,
+    },
+    mobileSegmentedTitleText: {
+        fontSize: 14,
+        lineHeight: 18,
     },
     mobileSubtitleRow: {
         width: 'auto',

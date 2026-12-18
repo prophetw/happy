@@ -34,7 +34,7 @@ import { getCurrentVoiceConversationId, getCurrentVoiceSessionDurationSeconds, s
 import { sessionAbort, sessionCancelCommunication, sessionGoalAction, sessionSetAgentModes, spawnSideChat, sessionKill, sessionArchive } from '@/sync/ops';
 import { dismissPendingChat, getPendingChat, setPendingChatDraft, submitPendingChat, usePendingChat, type PendingChat } from '@/sync/pendingChats';
 import { claimComposerFocus } from '@/utils/composerFocus';
-import { storage, useIsDataReady, useLocalSetting, useRealtimeStatus, useSessionGitStatus, useGitStatusUnavailable, useSessionMessages, useSessionPendingCommunications, useSessionAvatar, useSessionUsage, useSetting, useSideChatSessions } from '@/sync/storage';
+import { storage, useIsDataReady, useLocalSetting, useMachine, useRealtimeStatus, useSessionGitStatus, useGitStatusUnavailable, useSessionMessages, useSessionPendingCommunications, useSessionAvatar, useSessionUsage, useSetting, useSideChatSessions } from '@/sync/storage';
 import { useSession } from '@/sync/storage';
 import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { getSessionForkSource } from '@/utils/sessionFork';
@@ -51,6 +51,7 @@ import { getVoiceMessageCount, getVoiceOnboardingPromptLoadCount } from '@/sync/
 import { isRunningOnMac } from '@/utils/platform';
 import { useHeaderHeight, useIsLandscape, useIsTablet, useLayoutDimensions } from '@/utils/responsive';
 import { resolveSessionGitPresentation } from '@/utils/sessionGitPresentation';
+import { resolveSessionHeaderTitle } from '@/utils/sessionHeaderTitle';
 import { FilesSidebar, SidebarMode } from '@/components/FilesSidebar';
 import { AllFilesDiffView } from '@/components/AllFilesDiffView';
 import { FileViewPanel } from '@/components/FileViewPanel';
@@ -135,6 +136,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
      */
     const headerSessionId = session ? sessionId! : pendingChat?.anchorSessionId ?? routeId;
     const headerSession = useSession(headerSessionId);
+    const headerMachine = useMachine(headerSession?.metadata?.machineId ?? '');
     const gitStatus = useSessionGitStatus(headerSessionId);
     const gitUnavailable = useGitStatusUnavailable(headerSessionId);
     const headerGit = React.useMemo(
@@ -166,6 +168,21 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     const worktree = useProjectWorktreeSummary(headerSessionId);
     const showTabStrip = !testloopDots && !!worktree && !!headerSession && isDataReady;
     const tabStripHeight = showTabStrip ? WORKTREE_TAB_STRIP_HEIGHT : 0;
+    const isExecutionHeader = !testloopDots && !headerSession?.metadata?.bot && !!headerSession && isDataReady && !checking && !unavailable;
+    const executionHeaderTitle = React.useMemo(
+        () => isExecutionHeader
+            ? resolveSessionHeaderTitle({
+                metadata: headerSession?.metadata,
+                machine: headerMachine,
+                gitStatus,
+                fallbackProjectName: worktree?.projectName ?? null,
+            })
+            : null,
+        [isExecutionHeader, headerSession?.metadata, headerMachine, gitStatus, worktree?.projectName],
+    );
+    const headerTitleSegments = executionHeaderTitle && executionHeaderTitle.parts.length > 0
+        ? executionHeaderTitle.parts
+        : null;
     const { theme } = useUnistyles();
     const safeArea = useSafeAreaInsets();
     const isLandscape = useIsLandscape();
@@ -596,14 +613,19 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                     zIndex: 1000
                 }} testID={testloopDots?.kind === 'dot' ? 'testloop-dot-header' : undefined}>
                     <ChatHeaderView
-                        title={showTabStrip
-                            ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
-                            : headerProps.title}
+                        title={headerTitleSegments
+                            ? executionHeaderTitle!.text
+                            : showTabStrip
+                                ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
+                                : headerProps.title}
+                        titleSegments={headerTitleSegments}
                         subtitle={testloopDots?.kind === 'dot' ? undefined
                             : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
                             : showTabStrip
-                            ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
-                            : headerSession && isDataReady ? headerGit.subtitle : undefined}
+                                ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
+                                : headerTitleSegments
+                                    ? (headerProps.title && headerProps.title !== executionHeaderTitle!.text ? headerProps.title : undefined)
+                                    : headerSession && isDataReady ? headerGit.subtitle : undefined}
                         gitChanges={!testloopDots && headerSession && isDataReady ? headerGit.changes : null}
                         backdropVisible={headerBackdropVisible}
                         extraPathSegment={fileViewPath ?? undefined}
