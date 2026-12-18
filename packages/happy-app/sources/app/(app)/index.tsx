@@ -142,15 +142,19 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
             console.error('Error creating account', error);
             const classified = classifyAuthError(error, 'create');
             setAuthError(classified);
-            const buttons: Array<{ text: string; onPress?: () => void; style?: 'cancel' | 'default' | 'destructive' }> = [];
-            if (classified.suggestRestoreKey) {
-                buttons.push({ text: '使用恢复密钥登录', onPress: openManualRestore });
+            // On web the inline error card renders directly above the primary CTA with
+            // one-click actions; keep Modal.alert for native platforms where inline cards are hidden.
+            if (Platform.OS !== 'web') {
+                const buttons: Array<{ text: string; onPress?: () => void; style?: 'cancel' | 'default' | 'destructive' }> = [];
+                if (classified.suggestRestoreKey) {
+                    buttons.push({ text: '使用恢复密钥登录', onPress: openManualRestore });
+                }
+                if (classified.suggestServerCheck) {
+                    buttons.push({ text: '服务器配置', onPress: () => router.push('/server') });
+                }
+                buttons.push({ text: t('common.ok'), style: 'cancel' });
+                Modal.alert(classified.title, classified.message, buttons);
             }
-            if (classified.suggestServerCheck) {
-                buttons.push({ text: '服务器配置', onPress: () => router.push('/server') });
-            }
-            buttons.push({ text: t('common.ok'), style: 'cancel' });
-            Modal.alert(classified.title, classified.message, buttons);
         }
     };
 

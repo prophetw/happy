@@ -130,6 +130,21 @@ export function parseBackupSecretKey(formattedKey: string): string {
     }
 }
 
+function tryDecodeExactBase64Url32(value: string): string | null {
+    if (!/^[A-Za-z0-9_-]{43}=?$/.test(value)) {
+        return null;
+    }
+    try {
+        const bytes = decodeBase64(value, 'base64url');
+        if (bytes.length === 32) {
+            return encodeBase64(bytes, 'base64url');
+        }
+    } catch {
+        // Fall through to formatted base32 parser
+    }
+    return null;
+}
+
 /**
  * Validates if a string is a properly formatted secret key
  * @param key - The key to validate (either base64url or formatted)
@@ -137,14 +152,18 @@ export function parseBackupSecretKey(formattedKey: string): string {
  */
 export function isValidSecretKey(key: string): boolean {
     try {
+        const trimmed = key.trim();
+        if (tryDecodeExactBase64Url32(trimmed)) {
+            return true;
+        }
         // Try parsing as formatted key first
-        if (key.includes('-')) {
-            const parsed = parseBackupSecretKey(key);
+        if (trimmed.includes('-')) {
+            const parsed = parseBackupSecretKey(trimmed);
             return decodeBase64(parsed, 'base64url').length === 32;
         }
 
         // Try as base64url
-        return decodeBase64(key, 'base64url').length === 32;
+        return decodeBase64(trimmed, 'base64url').length === 32;
     } catch {
         return false;
     }
@@ -158,6 +177,12 @@ export function isValidSecretKey(key: string): boolean {
 export function normalizeSecretKey(key: string): string {
     // Trim whitespace
     const trimmed = key.trim();
+
+    // Exact 32-byte base64url keys (43 chars) can legitimately contain '-'
+    const exactBase64Url = tryDecodeExactBase64Url32(trimmed);
+    if (exactBase64Url) {
+        return exactBase64Url;
+    }
     
     // Check if it looks like a formatted key (contains dashes or spaces between groups)
     // or has been typed with spaces/formatting

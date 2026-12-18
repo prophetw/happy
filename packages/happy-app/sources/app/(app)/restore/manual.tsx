@@ -128,7 +128,9 @@ export default function Restore() {
                 suggestServerCheck: false,
             };
             setRestoreError(emptyErr);
-            Modal.alert(emptyErr.title, emptyErr.message);
+            if (Platform.OS !== 'web') {
+                Modal.alert(emptyErr.title, emptyErr.message);
+            }
             return;
         }
 
@@ -158,7 +160,9 @@ export default function Restore() {
             console.error('Restore error:', error);
             const classified = classifyAuthError(error, 'restore');
             setRestoreError(classified);
-            Modal.alert(classified.title, classified.message);
+            if (Platform.OS !== 'web') {
+                Modal.alert(classified.title, classified.message);
+            }
         }
     };
 

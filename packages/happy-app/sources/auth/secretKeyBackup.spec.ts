@@ -449,6 +449,14 @@ describe('secretKeyBackup', () => {
             const parsed = normalizeSecretKey(userTyped);
             expect(parsed).toBe(testSecretBase64);
         });
+
+        it('should accept 32-byte base64url secret keys containing hyphen characters', () => {
+            const bytesWithHyphen = new Uint8Array(32).fill(0xfb);
+            const b64url = encodeBase64(bytesWithHyphen, 'base64url');
+            expect(b64url).toContain('-');
+            expect(isValidSecretKey(b64url)).toBe(true);
+            expect(normalizeSecretKey(b64url)).toBe(b64url);
+        });
     });
 
     describe('Robustness - Error messages should be helpful', () => {
