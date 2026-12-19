@@ -7,8 +7,18 @@ import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { methods } from '../control';
 import { hash } from '../journal';
 import { TaskQueue } from './taskQueue';
+import { checkoutInstructionFor } from './taskWorkspaces';
 import { createCipheriv } from 'node:crypto';
 import { canonicalBody } from './auth';
+
+it('avoids unrelated Git checks on Windows file reads and keeps shared checkout protections for writes', () => {
+    const windows = checkoutInstructionFor('win32');
+    expect(windows).toContain('只读任务只做用户要求的操作，不额外运行 Git');
+    expect(windows).toContain('需要修改仓库文件时，先看 Git 状态和目标文件现有差异');
+    const linux = checkoutInstructionFor('linux');
+    expect(linux).toContain('开工先看 Git 状态');
+    expect(windows.slice(windows.indexOf('已有暂存'))).toEqual(linux.slice(linux.indexOf('已有暂存')));
+});
 
 const roots: string[] = [];
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
