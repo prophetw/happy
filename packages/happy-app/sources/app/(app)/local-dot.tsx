@@ -14,6 +14,7 @@ type Local = {
     worker: { status?: { paired: boolean; machineID: string; userID: string; workerID: string;
         enrollment?: WorkerRegistrationItem; projectMapping: { effectiveProjectDir: string };
         executors: { codex: { executable: boolean; authenticated: boolean; boundModel?: string } } } };
+    pairState?: { status: string };
     probeError?: { code: string }; localHost?: Host; codexLogin: string; launcherIntent: { workerDesired: string };
 };
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -66,6 +67,8 @@ function Setup({ account, token }: { account: string; token: string }) {
             const code = e instanceof Error ? e.message : '';
             const hints: Record<string, string> = {
                 STATE_ACL_EPERM: '本机权限受损。请点下方「修复权限」后重试。',
+                pairTimeout: '配对还在进行。请确认已接受连接并检查网络，然后刷新状态。如果关闭了确认页，请重新配对。',
+                pairError: '本机没有完成配对。请检查网络后重新配对，或在本机控制台查看诊断。',
                 DOT_PAIR_REQUIRED: '配对尚未完成，请稍候刷新。若更换账号，请在控制台明确换绑。',
                 DOT_APPROVAL_REQUIRED: '请刷新并核对这台电脑的审批状态。',
                 DOT_CODEX_REQUIRED: '请先完成 Codex 登录或绑定可用的模型。',
@@ -79,7 +82,21 @@ function Setup({ account, token }: { account: string; token: string }) {
     }
 
     async function refresh() {
-        const data: Local = await local('status?probe=1');
+        let data: Local = await local('status?probe=1');
+        if (!data.probeError && !data.worker.status?.paired && data.pairState?.status === 'waiting') {
+            setBusy('正在等待本机完成配对，请勿重复申请');
+            for (let i = 0; i < 30 && current(); i++) {
+                await wait(1500);
+                if (!current()) return;
+                const pair = await local('pair/status');
+                if (pair.status !== 'waiting') break;
+            }
+            data = await local('status?probe=1');
+            if (!data.worker.status?.paired && !data.probeError) {
+                setState(data);
+                throw Error(data.pairState?.status === 'error' ? 'pairError' : 'pairTimeout');
+            }
+        }
         setState(data); setRegistration(undefined);
         const worker = data.worker.status;
         if (data.probeError || !worker?.paired || worker.userID !== account || !worker.enrollment) return;
@@ -102,6 +119,13 @@ function Setup({ account, token }: { account: string; token: string }) {
         if (account) void run('正在检查本机', refresh);
         return () => { active.current = false; };
     }, [account, api]);
+
+    React.useEffect(() => {
+        if (step !== 2 || busy) return;
+        const onFocus = () => { if (current()) void run('正在检查模型配置', refresh); };
+        window.addEventListener('focus', onFocus);
+        return () => window.removeEventListener('focus', onFocus);
+    }, [step, busy, account, api]);
 
     async function pair() {
         const { connectUrl } = await local('pair/start', {});
@@ -182,7 +206,7 @@ function Setup({ account, token }: { account: string; token: string }) {
             : mismatch ? <Text style={body}>这台电脑已配对其他账号。请登录原账号，或在控制台确认换绑。</Text>
             : step === 0 && st ? <>
                 <Text style={body}>把这台电脑连接到当前 Happy 账号。配对后，其他已登录设备也能查看它的会话。下一页请确认是你本人发起。</Text>
-                {button('配对这台电脑', () => run('正在请求配对', pair), true)}
+                {button(state?.pairState?.status === 'waiting' ? '重新配对' : '配对这台电脑', () => run('正在请求配对', pair), true)}
             </> : step === 1 ? <>
                 <Text style={body}>本地 Dot 负责对话、决策和跟踪。批准后，Control 可将授权任务交给这台电脑的 Worker，按你的 Windows 用户权限执行。请只批准本人设备。</Text>
                 <Text selectable style={field}>{st?.projectMapping.effectiveProjectDir}</Text>
@@ -206,7 +230,7 @@ function Setup({ account, token }: { account: string; token: string }) {
                     <TextInput editable={!pending} accessibilityLabel="名称" maxLength={80} value={name} onChangeText={setName} style={field} />
                     <Text style={body}>职责</Text>
                     <TextInput editable={!pending} accessibilityLabel="职责" multiline maxLength={2000} value={instruction} onChangeText={setInstruction} style={[field, { minHeight: 104 }]} />
-                    <Text style={body}>创建后可以直接说「请派本机 Worker 只读列出工作目录的文件名，回报结果」。</Text>
+                    <Text style={body}>创建后可以直接说「请派本机 Worker 只读列出工作目录的文件名，回报结果」。如需授权，请在执行会话核对命令。</Text>
                     {!!name.trim() && !!instruction.trim() && button(pending ? '查询创建回执' : '创建并打开对话', () => run('正在创建本地 Dot', create), true)}
                 </>}
             </> : null}

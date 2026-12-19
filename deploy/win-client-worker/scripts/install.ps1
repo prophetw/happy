@@ -685,7 +685,10 @@ if ($explicitWorkerID) {
 } else {
     $prefix = if ($resolvedRuntimeMode -eq "wsl2") { "wsl" } else { "win" }
     $resolvedWorkerID = "$prefix-$hostSanitized-$SafeInstance"
-    if ($resolvedWorkerID.Length -gt 64) { $resolvedWorkerID = $resolvedWorkerID.Substring(0, 64) }
+    if ($resolvedRuntimeMode -eq 'windows') {
+        # A fresh profile on the same PC must never reuse another user's Control registration.
+        $resolvedWorkerID = $resolvedWorkerID.Substring(0, [Math]::Min(51, $resolvedWorkerID.Length)) + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    } elseif ($resolvedWorkerID.Length -gt 64) { $resolvedWorkerID = $resolvedWorkerID.Substring(0, 64) }
 }
 if ($explicitWorkerName) {
     $resolvedWorkerName = $WorkerName.Trim()

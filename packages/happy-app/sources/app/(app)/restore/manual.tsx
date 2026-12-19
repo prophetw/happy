@@ -153,6 +153,10 @@ export default function Restore() {
             // Login with new credentials
             await auth.login(token, normalizedKey);
 
+            if (isLocalDotWeb() && !target) {
+                window.location.replace('/local-dot');
+                return;
+            }
             // Skip the QR restore screen underneath so it cannot restart pairing.
             router.dismissTo(isDotSetupWeb() ? '../dot-setup' : sessionAfterLogin(target));
 

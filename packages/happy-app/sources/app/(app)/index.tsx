@@ -142,6 +142,7 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
             if (token && secret) {
                 await auth.login(token, encodeBase64(secret, 'base64url'));
                 trackAccountCreated();
+                if (!returnSessionId && isLocalDotWeb()) window.location.replace('/local-dot');
             }
         } catch (error) {
             console.error('Error creating account', error);

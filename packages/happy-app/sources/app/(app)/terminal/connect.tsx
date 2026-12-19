@@ -208,7 +208,9 @@ export default function TerminalConnectScreen() {
                             lineHeight: 20,
                             maxWidth: 440,
                         }}>
-                            加密授权回执已发送到 Relay，本机 Worker 将在 1–2 秒内完成凭据写入与机器登记。请返回本机设置确认状态并继续。
+                            {isLocalDotWeb()
+                                ? '授权已发送。请点「继续设置本地 Dot」，向导会等待本机完成配对，可能需要几十秒。无需再次申请。'
+                                : '授权已发送。请返回本机设置确认配对状态并继续。'}
                         </Text>
                         <View style={{ width: '100%', maxWidth: 340, gap: 10, marginTop: 10 }}>
                             {isLocalWinWeb && (
