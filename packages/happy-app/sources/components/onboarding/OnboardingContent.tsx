@@ -21,18 +21,22 @@ const TITLE_MAX_SCALE = 1.2;
  * under whichever is showing, and reserve room for the taller of the two.
  */
 
-export const WelcomeContent = React.memo(function WelcomeContent() {
+export const WelcomeContent = React.memo(function WelcomeContent({ localDot = false }: { localDot?: boolean }) {
     return (
         <View>
             <HappyEngineeringWordmark height={WORDMARK_HEIGHT} />
             <Text style={[styles.title, styles.welcomeTitle]} maxFontSizeMultiplier={TITLE_MAX_SCALE} accessibilityRole="header">
-                {t('onboarding.headline')}
+                {localDot ? '在这台电脑上创建 Dot' : t('onboarding.headline')}
             </Text>
-            <View style={styles.props}>
+            {localDot ? <View style={styles.props}>
+                <Text style={styles.prop}>Dot 负责对话、记忆、待办和跟进结果。</Text>
+                <Text style={styles.prop}>本机 Worker 执行你交办的任务。</Text>
+                <Text style={styles.prop}>同一账号可在其他设备查看会话。</Text>
+            </View> : <View style={styles.props}>
                 <Text style={styles.prop}>{t('onboarding.propEncrypted')}</Text>
                 <Text style={styles.prop}>{t('onboarding.propNoPassword')}</Text>
                 <Text style={styles.prop}>{t('onboarding.propOpenSource')}</Text>
-            </View>
+            </View>}
         </View>
     );
 });

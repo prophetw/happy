@@ -12,7 +12,7 @@ import { decodeBase64 } from '@/encryption/base64';
 import { layout } from '@/components/layout';
 import { Modal } from '@/modal';
 import { t } from '@/text';
-import { isDotSetupWeb, isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
+import { isDotSetupWeb, isLocalDotWeb, isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 
 const stylesheet = StyleSheet.create((theme) => ({
@@ -177,11 +177,13 @@ export default function Restore() {
                 keyboardShouldPersistTaps="handled"
             >
                 <View style={styles.contentWrapper}>
-                    <Text style={styles.instruction}>{t('onboarding.secretKeyBody')}</Text>
+                    <Text style={styles.instruction}>{isLocalDotWeb() ? '请粘贴已有账号的恢复密钥。可在已登录设备的「设置 → 账号」中查找，或联系管理员开通账号。' : t('onboarding.secretKeyBody')}</Text>
 
                     {isLocalWinWeb && (
                         <Text style={styles.localNote} testID="restore-manual-local-note">
-                            无需手机即可登录：粘贴已有或管理员提供的恢复密钥后点击恢复，本机浏览器会保存登录态，下次重开无需重复输入。登录后请前往本机控制台（/client-setup）配对并启动 Worker。
+                            {isLocalDotWeb()
+                                ? '密钥只在本机输入，请勿发给他人。浏览器会保留登录状态。登录后可继续配对这台电脑、批准 Worker、连接 Codex 并创建本地 Dot。'
+                                : '本机浏览器会保存登录状态。登录后请前往本机控制台配对并启动 Worker。'}
                         </Text>
                     )}
 
@@ -211,7 +213,7 @@ export default function Restore() {
 
                     <RoundButton
                         testID="restore-manual-submit-btn"
-                        title={t('onboarding.restoreButton')}
+                        title={isLocalDotWeb() ? '恢复账号并登录' : t('onboarding.restoreButton')}
                         action={handleRestore}
                     />
 
@@ -222,7 +224,7 @@ export default function Restore() {
                                 onPress={() => { openLocalClientSetup(); }}
                                 style={styles.footerLink}
                             >
-                                <Text style={styles.footerLinkText}>打开本机 Worker 控制台 (/client-setup)</Text>
+                                <Text style={styles.footerLinkText}>打开本机 Worker 控制台</Text>
                             </Pressable>
                             <Pressable
                                 accessibilityRole="button"

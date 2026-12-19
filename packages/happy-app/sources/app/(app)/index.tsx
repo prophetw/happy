@@ -165,7 +165,7 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
 
     const content = (
         <View>
-            <WelcomeContent />
+            <WelcomeContent localDot={isLocalDotWeb()} />
             {isLocalWinWeb && (
                 <View style={welcomeStyles.localHintBox} testID="welcome-local-desktop-guide">
                     <Text style={welcomeStyles.localHintText}>

@@ -1183,8 +1183,8 @@ function renderSetupHtml(cfg, localOrigin) {
     </div>
     <div class="row" style="margin-top:8px;">
       <a class="btn secondary" href="/connect-mobile">可选：连接手机（Android / iOS）</a>
-      <button class="secondary" onclick="enrollWorker()">可选：申请远端 Control / Dot 登记</button>
-      <a class="btn secondary" href="/settings/automation">可选：去 Happy Web 审批 Control 登记</a>
+      <button class="secondary" onclick="enrollWorker()">Dot 派活需要登记本机</button>
+      <a class="btn secondary" href="/settings/automation">核对并批准 Control 登记</a>
     </div>
     <div id="actionMsg" class="msg"></div>
     <div id="pairBox" style="margin-top:10px;display:none;" class="check">

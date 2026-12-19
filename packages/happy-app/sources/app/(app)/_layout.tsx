@@ -7,6 +7,7 @@ import { Platform, TouchableOpacity, Text, View, Image } from 'react-native';
 import { isRunningOnMac } from '@/utils/platform';
 import { useUnistyles } from 'react-native-unistyles';
 import { t } from '@/text';
+import { isLocalDotWeb } from '@/sync/serverConfig';
 import { MobileGlassBackdrop } from '@/components/MobileGlass';
 
 export const unstable_settings = {
@@ -261,7 +262,7 @@ export default function RootLayout() {
                 name="restore/manual"
                 options={{
                     headerShown: true,
-                    headerTitle: t('onboarding.secretKeyTitle'),
+                    headerTitle: isLocalDotWeb() ? '使用恢复密钥登录' : t('onboarding.secretKeyTitle'),
                     headerTitleAlign: 'center',
                     headerBackTitle: t('common.back'),
                 }}
