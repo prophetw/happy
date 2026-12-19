@@ -5,7 +5,7 @@ import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
 import { ItemList } from '@/components/ItemList';
 import { Typography } from '@/constants/Typography';
-import { useSessions, useAllMachines, useMachine } from '@/sync/storage';
+import { useSessions, useAllMachines, useLocalSetting, useMachine } from '@/sync/storage';
 import { Ionicons, Octicons } from '@expo/vector-icons';
 import type { Session } from '@/sync/storageTypes';
 import { machineStopDaemon, machineUpdateMetadata, machineDelete } from '@/sync/ops';
@@ -23,6 +23,7 @@ export default function MachineDetailScreen() {
     const { id: machineId } = useLocalSearchParams<{ id: string }>();
     const router = useRouter();
     const sessions = useSessions();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const machine = useMachine(machineId!);
     const navigateToSession = useNavigateToSession();
     const [isRefreshing, setIsRefreshing] = useState(false);
@@ -241,7 +242,7 @@ export default function MachineDetailScreen() {
                                 )
                             }
                         />
-                        {machine.daemonState && (
+                        {!simple && machine.daemonState && (
                             <>
                                 {machine.daemonState.pid && (
                                     <Item
@@ -272,14 +273,14 @@ export default function MachineDetailScreen() {
                                 )}
                             </>
                         )}
-                        <Item
+                        {!simple && <Item
                             title={t('machine.daemonStateVersion')}
                             subtitle={String(machine.daemonStateVersion)}
-                        />
+                        />}
                 </ItemGroup>
 
                 {/* CLI Availability */}
-                {metadata?.cliAvailability && (
+                {!simple && metadata?.cliAvailability && (
                     <ItemGroup title={t('machine.cliAvailability')}>
                         <Item
                             title="Claude"
@@ -357,18 +358,18 @@ export default function MachineDetailScreen() {
                             title={t('machine.host')}
                             subtitle={metadata?.host || machineId}
                         />
-                        <Item
+                        {!simple && <Item
                             title={t('machine.machineId')}
                             subtitle={machineId}
                             subtitleStyle={{ fontFamily: 'Menlo', fontSize: 12 }}
-                        />
-                        {metadata?.username && (
+                        />}
+                        {!simple && metadata?.username && (
                             <Item
                                 title={t('machine.username')}
                                 subtitle={metadata.username}
                             />
                         )}
-                        {metadata?.homeDir && (
+                        {!simple && metadata?.homeDir && (
                             <Item
                                 title={t('machine.homeDirectory')}
                                 subtitle={metadata.homeDir}
@@ -381,7 +382,7 @@ export default function MachineDetailScreen() {
                                 subtitle={metadata.platform}
                             />
                         )}
-                        {metadata?.arch && (
+                        {!simple && metadata?.arch && (
                             <Item
                                 title={t('machine.architecture')}
                                 subtitle={metadata.arch}
@@ -391,10 +392,10 @@ export default function MachineDetailScreen() {
                             title={t('machine.lastSeen')}
                             subtitle={machine.activeAt ? new Date(machine.activeAt).toLocaleString() : t('machine.never')}
                         />
-                        <Item
+                        {!simple && <Item
                             title={t('machine.metadataVersion')}
                             subtitle={String(machine.metadataVersion)}
-                        />
+                        />}
                 </ItemGroup>
 
                 {/* Danger zone */}

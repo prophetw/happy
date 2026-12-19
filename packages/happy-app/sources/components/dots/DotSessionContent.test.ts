@@ -1596,3 +1596,28 @@ it('handles dispatch options read failure and retry plus concurrent editVersion 
     expect(panelControl(renderer, '保存默认派活设置')!.props.disabled).toBe(false);
     await act(async () => renderer.unmount());
 });
+
+it.each(['web', 'ios', 'android'])('switches menus on %s while keeping work and the chat mounted', async platform => {
+    mocks.platform = platform;
+    let mounts = 0;
+    function Composer() {
+        React.useEffect(() => { mounts++; }, []);
+        return null;
+    }
+    const props = { session: { id: 'dot-session', presence: 'online' } as any, active: true,
+        metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId: '11111111-1111-4111-8111-111111111111', workspaceSessionId: 'workspace-session', dotId: '22222222-2222-4222-8222-222222222222' },
+        children: () => React.createElement(Composer) };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
+    await pressControl(renderer, '活动');
+    await act(async () => renderer.update(React.createElement(DotSessionContent, { ...props, simple: true })));
+    expect(panelControl(renderer, '活动')).toBeUndefined();
+    expect(renderer.root.findAllByType('ObservationPanel').some((node: any) => node.props.mode === 'activity')).toBe(false);
+    await pressControl(renderer, '工作');
+    await pressControl(renderer, '对话');
+    await act(async () => renderer.update(React.createElement(DotSessionContent, props)));
+    expect(panelControl(renderer, '活动')).toBeTruthy();
+    expect(mounts).toBe(1);
+    expect(mocks.submit).not.toHaveBeenCalled();
+    await act(async () => renderer.unmount());
+});

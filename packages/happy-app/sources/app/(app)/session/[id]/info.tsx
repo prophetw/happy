@@ -8,7 +8,7 @@ import { ItemGroup } from '@/components/ItemGroup';
 import { SessionSleepDetails } from '@/components/SessionSleepDetails';
 import { ItemList } from '@/components/ItemList';
 import { GitLineChanges } from '@/components/GitLineChanges';
-import { useSession, useIsDataReady, useSessionGitStatus, useSessionGitStatusFiles } from '@/sync/storage';
+import { useSession, useLocalSetting, useIsDataReady, useSessionGitStatus, useSessionGitStatusFiles } from '@/sync/storage';
 import { getSessionName, useSessionStatus, formatOSPlatform, formatPathRelativeToHome, getResumeCommand } from '@/utils/sessionUtils';
 import { resolveSessionGitPresentation } from '@/utils/sessionGitPresentation';
 import * as Clipboard from 'expo-clipboard';
@@ -93,6 +93,7 @@ function formatDangerouslySkipPermissionsMetadata(
 function SessionInfoContent({ session }: { session: Session }) {
     const { theme } = useUnistyles();
     const router = useRouter();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const devModeEnabled = __DEV__;
     const sessionStatus = useSessionStatus(session);
     const isTestloopDotsSession = !!readTestloopDotsMetadata(session.metadata);
@@ -228,7 +229,7 @@ function SessionInfoContent({ session }: { session: Session }) {
             >
                 {/* Quick Actions — changes are the first entry, above metadata. */}
                 <ItemGroup title={t('sessionInfo.quickActions')}>
-                    <Item
+                    {!simple && <Item
                         title={t('files.changes')}
                         icon={<Octicons name="file-diff" size={26} color="#007AFF" />}
                         rightElement={gitPresentation.changedFileCount !== null || gitPresentation.changes ? (
@@ -243,7 +244,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                             </View>
                         ) : undefined}
                         onPress={() => router.push(`/session/${session.id}/changes`)}
-                    />
+                    />}
                     {session.metadata?.machineId && (
                         <Item
                             title={t('sessionInfo.viewMachine')}
@@ -340,13 +341,13 @@ function SessionInfoContent({ session }: { session: Session }) {
 
                 {/* Session Details */}
                 <ItemGroup>
-                    <Item
+                    {!simple && <Item
                         title={t('sessionInfo.happySessionId')}
                         subtitle={`${session.id.substring(0, 8)}...${session.id.substring(session.id.length - 8)}`}
                         icon={<Ionicons name="finger-print-outline" size={29} color="#007AFF" />}
                         onPress={handleCopySessionId}
-                    />
-                    {session.metadata?.claudeSessionId && (
+                    />}
+                    {!simple && session.metadata?.claudeSessionId && (
                         <Item
                             title={t('sessionInfo.claudeCodeSessionId')}
                             subtitle={`${session.metadata.claudeSessionId.substring(0, 8)}...${session.metadata.claudeSessionId.substring(session.metadata.claudeSessionId.length - 8)}`}
@@ -361,7 +362,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                             }}
                         />
                     )}
-                    {session.metadata?.codexThreadId && (
+                    {!simple && session.metadata?.codexThreadId && (
                         <Item
                             title={t('sessionInfo.codexThreadId')}
                             subtitle={`${session.metadata.codexThreadId.substring(0, 8)}...${session.metadata.codexThreadId.substring(session.metadata.codexThreadId.length - 8)}`}
@@ -376,7 +377,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                             }}
                         />
                     )}
-                    {session.metadata?.agyConversationId && (
+                    {!simple && session.metadata?.agyConversationId && (
                         <Item
                             title={t('sessionInfo.agyConversationId')}
                             subtitle={`${session.metadata.agyConversationId.substring(0, 8)}...${session.metadata.agyConversationId.substring(session.metadata.agyConversationId.length - 8)}`}
@@ -393,7 +394,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                     )}
                     {/* Resume command — shown for disconnected sessions with a backend session ID */}
                     {/* TODO: migrate to `happy resume <happy-session-id>` once it works without happy-agent auth */}
-                    {!sessionStatus.isConnected && getResumeCommand(session) && (
+                    {!simple && !sessionStatus.isConnected && getResumeCommand(session) && (
                         <CopyableItem
                             title="Resume Command"
                             subtitle={getResumeCommand(session)!}
@@ -419,30 +420,30 @@ function SessionInfoContent({ session }: { session: Session }) {
                         icon={<Ionicons name="time-outline" size={29} color="#007AFF" />}
                         showChevron={false}
                     />
-                    <Item
+                    {!simple && <Item
                         title={t('sessionInfo.sequence')}
                         detail={session.seq.toString()}
                         icon={<Ionicons name="git-commit-outline" size={29} color="#007AFF" />}
                         showChevron={false}
-                    />
+                    />}
                 </ItemGroup>
 
                 {/* Metadata */}
-                {session.metadata && (
-                    <ItemGroup title={t('sessionInfo.metadata')}>
-                        <Item
+                {session.metadata && (!simple || !isRigMetadata(session.metadata)) && (
+                    <ItemGroup title={simple ? '权限与隔离' : t('sessionInfo.metadata')}>
+                        {!simple && <Item
                             title={t('sessionInfo.host')}
                             subtitle={session.metadata.host}
                             icon={<Ionicons name="desktop-outline" size={29} color="#5856D6" />}
                             showChevron={false}
-                        />
-                        <Item
+                        />}
+                        {!simple && <Item
                             title={t('sessionInfo.path')}
                             subtitle={formatPathRelativeToHome(session.metadata.path, session.metadata.homeDir)}
                             icon={<Ionicons name="folder-outline" size={29} color="#5856D6" />}
                             showChevron={false}
-                        />
-                        {session.metadata.version && (
+                        />}
+                        {!simple && session.metadata.version && (
                             <Item
                                 title={t('sessionInfo.cliVersion')}
                                 subtitle={session.metadata.version}
@@ -451,7 +452,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 showChevron={false}
                             />
                         )}
-                        {session.metadata.os && (
+                        {!simple && session.metadata.os && (
                             <Item
                                 title={t('sessionInfo.operatingSystem')}
                                 subtitle={formatOSPlatform(session.metadata.os)}
@@ -459,7 +460,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 showChevron={false}
                             />
                         )}
-                        {isRigMetadata(session.metadata) && (
+                        {!simple && isRigMetadata(session.metadata) && (
                             <Item
                                 title="Client"
                                 subtitle={`${session.metadata.client?.name ?? 'Rig'}${session.metadata.client?.version ? ` ${session.metadata.client.version}` : ''}`}
@@ -467,7 +468,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 showChevron={false}
                             />
                         )}
-                        <Item
+                        {!simple && <Item
                             title={t('sessionInfo.aiProvider')}
                             subtitle={(() => {
                                 const rigIdentity = getRigIdentity(session.metadata);
@@ -481,8 +482,8 @@ function SessionInfoContent({ session }: { session: Session }) {
                             })()}
                             icon={<Ionicons name="sparkles-outline" size={29} color="#5856D6" />}
                             showChevron={false}
-                        />
-                        {getRigIdentity(session.metadata)?.modelName && (
+                        />}
+                        {!simple && getRigIdentity(session.metadata)?.modelName && (
                             <Item
                                 title="Model"
                                 subtitle={getRigIdentity(session.metadata)!.modelName!}
@@ -507,7 +508,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                             icon={<Ionicons name="warning-outline" size={29} color="#5856D6" />}
                             showChevron={false}
                         />}
-                        {session.metadata.hostPid && (
+                        {!simple && session.metadata.hostPid && (
                             <Item
                                 title={t('sessionInfo.processId')}
                                 subtitle={session.metadata.hostPid.toString()}
@@ -515,7 +516,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 showChevron={false}
                             />
                         )}
-                        {session.metadata.happyHomeDir && (
+                        {!simple && session.metadata.happyHomeDir && (
                             <Item
                                 title={t('sessionInfo.happyHome')}
                                 subtitle={formatPathRelativeToHome(session.metadata.happyHomeDir, session.metadata.homeDir)}
@@ -523,16 +524,16 @@ function SessionInfoContent({ session }: { session: Session }) {
                                 showChevron={false}
                             />
                         )}
-                        <Item
+                        {!simple && <Item
                             title={t('sessionInfo.copyMetadata')}
                             icon={<Ionicons name="copy-outline" size={29} color="#007AFF" />}
                             onPress={handleCopyMetadata}
-                        />
-                        <Item
+                        />}
+                        {!simple && <Item
                             title={t('sessionInfo.copyMetadata') + '\n& Client Logs'}
                             icon={<Ionicons name="document-text-outline" size={29} color="#007AFF" />}
                             onPress={handleCopyMetadataAndLogs}
-                        />
+                        />}
                     </ItemGroup>
                 )}
 
@@ -592,7 +593,7 @@ function SessionInfoContent({ session }: { session: Session }) {
                 </ItemGroup>
 
                 {/* Raw JSON (Dev Mode Only) */}
-                {devModeEnabled && (
+                {!simple && devModeEnabled && (
                     <ItemGroup title="Raw JSON (Dev Mode)">
                         {session.agentState && (
                             <>

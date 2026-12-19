@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
 import { ItemList } from '@/components/ItemList';
-import { useSettingMutable, useLocalSettingMutable } from '@/sync/storage';
+import { useSettingMutable, useLocalSettingMutable, useLocalSetting } from '@/sync/storage';
 import { useRouter } from 'expo-router';
 import * as Localization from 'expo-localization';
 import { StyleSheet, useUnistyles, UnistylesRuntime } from 'react-native-unistyles';
@@ -215,6 +215,7 @@ function BubbleColorOption(props: {
 export default function AppearanceSettingsScreen() {
     const { theme } = useUnistyles();
     const router = useRouter();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const [showLineNumbersInToolViews, setShowLineNumbersInToolViews] = useSettingMutable('showLineNumbersInToolViews');
     const [alwaysShowContextSize, setAlwaysShowContextSize] = useSettingMutable('alwaysShowContextSize');
     const [showFlavorIcons, setShowFlavorIcons] = useSettingMutable('showFlavorIcons');
@@ -422,8 +423,8 @@ export default function AppearanceSettingsScreen() {
             </ItemGroup> */}
 
             {/* Display Settings */}
-            <ItemGroup title={t('settingsAppearance.input')} footer={t('settingsAppearance.inputDescription')}>
-                <Item
+            {(!simple || Platform.OS === 'web') && <ItemGroup title={t('settingsAppearance.input')} footer={t('settingsAppearance.inputDescription')}>
+                {!simple && <Item
                     title={t('settingsAppearance.alwaysShowContextSize')}
                     subtitle={t('settingsAppearance.alwaysShowContextSizeDescription')}
                     icon={<Ionicons name="analytics-outline" size={29} color="#5856D6" />}
@@ -433,7 +434,7 @@ export default function AppearanceSettingsScreen() {
                             onValueChange={setAlwaysShowContextSize}
                         />
                     }
-                />
+                />}
                 {Platform.OS === 'web' && (
                     <>
                         <Item
@@ -466,7 +467,7 @@ export default function AppearanceSettingsScreen() {
                         />
                     </>
                 )}
-            </ItemGroup>
+            </ItemGroup>}
 
             <ItemGroup title={t('settingsAppearance.display')} footer={t('settingsAppearance.displayDescription')}>
                 {/* Same setting the home filter menu drives; two values, so a
@@ -479,7 +480,7 @@ export default function AppearanceSettingsScreen() {
                         setSessionListGrouping(sessionListGrouping === 'project' ? 'flat' : 'project');
                     }}
                 />
-                <Item
+                {!simple && <Item
                     title={t('settingsAppearance.compactToolCalls')}
                     subtitle={t('settingsAppearance.compactToolCallsDescription')}
                     icon={<Ionicons name="contract-outline" size={29} color="#5856D6" />}
@@ -489,8 +490,8 @@ export default function AppearanceSettingsScreen() {
                             onValueChange={setCompactToolCalls}
                         />
                     }
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title="File Diffs Sidebar"
                     subtitle="Show git changes next to the chat on desktop"
                     icon={<Ionicons name="git-branch-outline" size={29} color="#5AC8FA" />}
@@ -501,8 +502,8 @@ export default function AppearanceSettingsScreen() {
                         />
                     }
                     showChevron={false}
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title={t('settingsFeatures.groupToolCalls')}
                     subtitle={t('settingsFeatures.groupToolCallsSubtitle')}
                     icon={<Ionicons name="layers-outline" size={29} color="#AF52DE" />}
@@ -513,8 +514,8 @@ export default function AppearanceSettingsScreen() {
                         />
                     }
                     showChevron={false}
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title={t('settingsAppearance.showLineNumbersInToolViews')}
                     subtitle={t('settingsAppearance.showLineNumbersInToolViewsDescription')}
                     icon={<Ionicons name="code-working-outline" size={29} color="#5856D6" />}
@@ -524,8 +525,8 @@ export default function AppearanceSettingsScreen() {
                             onValueChange={setShowLineNumbersInToolViews}
                         />
                     }
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title={t('settingsAppearance.showHarnessIconInSessionHeader')}
                     subtitle={t('settingsAppearance.showHarnessIconInSessionHeaderDescription')}
                     icon={<Ionicons name="apps-outline" size={29} color="#5856D6" />}
@@ -535,8 +536,8 @@ export default function AppearanceSettingsScreen() {
                             onValueChange={setShowHarnessIconInSessionHeader}
                         />
                     }
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title={t('settingsAppearance.showHarnessIconsInSessionList')}
                     subtitle={t('settingsAppearance.showHarnessIconsInSessionListDescription')}
                     icon={<Ionicons name="apps-outline" size={29} color="#5856D6" />}
@@ -546,7 +547,7 @@ export default function AppearanceSettingsScreen() {
                             onValueChange={setShowFlavorIcons}
                         />
                     }
-                />
+                />}
                 {/* <Item
                     title="Show Avatars"
                     subtitle="Display user and assistant avatars"

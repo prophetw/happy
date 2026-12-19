@@ -90,6 +90,7 @@ export default function RootLayout() {
                     },
                 }}
             />
+            <Stack.Screen name="settings/menu" options={{ headerTitle: '菜单设置' }} />
             <Stack.Screen
                 name="settings/project-workspaces"
                 options={{ headerShown: false }}

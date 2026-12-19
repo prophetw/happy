@@ -36,7 +36,7 @@ import { t } from '@/text';
 import { useNewSessionDraft } from '@/hooks/useNewSessionDraft';
 import { useRecentProjects } from '@/hooks/useRecentProjects';
 import { addRecentProjectPlaces, collectProjectSearchOptions } from '@/sync/recentProjects';
-import { useAllMachines, useProjects, useSessions, useSetting } from '@/sync/storage';
+import { useAllMachines, useProjects, useSessions, useLocalSetting, useSetting } from '@/sync/storage';
 import { getCodeAgentDefaults, resolveAgentDefaultConfig, retireModelMode } from '@/sync/agentDefaults';
 import { formatLastSeen, formatPathRelativeToHome } from '@/utils/sessionUtils';
 import { isMachineOnline } from '@/utils/machineUtils';
@@ -732,6 +732,7 @@ export const HomeDock = React.memo(({
     const setPermissionMode = useNewSessionDraft((state) => state.setPermissionMode);
     const setModelMode = useNewSessionDraft((state) => state.setModelMode);
     const setEffortLevel = useNewSessionDraft((state) => state.setEffortLevel);
+    const simple = useLocalSetting('menuMode') === 'simple';
     const defaultOverrides = useSetting('agentDefaultOverrides');
     const machines = useAllMachines({ includeOffline: true });
     const sessions = useSessions();
@@ -1332,9 +1333,9 @@ export const HomeDock = React.memo(({
         ]),
     ];
     const agentRows: SettingsRow[] = hasAvailableHarness ? [
-        ...(currentModel ? [{ page: 'model', label: t('agentInput.model.title'), value: currentModel.name }] : []),
+        ...(!simple && currentModel ? [{ page: 'model', label: t('agentInput.model.title'), value: currentModel.name }] : []),
         ...(currentPermission ? [{ page: 'permission', label: t('agentInput.permissionMode.title'), value: permissionLabel ?? currentPermission.name }] : []),
-        ...(currentEffort ? [{ page: 'effort', label: t('agentInput.effort.title'), value: currentEffort.name }] : []),
+        ...(!simple && currentEffort ? [{ page: 'effort', label: t('agentInput.effort.title'), value: currentEffort.name }] : []),
     ] : [];
 
     type PickerOption = ModeOption & {
@@ -1997,7 +1998,7 @@ export const HomeDock = React.memo(({
                         {/* Pushes model/effort right so the pair sits against the
                             send button instead of drifting when a label changes. */}
                         <View style={{ flex: 1 }} />
-                        {createsBot ? null : modelSettingsGroups.length > 0 ? (
+                        {createsBot || simple ? null : modelSettingsGroups.length > 0 ? (
                             renderMenuControl({
                                 page: 'model',
                                 groups: modelSettingsGroups,

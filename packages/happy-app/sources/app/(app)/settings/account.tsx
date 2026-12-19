@@ -14,7 +14,7 @@ import { ItemList } from '@/components/ItemList';
 import { Modal } from '@/modal';
 import { t } from '@/text';
 import { layout } from '@/components/layout';
-import { useSettingMutable, useProfile } from '@/sync/storage';
+import { useLocalSetting, useSettingMutable, useProfile } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { useUnistyles } from 'react-native-unistyles';
 import { Switch } from '@/components/Switch';
@@ -109,6 +109,7 @@ export default React.memo(() => {
     const [copiedRecently, setCopiedRecently] = useState(false);
     const [analyticsOptOut, setAnalyticsOptOut] = useSettingMutable('analyticsOptOut');
     const { connectAccount, isLoading: isConnecting } = useConnectAccount();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const profile = useProfile();
     const currentPushDevice = useMemo(() => getCurrentPushDeviceMetadata(), []);
     const [pushTokens, setPushTokens] = useState<PushToken[]>([]);
@@ -320,18 +321,18 @@ export default React.memo(() => {
                         detail={auth.isAuthenticated ? t('settingsAccount.statusActive') : t('settingsAccount.statusNotAuthenticated')}
                         showChevron={false}
                     />
-                    <Item
+                    {!simple && <Item
                         title={t('settingsAccount.anonymousId')}
                         detail={sync.anonID || t('settingsAccount.notAvailable')}
                         showChevron={false}
                         copy={!!sync.anonID}
-                    />
-                    <Item
+                    />}
+                    {!simple && <Item
                         title={t('settingsAccount.publicId')}
                         detail={sync.serverID || t('settingsAccount.notAvailable')}
                         showChevron={false}
                         copy={!!sync.serverID}
-                    />
+                    />}
                     {Platform.OS !== 'web' && (
                         <Item
                             title={t('settingsAccount.linkNewDevice')}
@@ -509,7 +510,7 @@ export default React.memo(() => {
 
                 <ItemGroup
                     title="Push Notifications"
-                    footer="Shows every push token registered on your account. Tap an old token to delete it."
+                    footer={simple ? undefined : 'Shows every push token registered on your account. Tap an old token to delete it.'}
                 >
                     <Item
                         title="Permission"
@@ -532,7 +533,7 @@ export default React.memo(() => {
                         disabled={requestingPushPermission || loadingPushSettings || pushPermission?.status === 'unsupported' || !auth.credentials}
                         showChevron={false}
                     />
-                    <Item
+                    {!simple && <Item
                         title="Re-register This Device"
                         subtitle={currentPushToken
                             ? `Current token ${formatPushTokenFingerprint(currentPushToken)}`
@@ -542,10 +543,10 @@ export default React.memo(() => {
                         loading={refreshingPushToken}
                         disabled={refreshingPushToken || loadingPushSettings || !auth.credentials}
                         showChevron={false}
-                    />
+                    />}
                 </ItemGroup>
 
-                <ItemGroup
+                {!simple && <ItemGroup
                     title={`Registered Tokens (${pushTokens.length})`}
                     footer="Current-device metadata comes from this phone. Older tokens use their token fingerprint plus server timestamps."
                 >
@@ -587,7 +588,7 @@ export default React.memo(() => {
                             })}
                         </>
                     )}
-                </ItemGroup>
+                </ItemGroup>}
 
                 {/* Danger Zone */}
                 <ItemGroup title={t('settingsAccount.dangerZone')}>

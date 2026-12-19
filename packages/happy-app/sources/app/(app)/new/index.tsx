@@ -859,6 +859,7 @@ function NewSessionScreen() {
     const projects = useProjects();
     const agentInputEnterToSend = useSetting('agentInputEnterToSend');
     const agentDefaultOverrides = useSetting('agentDefaultOverrides');
+    const simple = useLocalSetting('menuMode') === 'simple';
     const fileDiffsSidebarEnabled = useSetting('fileDiffsSidebar');
     const zenMode = useLocalSetting('zenMode');
     const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -1204,8 +1205,8 @@ function NewSessionScreen() {
     );
     const effectiveEffortDefault = rigCreation?.defaultEffortForModel(currentModelKey)
         ?? effectiveAgentDefaults.effortLevel;
-    const showModel = modelModes.length > 1;
-    const showEffort = effortLevels.length > 0;
+    const showModel = !simple && modelModes.length > 1;
+    const showEffort = !simple && effortLevels.length > 0;
     const showPermission = permissionModes.length > 1;
 
     // Reset indices when agent/default settings change.
@@ -1849,7 +1850,7 @@ function NewSessionScreen() {
     const sidebarLayout = getNewSessionSidebarLayout({
         platform: Platform.OS,
         isMac: isRunningOnMac(),
-        fileDiffsSidebarEnabled,
+        fileDiffsSidebarEnabled: !simple && fileDiffsSidebarEnabled,
         zenMode,
         windowWidth,
     });

@@ -31,6 +31,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     const sessionListViewData = useVisibleSessionListViewData();
     const machines = useAllMachines({ includeOffline: Platform.OS === 'web' });
     const sessionListGrouping = useSetting('sessionListGrouping');
+    const simple = useLocalSetting('menuMode') === 'simple';
     const collapsedMachineIds = useLocalSetting('collapsedMachineIds');
     const navigateToSession = useNavigateToSession();
     const preferredModifier = useMemo(() => getPreferredShortcutModifier(
@@ -142,7 +143,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
         });
 
         // Dev commands (if in development)
-        if (__DEV__) {
+        if (!simple && __DEV__) {
             cmds.push({
                 id: 'dev-menu',
                 title: 'Developer Menu',
@@ -156,7 +157,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
         }
 
         return cmds;
-    }, [browserSafeShortcuts, router, logout, sessions, navigateToSession, preferredModifier]);
+    }, [simple, browserSafeShortcuts, router, logout, sessions, navigateToSession, preferredModifier]);
 
     const showCommandPalette = useCallback(() => {
         if (Platform.OS !== 'web' || !isAuthenticated || !commandPaletteEnabled) return;

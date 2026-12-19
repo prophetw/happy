@@ -10,7 +10,7 @@ import { t } from '@/text';
 import { useUnistyles } from 'react-native-unistyles';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigateToSession } from '@/hooks/useNavigateToSession';
-import { storage, useSession, useMachine, useAllMachines } from '@/sync/storage';
+import { storage, useSession, useMachine, useAllMachines, useLocalSetting } from '@/sync/storage';
 import { machineLabels } from '@/sync/machineLabel';
 import { sync } from '@/sync/sync';
 import { getServerUrl, isDotSetupWeb } from '@/sync/serverConfig';
@@ -168,6 +168,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     session: Session; workspaceId: string; active: boolean; topInset?: number;
 }) {
     const { theme } = useUnistyles();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const data = useDotsWorkspace(session.id, workspaceId, active);
     const { credentials } = useAuth();
     const preferences = useDotDispatchModelsPolicy(getServerUrl(), active ? credentials?.token : undefined, session.metadata?.machineId);
@@ -481,8 +482,8 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 style={[s.button, { backgroundColor: '#6650b7', opacity: data.ready && preferences.value ? 1 : 0.5 }]}><Text style={{ color: '#fff', fontWeight: '600' }}>＋ 新建 Dot</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="刷新 Dot 列表" disabled={data.refreshing} onPress={() => void data.refresh()} style={s.button}><Text style={s.muted}>刷新</Text></Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel="连接与授权" onPress={() => setManagingConnections(true)} style={s.button}><Text style={s.muted}>连接与授权</Text></Pressable>
-                <Pressable accessibilityRole="button" accessibilityLabel={t('workspaces.title')} disabled={!active} onPress={() => setManagingWorkspaces(true)} style={s.button}>
-                    <Text style={s.muted}>{t('workspaces.title')}</Text></Pressable>
+                {!simple && <Pressable accessibilityRole="button" accessibilityLabel={t('workspaces.title')} disabled={!active} onPress={() => setManagingWorkspaces(true)} style={s.button}>
+                    <Text style={s.muted}>{t('workspaces.title')}</Text></Pressable>}
             </View>
             {limits && <Text style={s.muted}>{limits}</Text>}
             {preferences.value === null && <DotsErrorBanner message="无法读取账号的 Dot 模型设置。">
@@ -585,7 +586,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {cloning ? (
                         <DotCloneSummaryCard sourceName={cloning.name} />
                     ) : <>
-                    {editing && snapshot?.defaultMachines !== undefined ? (
+                    {editing && snapshot?.defaultMachines !== undefined ? !simple && (
                         <View testID="dots-form-unified-machine-entry" style={{ gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh }}>
                             <Text style={{ color: theme.colors.text, fontSize: 14, fontWeight: '600' }}>机器、默认派活与快捷目录</Text>
                             <Text style={s.muted}>
@@ -612,7 +613,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing} machineLabel={machineLabel}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
-                    {editing && <DotDispatchDefaultsFields key={JSON.stringify([editing.id, target?.machineID, target?.connectionID])} value={dispatch} onChange={setDispatch}
+                    {!simple && editing && <DotDispatchDefaultsFields key={JSON.stringify([editing.id, target?.machineID, target?.connectionID])} value={dispatch} onChange={setDispatch}
                         legacy={!!editing.dispatchDefaults && !saved && !draft} legacyMulti={legacyMulti} changes={dispatchChanges}
                         projectMachines={projects.draft?.catalog.machines} projectsChanged={projects.changed}
                         projects={selectedProjects} invalidChanges={invalidChanges}
@@ -622,7 +623,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                      <Text style={s.muted}>长期职责（仅给本 Dot，不自动传给接单 Agent）</Text><TextInput accessibilityLabel="Dot 长期职责" value={editing ? editInstruction : instruction}
                         onChangeText={editing ? setEditInstruction : setInstruction} maxLength={2000} multiline editable={!formPending}
                         style={[s.input, { minHeight: 110, textAlignVertical: 'top' }]} />
-                    {supportsWorkerInstruction && <>
+                    {!simple && supportsWorkerInstruction && <>
                         <Text style={s.muted}>本 Dot 接单补充（可选 · 仅发给接单 Agent，留空即不附）</Text>
                         <TextInput testID="dots-form-worker-instruction" accessibilityLabel="本 Dot 接单补充"
                             value={workerInstructionInput}
@@ -634,7 +635,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     {editing && !editVersion && <Text style={s.muted}>此宿主没有提供编辑版本。保存会同时提交名称和职责，请勿在多台设备同时修改。</Text>}
                     {editing ? <Text style={s.muted}>保存后从宿主同步完成的下一轮起使用新职责和模型设置。旧宿主调整长期职责时需停机维护。</Text>
                         : !supportsProjectSelection && <Text style={s.muted}>{legacyCreateNotice}</Text>}
-                    {editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
+                    {!simple && editing?.settings && <DotRestartControl key={editing.sessionId} workspaceId={workspaceId} dot={editing}
                         disabled={!data.ready || Boolean(formPending) || deleteConfirming} />}
                     {editing && supportsCloneDot && <Pressable
                         testID="dots-form-clone-entry"

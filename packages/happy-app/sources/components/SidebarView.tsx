@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, type Href } from 'expo-router';
 import { useHeaderHeight } from '@/utils/responsive';
 import { VoiceAssistantStatusBar } from './VoiceAssistantStatusBar';
-import { useRealtimeStatus, useSettingMutable, storage } from '@/sync/storage';
+import { useRealtimeStatus, useLocalSetting, useSettingMutable, storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { MainView } from './MainView';
 import { StyleSheet } from 'react-native-unistyles';
@@ -94,6 +94,7 @@ export const SidebarView = React.memo(() => {
     const router = useRouter();
     const headerHeight = useHeaderHeight();
     const realtimeStatus = useRealtimeStatus();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const dormantCount = useDormantSessionsCount();
     const hasDormantSessions = dormantCount > 0;
     const [hideDormantSessions, setHideDormantSessions] = useSettingMutable('hideInactiveSessions');
@@ -180,7 +181,7 @@ export const SidebarView = React.memo(() => {
                     <Text style={styles.settingsText}>本机 Worker 控制台</Text>
                 </Pressable>
             )}
-            {Platform.OS === 'web' && (
+            {!simple && Platform.OS === 'web' && (
                 <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="下载与访问"

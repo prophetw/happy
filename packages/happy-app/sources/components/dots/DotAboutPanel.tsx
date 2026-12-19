@@ -93,7 +93,8 @@ type DispatchDraft = {
     error?: string;
 };
 
-export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
+export function DotAboutPanel({ simple = false, dot, editor, global, workerGlobal, workerEditor, dispatchEditor, machinesDispatchEditor, machineDefaults, projects }: {
+    simple?: boolean;
     dot: TestloopDot;
     editor?: InstructionEditor;
     global?: { server: string; token: string; openEditor: () => void };
@@ -353,7 +354,7 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                     </Pressable>}
                 </> : <Text style={muted}>尚未设置职责。</Text>}
             </View>
-            {global && <View style={{ gap: 8, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.divider }}>
+            {!simple && global && <View style={{ gap: 8, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.divider }}>
                 <Text accessibilityRole="header" style={subheading}>全局指令</Text>
                 {globalInstructions.value === null ? editButton('读取全局指令失败，重试', globalInstructions.reload)
                     : <Text testID="dot-about-global-instructions" selectable style={{ color: colors.text, fontSize: 15, lineHeight: 25 }}>
@@ -362,7 +363,7 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 {editButton('编辑全局指令', global.openEditor)}
             </View>}
         </View>
-        {machinesDispatchEditor && !unifiedUnsupported ? (
+        {!simple && (machinesDispatchEditor && !unifiedUnsupported ? (
             <DotMachinesAndDispatchPanel
                 dotId={dot.id}
                 editor={machinesDispatchEditor}
@@ -427,8 +428,8 @@ export function DotAboutPanel({ dot, editor, global, workerGlobal, workerEditor,
                 </> : renderDispatchSummaryCard(dispatch ?? null)}
             </View>}
         </View>
-        )}
-        {(workerGlobal || workerEditor || dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
+        ))}
+        {!simple && (workerGlobal || workerEditor || dotWorkerInstruction) && <View testID="dot-about-worker-section" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
             <Text accessibilityRole="header" style={heading}>接单指令（发给接单 Agent）</Text>
             <Text style={muted}>仅作执行指导在首次派发时附入接单正文；留空即不附，不改变执行器原生配置、权限、项目或机器边界。</Text>
             {workerGlobal && <View style={{ gap: 8 }}>

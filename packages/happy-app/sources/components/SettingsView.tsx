@@ -12,7 +12,7 @@ import { Item } from '@/components/Item';
 import { ItemGroup } from '@/components/ItemGroup';
 import { ItemList } from '@/components/ItemList';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
-import { useEntitlement, useLocalSettingMutable, useSetting } from '@/sync/storage';
+import { useEntitlement, useLocalSetting, useLocalSettingMutable, useSetting } from '@/sync/storage';
 import { sync } from '@/sync/sync';
 import { getServerUrl, isLocalClientWeb, isUsingCustomServer, openLocalClientSetup, subscribeServerUrl } from '@/sync/serverConfig';
 import { trackPaywallButtonClicked, trackWhatsNewClicked } from '@/track';
@@ -92,6 +92,7 @@ export const SettingsView = React.memo(function SettingsView({
     const versionSubtitle = formatBuildSubtitle(getBuildConfig());
     const auth = useAuth();
     const [devModeEnabled, setDevModeEnabled] = useLocalSettingMutable('devModeEnabled');
+    const simple = useLocalSetting('menuMode') === 'simple';
     const isPro = __DEV__ || useEntitlement('pro');
     const experiments = useSetting('experiments');
     const isCustomServer = isUsingCustomServer();
@@ -183,8 +184,18 @@ export const SettingsView = React.memo(function SettingsView({
             onScroll={onScroll}
             scrollEventThrottle={16}
         >
+            <ItemGroup>
+                <Item
+                    testID="settings-menu-entry"
+                    title="菜单设置"
+                    detail={simple ? '简洁版' : '开发版'}
+                    icon={<Ionicons name="list-outline" size={29} color="#5856D6" />}
+                    onPress={() => router.push('/settings/menu' as Href)}
+                />
+            </ItemGroup>
+
             {/* App Info Header */}
-            <View style={{ maxWidth: layout.maxWidth, alignSelf: 'center', width: '100%' }}>
+            {!simple && <View style={{ maxWidth: layout.maxWidth, alignSelf: 'center', width: '100%' }}>
                 <View
                     style={{
                     alignItems: 'center',
@@ -227,12 +238,12 @@ export const SettingsView = React.memo(function SettingsView({
                         </>
                     )}
                 </View>
-            </View>
+            </View>}
 
             <ItemGroup>
                 <Item
                     title={t('server.serverConfiguration')}
-                    subtitle={currentServerUrl}
+                    subtitle={simple ? undefined : currentServerUrl}
                     icon={<Ionicons name="server-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/server')}
                 />
@@ -240,7 +251,7 @@ export const SettingsView = React.memo(function SettingsView({
                     <Item
                         testID="settings-local-setup-entry"
                         title="本机 Worker 控制台"
-                        subtitle="配对本机、启停/重启 Worker、修复权限与探测网关 (/client-setup)"
+                        subtitle={simple ? '配对和管理这台电脑' : '配对本机、启停/重启 Worker、修复权限与探测网关 (/client-setup)'}
                         icon={<Ionicons name="construct-outline" size={29} color="#007AFF" />}
                         onPress={() => { openLocalClientSetup(); }}
                     />
@@ -248,16 +259,16 @@ export const SettingsView = React.memo(function SettingsView({
                 {Platform.OS === 'web' && (
                     <Item
                         title="下载与访问"
-                        subtitle="下载 Windows 和手机端，打开网页版或配对设备"
+                        subtitle={simple ? '下载客户端或配对设备' : '下载 Windows 和手机端，打开网页版或配对设备'}
                         icon={<Ionicons name="download-outline" size={29} color="#34C759" />}
                         onPress={() => router.push('/connect-mobile' as Href)}
                     />
                 )}
-                <Item
+                {!simple && <Item
                     title={t('workspaces.title')}
                     icon={<Ionicons name="git-branch-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/project-workspaces' as Href)}
-                />
+                />}
             </ItemGroup>
 
             {/* Connect Terminal - Only show on native platforms */}
@@ -292,7 +303,7 @@ export const SettingsView = React.memo(function SettingsView({
             )}
 
             {/* Support Us */}
-            <ItemGroup>
+            {!simple && <ItemGroup>
                 <Item
                     title={t('settings.supportUs')}
                     subtitle={isPro ? t('settings.supportUsSubtitlePro') : t('settings.supportUsSubtitle')}
@@ -300,9 +311,9 @@ export const SettingsView = React.memo(function SettingsView({
                     showChevron={false}
                     onPress={isPro ? undefined : handleSubscribe}
                 />
-            </ItemGroup>
+            </ItemGroup>}
 
-            <ItemGroup title={t('settings.connectedAccounts')}>
+            {(!simple || isAnthropicConnected || isGitHubConnected) && <ItemGroup title={t('settings.connectedAccounts')}>
                 <Item
                     title="Claude Code"
                     subtitle={isAnthropicConnected
@@ -337,7 +348,7 @@ export const SettingsView = React.memo(function SettingsView({
                     loading={connectingGitHub || disconnectingGitHub}
                     showChevron={false}
                 />
-            </ItemGroup>
+            </ItemGroup>}
 
             {/* Social */}
             {/* <ItemGroup title={t('settings.social')}>
@@ -360,22 +371,22 @@ export const SettingsView = React.memo(function SettingsView({
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={theme.colors.textSecondary} />
                 </Pressable>
-                <Item title="Dots 连接与授权" subtitle="管理 MCP 服务和各个 Dot 可用的工具"
+                {!simple && <Item title="Dots 连接与授权" subtitle="管理 MCP 服务和各个 Dot 可用的工具"
                     icon={<Ionicons name="key-outline" size={29} color="#6650b7" />}
-                    onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />
-                {auth.isAuthenticated && <Item title="全局指令" subtitle="仅给本账号所有 Dot 自己使用（不自动传给接单方）"
+                    onPress={() => router.push({ pathname: '/dots', params: { connections: '1' } })} />}
+                {!simple && auth.isAuthenticated && <Item title="全局指令" subtitle="仅给本账号所有 Dot 自己使用（不自动传给接单方）"
                     icon={<Ionicons name="document-text-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/global-instructions' as Href)} />}
-                {auth.isAuthenticated && <Item title="接单指令" subtitle="仅发给派发出去的接单 Agent（账号级默认，可选，留空不附）"
+                {!simple && auth.isAuthenticated && <Item title="接单指令" subtitle="仅发给派发出去的接单 Agent（账号级默认，可选，留空不附）"
                     icon={<Ionicons name="send-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/worker-instructions' as Href)} />}
-                {auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"
+                {!simple && auth.isAuthenticated && <Item title="Dot 派发模型" subtitle="按机器设置模型、推理档位和权限，或继承账号默认值"
                     icon={<Ionicons name="hardware-chip-outline" size={29} color="#6650b7" />}
                     onPress={() => router.push('/settings/dispatch-models' as Href)} />}
-                <Item title="大模型供应商" subtitle="配置 DeepSeek / OpenAI / Anthropic / 自定义 API Key、协议与连接测试"
+                {!simple && <Item title="大模型供应商" subtitle="配置 DeepSeek / OpenAI / Anthropic / 自定义 API Key、协议与连接测试"
                     icon={<Ionicons name="cloud-outline" size={29} color="#007AFF" />}
-                    onPress={() => router.push('/settings/providers' as Href)} />
-                <Item title="助手连接" subtitle="审查扫码授权、有限范围和有效期，或撤销访问"
+                    onPress={() => router.push('/settings/providers' as Href)} />}
+                <Item title="助手连接" subtitle={simple ? '查看或撤销授权' : '审查扫码授权、有限范围和有效期，或撤销访问'}
                     icon={<Ionicons name="shield-checkmark-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/automation')} />
             </ItemGroup>
@@ -384,29 +395,29 @@ export const SettingsView = React.memo(function SettingsView({
             <ItemGroup title={t('settings.features')}>
                 <Item
                     title={t('settings.account')}
-                    subtitle={t('settings.accountSubtitle')}
+                    subtitle={simple ? undefined : t('settings.accountSubtitle')}
                     icon={<Ionicons name="person-circle-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/settings/account')}
                 />
                 <Item
                     title={t('settings.appearance')}
-                    subtitle={t('settings.appearanceSubtitle')}
+                    subtitle={simple ? undefined : t('settings.appearanceSubtitle')}
                     icon={<Ionicons name="color-palette-outline" size={29} color="#5856D6" />}
                     onPress={() => router.push('/settings/appearance')}
                 />
                 <Item
                     title={t('settings.voiceAssistant')}
-                    subtitle={t('settings.voiceAssistantSubtitle')}
+                    subtitle={simple ? undefined : t('settings.voiceAssistantSubtitle')}
                     icon={<Ionicons name="mic-outline" size={29} color="#34C759" />}
                     onPress={() => router.push('/settings/voice')}
                 />
                 <Item
-                    title="Agents"
-                    subtitle="Connected machines and agent defaults"
+                    title={simple ? '已连接设备' : 'Agents'}
+                    subtitle={simple ? undefined : 'Connected machines and agent defaults'}
                     icon={<Ionicons name="options-outline" size={29} color="#5AC8FA" />}
                     onPress={() => router.push('/settings/agents' as any)}
                 />
-                {experiments && (
+                {!simple && experiments && (
                     <Item
                         title={t('settings.usage')}
                         subtitle={t('settings.usageSubtitle')}
@@ -417,7 +428,7 @@ export const SettingsView = React.memo(function SettingsView({
             </ItemGroup>
 
             {/* Developer */}
-            {(__DEV__ || devModeEnabled) && (
+            {!simple && (__DEV__ || devModeEnabled) && (
                 <ItemGroup title={t('settings.developer')}>
                     <Item
                         title={t('settings.developerTools')}
@@ -438,17 +449,17 @@ export const SettingsView = React.memo(function SettingsView({
                         router.push('/changelog');
                     }}
                 />
-                <Item
+                {!simple && <Item
                     title={t('settings.github')}
                     icon={<Ionicons name="logo-github" size={29} color={theme.colors.text} />}
                     detail="slopus/happy"
                     onPress={handleGitHub}
-                />
-                <Item
+                />}
+                {!simple && <Item
                     title={t('settings.reportIssue')}
                     icon={<Ionicons name="bug-outline" size={29} color="#FF3B30" />}
                     onPress={handleReportIssue}
-                />
+                />}
                 <Item
                     title={t('settings.privacyPolicy')}
                     icon={<Ionicons name="shield-checkmark-outline" size={29} color="#007AFF" />}
@@ -468,11 +479,11 @@ export const SettingsView = React.memo(function SettingsView({
                 )}
                 <Item
                     title={t('common.version')}
-                    subtitle={versionSubtitle}
+                    subtitle={simple ? undefined : versionSubtitle}
                     subtitleLines={2}
-                    detail={versionDetail}
+                    detail={simple ? appVersion : versionDetail}
                     icon={<Ionicons name="information-circle-outline" size={29} color={theme.colors.textSecondary} />}
-                    onPress={handleVersionClick}
+                    onPress={simple ? undefined : handleVersionClick}
                     showChevron={false}
                 />
             </ItemGroup>

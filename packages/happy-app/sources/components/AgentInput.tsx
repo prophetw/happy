@@ -22,7 +22,7 @@ import { TextInputState, MultiTextInputHandle } from './MultiTextInput';
 import { applySuggestion } from './autocomplete/applySuggestion';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { useLayoutDimensions } from '@/utils/responsive';
-import { useSetting } from '@/sync/storage';
+import { useLocalSetting, useSetting } from '@/sync/storage';
 import { hackMode, hackModes } from '@/sync/modeHacks';
 import { getPermissionModeMenuLabel, getPermissionModeShortLabel } from '@/utils/permissionModeLabels';
 import { getUsageLimitDisplayPercentage, getUsageLimitRows, formatUsageLimitResetTime, getUsageLimitRefreshDisplay, type UsageLimitsLike, type UsageLimitRefreshDisplay } from '@/utils/sessionStatusBar';
@@ -994,6 +994,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
     const execution = props.executionConfiguration;
     const modelTitle = execution ? t('workspaces.nextTurnModel') : t('agentInput.model.title');
     const effortTitle = execution ? t('workspaces.nextTurnEffort') : t('agentInput.effort.title');
+    const showModelSettings = useLocalSetting('menuMode') === 'developer' && !props.zenMode;
     const modelName = (props.modelMode?.name ?? modelTitle).trim();
     // The iOS menu draws its own trigger from a fixed string, so it is cut
     // ahead of time. The React Native chip elsewhere gets the whole name and
@@ -1676,7 +1677,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             useNativeSettingsMenus ? (
                                 <NativeSettingsMenu
                                     accessibilityLabel={t('settings.title')}
-                                    groups={[...permissionSettingsGroups, ...modelSettingsGroups]}
+                                    groups={showModelSettings ? [...permissionSettingsGroups, ...modelSettingsGroups] : permissionSettingsGroups}
                                     style={{ width: 40, height: 40 }}
                                 >
                                     <View style={{ width: 40, height: 40, alignItems: 'center', justifyContent: 'center' }}>
@@ -1819,6 +1820,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 opacity: p.pressed ? 0.7 : 1,
                             })}
                             hitSlop={{ top: 5, bottom: 10, left: 0, right: 0 }}
+                            testID="chat-composer-primary"
                             onPress={handleSendPress}
                             disabled={!desktopCanPressSendButton}
                         >
@@ -1941,9 +1943,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         ))}
                     </View>
 
-                    <View style={{ height: 1, backgroundColor: theme.colors.divider, marginHorizontal: 16 }} />
+                    {showModelSettings && <View style={{ height: 1, backgroundColor: theme.colors.divider, marginHorizontal: 16 }} />}
 
-                    <View style={{ flexDirection: 'row' }}>
+                    {showModelSettings && <View style={{ flexDirection: 'row' }}>
                         <View style={{ paddingVertical: 8, flex: 1 }}>
                             <Text style={{
                                 fontSize: 12,
@@ -2007,7 +2009,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                                 </View>
                             </>
                         )}
-                    </View>
+                    </View>}
                 </FloatingOverlay>
             </View>
         </>
@@ -2259,7 +2261,7 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                             )
                         )}
 
-                        {!props.zenMode ? (
+                        {showModelSettings ? (
                             <>
                                 {/* Pushes model/effort right, so the effort chip
                                     sits against the send button and the pair does
@@ -2447,9 +2449,9 @@ export const AgentInput = React.memo(React.forwardRef<MultiTextInputHandle, Agen
                         sessionLabel={usageSessionLabel}
                         usageMenuOptions={usageMenuOptions}
                         onMenuOpen={onUsageMenuOpen}
-                        modelLabel={props.zenMode ? null : props.modelMode?.name}
-                        effortLabel={props.zenMode ? null : props.effortLevel?.name}
-                        executionLabel={execution && !props.zenMode ? [t('workspaces.executionConfiguration'),
+                        modelLabel={showModelSettings ? props.modelMode?.name : null}
+                        effortLabel={showModelSettings ? props.effortLevel?.name : null}
+                        executionLabel={execution && showModelSettings ? [t('workspaces.executionConfiguration'),
                             execution.model ?? t('workspaces.workerModelUnreported'),
                             ...(execution.effortUnsupported ? [] : [execution.effort ?? t('workspaces.workerEffortUnreported')])].join(' · ') : undefined}
                     />

@@ -33,6 +33,7 @@ export default React.memo(function VoiceSettingsScreen() {
     const [voiceBypassToken, setVoiceBypassToken] = useSettingMutable('voiceBypassToken');
     const [voiceUpsellOverride, setVoiceUpsellOverride] = useLocalSettingMutable('voiceUpsellOverride');
     const experiments = useSetting('experiments');
+    const simple = useLocalSetting('menuMode') === 'simple';
     const devModeEnabled = __DEV__ || useLocalSetting('devModeEnabled');
 
     const hasPro = useEntitlement('pro');
@@ -189,7 +190,7 @@ export default React.memo(function VoiceSettingsScreen() {
                 </ItemGroup>
             )}
 
-            {devModeEnabled && (
+            {!simple && devModeEnabled && (
                 <ItemGroup
                     title="Developer"
                     footer="Developer-only diagnostics and local override controls for the current voice rollout. The paid voice gate runs through Happy server unless Direct Connection and a custom ElevenLabs agent are both enabled."
@@ -234,7 +235,7 @@ export default React.memo(function VoiceSettingsScreen() {
             </ItemGroup>
 
             {/* Bring Your Own Agent */}
-            <ItemGroup
+            {!simple && <ItemGroup
                 title={t('settingsVoice.byoTitle')}
                 footer={t('settingsVoice.byoDescription')}
             >
@@ -255,10 +256,10 @@ export default React.memo(function VoiceSettingsScreen() {
                         />
                     }
                 />
-            </ItemGroup>
+            </ItemGroup>}
 
             {/* Prompt Guide — shown when custom agent is configured */}
-            {voiceCustomAgentId && (
+            {!simple && voiceCustomAgentId && (
                 <ItemGroup
                     title={t('settingsVoice.promptGuideTitle')}
                     footer={t('settingsVoice.promptGuideDescription')}

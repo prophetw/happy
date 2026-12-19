@@ -200,6 +200,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         && !isLandscape;
     const realtimeStatus = useRealtimeStatus();
     const { width: windowWidth } = useLayoutDimensions();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const fileDiffsSidebarEnabled = useSetting('fileDiffsSidebar');
     const zenMode = useLocalSetting('zenMode');
     const [headerBackdropVisible, setHeaderBackdropVisible] = React.useState(false);
@@ -238,7 +239,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
     }, [pendingId]);
 
     // Base condition: can we show the diff sidebar at all?
-    const canShowSidebar = fileDiffsSidebarEnabled
+    const canShowSidebar = !simple && fileDiffsSidebarEnabled
         && (isRunningOnMac() || Platform.OS === 'web')
         && windowWidth >= SIDEBAR_MIN_WINDOW_WIDTH
         && (!session || (rigCanBrowseFiles(session.metadata) && rigCanUseShell(session.metadata)))
@@ -574,7 +575,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}
                         /> : dotSession && testloopDots?.kind === 'dot' ? <DotSessionContent key={routeId} session={dotSession}
-                            metadata={testloopDots} active={isFocused} retired={Boolean(retiredDot)}
+                            metadata={testloopDots} simple={simple} active={isFocused} retired={Boolean(retiredDot)}
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}>
                             {(request, dotDispatch) => session && <SessionViewLoaded
@@ -623,20 +624,20 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                     zIndex: 1000
                 }} testID={testloopDots?.kind === 'dot' ? 'testloop-dot-header' : undefined}>
                     <ChatHeaderView
-                        title={headerTitleSegments
+                        title={simple ? headerProps.title : headerTitleSegments
                             ? executionHeaderTitle!.text
                             : showTabStrip
                                 ? worktree.workspaceName ?? headerGit.subtitle ?? worktree.projectName
                                 : headerProps.title}
-                        titleSegments={headerTitleSegments}
-                        subtitle={testloopDots?.kind === 'dot' ? undefined
+                        titleSegments={simple ? null : headerTitleSegments}
+                        subtitle={simple || testloopDots?.kind === 'dot' ? undefined
                             : gitUnavailable && isDataReady ? `Git · ${t('common.error')}`
                             : showTabStrip
                                 ? t('sessionsFilter.worktreeTabs', { count: worktree.tabCount })
                                 : headerTitleSegments
                                     ? (headerProps.title && headerProps.title !== executionHeaderTitle!.text ? headerProps.title : undefined)
                                     : headerSession && isDataReady ? headerGit.subtitle : undefined}
-                        gitChanges={!testloopDots && headerSession && isDataReady ? headerGit.changes : null}
+                        gitChanges={!simple && !testloopDots && headerSession && isDataReady ? headerGit.changes : null}
                         backdropVisible={headerBackdropVisible}
                         extraPathSegment={fileViewPath ?? undefined}
                         rightSlot={(diffViewOpen || !!fileViewPath) ? headerRightSlot : dotHeaderRight ?? headerRight}

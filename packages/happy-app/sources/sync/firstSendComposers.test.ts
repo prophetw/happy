@@ -146,6 +146,7 @@ describe('chat composer callback boundary', () => {
             dotExecution: true, dotTaskId: 'old-task', dotSendRequestId: 'old-send',
             sessionId: 'original-session', composerHandleRef: { current: composer },
             sendingSessionsRef: { current: new Set() }, currentSessionIdRef: { current: 'original-session' as string | null },
+            selectedFile: null, dotDispatchOverride: null,
             selectedImages: [{ id: 'image' }], removeImage: vi.fn(), pendingCommunications: [{ id: 'question', kind: 'question' }],
             sessionCancelCommunication: vi.fn(), sync: { sendMessage: vi.fn() },
         };
@@ -157,6 +158,7 @@ describe('chat composer callback boundary', () => {
         send();
         const options = scope.sync.sendMessage.mock.calls[0][2];
         expect(options.dotExecution).toBe(true);
+        expect(options.dispatchOverride).toBeUndefined();
         expect(options).not.toHaveProperty('dotTaskId');
         expect(options).not.toHaveProperty('dotSendRequestId');
     });

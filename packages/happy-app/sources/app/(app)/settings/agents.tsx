@@ -12,7 +12,7 @@ import {
     type ModeOption,
 } from '@/components/modelModeOptions';
 import { collectDshModelCatalog, getDshModelCatalogDefaultName } from '@/sync/dshModelCatalog';
-import { useAllMachines, useSessions, useSettingMutable } from '@/sync/storage';
+import { useAllMachines, useSessions, useLocalSetting, useSettingMutable } from '@/sync/storage';
 import {
     agentKeys,
     getCodeAgentDefaults,
@@ -202,11 +202,12 @@ export default function AgentsSettingsScreen() {
         );
     };
 
+    const simple = useLocalSetting('menuMode') === 'simple';
     const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
 
     return (
         <ItemList style={{ paddingTop: 0 }}>
-            <ItemGroup title="Machines">
+            <ItemGroup title={simple ? '已连接设备' : 'Machines'}>
                 {machineChoices.length === 0 ? (
                     isLocalWinWeb ? (
                         <Item
@@ -218,8 +219,8 @@ export default function AgentsSettingsScreen() {
                         />
                     ) : (
                         <Item
-                            title="No connected machines"
-                            subtitle="Run Happy on a computer to connect it"
+                            title={simple ? '暂无已连接设备' : 'No connected machines'}
+                            subtitle={simple ? '在电脑上启动 Happy 即可连接' : 'Run Happy on a computer to connect it'}
                             icon={<Ionicons name="desktop-outline" size={29} color={theme.colors.textSecondary} />}
                             disabled
                             showChevron={false}
@@ -267,7 +268,7 @@ export default function AgentsSettingsScreen() {
                 )}
             </ItemGroup>
 
-            <ItemGroup
+            {!simple && <ItemGroup
                 title="Defaults"
             >
                 <Item
@@ -278,9 +279,9 @@ export default function AgentsSettingsScreen() {
                     disabled={Object.keys(agentDefaultOverrides).length === 0}
                     showChevron={false}
                 />
-            </ItemGroup>
+            </ItemGroup>}
 
-            {configurableAgentKeys.map((agent) => {
+            {!simple && configurableAgentKeys.map((agent) => {
                 const codeDefaults = getCodeAgentDefaults(agent, defaultsCliVersion);
                 const effectiveDefaults = resolveAgentDefaultConfig(agentDefaultOverrides, agent, defaultsCliVersion);
                 // dsh's models come from the machine catalog the daemon probes

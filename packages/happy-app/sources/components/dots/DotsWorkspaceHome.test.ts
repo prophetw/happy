@@ -4,7 +4,7 @@ import { act, create } from 'react-test-renderer';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ confirm: vi.fn(), submit: vi.fn(), navigate: vi.fn(), uuid: vi.fn(), loadDispatchOptions: vi.fn(),
-    data: null as any, params: {} as { manageDot?: string } }));
+    menuMode: 'developer', data: null as any, params: {} as { manageDot?: string } }));
 const dot = { id: '55555555-5555-4555-8555-555555555555', name: '写作助理', instruction: '整理通知',
     sessionId: 'dot-session', status: 'active' as const };
 const deleteRequest = { schemaVersion: 1 as const, requestId: '33333333-3333-4333-8333-333333333333',
@@ -35,6 +35,7 @@ vi.mock('@/modal', () => ({ Modal: { confirm: mocks.confirm } }));
 vi.mock('@/hooks/useNavigateToSession', () => ({ useNavigateToSession: () => mocks.navigate }));
 vi.mock('@/sync/storage', () => ({
     useMachine: () => null,
+    useLocalSetting: () => mocks.menuMode,
     useAllMachines: () => [
         { id: 'machine-a', metadata: { displayName: '开发机' } },
         { id: 'daeef0e8-9e80-4c74-a39f-a44262e75789', metadata: { displayName: 'MiniNeo', host: 'local' } },
@@ -77,6 +78,7 @@ beforeAll(() => {
 });
 afterAll(() => vi.restoreAllMocks());
 beforeEach(() => {
+    mocks.menuMode = 'developer';
     mocks.data = null;
     mocks.params = {};
     mocks.confirm.mockReset();
@@ -1063,5 +1065,19 @@ it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches
     expect(texts(renderer).join('\n')).toContain('已复制创建「写作助理 副本」');
     expect(texts(renderer).join('\n')).toContain('降级为受限状态');
     expect(button(renderer, '立即打开 写作助理 副本')).toBeDefined();
+    await act(async () => renderer.unmount());
+});
+
+it('keeps Dot, connection and creation actions when workspaces are hidden', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    mocks.data = { projection: { snapshot: { workspaceId: props.workspaceId, ok: true, dots: [dot] }, receipts: {} } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    expect(button(renderer, '工作区')).toBeTruthy();
+    mocks.menuMode = 'simple';
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    expect(button(renderer, '工作区')).toBeUndefined();
+    for (const action of ['连接与授权', '新建 Dot', '打开 写作助理 的专属对话']) expect(button(renderer, action)).toBeTruthy();
+    expect(mocks.submit).not.toHaveBeenCalled();
     await act(async () => renderer.unmount());
 });

@@ -5,6 +5,7 @@ import * as z from 'zod';
 //
 
 export const LocalSettingsSchema = z.object({
+    menuMode: z.enum(['simple', 'developer']).catch('developer'),
     // Developer settings (device-specific)
     debugMode: z.boolean().describe('Enable debug logging'),
     devModeEnabled: z.boolean().describe('Enable developer menu in settings'),
@@ -44,6 +45,7 @@ export type LocalSettings = z.infer<typeof LocalSettingsSchema>;
 //
 
 export const localSettingsDefaults: LocalSettings = {
+    menuMode: 'simple',
     debugMode: false,
     devModeEnabled: false,
     voiceUpsellOverride: null,
@@ -73,7 +75,8 @@ export function localSettingsParse(settings: unknown): LocalSettings {
     if (!parsed.success) {
         return { ...localSettingsDefaults };
     }
-    return { ...localSettingsDefaults, ...parsed.data };
+    // A saved preference record without a mode predates the simplified menu.
+    return { ...localSettingsDefaults, menuMode: 'developer', ...parsed.data };
 }
 
 //

@@ -18,6 +18,7 @@ import { runOnJS } from 'react-native-worklets';
 import { t } from '@/text';
 import { Typography } from '@/constants/Typography';
 import { layout } from '@/components/layout';
+import { useLocalSetting } from '@/sync/storage';
 import { useInboxHasContent } from '@/hooks/useInboxHasContent';
 import { MobileGlassSurface } from './MobileGlass';
 import { hapticsLight } from './haptics';
@@ -358,7 +359,9 @@ export const TabBar = React.memo(({ activeTab, onTabPress, inboxBadgeCount = 0 }
         { key: 'sessions', icon: require('@/assets/images/brutalist/Brutalism-15.png'), iconName: 'code-slash-outline', activeIconName: 'code-slash', label: t('tabs.sessions') },
         { key: 'settings', icon: require('@/assets/images/brutalist/Brutalism-9.png'), iconName: 'settings-outline', activeIconName: 'settings', label: t('tabs.settings') },
     ], []);
-    const tabs = Platform.OS === 'web' ? webTabs : nativeTabs;
+    const simple = useLocalSetting('menuMode') === 'simple';
+    const showInbox = !simple || inboxHasContent || inboxBadgeCount > 0 || activeTab === 'inbox';
+    const tabs = Platform.OS === 'web' && showInbox ? webTabs : nativeTabs;
 
     const activeIndex = Math.max(0, tabs.findIndex((tab) => tab.key === activeTab));
     const barWidth = useSharedValue(0);

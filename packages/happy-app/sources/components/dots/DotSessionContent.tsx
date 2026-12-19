@@ -103,7 +103,8 @@ export type DotComposerDispatchBridge = {
 };
 
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
-export function DotSessionContent({ session, metadata, active, children, topInset = 0, retired = false }: {
+export function DotSessionContent({ session, metadata, active, children, topInset = 0, retired = false, simple = false }: {
+    simple?: boolean;
     session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
     children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge) => React.ReactNode; topInset?: number;
 }) {
@@ -150,6 +151,13 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [dispatchConfigLoading, setDispatchConfigLoading] = React.useState(false);
     const [dispatchConfigUnsupported, setDispatchConfigUnsupported] = React.useState(false);
     const wide = width >= 920;
+    React.useEffect(() => {
+        if (simple) {
+            setTab(current => current === 'activity' ? 'chat' : current);
+            setSideTab(current => current === 'activity' ? 'work' : current);
+            setDiagnosticMode(null);
+        }
+    }, [simple]);
     const workVisible = !retired && Boolean(taskId || (wide ? expanded && sideTab === 'work' : tab === 'work'));
     const data = useDotsWorkspace(metadata.workspaceSessionId, metadata.workspaceId, active, metadata.dotId, workVisible);
     const loadDispatchConfig = typeof data.loadDispatchConfig === 'function' ? data.loadDispatchConfig : undefined;
@@ -454,7 +462,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </Modal>;
     };
     const panelTab = wide ? sideTab : tab;
-    const sideTabs: SideTab[] = compactPanel ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
+    const sideTabs: SideTab[] = !simple && compactPanel ? ['work', 'todo', 'memory', 'activity', 'about'] : ['work', 'todo', 'memory', 'about'];
     const selectTab = (item: Tab) => {
         if (wide && item !== 'chat') setSideTab(item);
         else setTab(item);
@@ -512,7 +520,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         && (snapshot.truncated !== true || snapshot.workbench?.detail?.dotId === profileDot?.id);
     const editVersion = profileDot ? snapshot?.editVersions?.[profileDot.id] : undefined;
     const aboutPanel = profileDot
-        ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot}
+        ? <DotAboutPanel key={`${metadata.workspaceId}:${profileDot.id}:${session.id}`} dot={profileDot} simple={simple}
             machineDefaults={snapshot?.dispatchByMachine?.[profileDot.id]}
             projects={snapshot?.projectBindings?.[profileDot.id]}
             global={isAuthenticated && credentials?.token ? { server, token: credentials.token,
@@ -581,7 +589,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </Text>;
     const tools = <>
         {!compactPanel && workSelected && action('刷新工作项', () => void data.refresh(), data.refreshing, !wide)}
-        {!compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
+        {!simple && !compactPanel && action('诊断详情', () => setDiagnosticMode('activity'), !data.ready || !own, !wide)}
         {action(compactPanel ? '管理连接与授权' : '可用连接与项目', () => { setShowTools(false); setManagingConnections(true); }, compactPanel && !own, !wide)}
         {action('清空当前对话', () => { setShowTools(false); void clearConversation(); }, !data.ready || !own || Boolean(pending) || clearConfirming, !wide)}
     </>;
@@ -772,7 +780,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 <Text style={[muted, { maxWidth: '100%' }, section && { color: accent ?? panelColors.secondary, fontWeight: accent ? '600' : '400' }]}>
                     {status}{!compactPanel && task.projectID ? ` · ${task.projectID}` : ''}
                 </Text>
-                {timestamp && <Text style={muted}>{timestamp}</Text>}
+                {!!timestamp && <Text style={muted}>{timestamp}</Text>}
             </View>
             {hint && hint !== status && <Text numberOfLines={2} style={[muted, compactPanel && { color: panelColors.secondary }]}>{hint}</Text>}
             {task.dismissedAt && <Text style={[muted, { color: panelColors.secondary }]}>已移出待办</Text>}
@@ -867,7 +875,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {deliveryToggle}
         </>}
     </>;
-    const taskDetails = selectedTask && (selectedTask.dispatchOptions || selectedTask.dispatchSource || selectedTask.projectID || selectedTask.execution || taskExecutionDirectory) && <>
+    const taskDetails = !simple && selectedTask && (selectedTask.dispatchOptions || selectedTask.dispatchSource || selectedTask.projectID || selectedTask.execution || taskExecutionDirectory) && <>
         {compactPanel && action(showTaskDetails ? '收起技术详情' : '查看技术详情', () => setShowTaskDetails(value => !value), false, true)}
         {(!compactPanel || showTaskDetails) && <>
             {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
@@ -987,13 +995,13 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                     {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
-                        dispatchBar: <DotComposerDispatchBar
+                        dispatchBar: simple && !dispatchOverride ? null : <DotComposerDispatchBar
                             config={dispatchConfig}
                             loading={dispatchConfigLoading}
                             override={dispatchOverride}
                             onChange={setDispatchOverride}
                             onRefreshConfig={() => void refreshDispatchConfig()}
-                            onOpenSettings={() => {
+                            onOpenSettings={simple ? undefined : () => {
                                 selectTab('about');
                                 if (wide) setExpanded(true);
                             }}
@@ -1030,8 +1038,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 <Text testID="dot-work-return-receipt" style={muted}>尚未确认原 Dot 接收，等待通知重试</Text>
             ) : null}
             {taskMachineID && <Text testID="dot-work-execution-machine" selectable style={muted}>执行机器 · {formatMachineLabel(taskMachineID, taskMachine?.metadata)}{isTaskController ? ' [主控机]' : ''}</Text>}
-            {taskExecutionDirectory && <Text testID="dot-work-execution-directory" selectable style={muted}>执行目录 · {taskExecutionDirectory}</Text>}
-            {selectedTask.dispatchOptions && <Text testID="dot-work-execution-config" style={muted}>
+            {!simple && taskExecutionDirectory && <Text testID="dot-work-execution-directory" selectable style={muted}>执行目录 · {taskExecutionDirectory}</Text>}
+            {!simple && selectedTask.dispatchOptions && <Text testID="dot-work-execution-config" style={muted}>
                 {selectedTask.dispatchOptions.confirmed ? '实际执行配置（已确认）' : '派活配置'} · {[
                     selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
                 ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? ` · ${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}` : ''}

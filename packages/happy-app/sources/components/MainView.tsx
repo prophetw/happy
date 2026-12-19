@@ -7,7 +7,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
-import { storage, useFriendRequests, useRealtimeStatus, useSettingMutable } from '@/sync/storage';
+import { storage, useFriendRequests, useLocalSetting, useRealtimeStatus, useSettingMutable } from '@/sync/storage';
 import { SESSION_LIST_GROUPING_MODES, type SessionListGrouping } from '@/sync/settings';
 import { NativeSettingsMenu, type NativeSettingsMenuGroup } from './NativeSettingsMenu';
 import { useDormantSessionsCount, useVisibleSessionListViewData } from '@/hooks/useVisibleSessionListViewData';
@@ -150,6 +150,14 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
     const { theme } = useUnistyles();
     const [sessionListGrouping, setSessionListGrouping] = useSettingMutable('sessionListGrouping');
 
+    const simple = useLocalSetting('menuMode') === 'simple';
+    const dots = simple && (
+        <Pressable onPress={() => router.push('/dots')} testID="home-dots-entry"
+            accessibilityRole="button" accessibilityLabel="Dots 工作台" style={styles.headerActionButton}>
+            <Ionicons name="grid-outline" size={22} color={theme.colors.header.tint} />
+        </Pressable>
+    );
+
     if (activeTab === 'sessions') {
         if (Platform.OS !== 'web') {
             const viewMenuGroups: NativeSettingsMenuGroup[] = [
@@ -186,7 +194,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
             ];
             return (
                 <View style={styles.headerActions}>
-                    <NativeSettingsMenu
+                    {dots || <NativeSettingsMenu
                         groups={viewMenuGroups}
                         anchor="top"
                         accessibilityLabel={t('sessionsFilter.title')}
@@ -194,7 +202,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
                         <View style={styles.headerActionButton}>
                             <Ionicons name="filter" size={22} color={theme.colors.header.tint} />
                         </View>
-                    </NativeSettingsMenu>
+                    </NativeSettingsMenu>}
                     <View style={styles.headerActionDivider} />
                     <Pressable
                         onPress={() => router.push('/settings')}
@@ -209,9 +217,12 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
         }
         return (
             <View style={styles.headerActions}>
+                {dots}
                 <Pressable
                     onPress={() => router.navigate('/new')}
-                    hitSlop={15}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('sidebar.newSession')}
+                    hitSlop={simple ? 4 : 15}
                     style={styles.headerButton}
                 >
                     <Ionicons name="add-outline" size={28} color={theme.colors.header.tint} />
@@ -235,7 +246,7 @@ const HeaderRight = React.memo(({ activeTab }: { activeTab: ActiveTabType }) => 
         );
     }
 
-    if (activeTab === 'settings') {
+    if (activeTab === 'settings' && !simple) {
         return (
             <Pressable
                 onPress={() => router.push('/server')}

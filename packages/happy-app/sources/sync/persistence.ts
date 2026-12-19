@@ -123,7 +123,11 @@ export function loadLocalSettings(): LocalSettings {
             return { ...localSettingsDefaults };
         }
     }
-    return { ...localSettingsDefaults };
+    // Some existing installations have never changed a device preference.
+    const menuMode = mmkv.getString('profile') || mmkv.getString('settings') ? 'developer' : 'simple';
+    // Remember the first launch before account sync creates its own cache.
+    mmkv.set('local-settings', JSON.stringify({ menuMode }));
+    return { ...localSettingsDefaults, menuMode };
 }
 
 export function saveLocalSettings(settings: LocalSettings) {

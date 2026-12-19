@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 const socketStatus = vi.hoisted(() => ({
     status: 'disconnected' as 'disconnected' | 'connecting' | 'connected' | 'error',
+    menuMode: 'developer',
     listeners: new Set<() => void>(),
 }));
 
@@ -27,6 +28,8 @@ vi.mock('./navigation/Header', async () => {
 vi.mock('@/sync/storage', async () => {
     const ReactModule = await import('react');
     return {
+        storage: () => null,
+        useLocalSetting: () => socketStatus.menuMode,
         useFriendRequests: () => [],
         useRealtimeStatus: () => 'disconnected',
         useSettingMutable: () => ['flat', vi.fn()],
@@ -54,6 +57,7 @@ vi.mock('@/hooks/useNewSessionDraft', () => ({ useNewSessionDraft: {} }));
 vi.mock('@/hooks/useStartSessionFromDraft', () => ({ useStartSessionFromDraft: () => ({ isStarting: false }) }));
 vi.mock('@/track', () => ({ trackFriendsSearch: vi.fn() }));
 vi.mock('./NativeSettingsMenu', () => ({ NativeSettingsMenu: () => null }));
+vi.mock('./SessionReadError', () => ({ SessionReadError: () => null }));
 vi.mock('./EmptySessionsTablet', () => ({ EmptySessionsTablet: () => null }));
 vi.mock('./SessionsList', () => ({ SessionsList: () => null }));
 vi.mock('./TabBar', () => ({ TabBar: () => null }));
@@ -150,6 +154,7 @@ afterAll(() => vi.restoreAllMocks());
 afterEach(() => {
     act(() => renderers.splice(0).forEach((renderer) => renderer.unmount()));
     socketStatus.status = 'disconnected';
+    socketStatus.menuMode = 'developer';
 });
 
 function renderHomeHeaderTitle(component: React.ReactElement) {
@@ -278,4 +283,12 @@ describe('home header connection status', () => {
             expect(home.root.findByType('Header' as any)).toBe(header);
         }
     });
+});
+
+it('keeps Dot and settings within reach on the simple mobile home screen', () => {
+    socketStatus.menuMode = 'simple';
+    const home = render(React.createElement(MainView, { variant: 'phone' }));
+    const actions = render(home.root.findByType('Header' as any).props.headerRight());
+    const labels = actions.root.findAllByType('Pressable' as any).map((node: any) => node.props.accessibilityLabel);
+    expect(labels).toEqual(['Dots 工作台', 'settings.title']);
 });
