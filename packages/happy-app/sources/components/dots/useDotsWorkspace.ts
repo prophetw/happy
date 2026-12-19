@@ -512,13 +512,13 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
             readGeneration.current++;
             inFlightRead.current = null;
             setRefreshing(false);
-            if (ready) setReadError('连接暂不可用，恢复后将自动刷新工作台。');
+            if (ready && foreground) setReadError('连接暂不可用，恢复后将自动刷新工作台。');
         } else if (ready) {
             void refreshDirectory();
         } else if (resumed && sameAccount()) {
             setReload(value => value + 1);
         }
-    }, [ready, active, online, sameAccount, refreshDirectory]);
+    }, [ready, active, foreground, online, sameAccount, refreshDirectory]);
 
     const actOnWork = async (request: DotWorkAction) => {
         if (!ready || !active || !validBinding() || detailDotId !== request.dotId) throw new Error('assistant_dot_binding_changed');

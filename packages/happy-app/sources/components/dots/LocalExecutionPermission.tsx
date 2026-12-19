@@ -38,6 +38,13 @@ export function LocalExecutionPermission({ dot, workspace }: { dot: string; work
     if (!pending || !target) return null;
     const [id, request] = pending;
     const raw = JSON.stringify(request.arguments, null, 2);
+    const args = request.arguments;
+    // Display the full single command verbatim, including the program and all flags.
+    // Keep the exact argument structure for patches, multiple argv entries and other tools.
+    const command = request.tool === 'CodexBash' && typeof args?.cwd === 'string'
+        && Object.keys(args).every(k => k === 'command' || k === 'cwd')
+        && Array.isArray(args.command) && args.command.length === 1 && typeof args.command[0] === 'string'
+        ? args.command[0] as string : undefined;
     async function respond(approve: boolean) {
         if (sending) return;
         setError('');
@@ -55,9 +62,10 @@ export function LocalExecutionPermission({ dot, workspace }: { dot: string; work
         finally { setSending(''); }
     }
     return <View style={{ borderWidth: 1, borderColor: colors.divider, borderRadius: 12, padding: 14, gap: 8, backgroundColor: colors.surface }}>
-        <Text style={{ color: colors.text, fontSize: 16, fontWeight: '600' }}>本机 Worker 请求授权 · {request.tool}</Text>
+        <Text style={{ color: colors.text, fontSize: 16, fontWeight: '600' }}>本机 Worker 请求授权 · {command ? '运行命令' : request.tool}</Text>
         <ScrollView style={{ maxHeight: 185 }}>
-            <Text selectable style={{ fontFamily: 'monospace', fontSize: 14, color: colors.text }}>{raw}</Text>
+            {!!command && <Text selectable style={{ color: colors.textSecondary, marginBottom: 8 }}>工作目录　{args.cwd}</Text>}
+            <Text selectable style={{ fontFamily: 'monospace', fontSize: 14, color: colors.text }}>{command || raw}</Text>
         </ScrollView>
         <Text style={{ color: colors.textSecondary }}>仅在你确认操作和路径符合要求时允许，本次授权不会自动批准后续操作。</Text>
         {!!error && <Text accessibilityRole="alert" style={{ color: '#c44e3a' }}>{error}</Text>}
