@@ -162,6 +162,20 @@ test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/difft.exe"
 test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/rg.exe"
 test -s "$WIN_WORKER_DIR/packages/happy-cli/tools/unpacked/ripgrep.node"
 
+# Build the embedded Host from the exact peer commit. Never copy a working
+# directory, .env, local state, native Linux add-ons or links into the ZIP.
+test "$TESTLOOP_SHA" != unknown
+mkdir "$STAGE/testloop"
+git -C "$TESTLOOP_ROOT" archive "$TESTLOOP_SHA" src package.json pnpm-lock.yaml tsconfig.json | tar xf - -C "$STAGE/testloop"
+(
+    cd "$STAGE/testloop"
+    pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
+    pnpm exec tsc --noEmit -p tsconfig.json
+)
+node_modules/.bin/esbuild "$STAGE/testloop/src/windows-dot-host.ts" --bundle --platform=node --target=node22 --format=esm \
+    --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
+    --outfile="$WIN_WORKER_DIR/testloop.mjs"
+"$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; if(typeof (await import(pathToFileURL(process.argv[1]))).runLocalHost!=="function") process.exit(1)' "$WIN_WORKER_DIR/testloop.mjs"
 cp "$SCRIPT_DIR/worker/worker-bootstrap.mjs" "$WIN_WORKER_DIR/worker-bootstrap.mjs"
 cp "$SCRIPT_DIR/worker/provider-runtime.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"
 cp "$HAPPY_ROOT/deploy/dot-single-host/model-catalog.mjs" "$WIN_WORKER_DIR/model-catalog.mjs"

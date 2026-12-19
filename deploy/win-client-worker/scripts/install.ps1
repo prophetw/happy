@@ -530,28 +530,12 @@ if ($hasExistingConfig) {
     }
 }
 
-# Step 0: Resolve RuntimeMode (default = windows; interactive lets user choose with 1 preselected)
+# Step 0: Resolve RuntimeMode (preserve upgrades, new installs default to native Windows)
 $resolvedRuntimeMode = ""
 if ($explicitRuntimeMode) {
     $resolvedRuntimeMode = $RuntimeMode.ToLowerInvariant()
 } elseif ($existingMode) {
     $resolvedRuntimeMode = $existingMode
-} elseif (-not $isNonInteractive) {
-    Write-Host ""
-    Write-Host "Select Happy Worker runtime environment:"
-    Write-Host "  [1] Native Windows (Default, Recommended - no WSL2 or preinstalled Node.js required)"
-    Write-Host "  [2] WSL2 Linux     (Optional - requires existing WSL2 + Linux distribution)"
-    while ($true) {
-        $choice = (Read-Host "Choose runtime [1/2, Enter=1]").Trim()
-        if ($choice -eq "" -or $choice -eq "1" -or $choice.ToLowerInvariant() -eq "windows") {
-            $resolvedRuntimeMode = "windows"
-            break
-        } elseif ($choice -eq "2" -or $choice.ToLowerInvariant() -eq "wsl2") {
-            $resolvedRuntimeMode = "wsl2"
-            break
-        }
-        Write-Host "Invalid input '$choice'. Please enter 1 (Native Windows) or 2 (WSL2 Linux)."
-    }
 } else {
     $resolvedRuntimeMode = "windows"
 }

@@ -5,7 +5,7 @@
  * - Dynamically injects window.__HAPPY_CONFIG__ (supports trusted-build defaults.json or single-URL fallback)
  * - Transparently proxies /home-relay (HTTP + WebSocket) and /happy-control to remoteOrigin
  * - Bridges local /client-setup actions to WSL2 worker-bootstrap.mjs (web-pair, probe, enroll, start/stop, model-key)
- * - Does NOT run Relay, Control, or TestLoop/Hosted Dot locally; NEVER bundles credentials.
+ * - Worker embeds the optional TestLoop Host. Relay and Control remain remote.
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -1165,6 +1165,7 @@ function renderSetupHtml(cfg, localOrigin) {
 <body>
 <div class="wrap">
   <h1>Happy Windows 客户端与 Worker 控制台</h1>
+  ${resolveRuntimeMode(cfg) === 'windows' ? '<p><a class="btn" href="/local-dot">设置本地 Dot 与本机 Worker</a></p>' : ''}
   <div class="sub">运行环境：<span class="badge ok">${esc(modeDisplay)}</span> · 本地入口：<code>${esc(localOrigin)}/</code> · 实例：<code>${esc(cfg.instanceName)}</code>${hasPreset ? ' · 含默认 Relay（可随时覆盖）' : ' · 通用包（需填 Relay 地址）'}</div>
 
   <div class="card">
@@ -1540,7 +1541,7 @@ async function startPair(forceRebind = false) {
   }
   document.getElementById('pairBox').style.display = 'flex';
   document.getElementById('pairLink').href = data.connectUrl;
-  document.getElementById('pairText').textContent = data.connectUrl;
+  document.getElementById('pairText').textContent = '仅限本次配对，请勿转发';
   msg.textContent = '已生成配对链接，请点击右侧按钮在已登录的 Happy Web 页面确认绑定（批准后本页面会自动同步）。';
   if (pairTimer) clearInterval(pairTimer);
   pairTimer = setInterval(async () => {
@@ -1760,6 +1761,7 @@ function injectHappyConfig(htmlBuffer, cfg, localOrigin) {
     mobileDownloads,
     localProvidersApi: true,
     localSetupAvailable: true,
+    localDot: resolveRuntimeMode(cfg) === 'windows',
     runtimeMode: resolveRuntimeMode(cfg),
   };
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
@@ -1872,6 +1874,18 @@ function assertLocalMutationOrigin(req, localOrigin, listenPort) {
   }
 }
 
+let login;
+let loginFailed = false;
+function localHostStatus(cfg, worker) {
+  if (resolveRuntimeMode(cfg) !== 'windows' || !worker?.status?.workerProcess?.running) return null;
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(cfg.windowsStateDir, 'dot-status.json'), 'utf8'));
+    if (state.pid !== worker.status.workerProcess.pid || state.machineID !== worker.status.machineID) return null;
+    process.kill(state.pid, 0);
+    return { workspaceId: state.workspaceId, sessionId: state.sessionId, error: state.error, count: state.count };
+  } catch { return null; }
+}
+
 const initialConfig = readConfig();
 const listenPort = Number.isInteger(args.port) ? args.port : initialConfig.port;
 
@@ -1936,6 +1950,8 @@ const server = http.createServer(async (req, res) => {
       probeError,
       launcherIntent,
       stateDiagnosis,
+      localHost: localHostStatus(cfg, worker),
+      codexLogin: login ? 'pending' : loginFailed ? 'failed' : 'idle',
       pairState,
     });
     return;
@@ -1991,6 +2007,39 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+    }
+    return;
+  }
+
+  if (['/api/local/dot/start', '/api/local/codex/login'].includes(pathname) && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (resolveRuntimeMode(cfg) !== 'windows' || !req.headers.origin || req.headers['x-happy-local'] !== '1')
+        throw Error('FORBIDDEN_ORIGIN');
+      const { account } = await readJsonBody(req);
+      const worker = readWorkerSummaryFiles().status;
+      if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
+          !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
+      if (pathname.endsWith('/login')) {
+        if (!login) {
+          const env = buildWinBootstrapEnv(cfg);
+          delete env.CODEX_HOME;
+          delete env.OPENAI_API_KEY;
+          loginFailed = false;
+          const child = login = spawn(path.join(cfg.windowsRuntimeDir, 'codex', 'bin', 'codex.exe'), ['login'],
+            { env, windowsHide: true, stdio: 'ignore', timeout: 180000 });
+          child.once('error', () => { loginFailed = true; });
+          child.once('close', code => { loginFailed = code !== 0; login = null; });
+        }
+      } else {
+        await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
+        await startWorkerProcess(cfg);
+        writeLauncherIntent('running', 'local-dot');
+      }
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|DOT_(?:ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
+      sendJson(res, error === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: error || 'DOT_START_FAILED' });
     }
     return;
   }

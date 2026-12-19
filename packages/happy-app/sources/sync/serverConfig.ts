@@ -72,6 +72,7 @@ export interface HappyInjectedConfig {
     serverUrl?: string;
     publicRelayUrl?: string;
     localProvidersApi?: boolean;
+    localDot?: boolean;
     localSetupAvailable?: boolean;
     runtimeMode?: 'windows' | 'wsl2';
     mobileDownloads?: {
@@ -95,6 +96,11 @@ export function isLocalClientWeb(): boolean {
     if (typeof window === 'undefined') return false;
     const cfg = getInjectedHappyConfig();
     return Boolean(cfg && (cfg.localSetupAvailable === true || cfg.localProvidersApi === true));
+}
+
+export function isLocalDotWeb(): boolean {
+    return isLocalClientWeb() && getInjectedHappyConfig()?.runtimeMode === 'windows'
+        && getInjectedHappyConfig()?.localDot === true;
 }
 
 export function openLocalClientSetup(): boolean {

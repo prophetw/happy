@@ -259,7 +259,7 @@ def windows(root, commit, peer):
         require(not files, 'Incomplete Windows checksums')
         with z.open('happy-win/worker-runtime-win-x64.tar.gz') as data, tarfile.open(fileobj=data, mode='r|gz') as ar:
             members = {m.name.removeprefix('./') for m in ar if m.isfile() and m.size}
-            require({'worker-bootstrap.mjs', 'packages/happy-cli/dist/daemon/automationMain.mjs',
+            require({'worker-bootstrap.mjs', 'testloop.mjs', 'packages/happy-cli/dist/daemon/automationMain.mjs',
                      'packages/happy-cli/tools/unpacked/rg.exe', 'packages/happy-wire/dist/index.mjs'} <= members, 'Worker files')
     with tarfile.open(root / wsl, mode='r|gz') as ar:
         members = {m.name.removeprefix('./') for m in ar if m.isfile() and m.size}

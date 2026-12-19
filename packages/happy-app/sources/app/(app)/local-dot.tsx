@@ -1,0 +1,223 @@
+import * as React from 'react';
+import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { useUnistyles } from 'react-native-unistyles';
+import { useAuth } from '@/auth/AuthContext';
+import { automationApprovalApi, type WorkerRegistrationItem } from '@/auth/automationApproval';
+import { getServerUrl, isLocalDotWeb, openLocalClientSetup } from '@/sync/serverConfig';
+import { storage, useProfile } from '@/sync/storage';
+import { sync } from '@/sync/sync';
+import { requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand } from '@/sync/dotsWorkspaceCommand';
+import { readTestloopDotsMetadata } from '@/sync/testloopDots';
+
+type Host = { workspaceId: string; sessionId: string; count: number; error?: string };
+type Local = {
+    worker: { status?: { paired: boolean; machineID: string; userID: string; workerID: string;
+        enrollment?: WorkerRegistrationItem; projectMapping: { effectiveProjectDir: string };
+        executors: { codex: { executable: boolean; authenticated: boolean; boundModel?: string } } } };
+    probeError?: { code: string }; localHost?: Host; codexLogin: string; launcherIntent: { workerDesired: string };
+};
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function local(path: string, body?: object) {
+    const response = await fetch('/api/local/' + path, {
+        method: body ? 'POST' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(60000),
+        headers: { 'X-Happy-Local': '1', 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw Error(data.errorCode || data.error);
+    return data;
+}
+
+export default function LocalDot() {
+    const auth = useAuth();
+    const { id } = useProfile();
+    if (!isLocalDotWeb() || !auth.credentials?.token)
+        return <Text onPress={() => window.location.assign('/')}>请从本机 Happy 网页登录后继续</Text>;
+    return <Setup key={id} account={id} token={auth.credentials.token} />;
+}
+
+function Setup({ account, token }: { account: string; token: string }) {
+    const { theme: { colors } } = useUnistyles();
+    const api = React.useMemo(() => automationApprovalApi(getServerUrl(), () => 'Bearer ' + token), [token]);
+    const [state, setState] = React.useState<Local>();
+    const [registration, setRegistration] = React.useState<WorkerRegistrationItem>();
+    const [busy, setBusy] = React.useState('');
+    const [error, setError] = React.useState('');
+    const [name, setName] = React.useState('本机助理');
+    const [instruction, setInstruction] = React.useState('负责整理我的工作和待办，按要求派给本机 Worker 执行，核对结果并向我汇报。');
+    const [pending, setPending] = React.useState(false);
+    const active = React.useRef(true);
+    const scope = (host: Host) => ({ serverUrl: getServerUrl(), workspaceId: host.workspaceId, sessionId: host.sessionId, encryption: sync.encryption });
+    const unfinished = async (host: Host) => (await loadDotsWorkspaceCommandStates(scope(host)))
+        .find(s => !s.result && s.command.action === 'create')?.command;
+    const current = () => active.current && storage.getState().profile.id === account;
+    const st = state?.worker.status;
+    const host = state?.localHost;
+    const codex = st?.executors.codex;
+    const mismatch = st?.paired && account !== st.userID;
+    const approved = registration?.state === 'approved';
+    const failedProbe = state?.probeError;
+    const step = !st?.paired || failedProbe || mismatch ? 0 : !approved ? 1 : !codex?.executable ? 2 : 3;
+
+    async function run(label: string, action: () => Promise<void>) {
+        setBusy(label); setError('');
+        try { await action(); }
+        catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            const hints: Record<string, string> = {
+                STATE_ACL_EPERM: '本机权限受损。请点下方「修复权限」后重试。',
+                DOT_PAIR_REQUIRED: '配对尚未完成，请稍候刷新。若更换账号，请在控制台明确换绑。',
+                DOT_APPROVAL_REQUIRED: '请刷新并核对这台电脑的审批状态。',
+                DOT_CODEX_REQUIRED: '请先完成 Codex 登录或绑定可用的模型。',
+                mismatch: '登记指纹、机器或目录不一致。请到本机控制台核对，未批准任何申请。',
+                login: 'Codex 尚未登录。请完成浏览器授权后刷新，也可以选择配置供应商。',
+                host: '本地 Dot 尚未连接，请检查 Worker 和网络后刷新。无需重新登记。',
+                create: '创建结果尚未确认。请刷新后查询回执，或到工作台核对待处理请求。',
+            };
+            setError(hints[code] ?? '操作未完成，请检查网络后刷新，或打开本机控制台查看诊断。');
+        } finally { setBusy(''); }
+    }
+
+    async function refresh() {
+        const data: Local = await local('status?probe=1');
+        setState(data); setRegistration(undefined);
+        const worker = data.worker.status;
+        if (data.probeError || !worker?.paired || worker.userID !== account || !worker.enrollment) return;
+        const expected = worker.enrollment;
+        const item = (await api.listWorkerRegistrations()).find(row => row.id === expected.id);
+        if (!item) return;
+        if (item.userID !== account || item.digest !== expected.digest || item.workerFingerprint !== expected.workerFingerprint
+            || item.registration.id !== worker.workerID || item.registration.machineID !== worker.machineID
+            || item.registration.projects.length !== 1 || item.registration.projects[0].directory !== worker.projectMapping.effectiveProjectDir)
+            throw Error('mismatch');
+        setRegistration(item);
+        if (item.state === 'approved' && data.localHost?.sessionId) {
+            const command = await unfinished(data.localHost);
+            setPending(!!command);
+            if (command?.action === 'create') { setName(command.name); setInstruction(command.instruction); }
+        }
+    }
+    React.useEffect(() => {
+        active.current = true;
+        if (account) void run('正在检查本机', refresh);
+        return () => { active.current = false; };
+    }, [account, api]);
+
+    async function pair() {
+        const { connectUrl } = await local('pair/start', {});
+        const url = new URL(connectUrl);
+        if (url.origin !== location.origin || url.pathname !== '/terminal/connect') throw Error('pair');
+        if (current()) location.replace(url.href);
+    }
+    async function login() {
+        await local('codex/login', { account });
+        for (let i = 0; i < 90 && current(); i++) {
+            await wait(2000);
+            const data: Local = await local('status');
+            if (data.codexLogin === 'pending') continue;
+            await refresh();
+            if (data.codexLogin === 'failed') throw Error('login');
+            return;
+        }
+        throw Error('login');
+    }
+    async function start() {
+        await local('dot/start', { account });
+        for (let i = 0; i < 12 && current(); i++) {
+            await wait(1800);
+            const data: Local = await local('status');
+            if (data.localHost?.error === 'STATE_ACL_EPERM') throw Error('STATE_ACL_EPERM');
+            if (data.localHost?.sessionId && !data.localHost.error) { setState(data); return; }
+        }
+        throw Error('host');
+    }
+    async function create() {
+        if (!host || !current()) return;
+        const identity = scope(host);
+        try {
+            await sync.refreshDotsSessions(AbortSignal.timeout(15000));
+            await sync.ensureSessionReady(host.sessionId);
+            const binding = readTestloopDotsMetadata(storage.getState().sessions[host.sessionId]?.metadata);
+            if (!current() || binding?.kind !== 'workspace' || binding.workspaceId !== host.workspaceId) throw Error();
+            const command = await unfinished(host) ?? {
+                schemaVersion: 1 as const, action: 'create' as const, requestId: window.crypto.randomUUID(), name: name.trim(), instruction: instruction.trim(),
+            };
+            const fresh = await saveDotsWorkspaceCommand(identity, command);
+            setPending(true);
+            if (!current()) return;
+            let result = await (fresh ? requestDotsWorkspaceCommand : readDotsWorkspaceCommandReceipt)(host.sessionId, host.workspaceId, command);
+            for (let i = 0; i < 5 && current() && ['queued', 'processing'].includes(result.status); i++) {
+                await wait(1500);
+                result = await readDotsWorkspaceCommandReceipt(host.sessionId, host.workspaceId, command);
+            }
+            await settleDotsWorkspaceCommand(identity, command, result);
+            setPending(false);
+            if (result.status === 'rejected') { setError('工作台拒绝了请求，请核对名称和职责后再试。'); return; }
+            const dot = result.snapshot?.dots.find(d => d.id === command.requestId);
+            if (result.status !== 'applied' || !dot) throw Error();
+            await sync.refreshDotsSessions(AbortSignal.timeout(15000));
+            if (current()) {
+                window.localStorage.setItem('local-dot-intro-' + account, 'seen');
+                location.replace('/session/' + encodeURIComponent(dot.sessionId));
+            }
+        } catch { throw Error('create'); }
+    }
+    const button = (title: string, action: () => void, primary = false) =>
+        <Pressable accessibilityRole="button" disabled={!!busy} onPress={action}
+            style={{ paddingHorizontal: 16, paddingVertical: 12, borderRadius: 10,
+                opacity: busy ? 0.6 : 1, backgroundColor: primary ? '#2358bd' : colors.surface }}>
+            <Text style={{ color: primary ? '#ffffff' : colors.text, fontWeight: '600' }}>{title}</Text>
+        </Pressable>;
+    const body = { color: colors.text, fontSize: 16, lineHeight: 25 };
+    const field = { ...body, padding: 12, backgroundColor: colors.surface, borderColor: colors.divider, borderWidth: 1, borderRadius: 10 };
+    const steps = ['配对本机', '批准执行机', '连接模型', '创建本地 Dot'];
+    return <ScrollView contentContainerStyle={{ padding: 24, alignItems: 'center' }}>
+        <View style={{ width: '100%', maxWidth: 600, gap: 18, paddingVertical: 24 }}>
+            <Text style={{ color: colors.textSecondary }}>Windows　/　本地 Dot　　{step + 1} / 4</Text>
+            <View style={{ flexDirection: 'row', gap: 6 }}>{steps.map((label, i) =>
+                <View key={label} style={{ flex: 1, height: 4, backgroundColor: i <= step ? '#3973df' : colors.divider }} />)}</View>
+            <Text style={{ ...body, fontSize: 26, lineHeight: 34, fontWeight: '600' }}>{steps[step]}</Text>
+            {!account && <Text style={body}>正在读取当前 Happy 账号，请检查网络。</Text>}
+            {failedProbe ? <Text style={body}>本机状态读取失败，请检查权限或在控制台查看诊断。</Text>
+            : mismatch ? <Text style={body}>这台电脑已配对其他账号。请登录原账号，或在控制台确认换绑。</Text>
+            : step === 0 && st ? <>
+                <Text style={body}>把这台电脑连接到当前 Happy 账号。配对后，其他已登录设备也能查看它的会话。下一页请确认是你本人发起。</Text>
+                {button('配对这台电脑', () => run('正在请求配对', pair), true)}
+            </> : step === 1 ? <>
+                <Text style={body}>本地 Dot 负责对话、决策和跟踪。批准后，Control 可将授权任务交给这台电脑的 Worker，按你的 Windows 用户权限执行。请只批准本人设备。</Text>
+                <Text selectable style={field}>{st?.projectMapping.effectiveProjectDir}</Text>
+                {registration?.state === 'pending' ? <>
+                    <Text selectable style={body}>{registration.registration.name}{'\n'}已与本机核对指纹 {registration.workerFingerprint}</Text>
+                    {button('批准本机执行任务', () => run('正在确认批准结果', async () => {
+                        await api.approveWorkerRegistration(registration); await refresh();
+                    }), true)}
+                </> : button('向 Control 登记本机', () => run('正在登记', async () => { await local('worker/enroll', {}); await refresh(); }), true)}
+            </> : step === 2 ? <>
+                <Text style={body}>{codex?.authenticated ? '已检测到登录，暂时读不到模型，请检查网络后刷新。' : '内置 Codex 可用你的 ChatGPT 账号登录。也可以绑定支持 Responses 的供应商，模型调用按你的账号计费。'}</Text>
+                {button('登录内置 Codex', () => run('请在浏览器完成 Codex 登录，完成后自动检查', login), true)}
+                {button('配置模型供应商', () => window.open('/settings/providers', '_blank', 'noopener'))}
+            </> : step === 3 ? <>
+                <Text style={body}>已批准本机执行任务 · Codex {codex?.boundModel || '已就绪'}。本机 Worker 退出时，本地 Dot 会随之停止。</Text>
+                {!host?.sessionId ? button(state?.launcherIntent.workerDesired === 'stopped' ? '重新启动 Worker 与本地 Dot' : '启动本地 Dot 与 Worker',
+                    () => run('正在启动本机工作台', start), true) : <>
+                    {host.error && <Text style={body}>正在恢复本机连接或任务回执，请检查网络后刷新。</Text>}
+                    {(pending || host.count > 0) && button('打开本机工作台', () => location.assign('/dots?workspace=' + host.sessionId), true)}
+                    <Text style={body}>名称</Text>
+                    <TextInput editable={!pending} accessibilityLabel="名称" maxLength={80} value={name} onChangeText={setName} style={field} />
+                    <Text style={body}>职责</Text>
+                    <TextInput editable={!pending} accessibilityLabel="职责" multiline maxLength={2000} value={instruction} onChangeText={setInstruction} style={[field, { minHeight: 104 }]} />
+                    <Text style={body}>创建后可以直接说「请派本机 Worker 只读列出工作目录的文件名，回报结果」。</Text>
+                    {!!name.trim() && !!instruction.trim() && button(pending ? '查询创建回执' : '创建并打开对话', () => run('正在创建本地 Dot', create), true)}
+                </>}
+            </> : null}
+            {!!busy && <Text accessibilityLiveRegion="polite" style={body}>{busy}…</Text>}
+            {!!error && <Text accessibilityRole="alert" style={[body, { color: '#c44e3a' }]}>{error}</Text>}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {button('刷新状态', () => run('正在检查', refresh))}
+                {failedProbe && button('修复权限', () => run('正在修复', async () => { await local('repair-acl', {}); await refresh(); }))}
+                {button('本机控制台', openLocalClientSetup)}
+                {button('返回 Happy', () => { localStorage.setItem('local-dot-intro-' + account, 'seen'); location.assign('/'); })}
+            </View>
+        </View>
+    </ScrollView>;
+}

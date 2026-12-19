@@ -13,6 +13,6 @@ if not "%EXIT_CODE%"=="0" (
   echo [ERROR] Installation exited with code %EXIT_CODE%.
 )
 if "%HAPPY_NON_INTERACTIVE%"=="" (
-  if "%~1"=="" pause
+  if not "%EXIT_CODE%"=="0" if "%~1"=="" pause
 )
 exit /b %EXIT_CODE%

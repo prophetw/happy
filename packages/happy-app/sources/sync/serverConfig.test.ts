@@ -8,7 +8,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
     delete(key: string) { values.delete(key); }
 } }));
 
-import { getDefaultServerUrl, getPublicRelayUrl, getServerUrl, isLoopbackServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
+import { isLocalDotWeb, getDefaultServerUrl, getPublicRelayUrl, getServerUrl, isLoopbackServerUrl, isUsingCustomServer, rewriteLoopbackHost, setServerUrl, validateServerUrl } from './serverConfig';
 
 beforeEach(() => {
     values.clear();
@@ -20,6 +20,13 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe('custom server configuration', () => {
+    it('exposes local Dot onboarding only in a native launcher with Host support', () => {
+        vi.stubGlobal('window', {});
+        for (const [runtimeMode, localDot, expected] of [['windows', true, true], ['windows', undefined, false], ['wsl2', true, false]]) {
+            vi.stubGlobal('__HAPPY_CONFIG__', { localSetupAvailable: true, runtimeMode, localDot });
+            expect(isLocalDotWeb()).toBe(expected);
+        }
+    });
     it('keeps the default and restores it when the override is cleared', () => {
         expect(getServerUrl()).toBe('https://api.cluster-fluster.com');
         expect(isUsingCustomServer()).toBe(false);

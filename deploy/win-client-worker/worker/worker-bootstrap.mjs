@@ -16,9 +16,9 @@
  *   pair           --config <json> --account-file <json>     Non-interactive isolated pairing helper
  *   run            --config <json>                           Start real Happy Automation Worker via packages/happy-cli/dist/daemon/automationMain.mjs
  */
-import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { writeFileSync, renameSync, accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, open, rename, writeFile } from 'node:fs/promises';
-import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import tls from 'node:tls';
@@ -1477,7 +1477,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
     } catch {}
   }
 
-  const isDifferentAccount = Boolean(existingUserID && existingUserID !== incomingUserID);
+  const isDifferentAccount = Boolean((existingUserID || existingAccess?.token) && existingUserID !== incomingUserID);
   if (isDifferentAccount && !forceRebind) {
     throw new Error(`PAIR_ACCOUNT_CONFLICT:existing=${existingUserID},incoming=${incomingUserID},machineID=${identity.machineID}`);
   }
@@ -1491,7 +1491,11 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
     if (runningProc.running) {
       throw new Error(`WORKER_RUNNING_BEFORE_REBIND:pid=${runningProc.pid}`);
     }
-    await backupExistingStateFiles(stateDir, 'rebind-account', [
+    const accountFiles = IS_WIN ? ['dot-enabled.json', 'dot-status.json', 'providers.json', 'provider-secrets.json',
+      'model.env.json', 'runtime-env.json', 'worker.json', join('happy', 'sessions.json'), join('happy', 'testloop-sessions.json')] : [];
+    if (IS_WIN) verifyHostAcl(cfg, stateDir);
+    const backup = await backupExistingStateFiles(stateDir, 'rebind-account', [
+      ...accountFiles,
       'owner.json',
       'enrollment.json',
       'registration.json',
@@ -1499,6 +1503,12 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
       join('happy', 'access.key'),
       join('happy', 'settings.json'),
     ]);
+    if (backup && IS_WIN) {
+      for (const rel of [join('happy', 'testloop-dot-intents'), 'codex', 'claude-api']) {
+        if (existsSync(join(stateDir, rel))) renameSync(join(stateDir, rel), join(backup, rel));
+      }
+      for (const rel of accountFiles) rmSync(join(stateDir, rel), { force: true });
+    }
     // Allocate fresh machineID so Relay's globally unique Machine.id does not collide with previous account
     rmSync(accessKeyPath, { force: true });
     rmSync(join(stateDir, 'happy', 'settings.json'), { force: true });
@@ -1743,10 +1753,15 @@ async function cmdRun(cfg) {
   const { automationWorkerMain } = await importLocalModule(
     join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'daemon', 'automationMain.mjs'),
   );
+  const host = new AbortController();
+  const local = IS_WIN && watchLocalDot(cfg, stateDir, registration, happyHomeDirectory, host.signal)
+    .catch(() => logEvent('DOT_HOST_STOPPED', { reason: 'DOT_STATUS_WRITE_FAILED' }));
   try {
     await automationWorkerMain(['--config', workerConfigPath], runtimeEnv.byAgent?.codex?.defaultModel || cfg.model || 'gpt-6.1-sol');
   } finally {
+    host.abort();
     if (IS_WIN) {
+      await local;
       try {
         const curPid = existsSync(join(stateDir, 'worker.pid')) ? Number(readFileSync(join(stateDir, 'worker.pid'), 'utf8').trim()) : null;
         if (curPid === process.pid) {
@@ -1755,6 +1770,83 @@ async function cmdRun(cfg) {
         }
       } catch {}
     }
+  }
+}
+
+// Opt in once per paired identity and project. An older installation that only
+// ran Worker must never start creating workspaces on upgrade or account change.
+function dotBinding(cfg, registration) {
+  return JSON.stringify([cfg.remoteOrigin, registration.userID, registration.machineID, registration.id, registration.projects[0].directory]);
+}
+
+function verifyHostAcl(cfg, stateDir) {
+  const audit = repairWindowsPrivateStateAcl(stateDir, { verifyOnly: true, cfg });
+  if (!audit.ok || audit.method !== 'ntfs-dotnet-acl' || audit.skippedReparsePoints?.length) throw Error('STATE_ACL_EPERM');
+}
+
+async function cmdEnableDot(cfg, account) {
+  if (!IS_WIN) throw Error('WINDOWS_REQUIRED');
+  const stateDir = ensurePrivateStateDir(cfg);
+  verifyHostAcl(cfg, stateDir);
+  const owner = await readPrivateJson(join(stateDir, 'owner.json'));
+  const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  const access = await readPrivateJson(join(stateDir, 'happy', 'access.key'));
+  if (!account || account !== owner?.userID || !access?.token || !enrollment?.id) throw Error('DOT_PAIR_REQUIRED');
+  await configureCustomCa(cfg, stateDir);
+  const relay = (cfg.relayURL || cfg.remoteOrigin + cfg.relayPath).replace(/\/+$/, '');
+  if (new URL(relay).origin !== cfg.remoteOrigin || new URL(cfg.controlEndpoint).origin !== cfg.remoteOrigin ||
+      await fetchRelayAccountId(relay, access.token) !== account) throw Error('DOT_ACCOUNT_CHANGED');
+  const result = await fetch(cfg.controlEndpoint + '/workers/registrations/' + encodeURIComponent(enrollment.id), {
+    headers: { Authorization: 'Bearer ' + access.token, Origin: cfg.remoteOrigin },
+    redirect: 'error', signal: AbortSignal.timeout(15000),
+  });
+  const remote = (await result.json()).data;
+  if (!result.ok || remote?.state !== 'approved' || remote.userID !== account ||
+      remote.workerFingerprint !== enrollment.workerFingerprint || remote.registration.id !== cfg.workerID ||
+      remote.registration.machineID !== owner.machineID ||
+      remote.registration.projects[0]?.directory !== resolveProjectPath(cfg).effectiveProjectDir) throw Error('DOT_APPROVAL_REQUIRED');
+  if (!(await probeExecutors(stateDir, cfg)).codex.executable) throw Error('DOT_CODEX_REQUIRED');
+  await writePrivate(join(stateDir, 'dot-enabled.json'), JSON.stringify({ binding: dotBinding(cfg, remote.registration) }));
+}
+
+async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
+  const marker = join(stateDir, 'dot-enabled.json');
+  const binding = dotBinding(cfg, registration);
+  const statusFile = join(stateDir, 'dot-status.json');
+  let last = '';
+  function status(value) {
+    const text = JSON.stringify({ ...value, pid: process.pid, machineID: registration.machineID });
+    if (text === last) return;
+    const temporary = statusFile + '.' + process.pid + '.tmp';
+    writeFileSync(temporary, text, { flush: true });
+    renameSync(temporary, statusFile);
+    last = text;
+  }
+  const model = () => {
+    const runtime = JSON.parse(readFileSync(runtimeEnvFilePath(stateDir), 'utf8')).byAgent.codex;
+    const env = { ...process.env };
+    for (const key of runtime.unset || []) delete env[key];
+    Object.assign(env, runtime.set);
+    return { executable: join(getWindowsRuntimeBase(cfg), 'codex', 'bin', 'codex.exe'), managed: Boolean(runtime.profileId), env };
+  };
+  while (!signal.aborted) {
+    let wait = 2500;
+    try {
+      if (existsSync(marker) && (await readPrivateJson(marker))?.binding === binding) {
+        verifyHostAcl(cfg, stateDir);
+        const { runLocalHost } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
+        const root = join(stateDir, 'dots', createHash('sha256').update(binding).digest('hex').slice(0, 24));
+        const machine = { workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
+        await runLocalHost({ root, happyHome, machine, model }, signal, status);
+      }
+    } catch (err) {
+      if (signal.aborted) break;
+      const code = /^(STATE_ACL_EPERM|assistant_[a-z0-9_]+|lock_held)$/.test(err?.message) ? err.message : 'DOT_HOST_UNAVAILABLE';
+      logEvent('DOT_HOST_RETRY', { reason: code });
+      status({ error: code });
+      wait = 15000;
+    }
+    await delay(wait, undefined, { signal }).catch(() => {});
   }
 }
 
@@ -1874,6 +1966,7 @@ try {
   else if (cmd === 'probe') await cmdProbe(cfg);
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
+  else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
   else if (cmd === 'enroll') await cmdEnroll(cfg);
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
