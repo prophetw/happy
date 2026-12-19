@@ -9,31 +9,18 @@ import { sync } from '@/sync/sync';
 import { requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, loadDotsWorkspaceCommandStates, saveDotsWorkspaceCommand, settleDotsWorkspaceCommand } from '@/sync/dotsWorkspaceCommand';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 
-type Host = { workspaceId: string; sessionId: string; count: number; error?: string };
-type Local = {
-    worker: { status?: { paired: boolean; machineID: string; userID: string; workerID: string;
-        enrollment?: WorkerRegistrationItem; projectMapping: { effectiveProjectDir: string };
-        executors: { codex: { executable: boolean; authenticated: boolean; boundModel?: string } } } };
-    pairState?: { status: string };
-    probeError?: { code: string }; localHost?: Host; codexLogin: string; launcherIntent: { workerDesired: string };
-};
-const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function local(path: string, body?: object) {
-    const response = await fetch('/api/local/' + path, {
-        method: body ? 'POST' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(60000),
-        headers: { 'X-Happy-Local': '1', 'Content-Type': 'application/json' },
-        body: body ? JSON.stringify(body) : undefined,
-    });
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw Error(data.errorCode || data.error);
-    return data;
-}
+import { local, wait, type Host, type Local } from '@/sync/windowsDot';
+import { useLocalSetting } from '@/sync/storage';
+import { StartLocalDot } from '@/components/dots/StartLocalDot';
 
 export default function LocalDot() {
     const auth = useAuth();
+    const simple = useLocalSetting('menuMode') === 'simple';
     const { id } = useProfile();
     if (!isLocalDotWeb() || !auth.credentials?.token)
         return <Text onPress={() => window.location.assign('/')}>请从本机 Happy 网页登录后继续</Text>;
+    if (simple && !new URLSearchParams(location.search).has('advanced'))
+        return <StartLocalDot key={id} account={id} token={auth.credentials.token} />;
     return <Setup key={id} account={id} token={auth.credentials.token} />;
 }
 

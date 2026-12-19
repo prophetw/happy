@@ -40,7 +40,8 @@ import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { getSessionForkSource } from '@/utils/sessionFork';
 import { useHappyAction } from '@/hooks/useHappyAction';
 import { useAuth } from '@/auth/AuthContext';
-import { getServerUrl } from '@/sync/serverConfig';
+import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
+import { LocalExecutionPermission } from '@/components/dots/LocalExecutionPermission';
 import { HappyError } from '@/utils/errors';
 import { Session, type SessionAgentModesPatch } from '@/sync/storageTypes';
 import { sync } from '@/sync/sync';
@@ -1387,9 +1388,13 @@ export function SessionViewLoaded({
         : undefined;
     const mode = executionKey && binding?.key === executionKey ? binding.mode : undefined;
     const supplement = mode && ordinaryFor !== executionKey;
+    const localDot = active && isLocalDotWeb() ? readTestloopDotsMetadata(session?.metadata) : null;
     const composer = (
         <View onLayout={usesFloatingMobileDock ? handleComposerLayout : undefined}>
             {readError && sessionId && messages.length > 0 && <SessionReadError sessionId={sessionId} />}
+            {sessionId && localDot?.kind === 'dot' && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
+                <LocalExecutionPermission key={sessionId} dot={sessionId} workspace={localDot.workspaceId} />
+            </CenteredInputWidth>}
             {executionKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <DotExecutionSupplement key={executionKey} dotSessionId={dotSessionId} taskId={dotTaskId}
                     sendRequestID={dotSendRequestId} turnID={dotTurnId} sessionId={sessionId!} active={active}

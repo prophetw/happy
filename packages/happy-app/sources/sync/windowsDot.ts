@@ -1,0 +1,65 @@
+import type { WorkerRegistrationItem } from '@/auth/automationApproval';
+
+export type Host = { workspaceId: string; sessionId: string; count: number; error?: string };
+export type Profile = { id: string; name: string; protocol: string; baseUrl: string; defaultModel: string; hasApiKey: boolean };
+export type Local = {
+    worker: { registration: WorkerRegistrationItem['registration']; status?: { paired: boolean; bindingState: string; providers: { profiles: Profile[] }; machineID: string; userID: string; workerID: string;
+        enrollment?: WorkerRegistrationItem; projectMapping: { effectiveProjectDir: string };
+        executors: { codex: { executable: boolean; boundProviderId?: string; authSource?: string; authenticated: boolean; boundModel?: string } } } };
+    pairState?: { status: string };
+    probeError?: { code: string }; localHost?: Host; codexLogin: string; launcherIntent: { workerDesired: string; updatedAt: string };
+};
+export const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+export async function local(path: string, body?: object) {
+    const response = await fetch('/api/local/' + path, {
+        method: body ? 'POST' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(60000),
+        headers: { 'X-Happy-Local': '1', 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw Error(data.errorCode || data.code || data.error);
+    return data;
+}
+
+type Worker = NonNullable<Local['worker']['status']>;
+
+export function verifyComputer(before: Local, data: Local, account: string) {
+    const initial = before.worker.status;
+    const now = data.worker.status;
+    if (!initial || !now || data.probeError || !account || now.bindingState === 'partial_credentials'
+        || (now.paired && now.userID !== account) || initial.machineID !== now.machineID
+        || initial.workerID !== now.workerID || !now.projectMapping.effectiveProjectDir
+        || initial.projectMapping.effectiveProjectDir !== now.projectMapping.effectiveProjectDir
+        || !before.worker.registration?.publicKey || before.worker.registration.publicKey !== data.worker.registration?.publicKey)
+        throw Error('mismatch');
+    return now;
+}
+
+export async function verifyRegistration(worker: Worker, key: string, item?: WorkerRegistrationItem) {
+    const expected = worker.enrollment;
+    const r = item?.registration;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+    const fingerprint = Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('');
+    if (!worker.paired || !expected || !item || !r || !item.digest || !item.challenge || !item.id
+        || item.id !== expected.id || item.userID !== worker.userID || expected.userID !== worker.userID
+        || item.digest !== expected.digest || item.challenge !== expected.challenge
+        || item.workerFingerprint !== fingerprint || expected.workerFingerprint !== fingerprint
+        || r.publicKey !== key || r.id !== worker.workerID || r.machineID !== worker.machineID
+        || (r.userID && r.userID !== worker.userID) || r.projects.length !== 1
+        || r.projects[0].directory !== worker.projectMapping.effectiveProjectDir) throw Error('mismatch');
+    return item;
+}
+
+export function preferredProfile(st: Worker) {
+    const codex = st.executors.codex;
+    const profiles = st.providers.profiles.filter(p => p.hasApiKey && p.protocol === 'openai-responses' && p.defaultModel);
+    if (codex.boundProviderId) return profiles.find(p => p.id === codex.boundProviderId);
+    if (!codex.authenticated && profiles.length === 1) return profiles[0];
+}
+
+// One request per local workspace, including concurrent browser profiles.
+export function personalAssistant(workspaceId: string) {
+    return { schemaVersion: 1 as const, action: 'create' as const,
+        requestId: ((parseInt(workspaceId[0], 16) ^ 8).toString(16) + workspaceId.slice(1)),
+        name: '个人助手', instruction: '负责对话、记忆和待办。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。' };
+}

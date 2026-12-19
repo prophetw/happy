@@ -1,3 +1,4 @@
+import { QuickRestore } from './restore/manual';
 import { RoundButton } from "@/components/RoundButton";
 import { useAuth } from "@/auth/AuthContext";
 import { Platform, Pressable, Text, View } from "react-native";
@@ -14,7 +15,7 @@ import { OnboardingLinkComputer } from "@/components/onboarding/LinkComputer";
 import { OnboardingScreen } from "@/components/onboarding/OnboardingScreen";
 import { WelcomeContent } from "@/components/onboarding/OnboardingContent";
 import { shouldShowFirstRunInstall } from "@/components/onboarding/firstRunOnboarding";
-import { useAllMachines, useIsDataReady, useProfile } from "@/sync/storage";
+import { useLocalSetting, useAllMachines, useIsDataReady, useProfile } from "@/sync/storage";
 import { isLocalClientWeb, isLocalDotWeb, openLocalClientSetup } from "@/sync/serverConfig";
 import { Modal } from "@/modal";
 import { Typography } from "@/constants/Typography";
@@ -92,10 +93,15 @@ export default function Home() {
 function Authenticated() {
     const isDataReady = useIsDataReady();
     const { id } = useProfile();
+    const simple = useLocalSetting('menuMode') === 'simple';
     React.useEffect(() => {
-        if (id && isDataReady && isLocalDotWeb() && window.location.pathname === '/'
-            && !window.localStorage.getItem('local-dot-intro-' + id)) window.location.replace('/local-dot');
-    }, [id, isDataReady]);
+        if (!id || !isDataReady || !isLocalDotWeb() || location.pathname !== '/' || location.search || location.hash) return;
+        const seen = localStorage.getItem('local-dot-intro-' + id);
+        if (!seen || (simple && !sessionStorage.getItem('dot-visit-' + id))) {
+            sessionStorage.setItem('dot-visit-' + id, '1');
+            location.replace(seen ? '/local-dot?resume=1' : '/local-dot');
+        }
+    }, [id, isDataReady, simple]);
     const machines = useAllMachines({ includeOffline: true });
     // Until a computer is linked there is nothing for the home chrome to do:
     // the dock, filters, session list, and tablet sidebar all need a machine.
@@ -163,6 +169,10 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
             }
         }
     };
+
+    const simple = useLocalSetting('menuMode') === 'simple';
+    if (simple && isLocalDotWeb() && !returnSessionId)
+        return <QuickRestore register={createAccount} error={authError} other={openRestore} />;
 
     const content = (
         <View>

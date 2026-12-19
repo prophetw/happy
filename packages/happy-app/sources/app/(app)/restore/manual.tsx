@@ -105,6 +105,15 @@ const stylesheet = StyleSheet.create((theme) => ({
 }));
 
 export default function Restore() {
+    return <RestoreForm />;
+}
+
+type StartProps = { register: () => Promise<void>; error: ClassifiedAuthError | null; other: () => void };
+export function QuickRestore(props: StartProps) {
+    return <RestoreForm start={props} />;
+}
+
+function RestoreForm({ start }: { start?: StartProps }) {
     const { theme } = useUnistyles();
     const styles = stylesheet;
     const auth = useAuth();
@@ -161,7 +170,7 @@ export default function Restore() {
             router.dismissTo(isDotSetupWeb() ? '../dot-setup' : sessionAfterLogin(target));
 
         } catch (error) {
-            console.error('Restore error:', error);
+            if (!start) console.error('Restore error:', error);
             const classified = classifyAuthError(error, 'restore');
             setRestoreError(classified);
             if (Platform.OS !== 'web') {
@@ -169,6 +178,41 @@ export default function Restore() {
             }
         }
     };
+
+    const [saving, setSaving] = useState(false);
+    if (start) {
+        const error = restoreError ?? start.error;
+        const perform = async (action: () => Promise<void>) => {
+            if (saving) return;
+            setSaving(true);
+            setRestoreError(null);
+            try { await action(); } finally { setSaving(false); }
+        };
+        return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{
+            flexGrow: 1, justifyContent: 'center', alignItems: 'center', padding: 28, backgroundColor: theme.colors.surface }}>
+            <View style={{ width: '100%', maxWidth: 468, gap: 18 }}>
+                <Text style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>Happy　/　Windows</Text>
+                <Text style={{ color: theme.colors.text, fontSize: 32, fontWeight: '700' }}>开始使用 Dot</Text>
+                <Text style={styles.instruction}>和你的个人助手对话，记下待办，派这台电脑上的 Worker 做事。登录后再确认是否启用本机。</Text>
+                <Text style={{ color: theme.colors.text, fontSize: 16, fontWeight: '600' }}>使用恢复密钥登录</Text>
+                <TextInput testID="restore-manual-key-input" accessibilityLabel="恢复密钥" secureTextEntry autoCorrect={false}
+                    autoCapitalize="none" value={restoreKey} onChangeText={setRestoreKey} editable={!saving}
+                    placeholder="输入已有账号的恢复密钥" placeholderTextColor={theme.colors.input.placeholder}
+                    onSubmitEditing={() => void perform(handleRestore)}
+                    style={{ padding: 15, borderRadius: 12, borderColor: theme.colors.divider, borderWidth: 1, color: theme.colors.text, fontSize: 16 }} />
+                <Text style={styles.localNote}>从已登录设备的「设置 → 账号」获取。请勿发给他人，浏览器会保持登录。</Text>
+                {!!error && <Text accessibilityRole="alert" style={styles.errorMessage}>{error.title}　{error.message}</Text>}
+                <Pressable testID="restore-manual-submit-btn" disabled={saving} accessibilityRole="button"
+                    style={{ padding: 15, backgroundColor: '#2358bd', borderRadius: 12 }} onPress={() => void perform(handleRestore)}>
+                    <Text style={{ color: 'white', textAlign: 'center', fontSize: 17, fontWeight: '600' }}>{saving ? '正在登录…' : '恢复账号并登录'}</Text>
+                </Pressable>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text disabled={saving} onPress={() => void perform(start.register)} style={styles.footerLinkText}>创建账号（需服务器允许）</Text>
+                    <Text disabled={saving} onPress={start.other} style={styles.footerLinkText}>其他登录方式</Text>
+                </View>
+            </View>
+        </ScrollView>;
+    }
 
     return (
         <KeyboardAvoidingView

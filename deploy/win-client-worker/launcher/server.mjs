@@ -1876,12 +1876,16 @@ function assertLocalMutationOrigin(req, localOrigin, listenPort) {
 
 let login;
 let loginFailed = false;
-function localHostStatus(cfg, worker) {
+function localHostStatus(cfg, worker, dotSession) {
   if (resolveRuntimeMode(cfg) !== 'windows' || !worker?.status?.workerProcess?.running) return null;
   try {
     const state = JSON.parse(fs.readFileSync(path.join(cfg.windowsStateDir, 'dot-status.json'), 'utf8'));
     if (state.pid !== worker.status.workerProcess.pid || state.machineID !== worker.status.machineID) return null;
     process.kill(state.pid, 0);
+    if (dotSession) {
+      const execution = state.executions?.[dotSession];
+      return typeof execution === 'string' ? { execution, account: worker.status.userID, workspace: state.workspaceId } : null;
+    }
     return { workspaceId: state.workspaceId, sessionId: state.sessionId, error: state.error, count: state.count };
   } catch { return null; }
 }
@@ -1914,6 +1918,16 @@ const server = http.createServer(async (req, res) => {
       publicRelayUrl: computePublicRelayUrl(cfg),
       mobileDownloads: resolveMobileDownloads(cfg, readPackageDefaults()),
     });
+    return;
+  }
+
+  if (pathname === '/api/local/dot/execution' && req.method === 'GET') {
+    const dot = parsed.searchParams.get('dot');
+    if (!dot || !/^[a-zA-Z0-9_-]{1,200}$/.test(dot) || req.headers['x-happy-local'] !== '1') {
+      sendJson(res, 403, { ok: false });
+      return;
+    }
+    sendJson(res, 200, { ok: true, binding: localHostStatus(cfg, readWorkerSummaryFiles(), dot) });
     return;
   }
 
@@ -2016,7 +2030,7 @@ const server = http.createServer(async (req, res) => {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       if (resolveRuntimeMode(cfg) !== 'windows' || !req.headers.origin || req.headers['x-happy-local'] !== '1')
         throw Error('FORBIDDEN_ORIGIN');
-      const { account } = await readJsonBody(req);
+      const { account, expectedIntent } = await readJsonBody(req);
       const worker = readWorkerSummaryFiles().status;
       if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
           !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
@@ -2033,12 +2047,15 @@ const server = http.createServer(async (req, res) => {
         }
       } else {
         await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
+        const intent = readLauncherIntent();
+        if (expectedIntent && (expectedIntent.workerDesired !== intent.workerDesired || expectedIntent.updatedAt !== intent.updatedAt))
+          throw Error('DOT_INTENT_CHANGED');
         await startWorkerProcess(cfg);
         writeLauncherIntent('running', 'local-dot');
       }
       sendJson(res, 200, { ok: true });
     } catch (err) {
-      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|DOT_(?:ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
+      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|DOT_(?:INTENT_CHANGED|ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
       sendJson(res, error === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: error || 'DOT_START_FAILED' });
     }
     return;
