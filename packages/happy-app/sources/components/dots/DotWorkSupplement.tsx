@@ -4,7 +4,7 @@ import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
 import { requestDotSupplement } from '@/sync/dotsWorkspaceCommand';
 import { Modal } from '@/modal';
-import { readDotExecutionWork } from '@/sync/dotsWorkspaceRead';
+import { readDotExecutionWork, resolveExecutionWork } from '@/sync/dotsWorkspaceRead';
 import { readTestloopDotsMetadata, type TestloopDotWork, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { storage } from '@/sync/storage';
 import { useAuth } from '@/auth/AuthContext';
@@ -174,7 +174,7 @@ export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, tu
     const { theme } = useUnistyles();
     const { credentials } = useAuth();
     const server = getServerUrl();
-    const [work, setWork] = React.useState<Awaited<ReturnType<typeof readDotExecutionWork>>>();
+    const [work, setWork] = React.useState<Awaited<ReturnType<typeof resolveExecutionWork>>['work']>();
     const [reload, refresh] = React.useReducer(n => n + 1, 0);
     const [failed, setFailed] = React.useState(false);
     const settledStop = React.useRef(0);
@@ -204,12 +204,15 @@ export function DotExecutionSupplement({ dotSessionId, taskId, sendRequestID, tu
                 if (!workspaces().length) await sync.refreshDotsSessions();
                 if (!valid || !current()) return;
                 const targets = new Map(workspaces().map(ws => [ws.id,ws]));
-                const found = (await Promise.all([...targets.values()].map(async ws => {
-                    const row = await readDotExecutionWork(ws.id, ws.workspaceId, sessionId, randomUUID(), taskId, sendRequestID);
-                    return row && (!dotSessionId || row.dotSessionId === dotSessionId) ? row : null;
-                }))).filter(row => !!row);
+                const { local, work: selected } = await resolveExecutionWork([...targets.values()].map(ws =>
+                    readDotExecutionWork(ws.id, ws.workspaceId, sessionId, randomUUID(), taskId, sendRequestID)), dotSessionId);
                 if (!valid || !current()) return;
-                const selected = found.length === 1 ? found[0] : null;
+                if (local) {
+                    settledStop.current = stopEpoch;
+                    setWork(null);
+                    setFailed(false);
+                    return;
+                }
                 if (selected && turnID && validated.current !== identity && turnID !== selected.turnID) {
                     setFailed(true);
                     setWork(null);

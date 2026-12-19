@@ -43,6 +43,7 @@ export async function readDotsWorkspace(sessionId: string, request: ReadRequest)
 const executionWork = z.object({
     schemaVersion: z.literal(1), ok: z.literal(true), action: z.literal('execution-work'),
     requestId: z.string().uuid(), workspaceId: z.string().uuid(), executionSessionId: z.string(),
+    localDotSessionId: z.string().min(1).optional(),
     work: z.object({
         dotId: z.string().uuid(), dotSessionId: z.string().min(1), taskId: z.string().uuid(), title: z.string().max(200),
         sendRequestID: z.string().min(1), turnID: z.string().optional(), status: z.enum(['running','awaiting_user']),
@@ -59,7 +60,24 @@ export async function readDotExecutionWork(workspaceSessionId: string, workspace
     if (result.requestId !== requestId || result.workspaceId !== workspaceId || result.executionSessionId !== executionSessionId
         || result.work && (taskId && result.work.taskId !== taskId || sendRequestID && result.work.sendRequestID !== sendRequestID))
         throw new Error('dots_execution_binding_changed');
+    if (result.localDotSessionId) {
+        if (result.work || sendRequestID) throw new Error('dots_execution_binding_changed');
+        return { local: true as const, dotSessionId: result.localDotSessionId };
+    }
     return result.work && { ...result.work, id: result.work.taskId, executionSessionId, workspaceId, workspaceSessionId };
+}
+
+// A stopped workspace cannot vouch for a hosted supplement. An authenticated
+// local receipt only disables supplements, it never authorizes a hosted write.
+export async function resolveExecutionWork(reads: ReturnType<typeof readDotExecutionWork>[], dotSessionId?: string) {
+    const outcomes = await Promise.allSettled(reads);
+    const matches = outcomes.flatMap(row => row.status === 'fulfilled' && row.value
+        && (!dotSessionId || row.value.dotSessionId === dotSessionId) ? [row.value] : []);
+    if (matches.length > 1) throw new Error('dots_execution_binding_changed');
+    const match = matches[0];
+    if (match && 'local' in match) return { local: true, work: null };
+    if (outcomes.some(row => row.status === 'rejected')) throw new Error('dots_execution_unconfirmed');
+    return { local: false, work: match ?? null };
 }
 
 const dispatchConnection = dotDispatchTarget.extend({ name: z.string().min(1).max(100) });

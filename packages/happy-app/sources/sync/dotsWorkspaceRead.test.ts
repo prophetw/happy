@@ -1,12 +1,25 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ rpc: vi.fn() }));
 vi.mock('./apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
-import { readDotDispatchOptions, readDotsWorkspace } from './dotsWorkspaceRead';
+import { readDotDispatchOptions, readDotsWorkspace, readDotExecutionWork, resolveExecutionWork } from './dotsWorkspaceRead';
 const workspaceId = '11111111-1111-4111-8111-111111111111', requestId = '22222222-2222-4222-8222-222222222222';
 const request = { schemaVersion: 1 as const, workspaceId, requestId, action: 'list' as const };
 const snapshot = { schemaVersion: 1, workspaceId, requestId, revision: 1, ok: true, dots: [] };
 beforeEach(() => { mocks.rpc.mockReset(); });
 afterEach(() => vi.useRealTimers());
+it('requires a matching local execution before ignoring an unrelated offline workspace', async () => {
+    const reply = { schemaVersion: 1, ok: true, action: 'execution-work', workspaceId, requestId,
+        executionSessionId: 'exec', localDotSessionId: 'dot', work: null };
+    mocks.rpc.mockResolvedValue(reply);
+    const read = () => readDotExecutionWork('host', workspaceId, 'exec', requestId);
+    const offline = () => Promise.reject(new Error('offline'));
+    await expect(resolveExecutionWork([offline(), read()], 'dot')).resolves.toEqual({ local: true, work: null });
+    await expect(resolveExecutionWork([offline(), read()], 'other')).rejects.toThrow('unconfirmed');
+    await expect(resolveExecutionWork([read(), read()])).rejects.toThrow('binding_changed');
+    mocks.rpc.mockResolvedValue({ ...reply, executionSessionId: 'other' });
+    await expect(read()).rejects.toThrow('binding_changed');
+});
+
 it('validates the encrypted read response and original request/workspace identity', async () => {
     mocks.rpc.mockResolvedValue(snapshot);
     await expect(readDotsWorkspace('workspace-session', request)).resolves.toEqual(snapshot);
