@@ -920,11 +920,11 @@ it('continues legacy AGY display-name workspaces under canonical slug catalog an
     });
     const { sessionID } = created.data;
 
-    // 2. Simulate pre-migration legacy workspace storing display name in options & resolvedOptions.
+    // 2. Simulate pre-migration legacy workspace storing display name in options & resolvedOptions (including empty legacy effort).
     worker.queue.transaction(state => {
         const w = state.workspaces.find(row => row.sessionID === sessionID)!;
-        w.options = { agent: 'agy', model: legacyDisplayName, effort: 'high' };
-        w.resolvedOptions = { agent: 'agy', model: legacyDisplayName, permissionMode: 'bypassPermissions', effort: 'high' };
+        w.options = { agent: 'agy', model: legacyDisplayName };
+        w.resolvedOptions = { agent: 'agy', model: legacyDisplayName, permissionMode: 'bypassPermissions', effort: '' };
     });
 
     // 3. Plain prose mentioning `happy-file:` continues legacy workspace cleanly without calling resolveDotFile.

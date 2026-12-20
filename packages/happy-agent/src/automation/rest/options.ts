@@ -1,4 +1,4 @@
-import { agyDispatchVariant, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, expandDispatchPolicyModelSet, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+import { agyDispatchVariant, alnumModelKey, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, expandDispatchPolicyModelSet, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
     hiddenDotDispatchPermissionModes, resolveDispatchPolicyModelKey,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
@@ -73,7 +73,8 @@ export function intersectLaunchScope(workerPolicy: LaunchOptionsPolicy, hostPoli
                 ? [...h.models]
                 : h.modelSource === 'machine'
                     ? [...w.models]
-                    : w.models.filter(model => h.models.includes(model));
+                    : w.models.filter(model => h.models.some(hm => hm === model
+                        || (agent === 'agy' && alnumModelKey(hm) === alnumModelKey(model))));
         return [{ agent, ...(modelSource ? { modelSource } : {}), models, permissionModes }];
     });
     return { agents };
@@ -180,7 +181,20 @@ export function canonicalizeCatalogModel(
     entry: Pick<OptionCatalogEntry, 'agent' | 'models' | 'defaultModel' | 'modelLabels'>,
     requested: string,
 ) {
-    return resolveDispatchPolicyModelKey(entry.agent, requested, entryIdentityCandidates(entry));
+    const candidates = entryIdentityCandidates(entry);
+    const direct = resolveDispatchPolicyModelKey(entry.agent, requested, candidates);
+    if (direct.status !== 'unavailable' || entry.agent !== 'agy') return direct;
+    const key = alnumModelKey(requested);
+    if (!key) return direct;
+    const labelAlnum = [...new Set(candidates
+        .filter(c => c.model !== 'default' && Boolean(
+            (c.label && alnumModelKey(c.label) === key)
+            || c.aliases?.some(alias => alnumModelKey(alias) === key),
+        ))
+        .map(c => c.model))];
+    if (labelAlnum.length === 1) return { status: 'matched' as const, model: labelAlnum[0]!, via: 'slug' as const };
+    if (labelAlnum.length > 1) return { status: 'ambiguous' as const, candidates: labelAlnum };
+    return direct;
 }
 
 function expandModelSet(

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
-import { dispatchOptionCatalog, exposedDispatchEfforts, filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
+import { canonicalizeCatalogModel, dispatchOptionCatalog, exposedDispatchEfforts, filterCatalogForDispatchPolicy, filterCatalogForGrant, intersectLaunchScope, resolveTaskOptions, validateGrantOptions, OptionsDenied,
     optionCatalogSchema, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
 
 const catalog: OptionCatalogEntry[] = [
@@ -1063,5 +1063,13 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'gemini-helium-high')).toEqual([]);
         expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'default')).toEqual([]);
         expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'gemini-helium-xhigh')).toEqual(['xhigh']);
+
+        // Unique punctuation/casing display variants resolve cleanly, and AGY policy intersection handles slug vs legacy display name.
+        expect(canonicalizeCatalogModel(agyEntry, 'Gemini Neon High')).toEqual({ status: 'matched', model: 'gemini-4-neon-high', via: 'slug' });
+        const intersected = intersectLaunchScope(
+            { version: 1, agents: [{ agent: 'agy', models: ['gemini-4-neon-high'], permissionModes: ['bypassPermissions'] }] },
+            { version: 1, agents: [{ agent: 'agy', models: ['Gemini 4 Neon (High)'], permissionModes: ['bypassPermissions'] }] },
+        );
+        expect(intersected.agents).toEqual([{ agent: 'agy', models: ['gemini-4-neon-high'], permissionModes: ['bypassPermissions'] }]);
     });
 });

@@ -1,4 +1,4 @@
-import { workspaceCreationScopeSchema, type DotDispatchModelsPolicy, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
+import { agyDispatchVariant, workspaceCreationScopeSchema, type DotDispatchModelsPolicy, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
 import { findToolStartTurnsBefore, hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
 import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
@@ -60,7 +60,15 @@ function verifyAgyWorkspaceOptions(
             ...(launched.effort ? { effort: launched.effort } : {}),
             ...requested,
         }, launchPolicy, grantOptions, 'agy', available.agents, dispatchPolicy);
-        if (canonicalBody(resolved) !== canonicalBody({ ...launched, model: launchedModel })) throw new OptionsDenied();
+        // Legacy AGY workspaces created before canonical effort fields stored effort=""
+        // while the model slug/name itself pinned that exact variant effort.
+        const expectedEffort = launched.effort === '' && requested.effort === undefined
+            && agyDispatchVariant(launchedModel).effort === resolved.effort
+            ? resolved.effort
+            : launched.effort;
+        if (canonicalBody(resolved) !== canonicalBody({ ...launched, model: launchedModel, effort: expectedEffort })) {
+            throw new OptionsDenied();
+        }
     } catch { throw new ApiError('OPTION_DENIED', 403); }
 }
 
