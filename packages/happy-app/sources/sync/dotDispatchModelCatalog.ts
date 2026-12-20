@@ -1,7 +1,7 @@
 import {
     dispatchModelOptionsSchema, dispatchDefaultPermissionMode, emptyDotDispatchModelsPolicy,
-    dotDispatchModelsAgent,
-    type DotDispatchModelsPolicy,
+    dotDispatchModelsAgent, expandDispatchPolicyModelSet, resolveDispatchPolicyModelKey,
+    type DotDispatchModelsPolicy, type ModelIdentityCandidate,
 } from '@slopus/happy-wire';
 import { effortDisplayName, getMachinePermissionModes } from '@/components/modelModeOptions';
 import { sortPermissionModes } from '@/utils/permissionModeLabels';
@@ -11,13 +11,22 @@ import type { Machine } from './storageTypes';
 
 export type DotDispatchEffort = { key: string; label: string };
 export type DotDispatchPermissionMode = { key: string; label: string; description?: string | null };
-export type DotDispatchModel = { model: string; label: string; efforts: DotDispatchEffort[]; hiddenByAlias: boolean };
+export type DotDispatchModel = {
+    model: string;
+    label: string;
+    efforts: DotDispatchEffort[];
+    hiddenByAlias: boolean;
+    hidden: boolean;
+    hiddenEfforts: string[];
+};
 export type DotDispatchAgentCatalog = {
     agent: string;
     label: string;
     models: DotDispatchModel[];
     availableModels: DotDispatchModel[];
     systemModel?: DotDispatchModel;
+    savedDefaultModel?: string;
+    modelIdentities: ModelIdentityCandidate[];
     effectivePermission?: string;
     permissionModes: DotDispatchPermissionMode[];
 };
@@ -48,6 +57,65 @@ export function readDispatchCatalog(target: DotDispatchTarget, response: unknown
     return catalog;
 }
 
+function buildModelIdentities(
+    entryModels: readonly string[],
+    defaultModel: string,
+    modelOptions?: readonly { model: string; label?: string; aliases?: readonly string[] }[],
+    metadataOptions?: readonly { code: string; value?: string | null }[],
+): ModelIdentityCandidate[] {
+    return [...new Set([...entryModels, defaultModel])].map(model => {
+        const option = modelOptions?.find(item => item.model === model);
+        const rawLabel = model === 'default'
+            ? undefined
+            : (option?.label ?? metadataOptions?.find(item => item.code === model)?.value ?? undefined);
+        const label = rawLabel && rawLabel !== model ? rawLabel : undefined;
+        const aliases = [...new Set([
+            ...(option?.aliases ?? []),
+            ...(label ? [label] : []),
+        ])].filter(alias => alias !== model);
+        return {
+            model,
+            ...(label ? { label } : {}),
+            ...(aliases.length ? { aliases } : {}),
+        };
+    });
+}
+
+function hiddenEffortsForCatalogModel(
+    agent: string,
+    identities: readonly ModelIdentityCandidate[],
+    hiddenEffortsMap: Readonly<Record<string, string[]>> | undefined,
+    model: string,
+    native?: string,
+): string[] {
+    if (!hiddenEffortsMap) return [];
+    const out = new Set<string>(hiddenEffortsMap[model] ?? []);
+    for (const [rawKey, levels] of Object.entries(hiddenEffortsMap)) {
+        if (rawKey === model) continue;
+        if (native && native !== model && rawKey === native) {
+            for (const level of levels) out.add(level);
+            continue;
+        }
+        const resolved = resolveDispatchPolicyModelKey(agent, rawKey, identities);
+        if (resolved.status === 'matched' && (resolved.model === model || (native && native !== model && resolved.model === native))) {
+            for (const level of levels) out.add(level);
+        }
+    }
+    return [...out];
+}
+
+function isSameCatalogModel(
+    agent: string,
+    rawKey: string,
+    targetModel: string,
+    identities?: readonly ModelIdentityCandidate[],
+): boolean {
+    if (rawKey === targetModel) return true;
+    if (!identities) return false;
+    const resolved = resolveDispatchPolicyModelKey(agent, rawKey, identities);
+    return resolved.status === 'matched' && resolved.model === targetModel;
+}
+
 // Only the fresh Worker/grant intersection supplies choices. Local metadata can
 // improve labels, never add an executor, model, effort or permission.
 export function collectDotDispatchCatalog(
@@ -67,6 +135,8 @@ export function collectDotDispatchCatalog(
             : agent === 'claude' ? metadata?.claudeModels?.options
             : agent === 'agy' ? metadata?.agyModels?.options : metadata?.codexModels?.options;
         const modelOptions = catalog.modelOptions?.filter(item => item.agent === agent);
+        const modelIdentities = buildModelIdentities(entry.models, entry.defaultModel, modelOptions, names);
+        const hiddenSet = expandDispatchPolicyModelSet(agent, modelIdentities, row?.hiddenModels ?? []);
         const models = entry.models.map(model => {
             const alias = model === 'default' && native && entry.models.includes(native) ? native : undefined;
             const aliasLabel = alias
@@ -77,15 +147,14 @@ export function collectDotDispatchCatalog(
                     || names?.find(item => item.code === model)?.value
                     || model;
             const levels = dispatchModelEfforts(catalog, { ...entry, modelOptions }, model).values;
-            const hiddenByAlias = model === 'default' && !!native && native !== model && !!row?.hiddenModels.includes(native);
-            return { model, label, hiddenByAlias, efforts: levels.map(key => ({ key, label: effortDisplayName(key) })) };
+            const hiddenByAlias = model === 'default' && !!native && native !== model && hiddenSet.has(native);
+            const hidden = hiddenSet.has(model);
+            const hiddenEfforts = hiddenEffortsForCatalogModel(agent, modelIdentities, row?.hiddenEfforts, model, model === 'default' ? (native ?? undefined) : undefined);
+            return { model, label, hiddenByAlias, hidden, hiddenEfforts, efforts: levels.map(key => ({ key, label: effortDisplayName(key) })) };
         });
         const visible = models.flatMap(item => {
-            const model = item.model;
-            const alias = model === 'default' ? native : undefined;
-            if (row?.hiddenModels.includes(model) || item.hiddenByAlias) return [];
-            return [{ ...item, efforts: item.efforts.filter(e => !row?.hiddenEfforts[model]?.includes(e.key)
-                && !(alias && row?.hiddenEfforts[alias]?.includes(e.key))) }];
+            if (item.hidden || item.hiddenByAlias) return [];
+            return [{ ...item, efforts: item.efforts.filter(e => !item.hiddenEfforts.includes(e.key)) }];
         });
         const availableModels = visible.filter(item =>
             !modelOptions?.some(option => option.model === item.model && option.selectable === false));
@@ -95,9 +164,13 @@ export function collectDotDispatchCatalog(
             return { key, name: mode?.name || key, description: mode?.description };
         })).map(mode => ({ key: mode.key, label: mode.name, description: mode.description }));
         const systemModel = visible.find(item => item.model === entry.defaultModel)
-            ?? (row?.hiddenModels.includes(entry.defaultModel) || (entry.defaultModel === 'default' && native && row?.hiddenModels.includes(native))
+            ?? (hiddenSet.has(entry.defaultModel) || (entry.defaultModel === 'default' && !!native && hiddenSet.has(native))
                 ? availableModels[0] : undefined);
-        return { agent, label: agentLabels[agent], models, availableModels, systemModel, permissionModes,
+        const resolvedDefault = row?.defaultModel
+            ? resolveDispatchPolicyModelKey(agent, row.defaultModel, modelIdentities)
+            : undefined;
+        const savedDefaultModel = resolvedDefault?.status === 'matched' ? resolvedDefault.model : row?.defaultModel;
+        return { agent, label: agentLabels[agent], models, availableModels, systemModel, savedDefaultModel, modelIdentities, permissionModes,
             effectivePermission: dispatchDefaultPermissionMode(policy, entry) };
     }).sort((left, right) => agentOrder.indexOf(left.agent) - agentOrder.indexOf(right.agent));
 }
@@ -108,8 +181,53 @@ function replaceAgent(policy: DotDispatchModelsPolicy, agent: string, patch: Par
         { hiddenModels: [], hiddenEfforts: {}, ...previous, agent, ...patch }] });
 }
 
-export function withDispatchModelDefaults(policy: DotDispatchModelsPolicy, agent: string, defaultModel?: string, defaultEffort?: string) {
-    return replaceAgent(policy, agent, { defaultModel, defaultEffort });
+export function withDispatchModelDefaults(
+    policy: DotDispatchModelsPolicy,
+    agent: string,
+    defaultModel?: string,
+    defaultEffort?: string,
+    identities?: readonly ModelIdentityCandidate[],
+) {
+    const resolved = defaultModel && identities
+        ? resolveDispatchPolicyModelKey(agent, defaultModel, identities)
+        : undefined;
+    const canonicalModel = resolved?.status === 'matched' ? resolved.model : defaultModel;
+    return replaceAgent(policy, agent, { defaultModel: canonicalModel, defaultEffort });
+}
+
+/**
+ * Normalize uniquely matched legacy model keys (display names / aliases) to canonical catalog IDs.
+ * Ambiguous, unconfirmed, or other-agent entries are kept intact so nothing is silently dropped.
+ */
+export function migrateDispatchPolicyForCatalog(
+    policy: DotDispatchModelsPolicy,
+    catalog: readonly DotDispatchAgentCatalog[],
+): DotDispatchModelsPolicy {
+    const byAgent = new Map(catalog.map(item => [item.agent, item]));
+    return normalizedPolicy({
+        version: 1,
+        agents: policy.agents.map(row => {
+            const entry = byAgent.get(row.agent);
+            if (!entry) return row;
+            const canonicalize = (raw: string) => {
+                const resolved = resolveDispatchPolicyModelKey(row.agent, raw, entry.modelIdentities);
+                return resolved.status === 'matched' ? resolved.model : raw;
+            };
+            const hiddenModels = [...new Set(row.hiddenModels.map(canonicalize))];
+            const hiddenEfforts: Record<string, string[]> = {};
+            for (const [rawKey, levels] of Object.entries(row.hiddenEfforts)) {
+                const key = canonicalize(rawKey);
+                hiddenEfforts[key] = [...new Set([...(hiddenEfforts[key] ?? []), ...levels])];
+            }
+            const defaultModel = row.defaultModel ? canonicalize(row.defaultModel) : undefined;
+            return {
+                ...row,
+                hiddenModels,
+                hiddenEfforts,
+                ...(defaultModel ? { defaultModel } : {}),
+            };
+        }),
+    });
 }
 
 function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPolicy {
@@ -135,39 +253,55 @@ function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPol
     };
 }
 
-/** One model's visibility, keeping every other agent/model choice as-is. */
+/** One model's visibility, keeping every other agent/model choice and ambiguous/unknown legacy keys as-is. */
 export function withDispatchModelVisible(
     policy: DotDispatchModelsPolicy,
     agent: string,
     model: string,
     visible: boolean,
+    identities?: readonly ModelIdentityCandidate[],
 ): DotDispatchModelsPolicy {
     const row = dotDispatchModelsAgent(policy, agent);
-    const hiddenModels = new Set(row?.hiddenModels ?? []);
-    if (visible) hiddenModels.delete(model); else hiddenModels.add(model);
+    const hiddenModels = new Set((row?.hiddenModels ?? []).filter(raw => !isSameCatalogModel(agent, raw, model, identities)));
+    if (!visible) hiddenModels.add(model);
     const hiddenEfforts = { ...(row?.hiddenEfforts ?? {}) };
     // Hiding a model also hides its effort choices; re-showing it does not
     // resurrect old effort hides the owner cannot see anymore.
-    if (!visible) delete hiddenEfforts[model];
-    return replaceAgent(policy, agent, { hiddenModels: [...hiddenModels], hiddenEfforts });
+    if (!visible) {
+        for (const rawKey of Object.keys(hiddenEfforts)) {
+            if (isSameCatalogModel(agent, rawKey, model, identities)) delete hiddenEfforts[rawKey];
+        }
+    }
+    const defaultModel = row?.defaultModel && !visible && isSameCatalogModel(agent, row.defaultModel, model, identities)
+        ? undefined : row?.defaultModel;
+    const defaultEffort = !visible && defaultModel === undefined && row?.defaultModel ? undefined : row?.defaultEffort;
+    return replaceAgent(policy, agent, { hiddenModels: [...hiddenModels], hiddenEfforts, defaultModel, defaultEffort });
 }
 
-/** One per-model effort level's visibility. */
+/** One per-model effort level's visibility, folding uniquely matched legacy keys into the canonical model ID. */
 export function withDispatchEffortVisible(
     policy: DotDispatchModelsPolicy,
     agent: string,
     model: string,
     effort: string,
     visible: boolean,
+    identities?: readonly ModelIdentityCandidate[],
 ): DotDispatchModelsPolicy {
     const row = dotDispatchModelsAgent(policy, agent);
     // A hidden model has no exposed effort row; its choices are moot until it
     // is shown again, at which point every effort is visible again.
-    if (row?.hiddenModels.includes(model)) return policy;
-    const hidden = new Set(row?.hiddenEfforts[model] ?? []);
+    if (row?.hiddenModels.some(raw => isSameCatalogModel(agent, raw, model, identities))) return policy;
+    const hiddenEfforts: Record<string, string[]> = {};
+    const hidden = new Set<string>();
+    for (const [rawKey, levels] of Object.entries(row?.hiddenEfforts ?? {})) {
+        if (isSameCatalogModel(agent, rawKey, model, identities)) {
+            for (const level of levels) hidden.add(level);
+        } else {
+            hiddenEfforts[rawKey] = levels;
+        }
+    }
     if (visible) hidden.delete(effort); else hidden.add(effort);
-    const hiddenEfforts = { ...(row?.hiddenEfforts ?? {}), [model]: [...hidden] };
-    if (!hidden.size) delete hiddenEfforts[model];
+    if (hidden.size) hiddenEfforts[model] = [...hidden];
     return replaceAgent(policy, agent, { hiddenEfforts });
 }
 

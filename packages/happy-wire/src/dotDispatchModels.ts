@@ -105,6 +105,33 @@ export function resolveUniqueModelKey(
     return { status: 'unavailable' };
 }
 
+/**
+ * Canonicalize one policy model key against live catalog identities without fuzzy guessing.
+ * Only AGY enables alphanumeric slug/display-name equivalence so High/XHigh remain distinct.
+ */
+export function resolveDispatchPolicyModelKey(
+    agent: string,
+    requested: string,
+    entries: readonly ModelIdentityCandidate[],
+): UniqueModelResolution {
+    return resolveUniqueModelKey(requested, entries, { matchSlugAlnum: agent === 'agy' });
+}
+
+/** Expand raw policy model keys with any uniquely matched canonical catalog IDs. */
+export function expandDispatchPolicyModelSet(
+    agent: string,
+    entries: readonly ModelIdentityCandidate[],
+    values: Iterable<string>,
+): Set<string> {
+    const out = new Set<string>();
+    for (const raw of values) {
+        out.add(raw);
+        const resolved = resolveDispatchPolicyModelKey(agent, raw, entries);
+        if (resolved.status === 'matched') out.add(resolved.model);
+    }
+    return out;
+}
+
 const policyKey = z.string().min(1).max(256);
 const effortKey = z.string().min(1).max(128);
 

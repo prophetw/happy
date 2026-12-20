@@ -16,7 +16,7 @@ import { t } from '@/text';
 import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
-import { collectDotDispatchCatalog, dispatchTargetsSchema, readDispatchCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
+import { collectDotDispatchCatalog, dispatchTargetsSchema, migrateDispatchPolicyForCatalog, readDispatchCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
     withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 const FOLLOW_SYSTEM = '__system__';
@@ -167,7 +167,8 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                 setStatus('授权目录已变化，请核对后再保存。');
                 return;
             }
-            const result = await saveDotDispatchModelsPolicy(server, token, base.version, next, base.defaultsVersion, machineId);
+            const payload = next ? migrateDispatchPolicyForCatalog(next, collectDotDispatchCatalog(current, machine, next, t)) : null;
+            const result = await saveDotDispatchModelsPolicy(server, token, base.version, payload, base.defaultsVersion, machineId);
             acceptSaved(result.current);
             if (result.saved) {
                 setDraft(undefined);
@@ -252,7 +253,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
         </Card>
         {catalog.map(agent => {
             const agentRow = policy.agents.find(row => row.agent === agent.agent);
-            const visibleCount = agent.models.filter(model => !model.hiddenByAlias && !agentRow?.hiddenModels.includes(model.model)).length;
+            const visibleCount = agent.models.filter(model => !model.hiddenByAlias && !model.hidden).length;
             const everyModelHidden = agent.models.length > 0 && visibleCount === 0;
             const visiblePermissionModes = agent.permissionModes.filter(mode => !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key));
             const savedDefaultMode = agentRow?.defaultPermissionMode;
@@ -263,7 +264,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                 : visiblePermissionModes.find(mode => mode.key === selectedDefaultKey)?.label ?? selectedDefaultKey;
             const models = agent.availableModels;
             const systemModel = agent.systemModel;
-            const savedModel = models.find(m => m.model === agentRow?.defaultModel);
+            const savedModel = models.find(m => m.model === agent.savedDefaultModel);
             const effectiveModel = savedModel ?? systemModel;
             const efforts = effectiveModel?.efforts ?? [];
             const savedEffort = efforts.find(e => e.key === agentRow?.defaultEffort && (!agentRow.defaultModel || savedModel));
@@ -281,14 +282,14 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                         onSelect={key => {
                             const next = key === FOLLOW_SYSTEM ? systemModel : models.find(m => m.model === key);
                             update(withDispatchModelDefaults(policy, agent.agent, key === FOLLOW_SYSTEM ? undefined : key,
-                                next?.efforts.some(e => e.key === agentRow?.defaultEffort) ? agentRow?.defaultEffort : undefined));
+                                next?.efforts.some(e => e.key === agentRow?.defaultEffort) ? agentRow?.defaultEffort : undefined, agent.modelIdentities));
                         }} />
                     <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>默认推理强度</Text>
                     <DotChoicePicker title={`${agent.label} 默认推理强度`} value={savedEffort?.key ?? FOLLOW_SYSTEM}
                         label={savedEffort?.label ?? '跟随系统'} disabled={false}
                         choices={[{ key: FOLLOW_SYSTEM, label: '跟随系统' }, ...efforts]}
                         onSelect={key => update(withDispatchModelDefaults(policy, agent.agent, savedModel?.model,
-                            key === FOLLOW_SYSTEM ? undefined : key))} />
+                            key === FOLLOW_SYSTEM ? undefined : key, agent.modelIdentities))} />
                     {!efforts.length && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>当前默认模型没有已确认的可选推理档位。可选择一个已上报档位的模型。</Text>}
                     {((agentRow?.defaultModel && !savedModel) || (agentRow?.defaultEffort && !savedEffort)) &&
                         <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>已保存的默认选项当前不可用，派发时会使用可用的默认值。</Text>}
@@ -302,12 +303,11 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                     该执行器的模型已全部隐藏，Dot 不能派发到 {agent.label}。
                 </Text>}
                 {agent.models.map(model => {
-                    const row = policy.agents.find(item => item.agent === agent.agent);
-                    const visible = !model.hiddenByAlias && !row?.hiddenModels.includes(model.model);
-                    const hiddenEfforts = row?.hiddenEfforts[model.model] ?? [];
+                    const visible = !model.hiddenByAlias && !model.hidden;
+                    const hiddenEfforts = model.hiddenEfforts;
                     return <View key={model.model} style={[styles.model, { borderTopColor: theme.colors.divider }]}>
                         <Pressable accessibilityRole="checkbox" disabled={model.hiddenByAlias} accessibilityState={{ checked: visible, disabled: model.hiddenByAlias }} accessibilityLabel={`${visible ? '隐藏' : '显示'} ${agent.label} 模型 ${model.label}`}
-                            onPress={() => update(withDispatchModelVisible(policy, agent.agent, model.model, !visible))}
+                            onPress={() => update(withDispatchModelVisible(policy, agent.agent, model.model, !visible, agent.modelIdentities))}
                             style={styles.modelRow}>
                             <Check checked={visible} />
                             <Text style={[styles.modelLabel, { color: visible ? theme.colors.text : theme.colors.textSecondary }]} numberOfLines={2}>{model.label}</Text>
@@ -322,7 +322,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                                 const checked = !hiddenEfforts.includes(effort.key);
                                 return <Pressable key={effort.key} accessibilityRole="checkbox" accessibilityState={{ checked }}
                                     accessibilityLabel={`${checked ? '隐藏' : '显示'} ${model.label} 的推理强度 ${effort.label}`}
-                                    onPress={() => update(withDispatchEffortVisible(policy, agent.agent, model.model, effort.key, !checked))}
+                                    onPress={() => update(withDispatchEffortVisible(policy, agent.agent, model.model, effort.key, !checked, agent.modelIdentities))}
                                     style={[styles.chip, { borderColor: checked ? theme.colors.textLink : theme.colors.divider }]}>
                                     <Text style={[styles.chipText, { color: checked ? theme.colors.textLink : theme.colors.textSecondary }]}>{effort.label}</Text>
                                 </Pressable>;

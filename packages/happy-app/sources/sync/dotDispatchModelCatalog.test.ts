@@ -1,13 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { expandDispatchPolicyModelSet, readDotDispatchModels, dotDispatchMachineKey, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
+import { saveDotDispatchModelsPolicy } from './dotDispatchModelsKv';
 import type { Machine, MachineMetadata } from './storageTypes';
 import {
-    collectDotDispatchCatalog, readDispatchCatalog,
+    collectDotDispatchCatalog, migrateDispatchPolicyForCatalog, readDispatchCatalog,
     countDispatchDefaults,
     countHiddenDispatchChoices,
     emptyDispatchPolicy,
     withDispatchDefaultPermissionMode,
     withDispatchEffortVisible,
+    withDispatchModelDefaults,
     withDispatchModelVisible,
     withDispatchPermissionModeVisible,
 } from './dotDispatchModelCatalog';
@@ -151,5 +153,226 @@ describe('Dot dispatch settings catalog', () => {
         policy = withDispatchDefaultPermissionMode(policy, 'codebuddy', 'fullAccess');
         policy = withDispatchDefaultPermissionMode(policy, 'codebuddy', undefined);
         expect(policy.agents.find(row => row.agent === 'codebuddy')?.defaultPermissionMode).toBeUndefined();
+    });
+
+    describe('AGY stable IDs and legacy display-name parity', () => {
+        afterEach(() => {
+            vi.unstubAllGlobals();
+        });
+
+        const miniTarget = { machineID: 'daeef0e8-9e80-4c74-a39f-a44262e75789', connectionID: 'grant-mini' };
+        const agyCatalogPayload = (withModelOptions = true) => ({
+            ...miniTarget,
+            machinePolicy: 1 as const,
+            defaultAgent: 'agy',
+            agents: [{
+                agent: 'agy',
+                models: ['default', 'gemini-4-neon-high', 'gemini-helium-high', 'gemini-helium-xhigh', 'gemini-helium-low', 'gemini-helium-medium'],
+                permissionModes: ['default', 'bypassPermissions'],
+                defaultModel: 'default',
+                defaultEffort: '',
+                defaultPermissionMode: 'default',
+                efforts: ['low', 'medium', 'high', 'xhigh'],
+            }],
+            ...(withModelOptions ? {
+                modelOptions: [
+                    { agent: 'agy', model: 'gemini-4-neon-high', label: 'Gemini Neon (High)', aliases: ['Gemini Neon (High)'], efforts: ['high'], defaultEffort: '' },
+                    { agent: 'agy', model: 'gemini-helium-high', label: 'Gemini Helium (High)', aliases: ['Gemini Helium (High)'], efforts: ['high'], defaultEffort: '' },
+                    { agent: 'agy', model: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)', aliases: ['Gemini Helium (XHigh)'], efforts: ['xhigh'], defaultEffort: '' },
+                    { agent: 'agy', model: 'gemini-helium-low', label: 'Gemini Helium (Low)', aliases: ['Gemini Helium (Low)'], efforts: ['low'], defaultEffort: '' },
+                    { agent: 'agy', model: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', aliases: ['Gemini Helium (Medium)'], efforts: ['medium'], defaultEffort: '' },
+                ],
+            } : {}),
+        });
+        const agyMeta = () => machine(miniTarget.machineID, metadata({
+            agyModels: {
+                currentCode: 'gemini-4-neon-high',
+                options: [
+                    { code: 'gemini-4-neon-high', value: 'Gemini Neon (High)' },
+                    { code: 'gemini-helium-high', value: 'Gemini Helium (High)' },
+                    { code: 'gemini-helium-xhigh', value: 'Gemini Helium (XHigh)' },
+                    { code: 'gemini-helium-low', value: 'Gemini Helium (Low)' },
+                    { code: 'gemini-helium-medium', value: 'Gemini Helium (Medium)' },
+                ],
+            },
+        }));
+
+        it('treats legacy display-name hides as hidden without confusing High and XHigh, matching Worker expansion', () => {
+            const policy: DotDispatchModelsPolicy = {
+                version: 1,
+                agents: [{
+                    agent: 'agy',
+                    hiddenModels: ['Gemini Helium (High)', 'Gemini Helium (Low)', 'gemini-helium-low', 'Gemini 4 Neon (Low)'],
+                    hiddenEfforts: {},
+                    hiddenPermissionModes: [],
+                    defaultPermissionMode: 'bypassPermissions',
+                }],
+            };
+            for (const withOpts of [true, false]) {
+                const parsed = readDispatchCatalog(miniTarget, agyCatalogPayload(withOpts));
+                const [agy] = collectDotDispatchCatalog(parsed, withOpts ? agyMeta() : undefined, policy);
+                const byModel = new Map(agy.models.map(m => [m.model, m]));
+                expect(byModel.get('gemini-helium-high')?.hidden).toBe(true);
+                expect(byModel.get('gemini-helium-xhigh')?.hidden).toBe(false);
+                expect(byModel.get('gemini-helium-low')?.hidden).toBe(true);
+                expect(byModel.get('gemini-helium-medium')?.hidden).toBe(false);
+                expect(byModel.get('gemini-4-neon-high')?.hidden).toBe(false);
+                expect(agy.availableModels.map(m => m.model)).toEqual([
+                    'default',
+                    'gemini-4-neon-high',
+                    'gemini-helium-xhigh',
+                    'gemini-helium-medium',
+                ]);
+                // Worker expandDispatchPolicyModelSet yields the exact same hidden model set.
+                const workerHidden = expandDispatchPolicyModelSet('agy', agy.modelIdentities, policy.agents[0].hiddenModels);
+                expect(parsed.agents[0].models.filter(m => !workerHidden.has(m))).toEqual(agy.availableModels.map(m => m.model));
+            }
+        });
+
+        it('clears both legacy and canonical entries when re-enabling a model, migrates unique legacy values on save, and reads back consistently', async () => {
+            const initialPolicy: DotDispatchModelsPolicy = {
+                version: 1,
+                agents: [
+                    {
+                        agent: 'agy',
+                        hiddenModels: [
+                            'Gemini Helium (High)',
+                            'gemini-helium-high',
+                            'Gemini Helium (Low)',
+                            'gemini-helium-low',
+                            'Gemini 4 Neon (Low)',
+                            'Legacy Unknown Model',
+                        ],
+                        hiddenEfforts: {
+                            'Gemini Helium (XHigh)': ['xhigh'],
+                            'Legacy Unknown Model': ['low'],
+                        },
+                        hiddenPermissionModes: [],
+                        defaultPermissionMode: 'bypassPermissions',
+                        defaultModel: 'Gemini Helium (XHigh)',
+                        defaultEffort: 'xhigh',
+                    },
+                    {
+                        agent: 'codebuddy',
+                        hiddenModels: ['glm-5.3'],
+                        hiddenEfforts: { 'minimax-m4': ['medium'] },
+                        hiddenPermissionModes: ['plan'],
+                    },
+                ],
+            };
+            const accountPolicy: DotDispatchModelsPolicy = {
+                version: 1,
+                agents: [{ agent: 'agy', hiddenModels: ['Orchestrator (Argon)'], hiddenEfforts: {}, hiddenPermissionModes: [] }],
+            };
+
+            const parsed = readDispatchCatalog(miniTarget, agyCatalogPayload(true));
+            const [agy] = collectDotDispatchCatalog(parsed, agyMeta(), initialPolicy);
+            expect(agy.savedDefaultModel).toBe('gemini-helium-xhigh');
+            expect(agy.models.find(m => m.model === 'gemini-helium-xhigh')?.hiddenEfforts).toEqual(['xhigh']);
+
+            // Re-enable XHigh effort under canonical slug first so the valid defaultEffort ('xhigh') stays intact.
+            const effortCleared = withDispatchEffortVisible(initialPolicy, 'agy', 'gemini-helium-xhigh', 'xhigh', true, agy.modelIdentities);
+            expect(effortCleared.agents.find(r => r.agent === 'agy')?.hiddenEfforts).toEqual({
+                'Legacy Unknown Model': ['low'],
+            });
+
+            // Re-enable Helium High: removes both display name and slug without touching XHigh, unknown, or other machine entries.
+            const reEnabled = withDispatchModelVisible(effortCleared, 'agy', 'gemini-helium-high', true, agy.modelIdentities);
+            expect(reEnabled.agents.find(r => r.agent === 'agy')?.hiddenModels).toEqual([
+                'Gemini Helium (Low)',
+                'gemini-helium-low',
+                'Gemini 4 Neon (Low)',
+                'Legacy Unknown Model',
+            ]);
+
+            // Save migration canonicalizes uniquely matched legacy names while preserving unknown/other-agent keys.
+            const migrated = migrateDispatchPolicyForCatalog(reEnabled, collectDotDispatchCatalog(parsed, agyMeta(), reEnabled));
+            expect(migrated.agents.find(r => r.agent === 'agy')).toEqual({
+                agent: 'agy',
+                hiddenModels: ['gemini-helium-low', 'Gemini 4 Neon (Low)', 'Legacy Unknown Model'],
+                hiddenEfforts: { 'Legacy Unknown Model': ['low'] },
+                hiddenPermissionModes: [],
+                defaultPermissionMode: 'bypassPermissions',
+                defaultModel: 'gemini-helium-xhigh',
+                defaultEffort: 'xhigh',
+            });
+            expect(migrated.agents.find(r => r.agent === 'codebuddy')).toEqual(initialPolicy.agents[1]);
+
+            // Persist into machine-scoped KV and read back; account policy remains untouched.
+            const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
+            const records = new Map([
+                ['dots:dispatch-models', { key: 'dots:dispatch-models', version: 48, value: enc(accountPolicy) }],
+                [dotDispatchMachineKey(miniTarget.machineID), { key: dotDispatchMachineKey(miniTarget.machineID), version: 2, value: enc(initialPolicy) }],
+            ]);
+            vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+                const body = JSON.parse(String(init?.body));
+                if (String(url).endsWith('/bulk')) {
+                    return Response.json({ values: body.keys.map((k: string) => records.get(k)).filter(Boolean) });
+                }
+                const [mutation] = body.mutations;
+                records.set(mutation.key, { ...mutation, version: mutation.version + 1 });
+                return Response.json({ success: true, results: [{ key: mutation.key, version: mutation.version + 1 }] });
+            }));
+
+            const saved = await saveDotDispatchModelsPolicy('https://relay.example', 'tok', 2, migrated, undefined, miniTarget.machineID);
+            expect(saved.saved).toBe(true);
+            const readBack = await readDotDispatchModels('https://relay.example', 'tok', undefined, miniTarget.machineID);
+            expect(readBack.inherited).toBe(false);
+            expect(readBack.version).toBe(3);
+            const [afterAgy] = collectDotDispatchCatalog(parsed, agyMeta(), readBack.policy);
+            expect(afterAgy.models.find(m => m.model === 'gemini-helium-high')?.hidden).toBe(false);
+            expect(afterAgy.models.find(m => m.model === 'gemini-helium-xhigh')?.hidden).toBe(false);
+            expect(afterAgy.models.find(m => m.model === 'gemini-helium-low')?.hidden).toBe(true);
+            expect(afterAgy.savedDefaultModel).toBe('gemini-helium-xhigh');
+            expect(JSON.parse(Buffer.from(records.get('dots:dispatch-models')!.value, 'base64').toString('utf8'))).toEqual(accountPolicy);
+        });
+
+        it('keeps ambiguous names untouched and handles hiddenByAlias and defaultModel updates via legacy names', () => {
+            const ambiguousPayload = {
+                ...miniTarget,
+                machinePolicy: 1 as const,
+                defaultAgent: 'agy',
+                agents: [{
+                    agent: 'agy',
+                    models: ['default', 'gemini-4-neon-high', 'gemini-4-neon-alt-high'],
+                    permissionModes: ['default', 'bypassPermissions'],
+                    defaultModel: 'default',
+                    defaultEffort: '',
+                    defaultPermissionMode: 'default',
+                    efforts: ['high'],
+                }],
+                modelOptions: [
+                    { agent: 'agy', model: 'gemini-4-neon-high', label: 'Gemini Neon (High)', aliases: ['Gemini Neon (High)'], efforts: ['high'], defaultEffort: '' },
+                    { agent: 'agy', model: 'gemini-4-neon-alt-high', label: 'Gemini Neon (High)', aliases: ['Gemini Neon (High)'], efforts: ['high'], defaultEffort: '' },
+                ],
+            };
+            const ambiguousPolicy: DotDispatchModelsPolicy = {
+                version: 1,
+                agents: [{ agent: 'agy', hiddenModels: ['Gemini Neon (High)'], hiddenEfforts: {}, hiddenPermissionModes: [] }],
+            };
+            const parsedAmb = readDispatchCatalog(miniTarget, ambiguousPayload);
+            const [ambAgy] = collectDotDispatchCatalog(parsedAmb, undefined, ambiguousPolicy);
+            expect(ambAgy.models.find(m => m.model === 'gemini-4-neon-high')?.hidden).toBe(false);
+            expect(ambAgy.models.find(m => m.model === 'gemini-4-neon-alt-high')?.hidden).toBe(false);
+            const migratedAmb = migrateDispatchPolicyForCatalog(ambiguousPolicy, [ambAgy]);
+            expect(migratedAmb.agents[0].hiddenModels).toEqual(['Gemini Neon (High)']);
+            const toggledAmb = withDispatchModelVisible(ambiguousPolicy, 'agy', 'gemini-4-neon-high', true, ambAgy.modelIdentities);
+            expect(toggledAmb.agents[0].hiddenModels).toEqual(['Gemini Neon (High)']);
+
+            // Native default hidden via legacy display name marks `default` hiddenByAlias and falls back systemModel.
+            const aliasPolicy: DotDispatchModelsPolicy = {
+                version: 1,
+                agents: [{ agent: 'agy', hiddenModels: ['Gemini Neon (High)'], hiddenEfforts: {}, hiddenPermissionModes: [] }],
+            };
+            const parsedSingle = readDispatchCatalog(miniTarget, agyCatalogPayload(true));
+            const [singleAgy] = collectDotDispatchCatalog(parsedSingle, agyMeta(), aliasPolicy);
+            expect(singleAgy.models.find(m => m.model === 'default')?.hiddenByAlias).toBe(true);
+            expect(singleAgy.systemModel?.model).toBe('gemini-helium-high');
+
+            // Hiding via canonical ID clears a legacy defaultModel pointing to the same model.
+            const withLegacyDefault = withDispatchModelDefaults(emptyDispatchPolicy(), 'agy', 'Gemini Helium (High)', 'high', singleAgy.modelIdentities);
+            expect(withLegacyDefault.agents[0].defaultModel).toBe('gemini-helium-high');
+            expect(withDispatchModelVisible(withLegacyDefault, 'agy', 'gemini-helium-high', false, singleAgy.modelIdentities).agents[0].defaultModel).toBeUndefined();
+        });
     });
 });

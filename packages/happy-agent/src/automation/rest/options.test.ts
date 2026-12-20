@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
-import { dispatchOptionCatalog, filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
+import { dispatchOptionCatalog, exposedDispatchEfforts, filterCatalogForDispatchPolicy, filterCatalogForGrant, resolveTaskOptions, validateGrantOptions, OptionsDenied,
     optionCatalogSchema, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalogEntry } from './options';
 
 const catalog: OptionCatalogEntry[] = [
@@ -1023,5 +1023,45 @@ describe('REST option discovery and allowlisted task creation', () => {
         };
         expect(() => resolveTaskOptions({ agent: 'agy', model: 'gemini-4-neon-high', effort: 'high' }, agyPolicy, undefined, 'agy', [agyEntry], hiddenByLegacy))
             .toThrow(OptionsDenied);
+
+        // Helium High hidden under legacy display name never hides Helium XHigh.
+        const heliumEntry: OptionCatalogEntry = {
+            agent: 'agy',
+            models: ['default', 'gemini-helium-high', 'gemini-helium-xhigh'],
+            permissionModes: ['default', 'bypassPermissions'],
+            efforts: ['high', 'xhigh'],
+            defaultModel: 'default',
+            defaultPermissionMode: 'default',
+            defaultEffort: '',
+            currentModel: 'gemini-helium-high',
+            modelEfforts: {
+                default: ['high'],
+                'gemini-helium-high': ['high'],
+                'gemini-helium-xhigh': ['xhigh'],
+            },
+            modelLabels: {
+                'gemini-helium-high': 'Gemini Helium (High)',
+                'gemini-helium-xhigh': 'Gemini Helium (XHigh)',
+            },
+        };
+        const heliumHiddenHigh: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'agy', hiddenModels: ['Gemini Helium (High)'], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'bypassPermissions' }],
+        };
+        const heliumFiltered = dispatchOptionCatalog({ version: 1, defaultAgent: 'agy', agents: [heliumEntry] }, agyPolicy, undefined, heliumHiddenHigh);
+        expect(heliumFiltered.agents[0]?.models).toEqual(['gemini-helium-xhigh']);
+
+        // hiddenEfforts keyed by legacy display name matches slug even without modelLabels, and applies via default -> currentModel.
+        const heliumNoLabels: OptionCatalogEntry = {
+            ...heliumEntry,
+            modelLabels: undefined,
+        };
+        const legacyEffortHide: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'agy', hiddenModels: [], hiddenEfforts: { 'Gemini Helium (High)': ['high'] }, hiddenPermissionModes: [], defaultPermissionMode: 'bypassPermissions' }],
+        };
+        expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'gemini-helium-high')).toEqual([]);
+        expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'default')).toEqual([]);
+        expect(exposedDispatchEfforts(legacyEffortHide, heliumNoLabels, 'gemini-helium-xhigh')).toEqual(['xhigh']);
     });
 });

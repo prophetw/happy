@@ -1,5 +1,5 @@
-import { agyDispatchVariant, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
-    hiddenDotDispatchPermissionModes, resolveUniqueModelKey,
+import { agyDispatchVariant, codeBuddyModelEfforts, defaultCodeBuddyEffort, dotDispatchModelsAgent, ambientDispatchPermissionMode, dispatchDefaultPermissionMode, expandDispatchPolicyModelSet, hiddenDotDispatchEfforts, hiddenDotDispatchModels,
+    hiddenDotDispatchPermissionModes, resolveDispatchPolicyModelKey,
     type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 /**
  * Owner-approved launch option allowlists and the option resolution contract.
@@ -159,20 +159,14 @@ function canonicalizeCatalogModel(
     entry: Pick<OptionCatalogEntry, 'agent' | 'models' | 'defaultModel' | 'modelLabels'>,
     requested: string,
 ) {
-    return resolveUniqueModelKey(requested, entryIdentityCandidates(entry), { matchSlugAlnum: entry.agent === 'agy' });
+    return resolveDispatchPolicyModelKey(entry.agent, requested, entryIdentityCandidates(entry));
 }
 
 function expandModelSet(
     entry: Pick<OptionCatalogEntry, 'agent' | 'models' | 'defaultModel' | 'modelLabels'>,
     values: Iterable<string>,
 ): Set<string> {
-    const out = new Set<string>();
-    for (const raw of values) {
-        out.add(raw);
-        const resolved = canonicalizeCatalogModel(entry, raw);
-        if (resolved.status === 'matched') out.add(resolved.model);
-    }
-    return out;
+    return expandDispatchPolicyModelSet(entry.agent, entryIdentityCandidates(entry), values);
 }
 export const confirmedAgyOptionsSchema = taskOptionsSchema.required().extend({
     agent: z.literal('agy'),
@@ -264,22 +258,23 @@ function dispatchableModels(policy: DotDispatchModelsPolicy | undefined, entry: 
     return exposableDispatchModels(policy, entry, currentModel).length > 0;
 }
 
-/** Hidden efforts for a model, treating CodeBuddy's `default` as an alias of its native current model. */
+/** Hidden efforts for a model, matching unique aliases/slugs and treating `default` as an alias of its native current model. */
 function hiddenEffortsForModel(policy: DotDispatchModelsPolicy | undefined, entry: OptionCatalogEntry, model: string): ReadonlySet<string> {
     const out = new Set<string>(hiddenDotDispatchEfforts(policy, entry.agent, model));
     const row = dotDispatchModelsAgent(policy, entry.agent);
-    if (row && entry.modelLabels) {
+    const native = model === 'default' ? entry.currentModel ?? entry.codebuddy?.currentModel : undefined;
+    if (row) {
         for (const [rawKey, levels] of Object.entries(row.hiddenEfforts)) {
             if (rawKey === model) continue;
+            if (native && native !== model && rawKey === native) {
+                for (const level of levels) out.add(level);
+                continue;
+            }
             const resolved = canonicalizeCatalogModel(entry, rawKey);
-            if (resolved.status === 'matched' && resolved.model === model) {
+            if (resolved.status === 'matched' && (resolved.model === model || (native && native !== model && resolved.model === native))) {
                 for (const level of levels) out.add(level);
             }
         }
-    }
-    const native = model === 'default' ? entry.currentModel ?? entry.codebuddy?.currentModel : undefined;
-    if (native && native !== model) {
-        for (const level of hiddenDotDispatchEfforts(policy, entry.agent, native)) out.add(level);
     }
     return out;
 }
