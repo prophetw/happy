@@ -322,7 +322,20 @@ def stamp(s, allow_hardlinks=False):
     return (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_ctime_ns, s.st_nlink)
 
 
-def snapshot(path, links=False, allow_hardlinks=False):
+def _symlink_within(p, root, allow_broken=False):
+    if not p.is_symlink():
+        return False
+    try:
+        return p.resolve(strict=True).is_relative_to(root)
+    except FileNotFoundError:
+        if not allow_broken:
+            return False
+        raw = os.readlink(p)
+        literal = Path(os.path.normpath(os.path.join(str(p.parent), raw)))
+        return literal.is_relative_to(root)
+
+
+def snapshot(path, links=False, allow_hardlinks=False, allow_broken_internal_links=False):
     """Allocated blocks, rejecting shared files (unless allow_hardlinks for verified releases), links outside, junctions and special files."""
     dev = identity(path)[0]
     records, size = {}, 0
@@ -336,7 +349,7 @@ def snapshot(path, links=False, allow_hardlinks=False):
                 visit(child)
         else:
             require((allow_hardlinks or s.st_nlink == 1) and (stat.S_ISREG(s.st_mode) or
-                    (links and p.is_symlink() and p.resolve(strict=True).is_relative_to(path))), '共享文件或越界链接')
+                    (links and _symlink_within(p, path, allow_broken_internal_links))), '共享文件或越界链接')
         records[str(p.relative_to(path))] = stamp(s, allow_hardlinks)
         if stat.S_ISDIR(s.st_mode) or s.st_nlink == 1:
             size += s.st_blocks * 512
@@ -380,9 +393,11 @@ def fingerprint(value):
 
 
 def _job_flags(spec):
-    if len(spec) == 3:
+    if len(spec) == 4:
         return spec
-    return spec[0], spec[1], False
+    if len(spec) == 3:
+        return spec[0], spec[1], spec[2], False
+    return spec[0], spec[1], False, False
 
 
 def _shared_reclaimable(snapshots):
@@ -395,7 +410,7 @@ def _shared_reclaimable(snapshots):
 
 
 def collect(plan, approval=None, automatic=False, return_details=False):
-    """plan returns a map of absolute paths to (proof, allow internal links[, allow hardlinks]). Caller holds locks."""
+    """plan returns a map of absolute paths to (proof, allow internal links[, allow hardlinks[, allow broken internal links]]). Caller holds locks."""
     jobs = plan()
     if not jobs:
         emit(estimatedBytes=0, retained='没有通过全部检查的候选')
@@ -403,8 +418,8 @@ def collect(plan, approval=None, automatic=False, return_details=False):
     idle(jobs)
     snapshots = {}
     for p, spec in jobs.items():
-        _, links, hardlinks = _job_flags(spec)
-        snapshots[p] = snapshot(p, links, hardlinks)
+        _, links, hardlinks, broken_links = _job_flags(spec)
+        snapshots[p] = snapshot(p, links, hardlinks, broken_links)
     token = fingerprint([(str(p), jobs[p], snapshots[p][0], snapshots[p][1]) for p in sorted(jobs)])
     estimated = sum(size for _, size, _ in snapshots.values()) + _shared_reclaimable(snapshots)
     for p, (_, size, _) in snapshots.items():
@@ -415,14 +430,14 @@ def collect(plan, approval=None, automatic=False, return_details=False):
     require(automatic or approval == token, '计划过时')
     require(plan() == jobs, '回执、版本或引用变化')
     for p, spec in jobs.items():
-        _, links, hardlinks = _job_flags(spec)
-        require(snapshot(p, links, hardlinks)[:2] == snapshots[p][:2], '路径身份或内容变化')
+        _, links, hardlinks, broken_links = _job_flags(spec)
+        require(snapshot(p, links, hardlinks, broken_links)[:2] == snapshots[p][:2], '路径身份或内容变化')
     idle(jobs)
     start, removed = free(), 0
     removed_paths = []
     try:
         for p, (records, _, _) in snapshots.items():
-            _, _, hardlinks = _job_flags(jobs[p])
+            _, _, hardlinks, _ = _job_flags(jobs[p])
             removed += erase(p, records, hardlinks)
             removed_paths.append(str(p))
     finally:
@@ -444,12 +459,68 @@ def _pid_alive(pid):
         return True
 
 
+def _quick_release_lock_busy():
+    qlock = STATE.parent / 'dot-quick-releases/quick-release.lock'
+    if not qlock.is_file() or qlock.is_symlink():
+        return False
+    fd = os.open(qlock, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _live_8989_commit():
+    try:
+        import preview
+        st = preview.state()
+        wd = st.get('WorkingDirectory', '')
+        m = re.fullmatch(re.escape(str(FIXED)) + r'/([a-f0-9]{40})/packages/happy-app', wd)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _referenced_8989_commits():
+    refs = set()
+    try:
+        import preview
+        if preview.OVERLAYS.is_dir():
+            for conf in preview.OVERLAYS.glob('*.conf'):
+                if conf.is_file() and not conf.is_symlink():
+                    refs.update(re.findall(r'/releases/([a-f0-9]{40})/', conf.read_text(errors='ignore')))
+    except Exception:
+        pass
+    target_dir = STATE / '8989'
+    if target_dir.is_dir():
+        for f in target_dir.iterdir():
+            if not f.is_file() or f.is_symlink():
+                continue
+            if f.name.endswith('.json') or f.name.endswith('.pending'):
+                try:
+                    data = read(f)
+                    if isinstance(data, dict):
+                        for key in ('old', 'restored', 'sourceSHA'):
+                            val = data.get(key)
+                            if isinstance(val, str) and re.fullmatch(r'[a-f0-9]{40}', val):
+                                refs.add(val)
+                except Exception:
+                    pass
+    return refs
+
+
 def failed_builds(targets, now=None, record_interrupted=False):
     """Select artifact/ trees from failed or interrupted unpublished builds after >=24h."""
     now = time.time() if now is None else now
     retention = failed_retention_seconds()
     jobs = {}
     skipped = []
+    live_8989 = None
+    refs_8989 = None
     for target in targets:
         builds = STATE / target / 'builds'
         if not builds.exists() or builds.is_symlink() or not builds.is_dir():
@@ -471,6 +542,43 @@ def failed_builds(targets, now=None, record_interrupted=False):
                 continue
             status_file = d / 'build-status.json'
             if not status_file.is_file() or status_file.is_symlink():
+                # Legacy quick-8989-* unpublished failed/aborted builds created prior to build-status.json tracking.
+                if target == '8989' and re.fullmatch(r'quick-8989-[a-f0-9]{12}', d.name):
+                    try:
+                        private(d)
+                        if (STATE / '8989' / (d.name + '.json')).exists() or (STATE / '8989' / (d.name + '.pending')).exists():
+                            skipped.append({'target': target, 'path': str(d), 'reason': '存在 8989 发布回执或切换记录，保留待核对'})
+                            continue
+                        if _quick_release_lock_busy():
+                            skipped.append({'target': target, 'path': str(d), 'reason': 'dot-quick-release 运行中，保留候选'})
+                            continue
+                        latest_mtime = max([d.lstat().st_mtime, artifact.lstat().st_mtime] + [c.lstat().st_mtime for c in d.iterdir()])
+                        if now - latest_mtime < retention:
+                            remain_h = round((retention - (now - latest_mtime)) / 3600.0, 2)
+                            skipped.append({'target': target, 'path': str(d), 'reason': f'未发布 quick-8989 失败残留未满 24 小时（剩余约 {remain_h}h）'})
+                            continue
+                        rel_file = d / 'release.json'
+                        if rel_file.is_file() and not rel_file.is_symlink():
+                            meta = read(rel_file)
+                            sha_val = meta.get('sourceSHA') if isinstance(meta, dict) else None
+                            if not isinstance(sha_val, str) or not re.fullmatch(r'[a-f0-9]{40}', sha_val):
+                                skipped.append({'target': target, 'path': str(d), 'reason': 'release.json 缺少有效 sourceSHA，保留待核对'})
+                                continue
+                            if live_8989 is None:
+                                live_8989 = _live_8989_commit()
+                            if refs_8989 is None:
+                                refs_8989 = _referenced_8989_commits()
+                            if not live_8989 or sha_val == live_8989 or sha_val in refs_8989:
+                                skipped.append({'target': target, 'path': str(d), 'reason': 'quick-8989 提交仍被引用或线上基线未知，保留待核对'})
+                                continue
+                            from main import git
+                            git('merge-base', '--is-ancestor', sha_val, live_8989)
+                        proof = fingerprint([d.name, identity(d), identity(artifact), 'legacy-quick-8989'])
+                        jobs[artifact] = (proof, True, True, True)
+                        continue
+                    except Exception as exc:
+                        skipped.append({'target': target, 'path': str(d), 'reason': f'未发布 quick-8989 核验未通过：{exc}'})
+                        continue
                 skipped.append({'target': target, 'path': str(d), 'reason': '未发布且缺少 build-status.json，保留待核对'})
                 continue
             try:
@@ -503,7 +611,7 @@ def failed_builds(targets, now=None, record_interrupted=False):
                 remain_h = round((retention - (now - failed_at)) / 3600.0, 2)
                 skipped.append({'target': target, 'path': str(d), 'reason': f'失败构建保留未满 24 小时（剩余约 {remain_h}h）'})
                 continue
-            jobs[artifact] = (sha(status_file), target == '8989')
+            jobs[artifact] = (sha(status_file), target == '8989', target == '8989', target == '8989')
     return jobs, skipped
 
 

@@ -499,6 +499,76 @@ def _latest_accepted_request(target):
     return candidates[0][1]
 
 
+def orphan_8989_releases(now=None):
+    """Select unactivated, unreferenced 8989 fixed release dirs left by rolled-back switches after >=24h."""
+    now = time.time() if now is None else now
+    retention = s.failed_retention_seconds()
+    jobs = {}
+    skipped = []
+    if not s.FIXED.is_dir() or s.FIXED.is_symlink():
+        return jobs, skipped
+    s.identity(s.FIXED)
+    state = preview.state()
+    wd = state.get('WorkingDirectory', '')
+    m = re.fullmatch(re.escape(str(s.FIXED)) + r'/([a-f0-9]{40})/packages/happy-app', wd)
+    if not m or state.get('ActiveState') != 'active':
+        skipped.append({'path': str(s.FIXED), 'reason': '8989 在服基线不可验证，跳过孤立目录清理'})
+        return jobs, skipped
+    live_commit = m.group(1)
+    drops = state.get('DropInPaths', '').split()
+    drop_texts = [Path(p).read_text(errors='ignore') for p in drops if Path(p).is_file() and not Path(p).is_symlink()]
+    if preview.OVERLAYS.is_dir():
+        for conf in preview.OVERLAYS.glob('*.conf'):
+            if conf.is_file() and not conf.is_symlink():
+                drop_texts.append(conf.read_text(errors='ignore'))
+    referenced = {live_commit}
+    target_dir = s.STATE / '8989'
+    if target_dir.is_dir():
+        for f in target_dir.iterdir():
+            if f.is_file() and not f.is_symlink() and (f.name.endswith('.json') or f.name.endswith('.pending')):
+                try:
+                    data = read(f)
+                    if isinstance(data, dict):
+                        for k in ('old', 'restored', 'sourceSHA'):
+                            v = data.get(k)
+                            if isinstance(v, str) and re.fullmatch(r'[a-f0-9]{40}', v):
+                                referenced.add(v)
+                except Exception:
+                    pass
+    builds_dir = target_dir / 'builds'
+    if builds_dir.is_dir():
+        for b in builds_dir.iterdir():
+            if b.is_dir() and not b.is_symlink() and ((b / 'published.json').exists() or (b / 'accepted.json').exists()):
+                try:
+                    pub = read(b / 'published.json') if (b / 'published.json').is_file() else read(b / 'accepted.json')
+                    sha_val = pub.get('sourceSHA') or (pub.get('proof') or {}).get('sourceSHA')
+                    if isinstance(sha_val, str) and re.fullmatch(r'[a-f0-9]{40}', sha_val):
+                        referenced.add(sha_val)
+                except Exception:
+                    pass
+    for dest in sorted(s.FIXED.iterdir()):
+        if dest.is_symlink() or not dest.is_dir() or not re.fullmatch(r'[a-f0-9]{40}', dest.name):
+            continue
+        if dest.name in referenced:
+            continue
+        if any(str(dest) in txt or dest.name in txt for txt in drop_texts):
+            continue
+        try:
+            _verify_8989_fixed_dir(dest)
+            generated_only(dest)
+            age_ref = max(dest.lstat().st_mtime, (dest / 'fixed-entry.sha256').lstat().st_mtime)
+            if now - age_ref < retention:
+                remain_h = round((retention - (now - age_ref)) / 3600.0, 2)
+                skipped.append({'path': str(dest), 'reason': f'未激活 8989 孤立副本未满 24 小时（剩余约 {remain_h}h）'})
+                continue
+            git('merge-base', '--is-ancestor', dest.name, live_commit)
+            proof = s.fingerprint([dest.name, live_commit, sha(dest / 'fixed-entry.sha256'), 'orphan-8989'])
+            jobs[dest] = (proof, True, True, False)
+        except Exception as exc:
+            skipped.append({'path': str(dest), 'reason': f'未激活 8989 副本未通过安全核验，保留：{exc}'})
+    return jobs, skipped
+
+
 def maintain(apply=False, now=None):
     """Fault-isolated cross-target maintenance sweep. Never lets one target block others."""
     from types import SimpleNamespace
@@ -551,7 +621,7 @@ def maintain(apply=False, now=None):
     for ota_target in ('android-ota', 'ios-ota'):
         summary['skipped'].append({'category': 'release:' + ota_target, 'reason': 'OTA 需在 accept 在线核验远端组后轮换'})
 
-    # Failed / abandoned unpublished builds (>=24h retention)
+    # Failed / abandoned unpublished builds (>=24h retention), fault-isolated per build
     cat = 'failed-builds'
     summary['reclaimedByCategory'][cat] = 0
     summary['estimatedByCategory'][cat] = 0
@@ -562,23 +632,57 @@ def maintain(apply=False, now=None):
             jobs, skipped_builds = s.failed_builds(all_targets, now=now, record_interrupted=apply)
             for item in skipped_builds:
                 summary['skipped'].append({'category': cat, **item})
-            if jobs:
-                detail = s.collect(lambda: s.failed_builds(all_targets, now=now, record_interrupted=False)[0],
-                                   automatic=apply, return_details=True)
-                summary['reclaimedByCategory'][cat] = detail['removedBytes']
-                summary['estimatedByCategory'][cat] = detail['estimatedBytes']
-                summary['reclaimedBytes'] += detail['removedBytes']
-                summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
-                if detail['paths']:
-                    summary['removedPaths'][cat] = detail['paths']
-                    if target == '8989' and apply and detail['removedBytes'] > 0 and any(
-                            Path(p).parent == preview.OVERLAYS for p in detail['paths']):
-                        preview.ctl('daemon-reload')
-                    if apply:
-                        for p in detail['paths']:
-                            s.record_build_status(Path(p).parent, artifactCleanedAt=now)
+            for build_path in sorted(jobs):
+                try:
+                    detail = s.collect(
+                        lambda bp=build_path: {k: v for k, v in s.failed_builds(all_targets, now=now, record_interrupted=False)[0].items() if k == bp},
+                        automatic=apply,
+                        return_details=True,
+                    )
+                    summary['reclaimedByCategory'][cat] += detail['removedBytes']
+                    summary['estimatedByCategory'][cat] += detail['estimatedBytes']
+                    summary['reclaimedBytes'] += detail['removedBytes']
+                    summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                    if detail['paths']:
+                        summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
+                        if apply:
+                            for p in detail['paths']:
+                                s.record_build_status(Path(p).parent, state='failed', artifactCleanedAt=now)
+                except Exception as exc:
+                    summary['skipped'].append({'category': cat, 'path': str(build_path), 'reason': str(exc)})
     except BlockingIOError:
         summary['skipped'].append({'category': cat, 'reason': '发布锁被占用'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # Unactivated orphan 8989 fixed release copies left by rolled-back switches (>=24h), fault-isolated per dir
+    cat = 'orphan-8989'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        lock_file = s.STATE / '8989/release.lock'
+        lock_list = [lock_file] if lock_file.exists() else []
+        with s.locked(lock_list), locks('8989'):
+            orphan_jobs, skipped_orphans = orphan_8989_releases(now=now)
+            for item in skipped_orphans:
+                summary['skipped'].append({'category': cat, **item})
+            for orphan_path in sorted(orphan_jobs):
+                try:
+                    detail = s.collect(
+                        lambda op=orphan_path: {k: v for k, v in orphan_8989_releases(now=now)[0].items() if k == op},
+                        automatic=apply,
+                        return_details=True,
+                    )
+                    summary['reclaimedByCategory'][cat] += detail['removedBytes']
+                    summary['estimatedByCategory'][cat] += detail['estimatedBytes']
+                    summary['reclaimedBytes'] += detail['removedBytes']
+                    summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                    if detail['paths']:
+                        summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
+                except Exception as exc:
+                    summary['skipped'].append({'category': cat, 'path': str(orphan_path), 'reason': str(exc)})
+    except BlockingIOError:
+        summary['skipped'].append({'category': cat, 'reason': '8989 发布锁被占用'})
     except Exception as exc:
         summary['skipped'].append({'category': cat, 'reason': str(exc)})
 

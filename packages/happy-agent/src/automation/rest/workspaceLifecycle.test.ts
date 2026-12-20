@@ -1503,3 +1503,87 @@ it('distinguishes finished ancestor inspection and settled cancellation from liv
     const final=await run();
     expect(final.removed,JSON.stringify(final)).toBe(1);
 });
+
+it('reapDerived cleans temporary testloop-web-tasks-* and metro-file-map-* on terminal workspaces while protecting active/occupied runs and unknown files',async()=>{
+    const f=await fixture(), archive=join(f.root,'archive');
+    const m=f.manager({allowDiscard:true}), run=()=>m.reapDerived(archive,'owner',new Set(['grant']));
+    const twt=join(f.w.temporaryDirectory,'testloop-web-tasks-Ab12Cd');
+    mkdirSync(join(twt,'pglite'),{recursive:true});
+    mkdirSync(join(twt,'codex/sub/.tmp/plugins/.git'),{recursive:true});
+    writeFileSync(join(twt,'pglite/data.bin'),Buffer.alloc(65536));
+    writeFileSync(join(twt,'models.json'),'{}');
+    writeFileSync(join(twt,'codex/sub/.tmp/plugins/.git/HEAD'),'ref: refs/heads/main\n');
+    writeFileSync(join(twt,'keep-extra.txt'),'keep-in-fixture');
+    const mapFile=join(f.w.temporaryDirectory,'metro-file-map-'+'a'.repeat(32)+'-'+'b'.repeat(32));
+    writeFileSync(mapFile,Buffer.alloc(16384));
+    const userNote=join(f.w.temporaryDirectory,'user.txt');
+    writeFileSync(userNote,'precious');
+
+    // Active task -> nothing removed.
+    expect((await run()).removed).toBe(0);
+    f.queue.update(f.task.id,t=>{t.state='completed';t.finishedAt=1000;t.reportDigest='d'.repeat(64);});
+    // Occupied -> nothing removed.
+    f.activity({confirmed:true,blockers:['open_file_reference'],fingerprint:'busy'});
+    expect((await run()).removed).toBe(0);
+    f.activity({confirmed:true,blockers:[],fingerprint:'clear'});
+    const first=await run();
+    expect(first.releasedBytes,JSON.stringify(first)).toBeGreaterThanOrEqual(81920);
+    expect(existsSync(join(twt,'pglite'))).toBe(false);
+    expect(existsSync(join(twt,'codex'))).toBe(false);
+    expect(existsSync(mapFile)).toBe(false);
+    expect(readFileSync(join(twt,'keep-extra.txt'),'utf8')).toBe('keep-in-fixture');
+    expect(readFileSync(userNote,'utf8')).toBe('precious');
+    // Idempotent second run.
+    expect((await run()).removed).toBe(0);
+});
+
+it('reapDerived trims rebuildable node_modules and testloop-web-tasks-* inside unapproved archives without deleting source, RECOVERY.txt, Git refs or external symlink targets',async()=>{
+    const f=await fixture(), remote=join(f.root,'remote.git'), archive=join(f.root,'archive');
+    git(f.repo,'init','--bare',remote);git(f.repo,'remote','add','origin',remote);git(f.repo,'push','origin','main');
+    const externalDir=join(f.root,'external-node-modules');
+    mkdirSync(externalDir,{recursive:true});
+    writeFileSync(join(externalDir,'keep.js'),'external-target');
+    // Place lockfile, package.json, real node_modules, uncommitted source, and fixture temp in worktree before archiving.
+    writeFileSync(join(f.w.cwd,'package.json'),'{"name":"demo"}\n');
+    writeFileSync(join(f.w.cwd,'pnpm-lock.yaml'),'lockfileVersion: 9.0\n');
+    mkdirSync(join(f.w.cwd,'node_modules/pkg'),{recursive:true});
+    writeFileSync(join(f.w.cwd,'node_modules/pkg/index.js'),Buffer.alloc(65536));
+    writeFileSync(join(f.w.cwd,'uncommitted-note.txt'),'keep-dirty');
+    const twt=join(f.w.temporaryDirectory,'testloop-web-tasks-Zz99Aa');
+    mkdirSync(join(twt,'pglite'),{recursive:true});
+    writeFileSync(join(twt,'pglite/data.bin'),Buffer.alloc(65536));
+    writeFileSync(join(twt,'models.json'),'{}');
+
+    await f.complete();
+    f.queue.update(f.task.id,t=>{t.reportDigest='d'.repeat(64);t.finishedAt=1000;});
+    const m=f.manager({allowArchive:true,allowDiscard:true,remote:'origin',reclaimRemoteURL:remote});
+    const {operationID:op}=await m.requestReclaim(f.w.id,'owner');
+    await m.requestedReclaimDue(archive,'owner');
+    const dir=join(archive,op);
+    expect(existsSync(join(dir,'RECOVERY.txt'))).toBe(true);
+    expect(existsSync(join(dir,'checkout/node_modules/pkg/index.js'))).toBe(true);
+    expect(existsSync(join(dir,'temporary/testloop-web-tasks-Zz99Aa/pglite/data.bin'))).toBe(true);
+
+    // Occupied archive must not be trimmed.
+    f.activity({confirmed:true,blockers:['open_file_reference'],fingerprint:'busy'});
+    expect((await m.reapDerived(archive,'owner',new Set(['grant']))).removed).toBe(0);
+    f.activity({confirmed:true,blockers:[],fingerprint:'clear'});
+
+    const res=await m.reapDerived(archive,'owner',new Set(['grant']));
+    expect(res.releasedBytes,JSON.stringify(res)).toBeGreaterThanOrEqual(131072);
+    expect(existsSync(join(dir,'checkout/node_modules'))).toBe(false);
+    expect(existsSync(join(dir,'temporary/testloop-web-tasks-Zz99Aa'))).toBe(false);
+    // Archive itself, RECOVERY.txt, MetadataStore, source, uncommitted files and Git refs remain intact!
+    expect(existsSync(join(dir,'RECOVERY.txt'))).toBe(true);
+    expect(readFileSync(join(dir,'checkout/uncommitted-note.txt'),'utf8')).toBe('keep-dirty');
+    expect(existsSync(join(dir,'checkout/package.json'))).toBe(true);
+    const store=new MetadataStore(dir,128*1024,false);
+    expect(store.get('expired')).toBeNull();
+    expect(store.get('prepared')).toBeTruthy();
+    expect(git(f.repo,'for-each-ref','refs/happy/')).not.toBe('');
+    // External target untouched even if a symlink node_modules were added.
+    const {symlinkSync}=await import('node:fs');
+    symlinkSync(externalDir,join(dir,'checkout/node_modules'));
+    expect((await m.reapDerived(archive,'owner',new Set(['grant']))).removed).toBe(0);
+    expect(readFileSync(join(externalDir,'keep.js'),'utf8')).toBe('external-target');
+});

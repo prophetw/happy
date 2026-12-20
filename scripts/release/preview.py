@@ -129,12 +129,19 @@ def switch(args, meta, receipt, write, inventory):
     commit = meta['sourceSHA']
     undo = args.action == 'rollback'
     dest = BASE / commit
+    copied_dest = False
     if not undo:
         require(not receipt.exists(), 'Request already used')
         require(not dest.exists() and not dest.is_symlink(), 'Fixed directory already exists, review before retry')
         shutil.copytree(args.out / 'artifact', dest, symlinks=True)
-        require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
-        probe(dest, commit)
+        copied_dest = True
+        try:
+            require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Staged files changed')
+            probe(dest, commit)
+        except BaseException:
+            if copied_dest and dest.exists() and not dest.is_symlink():
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
     require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
     with ExitStack() as stack:
         for path in locks():
@@ -203,4 +210,7 @@ def switch(args, meta, receipt, write, inventory):
                 ctl('restart', UNIT)
                 wait_port(8989)
             live(prev)
+            if not undo and copied_dest and dest != BASE / prev and dest.exists() and not dest.is_symlink():
+                if state().get('WorkingDirectory') != str(dest / 'packages/happy-app'):
+                    shutil.rmtree(dest, ignore_errors=True)
             raise

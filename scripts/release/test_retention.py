@@ -4,7 +4,9 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -492,6 +494,112 @@ class Rotation(unittest.TestCase):
             item['Mounts'] = []
             s.containers(token)
             rm.assert_called_once_with(['docker','rm',cid], check=True)
+
+    def test_legacy_quick_8989_failed_builds_and_orphan_8989_releases(self):
+        s.FIXED.mkdir(exist_ok=True)
+        p.OVERLAYS.mkdir(exist_ok=True)
+        for lock in [self.root/'workspace-gray-x/happy-workspace-owner-8989-release.lock',
+                     self.root/'happy-web-static-publish.lock', self.root/'testloop-release-switch.lock']:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch()
+
+        c1, c2, c3 = '1'*40, '2'*40, '3'*40
+        def mk_fixed(rev):
+            d = s.FIXED / rev
+            d.mkdir(mode=0o700)
+            (d / 'file').write_bytes(b'x' * 4096)
+            (d / 'source-sha').write_text(rev + '\n')
+            (d / 'fixed-entry.sha256').write_text(m.sha(d / 'file') + '  file\n')
+            return d
+
+        dest3 = mk_fixed(c3)
+        drop3 = p.OVERLAYS / '~000003-happy-live.conf'
+        drop3.write_text(p.overlay(dest3))
+
+        # 1. Legacy unpublished quick-8989-* build (>24h, missing build-status.json, contains broken internal symlink)
+        now = 1_700_000_000.0
+        old_now = now - 90000
+        builds_dir = s.STATE / '8989/builds'
+        builds_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        old_build = builds_dir / ('quick-8989-' + c1[:12])
+        (old_build / 'artifact').mkdir(parents=True, mode=0o700)
+        old_build.chmod(0o700)
+        (old_build / 'artifact/payload.bin').write_bytes(b'y' * 4096)
+        os.symlink('missing-internal-target', old_build / 'artifact/broken-link')
+        m.write(old_build / 'release.json', dict(target='8989', sourceSHA=c1))
+        os.utime(old_build / 'artifact', (old_now, old_now))
+        os.utime(old_build / 'release.json', (old_now, old_now))
+        os.utime(old_build, (old_now, old_now))
+
+        # 1b. Legacy quick-8989-* build with external symlink must be skipped without blocking clean sibling builds.
+        outside_target = self.root / 'outside-protected-file'
+        outside_target.write_text('keep-me')
+        c0 = '0' * 40
+        bad_build = builds_dir / ('quick-8989-' + c0[:12])
+        (bad_build / 'artifact').mkdir(parents=True, mode=0o700)
+        bad_build.chmod(0o700)
+        os.symlink(str(outside_target), bad_build / 'artifact/ext-link')
+        m.write(bad_build / 'release.json', dict(target='8989', sourceSHA=c0))
+        os.utime(bad_build / 'artifact', (old_now, old_now))
+        os.utime(bad_build / 'release.json', (old_now, old_now))
+        os.utime(bad_build, (old_now, old_now))
+
+        # 2. Recent unpublished quick-8989-* build (<24h) -> must be retained.
+        recent_build = builds_dir / ('quick-8989-' + c2[:12])
+        (recent_build / 'artifact').mkdir(parents=True, mode=0o700)
+        recent_build.chmod(0o700)
+        (recent_build / 'artifact/payload.bin').write_bytes(b'z' * 4096)
+        m.write(recent_build / 'release.json', dict(target='8989', sourceSHA=c2))
+        os.utime(recent_build / 'artifact', (now - 3600, now - 3600))
+        os.utime(recent_build / 'release.json', (now - 3600, now - 3600))
+        os.utime(recent_build, (now - 3600, now - 3600))
+
+        # 3. Orphan unactivated 8989 release (>24h, no drop-in, no receipt, ancestor of live c3).
+        orphan_dir = mk_fixed(c1)
+        os.utime(orphan_dir / 'fixed-entry.sha256', (old_now, old_now))
+        os.utime(orphan_dir, (old_now, old_now))
+
+        # 4. Recent orphan unactivated 8989 release (<24h) -> must be retained.
+        recent_orphan = mk_fixed(c2)
+        os.utime(recent_orphan / 'fixed-entry.sha256', (now - 3600, now - 3600))
+        os.utime(recent_orphan, (now - 3600, now - 3600))
+
+        fake_state = {
+            'ActiveState': 'active',
+            'WorkingDirectory': str(dest3 / 'packages/happy-app'),
+            'ExecStart': f'/usr/bin/python3 -I {dest3}/launch-8989.py',
+            'DropInPaths': str(drop3),
+            'MainPID': str(os.getpid()),
+            'InvocationID': 'live-inv',
+            'NRestarts': '0',
+        }
+        with patch.object(p, 'state', return_value=fake_state), \
+             patch.object(s, 'output', return_value=''):
+            # Dry-run preview must not delete anything.
+            prev_summary = r.maintain(apply=False, now=now)
+            self.assertGreater(prev_summary['estimatedByCategory']['failed-builds'], 0, prev_summary)
+            self.assertGreater(prev_summary['estimatedByCategory']['orphan-8989'], 0, prev_summary)
+            self.assertEqual(prev_summary['reclaimedBytes'], 0)
+            self.assertTrue((old_build / 'artifact').exists())
+            self.assertTrue(orphan_dir.exists())
+
+            # Apply reclaims only >24h failed quick-8989 artifact and >24h orphan release.
+            apply_summary = r.maintain(apply=True, now=now)
+            self.assertGreater(apply_summary['reclaimedByCategory']['failed-builds'], 0, apply_summary)
+            self.assertGreater(apply_summary['reclaimedByCategory']['orphan-8989'], 0, apply_summary)
+            self.assertFalse((old_build / 'artifact').exists())
+            self.assertTrue((old_build / 'release.json').exists())
+            self.assertTrue((bad_build / 'artifact').exists())
+            self.assertEqual(outside_target.read_text(), 'keep-me')
+            self.assertTrue((recent_build / 'artifact').exists())
+            self.assertFalse(orphan_dir.exists())
+            self.assertTrue(recent_orphan.exists())
+            self.assertTrue(dest3.exists())
+
+            # Idempotent second run reclaims 0.
+            repeat_summary = r.maintain(apply=True, now=now)
+            self.assertEqual(repeat_summary['reclaimedByCategory']['failed-builds'], 0)
+            self.assertEqual(repeat_summary['reclaimedByCategory']['orphan-8989'], 0)
 
 
 if __name__ == '__main__':
