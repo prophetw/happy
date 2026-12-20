@@ -58,6 +58,27 @@ export function inheritedLaunchScope(policy: LaunchOptionsPolicy): ConnectionOpt
     return { agents: launchAgents.flatMap(agent => agentPolicy(policy, agent) ?? []) };
 }
 
+/** Intersect Worker and Control launch allowlists without widening either side. */
+export function intersectLaunchScope(workerPolicy: LaunchOptionsPolicy, hostPolicy: LaunchOptionsPolicy): ConnectionOptions {
+    const agents = launchAgents.flatMap(agent => {
+        const w = agentPolicy(workerPolicy, agent);
+        const h = agentPolicy(hostPolicy, agent);
+        if (!w || !h) return [];
+        const permissionModes = w.permissionModes.filter(mode => h.permissionModes.includes(mode));
+        if (agent === 'agy' && !permissionModes.length && (w.permissionModes.length || h.permissionModes.length)) return [];
+        const modelSource = w.modelSource === 'machine' && h.modelSource === 'machine' ? 'machine' as const : undefined;
+        const models = modelSource
+            ? []
+            : w.modelSource === 'machine'
+                ? [...h.models]
+                : h.modelSource === 'machine'
+                    ? [...w.models]
+                    : w.models.filter(model => h.models.includes(model));
+        return [{ agent, ...(modelSource ? { modelSource } : {}), models, permissionModes }];
+    });
+    return { agents };
+}
+
 export const codeBuddyLaunchApprovalSchema = z.object({
     machineModels: z.boolean(),
     bypassPermissions: z.boolean(),

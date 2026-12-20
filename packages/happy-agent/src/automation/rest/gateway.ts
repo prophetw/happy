@@ -337,7 +337,7 @@ export function createGateway(options: GatewayOptions) {
         if (result?.ok === false) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
             if (code !== 'UNAVAILABLE_OR_UNKNOWN' || !mutation) {
-                const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED'].includes(code) ? 403
+                const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED', 'LAUNCH_POLICY_MISMATCH', 'LAUNCH_POLICY_NO_INTERSECTION', 'DOT_PROJECT_METHODS_UNAVAILABLE'].includes(code) ? 403
                     : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 'WORKER_STEER_UPGRADE_REQUIRED'].includes(code) ? 426
                     : code === 'UNAVAILABLE_OR_UNKNOWN' ? 503 : 400;
                 throw new ApiError(code, status);
@@ -929,7 +929,14 @@ export function createGateway(options: GatewayOptions) {
     });
     app.post(`${base}/worker/host-read/check`, async req => {
         const p = proof(req, 'worker'), id = workerHostReadCheckSchema.parse(req.body).jobID;
-        return ok(hostRead.checkWorkerJob(p.registration as WorkerRegistration, id));
+        const checked = hostRead.checkWorkerJob(p.registration as WorkerRegistration, id);
+        // Keep data.job identical for older Workers; pass Control's launchOptions alongside it like /worker/check.
+        return {
+            ...ok(checked),
+            ...(checked.job.command.catalogPolicyDigest
+                ? { launchOptions: (p.registration as WorkerRegistration).launchOptions ?? null }
+                : {}),
+        };
     });
     app.post(`${base}/worker/host-read/result`, async req => {
         const p = proof(req, 'worker');

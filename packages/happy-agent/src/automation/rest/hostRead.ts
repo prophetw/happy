@@ -52,6 +52,7 @@ export const workerHostReadInspectResultSchema = z.object({
         'NOT_A_DIRECTORY',
         'PERMISSION_DENIED',
         'DIRECTORY_UNAVAILABLE', 'UNSUPPORTED_VERSION', 'SCOPE_DENIED', 'MACHINE_UNAVAILABLE', 'OPTION_DENIED',
+        'LAUNCH_POLICY_MISMATCH', 'LAUNCH_POLICY_NO_INTERSECTION', 'DOT_PROJECT_METHODS_UNAVAILABLE',
     ]).optional(),
 }).strict();
 export const workerHostReadResultSchema = z.object({

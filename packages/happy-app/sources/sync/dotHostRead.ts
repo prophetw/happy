@@ -95,6 +95,10 @@ export function dotHostReadError(error: unknown): string {
     const map: Record<string, string> = {
         DOT_ACCESS_CHANGED: '目录范围已变化，请刷新并核对后再保存。',
         DOT_DIRECTORY_DENIED: '请使用真实目录的绝对路径，不能使用符号链接。',
+        LAUNCH_POLICY_MISMATCH: 'Control 与目标机器的执行策略配置不一致或校验未通过，请核对两端配置后重试。',
+        LAUNCH_POLICY_NO_INTERSECTION: 'Control 与目标机器的执行策略没有共同可用执行器或权限模式，请检查授权配置。',
+        DOT_PROJECT_METHODS_UNAVAILABLE: '目标机器缺少派活所需的接口能力，请检查 Worker 方法配置或升级。',
+        SCOPE_DENIED: '当前请求未通过授权范围校验（可能是方法、机器、目录或策略不匹配），请核对授权与运行配置。',
         host_read_invalid_request: '当前宿主尚不支持目录设置，请升级后重试。',
         host_read_transport_unconfirmed: '暂未收到宿主响应，请刷新核对状态，系统不会自动重复授权。',
         host_read_response_unconfirmed: '宿主响应格式未能确认，请刷新重试。',

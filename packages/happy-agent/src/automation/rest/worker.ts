@@ -21,7 +21,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { confirmedAgyOptionsSchema, dispatchOptionCatalog, inheritedLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { confirmedAgyOptionsSchema, dispatchOptionCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import { limited } from './dotAccess';
 import { requiredMethods } from './dotProjects';
@@ -1209,14 +1209,34 @@ export class ScopedWorker {
         }
         return undefined;
     }
-    // Directory preflight has no grant. Require matching Control and local
-    // ceilings and the same account visibility filter used by options.list.
-    async directoryCatalog(job: HostReadInspectJob) {
+    // Directory preflight has no grant. Verify Control's policy digest and
+    // intersect Worker and Control ceilings using the same rules as options.list.
+    async directoryCatalog(job: HostReadInspectJob, hostLaunchOptions?: unknown) {
         const { access, catalogPolicyDigest } = job.command;
         if (!access || limited(access)) throw new ApiError('DOT_EXECUTOR_NOT_ISOLATED', 403);
         const { launchOptions, machineID, methods } = this.registration;
-        if (catalogPolicyDigest !== hash(canonicalBody(launchOptions ?? null)) || !requiredMethods.every(m => methods.includes(m)))
-            throw new ApiError('SCOPE_DENIED', 403);
+        let grantOptions: ConnectionOptions | undefined;
+        let narrowed = false;
+        if (hostLaunchOptions === undefined) {
+            // Older Control: keep exact legacy digest check and SCOPE_DENIED wire contract.
+            if (catalogPolicyDigest !== hash(canonicalBody(launchOptions ?? null)) || !requiredMethods.every(m => methods.includes(m)))
+                throw new ApiError('SCOPE_DENIED', 403);
+        } else {
+            if (catalogPolicyDigest !== hash(canonicalBody(hostLaunchOptions)))
+                throw new ApiError('LAUNCH_POLICY_MISMATCH', 403);
+            if (!requiredMethods.every(m => methods.includes(m)))
+                throw new ApiError('DOT_PROJECT_METHODS_UNAVAILABLE', 403);
+            if (launchOptions) {
+                if (hostLaunchOptions === null) throw new ApiError('LAUNCH_POLICY_MISMATCH', 403);
+                const parsedHost = launchOptionsPolicySchema.safeParse(hostLaunchOptions);
+                if (!parsedHost.success) throw new ApiError('LAUNCH_POLICY_MISMATCH', 403);
+                if (!isDeepStrictEqual(parsedHost.data, launchOptions)) {
+                    grantOptions = intersectLaunchScope(launchOptions, parsedHost.data);
+                    narrowed = true;
+                    if (!grantOptions.agents.length) throw new ApiError('LAUNCH_POLICY_NO_INTERSECTION', 403);
+                }
+            }
+        }
         const machine = (await this.transport.machines()).find(m => m.id === machineID);
         if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
         const capabilities = await this.transport.rpc(machine, { version: 1, operation: 'capabilities' });
@@ -1228,7 +1248,19 @@ export class ScopedWorker {
         if (!catalog.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
         const policy = await this.transport.dispatchModels?.(true);
         if (this.transport.dispatchModels && !policy) throw new ApiError('OPTION_DENIED', 403);
-        return dispatchOptionCatalog(catalog.data, launchOptions, undefined, policy);
+        const result = dispatchOptionCatalog(catalog.data, launchOptions, grantOptions, policy);
+        if (!narrowed) return result;
+        const agents = result.agents.flatMap(entry => {
+            if (entry.agent !== 'agy') return [entry];
+            const scopeAgent = grantOptions!.agents.find(row => row.agent === 'agy');
+            if (!scopeAgent) return [];
+            const permissionModes = entry.permissionModes.filter(mode => scopeAgent.permissionModes.includes(mode));
+            if (!permissionModes.length) return [];
+            return [{ ...entry, permissionModes }];
+        });
+        if (!agents.length) throw new ApiError('LAUNCH_POLICY_NO_INTERSECTION', 403);
+        const defaultAgent = agents.some(entry => entry.agent === result.defaultAgent) ? result.defaultAgent : agents[0].agent;
+        return { ...result, defaultAgent, agents };
     }
 
     async execute(job: Job): Promise<unknown> { return this.run(job, () => this.authorize(job.id)); }
@@ -1940,7 +1972,12 @@ export class HTTPWorkerRunner {
             // Explicit grant options have already been checked against the host. Otherwise pass the
             // inherited ceiling through the same intersection to both discovery and final daemon launch.
             if (grant.options || isDeepStrictEqual(host, local)) return grant;
-            return { ...grant, options: inheritedLaunchScope(policyForCodeBuddyApproval(host, grant.codebuddyLaunch)!) };
+            const scope = intersectLaunchScope(
+                policyForCodeBuddyApproval(local, grant.codebuddyLaunch)!,
+                policyForCodeBuddyApproval(host, grant.codebuddyLaunch)!,
+            );
+            if (!scope.agents.length) throw new ApiError('LAUNCH_POLICY_NO_INTERSECTION', 403);
+            return { ...grant, options: scope };
         };
         this.worker = new ScopedWorker(registration, transport, directory, async jobID => {
             const response = await client.request('POST', '/worker/check', { jobID });
@@ -1995,6 +2032,7 @@ export class HTTPWorkerRunner {
         if (job.command.method === 'owner.host-read-inspect') {
             const checked = await this.client.request('POST', '/worker/host-read/check', { jobID: job.id });
             if (!checked.ok || !checked.data?.active || canonicalBody(checked.data.job) !== canonicalBody(job)) throw new ApiError('JOB_UNAVAILABLE', 403);
+            const hostLaunchOptions = Object.hasOwn(checked, 'launchOptions') ? checked.launchOptions : undefined;
             let reply: Record<string, unknown>;
             try {
                 if ((job as HostReadInspectJob).command.catalogOnly) {
@@ -2003,12 +2041,12 @@ export class HTTPWorkerRunner {
                         || inspectJob.command.machineID !== this.registration.machineID || inspectJob.deadline <= this.now()) {
                         throw new ApiError('SCOPE_DENIED', 403);
                     }
-                    const catalog = await this.worker.directoryCatalog(inspectJob);
+                    const catalog = await this.worker.directoryCatalog(inspectJob, hostLaunchOptions);
                     reply = { kind: 'inspect', inspect: { catalog } };
                 } else {
                     const inspected = inspectWorkerHostPath(this.registration, job as HostReadInspectJob, this.now);
                     const catalog = job.command.catalogPolicyDigest && inspected.canonicalDirectory === job.command.path
-                        ? await this.worker.directoryCatalog(job as HostReadInspectJob) : undefined;
+                        ? await this.worker.directoryCatalog(job as HostReadInspectJob, hostLaunchOptions) : undefined;
                     reply = { kind: 'inspect', inspect: { ...inspected, catalog } };
                 }
             } catch (error) {
