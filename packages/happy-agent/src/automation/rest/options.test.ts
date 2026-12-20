@@ -1072,4 +1072,90 @@ describe('REST option discovery and allowlisted task creation', () => {
         );
         expect(intersected.agents).toEqual([{ agent: 'agy', models: ['gemini-4-neon-high'], permissionModes: ['bypassPermissions'] }]);
     });
+
+    it('unifies Codex ambient default permissionMode between options discovery and resolveTaskOptions without widening permissions (seq=3963 / 60793b64)', () => {
+        // Exact 4090Wsl2 live topology: Codex live catalog offers default + 4 modes,
+        // worker allowlist lists only non-default overrides ['auto', 'safe-yolo', 'read-only', 'yolo'],
+        // and owner dispatch policy hides 'auto' and prefers 'yolo' as defaultPermissionMode.
+        const codex4090: OptionCatalogEntry = {
+            agent: 'codex',
+            models: ['gpt-6.3-astra'],
+            permissionModes: ['auto', 'safe-yolo', 'read-only', 'yolo', 'default'],
+            efforts: ['medium', 'high', 'xhigh', 'max'],
+            defaultModel: 'gpt-6.3-astra',
+            defaultPermissionMode: 'default',
+            defaultEffort: 'high',
+        };
+        const worker4090: LaunchOptionsPolicy = {
+            version: 1,
+            agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['auto', 'safe-yolo', 'read-only', 'yolo'] }],
+        };
+        const ownerPolicy4090: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['auto'], defaultPermissionMode: 'yolo', defaultEffort: 'high' }],
+        };
+        const advertised = dispatchOptionCatalog({ version: 1, defaultAgent: 'codex', agents: [codex4090] }, worker4090, undefined, ownerPolicy4090);
+        const codexView = advertised.agents[0]!;
+        expect(codexView.permissionModes).toEqual(['safe-yolo', 'read-only', 'yolo', 'default']);
+        expect(codexView.defaultPermissionMode).toBe('yolo');
+
+        // Every mode advertised in discovery MUST be accepted by resolveTaskOptions (no discovery/create split!).
+        for (const mode of codexView.permissionModes) {
+            const resolved = resolveTaskOptions(
+                { agent: 'codex', effort: 'medium', permissionMode: mode },
+                worker4090,
+                undefined,
+                'codex',
+                [codex4090],
+                ownerPolicy4090,
+            );
+            expect(resolved).toEqual({ agent: 'codex', model: 'gpt-6.3-astra', permissionMode: mode, effort: 'medium' });
+        }
+        // Continuation / resume check without dispatchPolicy (exact worker.ts:1634 / 88 path) MUST also accept explicit 'default'!
+        expect(resolveTaskOptions(
+            { agent: 'codex', effort: 'medium', permissionMode: 'default' },
+            worker4090,
+            undefined,
+            'codex',
+            [codex4090],
+        )).toEqual({ agent: 'codex', model: 'gpt-6.3-astra', permissionMode: 'default', effort: 'medium' });
+
+        // Restricted mode ('read-only') works cleanly.
+        expect(resolveTaskOptions(
+            { agent: 'codex', effort: 'medium', permissionMode: 'read-only' },
+            worker4090,
+            undefined,
+            'codex',
+            [codex4090],
+            ownerPolicy4090,
+        ).permissionMode).toBe('read-only');
+
+        // Security invariants MUST NOT widen:
+        // 1) Hidden 'auto' stays denied.
+        expect(() => resolveTaskOptions({ agent: 'codex', permissionMode: 'auto' }, worker4090, undefined, 'codex', [codex4090], ownerPolicy4090))
+            .toThrow(OptionsDenied);
+        // 2) Hidden 'default' stays denied in both discovery and create.
+        const hideDefault: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'codex', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: ['auto', 'default'], defaultPermissionMode: 'read-only' }],
+        };
+        expect(dispatchOptionCatalog({ version: 1, defaultAgent: 'codex', agents: [codex4090] }, worker4090, undefined, hideDefault).agents[0]!.permissionModes)
+            .toEqual(['safe-yolo', 'read-only', 'yolo']);
+        expect(() => resolveTaskOptions({ agent: 'codex', permissionMode: 'default' }, worker4090, undefined, 'codex', [codex4090], hideDefault))
+            .toThrow(OptionsDenied);
+        // 3) Grant narrowing to ['read-only'] still blocks 'yolo' and 'safe-yolo' (no privilege widening).
+        const readOnlyGrant: ConnectionOptions = { agents: [{ agent: 'codex', models: [], permissionModes: ['read-only'] }] };
+        expect(() => resolveTaskOptions({ agent: 'codex', permissionMode: 'yolo' }, worker4090, readOnlyGrant, 'codex', [codex4090], ownerPolicy4090))
+            .toThrow(OptionsDenied);
+        expect(() => resolveTaskOptions({ agent: 'codex', permissionMode: 'safe-yolo' }, worker4090, readOnlyGrant, 'codex', [codex4090], ownerPolicy4090))
+            .toThrow(OptionsDenied);
+        // 4) Stream-only AGY (without 'default' in live catalog permissionModes) NEVER accepts 'default'.
+        const streamAgy: OptionCatalogEntry = {
+            agent: 'agy', models: ['default'], permissionModes: ['bypassPermissions'], efforts: ['high'],
+            defaultModel: 'default', defaultPermissionMode: 'default', defaultEffort: '',
+        };
+        const agyWorker: LaunchOptionsPolicy = { version: 1, agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['bypassPermissions'] }] };
+        expect(() => resolveTaskOptions({ agent: 'agy', permissionMode: 'default' }, agyWorker, undefined, 'agy', [streamAgy]))
+            .toThrow(OptionsDenied);
+    });
 });

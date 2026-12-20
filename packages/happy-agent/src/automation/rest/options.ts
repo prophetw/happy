@@ -214,6 +214,27 @@ export const optionCatalogSchema = z.object({
 export type OptionCatalog = z.infer<typeof optionCatalogSchema>;
 
 /**
+ * Single source of truth for grant-permitted permission modes (before owner visibility policy).
+ * - Any mode offered by the live catalog AND explicitly present in the worker allowlist
+ *   AND (when present) the grant allowlist.
+ * - Plus the concrete ambient baseline `'default'` ONLY when the live catalog actually offers it
+ *   as `entry.defaultPermissionMode` (so stream-only AGY never gains `'default'`, and no elevated
+ *   mode can ever pass without explicit allowlist approval).
+ */
+function permittedPermissionModes(
+    entry: OptionCatalogEntry,
+    workerModes: readonly string[],
+    grantModes: readonly string[] | undefined,
+): string[] {
+    const workerSet = new Set(workerModes);
+    const grantSet = grantModes ? new Set(grantModes) : undefined;
+    return entry.permissionModes.filter(mode => {
+        if (mode === 'default' && mode === entry.defaultPermissionMode) return true;
+        return workerSet.has(mode) && (!grantSet || grantSet.has(mode));
+    });
+}
+
+/**
  * Discovery view: only the options this grant can actually select. Ambient
  * defaults stay listed; legacy workers without an allowlist expose defaults
  * only (empty selectable lists), matching their fixed-launch behaviour.
@@ -244,7 +265,7 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
         };
         const models = narrow(entry.models, workerAgent.modelSource === 'machine' ? entry.models : workerAgent.models,
             grantAgent?.modelSource === 'machine' ? undefined : grantAgent?.models, entry.defaultModel, true);
-        const permissionModes = narrow(entry.permissionModes, workerAgent.permissionModes, grantAgent?.permissionModes, entry.defaultPermissionMode);
+        const permissionModes = permittedPermissionModes(entry, workerAgent.permissionModes, grantAgent?.permissionModes);
         if (entry.agent === 'agy' && !permissionModes.length) continue;
         agents.push({ agent: entry.agent, models, permissionModes,
             efforts: entry.efforts,
@@ -498,8 +519,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     // visibility policy must also be allowed by the worker and the grant;
     // otherwise there is no safe permission default and dispatch fails instead
     // of silently promoting access.
-    const allowedPermissions = new Set(workerAgent.permissionModes
-        .filter(mode => !grantAgent || grantAgent.permissionModes.includes(mode)));
+    const allowedPermissions = new Set(permittedPermissionModes(c, workerAgent.permissionModes, grantAgent?.permissionModes));
     const defaultPermission = dispatchDefaultPermissionMode(dispatchPolicy, c, allowedPermissions);
     if (defaultPermission === undefined) throw new OptionsDenied();
     const workerModels = workerAgent.modelSource === 'machine' ? new Set(c.models) : expandModelSet(c, workerAgent.models);
@@ -540,7 +560,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     }
     if (requested.permissionMode !== undefined
         && hiddenDotDispatchPermissionModes(dispatchPolicy, agent).has(requested.permissionMode)) throw new OptionsDenied();
-    check(resolved.permissionMode, requested.permissionMode, workerAgent.permissionModes, grantAgent?.permissionModes, c.permissionModes);
+    if (requested.permissionMode !== undefined && !allowedPermissions.has(resolved.permissionMode)) throw new OptionsDenied();
     const efforts = exposedDispatchEfforts(dispatchPolicy, c, resolved.model);
     if (agent === 'agy') {
         // The display name can itself select a level, even with no effort flag.
