@@ -3,7 +3,7 @@ import type { DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { decryptField, type RawSession } from '../../api';
 import type { DecryptedMachine, DecryptedSession } from '../../api';
 import { ControlError, recordMessageTransport, type Transport } from '../relay';
-import { resolveDotFile } from './dotFile';
+import { DotFileInvalidError, resolveDotFile } from './dotFile';
 import type { Connection } from './schema';
 
 export type DaemonTransportBindings = {
@@ -47,6 +47,9 @@ export function createDaemonTransport(bindings: DaemonTransportBindings): Transp
                 });
                 try { return (await fetch()).data; }
                 catch (error) {
+                    if (axios.isAxiosError(error) && error.response && [400, 401, 403, 404, 410].includes(error.response.status)) {
+                        throw new DotFileInvalidError(`Attachment unavailable (${error.response.status})`);
+                    }
                     if (signal?.aborted || !axios.isAxiosError(error) || error.response) throw error;
                     return (await fetch()).data;
                 }

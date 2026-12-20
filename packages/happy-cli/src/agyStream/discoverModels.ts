@@ -175,7 +175,7 @@ export async function discoverAgyModels(
   opts: DiscoverAgyModelsOptions = {},
 ): Promise<DiscoveredModel[]> {
   const bin = opts.bin ?? resolveAgyBin();
-  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
   const log = opts.log ?? (() => {});
   const execFileFn = opts.execFileFn ?? execFile;
   const fallback = () => opts.fallback === 'none' ? [] : getStaticAgyModels();

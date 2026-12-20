@@ -176,7 +176,7 @@ function entryIdentityCandidates(entry: Pick<OptionCatalogEntry, 'models' | 'def
     });
 }
 
-function canonicalizeCatalogModel(
+export function canonicalizeCatalogModel(
     entry: Pick<OptionCatalogEntry, 'agent' | 'models' | 'defaultModel' | 'modelLabels'>,
     requested: string,
 ) {

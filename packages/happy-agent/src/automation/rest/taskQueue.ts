@@ -1097,6 +1097,7 @@ export class TaskQueue {
         else if (t.reason === 'session_sleeping') recovery = '原会话已手动休眠，排队请求已保留，等待手动唤醒后继续执行。';
         else if (t.reason === 'session_archived' && t.state === 'failed' && !t.dispatched) recovery = '原会话已归档，本次未送达。';
         else if (t.reason === 'OPTION_DENIED' && t.state === 'failed' && !t.dispatched) recovery = '执行器或启动选项未通过当前允许范围校验（OPTION_DENIED），本次未送达。';
+        else if (t.reason === 'DOT_FILE_INVALID' && t.state === 'failed' && !t.dispatched) recovery = '附件引用无效、已失效或无权访问（DOT_FILE_INVALID），本次未送达。';
         else if (t.reason === 'SCOPE_DENIED' && t.state === 'failed' && !t.dispatched) recovery = '目标项目、机器或操作超出当前连接授权范围（SCOPE_DENIED），本次未送达。';
         else if ((t.reason === 'PROJECT_BINDING_CHANGED' || t.reason === 'PROJECT_PATH_CHANGED') && t.state === 'failed' && !t.dispatched) recovery = '项目目录绑定或路径已变化，本次未送达。';
         else if (t.reason === 'WORKTREE_BINDING_CHANGED' && t.state === 'failed' && !t.dispatched) recovery = '会话工作目录绑定已变化，本次未送达。';

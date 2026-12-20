@@ -214,6 +214,7 @@ export class ApiMachineClient {
     private readonly dispatchProbes = new Map<keyof DispatchExecutables, {
         binary?: string;
         next: number;
+        startedAt: number;
         pending?: Promise<void>;
         catalog?: Partial<AutomationMetadata>;
     }>();
@@ -924,10 +925,17 @@ export class ApiMachineClient {
             codex: rawAvailable.codex && this.isRealBinaryAuthenticated('codex', binaries.codex),
         };
         const refresh = this.refreshCatalogs(available, binaries);
-        // A slow ACP startup must not block other executors or time out Control.
+        // Routine refreshes stay bounded to 2s so slow probes never block other executors.
+        // Cold first-time discovery (no cached catalog yet, e.g. `agy models` taking 3-5s on
+        // daemon boot or post-error retry) gets up to 8s so valid agents aren't dropped as missing.
+        const coldPending = [...this.dispatchProbes.entries()]
+            .filter(([agent, probe]) => available[agent] && probe.binary === binaries[agent] && probe.pending && !probe.catalog)
+            .map(([, probe]) => probe.pending!);
+        const waitMs = coldPending.length ? 8_000 : 2_000;
+        const waitTarget = coldPending.length ? Promise.all(coldPending) : refresh;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            await Promise.race([refresh, new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+            await Promise.race([waitTarget, new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); })]);
         } finally {
             clearTimeout(timer);
         }
@@ -938,8 +946,8 @@ export class ApiMachineClient {
         for (const [agent, probe] of this.dispatchProbes) {
             if (!available[agent] || probe.binary !== binaries[agent] || !probe.catalog) continue;
             // Only bridge a routine refresh of the same executable. Bound the
-            // grace period even if its native discovery never resolves.
-            if (probe.pending && Date.now() > probe.next + 40_000) continue;
+            // grace period from when this refresh started, even if previous.next expired earlier.
+            if (probe.pending && Date.now() > probe.startedAt + 40_000) continue;
             ready[agent] = true;
             Object.assign(metadata, probe.catalog);
         }
@@ -957,7 +965,7 @@ export class ApiMachineClient {
             if (previous && previous.binary === binary && (previous.pending || Date.now() < previous.next)) return previous.pending;
             // Replacing the record fences an in-flight probe if the CLI is
             // removed or replaced. A failed refresh never reuses old options.
-            const probe: NonNullable<typeof previous> = { binary, next: previous?.next ?? 0,
+            const probe: NonNullable<typeof previous> = { binary, next: previous?.next ?? 0, startedAt: Date.now(),
                 catalog: previous?.binary === binary ? previous?.catalog : undefined };
             this.dispatchProbes.set(agent, probe);
             probe.pending = read().catch(error => {
@@ -1025,7 +1033,10 @@ export class ApiMachineClient {
                 } };
             }),
             refresh('agy', async () => {
-                const models = await discoverAgyModels({ fallback: 'none' });
+                const models = await discoverAgyModels({
+                    fallback: 'none',
+                    log: msg => logger.debug(`[API MACHINE] ${msg}`),
+                });
                 if (!models.length) return undefined;
                 const options = models.map(m => ({ code: m.slug ?? m.code, value: m.value, description: m.description ?? null }));
                 const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),

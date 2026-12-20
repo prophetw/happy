@@ -578,6 +578,7 @@ export function testloopWorkQueueReason(reason: string): string {
         CONTROL_DISPATCH_REJECTED: '派发条件或用户指令已经变化，需要重新确认；这次交办未发送。',
         NOT_FOUND: '尚未查到原请求回执，正在继续核对，不能据此重复派发。',
         OPTION_DENIED: '执行器或启动选项未通过当前允许范围校验，本次未发出。',
+        DOT_FILE_INVALID: '附件引用无效、已失效或无权访问，本次未发出。',
         SCOPE_DENIED: '目标项目、机器或操作超出当前连接授权范围，本次未发出。',
         PROJECT_BINDING_CHANGED: '项目授权绑定已变化，本次未发出。',
         PROJECT_PATH_CHANGED: '项目目录路径已变化，本次未发出。',

@@ -407,7 +407,7 @@ describe('ApiMachineClient keepalive availability republish', () => {
         const machine = makeMachine(), client = new ApiMachineClient('fake-token', machine);
         vi.spyOn(client, 'updateMachineMetadata').mockImplementation(async handler => { machine.metadata = handler(machine.metadata); });
         client.connect(); emitSocketEvent('connect'); await vi.advanceTimersByTimeAsync(0);
-        expect(mockDiscoverAgyModels).toHaveBeenCalledWith({ fallback: 'none' });
+        expect(mockDiscoverAgyModels).toHaveBeenCalledWith({ fallback: 'none', log: expect.any(Function) });
         expect(machine.metadata.agyModels?.options.map(m => m.code)).toEqual(['Gemini Future (High)']);
         expect(machine.metadata.agyModels?.currentCode).toBe('Gemini Future (High)');
         expect(await client.getAutomationMetadata()).toMatchObject({ agyRequiresBypass: true });
@@ -613,5 +613,34 @@ describe('ApiMachineClient keepalive availability republish', () => {
         expect(mockDiscoverDshModels).toHaveBeenCalledTimes(2);
 
         client.shutdown();
+    });
+
+    it('waits past 2s for cold AGY discovery and preserves verified AGY catalog across long-idle refreshes', async () => {
+        vi.useFakeTimers();
+        const client = new ApiMachineClient('fake-token', makeMachine());
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ agy: true }));
+        // Cold start: agy models takes 4s (> 2s routine cap, < 8s cold cap).
+        mockDiscoverAgyModels.mockImplementationOnce(() => new Promise(resolve => {
+            setTimeout(() => resolve([{ code: 'Gemini Neon (High)', value: 'Gemini Neon (High)', slug: 'gemini-4-neon-high' }]), 4_000);
+        }));
+        const cold = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(4_000);
+        const coldMeta = await cold;
+        expect(coldMeta?.cliAvailability?.agy).toBe(true);
+        expect(coldMeta?.agyModels?.options.map(o => o.code)).toEqual(['gemini-4-neon-high']);
+
+        // Idle for 30 minutes (well past 5m TTL + 40s), then a slow routine refresh (> 2s).
+        // The 40s grace window must be measured from refresh start, not stale previous.next.
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        mockDiscoverAgyModels.mockReturnValueOnce(new Promise(() => {}));
+        const afterIdle = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await afterIdle)?.cliAvailability?.agy).toBe(true);
+
+        // Once the refresh itself exceeds 40s, the grace window expires.
+        await vi.advanceTimersByTimeAsync(40_000);
+        const hung = client.getAutomationMetadata();
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await hung)?.cliAvailability?.agy).toBe(false);
     });
 });

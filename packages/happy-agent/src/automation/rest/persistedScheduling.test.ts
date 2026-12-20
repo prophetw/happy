@@ -862,3 +862,97 @@ it('dispatches exactly once per confirmed stream-only AGY input across running, 
     await expect(f.send(worker, sessionID, 'unbound')).rejects.toMatchObject({ code: 'OPTION_DENIED' });
     expect(f.messages(sessionID)).toHaveLength(16);
 }, 30000);
+
+it('continues legacy AGY display-name workspaces under canonical slug catalog and handles dot-file prose vs invalid refs', async () => {
+    const f = fixture();
+    const { buildAutomationCatalog } = await import(/* @vite-ignore */ new URL('./automationOptions.ts', cliSource).href);
+    const { DotFileInvalidError } = await import('./dotFile');
+    const canonicalSlug = 'gemini-4-neon-high';
+    const displayLabel = 'Gemini Neon (High)';
+    const legacyDisplayName = 'Gemini 4 Neon (High)';
+    const entry = buildAutomationCatalog({
+        cliAvailability: { agy: true }, agyRequiresBypass: true,
+        agyModels: { options: [{ code: canonicalSlug, value: displayLabel }], currentCode: canonicalSlug },
+    })[0];
+    const agy = { ...entry, models: entry.models.map((v: { key: string }) => v.key),
+        permissionModes: entry.permissionModes.map((v: { key: string }) => v.key) };
+    const policy = { version: 1, agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['bypassPermissions'] }] };
+    const dotBinding = { workspaceId: 'ws-1', dotId: 'dot-1' };
+    const grant = { ...f.grant('grant-a'), dotBinding };
+    const owner = { agent: 'agy', hiddenModels: [] as string[], hiddenEfforts: {} as Record<string, string[]>,
+        hiddenPermissionModes: [] as string[], defaultPermissionMode: 'bypassPermissions' };
+    const dispatchModels = { version: 1 as const, agents: [owner] };
+    const registration = { ...JSON.parse(readFileSync(join(f.root, 'config.json'), 'utf8')).registration, launchOptions: policy };
+    const original = f.transport.rpc;
+    let creates = 0, dotFileCalls = 0;
+    const markAgy = (id: string) => {
+        const session = f.session(id);
+        Object.assign(session.metadata, { flavor: 'agy', agyEngine: 'stream-json', currentModelCode: canonicalSlug, currentThoughtLevelCode: 'high' });
+        writeFileSync(join(f.root, 'sessions', id, 'metadata'), JSON.stringify(session));
+    };
+    const control = createAutomationControl({
+        directory: join(f.root, 'agy-compat-receipts'), stop: () => false, observe: f.state,
+        options: () => ({ defaultAgent: 'codex', catalog: [agy], policy, dispatchModels }),
+        spawn: async (directory: string, launch: unknown) => {
+            expect(launch).toEqual({ agent: 'agy', model: canonicalSlug, permissionMode: 'bypassPermissions', effort: 'high' });
+            const created = await original((await f.transport.machines())[0], { operation: 'create', directory, requestID: 'agy-compat-' + ++creates });
+            markAgy(String(created.sessionID));
+            return { type: 'success', sessionId: created.sessionID };
+        },
+    });
+    f.transport.dispatchModels = async () => dispatchModels;
+    f.transport.rpc = async (_, input, scope) => control(input, scope);
+    f.transport.resolveDotFile = async () => {
+        dotFileCalls++;
+        throw new DotFileInvalidError('Attachment unavailable (404)');
+    };
+    const worker = new ScopedWorker(registration, f.transport, join(f.root, 'worker'), async () => grant, Date.now, undefined,
+        async () => grant, join(f.root, 'queue'));
+
+    // 1. Creating with display-name alias succeeds receipt confirmation when daemon canonicalizes to stable slug.
+    const created = await f.call(worker, 'tasks.create', {
+        requestID: 'agy-alias-create', machineID: 'machine', projectID: 'project',
+        options: { agent: 'agy', model: displayLabel, effort: 'high' },
+    });
+    expect(created.data).toMatchObject({
+        state: 'confirmed',
+        options: { agent: 'agy', model: canonicalSlug, permissionMode: 'bypassPermissions', effort: 'high' },
+    });
+    const { sessionID } = created.data;
+
+    // 2. Simulate pre-migration legacy workspace storing display name in options & resolvedOptions.
+    worker.queue.transaction(state => {
+        const w = state.workspaces.find(row => row.sessionID === sessionID)!;
+        w.options = { agent: 'agy', model: legacyDisplayName, effort: 'high' };
+        w.resolvedOptions = { agent: 'agy', model: legacyDisplayName, permissionMode: 'bypassPermissions', effort: 'high' };
+    });
+
+    // 3. Plain prose mentioning `happy-file:` continues legacy workspace cleanly without calling resolveDotFile.
+    writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
+    const proseSend = await f.call(worker, 'sessions.send', {
+        sessionID, requestID: 'prose-happy-file', text: '请修复 happy-file: 字面量误触问题，保持正文原样送达。',
+    });
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.taskById(proseSend.data.queueID)?.state === 'completed';
+    });
+    expect(worker.queue.taskById(proseSend.data.queueID)).toMatchObject({ state: 'completed', dispatched: true });
+    expect(dotFileCalls).toBe(0);
+
+    // 4. An unresolvable/404 valid-syntax attachment ref fails fast with DOT_FILE_INVALID instead of looping queued/preparing.
+    const badRef = 'happy-file:source/11111111-2222-3333-4444-555555555555';
+    const invalidSend = await f.call(worker, 'sessions.send', {
+        sessionID, requestID: 'invalid-dot-file', text: '请查看附件\n' + badRef,
+    });
+    await until(async () => {
+        await worker.tick();
+        return worker.queue.taskById(invalidSend.data.queueID)?.state === 'failed';
+    });
+    expect(dotFileCalls).toBe(1);
+    expect(worker.queue.taskById(invalidSend.data.queueID)).toMatchObject({
+        state: 'failed', reason: 'DOT_FILE_INVALID', dispatched: false,
+    });
+    expect(worker.queue.receipt(worker.queue.taskById(invalidSend.data.queueID)!)).toMatchObject({
+        executionState: 'failed', executionDispatched: false, queueReason: 'DOT_FILE_INVALID',
+    });
+}, 25000);

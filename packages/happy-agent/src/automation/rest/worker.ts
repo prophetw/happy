@@ -1,4 +1,4 @@
-import { workspaceCreationScopeSchema, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
+import { workspaceCreationScopeSchema, type DotDispatchModelsPolicy, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
 import { findToolStartTurnsBefore, hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
 import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { userInfo } from 'node:os';
 import { TaskQueue, manualReview, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { continuationLink } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
-import { sweepDotFiles } from './dotFile';
+import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
 import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
@@ -21,7 +21,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { confirmedAgyOptionsSchema, dispatchOptionCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { canonicalizeCatalogModel, confirmedAgyOptionsSchema, dispatchOptionCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import { limited } from './dotAccess';
 import { requiredMethods } from './dotProjects';
@@ -34,6 +34,70 @@ import { sameHostPath } from './win32Process';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
+
+// The authenticated workspace holds the daemon's confirmed selection. Re-check
+// its model and level, normalizing legacy AGY display names to canonical IDs
+// without turning an omitted permission into a caller override.
+function verifyAgyWorkspaceOptions(
+    w: Workspace,
+    available: OptionCatalog,
+    launchPolicy: LaunchOptionsPolicy | undefined,
+    grantOptions: ConnectionOptions | undefined,
+    dispatchPolicy: DotDispatchModelsPolicy | undefined,
+    requireDispatchPolicy: boolean,
+) {
+    try {
+        const requested = taskOptionsSchema.parse(w.options ?? {});
+        const launched = confirmedAgyOptionsSchema.parse(w.resolvedOptions);
+        const entry = available.agents.find(row => row.agent === 'agy');
+        if (!entry || (requireDispatchPolicy && !dispatchPolicy)) throw new OptionsDenied();
+        const canonicalLaunched = canonicalizeCatalogModel(entry, launched.model);
+        if (canonicalLaunched.status !== 'matched') throw new OptionsDenied();
+        const launchedModel = canonicalLaunched.model;
+        const resolved = resolveTaskOptions({
+            ...(launchPolicy ? { agent: launched.agent } : {}),
+            ...(launchedModel !== entry.defaultModel ? { model: launchedModel } : {}),
+            ...(launched.effort ? { effort: launched.effort } : {}),
+            ...requested,
+        }, launchPolicy, grantOptions, 'agy', available.agents, dispatchPolicy);
+        if (canonicalBody(resolved) !== canonicalBody({ ...launched, model: launchedModel })) throw new OptionsDenied();
+    } catch { throw new ApiError('OPTION_DENIED', 403); }
+}
+
+function verifyResumedNonAgyWorkspaceOptions(
+    w: Workspace,
+    options: ResolvedTaskOptions,
+    available: OptionCatalog,
+    launchPolicy: LaunchOptionsPolicy | undefined,
+    grantOptions: ConnectionOptions | undefined,
+    codeBuddySelection?: { model: string; effort: string },
+) {
+    try {
+        const requested = taskOptionsSchema.parse(w.options ?? {});
+        const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
+            ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
+            : requested;
+        const ambient = resolveTaskOptions(agentRequest, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+        const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
+        const selected = resolveTaskOptions({
+            ...agentRequest,
+            ...(options.model !== ambient.model ? { model: options.model } : {}),
+            ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
+        }, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+        if (settledCodeBuddyEffort) selected.effort = options.effort;
+        if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
+        if (codeBuddySelection) {
+            const entry = available.agents.find(row => row.agent === 'codebuddy');
+            const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
+            resolveTaskOptions({
+                ...agentRequest,
+                ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
+                effort: codeBuddySelection.effort,
+            }, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+        }
+    } catch { throw new ApiError('OPTION_DENIED', 403); }
+}
 
 /**
  * Queue lease pins grant identity only. Owner in-place edits (renewal, scope,
@@ -664,46 +728,10 @@ export class ScopedWorker {
                 const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, currentLive.codebuddyLaunch);
                 if (options.agent === 'agy') {
                     const dispatchPolicy = await this.transport.dispatchModels?.(true);
-                    try {
-                        const requested = taskOptionsSchema.parse(workspace.options ?? {});
-                        const launched = confirmedAgyOptionsSchema.parse(workspace.resolvedOptions);
-                        const entry = available.agents.find(row => row.agent === 'agy');
-                        if (!entry || (this.transport.dispatchModels && !dispatchPolicy)) throw new OptionsDenied();
-                        const resolved = resolveTaskOptions({
-                            ...(launchPolicy ? { agent: launched.agent } : {}),
-                            ...(launched.model !== entry.defaultModel ? { model: launched.model } : {}),
-                            ...(launched.effort ? { effort: launched.effort } : {}),
-                            ...requested,
-                        }, launchPolicy, currentLive.options, 'agy', available.agents, dispatchPolicy);
-                        if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
-                    } catch { throw new ApiError('OPTION_DENIED', 403); }
+                    verifyAgyWorkspaceOptions(workspace, available, launchPolicy, currentLive.options, dispatchPolicy, Boolean(this.transport.dispatchModels));
                     return;
                 }
-                try {
-                    const requested = taskOptionsSchema.parse(workspace.options ?? {});
-                    const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
-                        ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
-                        : requested;
-                    const ambient = resolveTaskOptions(agentRequest, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
-                    const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
-                    const selected = resolveTaskOptions({
-                        ...agentRequest,
-                        ...(options.model !== ambient.model ? { model: options.model } : {}),
-                        ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
-                        ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
-                    }, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
-                    if (settledCodeBuddyEffort) selected.effort = options.effort;
-                    if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
-                    if (codeBuddySelection) {
-                        const entry = available.agents.find(row => row.agent === 'codebuddy');
-                        const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
-                        resolveTaskOptions({
-                            ...agentRequest,
-                            ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
-                            effort: codeBuddySelection.effort,
-                        }, launchPolicy, currentLive.options, available.defaultAgent, available.agents);
-                    }
-                } catch { throw new ApiError('OPTION_DENIED', 403); }
+                verifyResumedNonAgyWorkspaceOptions(workspace, options, available, launchPolicy, currentLive.options, codeBuddySelection);
             };
             await revalidateLaunchOptions(live);
             const afterRead = await verifyLiveGrant(workspace);
@@ -1422,11 +1450,14 @@ export class ScopedWorker {
                 if (typeof launch !== 'object') throw new ApiError('TASK_NOT_PREPARING', 409);
                 await check(true); assertSession(s);
                 const w = workspaces.find(w => w.sessionID === s.id);
-                if (live.dotBinding && text.includes('happy-file:')) {
+                if (live.dotBinding && hasDotFileReference(text)) {
                     if (!this.transport.resolveDotFile) throw new ApiError('DOT_FILE_UNAVAILABLE', 503);
                     try {
                         text = await this.transport.resolveDotFile(text, live.dotBinding, this.queue.directory, s.id, signal);
-                    } catch { throw new ApiError('DOT_FILE_UNAVAILABLE', 503); }
+                    } catch (error) {
+                        if (error instanceof DotFileInvalidError) throw new ApiError('DOT_FILE_INVALID', 403);
+                        throw new ApiError('DOT_FILE_UNAVAILABLE', 503);
+                    }
                     await check(true);
                 }
                 const instruction=w && ['legacy','worktree'].includes(w.execution.mode) ? preserveCheckoutInstruction : '';
@@ -1570,25 +1601,10 @@ export class ScopedWorker {
             workspaces = this.queue.workspaces(live.id);
             if (!policy.machines[0].directories.includes(workspace.cwd)) policy.machines[0].directories.push(workspace.cwd);
         }
-        // The authenticated workspace holds the daemon's confirmed selection. Re-check
-        // its model and level, but never turn an omitted permission into a caller override.
-        // Only a still-authorized owner default may resolve that omission to elevated access.
         const verifyAgyLaunch = async (w: Workspace) => {
             const available = await catalog();
             const dispatchPolicy = await this.transport.dispatchModels?.(true);
-            try {
-                const requested = taskOptionsSchema.parse(w.options ?? {});
-                const launched = confirmedAgyOptionsSchema.parse(w.resolvedOptions);
-                const entry = available.agents.find(row => row.agent === 'agy');
-                if (!entry || (this.transport.dispatchModels && !dispatchPolicy)) throw new OptionsDenied();
-                const resolved = resolveTaskOptions({
-                    ...(launchPolicy ? { agent: launched.agent } : {}),
-                    ...(launched.model !== entry.defaultModel ? { model: launched.model } : {}),
-                    ...(launched.effort ? { effort: launched.effort } : {}),
-                    ...requested,
-                }, launchPolicy, live.options, 'agy', available.agents, dispatchPolicy);
-                if (canonicalBody(resolved) !== canonicalBody(launched)) throw new OptionsDenied();
-            } catch { throw new ApiError('OPTION_DENIED', 403); }
+            verifyAgyWorkspaceOptions(w, available, launchPolicy, live.options, dispatchPolicy, Boolean(this.transport.dispatchModels));
         };
         for (const w of workspaces.filter(w => typeof command.sessionID === 'string' && w.sessionID === command.sessionID)) {
             if (historyOnly) continue;
@@ -1684,31 +1700,7 @@ export class ScopedWorker {
                         await verifyAgyLaunch(w);
                     } else if (w && options && (parked || codeBuddySelection)) {
                         const available = await catalog();
-                        try {
-                            const requested = taskOptionsSchema.parse(w.options ?? {});
-                            const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
-                                ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
-                                : requested;
-                            const ambient = resolveTaskOptions(agentRequest, launchPolicy, live.options, available.defaultAgent, available.agents);
-                            const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
-                            const selected = resolveTaskOptions({
-                                ...agentRequest,
-                                ...(options.model !== ambient.model ? { model: options.model } : {}),
-                                ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
-                                ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
-                            }, launchPolicy, live.options, available.defaultAgent, available.agents);
-                            if (settledCodeBuddyEffort) selected.effort = options.effort;
-                            if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
-                            if (codeBuddySelection) {
-                                const entry = available.agents.find(row => row.agent === 'codebuddy');
-                                const usesAmbient = ambient.model === 'default' && codeBuddySelection.model === entry?.codebuddy?.currentModel;
-                                resolveTaskOptions({
-                                    ...agentRequest,
-                                    ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
-                                    effort: codeBuddySelection.effort,
-                                }, launchPolicy, live.options, available.defaultAgent, available.agents);
-                            }
-                        } catch { throw new ApiError('OPTION_DENIED', 403); }
+                        verifyResumedNonAgyWorkspaceOptions(w, options, available, launchPolicy, live.options, codeBuddySelection);
                     }
                     if (w && parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
                         throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
@@ -1887,9 +1879,19 @@ export class ScopedWorker {
         }
         workspace ??= command.method === 'requests.get' ? workspaces.find(w=>w.id===hash(`${live.id}\n${command.requestID}`)) : undefined;
         if (workspace && (result as any)?.data?.sessionID) {
+            const createData = (result as any).data;
+            let canonicalAgyRequestedModel: string | undefined;
+            if ((workspace.options?.agent === 'agy' || obj(workspace.resolvedOptions).agent === 'agy' || createData.options?.agent === 'agy')
+                && typeof workspace.options?.model === 'string' && typeof createData.options?.model === 'string'
+                && workspace.options.model !== createData.options.model) {
+                const available = await catalog();
+                const entry = available.agents.find(row => row.agent === 'agy');
+                const matched = entry ? canonicalizeCatalogModel(entry, workspace.options.model) : undefined;
+                if (matched?.status === 'matched') canonicalAgyRequestedModel = matched.model;
+            }
             workspace=this.queue.transaction(s => { const w = s.workspaces.find(w => w.id === workspace!.id)!;
                 if (!w.retirement) {
-                    const data = (result as any).data;
+                    const data = createData;
                     if (data.state !== 'confirmed' || data.requestID !== command.requestID || data.taskID !== command.requestID
                         || data.machineID !== live.machineID || w.grantID !== live.id || w.sessionID && w.sessionID !== data.sessionID)
                         throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -1902,7 +1904,8 @@ export class ScopedWorker {
                             || data.machineID !== live.machineID || creation?.method !== 'tasks.create'
                             || creation.state !== 'confirmed' || creation.sessionID !== data.sessionID || creation.directory !== w.cwd
                             || canonicalBody(creation.options ?? {}) !== canonicalBody(w.options ?? {})
-                            || Object.entries(w.options ?? {}).some(([key, value]) => value !== data.options[key])
+                            || Object.entries(w.options ?? {}).some(([key, value]) => value !== data.options[key]
+                                && !(key === 'model' && canonicalAgyRequestedModel !== undefined && canonicalAgyRequestedModel === data.options[key]))
                             || (w.sessionID && w.sessionID !== data.sessionID)
                             || (w.resolvedOptions && canonicalBody(w.resolvedOptions) !== canonicalBody(data.options)))
                             throw new ApiError('OPTION_DENIED', 403);

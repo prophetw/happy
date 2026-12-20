@@ -220,6 +220,7 @@ it.each([
     ['GRANT_EXPIRED', 'authorization_revoked', '项目连接授权已撤销或失效，本次未送达。'],
     ['GRANT_NOT_APPROVED', 'authorization_revoked', '项目连接授权已撤销或失效，本次未送达。'],
     ['OPTION_DENIED', 'OPTION_DENIED', '执行器或启动选项未通过当前允许范围校验（OPTION_DENIED），本次未送达。'],
+    ['DOT_FILE_INVALID', 'DOT_FILE_INVALID', '附件引用无效、已失效或无权访问（DOT_FILE_INVALID），本次未送达。'],
     ['SCOPE_DENIED', 'SCOPE_DENIED', '目标项目、机器或操作超出当前连接授权范围（SCOPE_DENIED），本次未送达。'],
     ['PROJECT_BINDING_CHANGED', 'PROJECT_BINDING_CHANGED', '项目目录绑定或路径已变化，本次未送达。'],
     ['PROJECT_PATH_CHANGED', 'PROJECT_PATH_CHANGED', '项目目录绑定或路径已变化，本次未送达。'],

@@ -7,7 +7,7 @@ import nacl from 'tweetnacl';
 import { afterEach, expect, it } from 'vitest';
 import { deriveKey } from '../../encryption';
 import { hash } from '../journal';
-import { resolveDotFile, sweepDotFiles } from './dotFile';
+import { DotFileInvalidError, hasDotFileReference, resolveDotFile, sweepDotFiles } from './dotFile';
 import { createDaemonTransport } from './daemonTransport';
 import type { QueueTask } from './taskQueue';
 
@@ -88,4 +88,51 @@ it('retains queued, running, sleeping and retrying sessions, then reclaims settl
     }
     sweepDotFiles(dir, [settled], Date.now());
     expect(existsSync(path)).toBe(false);
+});
+
+it('ignores literal happy-file: prose, resolves multiple valid refs, and classifies permanent 404/auth errors', async () => {
+    const prose = '请修复 happy-file: 字面量误触和 happy-file:not-a-uuid 示例文本';
+    expect(hasDotFileReference(prose)).toBe(false);
+    let downloads = 0;
+    expect(await resolveDotFile(prose, binding, keys[0], async () => { downloads++; return Buffer.alloc(0); }, dir, 'prose')).toBe(prose);
+    expect(downloads).toBe(0);
+
+    const id2 = randomUUID(), ref2 = 'happy-file:source/' + id2;
+    const sealFor = (targetId: string, nameText: string, payload: Buffer) => {
+        const seal = (data: Buffer, key: Uint8Array) => {
+            const nonce = randomBytes(24);
+            return Buffer.concat([nonce, nacl.secretbox(data, nonce, key)]);
+        };
+        const key = randomBytes(32);
+        const name = Buffer.from(nameText);
+        return Buffer.concat([Buffer.from([1, keys.length]), ...keys.map(k => seal(key, deriveKey(k, 'Happy Dot File',
+            [binding.workspaceId, binding.dotId, 'source', targetId]))),
+            seal(Buffer.concat([Buffer.from([0, name.length]), name, payload]), key)]);
+    };
+    const blobs = new Map<string, Buffer>([
+        [`/v1/sessions/source/attachments/${id}.enc`, sealFor(id, 'a.txt', Buffer.from('alpha'))],
+        [`/v1/sessions/source/attachments/${id2}.enc`, sealFor(id2, 'b.txt', Buffer.from('beta'))],
+    ]);
+    const multiText = `先看 ${ref}，再看 ${ref2}（以及正文里的 happy-file: 提及）`;
+    expect(hasDotFileReference(multiText)).toBe(true);
+    const resolved = await resolveDotFile(multiText, binding, keys[0], async path => blobs.get(path)!, dir, 'multi');
+    expect(resolved).toContain('a.txt');
+    expect(resolved).toContain('b.txt');
+    expect(resolved).toContain('happy-file: 提及');
+    expect(resolved).not.toContain(ref);
+    expect(resolved).not.toContain(ref2);
+
+    // Permanent 404 from Relay maps to DotFileInvalidError via daemonTransport.
+    const server = createServer((_req, res) => res.writeHead(404).end());
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error();
+        const transport = createDaemonTransport({
+            serverUrl: 'http://127.0.0.1:' + address.port, token: 'example',
+            machine: () => ({ encryption: { key: keys[0], variant: 'dataKey' } }) as any,
+            sessions: () => [], control: async () => ({}),
+        });
+        await expect(transport.resolveDotFile!(ref, binding, dir, 'missing')).rejects.toBeInstanceOf(DotFileInvalidError);
+    } finally { server.close(); }
 });
