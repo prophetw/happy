@@ -948,4 +948,80 @@ describe('REST option discovery and allowlisted task creation', () => {
         // just for the initial send (flavor check in the core session lookup).
         expect((await r.client.request('GET', `/sessions/${started.sessionID}/status`, undefined, grant)).ok).toBe(true);
     });
+
+    it('resolves AGY stable slug IDs and unique legacy/current display names, and rejects unknown or ambiguous names', () => {
+        const agyEntry: OptionCatalogEntry = {
+            agent: 'agy',
+            models: ['default', 'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-carbon-high'],
+            permissionModes: ['default', 'bypassPermissions'],
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultModel: 'default',
+            defaultPermissionMode: 'default',
+            defaultEffort: '',
+            currentModel: 'gemini-4-neon-high',
+            modelEfforts: {
+                default: ['high'],
+                'gemini-4-neon-high': ['high'],
+                'gemini-4-neon-xhigh': ['xhigh'],
+                'gemini-4-carbon-high': ['high'],
+            },
+            modelLabels: {
+                'gemini-4-neon-high': 'Gemini Neon (High)',
+                'gemini-4-neon-xhigh': 'Gemini Neon (XHigh)',
+                'gemini-4-carbon-high': 'Gemini Carbon (High)',
+            },
+        };
+        const agyPolicy: LaunchOptionsPolicy = {
+            version: 1,
+            agents: [{ agent: 'agy', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] }],
+        };
+        const accountPolicy: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'agy', hiddenModels: [], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'bypassPermissions' }],
+        };
+
+        // Discovery publishes canonical slug IDs plus display labels/aliases in modelOptions.
+        const published = dispatchOptionCatalog({ version: 1, defaultAgent: 'agy', agents: [agyEntry] }, agyPolicy, undefined, accountPolicy);
+        expect(published.agents[0]?.models).toEqual(['default', 'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-carbon-high']);
+        const publishedModelOptions = 'modelOptions' in published ? published.modelOptions : undefined;
+        expect(publishedModelOptions?.find(m => m.model === 'gemini-4-neon-high')).toMatchObject({
+            agent: 'agy',
+            model: 'gemini-4-neon-high',
+            label: 'Gemini Neon (High)',
+            aliases: ['Gemini Neon (High)'],
+            efforts: ['high'],
+        });
+
+        // Stable ID, current display name, and exact legacy slug-display name all resolve to canonical gemini-4-neon-high.
+        for (const requestedModel of ['gemini-4-neon-high', 'Gemini Neon (High)', 'Gemini 4 Neon (High)']) {
+            expect(resolveTaskOptions({ agent: 'agy', model: requestedModel, effort: 'high' }, agyPolicy, undefined, 'agy', [agyEntry], accountPolicy))
+                .toEqual({ agent: 'agy', model: 'gemini-4-neon-high', permissionMode: 'bypassPermissions', effort: 'high' });
+        }
+
+        // Unknown models and mismatched versions fail closed (never fall back to default or another model).
+        for (const bad of ['Gemini 5 Neon (High)', 'Gemini 3.8 Flash (High)', 'Gemini Neon (Unknown)']) {
+            expect(() => resolveTaskOptions({ agent: 'agy', model: bad, effort: 'high' }, agyPolicy, undefined, 'agy', [agyEntry], accountPolicy))
+                .toThrow(OptionsDenied);
+        }
+
+        // Ambiguous display label fails closed.
+        const ambiguousEntry: OptionCatalogEntry = {
+            ...agyEntry,
+            models: ['default', 'gemini-4-neon-high', 'gemini-4-neon-alt-high'],
+            modelLabels: {
+                'gemini-4-neon-high': 'Gemini Neon (High)',
+                'gemini-4-neon-alt-high': 'Gemini Neon (High)',
+            },
+        };
+        expect(() => resolveTaskOptions({ agent: 'agy', model: 'Gemini Neon (High)', effort: 'high' }, agyPolicy, undefined, 'agy', [ambiguousEntry], accountPolicy))
+            .toThrow(OptionsDenied);
+
+        // Hiding under old or current display name still hides the canonical slug ID.
+        const hiddenByLegacy: DotDispatchModelsPolicy = {
+            version: 1,
+            agents: [{ agent: 'agy', hiddenModels: ['Gemini 4 Neon (High)'], hiddenEfforts: {}, hiddenPermissionModes: [], defaultPermissionMode: 'bypassPermissions' }],
+        };
+        expect(() => resolveTaskOptions({ agent: 'agy', model: 'gemini-4-neon-high', effort: 'high' }, agyPolicy, undefined, 'agy', [agyEntry], hiddenByLegacy))
+            .toThrow(OptionsDenied);
+    });
 });

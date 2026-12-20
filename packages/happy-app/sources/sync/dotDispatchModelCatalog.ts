@@ -69,8 +69,13 @@ export function collectDotDispatchCatalog(
         const modelOptions = catalog.modelOptions?.filter(item => item.agent === agent);
         const models = entry.models.map(model => {
             const alias = model === 'default' && native && entry.models.includes(native) ? native : undefined;
-            const label = model === 'default' ? (alias ? `默认模型 · ${alias}` : '默认模型')
-                : names?.find(item => item.code === model)?.value || model;
+            const aliasLabel = alias
+                ? (modelOptions?.find(item => item.model === alias)?.label ?? names?.find(item => item.code === alias)?.value ?? alias)
+                : undefined;
+            const label = model === 'default' ? (aliasLabel ? `默认模型 · ${aliasLabel}` : '默认模型')
+                : modelOptions?.find(item => item.model === model)?.label
+                    || names?.find(item => item.code === model)?.value
+                    || model;
             const levels = dispatchModelEfforts(catalog, { ...entry, modelOptions }, model).values;
             const hiddenByAlias = model === 'default' && !!native && native !== model && !!row?.hiddenModels.includes(native);
             return { model, label, hiddenByAlias, efforts: levels.map(key => ({ key, label: effortDisplayName(key) })) };

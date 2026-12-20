@@ -13,7 +13,9 @@ import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines, useMachine } from '@/sync/storage';
 import {
     dispatchModelEfforts,
+    dispatchModelLabel,
     dotProjectError,
+    resolveDispatchCatalogModel,
     type DotAllowedAgentsChange,
     type DotDispatchValue,
     type DotMachineDispatchChange,
@@ -99,9 +101,11 @@ function sameShortcuts(a: readonly DotShortcutInput[], b: readonly DotShortcutIn
     ));
 }
 
-function formatDispatchSummary(value: DotDispatchValue | null | undefined): string {
+function formatDispatchSummary(value: DotDispatchValue | null | undefined, catalog?: DotDispatchMachineItem['rawCatalog']): string {
     if (!value) return '跟随 Worker';
-    return [executorLabel(value.agent), value.model, value.effort].filter(Boolean).join(' / ');
+    const agentEntry = catalog?.agents.find(a => a.agent === value.agent);
+    const modelText = value.model ? dispatchModelLabel(agentEntry, value.model) : undefined;
+    return [executorLabel(value.agent), modelText, value.effort].filter(Boolean).join(' / ');
 }
 
 function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): { label: string; detail?: string } {
@@ -139,7 +143,7 @@ function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): 
     if (!enabled) {
         return {
             label: '在线 · 本 Dot 已停用',
-            detail: '仅在本 Dot 停用该机器，不影响其他 Dot，也不改动这台机器的目录权限。',
+            detail: '已从本 Dot 的 Agent 派活机器列表中隐藏并拦截派活（不影响其他 Dot，也不改动目录权限或其他机器的网络/SSH 连通性）。可随时在此重新启用。',
         };
     }
     if (machine.taskBlocker === 'DOT_AGENT_NOT_ALLOWED') {
@@ -496,7 +500,16 @@ export function DotMachinesAndDispatchPanel({
     const activeAllowedForModal = activeModelMachine && draft ? draft.allowedAgentsByMachine[activeModelMachine.machineID] : null;
     const activeAgentsForModal = (activeModelCatalog?.agents ?? []).filter(a => !activeAllowedForModal || activeAllowedForModal.includes(a.agent));
     const activeSelectedAgent = activeAgentsForModal.find(a => a.agent === (activeModelDraft?.agent ?? activeModelCatalog?.defaultAgent)) ?? activeAgentsForModal[0];
-    const filteredModels = (activeSelectedAgent?.models ?? []).filter(m => m.toLowerCase().includes(modelSearch.trim().toLowerCase()));
+    const resolvedActiveModel = activeSelectedAgent && activeModelDraft?.model
+        ? resolveDispatchCatalogModel(activeSelectedAgent, activeModelDraft.model)
+        : undefined;
+    const activeSelectedModelKey = resolvedActiveModel?.status === 'matched' ? resolvedActiveModel.model : activeModelDraft?.model;
+    const searchQuery = modelSearch.trim().toLowerCase();
+    const filteredModels = (activeSelectedAgent?.models ?? []).filter(m => {
+        if (!searchQuery) return true;
+        const label = dispatchModelLabel(activeSelectedAgent, m).toLowerCase();
+        return m.toLowerCase().includes(searchQuery) || label.includes(searchQuery);
+    });
 
     return (
         <View testID="dot-machines-dispatch-panel" style={{ gap: 12, paddingTop: 16, borderTopWidth: 1, borderTopColor: colors.divider }}>
@@ -655,7 +668,7 @@ export function DotMachinesAndDispatchPanel({
                                 </View>
 
                                 <Text style={muted}>
-                                    默认执行：{formatDispatchSummary(machineDefault)} · 快捷目录：{machineShortcuts.length} 个
+                                    默认执行：{formatDispatchSummary(machineDefault, machine.rawCatalog)} · 快捷目录：{machineShortcuts.length} 个
                                     {allowedAgents !== null ? ` · 已勾选 ${allowedAgents.length} 个 Agent` : ''}
                                 </Text>
 
@@ -833,10 +846,17 @@ export function DotMachinesAndDispatchPanel({
                                                                 style={[styles.field, styles.pickerRow, { borderColor: colors.divider, opacity: busy || !enabled ? 0.5 : 1 }]}
                                                             >
                                                                 <Text numberOfLines={1} style={[body, { flex: 1 }]}>
-                                                                    {machineDefault?.model ?? `跟随执行器默认（${selectedAgentEntry.defaultModel}）`}
+                                                                    {machineDefault?.model
+                                                                        ? dispatchModelLabel(selectedAgentEntry, machineDefault.model)
+                                                                        : `跟随执行器默认（${dispatchModelLabel(selectedAgentEntry, selectedAgentEntry.defaultModel)}）`}
                                                                 </Text>
                                                                 <Text style={muted}>选择 ▾</Text>
                                                             </Pressable>
+                                                            {machineDefault?.model && resolveDispatchCatalogModel(selectedAgentEntry, machineDefault.model).status !== 'matched' && (
+                                                                <Text accessibilityRole="alert" style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
+                                                                    已保存的默认模型「{machineDefault.model}」当前不在该机可用目录中（或无法唯一映射），派活会停止并提示修改；请重新选择可用模型或恢复跟随 Worker。
+                                                                </Text>
+                                                            )}
 
                                                             <Text style={muted}>默认推理强度</Text>
                                                             <View style={[styles.field, { borderColor: colors.divider }]}>
@@ -1005,7 +1025,7 @@ export function DotMachinesAndDispatchPanel({
                         style={[styles.searchInput, { borderColor: colors.divider, color: colors.text }]}
                     />
                     <PickerSheetOption
-                        label={`跟随执行器默认（${activeSelectedAgent.defaultModel}）`}
+                        label={`跟随执行器默认（${dispatchModelLabel(activeSelectedAgent, activeSelectedAgent.defaultModel)}）`}
                         selected={activeModelDraft?.model === undefined}
                         onPress={() => {
                             if (activeModelDraft?.agent || activeModelDraft?.effort) {
@@ -1019,21 +1039,25 @@ export function DotMachinesAndDispatchPanel({
                             setModelPickerMachine(null);
                         }}
                     />
-                    {filteredModels.map(modelId => (
-                        <PickerSheetOption
-                            key={modelId}
-                            label={modelId}
-                            selected={activeModelDraft?.model === modelId}
-                            onPress={() => {
-                                updateMachineDispatch(activeModelMachine.machineID, {
-                                    agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
-                                    model: modelId,
-                                    ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
-                                });
-                                setModelPickerMachine(null);
-                            }}
-                        />
-                    ))}
+                    {filteredModels.map(modelId => {
+                        const label = dispatchModelLabel(activeSelectedAgent, modelId);
+                        return (
+                            <PickerSheetOption
+                                key={modelId}
+                                label={label}
+                                description={label !== modelId ? modelId : undefined}
+                                selected={activeSelectedModelKey === modelId}
+                                onPress={() => {
+                                    updateMachineDispatch(activeModelMachine.machineID, {
+                                        agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
+                                        model: modelId,
+                                        ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
+                                    });
+                                    setModelPickerMachine(null);
+                                }}
+                            />
+                        );
+                    })}
                     {modelSearch.trim() && !filteredModels.length ? (
                         <Text style={[muted, { paddingHorizontal: 24, paddingVertical: 12 }]}>没有匹配的模型</Text>
                     ) : null}

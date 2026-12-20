@@ -23,6 +23,7 @@ export type AutomationAgentCatalog = {
     /** Empty string = no effort flag passed to the CLI. */
     defaultEffort: string;
     modelEfforts?: Record<string, string[]>;
+    modelLabels?: Record<string, string>;
     currentModel?: string;
     codebuddy?: CodeBuddyOptionsDetails;
 };
@@ -116,9 +117,16 @@ export function buildAutomationCatalog(
     if (metadata?.agyModels) {
         const keys = metadata.agyModels.options.map(option => option.code);
         const current = metadata.agyModels.currentCode;
+        const currentLabel = current
+            ? metadata.agyModels.options.find(m => m.code === current)?.value ?? current
+            : undefined;
         const modelEfforts = Object.fromEntries(['default', ...keys].map(key => [key, agyDispatchModelEfforts(key, keys, current)]));
-        agents.push({ agent: 'agy', modelEfforts, ...(current ? { currentModel: current } : {}),
-        models: [{ key: 'default', name: metadata.agyModels.currentCode ?? 'Default model' },
+        const modelLabels = Object.fromEntries(metadata.agyModels.options
+            .filter(m => m.code !== 'default' && m.value && m.value !== m.code)
+            .map(m => [m.code, m.value]));
+        agents.push({ agent: 'agy', modelEfforts, ...(Object.keys(modelLabels).length ? { modelLabels } : {}),
+        ...(current ? { currentModel: current } : {}),
+        models: [{ key: 'default', name: currentLabel ?? 'Default model' },
             ...metadata.agyModels.options.filter(m => m.code !== 'default')
                 .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }))],
         // Stream JSON cannot enforce approvals. Never promote its ambient mode to bypass.

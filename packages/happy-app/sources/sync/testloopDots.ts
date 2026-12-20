@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
+import { dispatchModelOptionSchema, codeBuddyModelEfforts, defaultCodeBuddyEffort, resolveUniqueModelKey, workspaceCreationScopeSchema, workspaceCardTargetSchema, workspaceCloseoutChoice, workspaceDeliveryReceiptSchema, workspaceReleaseKindSchema } from '@slopus/happy-wire';
 
 export const TESTLOOP_DOTS_PREFIX = 'TESTLOOP_DOTS_V1\n';
 const uuid = z.string().uuid();
@@ -61,13 +61,35 @@ export const dotDispatchCatalog = z.object({
 });
 
 type DispatchCatalog = z.infer<typeof dotDispatchCatalog>;
+type DispatchAgentCatalog = DispatchCatalog['agents'][number];
 
-export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined, agent: DispatchCatalog['agents'][number] | undefined, model?: string) {
+export function resolveDispatchCatalogModel(agent: DispatchAgentCatalog | undefined, model?: string) {
+    if (!agent || !model) return { status: 'unavailable' as const };
+    const entries = [...new Set([...agent.models, agent.defaultModel])].map(id => {
+        const opt = agent.modelOptions?.find(item => item.model === id);
+        return { model: id, ...(opt?.label ? { label: opt.label } : {}), ...(opt?.aliases ? { aliases: opt.aliases } : {}) };
+    });
+    return resolveUniqueModelKey(model, entries, { matchSlugAlnum: agent.agent === 'agy' });
+}
+
+export function dispatchModelLabel(agent: DispatchAgentCatalog | undefined, model: string | undefined): string {
+    if (!model) return '';
+    if (!agent) return model;
+    const resolved = resolveDispatchCatalogModel(agent, model);
+    const canonical = resolved.status === 'matched' ? resolved.model : model;
+    const opt = agent.modelOptions?.find(item => item.model === canonical);
+    return opt?.label ?? model;
+}
+
+export function dispatchModelEfforts(catalog: DispatchCatalog | null | undefined, agent: DispatchAgentCatalog | undefined, model?: string) {
     if (!agent) return { values: [], defaultEffort: undefined, known: false };
-    const row = agent.modelOptions?.find(item => item.model === (model ?? agent.defaultModel));
+    const targetModel = model ?? agent.defaultModel;
+    const resolved = resolveDispatchCatalogModel(agent, targetModel);
+    const lookup = resolved.status === 'matched' ? resolved.model : targetModel;
+    const row = agent.modelOptions?.find(item => item.model === lookup);
     if (row) return { values: row.efforts ?? [], defaultEffort: row.defaultEffort, known: row.efforts !== undefined };
     if (agent.agent !== 'codebuddy') return { values: agent.efforts, defaultEffort: agent.defaultEffort, known: true };
-    const values = codeBuddyModelEfforts(catalog?.codebuddy, model ?? agent.defaultModel);
+    const values = codeBuddyModelEfforts(catalog?.codebuddy, lookup);
     return { values: values ?? [], defaultEffort: defaultCodeBuddyEffort(values), known: values !== undefined };
 }
 
@@ -134,6 +156,7 @@ const projectErrors: Record<string, string> = {
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
     WORKER_UNAVAILABLE: '目标机器当前离线或 Worker 未响应，暂无法校验默认执行器配置。',
     hosted_task_override_mismatch: '单次指定的机器、目录或模型与实际派活参数不一致。',
+    hosted_task_dot_default_unavailable: '本 Dot 保存的默认执行器或模型当前不可用或无法唯一映射，请更新默认配置或恢复跟随 Worker。',
     dot_clone_source_not_found: '未找到要复制的源 Dot，可能已被删除，请刷新列表后重试。',
     dot_clone_unsupported: '当前宿主版本尚未支持复制 Dot，请升级宿主后重试。',
     dot_clone_control_unavailable: '无法连接 Control 服务复制项目目录授权，请检查控制服务状态后重试。',

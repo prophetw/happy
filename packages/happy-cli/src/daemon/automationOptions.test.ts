@@ -116,4 +116,25 @@ describe('automation catalog parity with published Happy machine models', () => 
             models: [{ key: 'default' }], permissionModes: [{ key: 'default' }], efforts: [],
         });
     });
+
+    it('publishes stable AGY slug keys with human-readable modelLabels and variant efforts', () => {
+        const agyCatalog = buildAutomationCatalog({
+            ...metadata,
+            agyModels: {
+                options: [
+                    { code: 'gemini-4-neon-high', value: 'Gemini Neon (High)' },
+                    { code: 'gemini-4-neon-xhigh', value: 'Gemini Neon (XHigh)' },
+                ],
+                currentCode: 'gemini-4-neon-high',
+            },
+        } as any).find(a => a.agent === 'agy')!;
+        expect(agyCatalog.models.map(m => m.key)).toEqual(['default', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']);
+        expect(agyCatalog.models[0]?.name).toBe('Gemini Neon (High)');
+        expect(agyCatalog.modelLabels).toEqual({
+            'gemini-4-neon-high': 'Gemini Neon (High)',
+            'gemini-4-neon-xhigh': 'Gemini Neon (XHigh)',
+        });
+        expect(agyCatalog.modelEfforts?.['gemini-4-neon-high']).toEqual(['high']);
+        expect(agyCatalog.modelEfforts?.['gemini-4-neon-xhigh']).toEqual(['xhigh']);
+    });
 });

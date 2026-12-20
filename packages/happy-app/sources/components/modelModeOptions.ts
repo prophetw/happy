@@ -427,8 +427,13 @@ export function getDshModelModes(
 // existing effort picker carries `low`/`medium`/`high` independently, and happy-cli
 // resolves the pair to the exact display name `agy --model` accepts.
 export function getAgyModelModes(catalog?: MachineMetadata['agyModels'] | null): ModelMode[] {
-    if (catalog) return [{ key: 'default', name: catalog.currentCode ?? 'Default model', description: 'Agy default' },
-        ...mapMetadataOptions(catalog.options).filter(model => model.key !== 'default')];
+    if (catalog) {
+        const currentLabel = catalog.currentCode
+            ? catalog.options.find(option => option.code === catalog.currentCode)?.value ?? catalog.currentCode
+            : 'Default model';
+        return [{ key: 'default', name: currentLabel, description: 'Agy default' },
+            ...mapMetadataOptions(catalog.options).filter(model => model.key !== 'default')];
+    }
     return [
         { key: 'Gemini 3.8 Flash', name: 'Gemini 3.8 Flash', description: null, providerId: 'google', providerName: 'Google' },
         { key: 'Claude Sonnet 4.6 (Thinking)', name: 'Claude Sonnet 4.6 (Thinking)', description: null, providerId: 'anthropic', providerName: 'Anthropic' },

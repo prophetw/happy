@@ -312,4 +312,94 @@ describe('DotComposerDispatchBar', () => {
 
         await act(async () => renderer.unmount());
     });
+
+    it('displays human-readable AGY labels while persisting stable slug IDs and warns on unavailable saved defaults', async () => {
+        const agyConfig = sampleConfig();
+        agyConfig.machines[0] = {
+            ...agyConfig.machines[0]!,
+            defaultDispatch: { agent: 'agy', model: 'Gemini 4 Neon (High)', effort: 'high' },
+            rawCatalog: {
+                defaultAgent: 'codex',
+                agents: [
+                    {
+                        agent: 'agy',
+                        models: ['default', 'gemini-4-neon-high'],
+                        efforts: ['high'],
+                        defaultModel: 'default',
+                        defaultEffort: '',
+                        modelOptions: [
+                            { model: 'gemini-4-neon-high', label: 'Gemini Neon (High)', aliases: ['Gemini Neon (High)'], efforts: ['high'], defaultEffort: '' },
+                        ],
+                    },
+                ],
+            },
+        };
+        agyConfig.machines[0]!.catalog = agyConfig.machines[0]!.rawCatalog;
+        agyConfig.machines[1] = {
+            ...agyConfig.machines[1]!,
+            enabled: false,
+            taskBlocker: 'DOT_MACHINE_NOT_ALLOWED',
+            controlBlocker: null,
+        };
+        agyConfig.allowedMachines = ['machine-a', 'machine-c'];
+
+        const save = vi.fn(async () => true);
+        let renderer!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: 'dot-1',
+                editor: {
+                    scope: {},
+                    workspaceSessionId: 'ws-sess',
+                    blocked: false,
+                    editVersion: agyConfig.editVersion,
+                    loadConfig: vi.fn(async () => agyConfig),
+                    save,
+                    resultFor: () => undefined,
+                    checkReceipt: vi.fn(async () => {}),
+                },
+            }));
+        });
+
+        // Legacy saved default "Gemini 4 Neon (High)" renders as current display label "Gemini Neon (High)" without unavailable alert.
+        const text = allText(renderer.root);
+        expect(text).toContain('Gemini Neon (High)');
+        expect(text).not.toContain('当前不在该机可用目录中');
+        // Management page still shows disabled machine-b and allows toggling it back on!
+        expect(text).toContain('MiniNeo');
+        expect(text).toContain('本 Dot 已停用');
+        const toggleB = renderer.root.findByProps({ testID: 'dot-machine-toggle-machine-b' });
+        expect(toggleB.props.value).toBe(false);
+        await act(async () => { toggleB.props.onValueChange(true); });
+        const saveBtn = renderer.root.findByProps({ testID: 'dot-machines-save' });
+        await act(async () => { await saveBtn.props.onPress(); });
+        expect(save).toHaveBeenCalledWith(expect.any(String), agyConfig.editVersion, {
+            allowedMachines: ['machine-a', 'machine-b', 'machine-c'],
+        });
+
+        // Truly unavailable saved model surfaces explicit warning in UI.
+        agyConfig.machines[0]!.defaultDispatch = { agent: 'agy', model: 'Gemini Unknown (High)', effort: 'high' };
+        let rendererBad!: ReturnType<typeof create>;
+        await act(async () => {
+            rendererBad = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: 'dot-1',
+                editor: {
+                    scope: {},
+                    workspaceSessionId: 'ws-sess',
+                    blocked: false,
+                    editVersion: agyConfig.editVersion,
+                    loadConfig: vi.fn(async () => agyConfig),
+                    save: vi.fn(async () => true),
+                    resultFor: () => undefined,
+                    checkReceipt: vi.fn(async () => {}),
+                },
+            }));
+        });
+        expect(allText(rendererBad.root)).toContain('已保存的默认模型「Gemini Unknown (High)」当前不在该机可用目录中');
+
+        await act(async () => {
+            renderer.unmount();
+            rendererBad.unmount();
+        });
+    });
 });

@@ -422,6 +422,23 @@ describe('ApiMachineClient keepalive availability republish', () => {
         client.shutdown();
     });
 
+    it('prefers stable AGY slugs as agyModels.options[].code while preserving display names in value', async () => {
+        vi.useFakeTimers();
+        mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));
+        mockDetectCLIAvailability.mockReturnValue(availabilityWith({ agy: true }));
+        mockDiscoverAgyModels.mockResolvedValue([
+            { code: 'Gemini Neon (High)', value: 'Gemini Neon (High)', slug: 'gemini-4-neon-high', description: null },
+        ]);
+        const machine = makeMachine(), client = new ApiMachineClient('fake-token', machine);
+        vi.spyOn(client, 'updateMachineMetadata').mockImplementation(async handler => { machine.metadata = handler(machine.metadata); });
+        client.connect(); emitSocketEvent('connect'); await vi.advanceTimersByTimeAsync(0);
+        expect(machine.metadata.agyModels?.options).toEqual([
+            { code: 'gemini-4-neon-high', value: 'Gemini Neon (High)', description: null },
+        ]);
+        expect(machine.metadata.agyModels?.currentCode).toBe('gemini-4-neon-high');
+        client.shutdown();
+    });
+
     it('refreshes Codex models every five minutes and retains the catalog on failure', async () => {
         vi.useFakeTimers();
         mockSocket.emitWithAck.mockImplementation(() => new Promise(() => {}));

@@ -28,13 +28,82 @@ export function dotDispatchMachineKey(machineId: string): string {
 
 // Per-model exceptions to the executor-wide launch options. Missing efforts means unconfirmed.
 const launchID = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
+const launchModel = z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/);
 export const dispatchModelOptionSchema = z.object({
-    model: z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/),
+    model: launchModel,
+    label: z.string().min(1).max(256).optional(),
+    aliases: z.array(launchModel).max(16).optional(),
     efforts: z.array(launchID).max(32).optional(),
     defaultEffort: launchID.or(z.literal('')),
     selectable: z.literal(false).optional(),
 }).strict();
 export const dispatchModelOptionsSchema = z.array(dispatchModelOptionSchema.extend({ agent: launchID })).max(8 * 257);
+
+export type ModelIdentityCandidate = {
+    model: string;
+    label?: string;
+    aliases?: readonly string[];
+};
+
+export type UniqueModelResolution =
+    | { status: 'matched'; model: string; via: 'exact' | 'label' | 'alias' | 'slug' }
+    | { status: 'ambiguous'; candidates: string[] }
+    | { status: 'unavailable' };
+
+/** Strip punctuation/whitespace and lowercase for exact alphanumeric identity comparison (never fuzzy). */
+export function alnumModelKey(value: string): string {
+    return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Resolve a saved or requested model string against a live agent catalog without fuzzy guessing.
+ * - "default" ONLY matches exact "default" (never aliases to a named model or vice versa).
+ * - Exact canonical model ID always wins.
+ * - Otherwise matches exact display label, explicit aliases, or (when enabled for slug-backed
+ *   executors like AGY) exact alphanumeric-only equality with the canonical slug ID.
+ * - Only a strictly unique match (length === 1) succeeds; >1 returns ambiguous, 0 returns unavailable.
+ */
+export function resolveUniqueModelKey(
+    requested: string,
+    entries: readonly ModelIdentityCandidate[],
+    options?: { matchSlugAlnum?: boolean },
+): UniqueModelResolution {
+    const trimmed = requested.trim();
+    if (!trimmed) return { status: 'unavailable' };
+    if (trimmed === 'default') {
+        return entries.some(e => e.model === 'default')
+            ? { status: 'matched', model: 'default', via: 'exact' }
+            : { status: 'unavailable' };
+    }
+    if (entries.some(e => e.model === trimmed)) {
+        return { status: 'matched', model: trimmed, via: 'exact' };
+    }
+    const named = entries.filter(e => e.model !== 'default');
+    const collect = (predicate: (entry: ModelIdentityCandidate) => boolean) => {
+        const seen = new Set<string>();
+        for (const entry of named) {
+            if (predicate(entry)) seen.add(entry.model);
+        }
+        return [...seen];
+    };
+    const labelMatches = collect(e => Boolean(e.label && e.label === trimmed));
+    if (labelMatches.length === 1) return { status: 'matched', model: labelMatches[0]!, via: 'label' };
+    if (labelMatches.length > 1) return { status: 'ambiguous', candidates: labelMatches };
+
+    const aliasMatches = collect(e => Boolean(e.aliases?.includes(trimmed)));
+    if (aliasMatches.length === 1) return { status: 'matched', model: aliasMatches[0]!, via: 'alias' };
+    if (aliasMatches.length > 1) return { status: 'ambiguous', candidates: aliasMatches };
+
+    if (options?.matchSlugAlnum) {
+        const key = alnumModelKey(trimmed);
+        if (key) {
+            const slugMatches = collect(e => alnumModelKey(e.model) === key);
+            if (slugMatches.length === 1) return { status: 'matched', model: slugMatches[0]!, via: 'slug' };
+            if (slugMatches.length > 1) return { status: 'ambiguous', candidates: slugMatches };
+        }
+    }
+    return { status: 'unavailable' };
+}
 
 const policyKey = z.string().min(1).max(256);
 const effortKey = z.string().min(1).max(128);

@@ -3,7 +3,7 @@ import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, Text
 import { useUnistyles } from 'react-native-unistyles';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig, DotDispatchMachineItem } from '@/sync/dotsWorkspaceRead';
-import { dispatchModelEfforts } from '@/sync/testloopDots';
+import { dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel } from '@/sync/testloopDots';
 import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines } from '@/sync/storage';
 import { dotPanelColors } from './dotPanelColors';
@@ -86,9 +86,11 @@ export function DotComposerDispatchBar({
                 parts.push(m ? machineLabel(m.machineID, m.name) : activeOverride.machineID.slice(0, 8));
             }
             if (activeOverride.directory) parts.push(shortDir(activeOverride.directory));
+            const mCatalog = selectedMachineForSummary?.catalog ?? selectedMachineForSummary?.rawCatalog;
+            const mAgent = mCatalog?.agents.find(a => a.agent === (activeOverride.agent ?? selectedMachineForSummary?.defaultDispatch?.agent ?? mCatalog.defaultAgent));
             const exec = [
                 activeOverride.agent ? executorLabel(activeOverride.agent) : undefined,
-                activeOverride.model,
+                activeOverride.model ? dispatchModelLabel(mAgent, activeOverride.model) : undefined,
                 activeOverride.effort,
             ].filter(Boolean).join('/');
             if (exec) parts.push(exec);
@@ -96,8 +98,16 @@ export function DotComposerDispatchBar({
         }
         if (selectedMachineForSummary) {
             const name = machineLabel(selectedMachineForSummary.machineID, selectedMachineForSummary.name);
+            const mCatalog = selectedMachineForSummary.catalog ?? selectedMachineForSummary.rawCatalog;
+            const mAgent = selectedMachineForSummary.defaultDispatch
+                ? mCatalog?.agents.find(a => a.agent === selectedMachineForSummary.defaultDispatch!.agent)
+                : undefined;
             const exec = selectedMachineForSummary.defaultDispatch
-                ? [executorLabel(selectedMachineForSummary.defaultDispatch.agent), selectedMachineForSummary.defaultDispatch.model, selectedMachineForSummary.defaultDispatch.effort].filter(Boolean).join('/')
+                ? [
+                    executorLabel(selectedMachineForSummary.defaultDispatch.agent),
+                    selectedMachineForSummary.defaultDispatch.model ? dispatchModelLabel(mAgent, selectedMachineForSummary.defaultDispatch.model) : undefined,
+                    selectedMachineForSummary.defaultDispatch.effort,
+                ].filter(Boolean).join('/')
                 : '跟随 Worker';
             return `默认：${name}${selectedMachineForSummary.isController ? ' [主控]' : ''} · ${exec}`;
         }
@@ -310,15 +320,19 @@ export function DotComposerDispatchBar({
                                             selected: !draft.model,
                                             testID: 'dot-override-model-default',
                                         })}
-                                        {draftModels.slice(0, 12).map(modelId => chip(modelId, () => setDraft(prev => ({
-                                            ...prev,
-                                            agent: prev.agent ?? draftAgentEntry?.agent,
-                                            model: modelId,
-                                        })), {
-                                            key: modelId,
-                                            selected: draft.model === modelId,
-                                            testID: `dot-override-model-${modelId}`,
-                                        }))}
+                                        {draftModels.slice(0, 12).map(modelId => {
+                                            const resolvedDraft = draft.model ? resolveDispatchCatalogModel(draftAgentEntry, draft.model) : undefined;
+                                            const selectedKey = resolvedDraft?.status === 'matched' ? resolvedDraft.model : draft.model;
+                                            return chip(dispatchModelLabel(draftAgentEntry, modelId), () => setDraft(prev => ({
+                                                ...prev,
+                                                agent: prev.agent ?? draftAgentEntry?.agent,
+                                                model: modelId,
+                                            })), {
+                                                key: modelId,
+                                                selected: selectedKey === modelId,
+                                                testID: `dot-override-model-${modelId}`,
+                                            });
+                                        })}
                                     </View>
                                 </View>
                             )}

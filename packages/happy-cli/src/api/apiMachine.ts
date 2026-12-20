@@ -1027,11 +1027,12 @@ export class ApiMachineClient {
             refresh('agy', async () => {
                 const models = await discoverAgyModels({ fallback: 'none' });
                 if (!models.length) return undefined;
-                const options = models.map(m => ({ code: m.code, value: m.value, description: m.description ?? null }));
+                const options = models.map(m => ({ code: m.slug ?? m.code, value: m.value, description: m.description ?? null }));
                 const engine = await readSettings().then(settings => defaultAgyLaunchEngine(process.cwd(),
                     parseAgyEngine(process.env.HAPPY_AGY_ENGINE) ?? parseAgyEngine(settings.agyEngine), 'default')).catch(() => null);
+                const sdkDefault = options.find(option => option.code === DEFAULT_AGY_MODEL || option.value === DEFAULT_AGY_MODEL)?.code ?? null;
                 const currentCode = engine === 'stream-json' ? defaultAgyStreamModel(options) ?? null
-                    : engine === 'sdk' && options.some(option => option.code === DEFAULT_AGY_MODEL) ? DEFAULT_AGY_MODEL : null;
+                    : engine === 'sdk' ? sdkDefault : null;
                 if (!engine) return undefined;
                 return { agyModels: { options, currentCode, detectedAt: Date.now() }, agyRequiresBypass: engine === 'stream-json' };
             }),
