@@ -108,7 +108,7 @@ def user_manager():
     require(bus.is_socket() and bus.lstat().st_uid == 1000, 'USER_MANAGER_UNAVAILABLE')
     os.environ.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(bus),
                       PATH='/home/dev/.local/share/pnpm/nodejs/22.22.0/bin:/usr/bin:/bin',
-                      GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes')
+                      GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10')
     os.umask(0o077)
 
 
@@ -298,15 +298,28 @@ def _verify_remote_git(git_cfg, stages, runner=subprocess.run):
     expected_url = str(git_cfg['expectedRemoteUrl'])
     base_cmd = ['/usr/bin/git', '-C', repo]
 
-    def git_out(args, err_code):
-        proc = runner(base_cmd + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+    def git_out(args, err_code, extra_env=None):
+        run_kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        if extra_env:
+            run_kw['env'] = {**os.environ, **extra_env}
+        proc = runner(base_cmd + args, **run_kw)
         if proc.returncode != 0:
             raise RuntimeError(err_code)
         return proc.stdout.strip()
 
     actual_url = git_out(['remote', 'get-url', '--push', remote], 'UNEXPECTED_FORK_REMOTE')
     require(actual_url == expected_url, 'UNEXPECTED_FORK_REMOTE')
-    tip_line = git_out(['ls-remote', '--exit-code', remote, f'refs/heads/{branch}'], 'REMOTE_REF_UNAVAILABLE')
+    ls_args = ['ls-remote', '--exit-code', remote, f'refs/heads/{branch}']
+    try:
+        tip_line = git_out(ls_args, 'REMOTE_REF_UNAVAILABLE')
+    except (RuntimeError, subprocess.TimeoutExpired):
+        if not expected_url.startswith('git@github.com:'):
+            raise
+        tip_line = git_out(
+            ls_args,
+            'REMOTE_REF_UNAVAILABLE',
+            extra_env={'GIT_SSH_COMMAND': '/usr/bin/ssh -o BatchMode=yes -o Hostname=ssh.github.com -p 443 -o ConnectTimeout=15'},
+        )
     parts = tip_line.split()
     require(len(parts) >= 2 and COMMIT_RE.fullmatch(parts[0]), 'REMOTE_REF_UNAVAILABLE')
     remote_tip = parts[0]
@@ -1552,7 +1565,7 @@ def main(argv=None):
         return 0
     if args.verify_manifest:
         require(os.geteuid() != 0, 'DEV_USER_REQUIRED')
-        os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes')
+        os.environ.update(GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=10')
         manifest_path = _verify_regular_file(args.verify_manifest, 'MANIFEST_UNREADABLE')
         manifest = read_json(manifest_path)
         machine_id = Path(env['machineIdFile']).read_text().strip()
