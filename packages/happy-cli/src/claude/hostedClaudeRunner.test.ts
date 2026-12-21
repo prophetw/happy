@@ -17,12 +17,14 @@ import {
 } from '../codex/hostedDotState';
 import {
     clearHostedDot,
+    recoverHostedDot,
     prepareHostedDotClear,
     startHostedDot,
 } from '../codex/hostedDotLifecycle';
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from '../codex/hostedDotStorage';
 
 const h = vi.hoisted(() => ({
+    onSessionInfo: undefined as (() => Promise<void>) | undefined,
     onResume: undefined as ((q: import('@anthropic-ai/claude-agent-sdk').Query) => void) | undefined,
     dotId: undefined as string | undefined,
     metadata: [] as any[],
@@ -36,7 +38,11 @@ const h = vi.hoisted(() => ({
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async importOriginal => {
     const sdk = await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>();
-    return { ...sdk, query(args: Parameters<typeof sdk.query>[0]) {
+    return { ...sdk, async getSessionInfo(...args: Parameters<typeof sdk.getSessionInfo>) {
+        const info = await sdk.getSessionInfo(...args);
+        await h.onSessionInfo?.();
+        return info;
+    }, query(args: Parameters<typeof sdk.query>[0]) {
         const q = sdk.query(args);
         if (args.options?.resume) h.onResume?.(q);
         return q;
@@ -104,6 +110,7 @@ vi.mock('../api/apiSession', () => ({
     },
 }));
 
+import * as claudeRunner from './hostedClaudeRunner';
 import { main as hostedDotCliMain, runHostedDot } from '../codex/hostedDotMain';
 import {
     buildClaudeChildEnv,
@@ -523,11 +530,20 @@ describe('Hosted Claude Code Dot Runner', () => {
         }
     }, 30000);
 
-    it.each(['stop', 'catalog timeout'])('closes real SDK initialization with a silent CLI (%s)', async mode => {
+    it.each(['stop', 'catalog timeout', 'MCP stop'])('closes real SDK control requests with a silent CLI (%s)', async mode => {
         const f = createBaseFixture();
         const peer = join(f.dir, 'silent.mjs'), started = join(f.dir, 'started');
+        const afterInit = mode === 'MCP stop';
         writeFileSync(peer, `import {writeFileSync} from 'node:fs';
-            process.stdin.on('data', () => writeFileSync(${JSON.stringify(started)}, String(process.pid)));`);
+            import {createInterface} from 'node:readline';
+            for await (const line of createInterface({input:process.stdin})) {
+                const {request_id, request} = JSON.parse(line);
+                if (${afterInit} && request?.subtype === 'initialize')
+                    console.log(JSON.stringify({type:'control_response', response:{subtype:'success', request_id,
+                        response:{pid:process.pid,models:[{value:'sonnet'}]}}}));
+                else if (request?.subtype === '${afterInit ? 'mcp_status' : 'initialize'}')
+                    writeFileSync(${JSON.stringify(started)}, String(process.pid));
+            }`);
         if (mode === 'catalog timeout') {
             const clock = vi.spyOn(performance, 'now').mockImplementation(() => existsSync(started) ? 31_000 : 0);
             try {
@@ -539,6 +555,11 @@ describe('Hosted Claude Code Dot Runner', () => {
             return;
         }
         f.config.executable = peer;
+        if (afterInit) {
+            f.setGateway({ 'happy_mcp-project': { command: process.execPath, args: [peer], startup_timeout_sec: 30,
+                tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' } });
+            h.rows.push(textRow(1, 'pending gateway'));
+        }
         const running = f.start();
         try {
             await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5000 });
@@ -547,11 +568,11 @@ describe('Hosted Claude Code Dot Runner', () => {
             await vi.waitFor(() => expect(f.state().status).toBe('stopped'), { timeout: 2000 });
             await running;
             await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
-            expect(f.state().inputs).toEqual([]);
+            expect(f.state().inputs.map((row: { status: string }) => row.status)).toEqual(afterInit ? ['queued'] : []);
         } finally { await f.stop(); }
     });
 
-    it('fences cold Claude resume before dispatch without project MCP, then retries exactly once', async () => {
+    async function coldFixture() {
         let replyCount = 0;
         const peer = await startAnthropicPeer(async (req, res) => {
             if (!req.url.startsWith('/v1/messages')) { res.writeHead(404).end(); return; }
@@ -570,6 +591,143 @@ describe('Hosted Claude Code Dot Runner', () => {
         const f = createBaseFixture({ baseUrl: peer.baseUrl, withApiKey: true, instruction: 'cold identity test' });
         const requests = () => peer.requests.filter(r => JSON.stringify(r.body?.system ?? '').includes('cold identity test')
             && JSON.stringify(r.body?.messages ?? '').includes('held input'));
+        return { f, peer, requests };
+    }
+
+    it('invalidates a disconnected lookup and ignores a replaced query catalog on the same backend', async () => {
+        const { f, peer } = await coldFixture();
+        const capture = vi.spyOn(claudeRunner, 'createClaudeHostedBackend');
+        let release!: () => void;
+        try {
+            vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
+            f.start();
+            h.rows.push(textRow(1, 'before unload'));
+            await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 20000 });
+            const backend = capture.mock.results[0].value;
+            const opened = vi.fn();
+            h.onResume = opened;
+            h.onSessionInfo = () => new Promise<void>(resolve => { release = resolve; });
+            const lookup = backend.reconnectAndResume({});
+            await vi.waitFor(() => expect(release).toBeDefined());
+            await backend.disconnect();
+            release();
+            await expect(lookup).rejects.toThrow('hosted_native_thread_mismatch');
+            expect(opened).not.toHaveBeenCalled();
+
+            h.onSessionInfo = undefined;
+            opened.mockImplementationOnce(q => {
+                q.supportedModels = () => new Promise(resolve => { release = () => resolve([]); });
+            });
+            await backend.reconnectAndResume({});
+            const stale = backend.readModels().catch((error: Error) => error);
+            await backend.reconnectAndResume({});
+            release();
+            expect(await stale).toMatchObject({ message: 'hosted_native_thread_mismatch' });
+            expect((await backend.readModels()).length).toBeGreaterThan(0);
+            expect(opened).toHaveBeenCalledTimes(2);
+        } finally {
+            release?.();
+            capture.mockRestore();
+            h.onSessionInfo = h.onResume = undefined;
+            await f.stop();
+            await peer.close();
+        }
+    }, 30000);
+
+    it.each(['session stop', 'session race', 'session timeout', 'models stop', 'models race', 'models timeout'])(
+        'bounds a pending Claude recovery read (%s) and ignores it after retry', async scenario => {
+            const models = scenario.startsWith('models');
+            const stopping = !scenario.endsWith('timeout');
+            const { f, peer, requests } = await coldFixture();
+            const listeners = process.listenerCount('SIGTERM');
+            let release!: () => void, fail!: (error: Error) => void;
+            const pending = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+            let entered = false, created = 0, closed = 0, pid: number | undefined;
+            try {
+                vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
+                f.start();
+                h.rows.push(textRow(1, 'before unload'));
+                await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 20000 });
+                vi.unstubAllEnvs();
+                const id = f.state().threadId;
+                h.rows.push(textRow(2, 'held input'));
+                h.onMessage!(h.rows[1]);
+                await f.stop();
+                expect(f.state().inputs[1].status).toBe('queued');
+                // Without a cached catalog the producer must also read models on restart.
+                if (models) rmSync(join(f.data, 'models.json'));
+                else h.onSessionInfo = () => { entered = true; return pending; };
+                h.onResume = q => {
+                    created++;
+                    const close = q.close.bind(q);
+                    q.close = () => { closed++; close(); };
+                    if (!models || created > 1) return;
+                    const read = q.supportedModels.bind(q);
+                    q.supportedModels = async () => {
+                        const infos = await read();
+                        pid = (await q.initializationResult() as { pid?: number }).pid;
+                        entered = true;
+                        await pending;
+                        return infos;
+                    };
+                };
+                const finished = f.start().catch(error => error);
+                await vi.waitFor(() => expect(entered).toBe(true), { timeout: 10000 });
+                if (stopping) {
+                    void f.stop();
+                    if (scenario.endsWith('race')) release();
+                    await vi.waitFor(() => expect(f.state().status).toBe('stopped'), { timeout: 2000 });
+                    await finished;
+                } else {
+                    await vi.waitFor(() => expect(f.state().error).toBe(models
+                        ? 'hosted_claude_initialization_timeout' : 'hosted_mcp_refresh_failed'), { timeout: 33000 });
+                    if (models) {
+                        expect(await finished).toBeInstanceOf(Error);
+                        const { directory, dotId, sessionId } = f.config;
+                        const binding = { directory, dotId, sessionId };
+                        // Vitest stays alive after runHostedDot exits. Simulate a prior boot
+                        // only after confirming recovery refuses the still-live owner.
+                        expect(recoverHostedDot(binding)).toMatchObject({ recovered: false, reason: 'running' });
+                        const saved = f.state();
+                        saved.authority.producer.boot = randomUUID();
+                        saveHostedStorage(join(directory, 'state.json'), saved);
+                        expect(recoverHostedDot(binding)).toMatchObject({ recovered: true });
+                    } else await f.stop();
+                }
+                expect(f.state()).toMatchObject({ nativeUnloaded: true, threadId: id });
+                expect(f.state().inputs[1]).toMatchObject({ status: 'queued' });
+                expect(created).toBe(models ? 1 : 0);
+                expect(closed).toBe(created);
+                if (models) {
+                    expect(existsSync(join(f.data, 'models.json'))).toBe(false);
+                    await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(/ESRCH/));
+                }
+                expect(process.listenerCount('SIGTERM')).toBe(listeners);
+                expect(requests()).toHaveLength(0);
+                h.onSessionInfo = undefined;
+                f.start();
+                await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 15000 });
+                if (stopping) release();
+                else fail(Error('late rejection'));
+                await new Promise(resolve => setTimeout(resolve, 200));
+                expect(created - closed).toBe(1);
+                expect(f.state().threadId).toBe(id);
+                expect(requests()).toHaveLength(1);
+                expect(JSON.stringify(requests()[0].body.messages)).toContain('before unload');
+                await f.stop();
+                expect(closed).toBe(created);
+                expect(process.listenerCount('SIGTERM')).toBe(listeners);
+            } finally {
+                h.onSessionInfo = undefined;
+                release();
+                await f.stop().catch(() => {});
+                h.onResume = undefined;
+                await peer.close();
+            }
+        }, 75000);
+
+    it('fences cold Claude resume before dispatch without project MCP, then retries exactly once', async () => {
+        const { f, peer, requests } = await coldFixture();
         try {
             vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
             f.start();

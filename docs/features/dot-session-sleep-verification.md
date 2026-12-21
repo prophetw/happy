@@ -119,6 +119,34 @@ GIT_ALLOW_PROTOCOL=file python3 -I -B ../../deploy/automation/worker-release.tes
 
 隔离发布准备使用临时 CLI 副本、现有工作区依赖和 pkgroll。构建提示空块、包外入口和打入依赖等警告。`node scripts/verify-agent-bundle.mjs` 检查 109 个文件，未发现外部 happy-agent 依赖。`node --check` 检查 `bin/{happy,happy-hosted-dot,happy-control-worker}.mjs` 和 `dist/{index,daemon/automationMain,codex/hostedDotMain}.mjs`。Hosted Dot 的 `--models` 入口从本地模拟 RPC 读回一个测试模型。Worker 五项演练使用隔离仓库和模拟服务管理器，覆盖入口清单、中断、PID 复用、重试和回退。未切换线上，未验证 Windows 本人 OAuth 首用、真实调度投递或线上 PSS。
 
+### 复核 7ac1b5d4 的 Claude 恢复等待（2026-12-21）
+
+父提交 `7ac1b5d4b51d91820563b9ffb809036af1e49c7c`。在只读快照根目录用 Bash 复算本轮 4 个源码和测试文件的联合摘要，应为 `19ff5b1a5df64bd2dcb9c9156493347677509f50d00faf140b0cb2d63b27a577`。无需 Git 或 Node。整树身份另用交付的 SHA 和 tree 核对。
+
+```bash
+sha256sum packages/happy-cli/src/claude/hostedClaudeRunner{,.test}.ts \
+  packages/happy-cli/src/codex/{hostedDotMain,hostedDotLifecycle}.ts | sha256sum
+grep -nE 'waitForRecovery|bounds a pending|invalidates a disconnected|closes real SDK' \
+  packages/happy-cli/src/claude/hostedClaudeRunner{,.test}.ts
+```
+
+- 原版从 `runHostedDot` 冷恢复，在真实会话查询或模型读取返回后注入挂起。两条路径主动停止 31 秒后仍未退出。迟到成功时，会话查询多建了一个 Query，真实 CLI 下此次仍保留卸载标记。模型读取一路则清除了标记。
+- 候选沿用每 100 毫秒检查停止、单次等待上限 30 秒的逻辑。查询前沿用本次输入队列标识归属，断开即失效。两处分别覆盖停止、同一轮完成竞态、实等超时。停止在 2 秒断言内生效。查询未确认时零建连，模型读取超时后原 Query 关闭，PID 消失，输入留队。重试后再让旧请求成功或拒绝，仍只派发一次并含原上下文。另测同一后端替换连接，旧目录结果失效，新连接可用。检查每次结束的 SIGTERM 监听数和 Query 开关次数。
+- 本机 Claude SDK 0.3.295 的 `supportedModels()` 直接读取初始化结果的 models。初始化后单独挂起属于故障注入。真实 SDK 配静默进程测试无初始化响应、目录超时和仅初始化后不响应 MCP 状态请求，均核对退出。独立目录探测加速时钟。Claude Code 2.1.348 使用回环模型、模拟 Relay。生命周期重试先验证拒绝活跃进程，再在夹具账本模拟上次启动身份已失效。SDK 会话文件读取无中止参数，超时只停止等待并丢弃迟到结果。
+
+有依赖的 Linux 检出沿用上节临时配置和 `runlocal`，在 `packages/happy-cli` 执行。原版对照在独立临时副本中仅替换本测试文件，前两个名称匹配的 7 项均失败。候选类型检查通过，Claude 整组 25 项通过，随后补测的静默 MCP 场景也通过。其余 7 个文件 133 项通过。按用例去重共 159 项。
+
+```bash
+pnpm run typecheck
+runlocal src/claude/hostedClaudeRunner.test.ts -t 'bounds a pending|invalidates a disconnected|closes real SDK'
+runlocal src/claude/hostedClaudeRunner.test.ts
+GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) runlocal \
+  src/codex/{hostedDotMain,hostedDotLifecycle,hostedDotMcpRefresh,hostedInputCheckpoint,hostedTaskRetention}.test.ts \
+  src/agyStream/{hostedAgyRunner,hostedAgyTransport}.test.ts
+```
+
+原版和候选在隔离 CLI 副本使用相同依赖执行 pkgroll 和 `node scripts/verify-agent-bundle.mjs`，日志逐字相同。各检查 109 个文件，92 个运行时文件未发现 happy-agent、jose 或 @modelcontextprotocol/server 的外部导入。警告涉及 bin 位于 dist 外、声明空块、依赖打包和未使用的导入。两版实际运行 CLI 版本查询、MCP stdio 初始化、Hosted Claude `--models` 均成功，模型各 5 个。Worker 仅导入检查两个入口函数，未启动服务。
+
 ## 普通后台会话
 
 普通后台会话由手机或 Web 通过 daemon 创建。在 Linux 上，Claude Code、Codex、CodeBuddy 和原生 AGY 可以在完成一轮、确认 Relay 输出收据并核对空闲后休眠，默认持续空闲 30 分钟。留在原对话发普通消息即可续办。会话与原生上下文仍保存在各自原位置。手动归档和工作区关闭继续走各自的入口。

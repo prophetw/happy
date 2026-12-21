@@ -1086,7 +1086,9 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         // model still needs the normal native capability check.
         if (state.nativeUnloaded && supports(settings)) taskServersDigest = undefined;
         else {
-            delete state.nativeUnloaded;
+            // Keep the sleeping Claude checkpoint until the original session
+            // and its uncached model catalog have both been confirmed.
+            if (runner !== 'claude' || !hostedThreadHasDispatchedInput(state)) delete state.nativeUnloaded;
             await backend.connect(taskServers);
             models = await backend.readModels();
             validateSettings(settings);
@@ -1094,6 +1096,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 await backend.applySettings(settings);
             }
             if (!deferredNativeRecovery) await backend.recoverNativeThread(taskServers);
+            if (runner === 'claude' && backendHost.isStopping()) throw Error('hosted_claude_initialization_stopped');
+            delete state.nativeUnloaded;
         }
         const api = await ApiClient.create(credentials, { serverUrl: config.serverUrl });
         const attached = await api.attachSession({ sessionId: config.sessionId, encryptionKey: key, encryptionVariant: 'dataKey',
@@ -1215,6 +1219,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     if (runner === 'codex') taskServersDigest = undefined;
                     if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
                     if (state.nativeUnloaded) {
+                        if (backendHost.isStopping()) return false;
                         delete state.nativeUnloaded;
                         persist();
                     }

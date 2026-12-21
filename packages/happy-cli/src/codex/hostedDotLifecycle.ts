@@ -25,7 +25,7 @@ const Clear = Binding.extend({
 }).refine(value => [value.codexHome, value.claudeHome, value.agyHome].filter(Boolean).length === 1, 'hosted_lifecycle_clear_home_invalid');
 type ClearRequest = z.infer<typeof Clear>;
 const settingsSchema = hostedDotSettingsSchema;
-const recoverable = new Set(['hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed']);
+const recoverable = new Set(['hosted_start_or_recovery_failed', 'hosted_mcp_refresh_failed', 'hosted_claude_initialization_timeout']);
 const uncertain = new Set(['dispatching', 'accepted', 'unknown']);
 const settledInputs = new Set(['completed', 'interrupted', 'rejected', 'failed']);
 const backoff = [0, 30_000, 120_000, 600_000, 1_800_000];

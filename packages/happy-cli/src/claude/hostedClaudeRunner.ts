@@ -386,19 +386,22 @@ export function resolveRequestedClaudeModel(
 
 // SDK supportedModels() and initializationResult() share the control handshake.
 // A silent CLI can leave both pending even after a producer stop request.
-async function waitForClaudeInitialization<T>(result: Promise<T>, stopping?: () => boolean): Promise<T> {
+async function waitForClaude<T>(result: Promise<T>, check?: () => void): Promise<T> {
     const deadline = performance.now() + 30_000;
     let timer: ReturnType<typeof setInterval> | undefined;
     const interrupted = new Promise<never>((_, reject) => {
         timer = setInterval(() => {
             try {
-                if (stopping?.()) reject(Error('hosted_claude_initialization_stopped'));
-                else if (performance.now() >= deadline) reject(Error('hosted_claude_initialization_timeout'));
+                check?.();
+                if (performance.now() >= deadline) reject(Error('hosted_claude_initialization_timeout'));
             } catch (error) { reject(error); }
         }, 100);
     });
-    try { return await Promise.race([result, interrupted]); }
-    finally { clearInterval(timer); }
+    try {
+        const value = await Promise.race([result, interrupted]);
+        check?.();
+        return value;
+    } finally { clearInterval(timer); }
 }
 
 export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<HostedModelOption[]> {
@@ -432,7 +435,7 @@ export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<Hosted
         },
     });
     try {
-        const infos = await waitForClaudeInitialization(probe.supportedModels());
+        const infos = await waitForClaude(probe.supportedModels());
         const options = buildClaudeHostedModelCatalog({
             infos,
             env,
@@ -766,6 +769,17 @@ class ClaudeHostedBackend implements HostedDotBackend {
         }
     }
 
+    // Session reads do not take an AbortSignal. Fence the result before using
+    // it, including when stop and completion arrive in the same polling interval.
+    private waitForRecovery<T>(result: Promise<T>): Promise<T> {
+        const queue = this.inputQueue, threadId = this.host.state.threadId;
+        return waitForClaude(result, () => {
+            if (this.host.isStopping()) throw Error('hosted_claude_initialization_stopped');
+            if (this.inputQueue !== queue || this.host.state.threadId !== threadId)
+                throw Error('hosted_native_thread_mismatch');
+        });
+    }
+
     private async openQuery(opts: {
         mode: 'start' | 'resume';
         threadId: string;
@@ -773,9 +787,20 @@ class ClaudeHostedBackend implements HostedDotBackend {
         instructions: string;
         settings?: HostedDotSettings;
     }): Promise<void> {
-        if (opts.mode === 'resume' && (await getSessionInfo(opts.threadId, { dir: this.workspaceDir }))?.sessionId !== opts.threadId) {
-            throw Error('hosted_native_thread_mismatch');
+        if (this.currentQuery) throw Error('hosted_claude_already_connected');
+        // Reserve the same queue disconnect() invalidates, even before a Query exists.
+        const queue = new AsyncMessageQueue();
+        if (opts.mode === 'resume') {
+            this.inputQueue = queue;
+            try {
+                const info = await this.waitForRecovery(getSessionInfo(opts.threadId, { dir: this.workspaceDir }));
+                if (this.inputQueue !== queue || info?.sessionId !== opts.threadId || this.host.state.threadId !== opts.threadId)
+                    throw Error('hosted_native_thread_mismatch');
+            } finally {
+                if (this.inputQueue === queue) this.inputQueue = undefined;
+            }
         }
+        if (this.host.isStopping()) throw Error('hosted_claude_initialization_stopped');
         const mcpServers = toClaudeMcpServers(opts.servers);
         this.projectCatalogNeedsResume = false;
         this.activeMcpServers = mcpServers;
@@ -797,7 +822,6 @@ class ClaudeHostedBackend implements HostedDotBackend {
         this.cachedEnv = env;
         this.cachedSettings = claudeSettings;
         this.activeQuerySettings = { ...settings };
-        const queue = new AsyncMessageQueue();
         const q = query({
             prompt: queue.stream(),
             options: {
@@ -863,7 +887,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
         try {
             // system/init follows the first prompt. Claude 2.1.348 reports the
             // registered PID in the control response available before input.
-            const init = await waitForClaudeInitialization(q.initializationResult(), () => this.host.isStopping()) as { session_id?: string; pid?: number };
+            const init = await this.waitForRecovery(q.initializationResult()) as { session_id?: string; pid?: number };
             if (this.currentQuery !== q || (init.session_id !== undefined && init.session_id !== opts.threadId))
                 throw Error('hosted_native_thread_mismatch');
             if (opts.mode === 'resume' || this.host.state.nativeUnloaded) {
@@ -1202,7 +1226,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
 
     async readModels(): Promise<HostedModelOption[]> {
         if (!this.currentQuery) throw new Error('hosted_claude_not_connected');
-        const infos = await this.currentQuery.supportedModels();
+        const infos = await this.waitForRecovery(this.currentQuery.supportedModels());
         const hostSettings = this.host.getSettings();
         const configuredModel = hostSettings.model || this.config.model;
         const claudeSettings = readSanitizedClaudeSettings(this.config.settingsFile) ?? this.cachedSettings;
@@ -1257,10 +1281,10 @@ class ClaudeHostedBackend implements HostedDotBackend {
             this.host.persist();
             return;
         }
-        const messages = await getSessionMessages(state.threadId, {
+        const messages = await this.waitForRecovery(getSessionMessages(state.threadId, {
             dir: this.workspaceDir,
             includeSystemMessages: true,
-        });
+        }));
         const knownTurnIds = new Set(
             state.inputs.filter(r => r.epoch === state.epoch && r.turnId).map(r => r.turnId!),
         );
@@ -1472,7 +1496,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
             return false;
         }
         this.activeServers = new Set(Object.keys(nextMcp));
-        const result = await this.currentQuery.setMcpServers(nextMcp);
+        const result = await this.waitForRecovery(this.currentQuery.setMcpServers(nextMcp));
         this.activeMcpServers = nextMcp;
         this.activeServersRecord = next;
         if (Object.keys(result.errors ?? {}).length) throw new Error('hosted_mcp_refresh_failed');
@@ -1490,11 +1514,11 @@ class ClaudeHostedBackend implements HostedDotBackend {
         }
         const query = this.currentQuery;
         if (!query) throw new Error('hosted_mcp_refresh_failed');
-        let status = await query.mcpServerStatus();
+        let status = await this.waitForRecovery(query.mcpServerStatus());
         const failed = status.filter(server => names.includes(server.name) && server.status === 'failed');
         if (failed.length) {
-            for (const server of failed) await query.reconnectMcpServer(server.name);
-            status = await query.mcpServerStatus();
+            for (const server of failed) await this.waitForRecovery(query.reconnectMcpServer(server.name));
+            status = await this.waitForRecovery(query.mcpServerStatus());
         }
         if (this.currentQuery !== query) throw new Error('hosted_mcp_refresh_failed');
         for (const name of names) {
@@ -1739,7 +1763,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
         const children = await linuxChildPids(process.pid);
         if (children.length !== 1 || realpathSync('/proc/' + children[0] + '/exe') !== realpathSync(this.executable)) return false;
         if (hostedThreadHasDispatchedInput(this.host.state)
-            && (await getSessionInfo(threadId, { dir: this.workspaceDir }))?.sessionId !== threadId) return false;
+            && (await this.waitForRecovery(getSessionInfo(threadId, { dir: this.workspaceDir })))?.sessionId !== threadId) return false;
         return hostedChildrenIdle(children[0], this.activeServersRecord);
     }
 
