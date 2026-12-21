@@ -121,7 +121,7 @@ export const dotCloneResultSchema = z.object({
     warnings: z.array(dotCloneWarningSchema).max(16).optional(),
 }).strict();
 export type DotCloneResult = z.infer<typeof dotCloneResultSchema>;
-const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional() });
+const modelOptionSchema = z.object({ code: z.string(), value: z.string(), description: z.string().nullable().optional(), thinkingLevels: z.array(z.string()), defaultThinkingLevel: z.string(), isDefault: z.boolean().optional(), resolvedCode: z.string().min(1).max(256).optional() });
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -513,16 +513,21 @@ export function needsWorkRefresh(task: Pick<TestloopDotWork, 'status' | 'dismiss
             && task.timing?.deliveredAt === undefined && task.notificationState !== 'accepted'));
 }
 
+// Legacy compatibility for older TestLoop hosts that did not emit structured `resultCollecting`.
+// Exit condition: remove once all active hosts emit `resultCollecting` on task summaries.
+function legacyCollectingWorkResult(task: WorkStatus): boolean {
+    if (task.statusLabel && !['执行中', '执行状态待确认'].includes(task.statusLabel)) return task.statusLabel === collectingLabel;
+    return task.recovery?.startsWith('已记录执行终态，系统仍在收集原轮次的结果') === true
+        || Boolean(task.executionSessionId && ['completed', 'failed', 'partial', 'cancelled'].includes(task.executionOutcome ?? ''));
+}
+
 export function collectingWorkResult(task: WorkStatus) {
     if (!['running', 'observing', 'executing'].includes(task.status) || task.cancelPending || task.needsReview
         || task.goalPhase === 'reviewing' || task.goalPhase === 'repairing'
         || [task.reason, task.queueReason].some(reason => reason === 'hosted_task_turn_interrupted' || reason === 'turn_interrupted_awaiting_user')) return false;
-    if (task.statusLabel && !['执行中', '执行状态待确认'].includes(task.statusLabel)) return task.statusLabel === collectingLabel;
+    // Prefer explicit structured state over UI copy.
     if (task.resultCollecting != null) return task.resultCollecting;
-    // Older hosts retain a generic running label while explicitly collecting this turn.
-    // Elapsed times, transport errors and a later turn's completion are not receipts.
-    return task.recovery?.startsWith('已记录执行终态，系统仍在收集原轮次的结果') === true
-        || Boolean(task.executionSessionId && ['completed', 'failed', 'partial', 'cancelled'].includes(task.executionOutcome ?? ''));
+    return legacyCollectingWorkResult(task);
 }
 
 export function testloopWorkStatus(task: WorkStatus) {

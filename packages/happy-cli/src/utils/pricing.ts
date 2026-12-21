@@ -105,23 +105,25 @@ const DEFAULT_MODEL = 'claude-3-5-sonnet-20241022';
 export function calculateCost(usage: Usage, modelId?: string): { total: number, input: number, output: number } {
     let pricing = PRICING[modelId as ModelId];
 
-    // Fallback if model not found
+    // Fallback if model not found: only match explicit Claude model IDs by token boundary
+    // so custom BYOK model IDs containing substrings do not silently mis-price as Claude tiers.
     if (!pricing) {
-        // Try fuzzy matching for common aliases
-        if (modelId?.includes('opus')) {
-            if (modelId.includes('4.5')) pricing = PRICING['claude-4.5-opus'];
-            else if (modelId.includes('4.1')) pricing = PRICING['claude-4.1-opus'];
-            else if (modelId.includes('4')) pricing = PRICING['claude-4-opus'];
+        const lower = modelId?.toLowerCase();
+        const isClaudeFamily = Boolean(lower && /(?:^|[/:_-])claude(?:[/:_.-]|$)/.test(lower));
+        if (isClaudeFamily && lower && /(?:^|[/:_.-])opus(?:[/:_.-]|$)/.test(lower)) {
+            if (/(?:^|[/:_.-])4[._-]5(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4.5-opus'];
+            else if (/(?:^|[/:_.-])4[._-]1(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4.1-opus'];
+            else if (/(?:^|[/:_.-])4(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4-opus'];
             else pricing = PRICING['claude-3-opus-20240229'];
         }
-        else if (modelId?.includes('sonnet')) {
-            if (modelId.includes('4.5')) pricing = PRICING['claude-4.5-sonnet'];
-            else if (modelId.includes('4')) pricing = PRICING['claude-4-sonnet'];
+        else if (isClaudeFamily && lower && /(?:^|[/:_.-])sonnet(?:[/:_.-]|$)/.test(lower)) {
+            if (/(?:^|[/:_.-])4[._-]5(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4.5-sonnet'];
+            else if (/(?:^|[/:_.-])4(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4-sonnet'];
             else pricing = PRICING['claude-3-5-sonnet-20241022'];
         }
-        else if (modelId?.includes('haiku')) {
-            if (modelId.includes('4.5')) pricing = PRICING['claude-4.5-haiku'];
-            else if (modelId.includes('3.5')) pricing = PRICING['claude-3-5-haiku-20241022'];
+        else if (isClaudeFamily && lower && /(?:^|[/:_.-])haiku(?:[/:_.-]|$)/.test(lower)) {
+            if (/(?:^|[/:_.-])4[._-]5(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-4.5-haiku'];
+            else if (/(?:^|[/:_.-])3[._-]5(?:[/:_.-]|$)/.test(lower)) pricing = PRICING['claude-3-5-haiku-20241022'];
             else pricing = PRICING['claude-3-haiku-20240307'];
         }
         else pricing = PRICING[DEFAULT_MODEL];

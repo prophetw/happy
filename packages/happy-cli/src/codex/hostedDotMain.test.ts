@@ -1972,3 +1972,69 @@ it('persists single-turn dispatchOverride metadata and injects explicit prompt p
         expect(h.send.mock.calls[1][0]).toBe('普通对话不带单次指定');
     } finally { await f.stop(); }
 });
+
+it('persists structured dotConfirmationAction, forwarded metadata, and batch taskIds event metadata in journal', async () => {
+    h.send.mockImplementation(async (text: string) => {
+        const turn = `confirm-turn-${h.send.mock.calls.length}`;
+        emit('turn/started', { turn: { id: turn } });
+        h.event({ type: 'agent_message', turn_id: turn, item_id: turn, message: 'ok:' + text });
+        emit('turn/completed', { turn: { id: turn, status: 'completed' } });
+    });
+    const f = fixture();
+    try {
+        await vi.waitFor(() => expect(f.state().status).toBe('ready'));
+        const opId = '22222222-2222-4222-8222-222222222222';
+        const token = 'a'.repeat(64);
+        h.rows.push({
+            id: '1',
+            seq: 1,
+            body: {
+                role: 'user',
+                content: { type: 'text', text: 'Confirmed (EN UI)' },
+                meta: {
+                    deliveryMode: 'queue',
+                    displayText: '已确认工具操作',
+                    dotConfirmationAction: {
+                        version: 1,
+                        kind: 'mcp-tool',
+                        id: opId,
+                        action: 'confirm',
+                        token,
+                        confirmationSeq: 1,
+                    },
+                },
+            },
+        });
+        h.rows.push({
+            id: '2',
+            seq: 2,
+            body: {
+                role: 'user',
+                content: { type: 'text', text: '帮我派发任务' },
+                meta: { deliveryMode: 'queue', forwarded: true },
+            },
+        });
+        const batchId = `task-${'f'.repeat(64)}`;
+        const taskA = '33333333-3333-4333-8333-333333333333';
+        const taskB = '44444444-4444-4444-8444-444444444444';
+        f.event('f', 0, {
+            id: batchId,
+            text: 'Structured batch result notice with arbitrary localized copy',
+            eventKind: 'result',
+            taskIds: [taskA, taskB],
+        });
+        await vi.waitFor(() => expect(f.state().inputs.filter((r: any) => r.status === 'completed')).toHaveLength(3), { timeout: 4000 });
+        expect(f.state().inputs[0].confirmationAction).toEqual({
+            version: 1,
+            kind: 'mcp-tool',
+            id: opId,
+            action: 'confirm',
+            token,
+            confirmationSeq: 1,
+        });
+        expect(f.state().inputs[0].displayTextMismatch).toBeUndefined();
+        expect(f.state().inputs[1].forwarded).toBe(true);
+        const batchRow = f.state().inputs.find((r: any) => r.id === batchId);
+        expect(batchRow?.eventMeta).toEqual({ eventKind: 'result', taskIds: [taskA, taskB] });
+    } finally { await f.stop(); }
+});

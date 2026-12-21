@@ -21,7 +21,7 @@ import { resolveUserMessageBubbleColor } from '@/utils/userMessageBubbleColor';
 import { LongPressCopyable } from './LongPressCopyable';
 import { formatMessageTimestamp, formatTurnDuration } from '@/utils/messageTimestamp';
 import { OutputTokenSpeed } from './usage/OutputTokenSpeed';
-import { toolPreview, type PreviewState, isToolConfirmationCommand } from './toolConfirmation';
+import { toolPreview, type PreviewState, isToolConfirmationCommand, confirmationEchoLabel } from './toolConfirmation';
 import { ToolPreview } from './ToolPreview';
 import { getHostedInputMessageStatus } from '@/sync/hostedInputStatus';
 
@@ -255,8 +255,8 @@ function UserTextBlock(props: {
     return null;
   }
 
-  const parsed = parseLocalCommandMessage(isToolConfirmationCommand(props.message.text)
-    ? '已发送工具确认' : props.message.displayText || props.message.text, commands);
+  const echoLabel = confirmationEchoLabel(props.message);
+  const parsed = parseLocalCommandMessage(echoLabel ?? (props.message.displayText || props.message.text), commands);
   if (parsed.kind === 'caveat') {
     return null;
   }
@@ -339,7 +339,7 @@ function AgentTextBlock(props: {
         sessionId={props.sessionId} metadata={props.metadata} state={props.previewState} />
         : <MarkdownView markdown={props.message.text} onOptionPress={handleOptionPress} sessionId={props.sessionId} />}
       <View style={styles.agentFooterRow}>
-        <MessageCopyButton text={preview ? preview.tool + '\n' + preview.args : props.message.text} />
+        <MessageCopyButton text={preview ? (preview.detail ? preview.title + '\n' + preview.detail : preview.title) : props.message.text} />
         {metaText ? (
           <View style={styles.agentMetaRow}>
             {durationText ? (

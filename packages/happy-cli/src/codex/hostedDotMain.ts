@@ -820,10 +820,24 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             delete state.pendingAttachments;
             delete state.droppedPendingAttachments;
             deliveryMode = body.meta?.deliveryMode === 'steer' ? 'steer' : 'queue';
+            const forwarded = Boolean(
+                body.meta?.forwarded
+                || body.meta?.forwardedFrom
+                || body.meta?.forwardedMessageId
+                || body.meta?.source === 'forwarded',
+            );
+            const displayTextMismatch = Boolean(
+                body.meta?.displayText !== undefined
+                && body.meta.displayText !== body.content.text
+                && !body.meta?.dotConfirmationAction,
+            );
             const input: HostedInput = {
                 epoch: state.epoch, seq: message.seq, id: message.id, text: body.content.text,
                 ...(body.meta?.permissionMode === undefined ? {} : { permissionMode: body.meta.permissionMode }),
                 ...(body.meta?.dispatchOverride === undefined ? {} : { dispatchOverride: body.meta.dispatchOverride }),
+                ...(body.meta?.dotConfirmationAction === undefined ? {} : { confirmationAction: body.meta.dotConfirmationAction }),
+                ...(forwarded ? { forwarded: true as const } : {}),
+                ...(displayTextMismatch ? { displayTextMismatch: true as const } : {}),
                 ...(pendingAttachments ? { attachments: pendingAttachments } : {}),
                 ...(droppedAttachments ? { droppedAttachments } : {}),
                 delivery: deliveryMode, status: 'queued',

@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
-import { AgyBackend, isRetryableAgyError, type SpawnFn } from './AgyBackend';
+import { AgyBackend, classifyAgyRetryError, isRetryableAgyError, type SpawnFn } from './AgyBackend';
+import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { AgyTokenSpeedTracker } from './tokenSpeed';
 
@@ -43,6 +44,29 @@ describe('isRetryableAgyError', () => {
   it('identifies permanent errors as non-retryable', () => {
     expect(isRetryableAgyError('invalid model selection (--model "unknown")')).toBe(false);
     expect(isRetryableAgyError('Syntax error in prompt')).toBe(false);
+  });
+
+  it('prioritizes structured AGY error codes, transport errno, and HTTP statuses over stderr text', () => {
+    expect(classifyAgyRetryError(new AgyTurnError('busy', 'agyModelBusy', 'failed')))
+      .toEqual({ retryable: true, source: 'error_code', reason: 'agyModelBusy' });
+    expect(classifyAgyRetryError(new AgyTurnError('not found', 'agyNativeNotFound', 'failed'), 'connection reset by peer'))
+      .toEqual({ retryable: false, source: 'error_code', reason: 'agyNativeNotFound' });
+    expect(classifyAgyRetryError(new AgyTurnError('limit', 'agyNativeLimit', 'failed'), 'resource_exhausted'))
+      .toEqual({ retryable: false, source: 'error_code', reason: 'agyNativeLimit' });
+    expect(classifyAgyRetryError(new AgyTurnCancelledError(), ': eof'))
+      .toEqual({ retryable: false, source: 'error_code', reason: 'cancelled' });
+    expect(classifyAgyRetryError(new AgyTurnUnconfirmedError(), ': eof'))
+      .toEqual({ retryable: false, source: 'error_code', reason: 'agyTurnUnconfirmed' });
+    expect(classifyAgyRetryError({ code: 'ECONNRESET', message: 'socket closed' }))
+      .toEqual({ retryable: true, source: 'error_code', reason: 'ECONNRESET' });
+    expect(classifyAgyRetryError({ code: 'ENOENT', message: 'binary missing' }))
+      .toEqual({ retryable: false, source: 'error_code', reason: 'ENOENT' });
+    expect(classifyAgyRetryError({ status: 503, message: 'unavailable' }))
+      .toEqual({ retryable: true, source: 'http_status', reason: 'http_503' });
+    expect(classifyAgyRetryError({ status: 404, message: 'not found' }))
+      .toEqual({ retryable: false, source: 'http_status', reason: 'http_404' });
+    expect(classifyAgyRetryError('⚠ Individual quota reached. Please upgrade. Resets in 2h.', 'resource_exhausted'))
+      .toEqual({ retryable: false, source: 'cli_stderr_fallback', reason: 'quota_or_not_found' });
   });
 });
 

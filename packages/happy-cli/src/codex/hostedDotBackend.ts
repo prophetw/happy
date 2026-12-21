@@ -12,6 +12,8 @@ export type HostedModelOption = {
     thinkingLevels: string[];
     defaultThinkingLevel: string;
     isDefault?: boolean;
+    /** Explicit underlying model code when `code === 'default'`, avoiding client label parsing. */
+    resolvedCode?: string;
 };
 
 export type HostedDotInputFailure = { code: string; reason: string };

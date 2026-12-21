@@ -657,13 +657,10 @@ export type NormalizedMessage = ({
     author?: SessionAuthor,
 };
 
-function readInputErrorNotice(envelope: SessionEnvelope): string | undefined {
-    if (envelope.role !== 'agent' || envelope.ev.t !== 'service' || envelope.subagent) return;
-    const { text, kind } = envelope.ev;
-    if (kind === 'input-error' && text.trim()) return text;
-    if (envelope.turn) return;
-    // Legacy Hosted Dot emitted these exact notices without a turn or message ref.
-    if (/^input-rejected:[1-9]\d*$/.test(envelope.id) && text === '这条消息超过12000字符，请拆分后发送。') {
+// Legacy compatibility for pre-structured Hosted Dot service messages emitted without
+// `ev.kind === 'input-error'`. Exit condition: remove once pre-structured transcripts age out.
+function readLegacyInputErrorNotice(id: string, text: string): string | undefined {
+    if (/^input-rejected:[1-9]\d*$/.test(id) && text === '这条消息超过12000字符，请拆分后发送。') {
         return '这条消息超过发送时的限制（12,000 个 UTF-16 码元）。请缩短后重新发送。';
     }
     if (text === 'Codex 执行进程意外退出，正在核对原会话；不会自动重发未确认的输入。') {
@@ -672,6 +669,14 @@ function readInputErrorNotice(envelope: SessionEnvelope): string | undefined {
     if (text.startsWith('模型执行失败：') && text.endsWith('；没有切换模型或自动重试。')) {
         return '上一次模型执行失败。请重试；如果再次失败，请缩短消息或开启新的对话。';
     }
+}
+
+function readInputErrorNotice(envelope: SessionEnvelope): string | undefined {
+    if (envelope.role !== 'agent' || envelope.ev.t !== 'service' || envelope.subagent) return;
+    const { text, kind } = envelope.ev;
+    if (kind === 'input-error' && text.trim()) return text;
+    if (envelope.turn) return;
+    return readLegacyInputErrorNotice(envelope.id, text);
 }
 
 function normalizeSessionEnvelope(

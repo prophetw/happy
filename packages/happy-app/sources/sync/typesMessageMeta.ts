@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DotDispatchOverrideSchema } from '@slopus/happy-wire';
+import { DotConfirmationActionSchema, DotConfirmationCardSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
 
 // Shared message metadata schema
 export const MessageMetaSchema = z.object({
@@ -9,6 +9,8 @@ export const MessageMetaSchema = z.object({
     dotTaskId: z.string().min(1).max(128).optional(),
     dotSendRequestId: z.string().min(1).max(128).optional(),
     dispatchOverride: DotDispatchOverrideSchema.optional(),
+    dotConfirmation: DotConfirmationCardSchema.optional(),
+    dotConfirmationAction: DotConfirmationActionSchema.optional(),
     // Capability at send time, inside the encrypted payload. New history can
     // resume waiting after reconnect without holding pre-receipt-era messages.
     expectsAcceptance: z.boolean().optional(),

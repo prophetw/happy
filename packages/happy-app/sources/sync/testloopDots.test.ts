@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
+import { collectingWorkResult, dotProjectError, dotsWorkspaceCommandTarget, formatDotCloneWarning, projectTestloopDotsMessages, readTestloopDotsMetadata, testloopDotsCommand, testloopDotsLimitsText,
     TestloopDotsRequestSchema, TESTLOOP_DOTS_PREFIX, testloopWorkQueueReason, testloopWorkStatus } from './testloopDots';
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
@@ -465,4 +465,20 @@ it('validates clone commands, snapshot cloneResult/cloneDotEditor, shared create
     expect(dotProjectError('dot_access_clone_fallback_restricted')).toContain('降级为受限状态');
     expect(formatDotCloneWarning({ module: 'mcpAndProjects', code: 'dot_access_clone_fallback_restricted' })).toContain('降级为受限状态');
     expect(formatDotCloneWarning({ module: 'memory', code: 'custom_code', message: '2 条记忆跳过' })).toBe('Dot 级长期记忆：2 条记忆跳过');
+
+    // Structured resultCollecting takes precedence over UI copy variations
+    expect(collectingWorkResult({
+        status: 'running',
+        statusLabel: 'Running (EN localized copy)',
+        recovery: 'English recovery text',
+        needsReview: false,
+        resultCollecting: true,
+    })).toBe(true);
+    expect(collectingWorkResult({
+        status: 'running',
+        statusLabel: '执行已结束，等待收齐结果',
+        recovery: '已记录执行终态，系统仍在收集原轮次的结果',
+        needsReview: false,
+        resultCollecting: false,
+    })).toBe(false);
 });

@@ -79,6 +79,7 @@ export class HostedTaskInbox {
                 ...(event.eventKind !== undefined ? { eventKind: event.eventKind } : {}),
                 ...(event.mandateId !== undefined ? { mandateId: event.mandateId } : {}),
                 ...(event.taskId !== undefined ? { taskId: event.taskId } : {}),
+                ...(event.taskIds !== undefined ? { taskIds: event.taskIds } : {}),
                 ...(event.taskStatus !== undefined ? { taskStatus: event.taskStatus } : {}),
                 ...(event.reason !== undefined ? { reason: event.reason } : {}),
                 ...(event.suppressionKey !== undefined ? { suppressionKey: event.suppressionKey } : {}),

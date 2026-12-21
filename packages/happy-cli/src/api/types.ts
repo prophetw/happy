@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { codeBuddyOptionsDetailsSchema } from 'happy-agent/automation'
-import { DotDispatchOverrideSchema, type Update, type UpdateMachineBody } from '@slopus/happy-wire';
+import { DotConfirmationActionSchema, DotDispatchOverrideSchema, type Update, type UpdateMachineBody } from '@slopus/happy-wire';
 import { UsageSchema } from '@/claude/types'
 import type { SandboxConfig } from '@/persistence'
 import type { HumanIntervention, HumanInterventionReply } from '@slopus/happy-wire';
@@ -257,6 +257,12 @@ export const MessageMetaSchema = z.object({
   dotTaskId: z.string().min(1).max(128).optional(),
   dotSendRequestId: z.string().min(1).max(128).optional(),
   dispatchOverride: DotDispatchOverrideSchema.optional(),
+  dotConfirmationAction: DotConfirmationActionSchema.optional(),
+  displayText: z.string().optional(),
+  forwarded: z.boolean().optional(),
+  forwardedFrom: z.unknown().optional(),
+  forwardedMessageId: z.string().optional(),
+  source: z.string().optional(),
   deliveryMode: z.enum(['queue', 'steer']).optional(),
   // Any string is accepted so a newer app can name a mode this CLI does not
   // know yet without the whole message failing safeParse and being dropped.
@@ -370,7 +376,7 @@ export type Metadata = {
    * ACP session config option value (normalized for UI metadata consumers).
    */
   // `code` = protocol value ID, `value` = human label
-  models?: Array<{ code: string; value: string; description?: string | null; thinkingLevels?: string[]; defaultThinkingLevel?: string }>,
+  models?: Array<{ code: string; value: string; description?: string | null; thinkingLevels?: string[]; defaultThinkingLevel?: string; resolvedCode?: string }>,
   currentModelCode?: string,
   operatingModes?: Array<{ code: string; value: string; description?: string | null }>,
   currentOperatingModeCode?: string,

@@ -13,3 +13,4 @@ export * from './dotGlobalInstructions';
 export * from './dotDispatchModels';
 export * from './codeBuddyEffort';
 export * from './modelProviders';
+export * from './dotConfirmation';

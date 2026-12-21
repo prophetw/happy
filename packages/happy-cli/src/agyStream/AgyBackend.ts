@@ -66,19 +66,121 @@ export interface AgyBackendOptions {
   maxRetries?: number;
 }
 
-export function isRetryableAgyError(errorText: string, stderrText = ''): boolean {
+const NON_RETRYABLE_AGY_ERROR_CODES = new Set([
+  'agyNativeNotFound',
+  'agyNativeRefusal',
+  'agyNativeLimit',
+  'agyToolsPending',
+  'agyPrintTimeout',
+  'agyTurnUnconfirmed',
+  'hosted_model_usage_limit',
+  'hosted_model_context_limit',
+  'hosted_model_image_unsupported',
+  'hosted_model_effort_unsupported',
+  'hosted_claude_auth_failed',
+  'hosted_claude_billing_error',
+]);
+
+const RETRYABLE_AGY_ERROR_CODES = new Set([
+  'agyModelBusy',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'ECONNREFUSED',
+  'UNAVAILABLE',
+  'DEADLINE_EXCEEDED',
+]);
+
+export type AgyRetryClassification = {
+  retryable: boolean;
+  source: 'error_code' | 'http_status' | 'cli_stderr_fallback' | 'default';
+  reason: string;
+};
+
+type AgyErrorInput =
+  | string
+  | (Error & { errorCode?: string; code?: string | number; status?: number | string; statusCode?: number })
+  | { errorCode?: string; code?: string | number; status?: number | string; statusCode?: number; message?: string };
+
+/**
+ * Classify AGY startup/transport failures. Prefer structured error types, errorCode,
+ * transport errno, and HTTP status codes first; fall back to narrow external `agy` CLI
+ * stderr matching only when upstream CLI emits plain-text startup errors without codes.
+ */
+export function classifyAgyRetryError(error: AgyErrorInput, stderrText = ''): AgyRetryClassification {
+  if (error instanceof AgyTurnCancelledError) {
+    return { retryable: false, source: 'error_code', reason: 'cancelled' };
+  }
+  if (error instanceof AgyTurnUnconfirmedError) {
+    return { retryable: false, source: 'error_code', reason: 'agyTurnUnconfirmed' };
+  }
+  const errorObj = typeof error === 'string' ? undefined : error;
+  const errorCode = typeof errorObj?.errorCode === 'string' ? errorObj.errorCode : undefined;
+  if (errorCode) {
+    if (NON_RETRYABLE_AGY_ERROR_CODES.has(errorCode)) {
+      return { retryable: false, source: 'error_code', reason: errorCode };
+    }
+    if (RETRYABLE_AGY_ERROR_CODES.has(errorCode)) {
+      return { retryable: true, source: 'error_code', reason: errorCode };
+    }
+  }
+  const sysCode = typeof errorObj?.code === 'string' ? errorObj.code : undefined;
+  if (sysCode) {
+    if (RETRYABLE_AGY_ERROR_CODES.has(sysCode)) {
+      return { retryable: true, source: 'error_code', reason: sysCode };
+    }
+    if (['ENOENT', 'EACCES', 'EPERM', 'EINVAL'].includes(sysCode)) {
+      return { retryable: false, source: 'error_code', reason: sysCode };
+    }
+  }
+  const httpStatus = typeof errorObj?.status === 'number'
+    ? errorObj.status
+    : typeof errorObj?.statusCode === 'number'
+      ? errorObj.statusCode
+      : typeof errorObj?.code === 'number' && errorObj.code >= 400 && errorObj.code <= 599
+        ? errorObj.code
+        : undefined;
+  if (httpStatus !== undefined) {
+    if ([400, 401, 403, 404, 422].includes(httpStatus)) {
+      return { retryable: false, source: 'http_status', reason: `http_${httpStatus}` };
+    }
+    if ([429, 502, 503, 504].includes(httpStatus)) {
+      return { retryable: true, source: 'http_status', reason: `http_${httpStatus}` };
+    }
+  }
+
+  // External CLI stderr fallback (exit condition: remove once upstream `agy` CLI emits
+  // structured JSON error codes for all startup/transport failures).
+  const errorText = typeof error === 'string' ? error : (error?.message ?? '');
   const combined = `${errorText} ${stderrText}`.toLowerCase();
-  return (
-    combined.includes('eligibility check failed') ||
-    combined.includes('failed to get profile picture') ||
-    combined.includes(': eof') ||
-    combined.includes('tls handshake timeout') ||
-    combined.includes('connection reset by peer') ||
-    combined.includes('i/o timeout') ||
-    combined.includes('rate limit') ||
-    combined.includes('resource_exhausted') ||
-    combined.includes('currently overloaded')
-  );
+  // Individual subscription quota exhaustion is non-retryable and must not spin startup retries.
+  if (combined.includes('individual quota reached') || combined.includes('not_found (code 404)')) {
+    return { retryable: false, source: 'cli_stderr_fallback', reason: 'quota_or_not_found' };
+  }
+  const transientCliPatterns: ReadonlyArray<readonly [string, string]> = [
+    ['eligibility check failed', 'eligibility_check_failed'],
+    ['failed to get profile picture', 'profile_picture_fetch_failed'],
+    [': eof', 'transport_eof'],
+    ['tls handshake timeout', 'tls_handshake_timeout'],
+    ['connection reset by peer', 'connection_reset'],
+    ['i/o timeout', 'io_timeout'],
+    ['currently overloaded', 'server_overloaded'],
+    ['503 service unavailable', 'http_503'],
+    ['rate limit', 'rate_limit'],
+    ['resource_exhausted', 'resource_exhausted'],
+  ];
+  for (const [needle, reason] of transientCliPatterns) {
+    if (combined.includes(needle)) {
+      return { retryable: true, source: 'cli_stderr_fallback', reason };
+    }
+  }
+  return { retryable: false, source: 'default', reason: 'unclassified' };
+}
+
+export function isRetryableAgyError(error: AgyErrorInput, stderrText = ''): boolean {
+  return classifyAgyRetryError(error, stderrText).retryable;
 }
 
 export class AgyBackend implements AgentBackend {
@@ -425,10 +527,10 @@ export class AgyBackend implements AgentBackend {
         this.isStartingChild = false;
         lastError = err instanceof Error ? err : new Error(String(err));
         if (err instanceof AgyTurnCancelledError || err instanceof AgyTurnUnconfirmedError) throw err;
-        const isRetryable = isRetryableAgyError(lastError.message, this.activeTurnStderr);
-        if (isRetryable && attempt < this.maxRetries && !this.isDisposed) {
+        const retryCheck = classifyAgyRetryError(lastError, this.activeTurnStderr);
+        if (retryCheck.retryable && attempt < this.maxRetries && !this.isDisposed) {
           const delayMs = (attempt + 1) * 750;
-          this.log(`Transient startup error on attempt ${attempt + 1}: ${lastError.message}. Retrying in ${delayMs}ms...`);
+          this.log(`Transient startup error (${retryCheck.source}:${retryCheck.reason}) on attempt ${attempt + 1}: ${lastError.message}. Retrying in ${delayMs}ms...`);
           await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }

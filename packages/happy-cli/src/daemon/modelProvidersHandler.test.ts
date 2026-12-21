@@ -7,7 +7,7 @@ import http from 'node:http';
 import { MODEL_PROVIDERS_MACHINE_RPC } from '@slopus/happy-wire';
 import { RpcHandlerManager } from '../api/rpc/RpcHandlerManager';
 import { decodeBase64, decrypt, encodeBase64, encrypt } from '../api/encryption';
-import { createModelProvidersRpcHandler } from './modelProvidersHandler';
+import { createModelProvidersRpcHandler, selectByokOpusModel } from './modelProvidersHandler';
 import { createAutomationControl } from './automationControl';
 import { buildAutomationCatalog } from './automationOptions';
 import {
@@ -378,5 +378,16 @@ describe('modelProvidersHandler over E2E-encrypted machineRPC', () => {
             await fixture.close();
             rmSync(root, { recursive: true, force: true });
         }
+    });
+
+    it('selectByokOpusModel never mis-selects substring traps like proxy/prompt/prototype/approve', () => {
+        expect(selectByokOpusModel(['proxy-fast', 'prompt-mini', 'prototype-v1', 'approve-chat', 'prometheus-small'], 'default-chat'))
+            .toBe('default-chat');
+        expect(selectByokOpusModel(['proxy-fast', 'deepseek-v4-pro', 'claude-opus-4-1'], 'deepseek-flash'))
+            .toBe('claude-opus-4-1');
+        expect(selectByokOpusModel(['deepseek-flash', 'deepseek-v4-pro'], 'deepseek-flash'))
+            .toBe('deepseek-v4-pro');
+        expect(selectByokOpusModel(['my-PRO-model'], 'fallback-model'))
+            .toBe('my-PRO-model');
     });
 });

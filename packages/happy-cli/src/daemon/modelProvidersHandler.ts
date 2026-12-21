@@ -38,6 +38,22 @@ import {
     type OfficialCliAuthProbeResult,
 } from '../utils/executorAuthProbe';
 
+/**
+ * Select an explicit Opus/Pro tier model from a BYOK profile's explicit model list.
+ * Uses exact token boundaries (delimited by start/end or `[-_./: ]`), never arbitrary
+ * substrings (so IDs like `proxy-fast`, `prompt-mini`, `prototype-v1`, `approve-chat`
+ * are never mis-selected as Opus).
+ */
+export function selectByokOpusModel(models: readonly string[], defaultModel: string): string {
+    const opusToken = /(?:^|[-_./:\s])opus(?:$|[-_./:\s])/i;
+    const proToken = /(?:^|[-_./:\s])pro(?:$|[-_./:\s])/i;
+    const explicitOpus = models.find((m) => opusToken.test(m));
+    if (explicitOpus) return explicitOpus;
+    const explicitPro = models.find((m) => proToken.test(m));
+    if (explicitPro) return explicitPro;
+    return defaultModel;
+}
+
 interface StoredSecretEntry {
     apiKey: string;
     updatedAt: string;
@@ -207,7 +223,14 @@ export async function loadDaemonProvidersState(
                 : 'https://api.openai.com/v1';
             const baseCheck = validateProviderBaseUrl(rawBase, 'openai-responses');
             const baseUrl = baseCheck.ok ? baseCheck.normalizedUrl : 'https://api.openai.com/v1';
-            const isDeepSeek = baseUrl.includes('deepseek.com');
+            const isDeepSeek = (() => {
+                try {
+                    const host = new URL(baseUrl).hostname.toLowerCase();
+                    return host === 'deepseek.com' || host.endsWith('.deepseek.com');
+                } catch {
+                    return false;
+                }
+            })();
             const profileId = isDeepSeek ? 'deepseek-codex' : 'legacy-codex';
             const profile: ModelProviderProfile = {
                 id: profileId,
@@ -368,8 +391,9 @@ export async function applyDaemonProviderRuntime(
             setEnv.ANTHROPIC_DEFAULT_SONNET_MODEL = profile.defaultModel;
             setEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = profile.defaultModel;
             setEnv.CLAUDE_CODE_SUBAGENT_MODEL = profile.defaultModel;
-            const opusCandidate = profile.models.find((m) => m.includes('pro') || m.includes('opus')) || profile.defaultModel;
-            setEnv.ANTHROPIC_DEFAULT_OPUS_MODEL = opusCandidate;
+            // Select an explicit Opus/Pro tier model only by exact token boundaries
+            // (never arbitrary substrings like "proxy", "prompt", "prototype", or "approve").
+            setEnv.ANTHROPIC_DEFAULT_OPUS_MODEL = selectByokOpusModel(profile.models, profile.defaultModel);
         }
 
         byAgent.claude = {

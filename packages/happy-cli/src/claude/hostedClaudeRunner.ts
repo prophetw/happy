@@ -286,7 +286,7 @@ export function buildClaudeHostedModelCatalog(params: {
 
     const options: HostedModelOption[] = [];
     const seen = new Set<string>();
-    const addOption = (code: string, value: string, description: string, rawLevels?: string[], isDefault = false) => {
+    const addOption = (code: string, value: string, description: string, rawLevels?: string[], isDefault = false, resolvedCode?: string) => {
         if (!code || seen.has(code)) return;
         seen.add(code);
         const thinkingLevels = rawLevels && rawLevels.length > 0 ? rawLevels : resolveLevels(code);
@@ -298,6 +298,7 @@ export function buildClaudeHostedModelCatalog(params: {
             thinkingLevels,
             defaultThinkingLevel,
             ...(isDefault ? { isDefault: true } : {}),
+            ...(resolvedCode ? { resolvedCode } : {}),
         });
     };
 
@@ -343,6 +344,7 @@ export function buildClaudeHostedModelCatalog(params: {
             'Claude Code default',
             resolveLevels(effectiveDefaultCode ?? undefined),
             true,
+            effectiveDefaultCode ?? undefined,
         );
     }
 
