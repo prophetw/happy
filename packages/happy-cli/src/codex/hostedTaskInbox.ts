@@ -75,8 +75,17 @@ export class HostedTaskInbox {
                     continue;
                 }
             }
+            const eventMeta = {
+                ...(event.eventKind !== undefined ? { eventKind: event.eventKind } : {}),
+                ...(event.mandateId !== undefined ? { mandateId: event.mandateId } : {}),
+                ...(event.taskId !== undefined ? { taskId: event.taskId } : {}),
+                ...(event.taskStatus !== undefined ? { taskStatus: event.taskStatus } : {}),
+                ...(event.reason !== undefined ? { reason: event.reason } : {}),
+                ...(event.suppressionKey !== undefined ? { suppressionKey: event.suppressionKey } : {}),
+            };
             const row: HostedState['inputs'][number] = { id: event.id, epoch: event.epoch, origin: 'task-result',
-                delivery: 'queue', text: event.text, status: 'queued' };
+                delivery: 'queue', text: event.text, status: 'queued',
+                ...(Object.keys(eventMeta).length ? { eventMeta } : {}) };
             const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
             if (state.inputs.length >= HOSTED_INPUT_MAX_ROWS || journalBytes + bytes >= availableBytes) { result.deferred++; continue; }
             if (suppressed(event)) {
