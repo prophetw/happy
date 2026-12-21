@@ -171,6 +171,7 @@ export class ScopedWorker {
     private readonly legacyReads = new Map<string, Promise<void>>();
     private readonly refinements = new Map<string, Promise<void>>();
     private readonly testCleanups = new Map<string, Promise<void>>();
+    private readonly candidateStopSettled = new Map<string, string>();
     private readonly reportReads = new Map<string, Promise<void>>();
     private readonly reportRetryAt = new Map<string, number>();
     private legacyListing?: Promise<Promise<void>[]>;
@@ -499,7 +500,7 @@ export class ScopedWorker {
         const waiting = background ? tasks.filter(t => t.state === 'queued' || t.state === 'waiting-resource') : [];
         let wake = false;
         const report = (work: Promise<void>[]) => { for (const flight of work) void flight.catch(background?.onError ?? (() => {})); };
-        const reading = [...observed, ...refinements, ...this.cleanTestCheckouts(tasks, workspaces)];
+        const reading = [...observed, ...refinements, ...this.cleanCandidateSessions(tasks, workspaces)];
         report(reading);
         const listing = this.scanLegacy(tasks, workspaces, released => {
             if (!background || wake || !this.haveLegacyInventory) return;
@@ -531,25 +532,59 @@ export class ScopedWorker {
         await Promise.allSettled([...this.legacyReads.values(), ...this.refinements.values(), ...this.testCleanups.values(),
             ...this.reportReads.values(), this.scheduler.drain()]);
     }
-    private cleanTestCheckouts(tasks: QueueTask[], workspaces: Workspace[]) {
-        const ready = workspaces.filter(w => w.execution.candidate?.kind === 'test' && !w.testCleanup && w.sessionID);
+    private canReclaimCandidate(task: QueueTask, workspace: Workspace) {
+        return this.queue.transaction(s => {
+            const current = s.workspaces.find(w => w.id === workspace.id && w.sessionID === workspace.sessionID);
+            if (!current || current.retirement || current.execution.mode !== 'read-only' || !current.execution.candidate) return false;
+            if (current.execution.candidate.kind === 'test' && current.testCleanup) return false;
+            const related = s.tasks.filter(t => t.workspaceID === workspace.id || t.sessionID === workspace.sessionID);
+            if (related.some(t => !terminalTask(t))) return false;
+            const latest = related.reduce<QueueTask | undefined>((best, t) => (!best || t.order > best.order ? t : best), undefined);
+            return latest?.id === task.id && latest.workerID === this.registration.id && latest.workspaceID === workspace.id;
+        }, true);
+    }
+    private cleanCandidateSessions(tasks: QueueTask[], workspaces: Workspace[]) {
+        const ready = workspaces.filter(w => w.execution.mode === 'read-only' && w.execution.candidate && w.sessionID && !w.retirement
+            && (w.execution.candidate.kind !== 'test' || !w.testCleanup));
         return ready.flatMap(workspace => {
-            const task = tasks.find(t => t.workerID === this.registration.id && t.workspaceID === workspace.id && terminalTask(t));
-            if (!task || this.testCleanups.has(workspace.id)) return [];
-            const work = this.stopTestSession(task, workspace).finally(() => { this.testCleanups.delete(workspace.id); });
+            const related = tasks.filter(t => t.workspaceID === workspace.id || t.sessionID === workspace.sessionID);
+            if (related.some(t => !terminalTask(t))) return [];
+            const task = related.reduce<QueueTask | undefined>((best, t) => (!best || t.order > best.order ? t : best), undefined);
+            if (!task || task.workerID !== this.registration.id || task.workspaceID !== workspace.id) return [];
+            if (workspace.execution.candidate!.kind !== 'test') {
+                if (this.candidateStopSettled.get(workspace.id) === task.id) return [];
+                if (this.transport.localSessionStopped?.(workspace.sessionID!)) {
+                    this.candidateStopSettled.set(workspace.id, task.id);
+                    return [];
+                }
+            }
+            if (this.testCleanups.has(workspace.id)) return [];
+            const work = this.stopCandidateSession(task, workspace).finally(() => { this.testCleanups.delete(workspace.id); });
             this.testCleanups.set(workspace.id, work);
             return [work];
         });
     }
-    private async stopTestSession(task: QueueTask, workspace: Workspace) {
+    private async stopCandidateSession(task: QueueTask, workspace: Workspace) {
+        const isTest = workspace.execution.candidate?.kind === 'test';
         const machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
         if (!machine) return;
         const stopped = async () => (await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID: task.sessionID })).process === 'stopped';
         if (!await stopped()) {
+            if (!this.canReclaimCandidate(task, workspace)) return;
+            const requestID = hash((isTest ? 'temporary-test:' : 'readonly-candidate-stop:') + task.id);
             const result = await this.run({ id: task.id, workerID: task.workerID, grantID: task.grantID, deadline: this.now() + 60000,
-                command: { version: 1, method: 'sessions.cancel', sessionID: task.sessionID, requestID: hash('temporary-test:' + task.id) },
-            }, () => this.currentGrant(task), true);
+                command: { version: 1, method: 'sessions.cancel', sessionID: task.sessionID, requestID },
+            }, () => this.currentGrant(task), true, undefined, undefined, task);
+            if (result.error?.code === 'CANCEL_TARGET_CHANGED') {
+                if (!isTest) this.candidateStopSettled.set(workspace.id, task.id);
+                return;
+            }
             if (!result.ok || !await stopped()) return;
+        }
+        if (!this.canReclaimCandidate(task, workspace)) return;
+        if (!isTest) {
+            this.candidateStopSettled.set(workspace.id, task.id);
+            return;
         }
         const proof = retirementProcessProof(join(this.queue.directory, 'session-process-proofs'), this.registration.machineID, task.sessionID, workspace);
         if (!proof?.processGroup) return;
