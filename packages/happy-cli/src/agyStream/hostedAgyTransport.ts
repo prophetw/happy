@@ -131,11 +131,12 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         ask: ['mcp(*)'], deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)'],
     } }));
 
-    let closed = false;
+    let closing: Promise<void> | undefined;
+    let accepting = true;
     const current = (name: string) => {
         try {
             const binding = gateways.get(name);
-            if (closed || !binding) return false;
+            if (!accepting || !binding) return false;
             const currentServers = options.currentServers();
             return Object.hasOwn(currentServers, binding.sourceName) && isDeepStrictEqual(currentServers[binding.sourceName], binding.config);
         }
@@ -150,9 +151,10 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         for (const { transport } of clients.values()) {
             if (!transport.pid || (await linuxChildPids(transport.pid)).length) return false;
         }
-        return !closed && !activeCalls;
+        return accepting && !activeCalls;
     }
     async function clientFor(name: string) {
+        if (!current(name)) throw Error('hosted_agy_gateway_revoked');
         let existing = clients.get(name);
         if (!existing) {
             const client = new Client({ name: 'happy-hosted-agy', version: '1' }, { capabilities: {} });
@@ -161,7 +163,8 @@ export async function openHostedAgyTransport(options: Options): Promise<{
             const ready = client.connect(transport);
             existing = { client, transport, ready };
             clients.set(name, existing);
-            ready.catch(() => { if (clients.get(name)?.client === client) clients.delete(name); void client.close().catch(() => {}); });
+            // The SDK closes on handshake failure. Keep any still-live transport for shutdown.
+            ready.catch(() => { if (!transport.pid && clients.get(name)?.client === client) clients.delete(name); });
         }
         await existing.ready;
         if (!current(name)) throw Error('hosted_agy_gateway_revoked');
@@ -207,21 +210,33 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         headers: [{ name: 'Authorization', value: 'Bearer ' + token }],
     }));
     const child = spawn(options.executable, ['--profile', profile], { env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'ignore'] });
-    async function close() {
-        if (closed) return;
-        closed = true;
-        approvals.reset();
-        gateway.close(); gateway.closeAllConnections();
+    async function shutdown() {
+        if (accepting) {
+            accepting = false;
+            approvals.reset();
+            gateway.close(); gateway.closeAllConnections();
+        }
         if (child.pid && child.exitCode === null && child.signalCode === null) {
             const exited = once(child, 'close').catch(() => {});
             child.kill('SIGTERM');
             const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
             try { await exited; } finally { clearTimeout(timer); }
         }
-        await Promise.allSettled([...clients.values()].map(({ client }) => client.close()));
+        const results = await Promise.allSettled([...clients].map(async ([name, { client, transport }]) => {
+            await client.close();
+            if (transport.pid) throw Error('hosted_agy_mcp_close_failed');
+            clients.delete(name);
+        }));
+        if (results.some(result => result.status === 'rejected')) throw Error('hosted_agy_mcp_close_failed');
+    }
+    function close() {
+        // Concurrent callers share the outcome. On failure only retry unfinished clients.
+        return closing ??= shutdown().catch(error => { closing = undefined; throw error; });
     }
     try { await once(child, 'spawn'); } catch (error) { await close(); throw error; }
-    child.once('exit', () => { void close(); });
+    child.once('exit', () => {
+        if (accepting) void close().catch(() => console.error('[HostedDot] hosted_agy_mcp_close_failed'));
+    });
     const raw = ndJsonStream(Writable.toWeb(child.stdin) as WritableStream<Uint8Array>, Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>);
     const writer = raw.writable.getWriter();
     const stream: AcpStream = {

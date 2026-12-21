@@ -531,7 +531,10 @@ describe('task idle handoff', () => {
 
     it.skipIf(process.platform !== 'linux')('releaseOwnProcessTree terminates owned helper children while preserving independent detached processes', async () => {
         // Spawn a real owned helper child and an independent detached sibling
-        const ownedChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+        const scope = { generation: 'test-helper-' + process.pid };
+        const ownedChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+            stdio: 'ignore', env: { HAPPY_SESSION_SLEEP_GENERATION: scope.generation },
+        });
         const independent = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: true });
         independent.unref();
         const isAlive = (pid: number) => {
@@ -544,12 +547,11 @@ describe('task idle handoff', () => {
             expect(ownedSnap.map(p => p.pid)).toEqual([ownedChild.pid]);
 
             // releaseOwnProcessTree kills only our snapshot (ownedChild), NOT independent
-            await releaseOwnProcessTree(ownedSnap, 200);
+            await releaseOwnProcessTree(ownedSnap, process.pid, 200, scope);
             expect(isAlive(ownedChild.pid!)).toBe(false);
             expect(isAlive(independent.pid!)).toBe(true);
         } finally {
             try { ownedChild.kill('SIGKILL'); } catch {}
-            try { process.kill(-independent.pid!, 'SIGKILL'); } catch {}
             try { independent.kill('SIGKILL'); } catch {}
         }
     });

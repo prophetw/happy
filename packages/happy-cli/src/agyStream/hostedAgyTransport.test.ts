@@ -1,10 +1,11 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { openHostedAgyTransport } from './hostedAgyTransport';
 
-it('lists live gateway tools and binds each execution to one native permission on the active prompt', async () => {
+it('binds gateway calls to the prompt and retries only the failed MCP close', async () => {
     const root = await mkdtemp(join(tmpdir(), 'hosted-agy-authority-'));
     const executable = join(root, 'agent.mjs'), gateway = join(root, 'gateway.mjs'), calls = join(root, 'calls');
     const fixture = "import {createInterface} from 'node:readline';\nconst line=(m)=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));\n";
@@ -20,6 +21,7 @@ for await (const text of createInterface({input:process.stdin})) {
 }`, { mode: 0o700 });
     await writeFile(gateway, fixture + `
 import {appendFileSync, existsSync} from 'node:fs';
+appendFileSync(process.argv[2]+'.pids',process.pid+'\\n');
 for await(const text of createInterface({input:process.stdin})) {
     const m=JSON.parse(text); if(!('id' in m))continue;
     let result={};
@@ -33,7 +35,7 @@ for await(const text of createInterface({input:process.stdin})) {
     const descriptor = { command: process.execPath, args: [gateway, calls],
         startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' };
     const sourceName = 'happy_mcp-139600ec-9661-4adc-9b81-3f074bba36b1';
-    const servers = { [sourceName]: descriptor };
+    const servers = { [sourceName]: descriptor, happy_second: descriptor };
     let current: Record<string, unknown> = servers;
     const peer = await openHostedAgyTransport({ executable, agyHome: join(root, 'profile'),
         instructions: 'Fixture duty', servers, currentServers: () => current });
@@ -42,9 +44,9 @@ for await(const text of createInterface({input:process.stdin})) {
         if (!('url' in http)) throw Error('HTTP MCP endpoint missing');
         expect(('mcp_' + sourceName + '_happy_create_task').length).toBeGreaterThan(64);
         expect('mcp_' + http.name + '_happy_create_task').toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
-        const exchange = async (method: string, params: unknown, authenticated = true) => {
-            const res = await fetch(http.url, { method: 'POST', headers: { 'content-type': 'application/json',
-                accept: 'application/json, text/event-stream', authorization: authenticated ? http.headers[0].value : 'Bearer unrelated' },
+        const exchange = async (method: string, params: unknown, authenticated = true, endpoint = http) => {
+            const res = await fetch(endpoint.url, { method: 'POST', headers: { 'content-type': 'application/json',
+                accept: 'application/json, text/event-stream', authorization: authenticated ? endpoint.headers[0].value : 'Bearer unrelated' },
                 body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
             return { status: res.status, body: res.ok ? await res.json() : null };
         };
@@ -79,11 +81,26 @@ for await(const text of createInterface({input:process.stdin})) {
         expect(await ask(native, native)).toBe('yes');
         current = { [sourceName]: { ...descriptor, args: [gateway, 'different-target'] } };
         expect((await invoke()).status).toBe(403);
+        current = servers;
+        const second = peer.mcpServers[1];
+        if (!('url' in second)) throw Error('HTTP MCP endpoint missing');
+        expect((await exchange('tools/list', {}, true, second)).body).toHaveProperty('result');
         current = {};
         expect((await invoke()).status).toBe(403);
         expect(await ask(native, native)).toBe('no');
         expect(await readFile(calls, 'utf8')).toBe('read\n');
+        const pids = (await readFile(calls + '.pids', 'utf8')).trim().split('\n').map(Number);
+        expect(pids).toHaveLength(2);
+        const close = vi.spyOn(Client.prototype, 'close').mockRejectedValueOnce(Error('fixture refusal'));
+        const attempts = await Promise.allSettled([peer.close(), peer.close()]);
+        await peer.close();
+        await peer.close();
+        expect(attempts.map(r => r.status)).toEqual(['rejected', 'rejected']);
+        expect(close).toHaveBeenCalledTimes(3);
+        expect(close.mock.instances[2]).toBe(close.mock.instances[0]);
+        for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
     } finally {
+        vi.restoreAllMocks();
         await peer.close();
         await rm(root, { recursive: true, force: true });
     }

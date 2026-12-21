@@ -749,19 +749,22 @@ class ClaudeHostedBackend implements HostedDotBackend {
         }
     }
 
-    private openQuery(opts: {
+    private async openQuery(opts: {
         mode: 'start' | 'resume';
         threadId: string;
         servers: Record<string, unknown>;
         instructions: string;
         settings?: HostedDotSettings;
-    }): Query {
+    }): Promise<void> {
+        if (opts.mode === 'resume' && (await getSessionInfo(opts.threadId, { dir: this.workspaceDir }))?.sessionId !== opts.threadId) {
+            throw Error('hosted_native_thread_mismatch');
+        }
         const mcpServers = toClaudeMcpServers(opts.servers);
         this.projectCatalogNeedsResume = false;
         this.activeMcpServers = mcpServers;
         this.activeServers = new Set(Object.keys(mcpServers));
         this.activeServersRecord = { ...opts.servers };
-        this.activeQuerySessionId = opts.threadId;
+        this.activeQuerySessionId = undefined;
         this.cachedInstructions = opts.instructions;
         const settings = opts.settings ?? this.host.getSettings();
         const claudeSettings = readSanitizedClaudeSettings(this.config.settingsFile);
@@ -840,7 +843,26 @@ class ClaudeHostedBackend implements HostedDotBackend {
         this.currentQuery = q;
         this.inputQueue = queue;
         this.consumePromise = this.consumeQuery(q);
-        return q;
+        if (opts.mode === 'resume' || this.host.state.nativeUnloaded) {
+            try {
+                // system/init follows the first prompt. The control handshake finishes
+                // before it and Claude 2.1.348 reports the PID of the registered session.
+                const init = await q.initializationResult() as { session_id?: string; pid?: number };
+                if (init.session_id !== undefined && init.session_id !== opts.threadId) throw Error('hosted_native_thread_mismatch');
+                if (init.session_id === undefined) {
+                    if (!Number.isSafeInteger(init.pid) || !init.pid) throw Error('hosted_native_thread_unconfirmed');
+                    const registered = readPrivate(join(this.config.claudeHome, 'sessions', init.pid + '.json'));
+                    if (registered.pid !== init.pid || registered.cwd !== this.workspaceDir || registered.sessionId !== opts.threadId)
+                        throw Error('hosted_native_thread_mismatch');
+                }
+                if (this.currentQuery !== q || this.host.state.threadId !== opts.threadId) throw Error('hosted_native_thread_mismatch');
+            } catch (error) {
+                if (this.currentQuery === q) await this.closeCurrentQuery();
+                else q.close();
+                throw error;
+            }
+        }
+        this.activeQuerySessionId = opts.threadId;
     }
 
     private async consumeQuery(q: Query): Promise<void> {
@@ -856,7 +878,8 @@ class ClaudeHostedBackend implements HostedDotBackend {
             if (!this.closingQueries.has(q)) {
                 crashed = true;
                 this.host.notificationTransaction(() => {
-                    if (this.currentQuery === q) {
+                    // During initialization openQuery owns failure and retry.
+                    if (this.currentQuery === q && this.activeQuerySessionId) {
                         this.host.onTransportLost();
                     }
                     if (this.activeTurn && !this.activeTurn.settled) {
@@ -868,7 +891,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 });
             }
         } finally {
-            if (!this.closingQueries.has(q) && !crashed && this.currentQuery === q) {
+            if (!this.closingQueries.has(q) && !crashed && this.currentQuery === q && this.activeQuerySessionId) {
                 this.host.notificationTransaction(() => {
                     this.host.onTransportLost();
                     if (this.activeTurn && !this.activeTurn.settled) {
@@ -1156,7 +1179,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
             ?? this.config.instruction;
         const resuming = Boolean(this.host.state.threadId && hostedThreadHasDispatchedInput(this.host.state));
         const threadId = resuming ? this.host.state.threadId! : randomUUID();
-        this.openQuery({ mode: resuming ? 'resume' : 'start', threadId, servers: initialServers, instructions });
+        await this.openQuery({ mode: resuming ? 'resume' : 'start', threadId, servers: initialServers, instructions });
     }
 
     async readModels(): Promise<HostedModelOption[]> {
@@ -1193,7 +1216,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
             ?? this.host.currentInstructions({ version: 0, text: '' });
         const freshThreadId = this.activeQuerySessionId ?? randomUUID();
         if (!this.currentQuery) {
-            this.openQuery({
+            await this.openQuery({
                 mode: 'start',
                 threadId: freshThreadId,
                 servers: initialServers,
@@ -1418,7 +1441,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 ?? this.host.currentInstructions({ version: 0, text: '' });
             await this.closeCurrentQuery();
             const nextThreadId = randomUUID();
-            this.openQuery({ mode: 'start', threadId: nextThreadId, servers: next, instructions });
+            await this.openQuery({ mode: 'start', threadId: nextThreadId, servers: next, instructions });
             this.host.state.threadId = nextThreadId;
             this.host.state.threadInstructionsDigest = hash(instructions);
             this.host.state.threadTurns = 0;
@@ -1487,16 +1510,15 @@ class ClaudeHostedBackend implements HostedDotBackend {
         try {
             await this.closeCurrentQuery();
             if (hasHistory) {
-                this.openQuery({
+                await this.openQuery({
                     mode: 'resume',
                     threadId: this.host.state.threadId,
                     servers: taskServers,
                     instructions: policy,
                 });
-                await this.currentQuery!.initializationResult();
             } else {
                 const freshThreadId = randomUUID();
-                this.openQuery({
+                await this.openQuery({
                     mode: 'start',
                     threadId: freshThreadId,
                     servers: taskServers,
@@ -1525,7 +1547,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
         // Recreating the idle Query guarantees both model and effort take effect even offline or before turn 1.
         await this.closeCurrentQuery();
         if (hasHistory && threadId) {
-            this.openQuery({
+            await this.openQuery({
                 mode: 'resume',
                 threadId,
                 servers: this.activeServersRecord,
@@ -1537,7 +1559,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
         const freshThreadId = randomUUID();
         this.host.state.threadId = freshThreadId;
         this.host.persist();
-        this.openQuery({
+        await this.openQuery({
             mode: 'start',
             threadId: freshThreadId,
             servers: this.activeServersRecord,
@@ -1553,11 +1575,11 @@ class ClaudeHostedBackend implements HostedDotBackend {
             ?? (await this.host.initialInstructions())
             ?? this.host.currentInstructions({ version: 0, text: '' });
         if (state.threadId && hostedThreadHasDispatchedInput(state)) {
-            this.openQuery({ mode: 'resume', threadId: state.threadId, servers: taskServers, instructions });
+            await this.openQuery({ mode: 'resume', threadId: state.threadId, servers: taskServers, instructions });
             return true;
         }
         const freshId = state.threadId ?? randomUUID();
-        this.openQuery({ mode: 'start', threadId: freshId, servers: taskServers, instructions });
+        await this.openQuery({ mode: 'start', threadId: freshId, servers: taskServers, instructions });
         return true;
     }
 
@@ -1602,6 +1624,8 @@ class ClaudeHostedBackend implements HostedDotBackend {
             }
         }
 
+        if (this.host.isStopping() || this.activeQuerySessionId !== this.host.state.threadId)
+            throw Error('hosted_native_thread_unconfirmed');
         const turnUuid = randomUUID();
         params.row.beforeTurns = this.host.state.inputs
             .filter(r => r.epoch === this.host.state.epoch)

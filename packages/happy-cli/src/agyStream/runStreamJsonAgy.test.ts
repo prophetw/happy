@@ -824,11 +824,8 @@ describe('AGY session push notifications', () => {
     vi.stubEnv('HAPPY_WAKE_FRESH_CONTEXT', '1');
     try {
       await start();
-      const notices = session.sendSessionProtocolMessage.mock.calls
-        .map(([env]) => env)
-        .filter(env => env.ev.t === 'service' && typeof env.ev.text === 'string')
-        .map(env => env.ev.text);
-      expect(notices.some(text => text.includes('新的原生上下文'))).toBe(true);
+      const notices = session.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'message');
+      expect(notices).toEqual([[{ type: 'message', message: expect.stringContaining('新的原生上下文') }]]);
       expect((session.getMetadata() as Record<string, any>).lifecycleState).toBe('running');
       await send('Continue in same Happy session');
       await vi.waitFor(() => expect(turnStatuses()).toEqual(['completed']));

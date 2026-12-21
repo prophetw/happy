@@ -207,10 +207,13 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             }
         });
     }
+    const lost = () => { host.onTransportLost(); host.wakeLoop(); };
     async function disconnect() {
         const old = session;
-        session = undefined;
-        await old?.transport.close();
+        if (!old) return;
+        old.connection.signal.removeEventListener('abort', lost);
+        await old.transport.close();
+        if (session === old) session = undefined;
     }
     async function open(nextServers: Servers, instructions: string) {
         await disconnect();
@@ -229,10 +232,12 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             session = native;
             servers = nextServers;
             currentInstructions = instructions;
-            native.connection.signal.addEventListener('abort', () => {
-                if (session === native) { host.onTransportLost(); host.wakeLoop(); }
-            }, { once: true });
-        } catch (error) { await native.transport.close(); throw error; }
+            native.connection.signal.addEventListener('abort', lost, { once: true });
+        } catch (error) {
+            session = native;
+            await disconnect();
+            throw error;
+        }
     }
     const instructionsNow = async () => host.currentInstructions(await host.readGlobalInstructions());
     const reconcile = async () => {

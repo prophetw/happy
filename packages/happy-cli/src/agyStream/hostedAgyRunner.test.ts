@@ -160,3 +160,18 @@ it('probes without prompting, rejects a missing native model and never accepts a
     const missing = setup(); missing.hideModel();
     await expect(missing.backend.connect({})).rejects.toThrow('hosted_model_effort_unsupported');
 });
+
+it('retains a failed close until confirmed before loading the original AGY session', async () => {
+    const f = setup();
+    await f.backend.connect({});
+    const peer = await mocks.open.mock.results[0].value;
+    const close = vi.spyOn(peer, 'close').mockRejectedValueOnce(Error('refused')).mockRejectedValueOnce(Error('still open'));
+    await expect(f.backend.disconnect()).rejects.toThrow('refused');
+    await expect(f.backend.applyTaskServers({}, {})).rejects.toThrow('still open');
+    expect(mocks.open).toHaveBeenCalledTimes(1);
+    await f.backend.applyTaskServers({}, {});
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(f.loads).toEqual([originalId]);
+    expect(f.host.onTransportLost).not.toHaveBeenCalled();
+    await f.backend.disconnect();
+});

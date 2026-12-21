@@ -817,7 +817,8 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     while (!shouldExit) {
       const signal = abortController.signal;
       if (taskSleep && sleepScope && nativeBackend && await taskSleep.trySleep(
-        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !nativeBackend.isBusy(),
+        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0
+          && !nativeBackend.isBusy() && !nativeBackend.hasPendingTools(),
         async id => {
           const pid = nativeBackend.idleProcessPID();
           const noChildIdle = pid === undefined && nativeBackend.isIdleWithoutChild();
@@ -1164,10 +1165,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     taskSleep?.dispose();
     taskSleep?.cancelManual();
     backend.offMessage(onBackendMessage);
-    const preSleepProcesses = taskSleep?.closing ? await snapshotOwnedDescendants() : [];
+    // Only the idle native child is disposable. A new job can appear
+    // during checkpoint confirmation, even after an empty probe.
+    const idlePID = taskSleep?.closing ? nativeBackend?.idleProcessPID() : undefined;
+    const preSleepProcesses = idlePID && sleepScope
+      ? (await snapshotOwnedDescendants(process.pid, sleepScope).catch(() => [])).filter(entry => entry.pid === idlePID)
+      : [];
     if (taskSleep?.closing && nativeBackend) await nativeBackend.dispose(true);
     else await backend.dispose();
-    if (taskSleep?.closing) await releaseOwnProcessTree(preSleepProcesses);
+    if (sleepScope && preSleepProcesses.length) await releaseOwnProcessTree(preSleepProcesses, process.pid, undefined, sleepScope);
     inkInstance?.unmount();
 
     try {

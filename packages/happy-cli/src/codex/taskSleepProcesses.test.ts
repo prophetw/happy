@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
 import {
+    releaseOwnProcessTree,
     snapshotOwnedDescendants,
     taskBackendExited,
     taskBackendIdle,
@@ -48,7 +49,7 @@ function fixture() {
             const fields = ['S', row.parent, row.group, ...Array(16).fill(0), row.start];
             return '1 (with a ) in comm) ' + fields.join(' ');
         }
-        return '';
+        return 'HAPPY_TASK_ID=' + workspace + '\0';
     });
     return processes;
 }
@@ -93,6 +94,21 @@ describe.skipIf(process.platform !== 'linux')('task sleep process ownership and 
         expect(pids).toEqual([transport, server, helper].sort((a, b) => a - b));
         expect(pids).not.toContain(runner);
         expect(pids).not.toContain(unrelated);
+    });
+
+    it('blocks same-task work with a live backend and never signals a recycled PID', async () => {
+        const rows = fixture();
+        expect(await taskBackendIdle(workspace, transport)).toMatchObject({ idle: false, pid: server });
+        const before = await snapshotOwnedDescendants(runner, workspace);
+        rows.get(server)!.start++;
+        const kill = vi.spyOn(process, 'kill').mockImplementation(pid => {
+            rows.get(pid)!.start++;
+            return true;
+        });
+        try {
+            await releaseOwnProcessTree(before, runner, 0, workspace);
+            expect(kill.mock.calls).toEqual([[transport, 'SIGTERM'], [helper, 'SIGTERM']]);
+        } finally { kill.mockRestore(); }
     });
 
     it('checks taskBackendExited strictly against runner process group and ignores unrelated detached services', async () => {

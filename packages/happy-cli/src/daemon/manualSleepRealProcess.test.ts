@@ -1,83 +1,49 @@
+import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
-import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { expect, it } from 'vitest';
 
-const spawnedPids: number[] = [];
-
-function isAlive(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (error) {
-        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-    }
-}
-
-async function waitForExit(pid: number, timeoutMs = 4000): Promise<boolean> {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-        if (!isAlive(pid)) return true;
-        await new Promise<void>(resolve => setTimeout(resolve, 50));
-    }
-    return !isAlive(pid);
-}
-
-afterEach(async () => {
-    while (spawnedPids.length > 0) {
-        const pid = spawnedPids.pop()!;
-        try { process.kill(-pid, 'SIGKILL'); } catch {}
-        try { process.kill(pid, 'SIGKILL'); } catch {}
-    }
-});
-
-describe('real-process idle check & manual sleep isolation (Linux)', () => {
-    it.skipIf(process.platform !== 'linux')(
-        'taskBackendIdle(scope, null) confirms idle when no backend child exists, while still blocking active detached task processes',
-        async () => {
-            const generation = randomBytes(16).toString('hex');
-            const scope = { generation };
-
-            // 1. Spawn a real detached background process tagged with this scope -> auto-sleep probe MUST still block!
-            const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-                detached: true,
-                stdio: 'ignore',
-                env: { ...process.env, HAPPY_SESSION_SLEEP_GENERATION: generation },
-            });
-            child.unref();
-            expect(child.pid).toBeTypeOf('number');
-            spawnedPids.push(child.pid!);
-
-            // Wait briefly for child to start
-            await new Promise<void>(resolve => setTimeout(resolve, 100));
-            expect(isAlive(child.pid!)).toBe(true);
-
-            const blockedProbe = await taskBackendIdle(scope, null);
-            expect(blockedProbe.idle).toBe(false);
-            if (!blockedProbe.idle) {
-                expect(['runner-group', 'detached-task-process']).toContain(blockedProbe.reason);
-            }
-
-            // 2. Also spawn an unrelated sibling process (different generation) to verify isolation.
-            const sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-                detached: true,
-                stdio: 'ignore',
-                env: { ...process.env, HAPPY_SESSION_SLEEP_GENERATION: randomBytes(16).toString('hex') },
-            });
-            sibling.unref();
-            spawnedPids.push(sibling.pid!);
-
-            // 3. Stop only the target process group (simulating manual sleep release) and confirm real OS exit.
-            process.kill(-child.pid!, 'SIGTERM');
-            expect(await waitForExit(child.pid!)).toBe(true);
-            expect(isAlive(child.pid!)).toBe(false);
-            expect(await taskBackendIdle(scope, null)).toEqual({ idle: true });
-            // Unrelated sibling process MUST remain alive!
-            expect(isAlive(sibling.pid!)).toBe(true);
-
-            // Clean up sibling
-            process.kill(-sibling.pid!, 'SIGTERM');
-            expect(await waitForExit(sibling.pid!)).toBe(true);
-        },
-    );
+// Run the real release path inside a dedicated process group. Vitest and
+// unrelated test workers must never be candidates for cleanup.
+it.skipIf(process.platform !== 'linux')('protects foreign children and detects orphaned work in the runner group', async () => {
+    const runner = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+        import { spawn, execFileSync } from 'node:child_process';
+        import { readFileSync } from 'node:fs';
+        import { taskBackendIdle, snapshotOwnedDescendants, releaseOwnProcessTree } from './src/codex/taskSleepProcesses.ts';
+        const scope = { generation: 'own' };
+        const env = generation => ({ HAPPY_SESSION_SLEEP_GENERATION: generation });
+        const child = (generation, detached) => spawn('/bin/sleep', ['6'], { env: env(generation), detached, stdio: 'ignore' });
+        const foreign = child('foreign', true), independent = child('', true);
+        const alive = pid => {
+            try { return !readFileSync('/proc/' + pid + '/stat', 'utf8').includes(') Z '); } catch { return false; }
+        };
+        const probe = () => taskBackendIdle(scope, null);
+        const work = child('own', true);
+        try {
+            const blocked = await probe();
+            work.kill();
+            while (alive(work.pid)) await new Promise(r => setTimeout(r, 10));
+            const orphan = Number(execFileSync('/bin/sh', ['-c', '/bin/sleep 6 </dev/null >/dev/null 2>&1 & echo $!'],
+                { env: env('own'), encoding: 'utf8' }));
+            const group = await probe();
+            if (alive(orphan)) process.kill(orphan, 'SIGTERM');
+            while (alive(orphan)) await new Promise(r => setTimeout(r, 10));
+            const idle = await probe();
+            const helper = child('own', false);
+            const before = await snapshotOwnedDescendants();
+            const late = child('own', true);
+            try {
+                await releaseOwnProcessTree(before, process.pid, 200, scope);
+                console.log(JSON.stringify({ blocked: blocked.pid === work.pid, orphan: group.pid === orphan,
+                    idle: idle.idle, helper: alive(helper.pid), foreign: alive(foreign.pid),
+                    independent: alive(independent.pid), late: alive(late.pid) }));
+            } finally { helper.kill(); late.kill(); }
+        } finally { work.kill(); foreign.kill(); independent.kill(); }
+    `], { detached: true, timeout: 9000 });
+    let stdout = '', stderr = '';
+    runner.stdout.on('data', chunk => { stdout += chunk; });
+    runner.stderr.on('data', chunk => { stderr += chunk; });
+    const [status] = await once(runner, 'close');
+    expect(status, stderr).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ blocked: true, orphan: true, idle: true, helper: false,
+        foreign: true, independent: true, late: true });
 });

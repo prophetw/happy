@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { WebSocketServer } from 'ws';
-import { readPrivate, loadHostedState, HostedDotConfig, type HostedState } from './hostedDotState';
+import { hash, readPrivate, loadHostedState, HostedDotConfig, type HostedState } from './hostedDotState';
 import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdOutputCount } from './hostedDotStorage';
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
@@ -81,8 +81,13 @@ function fixture(gateway = false, imported = false, seed?: (state: any) => void,
     symlinkSync(join(home, 'credential-target.key'), join(home, 'access.key'));
     writeFileSync(join(home, 'sessions.json'), JSON.stringify({ sessions: { session: { encryptionVariant: 'dataKey', encryptionKey: Buffer.alloc(32).toString('base64') } } }));
     const config = { version: 1, dotId: randomUUID(), sessionId: 'session', happyHome: home, serverUrl: 'http://127.0.0.1:1234', directory: data,
-        executable: 'codex', args: [], model: 'test', provider: 'openai', providerConfig: {}, instruction: 'chat only', codexHome: join(dir, 'codex'), environment: [],
+        executable: 'codex', args: [], model: 'test', provider: 'openai', providerConfig: {}, instruction: 'chat only', environment: [],
+        codexHome: join(dir, 'codex'),
         ...options?.config };
+    if ('runner' in config && config.runner === 'agy') {
+        Reflect.deleteProperty(config, 'codexHome');
+        Object.assign(config, { agyHome: join(dir, 'agy') });
+    }
     prepareHostedStorage(data);
     if (imported) {
         const file = join(data, 'bootstrap.json'), body = JSON.stringify({ version: 1, dotId: config.dotId, sessionId: config.sessionId, afterSeq: 5,
@@ -222,6 +227,68 @@ it('rechecks a concurrent message at expiry and journals a second arrival during
         expect(h.resume).toHaveBeenCalledTimes(1);
         expect(h.send.mock.calls.map(([text]) => text)).toEqual(['original', 'at expiry', 'during close']);
     } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it.each([true, false])('journals arrivals through failed AGY unload (retry succeeds=%s)', async success => {
+    vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '100');
+    const resume = vi.fn(), sent: string[] = [];
+    let confirm!: () => void;
+    const pending = new Promise<void>(resolve => { confirm = resolve; });
+    const disconnect = vi.fn()
+        .mockImplementationOnce(async () => {
+            h.receive.onMessage(row(1, 'during close'));
+            throw Error('hosted_agy_mcp_close_failed');
+        })
+        .mockImplementationOnce(async () => {
+            await pending;
+            if (!success) throw Error('hosted_agy_mcp_close_failed');
+        });
+    vi.doMock('../agyStream/hostedAgyRunner', () => ({
+        createAgyHostedBackend: (host: import('./hostedDotBackend').HostedDotBackendHost) => ({
+            connect: () => { host.state.threadId = 'agy-original'; },
+            readModels: () => [{ code: 'test', thinkingLevels: ['high'] }],
+            recoverNativeThread() {}, sessionMetadataPatch() {}, ensureMemoryPolicy() {},
+            rotateNativeThreadIfNeeded: (_servers: unknown, instructions?: string) => {
+                if (instructions) host.state.threadInstructionsDigest = hash(instructions);
+                return {};
+            },
+            sleepReady: async () => true, disconnect, applyTaskServers: resume,
+            startTurn: async ({ row }: { row: HostedState['inputs'][number] }) => {
+                sent.push(row.text);
+                host.finishInput(row, { status: 'completed' });
+            },
+        }),
+    }));
+    const f = fixture(false, false, undefined, false, { token: 'fixture-token',
+        config: { runner: 'agy', executable: '/fixture', effort: 'high', provider: 'antigravity' } });
+    try {
+        await vi.waitFor(() => expect(disconnect).toHaveBeenCalledTimes(2), { timeout: 3000 });
+        expect(f.state().error).toBe('hosted_agy_mcp_close_failed');
+        expect(f.state().nativeUnloaded).not.toBe(true);
+        expect(f.state().inputs[0].status).toBe('queued');
+        expect(resume).not.toHaveBeenCalled();
+        expect(sent).toEqual([]);
+        confirm();
+        if (!success) {
+            await expect(f.running).rejects.toThrow('hosted_agy_mcp_close_failed');
+            expect(f.state()).toMatchObject({ status: 'blocked', error: 'hosted_agy_mcp_close_failed' });
+            expect(f.state().nativeUnloaded).not.toBe(true);
+            expect(f.state().inputs[0].status).toBe('queued');
+            expect(resume).not.toHaveBeenCalled();
+            expect(sent).toEqual([]);
+            return;
+        }
+        await vi.waitFor(() => expect(f.state().inputs[0].status).toBe('completed'), { timeout: 3000 });
+        expect(f.state().threadId).toBe('agy-original');
+        expect(resume).toHaveBeenCalledTimes(1);
+        expect(sent).toEqual(['during close']);
+    } finally {
+        confirm();
+        vi.doUnmock('../agyStream/hostedAgyRunner');
+        vi.unstubAllEnvs();
+        if (success) await f.stop();
+        else await expect(f.stop()).rejects.toThrow('hosted_agy_mcp_close_failed');
+    }
 });
 
 it('keeps the writer on a failed or busy probe and fences a user stop arriving during resume', async () => {

@@ -128,29 +128,22 @@ export async function taskRunnerProcessesIdle(
 /**
  * Lightweight backend verification for AGY / Claude / CodeBuddy before sleep.
  * Verifies the direct backend child (when still alive) belongs to this runner.
- * Helper children and outside detached processes do not block sleep; owned
- * helpers are cleanly terminated during `releaseOwnProcessTree()`.
+ * AGY additionally requires no other work matching its task or generation.
  */
 export async function taskBackendIdle(
-    scope: RunnerScope, backend: number | string | null, _bridge?: { entrypoint: string; url: string },
+    scope: RunnerScope, backend: number | string | null, bridge?: { entrypoint: string; url: string },
 ): Promise<ProcessProbe> {
-    if (backend === null) {
-        // A finished AGY transport may leave detached work behind. Only a
-        // matching scope can block the handoff, never another session's job.
-        if (process.platform === 'linux') {
-            const marker = typeof scope === 'string' ? 'HAPPY_TASK_ID=' + scope : 'HAPPY_SESSION_SLEEP_GENERATION=' + scope.generation;
-            try {
-                const children = await linuxChildPids(process.pid);
-                for (const pid of children) {
-                    const env = await readFile(procPath(pid) + '/environ', 'utf8');
-                    if (env.split('\0').includes(marker)) return blocked('detached-task-process', pid);
-                    children.push(...await linuxChildPids(pid));
-                }
-            } catch { return blocked('process-read'); }
-        }
-        return { idle: true };
-    }
     const runnerPID = process.pid;
+    // AGY can be idle with or without its native child. A job may already
+    // have been reparented but still belong to the runner's process group.
+    if (process.platform === 'linux' && !isWin32HostOrTest() && !bridge && typeof backend !== 'string') {
+        try {
+            const owned = await snapshotOwnedDescendants(runnerPID, scope);
+            const work = owned.find(entry => entry.pid !== backend);
+            if (work) return blocked('detached-task-process', work.pid);
+        } catch { return blocked('process-read', runnerPID); }
+    }
+    if (backend === null) return { idle: true };
     if (isWin32HostOrTest()) {
         try {
             const snapshot = await queryWin32ProcessSnapshotAsync({
@@ -220,7 +213,7 @@ export type OwnedProcessSnapshot = Array<{ pid: number; start: number }>;
  * code-mode hosts) that survive graceful shutdown are reliably terminated
  * without ever touching unrelated independent processes.
  */
-export async function snapshotOwnedDescendants(runnerPID = process.pid): Promise<OwnedProcessSnapshot> {
+export async function snapshotOwnedDescendants(runnerPID = process.pid, scope?: RunnerScope): Promise<OwnedProcessSnapshot> {
     if (isWin32HostOrTest()) {
         try {
             const snapshot = await queryWin32ProcessSnapshotAsync({ targetPids: [runnerPID], includeAllProcesses: true });
@@ -240,7 +233,7 @@ export async function snapshotOwnedDescendants(runnerPID = process.pid): Promise
     if (process.platform !== 'linux' || uid === undefined) return [];
     try {
         const runner = await readLiveProcess(runnerPID);
-        if (!runner) return [];
+        if (!runner) throw Error('runner missing');
         const names = (await readdir('/proc')).filter(name => /^\d+$/.test(name));
         const byParent = new Map<number, Process[]>();
         const groupMembers: Process[] = [];
@@ -260,8 +253,8 @@ export async function snapshotOwnedDescendants(runnerPID = process.pid): Promise
                 if (runner.group === runnerPID && proc.group === runnerPID) {
                     groupMembers.push(proc);
                 }
-            } catch {
-                // Ignore exited processes
+            } catch (error) {
+                if (scope && !gone(error)) throw error;
             }
         }
         const owned = new Map<number, number>();
@@ -273,8 +266,18 @@ export async function snapshotOwnedDescendants(runnerPID = process.pid): Promise
             const children = byParent.get(proc.pid);
             if (children) queue.push(...children);
         }
+        if (scope !== undefined) {
+            const marker = typeof scope === 'string' ? 'HAPPY_TASK_ID=' + scope : 'HAPPY_SESSION_SLEEP_GENERATION=' + scope.generation;
+            for (const [pid, start] of owned) {
+                const env = await readFile(procPath(pid) + '/environ', 'utf8');
+                if (!env.split('\0').includes(marker)) owned.delete(pid);
+                else if ((await readLiveProcess(pid))?.start !== start) throw Error('process identity changed');
+            }
+            if (!await stillSame(runner)) throw Error('runner identity changed');
+        }
         return Array.from(owned.entries(), ([pid, start]) => ({ pid, start }));
-    } catch {
+    } catch (error) {
+        if (scope !== undefined) throw error;
         return [];
     }
 }
@@ -289,17 +292,27 @@ export async function releaseOwnProcessTree(
     preSnapshot: OwnedProcessSnapshot = [],
     runnerPID = process.pid,
     graceMs = 1_500,
+    scope?: RunnerScope,
 ): Promise<void> {
-    const combined = new Map<number, number>();
-    for (const entry of preSnapshot) {
-        if (entry.pid !== runnerPID) combined.set(entry.pid, entry.start);
-    }
-    for (const entry of await snapshotOwnedDescendants(runnerPID)) {
-        if (entry.pid !== runnerPID) combined.set(entry.pid, entry.start);
+    const combined = new Map(preSnapshot.map(({ pid, start }) => [pid, start]));
+    combined.delete(runnerPID);
+    if (scope === undefined) {
+        for (const { pid, start } of await snapshotOwnedDescendants(runnerPID)) {
+            if (pid !== runnerPID && !combined.has(pid)) combined.set(pid, start);
+        }
     }
     if (combined.size === 0) return;
 
     const sendIfMatches = async (signal: 'SIGTERM' | 'SIGKILL'): Promise<number> => {
+        // A scoped release can only narrow the pre-approved set. Recheck
+        // membership and start ticks before TERM and again before KILL.
+        if (scope !== undefined) {
+            const current = await snapshotOwnedDescendants(runnerPID, scope).catch(() => []);
+            for (const [pid, start] of combined) {
+                if (!current.some(entry => entry.pid === pid && entry.start === start)) combined.delete(pid);
+            }
+            if (!combined.size) return 0;
+        }
         let aliveCount = 0;
         if (isWin32HostOrTest()) {
             const snapshot = await queryWin32ProcessSnapshotAsync({

@@ -618,8 +618,6 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             }
         }
     };
-    // A thread that never dispatched input has no rollout, so Codex cannot resume it.
-    const threadHasDispatchedInput = () => hostedThreadHasDispatchedInput(state);
     const taskGateway = () => {
         const path = join(dir, 'task-gateway.json');
         if (!existsSync(path)) return {};
@@ -1383,7 +1381,18 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         collectTaskEvents();
                         if (ready && safeToUnload() && resolveIdleSleepMs(undefined, idleSettings) === idleMs) {
                             try { await backend.disconnect(); }
-                            catch (error) { stop = true; throw error; }
+                            catch (error) {
+                                if (runner !== 'agy' || !(error instanceof Error) || error.message !== 'hosted_agy_mcp_close_failed') {
+                                    stop = true;
+                                    throw error;
+                                }
+                                state.error = error.message;
+                                persist();
+                                console.error('[HostedDot]', error.message);
+                                try { await backend.disconnect(); }
+                                catch (retryError) { stop = true; throw retryError; }
+                                if (state.error === error.message) state.error = null;
+                            }
                             state.nativeUnloaded = true;
                             taskServersDigest = undefined;
                             persist();

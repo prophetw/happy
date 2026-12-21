@@ -23,6 +23,7 @@ import {
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from '../codex/hostedDotStorage';
 
 const h = vi.hoisted(() => ({
+    onResume: undefined as ((q: import('@anthropic-ai/claude-agent-sdk').Query) => void) | undefined,
     dotId: undefined as string | undefined,
     metadata: [] as any[],
     stateUpdates: [] as any[],
@@ -32,6 +33,15 @@ const h = vi.hoisted(() => ({
     downloadAttachment: vi.fn(async (_ref: string): Promise<Uint8Array | null> => null),
     rpcHandlers: new Map<string, (...args: any[]) => Promise<any>>(),
 }));
+
+vi.mock('@anthropic-ai/claude-agent-sdk', async importOriginal => {
+    const sdk = await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>();
+    return { ...sdk, query(args: Parameters<typeof sdk.query>[0]) {
+        const q = sdk.query(args);
+        if (args.options?.resume) h.onResume?.(q);
+        return q;
+    } };
+});
 
 vi.mock('../api/api', () => ({
     ApiClient: {
@@ -512,6 +522,76 @@ describe('Hosted Claude Code Dot Runner', () => {
             await f.stop();
         }
     }, 30000);
+
+    it('fences cold Claude resume before dispatch without project MCP, then retries exactly once', async () => {
+        let replyCount = 0;
+        const peer = await startAnthropicPeer(async (req, res) => {
+            if (!req.url.startsWith('/v1/messages')) { res.writeHead(404).end(); return; }
+            writeSse(res, [
+                { event: 'message_start', data: { type: 'message_start', message: {
+                    id: 'm-' + (++replyCount), type: 'message', role: 'assistant', model: 'claude-sonnet-5-5',
+                    content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 },
+                } } },
+                { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+                { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } } },
+                { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+                { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } } },
+                { event: 'message_stop', data: { type: 'message_stop' } },
+            ]);
+        });
+        const f = createBaseFixture({ baseUrl: peer.baseUrl, withApiKey: true, instruction: 'cold identity test' });
+        const requests = () => peer.requests.filter(r => JSON.stringify(r.body?.system ?? '').includes('cold identity test')
+            && JSON.stringify(r.body?.messages ?? '').includes('held input'));
+        try {
+            vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
+            f.start();
+            h.rows.push(textRow(1, 'before unload'));
+            await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 20000 });
+            vi.unstubAllEnvs();
+            const id = f.state().threadId;
+            h.rows.push(textRow(2, 'held input'));
+            for (const outcome of ['mismatch', 'registration', 'failure', 'stop']) {
+                let observed = '';
+                h.onResume = q => {
+                    const initialize = q.initializationResult.bind(q);
+                    q.initializationResult = async () => {
+                        const result = await initialize();
+                        observed = f.state().inputs[1]?.status;
+                        if (outcome === 'registration') {
+                            savePrivate(join(f.claudeHome, 'sessions', '42.json'), {
+                                pid: 42, cwd: join(f.data, 'workspace'), sessionId: randomUUID(),
+                            });
+                            return { ...result, pid: 42, session_id: undefined };
+                        }
+                        if (outcome === 'failure') throw Error('fixture initialization failed');
+                        if (outcome === 'stop') { void f.stop(); return result; }
+                        return { ...result, session_id: randomUUID() };
+                    };
+                };
+                if (outcome !== 'mismatch') f.start();
+                await vi.waitFor(() => expect(observed).toBe('queued'), { timeout: 10000 });
+                if (outcome !== 'stop') {
+                    await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
+                    expect(f.state().nativeUnloaded).toBe(true);
+                }
+                await f.stop();
+                expect(f.state().inputs[1]).toMatchObject({ status: 'queued' });
+                expect(f.state().inputs[1].turnId).toBeUndefined();
+                expect(f.state().threadId).toBe(id);
+                expect(requests()).toHaveLength(0);
+            }
+            h.onResume = undefined;
+            f.start();
+            await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 15000 });
+            expect(f.state().threadId).toBe(id);
+            expect(requests()).toHaveLength(1);
+            expect(JSON.stringify(requests()[0].body.messages)).toContain('before unload');
+        } finally {
+            h.onResume = undefined;
+            await f.stop();
+            await peer.close();
+        }
+    }, 60000);
 
     it.each(['restart', 'revoke', 'retry'] as const)('retains one queued input after a project gateway 503 until %s', async recovery => {
         const dir = mkdtempSync(join(tmpdir(), 'claude-project-mcp-'));

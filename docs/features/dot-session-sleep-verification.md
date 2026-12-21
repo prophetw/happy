@@ -49,6 +49,35 @@ HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) TMPDIR=$(realpath "$run_dir/tmp"
 
 模拟时钟覆盖 5 分钟、30 分钟和禁用设置。任务回报、持续授权、按时投递、重复输入、重启、到期并发、主动停止和错误线程使用隔离事件与账本验证，未启动真实 TestLoop 调度。Claude 使用真实 CLI 和回环模型，AGY 使用 ACP 夹具和独立 MCP 传输测试。Windows 启动器和供应商回环测试与本人 OAuth 分开验收。既有首用报告仅记录登录请求进入等待，未证实本人登录和真实模型首轮对话。
 
+### 复核 b8bef01 的三处失败（2026-12-21）
+
+在 Happy 工作树内从 `b8bef01bb2b6167eccaf318813a643cc5b1fde8e` 开始，先用新增用例复现，再在同一目录回归。独立验收时先比对交付的完整提交和树对象，检查目标文件与提交之间无差异。以下命令在 `packages/happy-cli` 下执行，使用已安装依赖、Linux、Codex 0.177.4 和 Claude Code 2.1.348。直接运行源码以免替换已有 CLI 构建。
+
+```bash
+git show -s --format='%H %T %P' HEAD
+git status --porcelain=v1 -uall
+mkdir -p ../../.e2e-artifacts
+run_dir=$(mktemp -d ../../.e2e-artifacts/dot-recheck-XXXXXX)
+mkdir "$run_dir/tmp"
+export TMPDIR=$(realpath "$run_dir/tmp")
+echo "export default {resolve:{alias:{'@':process.cwd()+'/src'}},test:{environment:'node',testTimeout:10000}}" > "$run_dir/local.mjs"
+pnpm run typecheck
+pnpm exec vitest run --config "$run_dir/local.mjs" --maxWorkers=1 --minWorkers=1 src/claude/hostedClaudeRunner.test.ts
+GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) \
+  pnpm exec vitest run --config "$run_dir/local.mjs" --maxWorkers=1 --minWorkers=1 \
+  src/daemon/{manualSleepRealProcess,taskIdleSleep,sessionSleepPolicy,registerSleepSessionHandler,codexSleep,win32SleepHandoff}.test.ts \
+  src/agyStream/{AgyBackend,AgyAcpBackend,runStreamJsonAgy,hostedAgyTransport,hostedAgyRunner}.test.ts \
+  src/codex/{taskSleepProcesses,hostedDotMain,hostedDotMcpRefresh}.test.ts
+```
+
+本轮 CLI 类型检查通过。Claude 16 项、其余 14 个文件 234 项，共 250 项通过。AGY 新上下文通知的旧测试监听了协议消息，现按实际的 `sendSessionEvent` 检查只发送一次提示。
+
+- Linux 隔离进程组里，旧版漏掉已重新挂父的作业，实际清理还会结束异代、无标记和快照后启动的进程。修复后，同代后台工作阻止休眠。AGY 仅给空闲原生子进程保留兜底清理资格，逐次发信号前复查归属和启动时间。PID 复用由模拟进程表验证。
+- 两个真实 stdio 工具进程中，注入一个关闭拒绝。旧版并发关闭两次均返回成功。修复后两次都报告失败，只重试未关的客户端，最终两个 PID 都退出。模拟主循环验证关闭中到达的输入先落账，重试成功后只发一次，重试仍失败则保留排队输入并阻止恢复。故障注入会打印预期错误码。
+- Claude SDK 0.3.295 的控制初始化在输入前完成，本机 CLI 返回 PID，流中的 `system/init` 在输入后才到。旧版无项目工具时跳过初始化核验，注入错误 ID 仍完成派发。修复后先读原工作区会话，核对初始化 ID，缺少 ID 时核对独立 Claude 目录下 `sessions/<pid>.json` 的 PID、目录和会话 ID。缺证据时保留输入。真实 CLI 配回环模型，分别注入错误 ID、错误登记、初始化拒绝和停止，最终只收到一次新请求并含原上下文。其他 CLI 版本的登记格式与时序未验证。
+
+同一候选关闭和开启卸载各采样一次。关闭时空闲 5 个进程，producer、原生和 MCP 分别为 158552、54963、27706 KiB PSS，下一轮首请求 59.2 毫秒，完成 331.9 毫秒。开启时从 5 个进程降至 1 个，分项从 133111、58577、27501 降至 136257、0、0 KiB，冷唤醒首请求 317.8 毫秒，完成 575.1 毫秒。测试框架与 producer 同进程。此处为本地自测，未切换受管服务，未访问其他机器，线上收益与独立版本验收仍待确认。
+
 ## 普通后台会话
 
 普通后台会话由手机或 Web 通过 daemon 创建。在 Linux 上，Claude Code、Codex、CodeBuddy 和原生 AGY 可以在完成一轮、确认 Relay 输出收据并核对空闲后休眠，默认持续空闲 30 分钟。留在原对话发普通消息即可续办。会话与原生上下文仍保存在各自原位置。手动归档和工作区关闭继续走各自的入口。
