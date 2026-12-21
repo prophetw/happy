@@ -1,12 +1,13 @@
 /** Versioned local lifecycle boundary. The private on-disk protocol belongs to Happy. */
-import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync } from 'node:fs';
+import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { z } from 'zod';
-import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
+import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, readPrivate, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
 import { withLockedHostedAdmission } from './hostedDotAdmission';
 import { checkHostedAgyHome, hostedThreadHasDispatchedInput, isHostedDotRestart, isHostedDotUserStop } from './hostedDotState';
+import { attachHostedSessionHttp, createHttpHostedRelayReader, HostedRelayReadError, reconcileHostedRelaySequence, type HostedRelayExternalAnchor } from './hostedRelayReconcile';
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -233,6 +234,12 @@ function recoverLocked(b: HostedDotBinding) {
         if (!state || state.status !== 'blocked' || state.bootstrap?.stage === 'injecting'
             || state.inputs.some(row => uncertain.has(row.status))) return { recovered: false, reason: 'not_safe' };
         if (recoverable.has(state.error ?? '')) return beginRecovery(b, state);
+        // Allow one bounded startup reconciliation for a pre-existing sequence
+        // regression block that has not already been evaluated and refused.
+        if (state.error === 'hosted_relay_sequence_regressed' && !state.creating
+            && !(state.relayReconciliation?.status === 'blocked' && state.relayReconciliation.localAfterSeq === state.afterSeq)) {
+            return beginRecovery(b, readHostedStorage(join(b.directory, 'state.json'))!);
+        }
         // AGY reads global instructions before loading the native session. After a reboot
         // Relay may still be starting. Only reopen an existing, fully settled session.
         if (state.error === 'hosted_global_instructions_unavailable' && hostedDotRunner(config) === 'agy'
@@ -242,6 +249,138 @@ function recoverLocked(b: HostedDotBinding) {
         }
         return { recovered: false, reason: 'not_safe' };
     } finally { release(); }
+}
+
+const ReconcileRelayRequest = Binding.extend({
+    externalAnchors: z.array(z.strictObject({ seq: integer.positive(), id: z.string().min(1).max(256) })).max(512).optional(),
+});
+
+/** Shared fail-closed Relay sequence reconciliation for stopped Dots (used by manual recovery and restart). */
+export async function reconcileHostedDotRelaySequence(raw: HostedDotBinding & { externalAnchors?: readonly HostedRelayExternalAnchor[] }) {
+    const req = ReconcileRelayRequest.parse(raw);
+    const b = binding({ directory: req.directory, dotId: req.dotId, sessionId: req.sessionId });
+    const journalPath = join(b.directory, 'state.json');
+
+    let config: HostedDotConfig;
+    let storedSnapshot: NonNullable<ReturnType<typeof readHostedStorage>>;
+    let stateSnapshot: ReturnType<typeof HostedDotJournal.parse>;
+    let beforeDigest: string;
+    {
+        const releaseLaunch = lock(join(b.directory, 'launch.lock'), 500);
+        try {
+            unfenced(b);
+            const status = statusHostedDot(b);
+            if (status.running || status.userStop === 'stopping') throw Error('hosted_lifecycle_stop_unconfirmed');
+            const releaseRuntime = lock(join(b.directory, 'runtime.lock'), 0);
+            try {
+                const loadedConfig = configFor(b);
+                const stored = readHostedStorage(journalPath);
+                const parsedState = journalFor(b, loadedConfig, true);
+                if (!loadedConfig || !stored || !parsedState) throw Error('hosted_lifecycle_journal_missing');
+                if (parsedState.status !== 'blocked' || parsedState.error !== 'hosted_relay_sequence_regressed') {
+                    return { outcome: 'not_needed' as const, afterSeq: parsedState.afterSeq, status: parsedState.status };
+                }
+                config = loadedConfig;
+                storedSnapshot = structuredClone(stored);
+                stateSnapshot = HostedDotJournal.parse(storedSnapshot);
+                beforeDigest = hash(stored);
+            } finally { releaseRuntime(); }
+        } finally { releaseLaunch(); }
+    }
+
+    const credentials = readPrivate(realpathSync(join(config.happyHome, 'access.key')));
+    const cached = readPrivate(join(config.happyHome, 'sessions.json')).sessions?.[config.sessionId];
+    if (!cached || cached.encryptionVariant !== 'dataKey') throw Error('hosted_session_key_missing');
+    const key = Buffer.from(cached.encryptionKey, 'base64');
+    if (key.length !== 32 || typeof credentials.token !== 'string') throw Error('hosted_credentials_invalid');
+    if (credentials.serverUrl && credentials.serverUrl.replace(/\/$/, '') !== config.serverUrl.replace(/\/$/, '')) {
+        throw Error('hosted_relay_binding_changed');
+    }
+
+    let attached: { id: string; seq: number };
+    try {
+        attached = await attachHostedSessionHttp({
+            serverUrl: config.serverUrl,
+            token: credentials.token,
+            sessionId: config.sessionId,
+            dotId: config.dotId,
+            encryptionKey: key,
+            encryptionVariant: 'dataKey',
+        });
+    } catch (error) {
+        if (error instanceof HostedRelayReadError && error.kind === 'transient') {
+            return { outcome: 'transient_lag' as const, reason: error.message, relaySeq: 0 };
+        }
+        throw error;
+    }
+
+    const relayReader = createHttpHostedRelayReader({
+        serverUrl: config.serverUrl,
+        token: credentials.token,
+        sessionId: config.sessionId,
+        encryptionKey: key,
+        encryptionVariant: 'dataKey',
+    });
+    const result = await reconcileHostedRelaySequence({
+        state: stateSnapshot,
+        dir: b.directory,
+        config,
+        attachedSeq: attached.seq,
+        relay: relayReader,
+        externalAnchors: req.externalAnchors,
+    });
+    if (result.outcome === 'transient_lag') {
+        return { outcome: 'transient_lag' as const, reason: result.reason, relaySeq: result.relaySeq };
+    }
+
+    const releaseControl = lock(join(b.directory, 'control.lock'), 500);
+    try {
+        const releaseLaunch = lock(join(b.directory, 'launch.lock'), 500);
+        try {
+            unfenced(b);
+            const status = statusHostedDot(b);
+            if (status.running || status.userStop === 'stopping') throw Error('hosted_lifecycle_stop_unconfirmed');
+            const releaseRuntime = lock(join(b.directory, 'runtime.lock'), 0);
+            try {
+                const current = readHostedStorage(journalPath);
+                if (!current || hash(current) !== beforeDigest) throw Error('hosted_lifecycle_file_changed');
+                if (result.outcome === 'blocked') {
+                    saveHostedStorage(journalPath, {
+                        ...current,
+                        relayReconciliation: stateSnapshot.relayReconciliation,
+                    });
+                    return {
+                        outcome: 'blocked' as const,
+                        reason: result.reason,
+                        localAfterSeq: result.localAfterSeq,
+                        relaySeq: result.relaySeq,
+                    };
+                }
+                const nextStored = {
+                    ...current,
+                    afterSeq: stateSnapshot.afterSeq,
+                    ...(stateSnapshot.relayAnchor ? { relayAnchor: stateSnapshot.relayAnchor } : {}),
+                    ...(stateSnapshot.relayReconciliation ? { relayReconciliation: stateSnapshot.relayReconciliation } : {}),
+                    outputs: stateSnapshot.outputs,
+                    status: 'stopped' as const,
+                    error: null,
+                };
+                saveHostedStorage(journalPath, nextStored);
+                const recoveryFile = join(b.directory, 'recovery.json');
+                if (present(recoveryFile)) rmSync(recoveryFile);
+                return result.outcome === 'reconciled'
+                    ? {
+                        outcome: 'reconciled' as const,
+                        afterSeq: result.afterSeq,
+                        previousAfterSeq: result.previousAfterSeq,
+                        relaySeq: result.relaySeq,
+                        requeuedOutputs: result.requeuedOutputs,
+                        dedupedOutputs: result.dedupedOutputs,
+                    }
+                    : { outcome: 'ok' as const, afterSeq: result.afterSeq };
+            } finally { releaseRuntime(); }
+        } finally { releaseLaunch(); }
+    } finally { releaseControl(); }
 }
 /** Explicit local maintenance of a stopped producer. The caller supplies the digest
  * of its complete cold journal. A fresh producer must still acknowledge the pause. */
@@ -382,6 +521,12 @@ export function restartHostedDot(raw: HostedDotBinding & { requestId: string }) 
                 } finally { releaseRuntime(); }
             }
             if (current && !status.controls.includes(current.id)) throw Error('hosted_lifecycle_control_pending');
+            if (!status.running && status.status === 'stopped') {
+                const state = journalFor(b, configFor(b));
+                if (!state?.threadId || !hostedThreadHasDispatchedInput(state)) throw Error('hosted_restart_thread_unavailable');
+                write(file, { id, action: 'stop' });
+                return 'restarting' as const;
+            }
             if (!ready || !status.owner) throw Error('hosted_restart_runtime_unavailable');
             const state = journalFor(b, configFor(b));
             if (!state?.idleRestart || !state.authority || hash(state.authority.producer) !== hash(status.owner))

@@ -8,14 +8,24 @@ import ts from 'typescript';
 const require = createRequire(import.meta.url);
 const output = resolve(process.argv[2] ?? '.hosted-lifecycle-test');
 mkdirSync(output, { recursive: true });
-for (const name of ['hostedDotState', 'hostedDotStorage', 'hostedDotLifecycle', 'hostedDotAuthority', 'hostedDotAuthorityPublisher', 'hostedDotAdmission']) {
-  const source = readFileSync(new URL('../src/codex/' + name + '.ts', import.meta.url), 'utf8');
-  const result = ts.transpileModule(source, { fileName: name+'.ts', reportDiagnostics: true,
+const files = [
+  { src: '../src/api/encryption.ts', out: 'encryption.cjs' },
+  ...['hostedDotState', 'hostedDotStorage', 'hostedRelayReconcile', 'hostedDotLifecycle', 'hostedDotAuthority', 'hostedDotAuthorityPublisher', 'hostedDotAdmission'].map(name => ({
+    src: '../src/codex/' + name + '.ts',
+    out: name + '.cjs',
+  })),
+];
+for (const file of files) {
+  const source = readFileSync(new URL(file.src, import.meta.url), 'utf8');
+  const result = ts.transpileModule(source, { fileName: file.src, reportDiagnostics: true,
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } });
   if (result.diagnostics?.some(d => d.category === ts.DiagnosticCategory.Error)) throw Error(ts.formatDiagnosticsWithColorAndContext(result.diagnostics, { getCanonicalFileName: f=>f, getCurrentDirectory:()=>process.cwd(), getNewLine:()=> '\n' }));
   const code = result.outputText.replace(/require\(["']zod["']\)/g, 'require('+JSON.stringify(require.resolve('zod'))+')')
-    .replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(join(output, name + '.cjs')).href))
-    .replace(/require\(["']\.\/(hostedDot\w+)["']\)/g, 'require("./$1.cjs")');
-  writeFileSync(join(output, name + '.cjs'), code);
+    .replace(/require\(["']tweetnacl["']\)/g, 'require('+JSON.stringify(require.resolve('tweetnacl'))+')')
+    .replace(/require\(["']@slopus\/happy-wire["']\)/g, 'require('+JSON.stringify(require.resolve('@slopus/happy-wire'))+')')
+    .replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(join(output, file.out)).href))
+    .replace(/require\(["']\.\.\/api\/encryption["']\)/g, 'require("./encryption.cjs")')
+    .replace(/require\(["']\.\/(hosted(?:Dot|Relay)\w+)["']\)/g, 'require("./$1.cjs")');
+  writeFileSync(join(output, file.out), code);
 }
 console.log(output);

@@ -1,6 +1,6 @@
 import "reflect-metadata";
 
-import { db } from "./storage/db";
+import { db, getPGlite } from "./storage/db";
 import { initEncrypt } from "./modules/encrypt";
 import { initGithub } from "./modules/github";
 import { loadFiles } from "./storage/files";
@@ -26,6 +26,11 @@ export async function startServer(opts: StartServerOptions): Promise<{ port: num
 
     await db.$connect();
     onShutdown("db", async () => {
+        const pglite = getPGlite();
+        if (pglite) {
+            try { await pglite.exec("CHECKPOINT"); } catch {}
+            try { await pglite.close(); } catch {}
+        }
         await db.$disconnect();
     });
     onShutdown("activity-cache", async () => {

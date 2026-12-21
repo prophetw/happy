@@ -160,12 +160,31 @@ export function hostedProducerIdentity(): z.infer<typeof HostedAuthorityMetadata
         boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() });
 }
 /** @internal Full journal validation shared by Happy-owned lifecycle operations. */
+export const HostedRelayAnchor = z.strictObject({
+    seq: z.number().int().positive(),
+    id: z.string().min(1).max(256),
+    localId: z.string().min(1).max(512).optional(),
+});
+export type HostedRelayAnchor = z.infer<typeof HostedRelayAnchor>;
+export const HostedRelayReconciliation = z.strictObject({
+    status: z.enum(['reconciled', 'blocked']),
+    reason: z.string().min(1).max(120),
+    localAfterSeq: z.number().int().nonnegative(),
+    relaySeq: z.number().int().nonnegative(),
+    reconciledAfterSeq: z.number().int().nonnegative().optional(),
+    requeuedOutputs: z.number().int().nonnegative().optional(),
+    dedupedOutputs: z.number().int().nonnegative().optional(),
+    checkedAt: z.number().int().positive(),
+});
+export type HostedRelayReconciliation = z.infer<typeof HostedRelayReconciliation>;
 export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.optional(), instructionSettings: z.literal(true).optional(),
     idleRestart: z.literal(true).optional(),
     version: z.literal(1), binding: z.string(), epoch: z.number().int().nonnegative(),
     threadId: z.string().nullable(), threadTurns: z.number().int().nonnegative().optional(),
     threadInstructionsDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     creating: z.boolean(), afterSeq: z.number().int().nonnegative(),
+    relayAnchor: HostedRelayAnchor.optional(),
+    relayReconciliation: HostedRelayReconciliation.optional(),
     modelRetryNotBefore: z.number().int().nonnegative().optional(),
     retiredUserSeq: z.number().int().positive().optional(),
     historyVersion: z.literal(1).optional(),
