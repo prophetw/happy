@@ -152,14 +152,19 @@ function Repair-WindowsPrivateStateAcl {
     if (Test-IsReparsePoint $rootInfo) {
         throw "UNSAFE_STATE_DIR_REPARSE_POINT:$fullPath"
     }
+    $rootOwnerSid = Get-ItemOwnerSidString $rootInfo
     if ($wasNewlyCreated) {
         # Under an elevated Administrator token, NTFS assigns TokenOwner (BUILTIN\Administrators, S-1-5-32-544)
-        # to newly created directories. Immediately pin the freshly created state directory's Owner and protected
-        # DACL to the current user's own SID so both standard and elevated installs remain user-private.
-        $initSec = New-PrivateRootDirectorySecurity -CurrentSid $currentSid -IncludeOwner $true
+        # to newly created directories. Only set Owner when the newly created directory has that elevated
+        # TokenOwner; under a standard user token Owner is already $currentSidStr and calling SetOwner throws
+        # UnauthorizedAccessException without SeRestorePrivilege.
+        $needOwnerFix = ($isElevatedAdminToken -and $rootOwnerSid -eq $tokenOwnerSidStr)
+        $initSec = New-PrivateRootDirectorySecurity -CurrentSid $currentSid -IncludeOwner $needOwnerFix
         $rootInfo.SetAccessControl($initSec)
+        if ($needOwnerFix) {
+            $rootOwnerSid = Get-ItemOwnerSidString $rootInfo
+        }
     }
-    $rootOwnerSid = Get-ItemOwnerSidString $rootInfo
     if ($rootOwnerSid -ne $currentSidStr) {
         throw "FOREIGN_OWNER_STATE_DIR:expected=$currentSidStr,actual=$rootOwnerSid,path=$fullPath"
     }
