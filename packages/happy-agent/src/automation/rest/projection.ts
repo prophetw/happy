@@ -12,6 +12,16 @@ const queueReview = z.object({
     turnID: identifier.optional(), seq: z.number().int().positive().optional(),
     state: z.enum(['completed', 'failed', 'cancelled']).optional(),
 });
+const manualContinuationSchema = z.strictObject({
+    attribution: z.enum(['explicit', 'continuation_cue', 'ambiguous']),
+    inputSeq: z.number().int().positive(),
+    turnID: identifier,
+    startSeq: z.number().int().positive(),
+    state: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']),
+    seq: z.number().int().positive().optional(),
+    errorCode: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/).optional(),
+    verificationRequired: z.boolean().optional(),
+});
 
 const fields = new Set(['version','ok','requestID','data','error','code','retryable','instruction','taskID','machineID','sessionID','state',
     'sendRequestID','targetTurnID','deliveryState','deliveryReason','messageID','seq','process','safeToRetrySameRequestID','hasMore','reconciliationCursor','machines','sessions','availability','activeAt',
@@ -56,6 +66,12 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
                 || projected.queueReason === 'manual_turn_interrupted_review_required')) {
             const proof = queueReview.safeParse(value.review);
             if (proof.success) projected.review = proof.data;
+        }
+        if (depth === 1 && key === 'data' && object?.ok === true && 'manualContinuation' in value
+            && typeof projected.requestID === 'string' && typeof projected.sessionID === 'string'
+            && typeof projected.turnID === 'string' && projected.executionDispatched === true) {
+            const mc = manualContinuationSchema.safeParse((value as Record<string, unknown>).manualContinuation);
+            if (mc.success) projected.manualContinuation = mc.data;
         }
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)) {
             const data = value as Record<string, unknown>;

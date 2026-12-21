@@ -145,9 +145,24 @@ function validateQueueState(state: unknown): asserts state is State {
         throw new QueueLedgerError('identity');
 }
 
+export const recoverableBlockedReasons = new Set([
+    'turn_interrupted_awaiting_user',
+    'verification_required_awaiting_user',
+]);
+export const recoverableFailedReasons = new Set([
+    'partial_success',
+    'turn_failed',
+    'process_stopped_without_result',
+    'execution_stopped',
+]);
 export const interruptedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
-    t.state === 'blocked' && t.reason === 'turn_interrupted_awaiting_user'
+    t.state === 'blocked' && Boolean(t.reason && recoverableBlockedReasons.has(t.reason))
     && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
+export const recoverableFailedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
+    t.state === 'failed' && Boolean(t.reason && recoverableFailedReasons.has(t.reason))
+    && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
+export const continuableTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
+    interruptedTask(t) || recoverableFailedTask(t);
 // The send still owns its session and receipt while the runner is parked.
 // Cancelling that send must not acquire resources already given to a waiter.
 export const manualReview = (t: QueueTask) => !t.legacy && !t.dispatched && t.state === 'blocked'

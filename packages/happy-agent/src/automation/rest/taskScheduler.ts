@@ -6,7 +6,7 @@ import type { TestEvidence } from './execution';
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; manualSleeping?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
-    quotaLimitExceeded?: boolean; staleStoppedTurn?: boolean;
+    quotaLimitExceeded?: boolean; staleStoppedTurn?: boolean; verificationRequired?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
     reviewTurn?: { turnID: string; seq: number; state: 'completed' | 'failed' | 'cancelled' };
     manualTurnInterruptedAfterAdmission?: boolean;
@@ -160,6 +160,8 @@ export class TaskScheduler {
                     const recoveredFailure = observation.outcome === 'failed' && sessionCanContinue && (observation.laterTurnCompleted || queuedContinuation);
                     if (observation.outcome === 'cancelled' && sessionCanContinue) {
                         current.state = 'blocked'; current.reason = 'turn_interrupted_awaiting_user';
+                    } else if (observation.outcome === 'partial' && observation.verificationRequired && sessionCanContinue) {
+                        current.state = 'blocked'; current.reason = 'verification_required_awaiting_user';
                     } else if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
                         current.state = 'blocked';
                         current.reason = observation.outcome === 'failed' && observation.quotaLimitExceeded && sessionCanContinue

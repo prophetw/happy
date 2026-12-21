@@ -806,14 +806,47 @@ it.each(['web', 'ios', 'android'])('resolves an interrupted task on direct entry
     await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, props)); });
     const writes = () => mocks.rpc.mock.calls.filter(call => call[1] === 'testloop-dots-command').map(call => call[2]);
     mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    await pressControl(renderer, '关联已完成轮次');
+    await pressControl(renderer, '关联并继续跟踪');
     expect(writes()).toHaveLength(0);
-    await pressControl(renderer, '关联已完成轮次');
+    await pressControl(renderer, '关联并继续跟踪');
     expect(writes()).toEqual([expect.objectContaining({ delivery: 'confirm', executionSessionId: 'execution',
         turnID: 'old', confirmTurnID: 'manual', confirmSeq: 24, sendRequestID: 'send' })]);
     expect(clearMessage).not.toHaveBeenCalled();
     await act(async () => renderer.update(React.createElement(DotExecutionSupplement, { ...props, ordinary: true })));
     expect(input.send.current).toBeNull();
+    await act(async () => renderer.unmount());
+});
+
+it('renders verification-required guidance and ignore action for ambiguous manual turns on recoverable failed work', async () => {
+    mocks.platform = 'web';
+    const workspaceId = '11111111-1111-4111-8111-111111111111';
+    mocks.sessions.ws = { id: 'ws', metadata: { testloopDots: { schemaVersion: 1, kind: 'workspace', workspaceId } } };
+    const work = {
+        dotId: '22222222-2222-4222-8222-222222222222',
+        dotSessionId: 'dot',
+        taskId: '66666666-6666-4666-8666-666666666666',
+        title: '休眠修复',
+        status: 'failed',
+        reason: 'partial_success',
+        failureKind: 'verification_required',
+        canContinueInSession: true,
+        sendRequestID: 'send',
+        turnID: 'old-turn',
+        confirmableTurn: { turnID: 'manual-turn', seq: 967, state: 'running', attribution: 'ambiguous' },
+    };
+    mocks.rpc.mockImplementation(async (_session, method, req) => method === 'testloop-dots-read'
+        ? { ...req, ok: true, work }
+        : { ok: true, data: { schemaVersion: 1, action: 'work-action', workspaceId, dotId: work.dotId, dotSessionId: work.dotSessionId, taskId: work.taskId, operation: 'ignore-manual-turn', turnID: 'manual-turn', status: 'ignored' } });
+    const input = { composer: { current: { getMessage: () => '', clearMessage: vi.fn() } }, send: { current: null as (() => void) | null }, hasImages: false };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotExecutionSupplement, { active: true, sessionId: 'execution', input })); });
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('manual-turn');
+    expect(json).toContain('验证后继续');
+    expect(json).toContain('关联并继续跟踪');
+    expect(json).toContain('忽略');
+    await pressControl(renderer, '忽略');
+    expect(mocks.rpc.mock.calls.some(call => call[1] === 'testloop-dots-command' && call[2]?.operation === 'ignore-manual-turn' && call[2]?.turnID === 'manual-turn')).toBe(true);
     await act(async () => renderer.unmount());
 });
 

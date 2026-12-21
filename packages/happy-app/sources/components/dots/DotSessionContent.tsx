@@ -662,7 +662,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 : operation === 'continue-launch' && result === 'recovered'
                     ? '复查原回执时发现迟到注册的会话，已阻止新建重复会话，请先查看原会话。'
                 : { checked: '已核对原收尾回执。', dismissed: '已移出待办（仅隐藏卡片，不取消任务或停止后台核对；可从历史恢复）。', restored: '已恢复待办显示。', canceled: '已核对原任务的取消回执。',
-                    finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。', recovered: '已恢复原会话跟踪。' }[result];
+                    finished: '原任务已经结束，请查看原结果。', pending: '正在核对原任务回执，尚未确认取消。', recovered: '已恢复原会话跟踪。', ignored: '已忽略该手动轮次。' }[result];
             setWorkFeedback({ taskId: task.id, text, ...(result === 'pending' && !isContinue ? { pending: true } : {}) });
         } catch (cause) {
             if (!current()) return;
@@ -1076,7 +1076,18 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {active && !retired && own && selectedTask.sendRequestID && <DotWorkSupplement
                 key={JSON.stringify([server, sync.encryption?.anonID, session.id, selectedTask.id, selectedTask.sendRequestID, selectedTask.turnID])}
                 dotSessionId={session.id} dot={metadata} task={selectedTask}
-                current={() => !!memoryIsCurrent() && selectedWorkId.current === selectedTask.id} />}
+                current={() => !!memoryIsCurrent() && selectedWorkId.current === selectedTask.id}
+                refresh={() => void data.selectWorkTask(selectedTask.id)} />}
+            {selectedTask.manualTurn && <Text testID="dot-work-manual-turn" selectable style={muted}>
+                已关联后续轮次 · {selectedTask.manualTurn.turnID}（{selectedTask.manualTurn.state === 'running' ? '进行中' : selectedTask.manualTurn.state}）
+            </Text>}
+            {selectedTask.failureHistory && selectedTask.failureHistory.length > 0 && <View testID="dot-work-failure-history" style={{ gap: 6, padding: 10, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
+                <Text accessibilityRole="header" style={heading}>历史异常轮次（{selectedTask.failureHistory.length}）</Text>
+                {selectedTask.failureHistory.map((item, idx) => <Text key={item.turnID ?? String(idx)} selectable style={muted}>
+                    {item.turnID ?? '未知轮次'} · {item.error ?? item.outcome ?? 'failed'}{item.errorCode ? ` (${item.errorCode})` : ''} · {new Date(item.endedAt).toLocaleString()}
+                    {item.resultExcerpt ? `\n${item.resultExcerpt.slice(0, 240)}` : ''}
+                </Text>)}
+            </View>}
             {selectedTask.workerInstructions && <View testID="dot-work-worker-instructions" style={{ gap: 8, padding: 12, borderRadius: 10, backgroundColor: colors.surfaceHigh }}>
                 <Text accessibilityRole="header" style={heading}>本单传递的接单指令</Text>
                 <Text style={muted}>系统在首次派发时冻结并附入接单正文；仅为执行指导，不改变原生配置、权限、项目或机器边界。</Text>

@@ -6,8 +6,8 @@ import { obj } from '../sessionRead';
 import { canonicalBody } from './auth';
 import { ApiError, type Connection, type sendSchema } from './schema';
 import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
-import { interruptedTask, type QueueTask } from './taskQueue';
-import { claimContinuation, continuationLink, verifyManualTurn } from './turnContinuation';
+import { continuableTask, type QueueTask } from './taskQueue';
+import { claimContinuation, continuationLink, oldEndStateForTask, verifyManualTurn } from './turnContinuation';
 import { withWorkspaceAccess } from './taskWorkspaces';
 
 type Entry = RecordEntry & {
@@ -153,7 +153,7 @@ export class TurnSteering {
             }
             return this.receipt({ ...entry, state: 'failed', reason });
         };
-        if (!task || !interruptedTask(task) || task.turnID !== body.turnID || task.sessionID !== entry.sessionID
+        if (!task || !continuableTask(task) || task.turnID !== body.turnID || task.sessionID !== entry.sessionID
             || task.workerID !== this.grant.workerID || task.authorization !== entry.authorization
             || !workspace || workspace.id !== task.workspaceID || workspace.grantID !== task.grantID
             || workspace.retirement || workspace.execution.candidate || workspace.sessionID !== task.sessionID) return reject();
@@ -163,7 +163,8 @@ export class TurnSteering {
             || workspace.resolvedOptions && meta.flavor !== obj(workspace.resolvedOptions).agent) return reject();
         const confirmed = body.delivery === 'confirm' ? { turnID: body.confirmTurnID!, seq: body.confirmSeq! } : undefined;
         if (confirmed) {
-            if (!await verifyManualTurn(this.transport, session, task, confirmed)) return reject('continuation_unverified');
+            if (!await verifyManualTurn(this.transport, session, task, confirmed, { oldEndState: oldEndStateForTask(task), allowActive: true }))
+                return reject('continuation_unverified');
         } else if (wake && !await wake(task)) return reject('continuation_wake_unavailable');
         return withWorkspaceAccess(this.queue, workspace.id, async () => {
             await this.check();

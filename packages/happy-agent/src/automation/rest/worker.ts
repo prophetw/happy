@@ -1,11 +1,11 @@
 import { agyDispatchVariant, workspaceCreationScopeSchema, type DotDispatchModelsPolicy, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
-import { findToolStartTurnsBefore, hasPendingManualWakeInput, obj, readManualCompletedTurn, readTurnResult } from '../sessionRead';
+import { findToolStartTurnsBefore, hasPendingManualWakeInput, isVerificationRequiredText, obj, readManualCompletedTurn, readManualContinuationAfter, readTurnResult } from '../sessionRead';
 import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
-import { TaskQueue, manualReview, interruptedTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
-import { continuationLink } from './turnContinuation';
+import { TaskQueue, manualReview, interruptedTask, continuableTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { continuationLink, oldEndStateForTask } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
@@ -127,7 +127,7 @@ type TaskObservationCache = {
     turnID?: string; outcome?: Observation['outcome'];
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
-    latestQuotaFailure: boolean; boundQuotaFailure: boolean; lastInput: number; lastStart: number; boundStart: number;
+    latestQuotaFailure: boolean; boundQuotaFailure: boolean; boundVerificationRequired: boolean; lastInput: number; lastStart: number; boundStart: number;
     lastInputSeq: number; lastInputManual: boolean; independentInput: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
     startedCallTurn: Map<string, string>;
@@ -908,7 +908,7 @@ export class ScopedWorker {
         }
         const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
-        let latestQuotaFailure = false, boundQuotaFailure = false, lastInput = 0, lastStart = 0, boundStart = 0;
+        let latestQuotaFailure = false, boundQuotaFailure = false, boundVerificationRequired = false, lastInput = 0, lastStart = 0, boundStart = 0;
         let lastStartedTurn: string | undefined;
         let lastInputLocalID: string | undefined;
         const link = interruptedTask(t)
@@ -949,6 +949,7 @@ export class ScopedWorker {
                 latestTurn = cached?.latestTurn;
                 latestQuotaFailure = cached?.latestQuotaFailure ?? false;
                 boundQuotaFailure = cached?.boundQuotaFailure ?? false;
+                boundVerificationRequired = cached?.boundVerificationRequired ?? false;
                 lastInput = cached?.lastInput ?? 0;
                 lastStart = cached?.lastStart ?? 0;
                 boundStart = cached?.boundStart ?? 0;
@@ -1018,6 +1019,10 @@ export class ScopedWorker {
                         continue;
                     }
                     if (message.kind === 'text' || message.kind === 'turn-activity') {
+                        if (message.kind === 'text' && turnID && message.turnID === turnID && typeof message.text === 'string'
+                            && isVerificationRequiredText(message.text)) {
+                            boundVerificationRequired = true;
+                        }
                         if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) {
                             latestTurnHasOwnWork = true;
                             latestTurnLastActivitySeq = Math.max(latestTurnLastActivitySeq, message.seq);
@@ -1084,7 +1089,7 @@ export class ScopedWorker {
                             // A delayed end from the preceding turn can arrive after this send.
                             if (message.state !== 'running' || !message.turnID) continue;
                             turnID = message.turnID;
-                        } else if (t.state !== 'canceling' && (outcome === 'cancelled' && link && link.previous === turnID
+                        } else if (t.state !== 'canceling' && ((outcome === 'cancelled' || outcome === 'partial') && link && link.previous === turnID
                             && (link.confirmed ? link.confirmed.turnID === message.turnID
                                 : link.localID && !lastInputManual && lastInputLocalID === 'automation:' + link.localID && lastInputSeq > boundTurnEndSeq)
                             || outcome === 'failed' && boundQuotaFailure && lastInputManual && lastInputDotSendRequestId === t.requestID)
@@ -1097,6 +1102,7 @@ export class ScopedWorker {
                             boundInputSeq = lastInputSeq;
                             outcome = 'running';
                             boundQuotaFailure = false;
+                            boundVerificationRequired = false;
                             startedAt = message.time;
                             endedAt = undefined;
                             boundStart = message.seq;
@@ -1116,6 +1122,7 @@ export class ScopedWorker {
                                 if (message.state === 'failed' && (message.nativeQuotaFailure === true || message.errorCode === 'usageLimitExceeded')) {
                                     boundQuotaFailure = true;
                                 }
+                                if (message.errorCode === 'verificationRequired') boundVerificationRequired = true;
                             }
                         }
                     }
@@ -1153,7 +1160,7 @@ export class ScopedWorker {
             this.taskObservations.set(t.id, {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 endedBeforeStart: turnID ? undefined : endedBeforeStart,
-                latest, latestTurn, latestQuotaFailure, boundQuotaFailure, lastInput, lastStart, boundStart,
+                latest, latestTurn, latestQuotaFailure, boundQuotaFailure, boundVerificationRequired, lastInput, lastStart, boundStart,
                 lastInputSeq, lastInputManual, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
                 startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
                 inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnLastActivitySeq, latestTurnHadUserInput, latestTurnHasOwnWork,
@@ -1206,6 +1213,7 @@ export class ScopedWorker {
             seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt, sleeping,
             laterTurnCompleted,
             quotaLimitExceeded: boundQuotaFailure,
+            ...(boundVerificationRequired ? { verificationRequired: true } : {}),
             manualTurnCompletedAfterAdmission,
             manualTurnInterruptedAfterAdmission,
             reviewTurn: manualTurnAfterAdmit && independentInput && !awaitingInput && !inputSinceLastTurnEnd
@@ -1413,6 +1421,7 @@ export class ScopedWorker {
             if (task) {
                 const supplement = await steering().lookup(job.command.requestID);
                 let review;
+                let manualContinuation;
                 if (!supplement && manualReview(task) && live.methods.includes('sessions.status')) {
                     try {
                         const proof = await this.queueReview(task);
@@ -1422,9 +1431,35 @@ export class ScopedWorker {
                         if (error instanceof QueueLedgerError) throw error;
                         // Keep the original receipt readable during loss of observation authority.
                     }
+                } else if (!supplement && continuableTask(task) && live.methods.includes('sessions.status')) {
+                    try {
+                        const hasCompetingTask = this.queue.hotTasks().some(other => other.id !== task.id
+                            && other.sessionID === task.sessionID && !other.legacy && other.order > task.order
+                            && (other.dispatched || !terminalTask(other)));
+                        if (!hasCompetingTask) {
+                            const session = await this.localSession(task.sessionID);
+                            const path = obj(session.metadata).path;
+                            const authorizedSession = projects.some(p => p.directory === path)
+                                || this.queue.workspaces(live.id).some(w => w.sessionID === task.sessionID && w.cwd === path
+                                    && projects.some(p => p.id === w.projectID && p.directory === w.root));
+                            if (authorizedSession) {
+                                manualContinuation = await readManualContinuationAfter(
+                                    task.cursor, task.turnID, oldEndStateForTask(task), task.requestID,
+                                    (cursor, limit) => this.transport.messages(session, cursor, limit),
+                                );
+                            }
+                        }
+                    } catch (error) {
+                        if (error instanceof QueueLedgerError) throw error;
+                        // Keep the original receipt readable if Relay read fails transiently.
+                    }
                 }
                 await check(true);
-                return { version: 1, ok: true, data: supplement ?? { ...this.queue.receipt(task, this.checking()), ...(review && { review }) } };
+                return { version: 1, ok: true, data: supplement ?? {
+                    ...this.queue.receipt(task, this.checking()),
+                    ...(review && { review }),
+                    ...(manualContinuation && { manualContinuation }),
+                } };
             }
             const supplement = await steering().lookup(job.command.requestID);
             if (supplement) { await check(true); return { version: 1, ok: true, data: supplement }; }

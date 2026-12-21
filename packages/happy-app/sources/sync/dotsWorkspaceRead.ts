@@ -46,9 +46,16 @@ const executionWork = z.object({
     localDotSessionId: z.string().min(1).optional(),
     work: z.object({
         dotId: z.string().uuid(), dotSessionId: z.string().min(1), taskId: z.string().uuid(), title: z.string().max(200),
-        sendRequestID: z.string().min(1), turnID: z.string().optional(), status: z.enum(['running','awaiting_user']),
+        sendRequestID: z.string().min(1), turnID: z.string().optional(), status: z.enum(['running','awaiting_user','failed']),
         reason: z.string().nullable(), lastSupplement: dotSupplementReceipt.optional(),
-        confirmableTurn: z.object({ turnID: z.string().min(1), seq: z.number().int().positive() }).optional(),
+        failureKind: z.enum(['verification_required', 'quota_exceeded', 'partial_interrupted', 'stopped_without_result', 'turn_interrupted', 'other']).optional(),
+        canContinueInSession: z.boolean().optional(),
+        confirmableTurn: z.object({
+            turnID: z.string().min(1),
+            seq: z.number().int().positive(),
+            state: z.enum(['running', 'completed', 'partial', 'failed', 'cancelled']).optional(),
+            attribution: z.enum(['ambiguous', 'explicit', 'continuation_cue']).optional(),
+        }).optional(),
     }).nullable(),
 });
 export async function readDotExecutionWork(workspaceSessionId: string, workspaceId: string,

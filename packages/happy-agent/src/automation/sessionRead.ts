@@ -59,6 +59,154 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
 
+const terminalManualTurnStates = new Set(['completed', 'failed', 'partial', 'cancelled']);
+const verificationRequiredPattern = /^(?:Error:\s*)?Verification Required\b/i;
+const continuationCuePattern = /^(?:继续|继续吧|继续执行|请继续|接着做|continue|resume|retry|go on|proceed)[。！!.，,]*$/i;
+
+export const isVerificationRequiredText = (text: string): boolean => verificationRequiredPattern.test(text.trim());
+export const isContinuationCue = (text: string): boolean => continuationCuePattern.test(text.trim());
+
+export type ManualContinuationEvidence = {
+    attribution: 'explicit' | 'continuation_cue' | 'ambiguous';
+    inputSeq: number;
+    turnID: string;
+    startSeq: number;
+    state: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+    seq?: number;
+    errorCode?: string;
+    verificationRequired?: boolean;
+};
+
+function manualUserText(content: unknown): string {
+    const body = obj(obj(content).content);
+    return body.type === 'text' && typeof body.text === 'string' ? body.text : '';
+}
+
+/** Bounded forward scan after an ended/stopped turn to classify whether the next manual turn
+ * clearly continues the original task, is ambiguous (needs user confirmation), or belongs elsewhere. */
+export async function readManualContinuationAfter(
+    afterSeq: number,
+    oldTurnID: string,
+    oldEndState: 'cancelled' | 'partial' | 'failed' | 'stopped',
+    requestID: string,
+    read: (cursor: number, limit: number) => Promise<MessagePage>,
+): Promise<ManualContinuationEvidence | undefined> {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 1) return undefined;
+    let cursor = oldEndState === 'stopped' ? afterSeq : afterSeq - 1;
+    let anchorVerified = oldEndState === 'stopped';
+    let manualInputCount = 0;
+    let firstInputSeq = 0;
+    let firstAttribution: ManualContinuationEvidence['attribution'] | undefined;
+    let seenOtherTurnBeforeInput = false;
+    let candidate: ManualContinuationEvidence | undefined;
+    let verificationRequired = false;
+    const endedBeforeCandidate = new Set<string>();
+    const deadline = AbortSignal.timeout(8000);
+    for (let pageIndex = 0; pageIndex < 50 && !deadline.aborted; pageIndex++) {
+        const page = await read(cursor, 100);
+        if (!page.messages.length) return candidate;
+        for (const row of page.messages) {
+            if (!Number.isSafeInteger(row.seq) || row.seq <= cursor) return candidate ? { ...candidate, attribution: 'ambiguous' } : undefined;
+            cursor = row.seq;
+            if (!anchorVerified) {
+                if (row.seq < afterSeq) continue;
+                if (row.seq === afterSeq) {
+                    const entry = sessionEvent(row.content);
+                    const turn = entry && turnMessage(row, entry);
+                    if (!turn || turn.turnID !== oldTurnID || turn.state !== oldEndState) return undefined;
+                    anchorVerified = true;
+                    continue;
+                }
+                return undefined;
+            }
+            const content = obj(row.content);
+            if (content.role === 'user') {
+                const parsed = UserMessageSchema.safeParse(row.content);
+                if (!parsed.success) return candidate ? { ...candidate, attribution: 'ambiguous' } : undefined;
+                const meta = obj(content.meta);
+                const isAutomation = meta.sentFrom === 'happy-automation' || Boolean(row.localId?.startsWith('automation:'));
+                const dotSendRequestId = typeof meta.dotSendRequestId === 'string' ? meta.dotSendRequestId : undefined;
+                if (dotSendRequestId && dotSendRequestId !== requestID) {
+                    // Another task took ownership of the session.
+                    return candidate;
+                }
+                if (isAutomation) {
+                    if (!candidate && dotSendRequestId !== requestID) return undefined;
+                    return candidate;
+                }
+                if (meta.deliveryMode === 'steer') continue;
+                if (candidate && candidate.state !== 'running') return candidate;
+                if (candidate && candidate.state === 'running') {
+                    // Another manual input before the first turn finished: keep ambiguous only if first was ambiguous.
+                    continue;
+                }
+                manualInputCount++;
+                if (manualInputCount === 1) {
+                    firstInputSeq = row.seq;
+                    if (dotSendRequestId === requestID) {
+                        firstAttribution = 'explicit';
+                    } else if (!seenOtherTurnBeforeInput && isContinuationCue(manualUserText(row.content))) {
+                        firstAttribution = 'continuation_cue';
+                    } else {
+                        firstAttribution = 'ambiguous';
+                    }
+                } else {
+                    firstAttribution = 'ambiguous';
+                }
+                continue;
+            }
+            const entry = sessionEvent(row.content);
+            if (!entry) continue;
+            const turn = turnMessage(row, entry);
+            if (!turn) {
+                if (candidate && entry.turnID === candidate.turnID && typeof entry.event.text === 'string'
+                    && (entry.event.t === 'text' && entry.event.thinking !== true || serviceError(entry.event, true))
+                    && isVerificationRequiredText(entry.event.text)) {
+                    verificationRequired = true;
+                }
+                continue;
+            }
+            if (turn.turnID === oldTurnID) continue;
+            if (!candidate) {
+                if (turn.state !== 'running') {
+                    if (turn.turnID) endedBeforeCandidate.add(turn.turnID);
+                    seenOtherTurnBeforeInput = true;
+                    continue;
+                }
+                if (!turn.turnID || endedBeforeCandidate.has(turn.turnID)) continue;
+                if (manualInputCount === 0) {
+                    seenOtherTurnBeforeInput = true;
+                    firstAttribution = 'ambiguous';
+                    firstInputSeq = row.seq;
+                }
+                candidate = {
+                    attribution: firstAttribution ?? 'ambiguous',
+                    inputSeq: firstInputSeq,
+                    turnID: turn.turnID,
+                    startSeq: row.seq,
+                    state: 'running',
+                };
+                continue;
+            }
+            if (turn.turnID === candidate.turnID && turn.state !== 'running') {
+                candidate = {
+                    ...candidate,
+                    state: turn.state as ManualContinuationEvidence['state'],
+                    seq: row.seq,
+                    ...(turn.errorCode ? { errorCode: turn.errorCode } : {}),
+                    ...(verificationRequired || turn.errorCode === 'verificationRequired' ? { verificationRequired: true } : {}),
+                };
+                return candidate;
+            }
+            if (turn.turnID !== candidate.turnID && turn.state === 'running') {
+                return candidate.attribution === 'ambiguous' ? { ...candidate, attribution: 'ambiguous' } : candidate;
+            }
+        }
+        if (!page.hasMore) return candidate;
+    }
+    return candidate ? { ...candidate, attribution: 'ambiguous' } : undefined;
+}
+
 /** A continuation keeps the original send receipt. Only its verified final turn
  * can establish an automated input at a different sequence. */
 export async function readManualCompletedTurn(afterSeq: number, read: (cursor: number, limit: number) => Promise<MessagePage>,

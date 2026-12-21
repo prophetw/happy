@@ -2,7 +2,7 @@ import * as React from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { randomUUID } from 'expo-crypto';
-import { requestDotSupplement } from '@/sync/dotsWorkspaceCommand';
+import { requestDotSupplement, requestDotWorkAction } from '@/sync/dotsWorkspaceCommand';
 import { Modal } from '@/modal';
 import { readDotExecutionWork, resolveExecutionWork } from '@/sync/dotsWorkspaceRead';
 import { readTestloopDotsMetadata, type TestloopDotWork, type TestloopDotsMetadata } from '@/sync/testloopDots';
@@ -20,9 +20,16 @@ type ExecutionInput = {
 };
 type Delivery = 'immediate' | 'queue' | 'continue' | 'confirm';
 type Work = Pick<TestloopDotWork, 'id' | 'title' | 'status' | 'reason' | 'turnID' | 'sendRequestID' | 'executionSessionId'
-    | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement'>;
-const interrupted = (task: Work) => task.status === 'awaiting_user' && !!task.turnID
-    && (task.reason === 'hosted_task_turn_interrupted' || task.reason === 'hosted_task_continuation_unverified');
+    | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement' | 'failureKind' | 'canContinueInSession'>;
+const interrupted = (task: Work) => Boolean(task.turnID) && (
+    task.status === 'awaiting_user' && (
+        task.reason === 'hosted_task_turn_interrupted'
+        || task.reason === 'hosted_task_continuation_unverified'
+        || task.reason === 'verification_required_awaiting_user'
+        || task.reason === 'usage_limit_exceeded'
+    )
+    || task.status === 'failed' && (task.canContinueInSession === true || Boolean(task.confirmableTurn))
+);
 const reasons: Record<string, string> = {
     CONTROL_STEER_UPGRADE_REQUIRED: '此网关版本不支持安全补充，请升级后再试',
     WORKER_STEER_UPGRADE_REQUIRED: '此 Worker 版本不支持安全补充，请升级后再试',
@@ -50,7 +57,8 @@ const reasons: Record<string, string> = {
 export function canSupplement(task: Work) {
     if (task.reason?.startsWith('manual_turn_') || task.reason === 'hosted_task_continuation_unverified' && !interrupted(task)) return false;
     return Boolean(task.executionSessionId && task.sendRequestID && !task.cancelPending && !task.dismissedAt
-        && ['running', 'awaiting_user', 'preparing', 'observing', 'queued', 'waiting-resource'].includes(task.status));
+        && (['running', 'awaiting_user', 'preparing', 'observing', 'queued', 'waiting-resource'].includes(task.status)
+            || task.status === 'failed' && (task.canContinueInSession === true || Boolean(task.confirmableTurn))));
 }
 
 function receiptText(receipt: Receipt) {
@@ -83,11 +91,30 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         && (receipt.reason === 'continuation_submitted' || receipt.reason === 'continuation_confirmed');
     const enabled = canSupplement(task) && !submitted;
     const [inputTooLong, setInputTooLong] = React.useState(false);
+    const [ignoreError, setIgnoreError] = React.useState(false);
+    const ignoreTurn = async () => {
+        const candidate = task.confirmableTurn;
+        if (!candidate || !current() || lock.current) return;
+        lock.current = true;
+        setBusy(true);
+        setIgnoreError(false);
+        try {
+            await requestDotWorkAction(dot.workspaceSessionId, dot.workspaceId, {
+                operation: 'ignore-manual-turn', dotId: dot.dotId, dotSessionId, taskId: task.id, turnID: candidate.turnID,
+            });
+            if (mounted.current && current()) refresh?.();
+        } catch {
+            if (mounted.current && current()) setIgnoreError(true);
+        } finally {
+            lock.current = false;
+            if (mounted.current) setBusy(false);
+        }
+    };
     const submit = async (delivery?: Delivery) => {
         const candidate = task.confirmableTurn;
         if (delivery === 'confirm' && (!resume || !candidate)) return;
         const draftText = input ? input.composer.current?.getMessage() ?? '' : draft;
-        const text = delivery === 'confirm' ? '确认关联已完成轮次' : delivery === 'continue' && !draftText.trim() ? '请按原要求继续处理。' : draftText;
+        const text = delivery === 'confirm' ? '确认关联手动轮次' : delivery === 'continue' && !draftText.trim() ? '请按原要求继续处理。' : draftText;
         if (input && delivery) setInputTooLong(text.length > 100000);
         if (!current() || lock.current || !task.sendRequestID || (delivery
             ? !enabled || pending || !text.trim() || text.length > 100000 || delivery !== 'confirm' && input?.hasImages
@@ -97,9 +124,11 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         const turnID = delivery ? task.turnID : receipt!.turnID;
         lock.current = true;
         if (delivery === 'confirm') {
-            const ok = await Modal.confirm('关联已完成的轮次？',
-                '确认轮次 ' + candidate!.turnID + ' 属于「' + task.title + '」后，结果会回传给原 Dot。不会重新执行。',
-                { confirmText: '确认关联', cancelText: '返回' });
+            const detailLine = candidate!.state === 'running'
+                ? '确认进行中的轮次 ' + candidate!.turnID + ' 属于「' + task.title + '」后，将持续跟踪其进度并回传结果。不会重新执行。'
+                : '确认轮次 ' + candidate!.turnID + ' 属于「' + task.title + '」后，结果会回传给原 Dot。不会重新执行。';
+            const ok = await Modal.confirm('关联并继续跟踪？', detailLine,
+                { confirmText: '关联并继续跟踪', cancelText: '返回' });
             if (!ok || !mounted.current || !current()) { lock.current = false; return; }
         }
         setBusy(true);
@@ -137,7 +166,16 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
     return <View testID="dot-work-supplement" style={{ padding: 10, gap: 8, borderRadius: 12, backgroundColor: colors.surfaceHigh }}>
         {enabled && <>
             {input ? <Text numberOfLines={2} style={muted}>{resume ? '发送将继续原任务' : '发送将立即补充到'}「{task.title}」</Text> : <>
-                <Text style={{ fontSize: 15, color: colors.text, fontWeight: '600' }}>{resume ? '原轮次已中断' : '补充到原任务'}</Text>
+                <Text style={{ fontSize: 15, color: colors.text, fontWeight: '600' }}>
+                    {!resume ? '补充到原任务'
+                        : task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user'
+                            ? '需要本人验证后继续'
+                            : task.failureKind === 'partial_interrupted' || task.reason === 'partial_success'
+                                ? '原轮次部分完成（已保留失败历史）'
+                                : task.failureKind === 'stopped_without_result'
+                                    ? '原执行中断，未返回终态'
+                                    : '原轮次已中断'}
+                </Text>
                 <TextInput accessibilityLabel={resume ? '续办说明' : '补充内容'} multiline value={draft} onChangeText={setDraft} editable={!busy && !pending}
                     placeholder={resume ? '可填写续办说明，留空按原要求继续' : '例如，必须兼容旧客户端'} placeholderTextColor={colors.textSecondary}
                     style={{ padding: 10, minHeight: 66, maxHeight: 160, fontSize: 15, borderRadius: 8,
@@ -145,17 +183,27 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
             </>}
             <Text style={muted}>{input?.hasImages ? '仅支持文字，请移除附件。'
                 : inputTooLong || draft.length > 100000 ? '最多 100000 字。'
-                : resume ? task.confirmableTurn ? '若你已手动完成，请先核对轮次，再关联结果，避免重复执行。' : '沿用原会话和权限，结果回传给原 Dot。'
+                : resume ? task.confirmableTurn
+                    ? '检测到后续手动轮次 ' + task.confirmableTurn.turnID + (task.confirmableTurn.state === 'running' ? '（进行中）' : '') + '，归属尚不确定；可确认关联并继续跟踪，或忽略该轮次。'
+                    : task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user'
+                        ? '请先本人完成验证，再点击「验证后继续」沿用原会话继续。'
+                        : '沿用原会话和权限，原失败历史会保留，结果回传给原 Dot。'
                 : '不支持即时补充时将排队，等本轮结束后处理。'}</Text>
         </>}
         {busy ? <Text accessibilityLiveRegion="polite" style={muted}>{pending ? '正在核对回执…' : resume ? '正在核对原任务…' : '正在提交补充…'}</Text>
+            : ignoreError ? <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>忽略失败，请刷新后重试。</Text>
             : receipt && <Text accessibilityLiveRegion="polite" selectable style={{ ...muted, color: receipt.status === 'failed' ? colors.textDestructive : colors.text }}>
                 {receiptText(receipt)}
             </Text>}
         {(pending || enabled) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {pending ? button(resume ? '核对续办回执' : '核对补充回执') : resume ? <>
-                {resume && task.confirmableTurn && button('关联已完成轮次', 'confirm')}
-                {button('继续原任务', 'continue')}
+                {task.confirmableTurn && button('关联并继续跟踪', 'confirm')}
+                {task.confirmableTurn && <Pressable accessibilityRole="button" accessibilityLabel="忽略" disabled={busy} onPress={() => void ignoreTurn()}
+                    style={{ minHeight: 40, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 8,
+                        opacity: busy ? 0.55 : 1, backgroundColor: colors.surface }}>
+                    <Text style={{ color: colors.textSecondary, fontSize: 14 }}>忽略</Text>
+                </Pressable>}
+                {button(task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user' ? '验证后继续' : '继续原任务', 'continue')}
             </> : <>
                 {!input && button('立即补充', 'immediate')}
                 {button('排队补充', 'queue')}
