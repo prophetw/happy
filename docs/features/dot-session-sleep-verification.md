@@ -147,6 +147,48 @@ GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) runlocal
 
 原版和候选在隔离 CLI 副本使用相同依赖执行 pkgroll 和 `node scripts/verify-agent-bundle.mjs`，日志逐字相同。各检查 109 个文件，92 个运行时文件未发现 happy-agent、jose 或 @modelcontextprotocol/server 的外部导入。警告涉及 bin 位于 dist 外、声明空块、依赖打包和未使用的导入。两版实际运行 CLI 版本查询、MCP stdio 初始化、Hosted Claude `--models` 均成功，模型各 5 个。Worker 仅导入检查两个入口函数，未启动服务。
 
+### 复核 8599ff8e 的 Claude 停止与拒绝竞态（2026-12-21）
+
+父提交 `8599ff8e944ababcf58e1efa7b3270f27956c35f`。快照根目录用 Bash 核对以下两个文件，预期摘要 `d6982fac4132f6883b471e290d0cec1ab15f85126b87e588d51739d72a8a781f`。后半段用 Node 22.22.0 直接执行源码中的等待函数，无需 Git、项目依赖或写权限。只验证成功、原始异常对象和失效优先级。原版在拒绝时得到 `sdk`，预期为 `stop`。候选输出 `6/6`。
+
+```bash
+sha256sum packages/happy-cli/src/claude/hostedClaudeRunner{,.test}.ts | sha256sum
+{
+  sed -n '/^async function waitForClaude</,/^}/p' packages/happy-cli/src/claude/hostedClaudeRunner.ts
+  cat <<'JS'
+import assert from 'node:assert/strict';
+const sdk = Error('sdk');
+for (const fail of [false, true]) {
+  for (const reason of [null, Error('stop'), Error('replaced')]) {
+    let stale = false;
+    const read = waitForClaude(fail ? Promise.reject(sdk) : Promise.resolve(42),
+      () => { if (stale && reason) throw reason; });
+    stale = true;
+    assert.equal(await read.catch(e => e), reason ?? (fail ? sdk : 42));
+  }
+}
+console.log('6/6');
+JS
+} | node --input-type=module-typescript
+```
+
+- `checks uncached` 从真实卸载和排队开始，删除夹具的模型缓存。在 `getSessionInfo`、`initializationResult`、`supportedModels` 各自返回前，用 `requestHostedDotStop` 落盘后立即拒绝或成功。原版三处拒绝都写入 `blocked / hosted_start_or_recovery_failed`，输入仍为 `queued`，自动恢复返回 `user_stopped`，显式重启抛出 `hosted_restart_runtime_blocked`。同轮成功与无停止拒绝共六个对照通过。
+- 候选九项通过。六个主动停止场景均写入 `stopped`，保留卸载标记和排队输入，零派发。自动恢复及启动尊重停止，显式重启写入回执后原线程只派发一次，请求含休眠前历史。无停止的三个拒绝保留错误详情，仍阻止重启。未改动全局重启或输入对账逻辑。
+- SDK 0.3.295 和 Claude Code 2.1.348 使用隔离目录、回环模型、模拟 Relay。拒绝时点由测试注入。控制文件、SQLite、重启锁和回执走实际实现。Vitest 内运行的 producer 返回后，仅在夹具账本模拟旧启动身份失效。`startHostedDot` 启动空入口退出后，在测试进程重新进入 `runHostedDot`。跨进程回执另按上文两阶段命令验证，原生客户端为模拟。
+- `invalidates a disconnected` 在同一后端断开查询、替换初始化和模型读取，旧结果成功或拒绝都不能接管新连接。临时观察到初始化换代两次调用旧 Query 的 `close()`，第二次复用 SDK 的 `cleanupPromise`。实测旧 PID 退出、新目录读取成功，保留原清理路径。
+
+在有依赖的 Linux 检出沿用上节 `runlocal` 和隔离配置。原版对照使用父版实现配本轮测试。单测命令如下。
+
+```bash
+runlocal src/claude/hostedClaudeRunner.test.ts -t 'checks uncached|invalidates a disconnected'
+runlocal src/claude/hostedClaudeRunner.test.ts
+GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) runlocal \
+  src/codex/{hostedDotMain,hostedDotLifecycle,hostedDotMcpRefresh,hostedInputCheckpoint,hostedTaskRetention,hostedRelayReconcile}.test.ts \
+  src/agyStream/{hostedAgyRunner,hostedAgyTransport}.test.ts
+```
+
+类型检查、Claude 36 项和共享回归 8 个文件 142 项通过。三处挂起均实等 30 秒上限，覆盖错误身份、迟到结果和重试。另跑上述定向 11 项和跨进程两阶段，均通过。隔离打包沿用上节步骤，原版和候选日志逐字相同，既有警告仍在。两版各核验 109 个文件，92 个运行时文件无上述三种外部导入。六个入口语法检查、CLI 版本、MCP 初始化、Claude 五个模型及 Worker 导出检查通过。未启动线上服务。
+
 ## 普通后台会话
 
 普通后台会话由手机或 Web 通过 daemon 创建。在 Linux 上，Claude Code、Codex、CodeBuddy 和原生 AGY 可以在完成一轮、确认 Relay 输出收据并核对空闲后休眠，默认持续空闲 30 分钟。留在原对话发普通消息即可续办。会话与原生上下文仍保存在各自原位置。手动归档和工作区关闭继续走各自的入口。

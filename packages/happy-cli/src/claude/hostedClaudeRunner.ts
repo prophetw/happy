@@ -398,10 +398,12 @@ async function waitForClaude<T>(result: Promise<T>, check?: () => void): Promise
         }, 100);
     });
     try {
-        const value = await Promise.race([result, interrupted]);
+        return await Promise.race([result, interrupted]);
+    } finally {
+        clearInterval(timer);
+        // A stop or disconnect can precede either SDK outcome between polls.
         check?.();
-        return value;
-    } finally { clearInterval(timer); }
+    }
 }
 
 export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<HostedModelOption[]> {

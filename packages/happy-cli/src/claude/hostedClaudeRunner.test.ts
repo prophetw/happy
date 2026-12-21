@@ -19,7 +19,10 @@ import {
     clearHostedDot,
     recoverHostedDot,
     prepareHostedDotClear,
+    requestHostedDotStop,
+    restartHostedDot,
     startHostedDot,
+    statusHostedDot,
 } from '../codex/hostedDotLifecycle';
 import { prepareHostedStorage, readHostedStorage, saveHostedStorage } from '../codex/hostedDotStorage';
 
@@ -594,10 +597,13 @@ describe('Hosted Claude Code Dot Runner', () => {
         return { f, peer, requests };
     }
 
-    it('invalidates a disconnected lookup and ignores a replaced query catalog on the same backend', async () => {
+    it.each(['resolve', 'reject'])('invalidates a disconnected lookup and replaced Query on late %s', async outcome => {
         const { f, peer } = await coldFixture();
         const capture = vi.spyOn(claudeRunner, 'createClaudeHostedBackend');
         let release!: () => void;
+        const hold = <T>(value: T) => new Promise<T>((resolve, reject) => {
+            release = () => outcome === 'reject' ? reject(Error('stale read')) : resolve(value);
+        });
         try {
             vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
             f.start();
@@ -606,25 +612,41 @@ describe('Hosted Claude Code Dot Runner', () => {
             const backend = capture.mock.results[0].value;
             const opened = vi.fn();
             h.onResume = opened;
-            h.onSessionInfo = () => new Promise<void>(resolve => { release = resolve; });
-            const lookup = backend.reconnectAndResume({});
+            h.onSessionInfo = () => hold(undefined);
+            const lookup = backend.reconnectAndResume({}).catch((error: Error) => error);
             await vi.waitFor(() => expect(release).toBeDefined());
             await backend.disconnect();
             release();
-            await expect(lookup).rejects.toThrow('hosted_native_thread_mismatch');
+            expect(await lookup).toMatchObject({ message: 'hosted_native_thread_mismatch' });
             expect(opened).not.toHaveBeenCalled();
 
             h.onSessionInfo = undefined;
+            const releaseLookup = release;
+            let oldPid!: number;
             opened.mockImplementationOnce(q => {
-                q.supportedModels = () => new Promise(resolve => { release = () => resolve([]); });
+                const initialize = q.initializationResult.bind(q);
+                q.initializationResult = async () => {
+                    const result = await initialize();
+                    oldPid = result.pid;
+                    return hold(result);
+                };
             });
-            await backend.reconnectAndResume({});
-            const stale = backend.readModels().catch((error: Error) => error);
-            await backend.reconnectAndResume({});
+            const opening = backend.reconnectAndResume({}).catch((error: Error) => error);
+            await vi.waitFor(() => expect(release).not.toBe(releaseLookup), { timeout: 10000 });
+            opened.mockImplementationOnce(q => { q.supportedModels = () => hold([]); });
+            const replacement = backend.reconnectAndResume({});
             release();
+            expect(await opening).toMatchObject({ message: 'hosted_native_thread_mismatch' });
+            await replacement;
+            await vi.waitFor(() => expect(() => process.kill(oldPid, 0)).toThrow(/ESRCH/));
+            const stale = backend.readModels().catch((error: Error) => error);
+            const current = backend.reconnectAndResume({});
+            if (outcome === 'reject') release();
+            await current;
+            if (outcome === 'resolve') release();
             expect(await stale).toMatchObject({ message: 'hosted_native_thread_mismatch' });
             expect((await backend.readModels()).length).toBeGreaterThan(0);
-            expect(opened).toHaveBeenCalledTimes(2);
+            expect(opened).toHaveBeenCalledTimes(3);
         } finally {
             release?.();
             capture.mockRestore();
@@ -633,6 +655,81 @@ describe('Hosted Claude Code Dot Runner', () => {
             await peer.close();
         }
     }, 30000);
+
+    async function queueColdInput(f: ReturnType<typeof createBaseFixture>) {
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
+        f.start();
+        h.rows.push(textRow(1, 'before unload'));
+        await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 20000 });
+        vi.unstubAllEnvs();
+        const id = f.state().threadId;
+        h.rows.push(textRow(2, 'held input'));
+        h.onMessage!(h.rows[1]);
+        await f.stop();
+        expect(f.state().inputs[1].status).toBe('queued');
+        return id;
+    }
+
+    it.each(['getSessionInfo', 'initializationResult', 'supportedModels'].flatMap(method =>
+        ['stop-reject', 'stop-resolve', 'reject'].map(outcome => ({ method, outcome }))))(
+        'checks uncached $method on same-turn $outcome through explicit restart', async ({ method, outcome }) => {
+            const { f, peer, requests } = await coldFixture();
+            const { directory, dotId, sessionId } = f.config;
+            const binding = { directory, dotId, sessionId };
+            const restart = { ...binding, requestId: randomUUID() };
+            const afterRead = <T>(read: () => Promise<T>) => async () => {
+                const value = await read();
+                // No timer tick between the durable stop and SDK settlement.
+                if (outcome !== 'reject') requestHostedDotStop({ ...binding, requestId: randomUUID() });
+                if (outcome !== 'stop-resolve') throw Error('fixture read failed');
+                return value;
+            };
+            try {
+                const threadId = await queueColdInput(f);
+                rmSync(join(directory, 'models.json'));
+                if (method === 'getSessionInfo') h.onSessionInfo = afterRead(async () => {});
+                else h.onResume = q => {
+                    if (method === 'initializationResult') q.initializationResult = afterRead(q.initializationResult.bind(q));
+                    else q.supportedModels = afterRead(q.supportedModels.bind(q));
+                };
+                const result = await f.start().catch(error => error);
+                const saved = f.state();
+                expect(saved).toMatchObject({ nativeUnloaded: true, threadId });
+                expect(saved.inputs[1].status).toBe('queued');
+                expect(requests()).toHaveLength(0);
+                if (outcome === 'reject') {
+                    expect(result.message).toBe('hosted_start_or_recovery_failed: fixture read failed');
+                    expect(saved.status).toBe('blocked');
+                    expect(() => restartHostedDot(restart)).toThrow('hosted_restart_runtime_blocked');
+                    return;
+                }
+                // The producer returned but Vitest's PID remains live. Model its exit
+                // and let the real launcher acknowledge restart before re-entering runHostedDot.
+                saved.authority.producer.boot = randomUUID();
+                saveHostedStorage(join(directory, 'state.json'), saved);
+                const entrypoint = join(f.dir, 'empty.mjs');
+                writeFileSync(entrypoint, '');
+                const launch = { config: f.config, entrypoint };
+                expect(recoverHostedDot(binding)).toMatchObject({ recovered: false, reason: 'user_stopped' });
+                expect(startHostedDot(launch)).toMatchObject({ running: false, userStop: 'stopped' });
+                expect(restartHostedDot(restart)).toBe('restarting');
+                expect(result).toBeUndefined();
+                expect(saved).toMatchObject({ status: 'stopped', error: null });
+                expect(startHostedDot(launch).controls).toContain('restart-' + restart.requestId);
+                await vi.waitFor(() => expect(statusHostedDot(binding).running).toBe(false));
+                h.onSessionInfo = h.onResume = undefined;
+                f.start();
+                await vi.waitFor(() => expect(f.state().inputs[1].status).toBe('completed'), { timeout: 15000 });
+                await f.stop();
+                expect(f.state().threadId).toBe(threadId);
+                expect(requests()).toHaveLength(1);
+                expect(JSON.stringify(requests()[0].body.messages)).toContain('before unload');
+            } finally {
+                h.onSessionInfo = h.onResume = undefined;
+                await f.stop().catch(() => {});
+                await peer.close();
+            }
+        }, 45000);
 
     it.each(['session stop', 'session race', 'session timeout', 'models stop', 'models race', 'models timeout'])(
         'bounds a pending Claude recovery read (%s) and ignores it after retry', async scenario => {
@@ -644,16 +741,7 @@ describe('Hosted Claude Code Dot Runner', () => {
             const pending = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
             let entered = false, created = 0, closed = 0, pid: number | undefined;
             try {
-                vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
-                f.start();
-                h.rows.push(textRow(1, 'before unload'));
-                await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 20000 });
-                vi.unstubAllEnvs();
-                const id = f.state().threadId;
-                h.rows.push(textRow(2, 'held input'));
-                h.onMessage!(h.rows[1]);
-                await f.stop();
-                expect(f.state().inputs[1].status).toBe('queued');
+                const id = await queueColdInput(f);
                 // Without a cached catalog the producer must also read models on restart.
                 if (models) rmSync(join(f.data, 'models.json'));
                 else h.onSessionInfo = () => { entered = true; return pending; };
