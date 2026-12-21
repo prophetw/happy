@@ -1171,9 +1171,18 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     const preSleepProcesses = idlePID && sleepScope
       ? (await snapshotOwnedDescendants(process.pid, sleepScope).catch(() => [])).filter(entry => entry.pid === idlePID)
       : [];
-    if (taskSleep?.closing && nativeBackend) await nativeBackend.dispose(true);
-    else await backend.dispose();
-    if (sleepScope && preSleepProcesses.length) await releaseOwnProcessTree(preSleepProcesses, process.pid, undefined, sleepScope);
+    const release = async () => {
+      if (sleepScope && preSleepProcesses.length) await releaseOwnProcessTree(preSleepProcesses, process.pid, undefined, sleepScope);
+    };
+    let disposalFailure: unknown;
+    try {
+      if (!taskSleep?.closing || !nativeBackend) await backend.dispose();
+      else if (nativeBackend instanceof AgyBackend) await nativeBackend.dispose(true, release);
+      else {
+        await nativeBackend.dispose(true);
+        await release();
+      }
+    } catch (error) { disposalFailure = error; }
     inkInstance?.unmount();
 
     try {
@@ -1195,5 +1204,6 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     } catch (error) {
       logger.debug('[agy] Session close failed:', error);
     }
+    if (disposalFailure) throw disposalFailure;
   }
 }

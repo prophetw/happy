@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, readFileSync, lstatSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
@@ -21,10 +21,13 @@ vi.mock('./codexAppServerClient', async importOriginal => {
         listModels = h.listModels;
         connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
         setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
-        startThread = h.start; injectItems = h.inject;
-        resumeThread = h.resume; readThread = h.readThread;
+        threadId?: string;
+        startThread = async (opts: unknown) => { const result = await h.start.call(this, opts); this.threadId = result.threadId; return result; };
+        resumeThread = async (opts: unknown) => { const result = await h.resume.call(this, opts); this.threadId = result.threadId; return result; };
+        injectItems = h.inject; readThread = h.readThread;
         reconnectAndResumeThread = h.reconnect;
-        sendTurnAndWait = h.send; steerTurn = h.steer;
+        sendTurnAndWait = async (prompt: string, opts: any) => { opts.beforeStart(this.threadId); return h.send.call(this, prompt, opts); };
+        steerTurn = h.steer;
         interruptTurn = h.interrupt;
         abortTurnWithFallback = async () => { h.event({ type: 'turn_aborted' }); return { forcedRestart: true, resumedThread: true }; };
     }
@@ -153,16 +156,20 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function idleFixture() {
+function mockIdleTurns() {
     vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '100');
     h.sleepReady.mockReset().mockResolvedValue({ id: 'native-thread' });
     h.send.mockImplementation(async () => {
-        const id = 'idle-turn-' + h.send.mock.calls.length;
+        const id = 'idle-turn-' + randomUUID();
         emit('turn/started', { turn: { id } });
         emit('turn/completed', { turn: { id, status: 'completed' } });
     });
+}
+
+function idleFixture(options?: Parameters<typeof fixture>[4]) {
+    mockIdleTurns();
     h.rows.push(row(1, 'original'));
-    return fixture(true);
+    return fixture(true, false, undefined, false, options);
 }
 
 it.each([5, 30, 0])('uses the bound Happy home at %i minutes, including the disabled setting', async minutes => {
@@ -208,6 +215,39 @@ it('keeps the producer on restart and wakes the original thread once per inbox r
         expect(h.resume).toHaveBeenCalledTimes(3);
         for (const [params] of h.resume.mock.calls) expect(params).toMatchObject({ threadId: 'native-thread', mcpServers: {} });
     } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+// Run twice in separate Vitest processes sharing only a fresh fixture directory.
+const restartFile = process.env.HAPPY_TEST_RESTART_FILE;
+if (restartFile) it('resumes across producer processes without replaying a receipt', async () => {
+    if (!existsSync(restartFile)) {
+        const f = idleFixture();
+        await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 4000 });
+        f.event('a', 0, { eventKind: 'result' });
+        await vi.waitFor(() => expect(f.state().nativeUnloaded && f.state().inputs[1]?.status).toBe('completed'), { timeout: 4000 });
+        writeFileSync(join(f.config.directory, 'control.json'), JSON.stringify({ action: 'stop', id: randomUUID() }));
+        await f.running;
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['original', 'result event a']);
+        f.event('a', 0, { eventKind: 'result' });
+        writeFileSync(restartFile, JSON.stringify({ pid: process.pid, config: f.config }), { flag: 'wx', mode: 0o600 });
+        return;
+    }
+    const { pid, config } = readPrivate(restartFile);
+    expect(pid).not.toBe(process.pid);
+    mockIdleTurns();
+    const controller = new AbortController();
+    const running = runHostedDot(config, controller.signal);
+    const state = () => readHostedStorage(join(config.directory, 'state.json')) as HostedState;
+    try {
+        await vi.waitFor(() => expect(state().status).toBe('ready'));
+        h.rows.push(row(2, 'scheduled'), row(2, 'scheduled'));
+        await vi.waitFor(() => expect(state().nativeUnloaded && state().inputs.map(input => input.status))
+            .toEqual(['completed', 'completed', 'completed']), { timeout: 4000 });
+        expect(state().threadId).toBe('native-thread');
+        expect(h.start).not.toHaveBeenCalled();
+        expect(h.resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: 'native-thread' }));
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['scheduled']);
+    } finally { controller.abort(); await running; vi.unstubAllEnvs(); }
 });
 
 it('rechecks a concurrent message at expiry and journals a second arrival during native shutdown', async () => {
@@ -336,6 +376,70 @@ it('never dispatches queued input to a different thread on cold resume', async (
         expect(h.send).toHaveBeenCalledTimes(1);
         expect(h.disconnect).toHaveBeenLastCalledWith(h.clients[1], { waitForExit: true });
     } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it.each(['foreign', 'original', 'stop', 'receipt', 'foreign-read'])('checks the second resume after a cold transport exit (%s)', async mode => {
+    // Drop the first stdio peer either before the write or before its receipt.
+    const written = mode === 'receipt' || mode === 'foreign-read';
+    const script = `
+        const fs = require('node:fs');
+        const first = !fs.existsSync('rpc');
+        const log = text => fs.appendFileSync('rpc', text+'\\n');
+        const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+        require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+            const {id,method,params} = JSON.parse(line);
+            if (id === undefined) return;
+            if (method === 'thread/resume') {
+                log('resume ' + params.threadId);
+                if (!first && '${mode}' === 'stop') fs.writeFileSync('../control.json', JSON.stringify({action:'stop',id:'user-stop-race'}));
+                send({id,result:{thread:{id:!first && '${mode}'==='foreign'?'foreign':params.threadId},model:'test'}});
+                if (first && !${written}) setTimeout(()=>process.exit(0), 30);
+                else process.on('exit',()=>log('closed'));
+            } else if (method === 'turn/start') {
+                log('start '+params.threadId);
+                if (first && ${written}) process.exit(0);
+                const turn = {id:'second',status:'completed',items:[]};
+                send({id,result:{turn}});
+                send({method:'turn/completed',params:{threadId:params.threadId,turn}});
+            } else if (method === 'thread/read') {
+                log('read '+params.threadId);
+                const items = [{type:'userMessage',content:[{type:'text',text:'after wake'}]}];
+                send({id,result:{thread:{id:'${mode}'==='foreign-read'?'foreign':params.threadId,
+                    turns:[{id:'second',status:'completed',items}]}}});
+            } else send({id,result:{}});
+        });
+    `;
+    const f = idleFixture({ token: 'fixture-token', config: { executable: process.execPath, args: ['-e', script, '--'] } });
+    const trace = () => readFileSync(join(f.config.directory, 'workspace', 'rpc'), 'utf8').trim().split('\n');
+    const finished = f.running.catch(error => error);
+    try {
+        await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 4000 });
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '0');
+        h.native = true;
+        if (!written) vi.mocked(fetch).mockImplementationOnce(async () => {
+            await new Promise(resolve => setTimeout(resolve, 150));
+            return Response.json({ error: 'Key not found' }, { status: 404 });
+        });
+        h.rows.push(row(2, 'after wake'));
+        const success = mode === 'original' || mode === 'receipt';
+        if (success) await vi.waitFor(() => expect(f.state().inputs[1]?.status).toBe('completed'), { timeout: 4000 });
+        else await finished;
+        expect(trace().filter(line => line.startsWith('resume'))).toEqual(['resume native-thread', 'resume native-thread']);
+        expect(trace().filter(line => line.startsWith('start'))).toEqual(written || success ? ['start native-thread'] : []);
+        if (written) expect(trace()).toContain('read native-thread');
+        expect(f.state().threadId).toBe('native-thread');
+        expect(f.state().inputs[1].status).toBe(success ? 'completed' : written ? 'unknown' : 'queued');
+        if (!success) {
+            expect(trace()).toContain('closed');
+            expect(f.state().status).toBe(mode === 'stop' ? 'stopped' : 'blocked');
+        }
+    } finally {
+        h.native = false;
+        vi.unstubAllEnvs();
+        if (mode === 'foreign') await expect(f.stop()).rejects.toThrow('hosted_native_recovery_failed');
+        else if (mode === 'foreign-read') await expect(f.stop()).rejects.toThrow('codex_thread_read_mismatch');
+        else await f.stop();
+    }
 });
 
 const nativeExecutable = process.env.HAPPY_TEST_CODEX_APP_SERVER;

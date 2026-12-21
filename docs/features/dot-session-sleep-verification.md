@@ -78,6 +78,47 @@ GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) \
 
 同一候选关闭和开启卸载各采样一次。关闭时空闲 5 个进程，producer、原生和 MCP 分别为 158552、54963、27706 KiB PSS，下一轮首请求 59.2 毫秒，完成 331.9 毫秒。开启时从 5 个进程降至 1 个，分项从 133111、58577、27501 降至 136257、0、0 KiB，冷唤醒首请求 317.8 毫秒，完成 575.1 毫秒。测试框架与 producer 同进程。此处为本地自测，未切换受管服务，未访问其他机器，线上收益与独立版本验收仍待确认。
 
+### 复核 fbeac6cb 的断线和退出问题（2026-12-21）
+
+父提交 `fbeac6cb27fbdfffe1c467e3b601b098ae1b2c3c`。在导出的只读目录根执行下列 Bash 命令，不需要 Git 或 Node。8 个实现与测试文件的联合摘要应为 `ed67242ca0a29167ba2418e0ae186e48325611c94b12524701d3eae00c28f129`。有 Git 时另用 `git show -s --format='%H %T %P' HEAD` 对照交付的提交、树和父提交。摘要只核对这些文件的内容，不能证明整棵树或测试执行结果。
+
+```bash
+sha256sum packages/happy-cli/src/agyStream/{AgyBackend,runStreamJsonAgy,runStreamJsonAgy.test}.ts \
+  packages/happy-cli/src/claude/hostedClaudeRunner{,.test}.ts \
+  packages/happy-cli/src/codex/{codexAppServerClient,hostedDotMain,hostedDotMain.test}.ts | sha256sum
+```
+
+| 可检索的用例 | 复现与回归证据 |
+| --- | --- |
+| `checks the second resume` | 真实 Codex 客户端与两个模拟 stdio 对端。旧版两次请求原 ID，第二次收到异线程后向异线程写入一次。修复后异线程或并发停止均零派发，输入留队，对端退出。原 ID 只发一次。写入后断线只读历史，原线程匹配则完成，异线程同文仍为 `unknown`，均不补发。 |
+| `bounds AGY sleep disposal` | 模拟已批准休眠，实际执行 `runStreamJsonAgy`、Linux 子进程和按身份清理。旧版拒退超过 8.5 秒，异代进程收到 TERM 后还返回成功。修复后 EOF 正常退出，同代拒退约 6.8 秒经 SIGKILL 退出，异代进程仍存活并报 `agy_sleep_exit_unconfirmed`。异代夹具由测试最后单独回收。PID 复用用模拟进程表验证，重新挂父和独立作业用进程夹具验证。 |
+| `closes real SDK initialization`、`fences cold Claude resume` | 旧版中止两秒后仍为 ready。SDK 0.3.295 与静默进程实测初始化和模型目录同时未决，关闭后两者拒绝且子进程退出。目录超时加速时钟。Claude Code 2.1.348 与回环模型实测冷恢复，在控制响应后注入挂起，分别中止、实等 30 秒超时，再迟到完成或拒绝。重试前输入留队且请求为零，重试只发一次并含原上下文。 |
+| `resumes across producer processes` | 两个不同 PID 依次运行 producer，真实账本和文件收件箱，模拟 Relay 与原生客户端。第一进程发送原输入和任务回执各一次，停后重投相同回执。第二进程收到两条同序号定时消息，只恢复一次原线程，只派发一次定时消息。持续授权另见 `keeps the producer on restart`。 |
+
+在有依赖的 Linux 工作树中沿用上节 `packages/happy-cli` 下的临时目录、`TMPDIR` 和 `local.mjs` 配置。受管服务和工作树的 CLI 构建目录均不参与测试。
+
+```bash
+pnpm run typecheck
+runlocal() { pnpm exec vitest run --config "$run_dir/local.mjs" --maxWorkers=1 --minWorkers=1 "$@"; }
+runlocal src/claude/hostedClaudeRunner.test.ts
+GIT_ALLOW_PROTOCOL=file HAPPY_TEST_CODEX_APP_SERVER=$(command -v codex) runlocal \
+  src/daemon/{manualSleepRealProcess,taskIdleSleep,sessionSleepPolicy,registerSleepSessionHandler,codexSleep,win32SleepHandoff,automationHandoff}.test.ts \
+  src/agyStream/{AgyBackend,AgyAcpBackend,runStreamJsonAgy,hostedAgyTransport,hostedAgyRunner}.test.ts \
+  src/codex/{taskSleepProcesses,hostedDotMain,hostedDotMcpRefresh,codexAppServerClient,resumeExistingThread,runCodex.resume,hostedDotLifecycle,hostedTaskRetention,hostedInputCheckpoint}.test.ts
+restart_file="$(mktemp -d)/restart.json"
+for phase in 1 2; do
+  HAPPY_TEST_RESTART_FILE="$restart_file" runlocal src/codex/hostedDotMain.test.ts -t 'resumes across producer processes' || break
+done
+GIT_ALLOW_PROTOCOL=file python3 -I -B ../../deploy/automation/worker-release.test.py \
+  WorkerReleaseHardeningTest.test_{plan_uses_the_pinned_manifest_for_both_entrypoints_and_their_modules,pre_upgrade_worker_cannot_commit_dispatch_during_stop,release_distinguishes_cancelled_group_from_unexplained_loss_or_pid_reuse,end_to_end_two_stage_interruption_rollback_and_same_id_retry,user_release_interruption_retry_and_rollback}
+```
+
+本机 Node 22.22.0、pnpm 10.11.0，CLI 类型检查通过。最终源码的 Claude 18 项通过，其余 21 个文件 387 项通过。跨进程用例另跑两次，两阶段均通过。5 分钟、30 分钟和关闭休眠用模拟时钟，手动接管走隔离夹具。预期故障注入包括异线程、初始化失败、项目网关 503 和工具目录不匹配。
+
+同一候选在上述 Codex 回环夹具各采一次。关闭卸载时空闲 5 个进程，producer、原生和 MCP 分别为 153822、55206、22196 KiB PSS，首请求 80.4 毫秒，完成 471.2 毫秒。启用卸载时从 5 个进程降至 1 个，分项从 131630、51565、22207 降至 132684、0、0 KiB，冷唤醒首请求 304.4 毫秒，完成 638.7 毫秒。producer 含测试框架，单次采样受并行负载影响。
+
+隔离发布准备使用临时 CLI 副本、现有工作区依赖和 pkgroll。构建提示空块、包外入口和打入依赖等警告。`node scripts/verify-agent-bundle.mjs` 检查 109 个文件，未发现外部 happy-agent 依赖。`node --check` 检查 `bin/{happy,happy-hosted-dot,happy-control-worker}.mjs` 和 `dist/{index,daemon/automationMain,codex/hostedDotMain}.mjs`。Hosted Dot 的 `--models` 入口从本地模拟 RPC 读回一个测试模型。Worker 五项演练使用隔离仓库和模拟服务管理器，覆盖入口清单、中断、PID 复用、重试和回退。未切换线上，未验证 Windows 本人 OAuth 首用、真实调度投递或线上 PSS。
+
 ## 普通后台会话
 
 普通后台会话由手机或 Web 通过 daemon 创建。在 Linux 上，Claude Code、Codex、CodeBuddy 和原生 AGY 可以在完成一轮、确认 Relay 输出收据并核对空闲后休眠，默认持续空闲 30 分钟。留在原对话发普通消息即可续办。会话与原生上下文仍保存在各自原位置。手动归档和工作区关闭继续走各自的入口。

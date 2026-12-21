@@ -523,6 +523,34 @@ describe('Hosted Claude Code Dot Runner', () => {
         }
     }, 30000);
 
+    it.each(['stop', 'catalog timeout'])('closes real SDK initialization with a silent CLI (%s)', async mode => {
+        const f = createBaseFixture();
+        const peer = join(f.dir, 'silent.mjs'), started = join(f.dir, 'started');
+        writeFileSync(peer, `import {writeFileSync} from 'node:fs';
+            process.stdin.on('data', () => writeFileSync(${JSON.stringify(started)}, String(process.pid)));`);
+        if (mode === 'catalog timeout') {
+            const clock = vi.spyOn(performance, 'now').mockImplementation(() => existsSync(started) ? 31_000 : 0);
+            try {
+                await expect(probeClaudeModelCatalog({ runner: 'claude', executable: peer, providerConfig: {},
+                    claudeHome: f.claudeHome, environment: [] })).rejects.toThrow('hosted_claude_initialization_timeout');
+            } finally { clock.mockRestore(); }
+            const pid = Number(readFileSync(started, 'utf8'));
+            await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
+            return;
+        }
+        f.config.executable = peer;
+        const running = f.start();
+        try {
+            await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5000 });
+            const pid = Number(readFileSync(started, 'utf8'));
+            writeFileSync(join(f.data, 'control.json'), JSON.stringify({ action: 'stop', id: 'user-stop-' + randomUUID() }));
+            await vi.waitFor(() => expect(f.state().status).toBe('stopped'), { timeout: 2000 });
+            await running;
+            await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
+            expect(f.state().inputs).toEqual([]);
+        } finally { await f.stop(); }
+    });
+
     it('fences cold Claude resume before dispatch without project MCP, then retries exactly once', async () => {
         let replyCount = 0;
         const peer = await startAnthropicPeer(async (req, res) => {
@@ -550,13 +578,22 @@ describe('Hosted Claude Code Dot Runner', () => {
             vi.unstubAllEnvs();
             const id = f.state().threadId;
             h.rows.push(textRow(2, 'held input'));
-            for (const outcome of ['mismatch', 'registration', 'failure', 'stop']) {
-                let observed = '';
+            for (const outcome of ['mismatch', 'registration', 'failure', 'abort', 'timeout', 'stop']) {
+                let observed = '', closed = false;
+                let settle: (() => void) | undefined;
                 h.onResume = q => {
+                    const close = q.close.bind(q);
+                    q.close = () => { closed = true; close(); };
                     const initialize = q.initializationResult.bind(q);
                     q.initializationResult = async () => {
                         const result = await initialize();
                         observed = f.state().inputs[1]?.status;
+                        if (outcome === 'abort' || outcome === 'timeout') {
+                            await new Promise<void>((resolve, reject) => {
+                                settle = outcome === 'abort' ? resolve : () => reject(Error('late rejection'));
+                            });
+                            return result;
+                        }
                         if (outcome === 'registration') {
                             savePrivate(join(f.claudeHome, 'sessions', '42.json'), {
                                 pid: 42, cwd: join(f.data, 'workspace'), sessionId: randomUUID(),
@@ -570,11 +607,19 @@ describe('Hosted Claude Code Dot Runner', () => {
                 };
                 if (outcome !== 'mismatch') f.start();
                 await vi.waitFor(() => expect(observed).toBe('queued'), { timeout: 10000 });
-                if (outcome !== 'stop') {
-                    await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
-                    expect(f.state().nativeUnloaded).toBe(true);
-                }
-                await f.stop();
+                try {
+                    if (outcome === 'abort') {
+                        void f.stop();
+                        await vi.waitFor(() => expect(f.state().status).toBe('stopped'), { timeout: 2000 });
+                        expect(f.state().error).toBeNull();
+                    } else if (outcome !== 'stop') {
+                        await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'),
+                            { timeout: outcome === 'timeout' ? 35000 : 2000 });
+                        expect(f.state().nativeUnloaded).toBe(true);
+                    }
+                    await f.stop();
+                    expect(closed).toBe(true);
+                } finally { settle?.(); }
                 expect(f.state().inputs[1]).toMatchObject({ status: 'queued' });
                 expect(f.state().inputs[1].turnId).toBeUndefined();
                 expect(f.state().threadId).toBe(id);

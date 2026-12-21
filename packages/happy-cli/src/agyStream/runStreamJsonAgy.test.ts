@@ -1,3 +1,5 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import * as taskSleep from '@/daemon/taskIdleSleep';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -185,6 +187,40 @@ describe('AGY session push notifications', () => {
     running = runStreamJsonAgy({ credentials: {} as any, forceEngine });
     await vi.waitFor(() => expect(session.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
   }
+
+  it.skipIf(process.platform !== 'linux').each(['eof', 'ignore-term', 'unconfirmed'])(
+    'bounds AGY sleep disposal with a real child (%s)', async mode => {
+      const scope = { generation: 'agy-exit-' + process.pid };
+      let child!: ChildProcess;
+      vi.spyOn(taskSleep, 'backendIdleSleep').mockReturnValueOnce({
+        scope, generation: scope.generation, policy: { applicable: true, reason: 'managed-task', idleMs: 100 },
+      });
+      // Simulate an approved handoff and run the actual runner shutdown path.
+      vi.spyOn(taskSleep, 'createTaskIdleSleep').mockReturnValueOnce({
+        closing: true, trySleep: async () => true, dispose() {}, cancelManual() {},
+      } as unknown as ReturnType<typeof taskSleep.createTaskIdleSleep>);
+      mocks.createBackend.mockImplementationOnce(options => new AgyBackend({ ...options,
+        spawnFn: (() => child = spawn(process.execPath, ['-e', `
+          if ('${mode}' === 'ignore-term') process.on('SIGTERM', () => {});
+          process.stdin.resume();
+          if ('${mode}' !== 'eof') setInterval(() => {}, 1000);
+          console.log(JSON.stringify({event:'init',conversation_id:'original'}));
+        `], { env: { HAPPY_SESSION_SLEEP_GENERATION: mode === 'unconfirmed' ? 'other' : scope.generation } })) as unknown as SpawnFn }));
+      try {
+        const dispose = runStreamJsonAgy({ credentials: {} as any, forceEngine: 'cli' });
+        const deadline = new Promise<never>((_, reject) => setTimeout(() => reject(Error('dispose hung')), 8500).unref());
+        if (mode === 'unconfirmed') {
+          await expect(Promise.race([dispose, deadline])).rejects.toThrow('agy_sleep_exit_unconfirmed');
+          expect(child.exitCode).toBeNull();
+          expect(child.signalCode).toBeNull();
+        } else {
+          await Promise.race([dispose, deadline]);
+          if (mode === 'eof') expect(child.exitCode).toBe(0);
+          else expect(child.signalCode).toBe('SIGKILL');
+        }
+        expect(session.close).toHaveBeenCalledOnce();
+      } finally { if (child?.exitCode === null && !child.signalCode) child.kill('SIGKILL'); }
+    }, 12000);
 
   it('starts with a live native catalog model when the old default is unavailable', async () => {
     vi.mocked(discoverAgyModels).mockResolvedValueOnce([

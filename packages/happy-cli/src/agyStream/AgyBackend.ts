@@ -796,23 +796,30 @@ export class AgyBackend implements AgentBackend {
     return id === this.conversationId && await hasSavedAgyConversation(this.cwd, id);
   }
 
-  async dispose(sleeping = false): Promise<void> {
+  async dispose(sleeping = false, release?: () => Promise<void>): Promise<void> {
     this.isDisposed = true;
-    if (sleeping && this.child?.exitCode === null && this.child.signalCode === null) {
+    try {
       const child = this.child;
-      const exited = once(child, 'exit');
-      child.stdin?.end();
-      const terminate = setTimeout(() => child.kill('SIGTERM'), 5000);
-      try {
-        await exited;
-      } finally {
-        clearTimeout(terminate);
+      if (!sleeping || child?.exitCode !== null || child.signalCode !== null) {
+        await this.cancel();
+        return;
       }
-    } else {
-      await this.cancel();
+      const exited = async (ms: number) => {
+        if (child.exitCode === null && child.signalCode === null) {
+          await once(child, 'exit', { signal: AbortSignal.timeout(ms) }).catch(() => {});
+        }
+        return child.exitCode !== null || child.signalCode !== null;
+      };
+      child.stdin?.end();
+      if (await exited(5000)) return;
+      // The runner owns the pre-disposal identity and rechecks it before each signal.
+      if (release) await release();
+      else child.kill('SIGTERM');
+      if (!await exited(1000)) throw Error('agy_sleep_exit_unconfirmed');
+    } finally {
+      this.handlers.clear();
+      this.conversationIdListeners.clear();
     }
-    this.handlers.clear();
-    this.conversationIdListeners.clear();
   }
 
   private emit(msg: AgentMessage): void {

@@ -384,6 +384,23 @@ export function resolveRequestedClaudeModel(
     return configuredCatalog.currentCode ?? (configModel !== 'default' ? configModel : undefined);
 }
 
+// SDK supportedModels() and initializationResult() share the control handshake.
+// A silent CLI can leave both pending even after a producer stop request.
+async function waitForClaudeInitialization<T>(result: Promise<T>, stopping?: () => boolean): Promise<T> {
+    const deadline = performance.now() + 30_000;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const interrupted = new Promise<never>((_, reject) => {
+        timer = setInterval(() => {
+            try {
+                if (stopping?.()) reject(Error('hosted_claude_initialization_stopped'));
+                else if (performance.now() >= deadline) reject(Error('hosted_claude_initialization_timeout'));
+            } catch (error) { reject(error); }
+        }, 100);
+    });
+    try { return await Promise.race([result, interrupted]); }
+    finally { clearInterval(timer); }
+}
+
 export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<HostedModelOption[]> {
     const runtime = ProbeConfigSchema.parse(rawProbe);
     assertIsolatedClaudeHome(runtime.claudeHome);
@@ -415,7 +432,7 @@ export async function probeClaudeModelCatalog(rawProbe: unknown): Promise<Hosted
         },
     });
     try {
-        const infos = await probe.supportedModels();
+        const infos = await waitForClaudeInitialization(probe.supportedModels());
         const options = buildClaudeHostedModelCatalog({
             infos,
             env,
@@ -843,24 +860,25 @@ class ClaudeHostedBackend implements HostedDotBackend {
         this.currentQuery = q;
         this.inputQueue = queue;
         this.consumePromise = this.consumeQuery(q);
-        if (opts.mode === 'resume' || this.host.state.nativeUnloaded) {
-            try {
-                // system/init follows the first prompt. The control handshake finishes
-                // before it and Claude 2.1.348 reports the PID of the registered session.
-                const init = await q.initializationResult() as { session_id?: string; pid?: number };
-                if (init.session_id !== undefined && init.session_id !== opts.threadId) throw Error('hosted_native_thread_mismatch');
+        try {
+            // system/init follows the first prompt. Claude 2.1.348 reports the
+            // registered PID in the control response available before input.
+            const init = await waitForClaudeInitialization(q.initializationResult(), () => this.host.isStopping()) as { session_id?: string; pid?: number };
+            if (this.currentQuery !== q || (init.session_id !== undefined && init.session_id !== opts.threadId))
+                throw Error('hosted_native_thread_mismatch');
+            if (opts.mode === 'resume' || this.host.state.nativeUnloaded) {
+                if (this.host.state.threadId !== opts.threadId) throw Error('hosted_native_thread_mismatch');
                 if (init.session_id === undefined) {
                     if (!Number.isSafeInteger(init.pid) || !init.pid) throw Error('hosted_native_thread_unconfirmed');
                     const registered = readPrivate(join(this.config.claudeHome, 'sessions', init.pid + '.json'));
                     if (registered.pid !== init.pid || registered.cwd !== this.workspaceDir || registered.sessionId !== opts.threadId)
                         throw Error('hosted_native_thread_mismatch');
                 }
-                if (this.currentQuery !== q || this.host.state.threadId !== opts.threadId) throw Error('hosted_native_thread_mismatch');
-            } catch (error) {
-                if (this.currentQuery === q) await this.closeCurrentQuery();
-                else q.close();
-                throw error;
             }
+        } catch (error) {
+            if (this.currentQuery === q) await this.closeCurrentQuery();
+            else q.close();
+            throw error;
         }
         this.activeQuerySessionId = opts.threadId;
     }
@@ -1223,7 +1241,6 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 instructions,
             });
         }
-        await this.currentQuery!.initializationResult();
         state.threadId = this.activeQuerySessionId ?? freshThreadId;
         state.threadInstructionsDigest = hash(instructions);
         state.threadTurns = 0;
@@ -1524,9 +1541,7 @@ class ClaudeHostedBackend implements HostedDotBackend {
                     servers: taskServers,
                     instructions: policy,
                 });
-                const init = await this.currentQuery!.initializationResult();
-                const sessionId = (init as { session_id?: string }).session_id;
-                this.host.state.threadId = typeof sessionId === 'string' && sessionId ? sessionId : freshThreadId;
+                this.host.state.threadId = freshThreadId;
                 this.host.state.threadTurns = 0;
             }
             this.host.state.threadInstructionsDigest = digest;

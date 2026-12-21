@@ -1084,8 +1084,14 @@ export class CodexAppServerClient {
             persistExtendedHistory: true,
         };
 
+        const epoch = this.processEpoch;
         const result = await this.request('thread/resume', params) as ResumeConversationResponse;
-        this._threadId = result.thread.id;
+        if (this.processEpoch !== epoch || !this.connected) throw Error('codex_resume_disconnected');
+        if (result?.thread?.id !== threadId) {
+            await this.disconnect({ waitForExit: true });
+            throw Error('hosted_mcp_thread_mismatch');
+        }
+        this._threadId = threadId;
         this._turnId = null;
         this.rawSubagentActivitySignaturesByItemId.clear();
         this.rememberThreadDefaults({
@@ -1149,7 +1155,9 @@ export class CodexAppServerClient {
             threadId: opts.threadId,
             includeTurns: opts.includeTurns ?? true,
         };
-        return await this.request('thread/read', params, opts.timeoutMs) as ReadConversationResponse;
+        const result = await this.request('thread/read', params, opts.timeoutMs) as ReadConversationResponse;
+        if (result?.thread?.id !== opts.threadId) throw Error('codex_thread_read_mismatch');
+        return result;
     }
 
     async readSleepReadyThread(threadId: string, checkProcesses?: () => Promise<ProcessProbe>, onActive?: () => void): Promise<Thread | null> {
@@ -1238,22 +1246,17 @@ export class CodexAppServerClient {
         return await this.request('thread/goal/clear', params) as ThreadGoalClearResponse;
     }
 
-    async reconnectAndResumeThread(): Promise<boolean> {
-        const threadId = this._threadId;
+    async reconnectAndResumeThread(threadId = this._threadId): Promise<boolean> {
         await this.disconnectInternal({ preserveThreadState: !!threadId });
-        await this.connect();
-
-        if (!threadId) {
-            return false;
-        }
-
+        this._threadId = null;
+        if (!threadId) return false;
         try {
+            await this.connect();
             await this.resumeThread({ threadId });
             return true;
         } catch (error) {
             logger.warn('[CodexAppServer] Failed to resume thread after reconnect', error);
-            this._threadId = null;
-            this.threadDefaults = null;
+            await this.disconnect({ waitForExit: true });
             return false;
         }
     }
@@ -1371,12 +1374,9 @@ export class CodexAppServerClient {
         effort?: ReasoningEffort;
         developerInstructions?: string;
         extraInputItems?: InputItem[];
+        beforeStart?: (threadId: string | null) => void;
         onAcceptedTurnId?: (turnId: string) => void;
     }): Promise<void> {
-        if (!this._threadId) {
-            throw new Error('No active thread. Call startThread first.');
-        }
-
         const extraInputItems = opts?.extraInputItems ?? [];
         const input: InputItem[] = [];
         if (prompt.length > 0 || extraInputItems.length === 0) {
@@ -1421,6 +1421,9 @@ export class CodexAppServerClient {
         // turn/start returns immediately; turn completes via events.
         // We don't await completion here — the caller's event handler
         // tracks task_complete / turn_aborted.
+        // Pending interrupts may have replaced the transport while this turn waited.
+        opts?.beforeStart?.(this.connected && this.process?.stdin?.writable ? this._threadId : null);
+        if (!this._threadId) throw new Error('No active thread. Call startThread first.');
         const result = await this.request('turn/start', params) as { turn?: { id?: string | null } };
         const turnId = result?.turn?.id;
         if (typeof turnId === 'string' && turnId.length > 0) {
@@ -1446,6 +1449,7 @@ export class CodexAppServerClient {
         effort?: ReasoningEffort;
         developerInstructions?: string;
         extraInputItems?: InputItem[];
+        beforeStart?: (threadId: string | null) => void;
         onAcceptedTurnId?: (turnId: string) => void;
     }): Promise<{ aborted: boolean }> {
         // Wait for any in-flight interruptTurn() to complete before starting a new

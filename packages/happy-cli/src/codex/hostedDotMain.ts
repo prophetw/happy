@@ -456,17 +456,25 @@ function createCodexHostedBackend(
         },
         async reconnectAndResume(taskServers) {
             lastTaskServers = taskServers;
-            if (state.threadId) policyThreads.delete(state.threadId);
-            return await client!.reconnectAndResumeThread();
+            if (!state.threadId) return false;
+            policyThreads.delete(state.threadId);
+            return await client!.reconnectAndResumeThread(state.threadId);
         },
         async ensureMemoryPolicy() {
             await ensureMemoryPolicy(lastTaskServers);
         },
         async startTurn(params) {
             terminalTurns.clear();
-            params.row.beforeTurns = state.inputs.filter(r => r.epoch === state.epoch).flatMap(r => r.turnId ? [r.turnId] : []);
-            params.row.status = 'dispatching'; state.status = 'running'; host.persist();
             await client!.sendTurnAndWait(params.promptText, {
+                beforeStart: threadId => {
+                    if (host.isStopping()) throw Error('hosted_stopping');
+                    if (!threadId || threadId !== state.threadId) {
+                        callbacks.onTransportLost();
+                        throw Error('hosted_native_thread_mismatch');
+                    }
+                    params.row.beforeTurns = state.inputs.filter(r => r.epoch === state.epoch).flatMap(r => r.turnId ? [r.turnId] : []);
+                    params.row.status = 'dispatching'; state.status = 'running'; host.persist();
+                },
                 model: params.settings.model, effort: params.settings.effort, sandbox: 'read-only', approvalPolicy: 'never',
                 ...(params.inputItems.length ? { extraInputItems: params.inputItems } : {}),
                 onAcceptedTurnId: turnId => {
@@ -999,13 +1007,18 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             && !state.inputs.some(r => ['dispatching', 'accepted', 'unknown'].includes(r.status) || !allowQueued && r.status === 'queued');
         const canRotate = (policyChange: boolean) => !active && !stop && !signal?.aborted && !transportLost
             && state.status === 'ready' && canResumeLater(policyChange);
+        const controlPending = (includeRestart = true) => {
+            if (!existsSync(controlFile)) return false;
+            const control = readPrivate(controlFile);
+            return !state.controls.includes(control.id) && (includeRestart || !isHostedDotRestart(control));
+        };
         const backendHost: HostedDotBackendHost = {
             dir,
             config,
             state,
             getSettings: () => settings,
             getRunningInput: () => runningInput,
-            isStopping: () => stop,
+            isStopping: () => stop || !!signal?.aborted || controlPending(false),
             hasActiveTurn: () => Boolean(active),
             persist,
             notificationTransaction,
@@ -1216,6 +1229,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 refreshRetryAt = 0;
                 return true;
             } catch (error) {
+                if (error instanceof Error && error.message === 'hosted_claude_initialization_stopped') return false;
                 state.error = 'hosted_mcp_refresh_failed';
                 persist();
                 failedGatewayDigest = digest;
@@ -1237,7 +1251,6 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         // Use the existing producer loop. Only read the setting periodically
         // and only probe native processes when the deadline is reached.
         let idleSince = performance.now(), nextIdleCheck = idleSince;
-        const controlPending = () => existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id);
         const safeToUnload = () => canRotate(false) && !eventError && !inboxFailure && !completionCheck
             && !state.error && !state.pendingAttachments?.length && !state.droppedPendingAttachments
             && !state.outputs.some(row => !row.sent) && !ackWaiters.length && !retentionPaused()
@@ -1282,8 +1295,12 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             if (stop) break;
             if (transportLost) {
                 if (active) await active;
+                if (backendHost.isStopping()) continue;
                 transportLost = false;
-                if (!await backend.reconnectAndResume(taskServers)) throw new Error('hosted_native_recovery_failed');
+                const resumed = await backend.reconnectAndResume(taskServers);
+                if (backendHost.isStopping()) continue;
+                if (!resumed) throw new Error('hosted_native_recovery_failed');
+                if (transportLost) continue;
                 if (state.error !== 'hosted_input_journal_full') { state.status = 'ready'; state.error = null; }
                 await backend.reconcileNativeThread(true);
                 await backend.ensureMemoryPolicy();
@@ -1525,6 +1542,11 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (active) { await backend.abortTurn({ gracePeriodMs: 3000, forceRestartOnTimeout: true }); await active; }
         await flush(); state.status = 'stopped'; persist();
     } catch (error) {
+        if (error instanceof Error && error.message === 'hosted_claude_initialization_stopped') {
+            state.status = 'stopped';
+            persist();
+            return;
+        }
         state.status = 'blocked';
         if (state.error !== 'hosted_pending_delivery_queue_full')
             state.error = error instanceof Error && /^hosted_[a-z0-9_]+$/.test(error.message) ? error.message : 'hosted_start_or_recovery_failed';
