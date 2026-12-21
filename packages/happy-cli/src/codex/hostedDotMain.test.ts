@@ -8,7 +8,7 @@ import { readPrivate, loadHostedState, HostedDotConfig, type HostedState } from 
 import { saveHostedStorage, readHostedStorage, prepareHostedStorage, hostedColdOutputCount } from './hostedDotStorage';
 import * as sessionProtocolMapper from './utils/sessionProtocolMapper';
 const h = vi.hoisted(() => ({ options: null as any, event: null as any, rows: [] as any[], history: [] as any[], sent: [] as any[],
-    attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), readThread: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
+    sleepReady: vi.fn(), attach: vi.fn(), start: vi.fn(), send: vi.fn(), steer: vi.fn(), resume: vi.fn(), readThread: vi.fn(), inject: vi.fn(), reconnect: vi.fn(), flush: vi.fn(), receive: null as any,
     downloadAttachment: vi.fn(),
     interrupt: vi.fn(), stateUpdates: [] as any[], metadata: vi.fn(), disconnect: vi.fn(), clients: [] as object[], native: false,
     listModels: vi.fn(async () => ({ data: [{ model: 'test', displayName: 'test', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'xhigh', isDefault: true }, { model: 'alternate', displayName: 'Alternate', description: '', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high', isDefault: false }] })),
@@ -17,6 +17,7 @@ vi.mock('./codexAppServerClient', async importOriginal => {
     const actual = await importOriginal<typeof import('./codexAppServerClient')>();
     class FakeClient {
         constructor(_: unknown, options: any) { h.options = options; h.clients.push(this); }
+        readSleepReadyThread = h.sleepReady;
         listModels = h.listModels;
         connect = async () => {}; disconnect = async (options?: unknown) => h.disconnect(this, options);
         setApprovalHandler() {} setEventHandler(fn: any) { h.event = fn; }
@@ -146,6 +147,129 @@ beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'Key not found' }, { status: 404 })));
 });
 afterEach(() => vi.unstubAllGlobals());
+
+function idleFixture() {
+    vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '100');
+    h.sleepReady.mockReset().mockResolvedValue({ id: 'native-thread' });
+    h.send.mockImplementation(async () => {
+        const id = 'idle-turn-' + h.send.mock.calls.length;
+        emit('turn/started', { turn: { id } });
+        emit('turn/completed', { turn: { id, status: 'completed' } });
+    });
+    h.rows.push(row(1, 'original'));
+    return fixture(true);
+}
+
+it.each([5, 30, 0])('uses the bound Happy home at %i minutes, including the disabled setting', async minutes => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const f = idleFixture();
+    try {
+        for (const name of ['HAPPY_IDLE_SLEEP_MS', 'HAPPY_TASK_IDLE_SLEEP_MS', 'HAPPY_CODEX_IDLE_SLEEP_MS']) vi.stubEnv(name, undefined);
+        writeFileSync(join(f.config.happyHome, 'settings.json'), JSON.stringify({ idleSleepMinutes: minutes }));
+        await vi.waitFor(() => expect(f.state().inputs[0]?.status).toBe('completed'));
+        clock.mockReturnValue((minutes || 60) * 60_000 - 1);
+        await new Promise(resolve => setTimeout(resolve, 350));
+        expect(h.sleepReady).not.toHaveBeenCalled();
+        if (minutes) {
+            clock.mockReturnValue(minutes * 60_000);
+            await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true));
+        }
+    } finally { clock.mockRestore(); await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it('keeps the producer on restart and wakes the original thread once per inbox result, mandate or scheduled input', async () => {
+    const f = idleFixture();
+    const asleep = (count: number) => vi.waitFor(() => {
+        expect(f.state()).toMatchObject({ nativeUnloaded: true, status: 'ready', threadId: 'native-thread' });
+        expect(f.state().inputs.map((r: any) => r.status)).toEqual(Array(count).fill('completed'));
+    }, { timeout: 4000 });
+    try {
+        await asleep(1);
+        expect(h.disconnect).toHaveBeenCalledExactlyOnceWith(h.clients[0], { waitForExit: true });
+        await f.restart();
+        await asleep(1);
+        f.policy({});
+        await new Promise(resolve => setTimeout(resolve, 350));
+        expect(h.clients).toHaveLength(1);
+        f.event('a', 0, { eventKind: 'result' });
+        await asleep(2);
+        f.event('a', 0, { eventKind: 'result' });
+        f.event('b', 0, { eventKind: 'result', mandateId: randomUUID() });
+        await asleep(3);
+        setTimeout(() => h.rows.push(row(2, 'scheduled'), row(2, 'scheduled')), 25);
+        await asleep(4);
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['original', 'result event a', 'result event b', 'scheduled']);
+        expect(h.start).toHaveBeenCalledTimes(1);
+        expect(h.resume).toHaveBeenCalledTimes(3);
+        for (const [params] of h.resume.mock.calls) expect(params).toMatchObject({ threadId: 'native-thread', mcpServers: {} });
+    } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it('rechecks a concurrent message at expiry and journals a second arrival during native shutdown', async () => {
+    const f = idleFixture();
+    h.sleepReady.mockImplementationOnce(async () => {
+        h.receive.onMessage(row(2, 'at expiry'));
+        return {};
+    });
+    let sentBeforeClose = 0;
+    h.disconnect.mockImplementationOnce(async () => {
+        sentBeforeClose = h.send.mock.calls.length;
+        h.receive.onMessage(row(3, 'during close'));
+    });
+    try {
+        await vi.waitFor(() => expect(f.state().inputs[2]?.status).toBe('completed'), { timeout: 4000 });
+        expect(sentBeforeClose).toBe(2);
+        expect(h.resume).toHaveBeenCalledTimes(1);
+        expect(h.send.mock.calls.map(([text]) => text)).toEqual(['original', 'at expiry', 'during close']);
+    } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it('keeps the writer on a failed or busy probe and fences a user stop arriving during resume', async () => {
+    const f = idleFixture();
+    h.sleepReady.mockRejectedValueOnce(Error('probe unavailable')).mockResolvedValueOnce(null);
+    try {
+        await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 4000 });
+        expect(h.sleepReady.mock.calls.length).toBeGreaterThanOrEqual(3);
+        expect(h.disconnect).toHaveBeenCalledTimes(1);
+        h.resume.mockImplementationOnce(async () => {
+            writeFileSync(join(f.config.directory, 'control.json'), JSON.stringify({ action: 'stop', id: 'user-stop-' + randomUUID() }));
+            return { threadId: 'native-thread' };
+        });
+        h.rows.push(row(2, 'held'));
+        await f.running;
+        expect(f.state().status).toBe('stopped');
+        expect(f.state().inputs[1].status).toBe('queued');
+        expect(h.send).toHaveBeenCalledTimes(1);
+        await f.restart();
+        expect(h.clients).toHaveLength(2);
+    } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it('keeps the writer until the last Relay output is confirmed and then unloads', async () => {
+    h.flush.mockRejectedValue(Error('hosted_output_unconfirmed'));
+    const f = idleFixture();
+    try {
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_output_unconfirmed'), { timeout: 3000 });
+        expect(f.state().outputs.some((output: any) => !output.sent)).toBe(true);
+        expect(h.disconnect).not.toHaveBeenCalled();
+        h.flush.mockResolvedValue(undefined);
+        await vi.waitFor(() => expect(f.state()).toMatchObject({ error: null, nativeUnloaded: true }), { timeout: 5000 });
+    } finally { h.flush.mockResolvedValue(undefined); await f.stop(); vi.unstubAllEnvs(); }
+});
+
+it('never dispatches queued input to a different thread on cold resume', async () => {
+    const f = idleFixture();
+    try {
+        await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 4000 });
+        h.resume.mockResolvedValueOnce({ threadId: 'foreign-thread' });
+        h.rows.push(row(2, 'must stay queued'));
+        await vi.waitFor(() => expect(f.state().error).toBe('hosted_mcp_refresh_failed'));
+        expect(f.state().inputs[1].status).toBe('queued');
+        expect(f.state().threadId).toBe('native-thread');
+        expect(h.send).toHaveBeenCalledTimes(1);
+        expect(h.disconnect).toHaveBeenLastCalledWith(h.clients[1], { waitForExit: true });
+    } finally { await f.stop(); vi.unstubAllEnvs(); }
+});
 
 const nativeExecutable = process.env.HAPPY_TEST_CODEX_APP_SERVER;
 it.skipIf(!nativeExecutable)('samples the current hosted instructions over native Responses WebSockets across resume, update and clear', async () => {
@@ -1780,6 +1904,7 @@ it('rotates bloated native thread seamlessly while preserving Relay session, mem
     process.env.HAPPY_HOSTED_THREAD_ROTATE_TURNS = '100';
     try {
         let currentThreadId = 'old-bloated-thread';
+        h.resume.mockResolvedValueOnce({ threadId: currentThreadId });
         h.start.mockImplementation(async () => {
             currentThreadId = 'rotated-thread-2';
             return { threadId: currentThreadId, model: 'test' };

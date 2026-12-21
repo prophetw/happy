@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import type { SessionSleep } from '@slopus/happy-wire';
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
 import {
@@ -17,6 +18,34 @@ const gone = (error: unknown) => ['ENOENT', 'ESRCH'].includes((error as NodeJS.E
 const live = (state: string) => state !== 'Z' && state !== 'X';
 const procPath = (pid: number) => `/proc/${pid}`;
 type RunnerScope = string | { generation: string };
+
+// Linux records children per spawning thread. Limit expiry probes to the
+// transport's own tree instead of enumerating unrelated host processes.
+export async function linuxChildPids(parent: number): Promise<number[]> {
+    const tasks = procPath(parent) + '/task';
+    const children = await Promise.all((await readdir(tasks)).map(tid => readFile(`${tasks}/${tid}/children`, 'utf8')));
+    return children.join(' ').split(/\s+/).filter(Boolean).map(Number);
+}
+
+// Only inspect this transport at expiry. A gateway can still own a real
+// background job even when Codex has no background terminal.
+export async function hostedChildrenIdle(pid: number, servers: Record<string, unknown>): Promise<boolean> {
+    const gateways = new Set(Object.values(servers).map(value => {
+        const { command, args } = value as { command: string; args: string[] };
+        return [command, ...args, ''].join('\0');
+    }));
+    const queue = [pid];
+    for (const parent of queue) {
+        for (const child of await linuxChildPids(parent)) {
+            const cmd = await readFile(`/proc/${child}/cmdline`, 'utf8');
+            const binary = basename(cmd.split('\0', 1)[0]);
+            const server = parent === pid && binary === 'codex' && cmd.endsWith('\0app-server\0--listen\0stdio://\0');
+            if (!server && binary !== 'codex-code-mode-host' && !gateways.delete(cmd)) return false;
+            queue.push(child);
+        }
+    }
+    return true;
+}
 
 type Process = { pid: number; parent: number; group: number; start: number };
 async function readLiveProcess(pid: number): Promise<Process | undefined> {
@@ -103,9 +132,24 @@ export async function taskRunnerProcessesIdle(
  * helpers are cleanly terminated during `releaseOwnProcessTree()`.
  */
 export async function taskBackendIdle(
-    _scope: RunnerScope, backend: number | string | null, _bridge?: { entrypoint: string; url: string },
+    scope: RunnerScope, backend: number | string | null, _bridge?: { entrypoint: string; url: string },
 ): Promise<ProcessProbe> {
-    if (backend === null) return { idle: true };
+    if (backend === null) {
+        // A finished AGY transport may leave detached work behind. Only a
+        // matching scope can block the handoff, never another session's job.
+        if (process.platform === 'linux') {
+            const marker = typeof scope === 'string' ? 'HAPPY_TASK_ID=' + scope : 'HAPPY_SESSION_SLEEP_GENERATION=' + scope.generation;
+            try {
+                const children = await linuxChildPids(process.pid);
+                for (const pid of children) {
+                    const env = await readFile(procPath(pid) + '/environ', 'utf8');
+                    if (env.split('\0').includes(marker)) return blocked('detached-task-process', pid);
+                    children.push(...await linuxChildPids(pid));
+                }
+            } catch { return blocked('process-read'); }
+        }
+        return { idle: true };
+    }
     const runnerPID = process.pid;
     if (isWin32HostOrTest()) {
         try {

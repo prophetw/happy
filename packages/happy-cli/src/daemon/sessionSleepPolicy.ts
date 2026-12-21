@@ -34,8 +34,7 @@ export function resolveHappySettingsFilePath(): string {
  * within the same filesystem mtime tick never return stale values, and never
  * pulls `@/persistence` or `@/configuration` into mock-heavy callers.
  */
-export function readIdleSleepMinutesSync(): number | undefined {
-    const file = resolveHappySettingsFilePath();
+export function readIdleSleepMinutesSync(file = resolveHappySettingsFilePath()): number | undefined {
     try {
         const raw = JSON.parse(readFileSync(file, 'utf8'));
         return normalizeIdleSleepMinutes(raw?.idleSleepMinutes);
@@ -61,7 +60,7 @@ export function idleSleepDelay(raw: string | undefined, allowDisabled = false): 
  * Precedence: explicit env override (for tests/operators) > persisted user
  * setting (`~/.happy/settings.json#idleSleepMinutes`) > 30-minute default.
  */
-export function resolveIdleSleepMs(explicitEnv?: string): number {
+export function resolveIdleSleepMs(explicitEnv?: string, settingsFile?: string): number {
     const envRaw = explicitEnv
         ?? process.env.HAPPY_IDLE_SLEEP_MS
         ?? process.env.HAPPY_TASK_IDLE_SLEEP_MS
@@ -70,7 +69,7 @@ export function resolveIdleSleepMs(explicitEnv?: string): number {
         const delay = Number(envRaw);
         if (delay <= 0x7fff_ffff && delay >= 0) return delay;
     }
-    const persistedMinutes = readIdleSleepMinutesSync();
+    const persistedMinutes = readIdleSleepMinutesSync(settingsFile);
     if (persistedMinutes !== undefined) return persistedMinutes * 60_000;
     return defaultIdleSleepMs;
 }

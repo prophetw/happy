@@ -1,3 +1,5 @@
+import { hostedChildrenIdle } from './taskSleepProcesses';
+import { resolveIdleSleepMs } from '../daemon/sessionSleepPolicy';
 import { disabledTaskFeatures } from './restrictedTaskFeatures';
 import { checkpointHostedTaskInputs, checkpointHostedUserInputs, hostedInputCheckpointDue, hostedUnboundRecoveryTurns } from './hostedInputCheckpoint';
 import { createHostedAuthorityPublisher } from './hostedDotAuthorityPublisher';
@@ -91,7 +93,6 @@ function createCodexHostedBackend(
     host: HostedDotBackendHost,
     config: CodexHostedDotConfig,
     callbacks: {
-        getModels: () => HostedModelOption[];
         shouldStop: () => boolean;
         onTransportLost: () => void;
         onEventError: (shouldStop?: boolean) => void;
@@ -254,6 +255,13 @@ function createCodexHostedBackend(
         cwd: join(dir, 'workspace'), model: host.getSettings().model, approvalPolicy: 'never', sandbox: 'read-only', mcpServers: servers,
         developerInstructions: instructions ?? instructionsFor(host.instructionSetting() ?? config.instruction),
     });
+    const resumeThread = async (native: CodexAppServerClient, servers: Record<string, unknown>) => {
+        const threadId = state.threadId!;
+        const resumed = await native.resumeThread({ threadId, cwd: join(dir, 'workspace'), model: host.getSettings().model,
+            approvalPolicy: 'never', sandbox: 'read-only', mcpServers: servers });
+        if (resumed.threadId !== threadId) throw Error('hosted_mcp_thread_mismatch');
+        return threadId;
+    };
     const rememberThread = (threadId: string, instructions?: string) => {
         state.threadId = threadId;
         state.threadInstructionsDigest = instructions === undefined ? undefined : hash(instructions);
@@ -386,7 +394,7 @@ function createCodexHostedBackend(
         async recoverNativeThread(initialServers) {
             lastTaskServers = initialServers;
             if (state.threadId && hostedThreadHasDispatchedInput(state)) {
-                await client!.resumeThread({ threadId: state.threadId, cwd: join(dir, 'workspace'), model: host.getSettings().model, approvalPolicy: 'never', sandbox: 'read-only', mcpServers: initialServers });
+                await resumeThread(client!, initialServers);
                 await backend.reconcileNativeThread(true);
                 await ensureMemoryPolicy(initialServers);
             } else {
@@ -403,13 +411,7 @@ function createCodexHostedBackend(
             const resume = hostedThreadHasDispatchedInput(state);
             if (resume) {
                 // A loaded thread can acknowledge thread/resume while keeping its old MCP processes.
-                const threadId = state.threadId!;
-                await swapNativeClient(next, 'resume', async candidate => {
-                    const resumed = await candidate.resumeThread({ threadId, cwd: join(dir, 'workspace'), model: host.getSettings().model,
-                        approvalPolicy: 'never', sandbox: 'read-only', mcpServers: next });
-                    if (resumed.threadId !== threadId) throw new Error('hosted_mcp_thread_mismatch');
-                    return threadId;
-                });
+                await swapNativeClient(next, 'resume', candidate => resumeThread(candidate, next));
             } else {
                 await replaceNativeThread(next, await host.initialInstructions());
             }
@@ -496,7 +498,6 @@ function createCodexHostedBackend(
             return null;
         },
         sessionMetadataPatch(settings) {
-            void callbacks.getModels();
             return {
                 codexThreadId: state.threadId!,
                 hostedDotThreadId: state.threadId!,
@@ -507,8 +508,16 @@ function createCodexHostedBackend(
                 lifecycleState: 'running',
             };
         },
+        async sleepReady() {
+            if (!client || !state.threadId) return false;
+            const pid = client.transportPID;
+            return !!await client.readSleepReadyThread(state.threadId, async () =>
+                pid && await hostedChildrenIdle(pid, lastTaskServers) ? { idle: true } : { idle: false, reason: 'helper-active' });
+        },
         async disconnect() {
-            await client?.disconnect();
+            const retiring = client;
+            client = undefined;
+            await retiring?.disconnect({ waitForExit: true });
         },
     };
     return backend;
@@ -988,9 +997,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             const global = await readGlobalInstructions().catch(() => undefined);
             return global === undefined ? undefined : currentInstructions(global);
         };
+        const canResumeLater = (allowQueued = true) => !state.creating && state.bootstrap?.stage !== 'injecting'
+            && !state.inputs.some(r => ['dispatching', 'accepted', 'unknown'].includes(r.status) || !allowQueued && r.status === 'queued');
         const canRotate = (policyChange: boolean) => !active && !stop && !signal?.aborted && !transportLost
-            && state.status === 'ready' && !state.creating && state.bootstrap?.stage !== 'injecting'
-            && !state.inputs.some(r => ['dispatching', 'accepted', 'unknown'].includes(r.status) || !policyChange && r.status === 'queued');
+            && state.status === 'ready' && canResumeLater(policyChange);
         const backendHost: HostedDotBackendHost = {
             dir,
             config,
@@ -1042,7 +1052,6 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             backend = createClaudeHostedBackend(backendHost, config as Extract<HostedDotConfig, { runner: 'claude' }>);
         } else {
             backend = createCodexHostedBackend(backendHost, config as CodexHostedDotConfig, {
-                getModels: () => models,
                 shouldStop: () => stop,
                 onTransportLost: () => { transportLost = true; },
                 onEventError: (shouldStop = false) => { eventError = true; if (shouldStop) stop = true; },
@@ -1053,19 +1062,28 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         const settingsFile = join(dir, 'settings.json');
         const settingsSchema = hostedDotSettingsSchema.strict();
         if (existsSync(settingsFile)) settings = settingsSchema.parse(readPrivate(settingsFile));
-        await backend.connect(taskServers);
-        models = await backend.readModels();
         const supports = (value: typeof settings) => models.some(m => m.code === value.model && m.thinkingLevels.includes(value.effort));
         const validateSettings = (value: typeof settings) => {
             if (!supports(value))
                 throw new Error('hosted_model_effort_unsupported');
         };
-        validateSettings(settings);
-        if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort)) {
-            await backend.applySettings(settings);
-        }
         let deferredNativeRecovery = state.error === 'hosted_pending_delivery_queue_full';
-        if (!deferredNativeRecovery) await backend.recoverNativeThread(taskServers);
+        if (state.nativeUnloaded && state.threadId && !deferredNativeRecovery && canResumeLater() && existsSync(modelsFile)) {
+            models = readPrivate(modelsFile);
+        }
+        // Reuse the local catalog across a sleeping producer restart. A new
+        // model still needs the normal native capability check.
+        if (state.nativeUnloaded && supports(settings)) taskServersDigest = undefined;
+        else {
+            delete state.nativeUnloaded;
+            await backend.connect(taskServers);
+            models = await backend.readModels();
+            validateSettings(settings);
+            if (runner !== 'agy' && (settings.model !== startupSettings.model || settings.effort !== startupSettings.effort)) {
+                await backend.applySettings(settings);
+            }
+            if (!deferredNativeRecovery) await backend.recoverNativeThread(taskServers);
+        }
         const api = await ApiClient.create(credentials, { serverUrl: config.serverUrl });
         const attached = await api.attachSession({ sessionId: config.sessionId, encryptionKey: key, encryptionVariant: 'dataKey',
             validateMetadata(metadata) {
@@ -1185,6 +1203,10 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     // A failed resume can leave no writer, even if the policy then reverts.
                     if (runner === 'codex') taskServersDigest = undefined;
                     if (await backend!.applyTaskServers(next, taskServers)) pendingThreadMetadata = true;
+                    if (state.nativeUnloaded) {
+                        delete state.nativeUnloaded;
+                        persist();
+                    }
                 }
                 await backend!.ensureProjectGateways?.(next);
                 taskServers = next;
@@ -1213,6 +1235,16 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             const rotated = await backend!.rotateNativeThreadIfNeeded(taskServers, instructions);
             if (rotated.metadataDirty) pendingThreadMetadata = true;
         };
+        const idleSettings = join(config.happyHome, 'settings.json');
+        // Use the existing producer loop. Only read the setting periodically
+        // and only probe native processes when the deadline is reached.
+        let idleSince = performance.now(), nextIdleCheck = idleSince;
+        const controlPending = () => existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id);
+        const safeToUnload = () => canRotate(false) && !eventError && !inboxFailure && !completionCheck
+            && !state.error && !state.pendingAttachments?.length && !state.droppedPendingAttachments
+            && !state.outputs.some(row => !row.sent) && !ackWaiters.length && !retentionPaused()
+            && !deferredNativeRecovery && taskServersDigest !== undefined && !pendingThreadMetadata
+            && admission.permits(false) && !controlPending();
         while (!stop && !signal?.aborted) {
             if (existsSync(controlFile)) {
                 const control = readPrivate(controlFile);
@@ -1231,7 +1263,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 }
             }
             admission.permits(Boolean(active));
-            if (!active && state.status !== 'blocked') {
+            if (!active && !state.nativeUnloaded && state.status !== 'blocked') {
                 const next = taskGateway();
                 const nextDigest = hash(next);
                 if (!deferredNativeRecovery && (nextDigest !== taskServersDigest || pendingThreadMetadata || failedGatewayDigest !== undefined)) {
@@ -1265,7 +1297,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     if (!supports(next)) {
                         models = await backend.readModels();
                         // A second edit or stop may have arrived while the native runtime was listing models.
-                        if (stop || signal?.aborted || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
+                        if (stop || signal?.aborted || controlPending()) continue;
                         const latest = settingsSchema.parse(readPrivate(settingsFile));
                         if (latest.model !== next.model || latest.effort !== next.effort) continue;
                     }
@@ -1289,6 +1321,11 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 }
                 if (!active) await mirrorInstruction();
                 await flush();
+                if (state.status === 'ready' && (state.error === 'hosted_output_unconfirmed' || state.error === 'hosted_relay_unavailable')
+                    && !state.outputs.some(row => !row.sent)) {
+                    state.error = null;
+                    persist();
+                }
                 if (deferredNativeRecovery && state.error !== 'hosted_pending_delivery_queue_full' && !stop && !signal?.aborted) {
                     await backend.recoverNativeThread(taskServers); deferredNativeRecovery = false; await metadata();
                 }
@@ -1334,6 +1371,27 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         refreshInputStatus();
                     }
                 }
+                if (!state.nativeUnloaded && !active && performance.now() >= nextIdleCheck) {
+                    const idleMs = resolveIdleSleepMs(undefined, idleSettings);
+                    const now = performance.now();
+                    nextIdleCheck = now + Math.min(idleMs || 5000, 5000);
+                    if (!idleMs) idleSince = now;
+                    else if (now - idleSince < idleMs) nextIdleCheck = Math.min(nextIdleCheck, idleSince + idleMs);
+                    else if (safeToUnload()) {
+                        const ready = await backend.sleepReady().catch(() => false);
+                        nextInboxScan = 0;
+                        collectTaskEvents();
+                        if (ready && safeToUnload() && resolveIdleSleepMs(undefined, idleSettings) === idleMs) {
+                            try { await backend.disconnect(); }
+                            catch (error) { stop = true; throw error; }
+                            state.nativeUnloaded = true;
+                            taskServersDigest = undefined;
+                            persist();
+                            continue;
+                        }
+                        idleSince = performance.now();
+                    } else idleSince = now;
+                }
                 if (!inboxFailure && !active && state.status !== 'blocked' && admission.permits(false)) {
                     // Give users the first turn, then alternate while both
                     // streams are waiting. Keep FIFO within each stream.
@@ -1343,6 +1401,8 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                     if (row) {
                         // A binding RPC can publish while flush() awaits Relay delivery.
                         // Refresh again at dispatch, then recheck after the async resume.
+                        if (stop || signal?.aborted || transportLost || controlPending()) continue;
+                        const waking = state.nativeUnloaded;
                         const latest = taskGateway();
                         const latestDigest = hash(latest);
                         if (runner !== 'codex' || latestDigest !== taskServersDigest || failedGatewayDigest !== undefined) {
@@ -1358,13 +1418,18 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 await waitLoop(150);
                                 continue;
                             }
-                            if (stop || signal?.aborted || transportLost || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
+                            if (stop || signal?.aborted || transportLost || controlPending()) continue;
+                        }
+                        if (waking) {
+                            idleSince = nextIdleCheck = performance.now();
+                            // Recheck control, settings, admission and queue after async resume.
+                            continue;
                         }
                         if (!admission.permits(false)) continue;
                         const global = await readGlobalInstructions();
                         // A stop, admission pause, or transport exit can arrive during the read.
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
-                            || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)) continue;
+                            || controlPending()) continue;
                         if (hash(taskGateway()) !== taskServersDigest) continue;
                         if (existsSync(settingsFile)) {
                             let changed = false;
@@ -1385,7 +1450,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                         const prepared = await prepareInput(row);
                         if (!prepared) continue;
                         if (stop || signal?.aborted || transportLost || !admission.permits(false)
-                            || existsSync(controlFile) && !state.controls.includes(readPrivate(controlFile).id)
+                            || controlPending()
                             || currentInstructions(global) !== instructions
                             || hash(taskGateway()) !== taskServersDigest) {
                             persist();
@@ -1430,6 +1495,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                                 if (state.status !== 'blocked') state.status = 'ready';
                                 persist();
                                 active = undefined;
+                                idleSince = nextIdleCheck = performance.now();
                                 refreshInputStatus();
                                 wakeLoop();
                             });
@@ -1440,6 +1506,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
                 // A queued result alone must not spin while busy or paused.
                 if (!stop && !signal?.aborted) await waitLoop(150);
             } catch (error) {
+                if (stop) throw error;
                 if (state.error !== 'hosted_pending_delivery_queue_full') {
                     state.error = error instanceof Error && /^hosted_[a-z0-9_]+$/.test(error.message) ? error.message : 'hosted_relay_unavailable'; persist();
                 }

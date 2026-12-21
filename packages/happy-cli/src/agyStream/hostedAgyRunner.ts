@@ -245,9 +245,16 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
     return {
         runner: 'agy', supportsSteering: false, supportsBootstrap: false,
         async connect(initial) { await open(initial, await instructionsNow()); },
-        async readModels() { return discoverHostedModels(config.executable, config); },
+        async readModels() {
+            const models = await discoverHostedModels(config.executable, config);
+            host.saveModelsCatalog(models);
+            return models;
+        },
+        async sleepReady() {
+            return !!session && !live && session.id === state.threadId && !session.connection.signal.aborted && await session.transport.idle();
+        },
         recoverNativeThread: reconcile, reconcileNativeThread: reconcile,
-        async applyTaskServers(next) { await open(next, currentInstructions); return true; },
+        async applyTaskServers(next) { await open(next, session ? currentInstructions : await instructionsNow()); return true; },
         async ensureProjectGateways(next) {
             if (!session || hash(next) !== hash(servers) || hash(next) !== hash(currentServers()))
                 throw Error('hosted_project_mcp_unavailable');

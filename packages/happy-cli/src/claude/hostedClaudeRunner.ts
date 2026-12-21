@@ -1,10 +1,12 @@
-import { lstatSync } from 'node:fs';
+import { hostedChildrenIdle, linuxChildPids } from '../codex/taskSleepProcesses';
+import { lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
+    getSessionInfo,
     getSessionMessages,
     query,
     type McpServerStatus,
@@ -1688,6 +1690,18 @@ class ClaudeHostedBackend implements HostedDotBackend {
             claudeCapabilities: { steering: false },
             lifecycleState: 'running',
         };
+    }
+
+    async sleepReady(): Promise<boolean> {
+        const { threadId } = this.host.state;
+        if (!threadId || this.activeTurn || !this.currentQuery || this.activeQuerySessionId !== threadId) return false;
+        // The SDK owns the process. Require the single dedicated CLI, and
+        // a readable transcript in this Dot's workspace before resuming it.
+        const children = await linuxChildPids(process.pid);
+        if (children.length !== 1 || realpathSync('/proc/' + children[0] + '/exe') !== realpathSync(this.executable)) return false;
+        if (hostedThreadHasDispatchedInput(this.host.state)
+            && (await getSessionInfo(threadId, { dir: this.workspaceDir }))?.sessionId !== threadId) return false;
+        return hostedChildrenIdle(children[0], this.activeServersRecord);
     }
 
     async disconnect(): Promise<void> {

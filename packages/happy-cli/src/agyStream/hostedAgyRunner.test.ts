@@ -22,7 +22,7 @@ function setup() {
         onTurnStarted: (row: HostedDotInputRow) => { row.status = 'accepted'; },
         finishInput: (row: HostedDotInputRow, outcome: { status: HostedDotInputRow['status'] }) => { row.status = outcome.status; },
         markUnconfirmed: (row: HostedDotInputRow) => { row.status = 'unknown'; state.status = 'blocked'; },
-        onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => true,
+        saveModelsCatalog: vi.fn(), onTransportLost: vi.fn(), wakeLoop: vi.fn(), isStopping: () => false, admissionPermits: () => true,
         readPreparedImages: () => [], rejectInput: vi.fn() } as unknown as HostedDotBackendHost;
     mocks.open.mockImplementation(async ({ agyHome }) => {
         let emit!: (value: object) => void, close!: () => void;
@@ -62,7 +62,7 @@ function setup() {
             }
             if (msg.method === 'session/cancel') emit({ id: promptId, result: { stopReason: 'cancelled' } });
         } });
-        return { stream: { readable, writable }, mcpServers: [], close: async () => close() };
+        return { stream: { readable, writable }, mcpServers: [], idle: async () => !closed, close: async () => close() };
     });
     let servers: Record<string, unknown> = {};
     const backend = createAgyHostedBackend(host, config, () => servers);
@@ -76,6 +76,24 @@ function setup() {
         update: (update: object) => send({ method: 'session/update', params: { sessionId: originalId, update } }) };
 }
 beforeEach(() => { mocks.open.mockReset(); });
+
+it('holds a live prompt, unloads after completion and loads the original AGY session without replay', async () => {
+    const f = setup();
+    await f.backend.connect({});
+    f.wait();
+    const turn = f.start();
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(1));
+    expect(await f.backend.sleepReady()).toBe(false);
+    f.end();
+    await turn;
+    expect(await f.backend.sleepReady()).toBe(true);
+    await f.backend.disconnect();
+    await f.backend.applyTaskServers({}, {});
+    expect(f.loads).toEqual([originalId]);
+    expect(f.prompts).toHaveLength(1);
+    expect(f.host.onTransportLost).not.toHaveBeenCalled();
+    await f.backend.disconnect();
+});
 
 it('persists handoff, streams only live output, reloads policy in the same native session, and retains legacy metadata', async () => {
     const f = setup();

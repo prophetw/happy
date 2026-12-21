@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { openHostedAgyTransport } from './hostedAgyTransport';
 
 it('lists live gateway tools and binds each execution to one native permission on the active prompt', async () => {
@@ -19,13 +19,15 @@ for await (const text of createInterface({input:process.stdin})) {
     } else if(m.id==='ask') line({method:'fixture/decision',params:m.result});
 }`, { mode: 0o700 });
     await writeFile(gateway, fixture + `
-import {appendFileSync} from 'node:fs';
+import {appendFileSync, existsSync} from 'node:fs';
 for await(const text of createInterface({input:process.stdin})) {
     const m=JSON.parse(text); if(!('id' in m))continue;
     let result={};
     if(m.method==='initialize') result={protocolVersion:m.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'read',version:'1'}};
     if(m.method==='tools/list') result={tools:[{name:'read',inputSchema:{type:'object',properties:{}}}]};
-    if(m.method==='tools/call') { appendFileSync(process.argv[2],m.params.name+'\\n'); result={content:[{type:'text',text:'fixture receipt'}]}; }
+    if(m.method==='tools/call') { appendFileSync(process.argv[2],m.params.name+'\\n');
+        while (!existsSync(process.argv[2]+'.release')) await new Promise(r => setTimeout(r, 20));
+        result={content:[{type:'text',text:'fixture receipt'}]}; }
     line({id:m.id,result});
 }`);
     const descriptor = { command: process.execPath, args: [gateway, calls],
@@ -67,7 +69,12 @@ for await(const text of createInterface({input:process.stdin})) {
         expect(await ask({ ...native, args: { ...args, ToolName: 'delete' } }, native)).toBe('no');
         expect(await ask(native, native)).toBe('yes');
         expect((await exchange('tools/call', { name: 'read', arguments: { changed: true } })).body).toHaveProperty('error');
-        expect((await invoke()).body).toMatchObject({ result: { content: [{ text: 'fixture receipt' }] } });
+        const request = invoke();
+        await vi.waitFor(async () => expect(await readFile(calls, 'utf8')).toBe('read\n'));
+        expect(await peer.idle()).toBe(false);
+        await writeFile(calls + '.release', '');
+        expect((await request).body).toMatchObject({ result: { content: [{ text: 'fixture receipt' }] } });
+        expect(await peer.idle()).toBe(true);
         expect((await invoke()).body).toHaveProperty('error');
         expect(await ask(native, native)).toBe('yes');
         current = { [sourceName]: { ...descriptor, args: [gateway, 'different-target'] } };

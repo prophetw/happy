@@ -71,6 +71,7 @@ describe('real-process idle check & manual sleep isolation (Linux)', () => {
             process.kill(-child.pid!, 'SIGTERM');
             expect(await waitForExit(child.pid!)).toBe(true);
             expect(isAlive(child.pid!)).toBe(false);
+            expect(await taskBackendIdle(scope, null)).toEqual({ idle: true });
             // Unrelated sibling process MUST remain alive!
             expect(isAlive(sibling.pid!)).toBe(true);
 

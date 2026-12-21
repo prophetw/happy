@@ -93,5 +93,6 @@ export interface HostedDotBackend {
     abortTurn(opts?: { gracePeriodMs?: number; forceRestartOnTimeout?: boolean }): Promise<void>;
     describeInputFailure?(error: unknown, phase: 'start' | 'steer' | 'model'): HostedDotInputFailure | null;
     sessionMetadataPatch(settings: HostedDotSettings): Partial<Metadata>;
+    sleepReady(): Promise<boolean>;
     disconnect(): Promise<void>;
 }

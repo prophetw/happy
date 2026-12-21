@@ -179,6 +179,7 @@ export const HostedRelayReconciliation = z.strictObject({
 export type HostedRelayReconciliation = z.infer<typeof HostedRelayReconciliation>;
 export const HostedDotJournal = z.object({ authority: HostedAuthorityMetadata.optional(), instructionSettings: z.literal(true).optional(),
     idleRestart: z.literal(true).optional(),
+    nativeUnloaded: z.literal(true).optional(),
     version: z.literal(1), binding: z.string(), epoch: z.number().int().nonnegative(),
     threadId: z.string().nullable(), threadTurns: z.number().int().nonnegative().optional(),
     threadInstructionsDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),

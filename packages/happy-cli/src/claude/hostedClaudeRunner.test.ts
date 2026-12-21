@@ -45,6 +45,17 @@ vi.mock('../api/api', () => ({
     },
 }));
 
+// The fixture Relay must serve the same persisted rows on restart as it
+// delivered on the socket. Keep the real cursor/anchor reconciliation.
+vi.mock('../codex/hostedRelayReconcile', async importOriginal => ({
+    ...await importOriginal<typeof import('../codex/hostedRelayReconcile')>(),
+    createHttpHostedRelayReader: () => ({
+        readMessages: async ({ afterSeq = 0, limit }: { afterSeq?: number; limit: number }) => ({
+            messages: h.rows.slice(afterSeq, afterSeq + limit), hasMore: h.rows.length > afterSeq + limit,
+        }),
+    }),
+}));
+
 vi.mock('../api/apiSession', () => ({
     ApiSessionClient: class {
         rpcHandlerManager = {
@@ -311,6 +322,7 @@ beforeEach(() => {
 
 afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     if (prevClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
     if (prevAnthropicApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
@@ -873,6 +885,10 @@ describe('Hosted Claude Code Dot Runner', () => {
                 expect(turn2Tools).toContain('mcp__happy_a__ping');
                 expect(turn2Tools).toContain('mcp__happy_b__pong');
 
+                vi.stubEnv('HAPPY_IDLE_SLEEP_MS', '300');
+                await vi.waitFor(() => expect(f.state().nativeUnloaded).toBe(true), { timeout: 12000 });
+                vi.unstubAllEnvs();
+
                 // Turn 3: Base64 image attachment without file tools
                 h.downloadAttachment.mockResolvedValueOnce(pngBytes());
                 h.rows.push(fileRow(3, 'sessions/claude-session/attachments/img.png'));
@@ -886,6 +902,8 @@ describe('Hosted Claude Code Dot Runner', () => {
                 if (!imageReq) {
                     throw new Error(`NO IMAGE REQUEST: ${JSON.stringify(peer.requests.map(r => r.body?.messages?.slice(-3)))}`);
                 }
+                expect(f.state().threadId).toBe(initialThreadId);
+                expect(JSON.stringify(imageReq.body.messages)).toContain('check updated policy and mcp');
                 const lastUserBlocks = imageReq.body.messages.findLast((m: any) =>
                     m?.role === 'user' && Array.isArray(m.content) && m.content.some((b: any) => b.type === 'image'),
                 )?.content;
@@ -940,6 +958,7 @@ describe('Hosted Claude Code Dot Runner', () => {
                 const missingTurnId = randomUUID();
                 state.threadId = threadId;
                 state.afterSeq = 2;
+                h.rows.push({ ...textRow(1, 'first'), id: 'in-1' }, { ...textRow(2, 'second'), id: 'in-2' });
                 state.inputs = [
                     { epoch: 0, seq: 1, id: 'in-1', text: 'first', status: 'accepted', delivery: 'queue', turnId: settledTurnId, beforeTurns: [] },
                     { epoch: 0, seq: 2, id: 'in-2', text: 'second', status: 'dispatching', delivery: 'queue', turnId: missingTurnId, beforeTurns: [settledTurnId] },

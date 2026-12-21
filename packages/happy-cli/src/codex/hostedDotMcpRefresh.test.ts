@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { CodexAppServerClient } from './codexAppServerClient';
 import { runHostedDot } from './hostedDotMain';
 import type { HostedState } from './hostedDotState';
 import { prepareHostedStorage, readHostedStorage } from './hostedDotStorage';
@@ -29,7 +30,14 @@ vi.mock('../api/apiSession', () => ({ ApiSessionClient: class {
 
 const gateway = `
 import { createInterface } from 'node:readline';
-const name = process.argv[2];
+import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+const [, , name, root] = process.argv;
+const hold = root + '/hold';
+const job = name === 'left' && existsSync(hold) ? spawn(process.execPath, ['-e',
+    "setInterval(() => { if (!require('node:fs').existsSync(process.argv[1])) process.exit(); }, 50)", hold],
+    { stdio: 'ignore' }) : null;
+writeFileSync(root + '/' + name, JSON.stringify([process.pid, process.ppid, job?.pid]));
 for await (const line of createInterface({ input: process.stdin })) {
     const request = JSON.parse(line);
     if (request.id === undefined) continue;
@@ -46,7 +54,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 `;
 
 const executable = process.env.HAPPY_TEST_CODEX_APP_SERVER;
-it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thread between turns and removes revoked tools', async () => {
+it.skipIf(!executable || process.platform !== 'linux').each([false, true])(
+    'refreshes real Codex gateways, preserves background work and revokes tools on the same thread (unload=%s)', async unload => {
+    relay.attach.mockClear();
+    const probe = vi.spyOn(CodexAppServerClient.prototype, 'readSleepReadyThread');
+    let requested = 0, firstRequestMs = 0;
     const root = mkdtempSync(join(tmpdir(), 'dot-native-mcp-'));
     const directory = join(root, 'runtime'), happyHome = join(root, 'happy'), codexHome = join(root, 'codex');
     const dotId = randomUUID(), sessionId = 'fixture-session', serverUrl = 'http://127.0.0.1:1234';
@@ -56,9 +68,9 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
     // Pause the model after the old gateway has answered, while the first
     // turn still owns the native writer. A second input arrives during the swap.
     const firstReply = new Promise<void>(resolve => { releaseFirst = resolve; });
-    const probes = [['old'], ['left', 'right', 'old'], ['left', 'right']];
-    const receipts: string[][] = [[], [], []];
-    const steps = [0, 0, 0];
+    const probes = [['old'], ['left', 'right', 'old'], ['left', 'right'], ['left', 'right']];
+    const receipts: string[][] = [[], [], [], []];
+    const steps = [0, 0, 0, 0];
     const catalogs: string[][] = [], histories: string[][] = [];
     const model = createServer(async (req, res) => {
         if (req.method !== 'POST' || req.url !== '/v1/responses') { res.writeHead(404).end(); return; }
@@ -72,6 +84,7 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
         if (!probes[turn]) { res.writeHead(400).end(); return; }
         const step = steps[turn]++;
         if (!step) histories.push(prompts);
+        if (!step && turn === 2) firstRequestMs = performance.now() - requested;
         const response = { id: randomUUID(), object: 'response', status: 'completed',
             usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
         const send = (type: string, data: object) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...data }) + '\n\n');
@@ -98,6 +111,8 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
     });
     try {
         vi.stubEnv('HOME', root);
+        vi.stubEnv('GIT_ALLOW_PROTOCOL', 'file');
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS', unload ? '650' : '0');
         vi.stubEnv('CODEX_HOME', codexHome);
         // Codex refuses to install its helpers under its own temp directory.
         const scratch = join(root, 'tmp');
@@ -111,7 +126,7 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
         const script = join(root, 'gateway.mjs');
         writeFileSync(script, gateway);
         const publish = (...names: string[]) => save(join(directory, 'task-gateway.json'), { version: 1, dotId, sessionId,
-            servers: Object.fromEntries(names.map(name => ['happy_mcp-' + name, { command: process.execPath, args: [script, name],
+            servers: Object.fromEntries(names.map(name => ['happy_mcp-' + name, { command: process.execPath, args: [script, name, root],
                 startup_timeout_sec: 30, tool_timeout_sec: 30, required: true, default_tools_approval_mode: 'approve' }])) });
         model.listen(0, '127.0.0.1');
         await once(model, 'listening');
@@ -139,6 +154,7 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
         await until(() => expect(receipts[0]).toHaveLength(1));
         expect(catalogs[0]).toEqual(['mcp__happy_mcp_old']);
         expect(receipts[0][0]).toContain('receipt-old');
+        save(join(root, 'hold'), true);
         publish('left', 'right');
         ask(2);
         expect(state().inputs.map(row => row.status)).toEqual(['accepted', 'queued']);
@@ -149,14 +165,40 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
         expect(receipts[1][0]).toContain('receipt-left');
         expect(receipts[1][1]).toContain('receipt-right');
         expect(receipts[1][2]).toContain('unsupported call');
-        publish();
+        const pids = (name: string): number[] => JSON.parse(readFileSync(join(root, name), 'utf8'));
+        const [left, server, job] = pids('left'), [right] = pids('right');
+        const wrapper = Number(readFileSync(`/proc/${server}/stat`, 'utf8').split(') ')[1].split(' ')[1]);
+        const agents = wrapper === process.pid ? [server] : [wrapper, server];
+        const alive = (pid: number) => existsSync(`/proc/${pid}`);
+        const pss = (pid: number) => Number(readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8').match(/^Pss:\s+(\d+)/m)![1]);
+        probe.mockClear();
+        if (unload) await until(() => expect(probe.mock.settledResults).toContainEqual({ type: 'fulfilled', value: null }));
+        else await new Promise(resolve => setTimeout(resolve, 1800));
+        expect([...agents, left, right, job].every(alive)).toBe(true);
+        expect(state().nativeUnloaded).toBeUndefined();
+        rmSync(join(root, 'hold'));
+        await until(() => expect(alive(job)).toBe(false));
+        const loaded = { producer: pss(process.pid), agents: agents.map(pss), mcp: [left, right].map(pss) };
+        if (unload) await until(() => expect(state().nativeUnloaded).toBe(true));
+        else await new Promise(resolve => setTimeout(resolve, 1800));
+        await until(() => expect([...agents, left, right].filter(alive)).toHaveLength(unload ? 0 : agents.length + 2));
+        const idle = { producer: pss(process.pid), agents: agents.filter(alive).map(pss), mcp: [left, right].filter(alive).map(pss) };
+        requested = performance.now();
         ask(3);
         await until(() => expect(state().inputs[2]?.status).toBe('completed'));
+        console.log('Hosted idle KiB', JSON.stringify({ unload, loaded, idle, firstRequestMs, completionMs: performance.now() - requested }));
         expect(state().threadId).toBe(original);
-        expect(catalogs[2]).toEqual([]);
-        expect(receipts[2]).toEqual([expect.stringContaining('unsupported call'), expect.stringContaining('unsupported call')]);
-        const [a, b, c] = [1, 2, 3].map(seq => 'Inspect gateways ' + seq);
-        expect(histories).toEqual([[a], [a, b], [a, b, c]]);
+        expect(pids('left')[0] !== left).toBe(unload);
+        expect(receipts[2][0]).toContain('receipt-left');
+        expect(receipts[2][1]).toContain('receipt-right');
+        publish();
+        ask(4);
+        await until(() => expect(state().inputs[3]?.status).toBe('completed'));
+        expect(state().threadId).toBe(original);
+        expect(catalogs[3]).toEqual([]);
+        expect(receipts[3]).toEqual([expect.stringContaining('unsupported call'), expect.stringContaining('unsupported call')]);
+        const [a, b, c, d] = [1, 2, 3, 4].map(seq => 'Inspect gateways ' + seq);
+        expect(histories).toEqual([[a], [a, b], [a, b, c], [a, b, c, d]]);
         expect(relay.attach).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId }));
     } finally {
         releaseFirst();
@@ -164,6 +206,7 @@ it.skipIf(!executable)('refreshes real Codex MCP gateways on the same hosted thr
         try { await running; } finally {
             model.closeAllConnections();
             model.close();
+            probe.mockRestore();
             vi.unstubAllGlobals();
             vi.unstubAllEnvs();
             rmSync(root, { recursive: true, force: true });

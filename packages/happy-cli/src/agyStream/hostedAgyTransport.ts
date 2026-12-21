@@ -12,6 +12,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { linuxChildPids } from '../codex/taskSleepProcesses';
 import { HostedTaskGateway } from '../codex/hostedDotState';
 
 type Options = {
@@ -111,7 +112,7 @@ async function writeProfileFile(profile: string, name: string, text: string) {
 }
 
 export async function openHostedAgyTransport(options: Options): Promise<{
-    stream: AcpStream; mcpServers: NewSessionRequest['mcpServers']; close(): Promise<void>;
+    stream: AcpStream; mcpServers: NewSessionRequest['mcpServers']; idle(): Promise<boolean>; close(): Promise<void>;
 }> {
     if (!isAbsolute(options.executable) || !isAbsolute(options.agyHome) || !options.instructions.trim()) throw Error('hosted_agy_profile_invalid');
     const servers = HostedTaskGateway.shape.servers.parse(options.servers);
@@ -143,14 +144,22 @@ export async function openHostedAgyTransport(options: Options): Promise<{
     const catalogs = new Map<string, Set<string>>();
     const approvals = new AgyApprovals(call => current(call.ServerName) && catalogs.get(call.ServerName)?.has(call.ToolName) === true);
     const tokens = new Map([...gateways.keys()].map(name => [name, randomBytes(32).toString('base64url')]));
-    const clients = new Map<string, { client: Client; ready: Promise<void> }>();
+    let activeCalls = 0;
+    const clients = new Map<string, { client: Client; transport: StdioClientTransport; ready: Promise<void> }>();
+    async function idle() {
+        for (const { transport } of clients.values()) {
+            if (!transport.pid || (await linuxChildPids(transport.pid)).length) return false;
+        }
+        return !closed && !activeCalls;
+    }
     async function clientFor(name: string) {
         let existing = clients.get(name);
         if (!existing) {
             const client = new Client({ name: 'happy-hosted-agy', version: '1' }, { capabilities: {} });
             const { command, args } = gateways.get(name)!.config;
-            const ready = client.connect(new StdioClientTransport({ command, args, stderr: 'ignore' }));
-            existing = { client, ready };
+            const transport = new StdioClientTransport({ command, args, stderr: 'ignore' });
+            const ready = client.connect(transport);
+            existing = { client, transport, ready };
             clients.set(name, existing);
             ready.catch(() => { if (clients.get(name)?.client === client) clients.delete(name); void client.close().catch(() => {}); });
         }
@@ -178,7 +187,9 @@ export async function openHostedAgyTransport(options: Options): Promise<{
         server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
             const client = await clientFor(name);
             if (!approvals.consume({ ServerName: name, ToolName: params.name, Arguments: params.arguments ?? {} })) throw Error('hosted_agy_tool_not_approved');
-            return client.callTool(params, undefined, { timeout: gateways.get(name)!.config.tool_timeout_sec * 1000 });
+            activeCalls++;
+            try { return await client.callTool(params, undefined, { timeout: gateways.get(name)!.config.tool_timeout_sec * 1000 }); }
+            finally { activeCalls--; }
         });
         try {
             await server.connect(transport);
@@ -220,5 +231,5 @@ export async function openHostedAgyTransport(options: Options): Promise<{
             if (reply) await writer.write(reply); else controller.enqueue(message);
         } })),
     };
-    return { stream, mcpServers, close };
+    return { stream, mcpServers, idle, close };
 }
