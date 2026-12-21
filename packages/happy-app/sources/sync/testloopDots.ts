@@ -568,6 +568,8 @@ export function testloopWorkQueueReason(reason: string): string {
         dispatch_receipt_unknown: '正在确认原交办是否送达，确认后自动继续；不会重复派发。',
         external_turn_running: '执行会话还有其他轮次在运行，正在核对其结果。',
         process_stopped_without_result: '进程已退出，未取得本轮结果',
+        hosted_task_stopped_without_result: '原进程已退出且未取得结果，正在对账确认',
+        hosted_recovery_evidence_incomplete: '原轮次未返回终态，无法自动确认副作用，已禁止自动重放',
         turn_ended_process_unconfirmed: '已看到轮次结束，进程状态待确认',
         turn_interrupted_awaiting_user: '当前轮次已暂停，等待你在执行会话修正权限或补充说明后继续。',
         hosted_task_turn_interrupted: '当前轮次已暂停，等待你在执行会话修正权限或补充说明后继续。',

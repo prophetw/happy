@@ -745,6 +745,26 @@ export class TaskQueue {
         const supplements = this.transaction(() => this.readQueuedSupplements(task.id), true);
         return composeDispatchText(task.text, supplements);
     }
+    /** Return turns already durably settled because their owning process stopped without a turn-end. */
+    stoppedTurnsForSession(sessionID: string): Map<string, { cursor: number; processID?: number; finishedAt?: number }> {
+        return this.transaction((s, cold) => {
+            const stopped = new Map<string, { cursor: number; processID?: number; finishedAt?: number }>();
+            const record = (task: QueueTask) => {
+                if (task.sessionID !== sessionID || !task.dispatched || !task.turnID) return;
+                if (task.state !== 'failed' && task.state !== 'cancelled') return;
+                if (task.reason !== 'process_stopped_without_result' && task.reason !== 'execution_stopped') return;
+                const prior = stopped.get(task.turnID);
+                if (!prior || task.cursor > prior.cursor || task.cursor === prior.cursor && (task.finishedAt ?? 0) > (prior.finishedAt ?? 0)) {
+                    stopped.set(task.turnID, { cursor: task.cursor, processID: task.processID, finishedAt: task.finishedAt });
+                }
+            };
+            for (const task of s.tasks) record(task);
+            if (cold) {
+                for (const task of cold.listTasks()) record(task);
+            }
+            return stopped;
+        }, true);
+    }
     adoptLegacy(input: Omit<QueueTask, 'id' | 'fingerprint' | 'order' | 'state' | 'dispatched' | 'cursor' | 'createdAt' | 'sleepLease'>) {
         return this.transaction((s, cold) => {
             const id = hash(`${input.grantID}\n${input.requestID}`), previous = s.tasks.find(t => t.id === id) ?? cold!.task(id);
@@ -1023,7 +1043,12 @@ export class TaskQueue {
         const named = t.resources.filter(r => r.key.startsWith('declared:') && blockers.some(other => conflicts([r], other.resources))).map(r => r.key.slice('declared:'.length));
         const sameDirectory = blockers.some(other => t.resources.some(r => isCheckoutResource(r.key) && conflicts([r], other.resources)));
         // Only identities already visible through this grant may leave the Worker.
-        const sessions = [...new Set(blockers.filter(other => other.grantID === t.grantID).map(other => `/session/${other.sessionID}`))].slice(0, 5);
+        const grantVisibleSession = (sessionID: string) =>
+            s.workspaces.some(w => w.grantID === t.grantID && w.sessionID === sessionID)
+            || s.tasks.some(other => other.grantID === t.grantID && other.sessionID === sessionID);
+        const blockerVisibleToGrant = (other: QueueTask) =>
+            other.grantID === t.grantID || (other.legacy || other.grantID === 'legacy-import') && grantVisibleSession(other.sessionID);
+        const sessions = [...new Set(blockers.filter(blockerVisibleToGrant).map(other => `/session/${other.sessionID}`))].slice(0, 5);
         const isWaiting = ['queued', 'waiting-resource'].includes(t.state);
         const structuredBlockers: QueueBlocker[] = [];
         const seenBlockers = new Set<string>();
@@ -1041,7 +1066,7 @@ export class TaskQueue {
                 const kind: QueueBlocker['kind'] = other.legacy || other.grantID === 'legacy-import' ? 'external_session'
                     : other.grantID === t.grantID ? 'same_grant_session' : machineExclusive ? 'machine_maintenance' : 'other_grant';
                 addBlocker({ kind, ...blockerResource(t.resources, other.resources),
-                    ...(other.grantID === t.grantID ? { sessionID: other.sessionID } : {}),
+                    ...(blockerVisibleToGrant(other) ? { sessionID: other.sessionID } : {}),
                     since: other.startedAt ?? other.resourceAt ?? other.createdAt });
             }
             const reservedWaiters = s.tasks.filter(other => other.id !== t.id && !other.dispatched && !terminalTask(other) && !occupiesSlot(other)

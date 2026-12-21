@@ -118,7 +118,7 @@ const leaseFingerprint = (c: Connection) => hash(canonicalBody({ id: c.id, clien
     ...(c.dotAccessRevision && { dotAccessRevision: c.dotAccessRevision }) }));
 
 type LegacyObservation = {
-    binding: string; sessionSeq: number; cursor: number; lastInput: number; lastTurn: number;
+    binding: string; sessionSeq: number; cursor: number; lastInput: number; lastTurn: number; lastTurnActivitySeq: number;
     turnID?: string; outcome?: Observation['outcome'];
 };
 type TaskObservationCache = {
@@ -137,6 +137,7 @@ type TaskObservationCache = {
     prevEndedQuotaFailure: boolean;
     inputSinceLastTurnEnd: boolean;
     latestTurnStartSeq: number;
+    latestTurnLastActivitySeq: number;
     latestTurnHadUserInput: boolean;
     latestTurnHasOwnWork: boolean;
     latestTurnLateCloseoutCalls: number;
@@ -242,8 +243,10 @@ export class ScopedWorker {
                 const observed = await this.observeLegacy(t.sessionID, { session, checkProcess: (state, verified) => {
                     if (state === 'unknown' && !verified) this.queue.restoreLegacyExclusion(t);
                 } });
-                const pid = (observed.sourceSession.metadata as any)?.hostPid;
-                if (observed.sessionOwnerVerified && (observed.outcome === 'running' || observed.pendingInput) && pid === t.processID && Number.isInteger(pid) && pid > 0
+                const metaPid = (observed.sourceSession.metadata as any)?.hostPid;
+                const daemonPid = observed.sourceSession.daemonProcessID;
+                const matchesPid = Number.isInteger(t.processID) && t.processID! > 0 && (metaPid === t.processID || daemonPid === t.processID);
+                if (observed.sessionOwnerVerified && (observed.outcome === 'running' || observed.pendingInput) && matchesPid
                     && (observed.turnID !== undefined && observed.turnID === t.turnID
                         || observed.pendingInput && observed.seq !== undefined && observed.seq === t.seq && t.turnID === undefined)) {
                     if (t.resources.some(r => r.key === 'machine' && r.mode === 'exclusive') || !t.resources.some(r => isCheckoutResource(r.key)))
@@ -321,7 +324,7 @@ export class ScopedWorker {
         session?: TransportSession;
         discovery?: boolean;
         checkProcess?: (state: string, verified: boolean) => void;
-    }): Promise<Observation & { sourceSession: { id: string; metadata: unknown } }> {
+    }): Promise<Observation & { sourceSession: { id: string; metadata: unknown; daemonProcessID?: number } }> {
         const session = options.session ?? await this.localSession(sessionID), machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
         if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
         const process = await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID });
@@ -334,21 +337,35 @@ export class ScopedWorker {
             encryption: session.encryption ? { variant: session.encryption.variant, key: Buffer.from(session.encryption.key).toString('base64') } : undefined }));
         const previous = this.legacyObservations.get(sessionID);
         const cached = previous?.binding === binding && !(session.seq < previous.sessionSeq) ? previous : undefined;
-        let { cursor = 0, turnID, outcome, lastInput = 0, lastTurn = 0 } = cached ?? {};
+        let { cursor = 0, turnID, outcome, lastInput = 0, lastTurn = 0, lastTurnActivitySeq = 0 } = cached ?? {};
         for (let n = 0; n < 10000; n++) {
             const page = await this.transport.messages(session, cursor, 100);
             for (const raw of page.messages) {
                 const m = projectMessage(raw);
                 if (raw.localId?.startsWith('automation:')) lastInput = raw.seq;
-                if (m.kind === 'turn' && 'turnID' in m && 'state' in m) { lastTurn = raw.seq; turnID = m.turnID; outcome = m.state as Observation['outcome']; }
+                if (m.kind === 'turn' && 'turnID' in m && 'state' in m) {
+                    lastTurn = raw.seq;
+                    turnID = m.turnID;
+                    outcome = m.state as Observation['outcome'];
+                    lastTurnActivitySeq = m.state === 'running' ? raw.seq : 0;
+                } else if (outcome === 'running' && ['text', 'tool-start', 'tool-end', 'turn-activity'].includes(m.kind)
+                    && (!('turnID' in m) || !m.turnID || m.turnID === turnID)) {
+                    lastTurnActivitySeq = raw.seq;
+                }
             }
             const next = page.messages.at(-1)?.seq ?? cursor;
             if (!page.hasMore) {
                 // Publish only complete scans. A failed page must not discard unseen evidence.
                 this.legacyObservations.delete(sessionID);
-                this.legacyObservations.set(sessionID, { binding, sessionSeq: session.seq, cursor: next, turnID, outcome, lastInput, lastTurn });
+                this.legacyObservations.set(sessionID, { binding, sessionSeq: session.seq, cursor: next, turnID, outcome, lastInput, lastTurn, lastTurnActivitySeq });
                 if (this.legacyObservations.size > 1000) this.legacyObservations.delete(this.legacyObservations.keys().next().value!);
                 const pendingInput = lastInput > lastTurn;
+                if (!pendingInput && outcome === 'running' && turnID) {
+                    const stopped = this.queue.stoppedTurnsForSession(sessionID).get(turnID);
+                    if (stopped && lastInput <= stopped.cursor && Math.max(lastTurn, lastTurnActivitySeq) <= stopped.cursor) {
+                        return { process: state, cursor: next, turnID, outcome: 'failed', staleStoppedTurn: true, pendingInput: false, seq: lastInput || undefined, externalRunning: false, sourceSession: session, ...proof };
+                    }
+                }
                 return { process: state, cursor: next, turnID: pendingInput ? undefined : turnID, outcome: pendingInput ? undefined : outcome, pendingInput, seq: lastInput || undefined, externalRunning: pendingInput, sourceSession: session, ...proof };
             }
             if (next <= cursor) throw new ApiError('INVALID_CURSOR'); cursor = next;
@@ -388,7 +405,7 @@ export class ScopedWorker {
     private async adoptLegacy(session: TransportSession, check: LegacyCheck) {
         const observed = await this.observeLegacy(session.id, { session, discovery: true });
         if (observed.outcome !== 'running' && !observed.pendingInput) return;
-        const pid = (observed.sourceSession.metadata as any)?.hostPid;
+        const pid = observed.sourceSession.daemonProcessID ?? (observed.sourceSession.metadata as any)?.hostPid;
         const knownOwner = observed.sessionOwnerVerified && (observed.process === 'running' || observed.dispatchable) && Number.isInteger(pid) && pid > 0;
         this.queue.adoptLegacy({ requestID: hash(`legacy:${session.id}:${observed.turnID ?? 'input-' + observed.seq}`),
             workerID: this.registration.id, grantID: 'legacy-import', sessionID: session.id, authorization: '', text: '',
@@ -902,7 +919,7 @@ export class ScopedWorker {
         let endedTurns = new Set<string>();
         let prevEndedState: Observation['outcome'], prevEndedTurn: string | undefined, prevEndedQuotaFailure = false;
         let inputSinceLastTurnEnd = false;
-        let latestTurnStartSeq = 0, latestTurnHadUserInput = false, latestTurnHasOwnWork = false, latestTurnLateCloseoutCalls = 0;
+        let latestTurnStartSeq = 0, latestTurnLastActivitySeq = 0, latestTurnHadUserInput = false, latestTurnHasOwnWork = false, latestTurnLateCloseoutCalls = 0;
         let unmappedLateCloseoutCalls = new Set<string>();
         let manualTurnAfterAdmit: { turnID: string; state: Observation['outcome']; seq: number } | undefined;
         let cursor = after, cacheBinding = '', sessionSeq = 0, contiguousThrough = after;
@@ -948,6 +965,7 @@ export class ScopedWorker {
                 prevEndedQuotaFailure = cached?.prevEndedQuotaFailure ?? false;
                 inputSinceLastTurnEnd = cached?.inputSinceLastTurnEnd ?? false;
                 latestTurnStartSeq = cached?.latestTurnStartSeq ?? 0;
+                latestTurnLastActivitySeq = cached?.latestTurnLastActivitySeq ?? 0;
                 latestTurnHadUserInput = cached?.latestTurnHadUserInput ?? false;
                 latestTurnHasOwnWork = cached?.latestTurnHasOwnWork ?? false;
                 latestTurnLateCloseoutCalls = cached?.latestTurnLateCloseoutCalls ?? 0;
@@ -976,7 +994,10 @@ export class ScopedWorker {
                             startedCallTurn.set(message.call, message.turnID);
                             if (startedCallTurn.size > 1000) startedCallTurn.delete(startedCallTurn.keys().next().value!);
                         }
-                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) latestTurnHasOwnWork = true;
+                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) {
+                            latestTurnHasOwnWork = true;
+                            latestTurnLastActivitySeq = Math.max(latestTurnLastActivitySeq, message.seq);
+                        }
                         continue;
                     }
                     if (message.kind === 'tool-end') {
@@ -986,16 +1007,21 @@ export class ScopedWorker {
                                 latestTurnLateCloseoutCalls++;
                             } else if (originTurn && originTurn === latestTurn) {
                                 latestTurnHasOwnWork = true;
+                                latestTurnLastActivitySeq = Math.max(latestTurnLastActivitySeq, message.seq);
                             } else if (typeof message.call === 'string' && message.call && after > 0) {
                                 unmappedLateCloseoutCalls.add(message.call);
                             } else {
                                 latestTurnHasOwnWork = true;
+                                latestTurnLastActivitySeq = Math.max(latestTurnLastActivitySeq, message.seq);
                             }
                         }
                         continue;
                     }
                     if (message.kind === 'text' || message.kind === 'turn-activity') {
-                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) latestTurnHasOwnWork = true;
+                        if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) {
+                            latestTurnHasOwnWork = true;
+                            latestTurnLastActivitySeq = Math.max(latestTurnLastActivitySeq, message.seq);
+                        }
                         continue;
                     }
                     if (message.kind !== 'turn') continue;
@@ -1021,6 +1047,7 @@ export class ScopedWorker {
                             latestTurn = message.turnID;
                             latestQuotaFailure = false;
                             latestTurnStartSeq = message.seq;
+                            latestTurnLastActivitySeq = message.seq;
                             latestTurnHadUserInput = inputSinceLastTurnEnd;
                             latestTurnHasOwnWork = false;
                             latestTurnLateCloseoutCalls = 0;
@@ -1042,6 +1069,7 @@ export class ScopedWorker {
                             prevEndedQuotaFailure = message.nativeQuotaFailure === true;
                             inputSinceLastTurnEnd = false;
                             latestTurnStartSeq = 0;
+                            latestTurnLastActivitySeq = 0;
                             latestTurnHadUserInput = false;
                             latestTurnHasOwnWork = false;
                             latestTurnLateCloseoutCalls = 0;
@@ -1128,7 +1156,7 @@ export class ScopedWorker {
                 latest, latestTurn, latestQuotaFailure, boundQuotaFailure, lastInput, lastStart, boundStart,
                 lastInputSeq, lastInputManual, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
                 startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
-                inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnHadUserInput, latestTurnHasOwnWork,
+                inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnLastActivitySeq, latestTurnHadUserInput, latestTurnHasOwnWork,
                 latestTurnLateCloseoutCalls, unmappedLateCloseoutCalls, manualTurnAfterAdmit,
             });
             if (this.taskObservations.size > 1000) this.taskObservations.delete(this.taskObservations.keys().next().value!);
@@ -1155,6 +1183,16 @@ export class ScopedWorker {
         const effectiveLatestTurn = staleSyntheticTurn ? prevEndedTurn : latestTurn;
         const effectiveLatestQuotaFailure = staleSyntheticTurn ? prevEndedQuotaFailure : latestQuotaFailure;
         const effectiveLastStart = staleSyntheticTurn && boundStart > 0 ? boundStart : lastStart;
+        // A turn already durably settled by process_stopped_without_result / execution_stopped with no
+        // subsequent turn activity or input cannot occupy a resumed process generation.
+        const stoppedTurnRecord = !t.dispatched && effectiveLatest === 'running' && effectiveLatestTurn && !awaitingInput
+            ? this.queue.stoppedTurnsForSession(t.sessionID).get(effectiveLatestTurn)
+            : undefined;
+        const staleStoppedTurn = Boolean(
+            stoppedTurnRecord
+            && lastInputSeq <= stoppedTurnRecord.cursor
+            && Math.max(latestTurnStartSeq, latestTurnLastActivitySeq) <= stoppedTurnRecord.cursor,
+        );
         const laterTurnCompleted = turnID !== undefined && effectiveLatestTurn !== undefined && effectiveLatestTurn !== turnID && effectiveLatest === 'completed' && !queuedInput;
         const sleeping = state.process !== 'running' && (obj(local.metadata).lifecycleState === 'sleeping'
             || t.dispatched && !!this.transport.taskSleepState?.(t.sessionID));
@@ -1178,7 +1216,8 @@ export class ScopedWorker {
             turnContinued: turnContinued || Boolean(t.turnID && turnID && turnID !== t.turnID),
             idleQuotaFailure: effectiveLatestQuotaFailure && effectiveLatestTurn === turnID && boundStart > 0 && boundStart === effectiveLastStart && !awaitingInput,
             // A confirmed process exit ends its ownership of all turns seen through this cursor.
-            externalRunning: process !== 'stopped'
+            staleStoppedTurn,
+            externalRunning: process !== 'stopped' && !staleStoppedTurn
                 && (effectiveLatestQuotaFailure && !!awaitingInput || effectiveLatest === 'running' && (!t.dispatched || effectiveLatestTurn !== turnID)),
             ...this.schedulingProof(local, state.process) };
         if (!workspace) return result;

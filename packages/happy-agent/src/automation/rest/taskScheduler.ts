@@ -6,7 +6,7 @@ import type { TestEvidence } from './execution';
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; manualSleeping?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
-    quotaLimitExceeded?: boolean;
+    quotaLimitExceeded?: boolean; staleStoppedTurn?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
     reviewTurn?: { turnID: string; seq: number; state: 'completed' | 'failed' | 'cancelled' };
     manualTurnInterruptedAfterAdmission?: boolean;
@@ -145,6 +145,10 @@ export class TaskScheduler {
                     }
                 } else if (observation.candidateError) {
                     current.state = 'failed'; current.reason = observation.candidateError; current.finishedAt = Date.now();
+                } else if (current.legacy && observation.staleStoppedTurn && !observation.pendingInput) {
+                    // A legacy lease bound to an already-confirmed stopped turn from an exited process
+                    // must release its slot instead of holding machine/checkout locks indefinitely.
+                    current.state = 'failed'; current.reason = 'process_stopped_without_result'; current.finishedAt = Date.now();
                 } else if (observation.outcome && observation.outcome !== 'running' && !observation.externalRunning) {
                     const sessionCanContinue = observation.process === 'running'
                         || observation.sleeping === true
