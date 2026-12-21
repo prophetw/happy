@@ -468,12 +468,19 @@ function ensurePrivateStateDir(cfg, { hardenAcl = false } = {}) {
     }
     const resolved = resolve(raw);
     const existed = existsSync(resolved);
-    mkdirSync(resolved, { recursive: true });
+    if (!existed) {
+      // Let acl-helpers create and immediately pin Owner + protected DACL to current user SID
+      // (prevents FOREIGN_OWNER_STATE_DIR under elevated Administrator tokens).
+      hardenWindowsPrivateDirectoryAcl(resolved, cfg);
+    }
+    if (!existsSync(resolved)) {
+      mkdirSync(resolved, { recursive: true });
+    }
     if (lstatSync(resolved).isSymbolicLink()) {
       throw new Error(`UNSAFE_STATE_DIR_SYMLINK:${resolved}`);
     }
     const real = realpathSync(resolved);
-    if (hardenAcl || !existed) {
+    if (hardenAcl && existed) {
       hardenWindowsPrivateDirectoryAcl(real, cfg);
     }
     return real;
@@ -769,7 +776,7 @@ async function probeExecutors(stateDir, cfg = {}) {
       );
       const catalog = await Promise.race([
         discoverCodexModels(),
-        delay(6000).then(() => null),
+        delay(10000).then(() => null),
       ]);
       if (catalog && Array.isArray(catalog.options) && catalog.options.length > 0) {
         codexModels = catalog.options.map(m => m.code).slice(0, 20);
@@ -1097,9 +1104,46 @@ async function queryDaemonConnectionStatus(stateDir, proc) {
   }
 }
 
-async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
+async function refreshEnrollmentStateFromControl(cfg, stateDir, enrollment, owner) {
+  if (!enrollment?.id || !owner?.userID) return enrollment;
+  const endpoint = cfg.controlEndpoint || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.controlPath || '/happy-control'}/v1` : '');
+  if (!endpoint || !/^https?:\/\//i.test(endpoint)) return enrollment;
+  const access = await readPrivateJson(join(stateDir, 'happy', 'access.key')).catch(() => null);
+  if (!access?.token) return enrollment;
+  try {
+    await configureCustomCa(cfg, stateDir);
+    const origin = new URL(endpoint).origin;
+    const res = await fetch(`${endpoint}/workers/registrations/${encodeURIComponent(enrollment.id)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${access.token}`,
+        Origin: origin,
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return enrollment;
+    const payload = await res.json().catch(() => null);
+    const remote = payload?.data;
+    if (!remote || remote.id !== enrollment.id || remote.workerFingerprint !== enrollment.workerFingerprint) {
+      return enrollment;
+    }
+    if (remote.state !== enrollment.state || remote.approvedAt !== enrollment.approvedAt || remote.updatedAt !== enrollment.updatedAt) {
+      await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(remote, null, 2) + '\n');
+      return remote;
+    }
+    return remote;
+  } catch {
+    return enrollment;
+  }
+}
+
+async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase, { syncEnrollment = false } = {}) {
   const owner = await readPrivateJson(join(stateDir, 'owner.json'));
-  const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  let enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  if (syncEnrollment && enrollment?.id) {
+    enrollment = await refreshEnrollmentStateFromControl(cfg, stateDir, enrollment, owner);
+  }
   const providersState = await loadProvidersState(stateDir, cfg);
   const executors = await probeExecutors(stateDir, cfg);
   const proc = isWorkerRunning(stateDir);
@@ -1153,7 +1197,7 @@ async function buildStatusSummary(cfg, stateDir, identity, projectInfo, phase) {
       },
     },
   };
-  return { registration, statusObj, owner, executors, providersState };
+  return { registration, statusObj, owner, executors, providersState, enrollment: enrollment || null };
 }
 
 async function cmdInit(cfg) {
@@ -1179,8 +1223,8 @@ async function cmdProbe(cfg) {
   const stateDir = ensurePrivateStateDir(cfg);
   const projectInfo = resolveProjectPath(cfg);
   const identity = await loadOrCreateIdentity(stateDir);
-  const { registration, statusObj } = await buildStatusSummary(cfg, stateDir, identity, projectInfo);
-  await writeExportedFiles(cfg, registration, statusObj);
+  const { registration, statusObj, enrollment } = await buildStatusSummary(cfg, stateDir, identity, projectInfo, undefined, { syncEnrollment: true });
+  await writeExportedFiles(cfg, registration, statusObj, enrollment ?? undefined);
   process.stdout.write(JSON.stringify(statusObj, null, 2) + '\n');
 }
 
@@ -1736,9 +1780,9 @@ async function cmdRun(cfg) {
   await writePrivate(workerConfigPath, JSON.stringify(workerConfig, null, 2) + '\n');
   await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
 
-  const { statusObj } = await buildStatusSummary({ ...cfg, userID }, stateDir, identity, projectInfo, 'running');
+  const { statusObj, enrollment } = await buildStatusSummary({ ...cfg, userID }, stateDir, identity, projectInfo, 'running', { syncEnrollment: true });
   statusObj.workerProcess = { running: true, pid: process.pid };
-  await writeExportedFiles(cfg, registration, statusObj);
+  await writeExportedFiles(cfg, registration, statusObj, enrollment ?? undefined);
   logEvent('WORKER_STARTING', {
     runtimeMode: IS_WIN ? 'windows' : 'wsl2',
     pid: process.pid,
@@ -1805,6 +1849,12 @@ async function cmdEnableDot(cfg, account) {
       remote.workerFingerprint !== enrollment.workerFingerprint || remote.registration.id !== cfg.workerID ||
       remote.registration.machineID !== owner.machineID ||
       remote.registration.projects[0]?.directory !== resolveProjectPath(cfg).effectiveProjectDir) throw Error('DOT_APPROVAL_REQUIRED');
+  // Persist the verified approved enrollment state locally so /client-setup & onboarding never stay stuck on pending.
+  await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(remote, null, 2) + '\n');
+  if (cfg.exportEnrollmentPath) {
+    await mkdir(dirname(cfg.exportEnrollmentPath), { recursive: true });
+    await writeFile(cfg.exportEnrollmentPath, JSON.stringify(remote, null, 2) + '\n', 'utf8');
+  }
   if (!(await probeExecutors(stateDir, cfg)).codex.executable) throw Error('DOT_CODEX_REQUIRED');
   await writePrivate(join(stateDir, 'dot-enabled.json'), JSON.stringify({ binding: dotBinding(cfg, remote.registration) }));
 }

@@ -1755,14 +1755,17 @@ function injectHappyConfig(htmlBuffer, cfg, localOrigin) {
   const serverUrl = computeWebRelayUrl(cfg, localOrigin);
   const publicRelayUrl = computePublicRelayUrl(cfg);
   const mobileDownloads = resolveMobileDownloads(cfg, readPackageDefaults());
+  const mode = resolveRuntimeMode(cfg);
+  const defaultProjectDir = mode === 'windows' ? (cfg.windowsProjectDir || '') : (cfg.wslProjectDir || cfg.windowsProjectDir || '');
   const payload = {
     ...(serverUrl ? { serverUrl } : {}),
     ...(publicRelayUrl ? { publicRelayUrl } : {}),
+    ...(defaultProjectDir ? { defaultProjectDir } : {}),
     mobileDownloads,
     localProvidersApi: true,
     localSetupAvailable: true,
-    localDot: resolveRuntimeMode(cfg) === 'windows',
-    runtimeMode: resolveRuntimeMode(cfg),
+    localDot: mode === 'windows',
+    runtimeMode: mode,
   };
   const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
   const snippet = `<script>window.__HAPPY_CONFIG__=${serialized};</script>`;
@@ -1874,8 +1877,186 @@ function assertLocalMutationOrigin(req, localOrigin, listenPort) {
   }
 }
 
-let login;
-let loginFailed = false;
+const executorLoginProcs = new Map();
+const executorLoginStates = {
+  codex: { status: 'idle', authUrl: '', error: '', updatedAt: '' },
+  claude: { status: 'idle', authUrl: '', error: '', updatedAt: '' },
+  agy: { status: 'idle', authUrl: '', error: '', updatedAt: '' },
+};
+
+function extractLoginUrl(text) {
+  const matches = String(text || '').match(/https:\/\/[^\s"'<>()]+/g);
+  if (!matches) return '';
+  for (const raw of matches) {
+    try {
+      const u = new URL(raw.replace(/[.,;:]+$/, ''));
+      if (u.protocol === 'https:' && !u.username && !u.password) return u.toString();
+    } catch {}
+  }
+  return '';
+}
+
+function startOfficialExecutorLogin(cfg, executor, workerStatus) {
+  if (!['codex', 'claude', 'agy'].includes(executor)) {
+    throw new Error('UNSUPPORTED_EXECUTOR');
+  }
+  const existing = executorLoginStates[executor];
+  if (executorLoginProcs.has(executor) && existing.status === 'pending') {
+    return { alreadyPending: true, state: { ...existing } };
+  }
+  const execInfo = workerStatus?.executors?.[executor];
+  if (execInfo?.authenticated && execInfo?.executable && !execInfo?.boundProviderId) {
+    executorLoginStates[executor] = {
+      status: 'completed',
+      authUrl: '',
+      error: '',
+      updatedAt: new Date().toISOString(),
+    };
+    return { alreadyAuthenticated: true, state: { ...executorLoginStates[executor] } };
+  }
+  let cmd = '';
+  let cmdArgs = [];
+  const env = buildWinBootstrapEnv(cfg);
+  if (executor === 'codex') {
+    delete env.CODEX_HOME;
+    delete env.OPENAI_API_KEY;
+    const bundledCodex = cfg.windowsRuntimeDir ? path.join(cfg.windowsRuntimeDir, 'codex', 'bin', 'codex.exe') : '';
+    cmd = (bundledCodex && fs.existsSync(bundledCodex)) ? bundledCodex : (execInfo?.path || '');
+    cmdArgs = ['login'];
+  } else if (executor === 'claude') {
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_AUTH_TOKEN;
+    delete env.CLAUDE_CONFIG_DIR;
+    delete env.ANTHROPIC_BASE_URL;
+    cmd = execInfo?.path || '';
+    cmdArgs = ['auth', 'login'];
+  } else if (executor === 'agy') {
+    cmd = execInfo?.path || '';
+    cmdArgs = ['login'];
+  }
+  if (!cmd || !fs.existsSync(cmd)) {
+    throw new Error(`EXECUTOR_NOT_INSTALLED:${executor}`);
+  }
+  let spawnCmd = cmd;
+  let spawnArgs = cmdArgs;
+  if (/\.(cjs|mjs|js)$/i.test(cmd)) {
+    spawnCmd = resolveWinNodeExe(cfg);
+    spawnArgs = [cmd, ...cmdArgs];
+  } else if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)) {
+    spawnCmd = process.env.ComSpec || 'cmd.exe';
+    spawnArgs = ['/d', '/s', '/c', cmd, ...cmdArgs];
+  }
+  executorLoginStates[executor] = {
+    status: 'pending',
+    authUrl: '',
+    error: '',
+    updatedAt: new Date().toISOString(),
+  };
+  const child = spawn(spawnCmd, spawnArgs, {
+    env,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 180000,
+  });
+  executorLoginProcs.set(executor, child);
+  const handleChunk = (chunk) => {
+    const url = extractLoginUrl(chunk.toString('utf8'));
+    if (url && executorLoginStates[executor].status === 'pending' && !executorLoginStates[executor].authUrl) {
+      executorLoginStates[executor] = {
+        ...executorLoginStates[executor],
+        authUrl: url,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  };
+  child.stdout?.on('data', handleChunk);
+  child.stderr?.on('data', handleChunk);
+  child.once('error', (err) => {
+    if (executorLoginProcs.get(executor) === child) executorLoginProcs.delete(executor);
+    executorLoginStates[executor] = {
+      status: 'failed',
+      authUrl: '',
+      error: err?.message || 'SPAWN_FAILED',
+      updatedAt: new Date().toISOString(),
+    };
+  });
+  child.once('close', (code) => {
+    if (executorLoginProcs.get(executor) === child) executorLoginProcs.delete(executor);
+    executorLoginStates[executor] = {
+      status: code === 0 ? 'completed' : 'failed',
+      authUrl: '',
+      error: code === 0 ? '' : `EXIT_${code}`,
+      updatedAt: new Date().toISOString(),
+    };
+    // Immediately re-probe in background after OAuth callback finishes so UI auto-refreshes.
+    void runWorkerBootstrap(readConfig(), ['probe'], 15000).catch(() => {});
+  });
+  return { alreadyPending: false, alreadyAuthenticated: false, state: { ...executorLoginStates[executor] } };
+}
+
+async function enrichWorkerLiveStatus(cfg, worker) {
+  if (!worker?.status || resolveRuntimeMode(cfg) !== 'windows') return worker;
+  const stateDir = cfg.windowsStateDir || path.join(path.dirname(configPath), 'state');
+  let running = false;
+  let pid = null;
+  try {
+    const pidFile = path.join(stateDir, 'worker.pid');
+    if (fs.existsSync(pidFile)) {
+      const parsedPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (Number.isInteger(parsedPid) && parsedPid > 0) {
+        process.kill(parsedPid, 0);
+        running = true;
+        pid = parsedPid;
+      }
+    }
+  } catch {
+    running = false;
+    pid = null;
+  }
+  let relayConnection = { checked: false, connected: false, machineId: null, daemonPort: null };
+  if (running) {
+    try {
+      const dsFile = path.join(stateDir, 'happy', 'daemon.state.json');
+      if (fs.existsSync(dsFile)) {
+        const ds = JSON.parse(fs.readFileSync(dsFile, 'utf8'));
+        const daemonPort = Number.isInteger(ds?.httpPort) && ds.httpPort > 0 && ds.httpPort <= 65535 ? ds.httpPort : null;
+        if (daemonPort) {
+          const r = await fetch(`http://127.0.0.1:${daemonPort}/status`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(1200),
+          });
+          if (r.ok) {
+            const body = await r.json();
+            relayConnection = {
+              checked: true,
+              connected: Boolean(body?.connected),
+              machineId: typeof body?.machineId === 'string' ? body.machineId : null,
+              daemonPort,
+            };
+          } else {
+            relayConnection = { checked: true, connected: false, machineId: null, daemonPort, httpStatus: r.status };
+          }
+        }
+      }
+    } catch {
+      relayConnection = { checked: true, connected: false, machineId: null, daemonPort: null };
+    }
+  }
+  const latestEnrollment = worker.enrollment && (!worker.status.enrollment || worker.enrollment.state !== worker.status.enrollment.state)
+    ? worker.enrollment
+    : worker.status.enrollment;
+  return {
+    ...worker,
+    status: {
+      ...worker.status,
+      phase: running ? 'running' : (worker.status.paired ? 'paired' : worker.status.phase),
+      workerProcess: { running, pid },
+      relayConnection,
+      enrollment: latestEnrollment || null,
+    },
+  };
+}
+
 function localHostStatus(cfg, worker, dotSession) {
   if (resolveRuntimeMode(cfg) !== 'windows' || !worker?.status?.workerProcess?.running) return null;
   try {
@@ -1944,10 +2125,11 @@ const server = http.createServer(async (req, res) => {
         };
       }
     }
-    const [remoteProbe, worker] = await Promise.all([
+    const [remoteProbe, rawWorker] = await Promise.all([
       probeRemote(cfg),
       Promise.resolve(readWorkerSummaryFiles()),
     ]);
+    const worker = await enrichWorkerLiveStatus(cfg, rawWorker);
     const launcherIntent = readLauncherIntent();
     const stateDiagnosis = buildStateDiagnosis({ cfg, worker, probeError, launcherIntent });
     sendJson(res, 200, {
@@ -1965,7 +2147,16 @@ const server = http.createServer(async (req, res) => {
       launcherIntent,
       stateDiagnosis,
       localHost: localHostStatus(cfg, worker),
-      codexLogin: login ? 'pending' : loginFailed ? 'failed' : 'idle',
+      codexLogin: executorLoginStates.codex.status === 'pending'
+        ? 'pending'
+        : executorLoginStates.codex.status === 'failed'
+          ? 'failed'
+          : 'idle',
+      executorLogins: {
+        codex: { ...executorLoginStates.codex },
+        claude: { ...executorLoginStates.claude },
+        agy: { ...executorLoginStates.agy },
+      },
       pairState,
     });
     return;
@@ -2025,37 +2216,37 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (['/api/local/dot/start', '/api/local/codex/login'].includes(pathname) && req.method === 'POST') {
+  if (['/api/local/dot/start', '/api/local/codex/login', '/api/local/executor/login'].includes(pathname) && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       if (resolveRuntimeMode(cfg) !== 'windows' || !req.headers.origin || req.headers['x-happy-local'] !== '1')
         throw Error('FORBIDDEN_ORIGIN');
-      const { account, expectedIntent } = await readJsonBody(req);
+      const body = await readJsonBody(req);
+      const { account, expectedIntent } = body;
       const worker = readWorkerSummaryFiles().status;
-      if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
-          !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
-      if (pathname.endsWith('/login')) {
-        if (!login) {
-          const env = buildWinBootstrapEnv(cfg);
-          delete env.CODEX_HOME;
-          delete env.OPENAI_API_KEY;
-          loginFailed = false;
-          const child = login = spawn(path.join(cfg.windowsRuntimeDir, 'codex', 'bin', 'codex.exe'), ['login'],
-            { env, windowsHide: true, stdio: 'ignore', timeout: 180000 });
-          child.once('error', () => { loginFailed = true; });
-          child.once('close', code => { loginFailed = code !== 0; login = null; });
-        }
-      } else {
+      if (pathname === '/api/local/dot/start') {
+        if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
+            !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
         await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
         const intent = readLauncherIntent();
         if (expectedIntent && (expectedIntent.workerDesired !== intent.workerDesired || expectedIntent.updatedAt !== intent.updatedAt))
           throw Error('DOT_INTENT_CHANGED');
         await startWorkerProcess(cfg);
         writeLauncherIntent('running', 'local-dot');
+        sendJson(res, 200, { ok: true });
+      } else {
+        const executor = pathname.endsWith('/codex/login')
+          ? 'codex'
+          : (typeof body?.executor === 'string' ? body.executor.trim().toLowerCase() : 'codex');
+        if (account !== undefined) {
+          if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
+              (worker?.paired && worker.userID !== account)) throw Error('DOT_PAIR_REQUIRED');
+        }
+        const started = startOfficialExecutorLogin(cfg, executor, worker);
+        sendJson(res, 200, { ok: true, executor, ...started });
       }
-      sendJson(res, 200, { ok: true });
     } catch (err) {
-      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|DOT_(?:INTENT_CHANGED|ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
+      const error = err.message.match(/FORBIDDEN_ORIGIN|STATE_ACL_EPERM|UNSUPPORTED_EXECUTOR|EXECUTOR_NOT_INSTALLED:[a-z]+|DOT_(?:INTENT_CHANGED|ACCOUNT_CHANGED|PAIR_REQUIRED|APPROVAL_REQUIRED|CODEX_REQUIRED)/)?.[0];
       sendJson(res, error === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: error || 'DOT_START_FAILED' });
     }
     return;
@@ -2250,6 +2441,8 @@ server.listen(listenPort, '127.0.0.1', () => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => {
     if (pairChild) { try { pairChild.kill(); } catch {} }
+    for (const child of executorLoginProcs.values()) { try { child.kill(); } catch {} }
+    executorLoginProcs.clear();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 1500).unref();
   });

@@ -14,6 +14,31 @@ function Get-CurrentWindowsUserSidString {
     return [string]$sid
 }
 
+function Get-CurrentWindowsTokenOwnerSidString {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($identity -and $identity.Owner -and $identity.Owner.Value) {
+        return [string]$identity.Owner.Value
+    }
+    return Get-CurrentWindowsUserSidString
+}
+
+function New-PrivateRootDirectorySecurity([System.Security.Principal.SecurityIdentifier]$CurrentSid, [bool]$IncludeOwner = $false) {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    if ($IncludeOwner) {
+        $sec.SetOwner($CurrentSid)
+    }
+    $sec.SetAccessRuleProtection($true, $false)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $CurrentSid,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $sec.AddAccessRule($rule)
+    return $sec
+}
+
 function Get-ItemOwnerSidString([System.IO.FileSystemInfo]$Item) {
     $sec = $Item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
     $owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier])
@@ -96,10 +121,14 @@ function Repair-WindowsPrivateStateAcl {
 
     $currentSidStr = Get-CurrentWindowsUserSidString
     $currentSid = New-Object System.Security.Principal.SecurityIdentifier($currentSidStr)
+    $tokenOwnerSidStr = Get-CurrentWindowsTokenOwnerSidString
+    $isElevatedAdminToken = ($tokenOwnerSidStr -eq "S-1-5-32-544" -and $tokenOwnerSidStr -ne $currentSidStr)
+    $wasNewlyCreated = $false
 
     if (-not (Test-Path -LiteralPath $fullPath)) {
         if ($CreateIfMissing -and -not $VerifyOnly) {
             New-Item -ItemType Directory -Path $fullPath -Force | Out-Null
+            $wasNewlyCreated = $true
         } else {
             return [PSCustomObject]@{
                 ok                   = $false
@@ -123,6 +152,13 @@ function Repair-WindowsPrivateStateAcl {
     if (Test-IsReparsePoint $rootInfo) {
         throw "UNSAFE_STATE_DIR_REPARSE_POINT:$fullPath"
     }
+    if ($wasNewlyCreated) {
+        # Under an elevated Administrator token, NTFS assigns TokenOwner (BUILTIN\Administrators, S-1-5-32-544)
+        # to newly created directories. Immediately pin the freshly created state directory's Owner and protected
+        # DACL to the current user's own SID so both standard and elevated installs remain user-private.
+        $initSec = New-PrivateRootDirectorySecurity -CurrentSid $currentSid -IncludeOwner $true
+        $rootInfo.SetAccessControl($initSec)
+    }
     $rootOwnerSid = Get-ItemOwnerSidString $rootInfo
     if ($rootOwnerSid -ne $currentSidStr) {
         throw "FOREIGN_OWNER_STATE_DIR:expected=$currentSidStr,actual=$rootOwnerSid,path=$fullPath"
@@ -130,7 +166,7 @@ function Repair-WindowsPrivateStateAcl {
 
     $dirsChecked = 1
     $filesChecked = 0
-    $repairedDirs = 0
+    $repairedDirs = if ($wasNewlyCreated) { 1 } else { 0 }
     $repairedFiles = 0
     $damagedDirs = New-Object System.Collections.Generic.List[string]
     $damagedFiles = New-Object System.Collections.Generic.List[string]
@@ -142,16 +178,7 @@ function Repair-WindowsPrivateStateAcl {
         if ($VerifyOnly) {
             $damagedDirs.Add($rootInfo.FullName)
         } else {
-            $rootSec = New-Object System.Security.AccessControl.DirectorySecurity
-            $rootSec.SetAccessRuleProtection($true, $false)
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $currentSid,
-                [System.Security.AccessControl.FileSystemRights]::FullControl,
-                ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-                [System.Security.AccessControl.PropagationFlags]::None,
-                [System.Security.AccessControl.AccessControlType]::Allow
-            )
-            $rootSec.AddAccessRule($rule)
+            $rootSec = New-PrivateRootDirectorySecurity -CurrentSid $currentSid -IncludeOwner $false
             $rootInfo.SetAccessControl($rootSec)
             $repairedDirs += 1
         }
@@ -180,11 +207,23 @@ function Repair-WindowsPrivateStateAcl {
             $dirsChecked += 1
             $ownerSid = ""
             try { $ownerSid = Get-ItemOwnerSidString $sub } catch { $ownerSid = "" }
-            if ($ownerSid -ne $currentSidStr) {
+            $isElevatedOwnedChild = ($isElevatedAdminToken -and $ownerSid -eq $tokenOwnerSidStr)
+            if ($ownerSid -ne $currentSidStr -and -not $isElevatedOwnedChild) {
                 $foreignOwners.Add($sub.FullName)
                 continue
             }
-            if (-not (Test-ChildPrivateAclClean $sub $currentSidStr)) {
+            $cleanAcl = Test-ChildPrivateAclClean $sub $currentSidStr
+            if ($isElevatedOwnedChild) {
+                if ($VerifyOnly) {
+                    if (-not $cleanAcl) { $damagedDirs.Add($sub.FullName) }
+                } else {
+                    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+                    $sec.SetOwner($currentSid)
+                    $sec.SetAccessRuleProtection($false, $false)
+                    $sub.SetAccessControl($sec)
+                    $repairedDirs += 1
+                }
+            } elseif (-not $cleanAcl) {
                 if ($VerifyOnly) {
                     $damagedDirs.Add($sub.FullName)
                 } else {
@@ -205,13 +244,30 @@ function Repair-WindowsPrivateStateAcl {
             $filesChecked += 1
             $ownerSid = ""
             try { $ownerSid = Get-ItemOwnerSidString $file } catch { $ownerSid = "" }
-            if ($ownerSid -ne $currentSidStr) {
+            $isElevatedOwnedChild = ($isElevatedAdminToken -and $ownerSid -eq $tokenOwnerSidStr)
+            if ($ownerSid -ne $currentSidStr -and -not $isElevatedOwnedChild) {
                 $foreignOwners.Add($file.FullName)
                 continue
             }
             $cleanAcl = Test-ChildPrivateAclClean $file $currentSidStr
             $readable = Test-FileReadableByCurrentUser $file.FullName
-            if (-not $cleanAcl -or -not $readable) {
+            if ($isElevatedOwnedChild) {
+                if ($VerifyOnly) {
+                    if (-not $cleanAcl -or -not $readable) {
+                        $damagedFiles.Add($file.FullName)
+                        if (-not $readable) { $unreadableFiles.Add($file.FullName) }
+                    }
+                } else {
+                    $sec = New-Object System.Security.AccessControl.FileSecurity
+                    $sec.SetOwner($currentSid)
+                    $sec.SetAccessRuleProtection($false, $false)
+                    $file.SetAccessControl($sec)
+                    $repairedFiles += 1
+                    if (-not (Test-FileReadableByCurrentUser $file.FullName)) {
+                        $unreadableFiles.Add($file.FullName)
+                    }
+                }
+            } elseif (-not $cleanAcl -or -not $readable) {
                 if ($VerifyOnly) {
                     $damagedFiles.Add($file.FullName)
                     if (-not $readable) { $unreadableFiles.Add($file.FullName) }

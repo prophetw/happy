@@ -199,7 +199,18 @@ import('$WIN_WORKER_DIR/packages/happy-cli/dist/daemon/automationMain.mjs').then
   console.log('WIN_FLAT_RUNTIME_IMPORT_OK');
 });
 "
-"$NODE_BIN" "$WIN_WORKER_DIR/packages/happy-cli/bin/happy.mjs" --version
+SMOKE_HOME="$STAGE/cli-smoke-home"
+mkdir -p "$SMOKE_HOME"
+CLI_VER_OUT="$(env -u HAPPY_SERVER_URL -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+    HAPPY_HOME_DIR="$SMOKE_HOME" HOME="$SMOKE_HOME" \
+    timeout 15 "$NODE_BIN" "$WIN_WORKER_DIR/packages/happy-cli/bin/happy.mjs" --version)"
+printf '%s\n' "$CLI_VER_OUT"
+grep -qE '^happy version: ' <<< "$CLI_VER_OUT"
+if [[ -n "$(ls -A "$SMOKE_HOME")" ]]; then
+    echo "[win-pkg] ERROR: happy --version created unexpected state files in isolated home:" >&2
+    ls -la "$SMOKE_HOME" >&2
+    exit 1
+fi
 echo "[win-pkg] Native Windows worker uncompressed size: $(du -sh "$WIN_WORKER_DIR" | awk '{print $1}')"
 tar -czf "$STAGE/pkg/worker-runtime-win-x64.tar.gz" -C "$WIN_WORKER_DIR" .
 ls -lh "$STAGE/pkg/worker-runtime-win-x64.tar.gz"
@@ -384,9 +395,9 @@ DefaultRelay ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-generic}}
 BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-# Zero-secret sanity guard
-if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p" \
-    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web/index.html" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
+# Zero-secret & personal-host sanity guard (includes exported Web JS bundles)
+if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p|taild92624|100\.116\.89\.36" \
+    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
     echo "[win-pkg] ERROR: Sensitive or hardcoded live credential marker detected in package!" >&2
     exit 1
 fi

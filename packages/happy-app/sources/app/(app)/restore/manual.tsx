@@ -193,8 +193,13 @@ function RestoreForm({ start }: { start?: StartProps }) {
             <View style={{ width: '100%', maxWidth: 468, gap: 18 }}>
                 <Text style={{ color: theme.colors.textSecondary, fontWeight: '600' }}>Happy　/　Windows</Text>
                 <Text style={{ color: theme.colors.text, fontSize: 32, fontWeight: '700' }}>开始使用 Dot</Text>
-                <Text style={styles.instruction}>和你的个人助手对话，记下待办，派这台电脑上的 Worker 做事。登录后再确认是否启用本机。</Text>
-                <Text style={{ color: theme.colors.text, fontSize: 16, fontWeight: '600' }}>使用恢复密钥登录</Text>
+                <Text style={styles.instruction}>注册或登录 Happy 账号，启用这台电脑并连接模型，几步即可开始使用个人助手。</Text>
+                <Pressable testID="welcome-create-account-btn" disabled={saving} accessibilityRole="button"
+                    style={{ padding: 15, backgroundColor: '#2358bd', borderRadius: 12 }} onPress={() => void perform(start.register)}>
+                    <Text style={{ color: 'white', textAlign: 'center', fontSize: 17, fontWeight: '600' }}>{saving ? '正在处理…' : '创建新账号（首次使用）'}</Text>
+                </Pressable>
+                <View style={{ height: 1, backgroundColor: theme.colors.divider }} />
+                <Text style={{ color: theme.colors.text, fontSize: 16, fontWeight: '600' }}>已有账号？使用恢复密钥登录</Text>
                 <TextInput testID="restore-manual-key-input" accessibilityLabel="恢复密钥" secureTextEntry autoCorrect={false}
                     autoCapitalize="none" value={restoreKey} onChangeText={setRestoreKey} editable={!saving}
                     placeholder="输入已有账号的恢复密钥" placeholderTextColor={theme.colors.input.placeholder}
@@ -203,12 +208,11 @@ function RestoreForm({ start }: { start?: StartProps }) {
                 <Text style={styles.localNote}>从已登录设备的「设置 → 账号」获取。请勿发给他人，浏览器会保持登录。</Text>
                 {!!error && <Text accessibilityRole="alert" style={styles.errorMessage}>{error.title}　{error.message}</Text>}
                 <Pressable testID="restore-manual-submit-btn" disabled={saving} accessibilityRole="button"
-                    style={{ padding: 15, backgroundColor: '#2358bd', borderRadius: 12 }} onPress={() => void perform(handleRestore)}>
-                    <Text style={{ color: 'white', textAlign: 'center', fontSize: 17, fontWeight: '600' }}>{saving ? '正在登录…' : '恢复账号并登录'}</Text>
+                    style={{ padding: 14, borderRadius: 12, borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surfaceHigh }} onPress={() => void perform(handleRestore)}>
+                    <Text style={{ color: theme.colors.text, textAlign: 'center', fontSize: 16, fontWeight: '600' }}>{saving ? '正在登录…' : '恢复账号并登录'}</Text>
                 </Pressable>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                    <Text disabled={saving} onPress={() => void perform(start.register)} style={styles.footerLinkText}>创建账号（需服务器允许）</Text>
-                    <Text disabled={saving} onPress={start.other} style={styles.footerLinkText}>其他登录方式</Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+                    <Text disabled={saving} onPress={start.other} style={styles.footerLinkText}>其他登录方式（扫码等）</Text>
                 </View>
             </View>
         </ScrollView>;

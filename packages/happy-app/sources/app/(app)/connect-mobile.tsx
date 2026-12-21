@@ -23,7 +23,7 @@ import { getPublicRelayUrl, getServerUrl, isLoopbackServerUrl } from '@/sync/ser
 import {
     SERVER_SETTINGS_DEEP_LINK,
     ANDROID_APK,
-    WEB_ENTRIES,
+    getWebEntries,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
 } from '@/sync/mobileConnect';
@@ -243,6 +243,10 @@ function ConnectMobileWeb() {
         }
     }, [rawPublicRelayUrl]);
     const desktopServerUrl = getServerUrl();
+    const webEntries = React.useMemo(
+        () => getWebEntries({ publicRelayUrl }),
+        [publicRelayUrl],
+    );
 
     const [showDownloadQr, setShowDownloadQr] = React.useState(false);
     const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
@@ -489,7 +493,9 @@ function ConnectMobileWeb() {
                                 <Ionicons name="globe-outline" size={21} color={theme.colors.text} />
                                 <Text style={styles.platformTitle}>网页版</Text>
                             </View>
-                            {WEB_ENTRIES.map(({ key, label, url }) => (
+                            {webEntries.length === 0 ? (
+                                <Text style={styles.bodyText}>暂未配置公网服务地址。请先在服务器配置中填写可访问的 HTTPS Relay 地址。</Text>
+                            ) : webEntries.map(({ key, label, url }) => (
                                 <View key={key} style={styles.webRow}>
                                     <Text style={styles.bodyText}>{label}</Text>
                                     <View style={styles.row}>

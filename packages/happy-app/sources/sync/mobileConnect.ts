@@ -1,11 +1,52 @@
 import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
 import { decodeBase64 } from '@/encryption/base64';
-import { isLoopbackServerUrl } from './serverConfig';
+import { getPublicRelayUrl, isLoopbackServerUrl } from './serverConfig';
 
-export const WEB_ENTRIES = [
-    { key: 'public', label: '公网', url: 'https://szsp.suitbim.com.cn:7100/happy/' },
-    { key: 'tailscale', label: 'Tailscale（需组网）', url: 'https://desktop-8ut4p0p.taild92624.ts.net/happy/' },
-] as const;
+export interface WebEntry {
+    key: string;
+    label: string;
+    url: string;
+}
+
+/**
+ * Derive Web portal entry URL(s) dynamically from the actual configured Relay
+ * and current non-loopback browser origin (never hardcoding personal Tailscale hosts).
+ */
+export function getWebEntries(options?: {
+    publicRelayUrl?: string | null;
+    currentHref?: string | null;
+}): WebEntry[] {
+    const entries: WebEntry[] = [];
+    const seen = new Set<string>();
+    const pushEntry = (key: string, label: string, rawUrl: string) => {
+        try {
+            const parsed = new URL(rawUrl);
+            if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || isLoopbackServerUrl(parsed.origin)) {
+                return;
+            }
+            const url = `${parsed.origin}/happy/`;
+            if (seen.has(url)) return;
+            seen.add(url);
+            entries.push({ key, label, url });
+        } catch {
+            // Ignore malformed URLs.
+        }
+    };
+
+    const relayUrl = options && 'publicRelayUrl' in options ? options.publicRelayUrl : getPublicRelayUrl();
+    if (relayUrl) {
+        pushEntry('public', '当前服务网页版', relayUrl);
+    }
+
+    const currentHref = options && 'currentHref' in options
+        ? options.currentHref
+        : (typeof window !== 'undefined' ? window.location?.href : null);
+    if (currentHref) {
+        pushEntry('current', '当前访问入口', currentHref);
+    }
+
+    return entries;
+}
 
 // Keep the link and display metadata pinned to the same verified release.
 export const ANDROID_APK = {

@@ -2,7 +2,6 @@
 # Run only in a private, newly materialized checkout.
 set -euo pipefail
 pnpm install --frozen-lockfile --ignore-scripts --package-import-method=copy --prefer-offline
-chmod 644 packages/happy-agent/bin/happy-control.mjs # pnpm marks workspace bins executable
 SKIP_HAPPY_WIRE_BUILD=1 node scripts/postinstall.cjs
 node patches/verify.cjs all
 pnpm --filter @slopus/happy-wire run build

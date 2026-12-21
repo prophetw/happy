@@ -32,6 +32,7 @@ import Constants from 'expo-constants';
 import { useHeaderHeight } from '@/utils/responsive';
 import { t } from '@/text';
 import { useAllMachines, useLocalSetting, useProjects, useSessions, useSetting, storage } from '@/sync/storage';
+import { getLocalDefaultProjectDir, isLocalClientWeb, isLocalDotWeb } from '@/sync/serverConfig';
 import type { NewSessionAgentType } from '@/sync/persistence';
 import { sync } from '@/sync/sync';
 import { isMachineOnline } from '@/utils/machineUtils';
@@ -1047,6 +1048,15 @@ function NewSessionScreen() {
         }),
         [placeMachineIds, selectedProjectId, sessionList],
     );
+    const authorizedDefaultDir = React.useMemo(() => {
+        const machineDir = selectedChoice?.happyMachine?.metadata?.authorizedDirectories?.[0];
+        if (typeof machineDir === 'string' && machineDir.trim()) return machineDir.trim();
+        if (Platform.OS === 'web' && isLocalClientWeb()) {
+            return getLocalDefaultProjectDir();
+        }
+        return null;
+    }, [selectedChoice]);
+
     const pathItems = React.useMemo<PickerItem[]>(() => {
         const items = places.map((place): PickerItem => {
             if (place.path === null) {
@@ -1061,6 +1071,13 @@ function NewSessionScreen() {
                 subtitle: place.projectId ? relative : undefined,
             };
         });
+        if (authorizedDefaultDir && !items.some((item) => item.key === authorizedDefaultDir)) {
+            items.unshift({
+                key: authorizedDefaultDir,
+                label: formatPathRelativeToHome(authorizedDefaultDir, selectedHomeDir),
+                subtitle: '已授权工作目录',
+            });
+        }
         // Archiving a project's last chat takes it out of the list while leaving it in the catalog,
         // where it can still be started in. The draft's own project therefore keeps its row, named
         // by the catalog rather than by a chat.
@@ -1072,17 +1089,22 @@ function NewSessionScreen() {
             });
         }
         return items;
-    }, [draftProjectId, draftProjectPlace, places, projects, selectedHomeDir]);
+    }, [authorizedDefaultDir, draftProjectId, draftProjectPlace, places, projects, selectedHomeDir]);
 
-    // Auto-select first path when machine changes. A draft that names a project has no path by
-    // design, and filling one in here would quietly start the session somewhere else.
+    // Auto-select first path when machine changes. Prefer the machine's authorized working
+    // directory over home dir '~' so newly configured Windows Workers start in the right folder.
     React.useEffect(() => {
-        if (!selectedChoice || selectedPath !== null || draftProjectId !== null) {
+        if (!selectedChoice || draftProjectId !== null) {
             return;
         }
-
-        setSelectedPath(pathItems.find((item) => !item.projectId)?.key ?? '~');
-    }, [draftProjectId, pathItems, selectedChoice, selectedPath, setSelectedPath]);
+        if (selectedPath === null) {
+            setSelectedPath(authorizedDefaultDir ?? pathItems.find((item) => !item.projectId)?.key ?? '~');
+            return;
+        }
+        if (selectedPath === '~' && authorizedDefaultDir && places.length === 0) {
+            setSelectedPath(authorizedDefaultDir);
+        }
+    }, [authorizedDefaultDir, draftProjectId, pathItems, places.length, selectedChoice, selectedPath, setSelectedPath]);
 
     const resolvedSelectedPath = React.useMemo(() => {
         return normalizePathForComparison(selectedPath, selectedHomeDir);
@@ -1826,7 +1848,14 @@ function NewSessionScreen() {
         }
     }, [agentWorkspaces, allMachines, canPickWorktree, currentEffort?.key, currentModelKey, currentPermission?.key, draftProjectId, effectiveAgentDefaults.effortLevel, effectiveAgentDefaults.modelMode, effectiveAgentDefaults.permissionMode, navigateToSession, picksWorkspaces, router, selectedAgent, selectedMachineId, selectedPath, selectedProjectId, worktreeKey]);
 
-    const canSend = selectedMachineId && selectedMachine && isMachineOnline(selectedMachine) && !isSpawning;
+    const noAvailableModel = Boolean(
+        selectedChoice
+        && selectedMachine
+        && isMachineOnline(selectedMachine)
+        && selectedChoice.happyMachine?.metadata?.cliAvailability
+        && availableAgents.length === 0,
+    );
+    const canSend = selectedMachineId && selectedMachine && isMachineOnline(selectedMachine) && !noAvailableModel && !isSpawning;
     React.useEffect(() => {
         if (
             autoSubmit !== '1'
@@ -2104,6 +2133,39 @@ function NewSessionScreen() {
                                 </View>
                             </View>
                         )}
+                        {noAvailableModel && (
+                            <View testID="new-session-no-model-guide" style={[styles.offlineHelp, { alignItems: 'flex-start' }]}>
+                                <Ionicons name="key-outline" size={16} color={theme.colors.text} />
+                                <View style={{ flex: 1, gap: 8 }}>
+                                    <Text style={[styles.offlineHelpTitle, { color: theme.colors.text }]}>
+                                        当前电脑尚未连接可用模型
+                                    </Text>
+                                    <Text style={[styles.offlineHelpText, { color: theme.colors.textSecondary }]}>
+                                        请先完成 Codex / Claude / AGY 登录，或配置一个可用的 API Key 供应商后再开始会话。
+                                    </Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {Platform.OS === 'web' && isLocalDotWeb() && (
+                                            <Pressable
+                                                accessibilityRole="button"
+                                                testID="new-session-goto-local-dot-btn"
+                                                onPress={() => window.location.assign('/local-dot')}
+                                                style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, backgroundColor: '#2358bd' }}
+                                            >
+                                                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>登录 Codex / 连接模型</Text>
+                                            </Pressable>
+                                        )}
+                                        <Pressable
+                                            accessibilityRole="button"
+                                            testID="new-session-goto-providers-btn"
+                                            onPress={() => router.push('/settings/providers')}
+                                            style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.divider }}
+                                        >
+                                            <Text style={{ color: theme.colors.text, fontSize: 13, fontWeight: '600' }}>配置大模型供应商 / API Key</Text>
+                                        </Pressable>
+                                    </View>
+                                </View>
+                            </View>
+                        )}
 
                         <View style={{ opacity: isOffline && Platform.OS !== 'ios' ? 0.4 : 1 }} pointerEvents={isOffline && Platform.OS !== 'ios' ? 'none' : 'auto'}>
                             <BubblePressable
@@ -2293,6 +2355,39 @@ function NewSessionScreen() {
                                         {offlineHelp}
                                         {'\n'}{t('newSession.switchMachinesHint')}
                                     </Text>
+                                </View>
+                            </View>
+                        )}
+                        {noAvailableModel && (
+                            <View testID="new-session-no-model-guide" style={[styles.offlineHelp, { alignItems: 'flex-start' }]}>
+                                <Ionicons name="key-outline" size={16} color={theme.colors.text} />
+                                <View style={{ flex: 1, gap: 8 }}>
+                                    <Text style={[styles.offlineHelpTitle, { color: theme.colors.text }]}>
+                                        当前电脑尚未连接可用模型
+                                    </Text>
+                                    <Text style={[styles.offlineHelpText, { color: theme.colors.textSecondary }]}>
+                                        请先完成 Codex / Claude / AGY 登录，或配置一个可用的 API Key 供应商后再开始会话。
+                                    </Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {Platform.OS === 'web' && isLocalDotWeb() && (
+                                            <Pressable
+                                                accessibilityRole="button"
+                                                testID="new-session-goto-local-dot-btn"
+                                                onPress={() => window.location.assign('/local-dot')}
+                                                style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, backgroundColor: '#2358bd' }}
+                                            >
+                                                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>登录 Codex / 连接模型</Text>
+                                            </Pressable>
+                                        )}
+                                        <Pressable
+                                            accessibilityRole="button"
+                                            testID="new-session-goto-providers-btn"
+                                            onPress={() => router.push('/settings/providers')}
+                                            style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.divider }}
+                                        >
+                                            <Text style={{ color: theme.colors.text, fontSize: 13, fontWeight: '600' }}>配置大模型供应商 / API Key</Text>
+                                        </Pressable>
+                                    </View>
                                 </View>
                             </View>
                         )}

@@ -11,7 +11,7 @@ vi.mock('react-native-mmkv', () => ({ MMKV: class {
 
 import {
     ANDROID_APK,
-    WEB_ENTRIES,
+    getWebEntries,
     SERVER_SETTINGS_DEEP_LINK,
     normalizeMobileRelayUrl,
     parseAccountPairingLink,
@@ -54,12 +54,26 @@ describe('mobileConnect helpers (existing mobile build compatible)', () => {
         expect(parseAccountPairingLink(`happy:///account?${keyB64Url}&server=https://example.com`).ok).toBe(false);
     });
 
-    it('opens the two Web homepages independently of the selected Relay', () => {
-        expect(WEB_ENTRIES.map(entry => entry.url)).toEqual([
+    it('derives Web homepages dynamically from configured Relay and current origin without hardcoding personal hosts', () => {
+        const fromRelay = getWebEntries({
+            publicRelayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay',
+            currentHref: 'http://127.0.0.1:18765/connect-mobile',
+        });
+        expect(fromRelay.map(entry => entry.url)).toEqual([
             'https://szsp.suitbim.com.cn:7100/happy/',
-            'https://desktop-8ut4p0p.taild92624.ts.net/happy/',
         ]);
-        for (const entry of WEB_ENTRIES) expect(parseAccountPairingLink(entry.url).ok).toBe(false);
+        const withCustomOrigin = getWebEntries({
+            publicRelayUrl: 'https://szsp.suitbim.com.cn:7100/home-relay',
+            currentHref: 'https://custom-lan.example.com/happy/connect-mobile',
+        });
+        expect(withCustomOrigin.map(entry => entry.url)).toEqual([
+            'https://szsp.suitbim.com.cn:7100/happy/',
+            'https://custom-lan.example.com/happy/',
+        ]);
+        for (const entry of withCustomOrigin) {
+            expect(entry.url).not.toContain('desktop-8ut4p0p');
+            expect(parseAccountPairingLink(entry.url).ok).toBe(false);
+        }
     });
 
     it('pins the HTTPS download to the signed build and rejects it as an account link', () => {

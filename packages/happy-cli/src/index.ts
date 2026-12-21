@@ -42,8 +42,16 @@ import { installAutomationCreateExitProof } from './daemon/automationCreate'
   installAutomationCreateExitProof()
   const args = process.argv.slice(2)
 
+  // If --version / -v is passed as the CLI flag - print version and exit immediately
+  // without initializing logs, settings, auth, daemon, or invoking Claude Code.
+  const isBareVersion = args.length > 0 && (args[0] === '--version' || args[0] === '-v');
+  if (isBareVersion) {
+    console.log(`happy version: ${packageJson.version}`);
+    process.exit(0);
+  }
+
   // If --version is passed - do not log, its likely daemon inquiring about our version
-  if (!args.includes('--version')) {
+  if (!args.includes('--version') && !args.includes('-v')) {
     logger.debug('Starting happy CLI with args: ', process.argv)
   }
 
@@ -51,7 +59,7 @@ import { installAutomationCreateExitProof } from './daemon/automationCreate'
   const subcommand = args[0]
   
   // Log which subcommand was detected (for debugging)
-  if (!args.includes('--version')) {
+  if (!args.includes('--version') && !args.includes('-v')) {
   }
 
   if (subcommand === 'doctor') {
@@ -864,6 +872,12 @@ ${chalk.bold('To clean up runaway processes:')} Use ${chalk.cyan('happy doctor c
       }
     }
 
+    // Show version immediately without touching settings, auth, daemon, or Claude Code
+    if (showVersion && !showHelp) {
+      console.log(`happy version: ${packageJson.version}`)
+      process.exit(0)
+    }
+
     // Add unknown args to claudeArgs
     if (unknownArgs.length > 0) {
       options.claudeArgs = [...(options.claudeArgs || []), ...unknownArgs]
@@ -941,7 +955,7 @@ ${chalk.bold.cyan('Claude Code Options (from `claude --help`):')}
     // Show version
     if (showVersion) {
       console.log(`happy version: ${packageJson.version}`)
-      // Don't exit - continue to pass --version to Claude Code
+      process.exit(0)
     }
 
     // Normal flow - auth and machine setup

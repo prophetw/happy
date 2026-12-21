@@ -475,6 +475,8 @@ export default function ModelProvidersSettingsScreen() {
     const [draft, setDraft] = React.useState<FormDraft>(() => createDraftFromPreset('deepseek-codex'));
     const [testing, setTesting] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
+    const [loginBusyExecutor, setLoginBusyExecutor] = React.useState<'codex' | 'claude' | 'agy' | null>(null);
+    const [loginFallbackUrl, setLoginFallbackUrl] = React.useState('');
     const [testResult, setTestResult] = React.useState<ModelProviderTestResult | null>(null);
     const [actionMessage, setActionMessage] = React.useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
@@ -513,6 +515,55 @@ export default function ModelProvidersSettingsScreen() {
         void reload();
         return () => { requestSeqRef.current++; };
     }, [reload]);
+
+    // Refresh executor auth status automatically when returning from an external browser OAuth callback.
+    React.useEffect(() => {
+        if (Platform.OS !== 'web' || activeTarget?.kind !== 'local-launcher') return;
+        const onFocus = () => { void reload(); };
+        window.addEventListener('focus', onFocus);
+        return () => window.removeEventListener('focus', onFocus);
+    }, [activeTarget, reload]);
+
+    const handleLocalOfficialLogin = async (executor: 'codex' | 'claude' | 'agy') => {
+        if (activeTarget?.kind !== 'local-launcher' || loginBusyExecutor) return;
+        setLoginBusyExecutor(executor);
+        setLoginFallbackUrl('');
+        setActionMessage(null);
+        const label = executor === 'codex' ? 'Codex' : executor === 'claude' ? 'Claude Code' : 'AGY';
+        try {
+            const startRes = await fetch('/api/local/executor/login', {
+                method: 'POST',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json', 'X-Happy-Local': '1' },
+                body: JSON.stringify({ executor }),
+            });
+            const startData = await startRes.json();
+            if (!startRes.ok || !startData.ok) {
+                throw new Error(startData.error || 'LOGIN_START_FAILED');
+            }
+            if (startData.alreadyAuthenticated) {
+                await reload();
+                setActionMessage({ kind: 'ok', text: `${label} 已登录，无需重复授权。` });
+                return;
+            }
+            if (startData.state?.authUrl) setLoginFallbackUrl(startData.state.authUrl);
+            setActionMessage({ kind: 'ok', text: `已启动 ${label} 官方登录，请在浏览器完成授权，回调后将自动刷新状态。` });
+            for (let i = 0; i < 90; i++) {
+                await new Promise((r) => setTimeout(r, 2000));
+                const stRes = await fetch('/api/local/status', { cache: 'no-store' });
+                const stData = await stRes.json().catch(() => null);
+                const loginState = stData?.executorLogins?.[executor];
+                if (loginState?.authUrl) setLoginFallbackUrl(loginState.authUrl);
+                if (!loginState || loginState.status !== 'pending') break;
+            }
+            await reload();
+            setLoginFallbackUrl('');
+        } catch (err) {
+            setActionMessage({ kind: 'error', text: err instanceof Error ? err.message : `${label} 登录未能完成，请重试。` });
+        } finally {
+            setLoginBusyExecutor(null);
+        }
+    };
 
     const protocolCompat = React.useMemo(
         () => describeProtocolCompatibility(draft.protocol),
@@ -855,6 +906,19 @@ export default function ModelProvidersSettingsScreen() {
                                                         </View>
                                                     )}
                                                     <View style={styles.row}>
+                                                        {activeTarget.kind === 'local-launcher' && exec?.installed && !exec.authenticated && !boundId && (
+                                                            <Pressable
+                                                                accessibilityRole="button"
+                                                                testID={`provider-official-login-${harness}`}
+                                                                disabled={!!loginBusyExecutor}
+                                                                style={[styles.primaryBtn, !!loginBusyExecutor && styles.dimmed]}
+                                                                onPress={() => void handleLocalOfficialLogin(harness)}
+                                                            >
+                                                                <Text style={styles.primaryBtnText}>
+                                                                    {loginBusyExecutor === harness ? '等待浏览器授权…' : `启动 ${HARNESS_LABELS[harness]} 官方登录`}
+                                                                </Text>
+                                                            </Pressable>
+                                                        )}
                                                         <Pressable
                                                             accessibilityRole="button"
                                                             style={[styles.chip, !boundId && styles.chipActive]}
@@ -898,10 +962,38 @@ export default function ModelProvidersSettingsScreen() {
                                                                     {exec.unavailableReason ? ` · ${exec.unavailableReason}` : ''}
                                                                 </Text>
                                                             </View>
-                                                            <ProviderStatusBadge tone={st.tone} label={st.label} testID={`provider-executor-status-${key}`} />
+                                                            <View style={styles.row}>
+                                                                {activeTarget.kind === 'local-launcher' && key === 'agy' && exec.installed && !exec.authenticated && (
+                                                                    <Pressable
+                                                                        accessibilityRole="button"
+                                                                        testID="provider-official-login-agy"
+                                                                        disabled={!!loginBusyExecutor}
+                                                                        style={[styles.primaryBtn, !!loginBusyExecutor && styles.dimmed]}
+                                                                        onPress={() => void handleLocalOfficialLogin('agy')}
+                                                                    >
+                                                                        <Text style={styles.primaryBtnText}>
+                                                                            {loginBusyExecutor === 'agy' ? '等待授权…' : '启动 AGY 登录'}
+                                                                        </Text>
+                                                                    </Pressable>
+                                                                )}
+                                                                <ProviderStatusBadge tone={st.tone} label={st.label} testID={`provider-executor-status-${key}`} />
+                                                            </View>
                                                         </View>
                                                     );
                                                 })}
+                                            </View>
+                                        )}
+                                        {!!loginFallbackUrl && (
+                                            <View style={styles.noticeBox}>
+                                                <Text style={styles.bodyText}>
+                                                    如浏览器未自动弹出，请点击：
+                                                    <Text
+                                                        style={{ color: '#2563eb', textDecorationLine: 'underline' }}
+                                                        onPress={() => window.open(loginFallbackUrl, '_blank', 'noopener')}
+                                                    >
+                                                        打开官方登录授权页
+                                                    </Text>
+                                                </Text>
                                             </View>
                                         )}
                                         <View style={styles.row}>

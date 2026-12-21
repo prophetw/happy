@@ -10,16 +10,14 @@ import { requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, loadDotsW
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 
 import { local, wait, type Host, type Local } from '@/sync/windowsDot';
-import { useLocalSetting } from '@/sync/storage';
 import { StartLocalDot } from '@/components/dots/StartLocalDot';
 
 export default function LocalDot() {
     const auth = useAuth();
-    const simple = useLocalSetting('menuMode') === 'simple';
     const { id } = useProfile();
     if (!isLocalDotWeb() || !auth.credentials?.token)
         return <Text onPress={() => window.location.assign('/')}>请从本机 Happy 网页登录后继续</Text>;
-    if (simple && !new URLSearchParams(location.search).has('advanced'))
+    if (!new URLSearchParams(location.search).has('advanced'))
         return <StartLocalDot key={id} account={id} token={auth.credentials.token} />;
     return <Setup key={id} account={id} token={auth.credentials.token} />;
 }
@@ -121,7 +119,11 @@ function Setup({ account, token }: { account: string; token: string }) {
         if (current()) location.replace(url.href);
     }
     async function login() {
-        await local('codex/login', { account });
+        const started = await local('executor/login', { executor: 'codex', account });
+        if (started.alreadyAuthenticated) {
+            await refresh();
+            return;
+        }
         for (let i = 0; i < 90 && current(); i++) {
             await wait(2000);
             const data: Local = await local('status');

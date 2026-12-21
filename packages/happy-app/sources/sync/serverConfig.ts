@@ -71,6 +71,7 @@ export function setVerifiedRelayIdentity(serverUrl: string, identity: VerifiedRe
 export interface HappyInjectedConfig {
     serverUrl?: string;
     publicRelayUrl?: string;
+    defaultProjectDir?: string;
     localProvidersApi?: boolean;
     localDot?: boolean;
     localSetupAvailable?: boolean;
@@ -101,6 +102,12 @@ export function isLocalClientWeb(): boolean {
 export function isLocalDotWeb(): boolean {
     return isLocalClientWeb() && getInjectedHappyConfig()?.runtimeMode === 'windows'
         && getInjectedHappyConfig()?.localDot === true;
+}
+
+export function getLocalDefaultProjectDir(): string | null {
+    if (typeof window === 'undefined') return null;
+    const raw = getInjectedHappyConfig()?.defaultProjectDir;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
 export function openLocalClientSetup(): boolean {

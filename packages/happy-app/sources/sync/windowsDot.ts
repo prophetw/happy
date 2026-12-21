@@ -2,12 +2,52 @@ import type { WorkerRegistrationItem } from '@/auth/automationApproval';
 
 export type Host = { workspaceId: string; sessionId: string; count: number; error?: string };
 export type Profile = { id: string; name: string; protocol: string; baseUrl: string; defaultModel: string; hasApiKey: boolean };
+export type LocalExecutorStatus = {
+    installed?: boolean;
+    bundled?: boolean;
+    version?: string | null;
+    executable: boolean;
+    boundProviderId?: string | null;
+    boundProviderName?: string | null;
+    authSource?: string;
+    authenticated: boolean;
+    boundModel?: string | null;
+    unavailableReason?: string | null;
+};
+export type ExecutorLoginState = { status: 'idle' | 'pending' | 'completed' | 'failed'; authUrl?: string; error?: string; updatedAt?: string };
 export type Local = {
-    worker: { registration: WorkerRegistrationItem['registration']; status?: { paired: boolean; bindingState: string; providers: { profiles: Profile[] }; machineID: string; userID: string; workerID: string;
-        enrollment?: WorkerRegistrationItem; projectMapping: { effectiveProjectDir: string };
-        executors: { codex: { executable: boolean; boundProviderId?: string; authSource?: string; authenticated: boolean; boundModel?: string } } } };
+    worker: {
+        registration: WorkerRegistrationItem['registration'];
+        enrollment?: WorkerRegistrationItem | null;
+        status?: {
+            paired: boolean;
+            bindingState: string;
+            providers: { profiles: Profile[] };
+            machineID: string;
+            userID: string;
+            workerID: string;
+            enrollment?: WorkerRegistrationItem | null;
+            workerProcess?: { running: boolean; pid: number | null };
+            relayConnection?: { checked: boolean; connected: boolean; machineId?: string | null };
+            projectMapping: { effectiveProjectDir: string; windowsProjectDir?: string };
+            executors: {
+                codex: LocalExecutorStatus;
+                claude?: LocalExecutorStatus;
+                agy?: LocalExecutorStatus;
+                codebuddy?: LocalExecutorStatus;
+            };
+        };
+    };
     pairState?: { status: string };
-    probeError?: { code: string }; localHost?: Host; codexLogin: string; launcherIntent: { workerDesired: string; updatedAt: string };
+    probeError?: { code: string };
+    localHost?: Host;
+    codexLogin: string;
+    executorLogins?: {
+        codex: ExecutorLoginState;
+        claude: ExecutorLoginState;
+        agy: ExecutorLoginState;
+    };
+    launcherIntent: { workerDesired: string; updatedAt: string };
 };
 export const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export async function local(path: string, body?: object) {

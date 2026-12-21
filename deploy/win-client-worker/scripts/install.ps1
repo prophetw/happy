@@ -1011,6 +1011,8 @@ if ($resolvedRuntimeMode -eq "windows") {
         throw "Native Windows Worker identity init failed: $($initRes.Output)"
     }
     Write-Host "  $($initRes.Output)"
+    # Normalize child file owners created under an elevated Admin token back to the current user SID
+    Harden-WindowsPrivateDirAcl $winStateDir | Out-Null
 } else {
     Write-Host "[5/6] Initializing isolated Worker Ed25519 identity inside WSL2 ext4..."
     $wslConfigPath = Convert-ToWslPath $configPath

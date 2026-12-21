@@ -3,6 +3,7 @@ import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
 import { automationApprovalApi } from '@/auth/automationApproval';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
+import { useNewSessionDraft } from '@/hooks/useNewSessionDraft';
 import { getServerUrl } from '@/sync/serverConfig';
 import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
@@ -12,14 +13,19 @@ import { readDotsWorkspace } from '@/sync/dotsWorkspaceRead';
 import { requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, loadDotsWorkspaceCommandStates,
     saveDotsWorkspaceCommand, settleDotsWorkspaceCommand } from '@/sync/dotsWorkspaceCommand';
 
-async function assistant(host: Host, check: () => void) {
+async function assistant(host: Host, check: () => void, custom?: { name: string; instruction: string }) {
     const scope = { serverUrl: getServerUrl(), workspaceId: host.workspaceId, sessionId: host.sessionId, encryption: sync.encryption };
     await sync.ensureSessionReady(host.sessionId);
     const meta = readTestloopDotsMetadata(storage.getState().sessions[host.sessionId]?.metadata);
     if (meta?.kind !== 'workspace' || meta.workspaceId !== host.workspaceId) throw Error('mismatch');
     const snapshot = await readDotsWorkspace(host.sessionId, { schemaVersion: 1, action: 'list',
         workspaceId: host.workspaceId, requestId: crypto.randomUUID() });
-    const command = personalAssistant(host.workspaceId);
+    const baseCommand = personalAssistant(host.workspaceId);
+    const command = {
+        ...baseCommand,
+        name: custom?.name?.trim() || baseCommand.name,
+        instruction: custom?.instruction?.trim() || baseCommand.instruction,
+    };
     const existing = snapshot.dots.find(d => d.id === command.requestId) ?? snapshot.dots[0];
     if (existing) return existing.sessionId;
     if (host.count) throw Error('create');
@@ -53,10 +59,11 @@ const hints: Record<string, string> = {
     approval: '登记未获确认。请在高级设置核对本机审批状态，再重试。',
     create: '还未确认助手状态。请重试以查询原请求，或到高级设置查看本机工作台。',
     model: '模型连接失败。请检查地址、模型名称、密钥和额度，或选择其他模型。',
-    login: '尚未完成 Codex 登录。请完成浏览器授权后重试，也可以填写模型配置。',
+    login: '尚未完成浏览器登录授权。请完成登录后返回此页（会自动刷新），也可以改用 API Key 配置。',
     STATE_ACL_EPERM: '本机权限异常。请在高级设置中修复权限后重试。',
     DOT_CODEX_REQUIRED: 'Codex 暂时无法使用此模型。请检查登录、网络和模型权限。',
     host: '本机助手还未连上。请检查网络和本机运行状态后重试，无需重复配对。',
+    projectDir: '工作目录无效。请填写本机存在的磁盘路径（例如 D:\\my-workspace）。',
 };
 
 export function StartLocalDot({ account, token }: { account: string; token: string }) {
@@ -65,32 +72,53 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [state, set] = React.useState<Local>();
     const [busy, progress] = React.useState('正在检查本机');
     const [error, warn] = React.useState('');
-    const [change, showModels] = React.useState(false);
-    const [base, setBase] = React.useState('');
-    const [model, setModel] = React.useState('');
+    const [showApiKeyForm, setShowApiKeyForm] = React.useState(false);
+    const [projectDirInput, setProjectDirInput] = React.useState('');
+    const [base, setBase] = React.useState('https://api.deepseek.com');
+    const [model, setModel] = React.useState('deepseek-flash');
     const [key, setKey] = React.useState('');
+    const [dotName, setDotName] = React.useState('个人助手');
+    const [dotInstruction, setDotInstruction] = React.useState('负责对话、记忆和待办。用户明确要求派活时交给本机 Worker，跟踪回执并如实汇报。');
+    const [loginAuthUrl, setLoginAuthUrl] = React.useState('');
     const alive = React.useRef(false);
     const lock = React.useRef(false);
     const check = () => {
         if (!alive.current || !account || new URL(getServerUrl()).origin !== location.origin || storage.getState().profile.id !== account) throw Error('mismatch');
     };
-    const api = automationApprovalApi(getServerUrl(), () => { check(); return 'Bearer ' + token; });
-    const inspect = async (probe = false): Promise<Local> => {
+    const api = React.useMemo(
+        () => automationApprovalApi(getServerUrl(), () => { check(); return 'Bearer ' + token; }),
+        [account, token],
+    );
+    const inspect = async (probe = false, allowDirChange = false): Promise<Local> => {
         check();
         const data: Local = await local(probe ? 'status?probe=1' : 'status');
         check();
         if (data.probeError || !data.worker.status) throw Error(data.probeError?.code || 'host');
-        verifyComputer(state ?? data, data, account);
+        if (!allowDirChange && state) {
+            verifyComputer(state, data, account);
+        } else {
+            verifyComputer(data, data, account);
+        }
         set(data);
+        const dir = data.worker.status.projectMapping.effectiveProjectDir;
+        if (dir) {
+            setProjectDirInput((prev) => prev || dir);
+            useNewSessionDraft.getState().setPath(dir);
+        }
         return data;
     };
+
     React.useEffect(() => {
         alive.current = true;
         if (account) sessionStorage.setItem('dot-visit-' + account, '1');
         if (account) void inspect(true).then(async data => {
             const st = data.worker.status!;
-            if (!st.executors.codex.executable && !preferredProfile(st)) showModels(true);
-            else if (new URLSearchParams(location.search).has('resume') && st.paired && data.localHost?.count
+            const dir = st.projectMapping.effectiveProjectDir;
+            if (dir) {
+                setProjectDirInput(dir);
+                useNewSessionDraft.getState().setPath(dir);
+            }
+            if (new URLSearchParams(location.search).has('resume') && st.paired && data.localHost?.count
                 && !data.localHost.error && data.launcherIntent.workerDesired !== 'stopped') {
                 const session = await assistant(data.localHost, check);
                 check();
@@ -100,11 +128,36 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         return () => { alive.current = false; };
     }, [account, token]);
 
-    async function authorize(data: Local) {
-        let worker = data.worker.status!;
+    // Auto-refresh when returning from browser OAuth callback.
+    React.useEffect(() => {
+        const onFocus = () => {
+            if (!alive.current || lock.current) return;
+            void inspect(true).catch(() => {});
+        };
+        window.addEventListener('focus', onFocus);
+        return () => window.removeEventListener('focus', onFocus);
+    }, [account, token, state]);
+
+    async function authorize(data: Local, desiredDir?: string): Promise<Local> {
+        let currentData = data;
+        let worker = currentData.worker.status!;
+
+        // Allow updating the authorized working directory before enrollment/approval.
+        const trimmedDir = desiredDir?.trim();
+        if (trimmedDir && trimmedDir !== worker.projectMapping.effectiveProjectDir && !worker.enrollment) {
+            if (!/^[A-Za-z]:[\\/]/.test(trimmedDir) || trimmedDir.startsWith('\\\\')) {
+                throw Error('projectDir');
+            }
+            progress('正在保存授权工作目录');
+            await local('config', { windowsProjectDir: trimmedDir });
+            currentData = await inspect(true, true);
+            worker = currentData.worker.status!;
+            useNewSessionDraft.getState().setPath(worker.projectMapping.effectiveProjectDir);
+        }
+
         if (!worker.paired) {
             progress('正在连接这台电脑');
-            if (data.pairState?.status === 'waiting') throw Error('pair');
+            if (currentData.pairState?.status === 'waiting') throw Error('pair');
             const pair = await local('pair/start', {});
             const url = new URL(pair.connectUrl);
             check();
@@ -116,138 +169,420 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                 const next = await local('pair/status');
                 if (next.status !== 'waiting') break;
             }
-            worker = (await inspect()).worker.status!;
+            currentData = await inspect(true);
+            worker = currentData.worker.status!;
             if (!worker.paired) throw Error('pair');
         }
-        progress('正在核对本机和工作目录');
+
+        progress('正在核对本机与授权工作目录');
         if (!worker.enrollment) {
             check();
             const submitted = await local('worker/enroll', {});
-            worker = (await inspect()).worker.status!;
+            currentData = await inspect(true);
+            worker = currentData.worker.status!;
             if (!submitted.enrollment?.id || worker.enrollment?.id !== submitted.enrollment.id) throw Error('mismatch');
         }
-        const identity = data.worker.registration.publicKey;
+
+        const identity = currentData.worker.registration.publicKey;
         const match = (await api.listWorkerRegistrations()).find(r => r.id === worker.enrollment?.id);
         let item = await verifyRegistration(worker, identity, match);
         if (item.state === 'pending') {
+            progress('正在批准这台电脑');
             check();
             item = await verifyRegistration(worker, identity, await api.approveWorkerRegistration(item));
+            // Sync approved state back to local worker status immediately so UI never stays on pending.
+            currentData = await inspect(true);
+            worker = currentData.worker.status!;
         }
         if (item.state !== 'approved') throw Error('approval');
+
+        if (!worker.workerProcess?.running) {
+            progress('正在启动本机 Worker');
+            await local('worker/start', {});
+            for (let i = 0; i < 12; i++) {
+                await wait(800);
+                currentData = await inspect(false);
+                if (currentData.worker.status?.workerProcess?.running) break;
+            }
+        }
+        return currentData;
     }
 
-    async function connect(mode: 'existing' | 'login' | 'custom', selected?: Profile) {
+    async function runOfficialLogin(executor: 'codex' | 'claude' | 'agy', { autoContinueDot = false } = {}) {
+        if (!state || lock.current) return;
+        lock.current = true;
+        setLoginAuthUrl('');
+        warn('');
+        try {
+            let data = await inspect(true);
+            const intent = state.launcherIntent;
+            if (data.launcherIntent.workerDesired === 'stopped'
+                && (intent.workerDesired !== 'stopped' || data.launcherIntent.updatedAt !== intent.updatedAt)) {
+                throw Error('stopped');
+            }
+            if (executor === 'codex') {
+                data = await authorize(data, projectDirInput);
+                const codex = data.worker.status!.executors.codex;
+                if (codex.boundProviderId) {
+                    await local('providers/bind', { harness: 'codex', profileId: null });
+                    data = await inspect(true);
+                }
+            }
+            const label = executor === 'codex' ? 'Codex' : executor === 'claude' ? 'Claude Code' : 'AGY';
+            progress(`正在启动 ${label} 官方登录`);
+            const started = await local('executor/login', { executor, account });
+            if (!started.alreadyAuthenticated) {
+                if (started.state?.authUrl) setLoginAuthUrl(started.state.authUrl);
+                progress(`请在浏览器完成 ${label} 登录，授权回调后会自动刷新继续`);
+                for (let i = 0; i < 95; i++) {
+                    await wait(1800);
+                    const next = await inspect(false);
+                    const loginState = next.executorLogins?.[executor];
+                    if (loginState?.authUrl) setLoginAuthUrl(loginState.authUrl);
+                    if (loginState?.status !== 'pending') break;
+                }
+            }
+            data = await inspect(true);
+            const execStatus = data.worker.status!.executors[executor];
+            if (!execStatus?.authenticated || (executor === 'codex' && !execStatus.executable)) {
+                throw Error('login');
+            }
+            setLoginAuthUrl('');
+            if (autoContinueDot && executor === 'codex') {
+                await ensureDotHostAndMaybeOpen(data, intent, false);
+            }
+        } catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? '登录未完成，请完成浏览器授权后点击刷新，或改用 API Key 配置。');
+        } finally {
+            progress('');
+            lock.current = false;
+        }
+    }
+
+    async function ensureDotHostAndMaybeOpen(data: Local, intent: Local['launcherIntent'], openDotNow: boolean) {
+        let ready = data;
+        if (!ready.localHost?.sessionId || ready.localHost.error) {
+            progress('正在启动本地 Dot 工作台');
+            await local('dot/start', { account, expectedIntent: intent });
+            for (let i = 0; i < 30 && (!ready.localHost?.sessionId || ready.localHost.error); i++) {
+                await wait(1200);
+                ready = await inspect(false);
+            }
+        }
+        if (!ready.localHost?.sessionId || ready.localHost.error) throw Error('host');
+        if (openDotNow) {
+            progress('正在创建并打开你的首个 Dot');
+            const session = await assistant(ready.localHost, check, { name: dotName, instruction: dotInstruction });
+            await sync.ensureSessionReady(session);
+            check();
+            useNewSessionDraft.getState().setPath(ready.worker.status!.projectMapping.effectiveProjectDir);
+            localStorage.setItem('local-dot-intro-' + account, 'seen');
+            location.replace('/session/' + encodeURIComponent(session));
+        }
+    }
+
+    async function enableComputerOnly() {
+        if (!state || lock.current) return;
+        lock.current = true;
+        warn('');
+        try {
+            const data = await inspect(true);
+            const intent = state.launcherIntent;
+            if (data.launcherIntent.workerDesired === 'stopped'
+                && (intent.workerDesired !== 'stopped' || data.launcherIntent.updatedAt !== intent.updatedAt)) {
+                throw Error('stopped');
+            }
+            const ready = await authorize(data, projectDirInput);
+            const st = ready.worker.status!;
+            const hasModel = st.executors.codex.executable || Boolean(preferredProfile(st));
+            if (hasModel) {
+                await ensureDotHostAndMaybeOpen(ready, intent, false);
+            }
+        } catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? '操作未完成，请检查网络后重试。需要核对运行状态时可打开高级设置。');
+        } finally {
+            progress('');
+            lock.current = false;
+        }
+    }
+
+    async function connectApiKeyOrExisting(mode: 'existing' | 'custom', selected?: Profile, openDotNow = false) {
         if (!state || lock.current) return;
         lock.current = true;
         progress('正在检查本机');
         warn('');
         try {
-            const data = await inspect();
+            let data = await inspect(true);
             const intent = state.launcherIntent;
-            if (data.launcherIntent.workerDesired === 'stopped' && (intent.workerDesired !== 'stopped' || data.launcherIntent.updatedAt !== intent.updatedAt)) throw Error('stopped');
-            await authorize(data);
+            if (data.launcherIntent.workerDesired === 'stopped'
+                && (intent.workerDesired !== 'stopped' || data.launcherIntent.updatedAt !== intent.updatedAt)) {
+                throw Error('stopped');
+            }
+            data = await authorize(data, projectDirInput);
             check();
             progress('正在验证模型连接');
-            const current = (await inspect()).worker.status!;
+            const current = (await inspect(true)).worker.status!;
             const codex = current.executors.codex;
-            if (mode === 'login') {
-                if (codex.boundProviderId) throw Error('login');
-                await local('codex/login', { account });
-                progress('请在浏览器完成 Codex 登录');
-                for (let i = 0; i < 95; i++) {
-                    await wait(2000);
-                    const next = await inspect();
-                    if (next.codexLogin !== 'pending') break;
-                }
-                if (!(await inspect(true)).worker.status!.executors.codex.executable) throw Error('login');
-            } else {
-                const profile = selected ?? preferredProfile(current);
-                if (!selected && mode === 'existing' && profile?.id !== preferredProfile(state.worker.status!)?.id) throw Error('model');
-                if (mode === 'custom' || profile) {
-                    const payload = mode === 'custom' ? { id: 'dot-' + crypto.randomUUID(), name: model.trim(), preset: 'custom',
-                        protocol: 'openai-responses', baseUrl: base.trim(), defaultModel: model.trim(), models: [model.trim()], apiKey: key.trim(), bindToHarness: 'codex' }
-                        : { profileId: profile!.id, baseUrl: profile!.baseUrl, protocol: profile!.protocol, defaultModel: profile!.defaultModel };
-                    try {
-                        await local('providers/test', payload);
-                        check();
-                        if (mode === 'custom') {
-                            await local('providers', payload);
-                            setKey('');
-                        } else if (codex.boundProviderId !== profile!.id) await local('providers/bind', { harness: 'codex', profileId: profile!.id });
-                    } catch { throw Error('model'); }
-                } else if (!codex.executable || codex.boundProviderId) throw Error('model');
+            const profile = selected ?? preferredProfile(current);
+            if (mode === 'custom' || profile) {
+                const payload = mode === 'custom'
+                    ? {
+                        id: 'dot-' + crypto.randomUUID(),
+                        name: model.trim(),
+                        preset: 'custom',
+                        protocol: 'openai-responses',
+                        baseUrl: base.trim(),
+                        defaultModel: model.trim(),
+                        models: [model.trim()],
+                        apiKey: key.trim(),
+                        bindToHarness: 'codex',
+                    }
+                    : {
+                        profileId: profile!.id,
+                        baseUrl: profile!.baseUrl,
+                        protocol: profile!.protocol,
+                        defaultModel: profile!.defaultModel,
+                    };
+                try {
+                    await local('providers/test', payload);
+                    check();
+                    if (mode === 'custom') {
+                        await local('providers', payload);
+                        setKey('');
+                        setShowApiKeyForm(false);
+                    } else if (codex.boundProviderId !== profile!.id) {
+                        await local('providers/bind', { harness: 'codex', profileId: profile!.id });
+                    }
+                } catch { throw Error('model'); }
+            } else if (!codex.executable || codex.boundProviderId) {
+                throw Error('model');
             }
-            progress('正在启动本机助手');
-            let ready = await inspect();
-            if (!ready.localHost?.sessionId) {
-                check();
-                await local('dot/start', { account, expectedIntent: intent });
-            }
-            for (let i = 0; i < 30 && (!ready.localHost?.sessionId || ready.localHost.error); i++) {
-                await wait(1200);
-                ready = await inspect();
-            }
-            if (!ready.localHost?.sessionId || ready.localHost.error) throw Error('host');
-            progress('正在打开个人助手');
-            const session = await assistant(ready.localHost, check);
-            await sync.ensureSessionReady(session);
-            check();
-            localStorage.setItem('local-dot-intro-' + account, 'seen');
-            location.replace('/session/' + encodeURIComponent(session));
+            const afterModel = await inspect(true);
+            await ensureDotHostAndMaybeOpen(afterModel, intent, openDotNow);
         } catch (e) {
             const code = e instanceof Error ? e.message : '';
-            if (['model', 'login', 'DOT_CODEX_REQUIRED'].includes(code)) showModels(true);
+            if (['model', 'DOT_CODEX_REQUIRED'].includes(code)) setShowApiKeyForm(true);
             warn(hints[code] ?? '操作未完成，请检查网络后重试。需要核对运行状态时可打开高级设置。');
-        } finally { progress(''); lock.current = false; }
+        } finally {
+            progress('');
+            lock.current = false;
+        }
     }
 
     const worker = state?.worker.status;
     const profile = worker && preferredProfile(worker);
     const codex = worker?.executors.codex;
+    const claude = worker?.executors.claude;
+    const agy = worker?.executors.agy;
     const stopped = state?.launcherIntent.workerDesired === 'stopped';
-    const body = { color: colors.text, fontSize: 16, lineHeight: 24 };
-    const hint = { color: colors.textSecondary, fontSize: 14, lineHeight: 22 };
-    const button = (label: string, action: () => void, main = false, disabled = false) =>
-        <Pressable key={label} accessibilityRole="button" disabled={!!busy || disabled} onPress={action}
-            style={{ padding: main ? 15 : 9, borderRadius: 12, opacity: disabled ? 0.5 : 1, backgroundColor: main ? '#2358bd' : colors.surface }}>
-            <Text style={{ color: main ? 'white' : colors.text, textAlign: 'center', fontSize: 16, fontWeight: '600' }}>{label}</Text>
+    const isPaired = Boolean(worker?.paired);
+    const isApproved = worker?.enrollment?.state === 'approved';
+    const isWorkerRunning = Boolean(worker?.workerProcess?.running);
+    const computerReady = isPaired && isApproved && isWorkerRunning && !stopped;
+    const modelReady = Boolean(codex?.executable || profile);
+    const dotReady = Boolean(state?.localHost?.sessionId && !state.localHost.error && (state.localHost.count ?? 0) > 0);
+
+    const activeStep = !computerReady ? 0 : !modelReady ? 1 : !dotReady ? 2 : 3;
+    const stepLabels = ['1. 启用这台电脑', '2. 连接模型', '3. 创建首个 Dot', '4. 开始使用'];
+
+    const body = { color: colors.text, fontSize: 15, lineHeight: 23 };
+    const hint = { color: colors.textSecondary, fontSize: 13, lineHeight: 20 };
+    const card = {
+        padding: 16,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: colors.divider,
+        backgroundColor: colors.surface,
+        gap: 12,
+    };
+    const button = (label: string, action: () => void, main = false, disabled = false, testID?: string) =>
+        <Pressable key={label} testID={testID} accessibilityRole="button" disabled={!!busy || disabled} onPress={action}
+            style={{
+                paddingVertical: main ? 14 : 10,
+                paddingHorizontal: 14,
+                borderRadius: 11,
+                opacity: (!!busy || disabled) ? 0.55 : 1,
+                borderWidth: main ? 0 : 1,
+                borderColor: colors.divider,
+                backgroundColor: main ? '#2358bd' : colors.surfaceHigh,
+            }}>
+            <Text style={{ color: main ? 'white' : colors.text, textAlign: 'center', fontSize: main ? 16 : 14, fontWeight: '600' }}>{label}</Text>
         </Pressable>;
-    const input = (label: string, value: string, update: (v: string) => void, secret = false) =>
-        <TextInput key={label} accessibilityLabel={label} placeholder={label} value={value} editable={!busy}
+    const input = (label: string, value: string, update: (v: string) => void, secret = false, testID?: string) =>
+        <TextInput key={label} testID={testID} accessibilityLabel={label} placeholder={label} value={value} editable={!busy}
             secureTextEntry={secret} onChangeText={update} autoCapitalize="none" autoCorrect={false}
             placeholderTextColor={colors.input.placeholder}
             style={{ ...body, borderWidth: 1, borderColor: colors.divider, padding: 12, borderRadius: 10 }} />;
-    const confirm = stopped ? '确认重新启动' : !worker?.paired || !worker.enrollment ? '同意并启用本机' : '确认并继续';
+
     return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 24, alignItems: 'center', flexGrow: 1, justifyContent: 'center' }}>
-        <View style={{ width: '100%', maxWidth: 520, gap: 14 }}>
-            <Text style={hint}>Happy　/　Windows</Text>
-            <Text style={{ ...body, fontSize: 30, lineHeight: 38, fontWeight: '700' }}>开始使用 Dot</Text>
-            {worker && <>
-                <Text style={body}>Dot 负责对话、记忆和待办。确认后会连接当前账号，登记并批准这台电脑，启动本地助手。其他已登录设备也可访问会话、派发任务。</Text>
-                <Text style={hint}>Worker 以你的 Windows 权限执行，默认工作目录为{worker.projectMapping.effectiveProjectDir}。请逐次核对命令后再授权。</Text>
-                <Text style={hint}>会话经远端服务同步。对话、相关记忆与任务内容会发送给所选模型，连接测试与使用可能按你的账号计费。</Text>
-                {stopped && <Text style={body}>你已手动停止本机，确认后才会重新启动。</Text>}
-            </>}
-            {!!busy && <Text accessibilityLiveRegion="polite" style={body}>{busy}…</Text>}
-            {!!error && <Text accessibilityRole="alert" style={{ ...body, color: '#bc4538' }}>{error}</Text>}
-            {!busy && worker && (change ? <>
-                <Text style={{ ...body, fontWeight: '600' }}>选择模型</Text>
-                {!codex?.boundProviderId && button(confirm + '，登录 Codex', () => connect('login'))}
-                {worker.providers.profiles.filter(p => p.hasApiKey && p.protocol === 'openai-responses').map(p =>
-                    button(confirm + '，使用 ' + p.name + ' · ' + p.defaultModel, () => connect('existing', p)))}
-                <Text style={hint}>或连接支持 Responses 的供应商，密钥保存在本机。</Text>
-                {input('服务地址（含 /v1）', base, setBase)}
-                {input('模型名称', model, setModel)}
-                {input('API 密钥', key, setKey, true)}
-                {button(confirm + '，测试并使用此模型', () => connect('custom'), true, !(base.trim() && model.trim() && key.trim()))}
-                {(profile || codex?.executable) && button('返回当前模型', () => showModels(false))}
-            </> : <>
-                <Text style={body}>使用 {profile ? profile.name + ' · ' + profile.defaultModel : '已登录的 Codex'}</Text>
-                {button(confirm, () => connect('existing'), true)}
-                {button('切换模型', () => showModels(true))}
-            </>)}
-            {!busy && <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center' }}>
-                {error && button('重新检查', () => location.reload())}
+        <View style={{ width: '100%', maxWidth: 560, gap: 16 }}>
+            <Text style={hint}>Happy　/　Windows 本机引导</Text>
+            <Text style={{ ...body, fontSize: 28, lineHeight: 36, fontWeight: '700' }}>
+                {activeStep === 0 ? '启用这台电脑' : activeStep === 1 ? '连接可用模型' : activeStep === 2 ? '创建你的首个 Dot' : '已就绪，开始使用'}
+            </Text>
+
+            <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+                {stepLabels.map((label, i) => {
+                    const done = i < activeStep || (i === 3 && dotReady);
+                    const currentStep = i === activeStep;
+                    return (
+                        <View key={label} style={{
+                            paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999,
+                            backgroundColor: done ? '#166534' : currentStep ? '#2358bd' : colors.surfaceHigh,
+                        }}>
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: (done || currentStep) ? '#ffffff' : colors.textSecondary }}>
+                                {done ? '✓ ' : ''}{label}
+                            </Text>
+                        </View>
+                    );
+                })}
+            </View>
+
+            {!!busy && <View style={card}>
+                <Text accessibilityLiveRegion="polite" style={{ ...body, fontWeight: '600' }}>{busy}…</Text>
+                {!!loginAuthUrl && (
+                    <Text style={hint}>
+                        如果浏览器没有自动弹出，请打开授权页面完成登录：
+                        <Text onPress={() => window.open(loginAuthUrl, '_blank', 'noopener')} style={{ color: '#2563eb', textDecorationLine: 'underline' }}>
+                            打开官方登录页
+                        </Text>
+                    </Text>
+                )}
+            </View>}
+
+            {!!error && <View style={{ ...card, borderColor: '#dc2626' }}>
+                <Text accessibilityRole="alert" style={{ ...body, color: '#dc2626' }}>{error}</Text>
+            </View>}
+
+            {!busy && worker && activeStep === 0 && (
+                <View style={card} testID="local-dot-step-enable">
+                    <Text style={body}>
+                        一次确认即可完成本机连接、Control 登记、批准并启动本机 Worker（已完成的步骤会自动跳过）。
+                    </Text>
+                    <Text style={hint}>
+                        Worker 将按你当前 Windows 用户的权限在下方授权目录内执行任务。其他已登录你 Happy 账号的设备也可查看会话并派发任务。
+                    </Text>
+                    <Text style={{ ...body, fontWeight: '600' }}>授权工作目录</Text>
+                    {worker.enrollment ? (
+                        <Text selectable style={{ ...body, padding: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
+                            {worker.projectMapping.effectiveProjectDir}
+                        </Text>
+                    ) : (
+                        input('例如 D:\\happy-workspace', projectDirInput, setProjectDirInput, false, 'local-dot-project-dir-input')
+                    )}
+                    <Text style={hint}>
+                        状态：配对 {isPaired ? '✓' : '待完成'} · 登记批准 {isApproved ? '✓' : (worker.enrollment?.state || '待完成')} · Worker {isWorkerRunning ? '运行中 ✓' : (stopped ? '已手动停止' : '待启动')}
+                    </Text>
+                    {!modelReady ? (
+                        <>
+                            {button(stopped ? '确认重启本机并登录 Codex（推荐）' : '同意并启用这台电脑，登录 Codex（推荐）', () => void runOfficialLogin('codex', { autoContinueDot: false }), true, false, 'local-dot-enable-codex-btn')}
+                            {button(stopped ? '仅重新启动这台电脑（稍后配模型）' : '同意并先启用这台电脑', () => void enableComputerOnly(), false, false, 'local-dot-enable-only-btn')}
+                        </>
+                    ) : (
+                        button(stopped ? '确认重新启动并继续' : '同意并启用这台电脑', () => void enableComputerOnly(), true, false, 'local-dot-enable-btn')
+                    )}
+                </View>
+            )}
+
+            {!busy && worker && activeStep === 1 && (
+                <View style={card} testID="local-dot-step-model">
+                    <Text style={body}>
+                        这台电脑已启用并在线。连接一个可用模型后即可创建你的首个 Dot（内置 Codex 可直接用 ChatGPT 账号登录，免填 API Key）。
+                    </Text>
+                    {button('登录 Codex（推荐）', () => void runOfficialLogin('codex', { autoContinueDot: true }), true, false, 'local-dot-codex-login-primary-btn')}
+
+                    {(claude?.installed || agy?.installed) && (
+                        <View style={{ gap: 8, paddingTop: 4 }}>
+                            <Text style={{ ...hint, fontWeight: '600' }}>本机自动发现的其他模型 CLI（自动复用已登录态，无需重复授权）</Text>
+                            {claude?.installed && (
+                                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                    <Text style={hint}>Claude Code：{claude.authenticated ? '已登录，可直接用于新会话 ✓' : '已安装，未登录'}</Text>
+                                    {!claude.authenticated && button('登录 Claude', () => void runOfficialLogin('claude'), false, false, 'local-dot-claude-login-btn')}
+                                </View>
+                            )}
+                            {agy?.installed && (
+                                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                    <Text style={hint}>AGY (Antigravity)：{agy.authenticated ? '已登录，可直接用于新会话 ✓' : '已安装，未登录'}</Text>
+                                    {!agy.authenticated && button('登录 AGY', () => void runOfficialLogin('agy'), false, false, 'local-dot-agy-login-btn')}
+                                </View>
+                            )}
+                        </View>
+                    )}
+
+                    {worker.providers.profiles.filter(p => p.hasApiKey && p.protocol === 'openai-responses').map(p =>
+                        button('复用已保存供应商：' + p.name + ' · ' + p.defaultModel, () => void connectApiKeyOrExisting('existing', p, false), false)
+                    )}
+
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {button(showApiKeyForm ? '收起 API Key 配置' : '使用 API Key 配置（DeepSeek / OpenAI / 自定义）', () => setShowApiKeyForm(v => !v), false, false, 'local-dot-toggle-apikey-btn')}
+                        {button('完整供应商管理', () => window.location.assign('/settings/providers'), false, false, 'local-dot-open-providers-btn')}
+                    </View>
+
+                    {showApiKeyForm && (
+                        <View style={{ gap: 10, paddingTop: 4 }}>
+                            <Text style={hint}>填写支持 OpenAI Responses 的供应商，API Key 仅保存在本机当前用户私有目录。</Text>
+                            {input('服务地址（例如 https://api.deepseek.com 或 https://api.openai.com/v1）', base, setBase, false, 'local-dot-apikey-base')}
+                            {input('模型名称（例如 deepseek-flash）', model, setModel, false, 'local-dot-apikey-model')}
+                            {input('API 密钥（sk-...）', key, setKey, true, 'local-dot-apikey-secret')}
+                            {button('测试并绑定此 API Key', () => void connectApiKeyOrExisting('custom', undefined, false), false, !(base.trim() && model.trim() && key.trim()), 'local-dot-apikey-submit-btn')}
+                        </View>
+                    )}
+                </View>
+            )}
+
+            {!busy && worker && activeStep === 2 && (
+                <View style={card} testID="local-dot-step-create-dot">
+                    <Text style={body}>
+                        本机已就绪 · 模型：{profile ? `${profile.name} · ${profile.defaultModel}` : `Codex (${codex?.boundModel || '已登录'})`} · 目录：{worker.projectMapping.effectiveProjectDir}
+                    </Text>
+                    <Text style={{ ...body, fontWeight: '600' }}>Dot 名称</Text>
+                    {input('个人助手', dotName, setDotName, false, 'local-dot-name-input')}
+                    <Text style={{ ...body, fontWeight: '600' }}>职责说明</Text>
+                    <TextInput
+                        testID="local-dot-instruction-input"
+                        accessibilityLabel="职责说明"
+                        value={dotInstruction}
+                        onChangeText={setDotInstruction}
+                        multiline
+                        editable={!busy}
+                        style={{ ...body, borderWidth: 1, borderColor: colors.divider, padding: 12, borderRadius: 10, minHeight: 84 }}
+                    />
+                    {button('创建首个 Dot 并开始使用', () => void connectApiKeyOrExisting('existing', profile, true), true, !(dotName.trim() && dotInstruction.trim()), 'local-dot-create-btn')}
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {button('直接发起新会话', () => {
+                            useNewSessionDraft.getState().setPath(worker.projectMapping.effectiveProjectDir);
+                            localStorage.setItem('local-dot-intro-' + account, 'seen');
+                            location.assign('/new');
+                        })}
+                        {button('切换模型 / 供应商', () => location.assign('/settings/providers'))}
+                    </View>
+                </View>
+            )}
+
+            {!busy && worker && activeStep === 3 && (
+                <View style={card} testID="local-dot-step-ready">
+                    <Text style={body}>
+                        这台电脑、模型和本地 Dot 均已就绪（目录：{worker.projectMapping.effectiveProjectDir}）。
+                    </Text>
+                    {button('打开我的 Dot 开始使用', () => void connectApiKeyOrExisting('existing', profile, true), true, false, 'local-dot-open-assistant-btn')}
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {button('打开 Dots 工作台', () => {
+                            localStorage.setItem('local-dot-intro-' + account, 'seen');
+                            location.assign('/dots?workspace=' + encodeURIComponent(state!.localHost!.sessionId));
+                        })}
+                        {button('新建本地会话', () => {
+                            useNewSessionDraft.getState().setPath(worker.projectMapping.effectiveProjectDir);
+                            localStorage.setItem('local-dot-intro-' + account, 'seen');
+                            location.assign('/new');
+                        })}
+                    </View>
+                </View>
+            )}
+
+            {!busy && <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}>
+                {button('刷新状态', () => void inspect(true).catch(e => warn(hints[e.message] ?? hints.host)))}
                 {button('高级设置', () => location.assign('/local-dot?advanced=1'))}
                 {button('返回 Happy', () => { localStorage.setItem('local-dot-intro-' + account, 'seen'); location.assign('/'); })}
             </View>}
