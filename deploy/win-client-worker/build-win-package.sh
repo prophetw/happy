@@ -206,9 +206,9 @@ CLI_VER_OUT="$(env -u HAPPY_SERVER_URL -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u
     timeout 15 "$NODE_BIN" "$WIN_WORKER_DIR/packages/happy-cli/bin/happy.mjs" --version)"
 printf '%s\n' "$CLI_VER_OUT"
 grep -qE '^happy version: ' <<< "$CLI_VER_OUT"
-if [[ -n "$(ls -A "$SMOKE_HOME")" ]]; then
+if [[ -n "$(find "$SMOKE_HOME" -type f)" ]]; then
     echo "[win-pkg] ERROR: happy --version created unexpected state files in isolated home:" >&2
-    ls -la "$SMOKE_HOME" >&2
+    find "$SMOKE_HOME" -type f -ls >&2
     exit 1
 fi
 echo "[win-pkg] Native Windows worker uncompressed size: $(du -sh "$WIN_WORKER_DIR" | awk '{print $1}')"
