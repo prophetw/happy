@@ -260,6 +260,25 @@ export interface ResumeSessionOptions {
 
 // Exported session operation functions
 
+export async function machineSetIdleSleepMinutes(
+    machineId: string,
+    minutes: number,
+): Promise<{ success: boolean; idleSleepMinutes?: number; error?: string }> {
+    try {
+        const result = await apiSocket.machineRPC<{ success: boolean; idleSleepMinutes: number }, { minutes: number }>(
+            machineId,
+            'set-idle-sleep-minutes',
+            { minutes },
+        );
+        return { success: Boolean(result?.success), idleSleepMinutes: result?.idleSleepMinutes };
+    } catch (error) {
+        return {
+            success: false,
+            error: error instanceof Error ? error.message : 'Failed to update idle sleep setting',
+        };
+    }
+}
+
 /**
  * Spawn a new remote session on a specific machine
  */

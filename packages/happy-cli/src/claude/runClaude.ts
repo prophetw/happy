@@ -6,7 +6,7 @@ import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose } from 'happy-age
 
 import { ApiClient } from '@/api/api';
 import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
-import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { releaseOwnProcessTree, snapshotOwnedDescendants, taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { resolveClaudeCodeExecutable } from './sdk/claudeExecutable';
 import { claudeCheckSession } from './utils/claudeCheckSession';
 import { logger } from '@/ui/logger';
@@ -1153,7 +1153,12 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
         strictResume: wakeAfterSeq !== undefined,
         sleepWaitSignal: taskSleep ? (signal) => taskSleep.waitSignal(signal) : undefined,
         onTurnIncomplete: taskSleep ? (sequence, reset) => {
-            if (reset) taskSleep.resetToAwaitingTurn();
+            if (reset) {
+                taskSleep.resetToAwaitingTurn();
+                return;
+            }
+            const threadId = currentSession?.sessionId ?? session.getMetadata()?.claudeSessionId;
+            if (sequence && threadId) taskSleep.completed(sequence, threadId);
             else taskSleep.settledWithoutCheckpoint(sequence);
         } : undefined,
         workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle) => {
@@ -1210,8 +1215,13 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
 
     // Cleanup session resources (intervals, callbacks) - prevents memory leak
     // Note: currentSession is set by onSessionReady callback during loop()
-    if (taskSleep) taskSleep.cancelManual();
+    const preSleepProcesses = taskSleep && taskSleep.closing ? await snapshotOwnedDescendants() : [];
+    if (taskSleep) {
+        taskSleep.dispose();
+        taskSleep.cancelManual();
+    }
     (currentSession as Session | null)?.cleanup();
+    if (taskSleep && taskSleep.closing) await releaseOwnProcessTree(preSleepProcesses);
 
     // Send session death message
     session.sendSessionDeath(Boolean(taskSleep && taskSleep.closing));

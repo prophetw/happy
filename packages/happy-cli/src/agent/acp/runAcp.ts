@@ -14,7 +14,7 @@ import { hashObject } from '@/utils/deterministicJson';
 import { Credentials, readSettings } from '@/persistence';
 import { initialMachineMetadata } from '@/daemon/run';
 import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
-import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { releaseOwnProcessTree, snapshotOwnedDescendants, taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createSessionMetadata } from '@/utils/createSessionMetadata';
@@ -1358,7 +1358,8 @@ export async function runAcp(opts: {
         }
         sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'completed', partialTurn ? 'partialSuccess' : undefined));
         session.sendSessionEvent({ type: 'ready' });
-        if (!partialTurn && !signal.aborted) taskSleep?.completed(batch.seq, session.getMetadata()?.codebuddySessionId);
+        const settledCodeBuddyId = session.getMetadata()?.codebuddySessionId;
+        if (settledCodeBuddyId) taskSleep?.completed(batch.seq, settledCodeBuddyId);
         else taskSleep?.settledWithoutCheckpoint(batch.seq);
         if (verbose) {
           logAcp('muted', `Outgoing prompt completion from ${opts.agentName}`);
@@ -1369,7 +1370,9 @@ export async function runAcp(opts: {
           session.sendSessionEvent({ type: 'ready' });
           clearPendingTurn(error);
           await turnEnded.catch(() => {});
-          taskSleep?.settledWithoutCheckpoint(batch.seq);
+          const cancelledId = session.getMetadata()?.codebuddySessionId;
+          if (cancelledId) taskSleep?.completed(batch.seq, cancelledId);
+          else taskSleep?.settledWithoutCheckpoint(batch.seq);
           continue;
         }
         const detail = error instanceof Error ? error.message : String(error);
@@ -1382,7 +1385,9 @@ export async function runAcp(opts: {
         }
         sendEnvelopes(sessionManager.endTurn('failed'));
         session.sendSessionEvent({ type: 'ready' });
-        taskSleep?.settledWithoutCheckpoint(batch.seq);
+        const failedId = session.getMetadata()?.codebuddySessionId;
+        if (failedId) taskSleep?.completed(batch.seq, failedId);
+        else taskSleep?.settledWithoutCheckpoint(batch.seq);
         logAcp('error', `Prompt error from ${opts.agentName}: ${detail}`);
         clearPendingTurn(error instanceof Error ? error : new Error(String(error)));
         await turnEnded.catch(() => {});
@@ -1404,9 +1409,12 @@ export async function runAcp(opts: {
       logger.debug(`[${opts.agentName}] Failed to reset permission handler:`, error);
     }
 
+    taskSleep?.dispose();
     taskSleep?.cancelManual();
     backend.offMessage?.(onBackendMessage);
+    const preSleepProcesses = taskSleep?.closing ? await snapshotOwnedDescendants() : [];
     await (shutdownBackend ?? backend.dispose());
+    if (taskSleep?.closing) await releaseOwnProcessTree(preSleepProcesses);
 
     try {
       happyServer.stop();

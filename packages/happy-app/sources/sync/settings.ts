@@ -50,6 +50,7 @@ export const SettingsSchema = z.object({
     // settings sync between devices and app versions field by field, with no
     // rename migration to carry an old key across.
     hideInactiveSessions: z.boolean().describe('Hide archived sessions in the main list'),
+    sessionIdleSleepMinutes: z.number().int().min(0).max(1440).describe('Minutes of idle time after a turn ends before sessions automatically sleep (0 disables auto-sleep)'),
     sortSessionsByActivity: z.boolean().describe('Legacy session sort preference (no longer used)'),
     // Resume is capability-driven; this legacy rollout key still protects the
     // newer fork/duplicate RPC on older daemons.
@@ -132,6 +133,7 @@ export const settingsDefaults: Settings = {
     usageLimitShowRemaining: false,
 
     hideInactiveSessions: true,
+    sessionIdleSleepMinutes: 30,
     sortSessionsByActivity: true,
     expResumeSession: true,
     fileDiffsSidebar: false,

@@ -11,7 +11,8 @@ import { z } from 'zod';
 import { logger } from '@/ui/logger';
 import { configuration } from '@/configuration';
 import { AsyncLock } from '@/utils/lock';
-import { readSettings, type Credentials } from '@/persistence';
+import { readSettings, updateSettings, type Credentials } from '@/persistence';
+import { normalizeIdleSleepMinutes } from '@/daemon/sessionSleepPolicy';
 import { RelaySwitchController, type RelayTarget } from '@/relay/relaySwitch';
 import { relayRequest, probeRelay, prepareRelayPersistence, waitRelaySocket, wrapRelayKey, publishRelaySnapshot, withRelayLock } from '@/relay/relayConnection';
 import { MachineMetadata, DaemonState, Machine, Update, UpdateMachineBody } from './types';
@@ -244,6 +245,18 @@ export class ApiMachineClient {
         // null = unrestricted: the daemon serves the whole machine, and its
         // process.cwd() is an accident of where it was started, not a workspace.
         registerCommonHandlers(this.rpcHandlerManager, null);
+        this.rpcHandlerManager.registerHandler('set-idle-sleep-minutes', async (params: any) => {
+            const minutes = normalizeIdleSleepMinutes(params?.minutes);
+            if (minutes === undefined) {
+                throw new Error('idleSleepMinutes must be an integer between 0 and 1440');
+            }
+            await updateSettings(current => ({ ...current, idleSleepMinutes: minutes }));
+            await this.updateDaemonState(state => ({
+                ...(state ?? { status: 'running' }),
+                idleSleepMinutes: minutes,
+            })).catch(error => logger.debug('[API MACHINE] Failed to publish idleSleepMinutes in daemonState:', error));
+            return { success: true, idleSleepMinutes: minutes };
+        });
         if (relayCredential) {
             this.relaySwitch = new RelaySwitchController(target => this.prepareRelaySwitch(target, relayCredential));
             this.rpcHandlerManager.registerHandler('relay-switch', input => this.relaySwitch!.handle(input));

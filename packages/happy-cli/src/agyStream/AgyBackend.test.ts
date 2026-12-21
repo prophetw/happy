@@ -1135,4 +1135,46 @@ describe('stream-json transport termination', () => {
     expect(backend.isIdleWithoutChild()).toBe(true);
     expect(backend.getConversationId()).toBe('fixture');
   });
+
+  it('clears orphaned prior-turn tools and reports isBusy()=false after partial turn and follow-up completed turn (cmxw0zfdt1acvmv1fblykhayy)', async () => {
+    const { backend, pending, stdout, stdin, result } = await fixture();
+    expect(backend.isBusy()).toBe(true);
+    // Round 1 opens a tool call that never closes before ending as partial (e.g. print_timeout)
+    stdout.emit(
+      'data',
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'fixture',
+          step_index: 5,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'run_command',
+          tool_info: { name: 'run_command', parameters: { command: 'echo partial' } },
+        },
+      }) + '\n',
+    );
+    stdout.emit(
+      'data',
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'fixture', status: 'SUCCESS', finished_reason: 'print_timeout', response: 'Reached limit' },
+      }) + '\n',
+    );
+    await expect(pending).rejects.toMatchObject({ status: 'partial', pendingTools: 1 });
+    // Even right after partial ends (with an unclosed tool frame from Round 1),
+    // backend is NOT busy so idle sleep countdown is not blocked forever!
+    expect(backend.hasPendingTools()).toBe(true);
+    expect(backend.isBusy()).toBe(false);
+
+    // Round 2 runs on the same persistent child and finishes cleanly
+    const round2 = backend.sendPrompt('/work', 'finish up');
+    expect(backend.isBusy()).toBe(true);
+    await vi.waitFor(() => expect(stdin.write).toHaveBeenCalledTimes(2));
+    stdout.emit('data', result + '\n');
+    await round2;
+    expect(backend.isBusy()).toBe(false);
+    expect(backend.hasPendingTools()).toBe(false);
+    await backend.dispose();
+  });
 });

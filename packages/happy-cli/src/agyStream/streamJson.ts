@@ -121,6 +121,15 @@ export class StreamJsonParser {
     this.inputIndex = undefined;
   }
 
+  /** Clear orphaned tool entries from earlier turns once a newer turn settles cleanly. */
+  clearPriorTurnTools(): void {
+    for (const [index, entry] of this.activeToolCalls) {
+      if (entry.turn < this.turn) {
+        this.activeToolCalls.delete(index);
+      }
+    }
+  }
+
   // This ends UI tracking only. Never count transport loss as a native result.
   abandonTools(emit: (message: AgentMessage) => void): void {
     for (const { callId, toolName } of this.activeToolCalls.values()) {

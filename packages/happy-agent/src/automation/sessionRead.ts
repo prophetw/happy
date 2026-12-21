@@ -246,14 +246,14 @@ export async function readManualCompletedTurn(afterSeq: number, read: (cursor: n
             if (!turnID && turn.state !== 'running') {
                 precedingTurns.add(turn.turnID);
                 if (steered) {
-                    if (turn.state === 'completed' && !steeredCompleted) steeredCompleted = true;
+                    if (terminalManualTurnStates.has(turn.state) && !steeredCompleted) steeredCompleted = true;
                     else return;
                 }
             } else if (turn.state === 'running' && !turnID && !precedingTurns.has(turn.turnID)) {
                 if (continuedTurn && turn.turnID !== continuedTurn) return;
                 turnID = turn.turnID;
                 steeredCompleted = false;
-            } else if (turn.state === 'completed' && turnID === turn.turnID) {
+            } else if (terminalManualTurnStates.has(turn.state) && turnID === turn.turnID) {
                 completed = true;
             } else return;
         }

@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { Metadata, Session } from '@/api/types';
 import { createTaskIdleSleep } from './taskIdleSleep';
 import { notifyDaemonSessionStarted, requestCodexSessionSleep } from './controlClient';
-import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { releaseOwnProcessTree, snapshotOwnedDescendants, taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { resolveIdleSleepMs } from './sessionSleepPolicy';
 import { deriveWin32BootID, setWin32ProcessProviderForTests, type Win32ProcessRecord } from 'happy-agent/automation';
 
 vi.mock('./controlClient', () => ({
@@ -46,21 +51,20 @@ describe('task idle handoff', () => {
         vi.restoreAllMocks();
     });
 
-    it('starts the production deadline after durable output is confirmed', async () => {
+    it('starts the production deadline immediately at turn end and waits for outbox receipts without resetting dueAt', async () => {
         const { attempt, client, sleep } = fixture();
         client.hasConfirmedOutbox.mockReturnValue(false);
         expect(await attempt()).toBe(false);
-        now += 31 * 60_000;
-        client.hasConfirmedOutbox.mockReturnValue(true);
-        expect(await attempt()).toBe(false);
         now += 30 * 60_000 - 1;
         expect(await attempt()).toBe(false);
-        now += 0.5;
-        expect(() => sleep.waitSignal(new AbortController().signal)).not.toThrow();
-        now -= 0.5;
+        now += 1;
+        // At deadline, outbox still unconfirmed: does NOT sleep yet, but keeps original deadline.
+        expect(await attempt()).toBe(false);
         expect(requestCodexSessionSleep).not.toHaveBeenCalled();
+        expect(() => sleep.waitSignal(new AbortController().signal)).not.toThrow();
+        // Once outbox confirms, sleeps immediately without waiting another 30 minutes!
+        client.hasConfirmedOutbox.mockReturnValue(true);
         vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
-        now++;
         expect(await attempt()).toBe(true);
         expect(requestCodexSessionSleep).toHaveBeenCalledWith(expect.objectContaining({ afterSeq: 12, threadId: 'original' }));
         expect(client.resumeMessageReception).not.toHaveBeenCalled();
@@ -391,21 +395,21 @@ describe('task idle handoff', () => {
                 return res.idle ? true : res.reason === 'process-read' ? 'retry' : 'background-process';
             };
 
-            // 1. At 30m: lingering Windows Gradle child blocks as background-process while preserving idleSince
+            // 1. At 30m: lingering Windows helper child no longer blocks idle sleep (owned tree is released on sleep exit)
+            //    while transient process-read failures still back off without resetting idleSince.
             advance(30 * 60_000);
-            expect(await sleep.trySleep(() => true, probeWin)).toBe(false);
-            expect(metadata.sleep).toMatchObject({ block: 'background-process', idleSince: initialIdleSince });
+            expect(await sleep.trySleep(() => true, async () => 'retry')).toBe(false);
+            expect(metadata.sleep).toMatchObject({ block: 'process-check-unavailable', idleSince: initialIdleSince });
 
-            // 2. Persistent process-read retries back off (5s -> 15s -> 30s) without hammering
-            advance(15_000);
+            // 2. Persistent process-read retries back off (5s -> 15s) without hammering
+            advance(5_000);
             expect(await sleep.trySleep(() => true, async () => 'retry')).toBe(false);
             expect(metadata.sleep).toMatchObject({ block: 'process-check-unavailable', idleSince: initialIdleSince });
             advance(14_000); // second failure used 15s backoff from retryCount=1
             expect(await sleep.trySleep(() => true, probeWin)).toBe(false);
             expect(metadata.sleep?.block).toBe('process-check-unavailable');
 
-            // 3. Once the Windows lingering child exits, sleeps promptly on the backoff check!
-            winProcs = baseProcs;
+            // 3. Once process-read recovers, sleeps promptly even if helper child exists (cleanup releases owned tree)!
             vi.mocked(requestCodexSessionSleep).mockResolvedValue({ status: 'accepted' });
             advance(1_000);
             expect(await sleep.trySleep(() => true, probeWin)).toBe(true);
@@ -485,5 +489,68 @@ describe('task idle handoff', () => {
         const manualPromise = sleep.requestManualSleep();
         expect(await sleep.trySleep(() => true, async () => true)).toBe(true);
         expect(await manualPromise).toMatchObject({ success: true, status: 'sleeping', afterSeq: 12 });
+    });
+
+    it('reads persisted idleSleepMinutes from settings.json (5m, 30m, 0=disabled) across restarts', async () => {
+        const home = mkdtempSync(join(tmpdir(), 'happy-idle-setting-'));
+        try {
+            vi.stubEnv('HAPPY_HOME_DIR', home);
+            vi.stubEnv('HAPPY_IDLE_SLEEP_MS', undefined);
+            vi.stubEnv('HAPPY_TASK_IDLE_SLEEP_MS', undefined);
+            vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
+
+            writeFileSync(join(home, 'settings.json'), JSON.stringify({ idleSleepMinutes: 5 }));
+            expect(resolveIdleSleepMs()).toBe(5 * 60_000);
+            const { attempt, sleep } = fixture();
+            try {
+                expect(sleep.idleMs).toBe(5 * 60_000);
+                now += 5 * 60_000 - 1;
+                expect(await attempt()).toBe(false);
+                now += 1;
+                vi.mocked(requestCodexSessionSleep).mockResolvedValueOnce({ status: 'accepted' });
+                expect(await attempt()).toBe(true);
+            } finally {
+                sleep.dispose();
+            }
+
+            // Updating settings.json to 0 disables automatic sleep on restart
+            writeFileSync(join(home, 'settings.json'), JSON.stringify({ idleSleepMinutes: 0 }));
+            expect(resolveIdleSleepMs()).toBe(0);
+            const disabled = fixture();
+            try {
+                expect(disabled.sleep.idleMs).toBe(0);
+                now += 60 * 60_000;
+                expect(await disabled.attempt()).toBe(false);
+            } finally {
+                disabled.sleep.dispose();
+            }
+        } finally {
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
+    it.skipIf(process.platform !== 'linux')('releaseOwnProcessTree terminates owned helper children while preserving independent detached processes', async () => {
+        // Spawn a real owned helper child and an independent detached sibling
+        const ownedChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+        const independent = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: true });
+        independent.unref();
+        const isAlive = (pid: number) => {
+            try { process.kill(pid, 0); return true; } catch { return false; }
+        };
+        try {
+            expect(ownedChild.pid).toBeDefined();
+            expect(independent.pid).toBeDefined();
+            const ownedSnap = (await snapshotOwnedDescendants(process.pid)).filter(p => p.pid === ownedChild.pid);
+            expect(ownedSnap.map(p => p.pid)).toEqual([ownedChild.pid]);
+
+            // releaseOwnProcessTree kills only our snapshot (ownedChild), NOT independent
+            await releaseOwnProcessTree(ownedSnap, 200);
+            expect(isAlive(ownedChild.pid!)).toBe(false);
+            expect(isAlive(independent.pid!)).toBe(true);
+        } finally {
+            try { ownedChild.kill('SIGKILL'); } catch {}
+            try { process.kill(-independent.pid!, 'SIGKILL'); } catch {}
+            try { independent.kill('SIGKILL'); } catch {}
+        }
     });
 });

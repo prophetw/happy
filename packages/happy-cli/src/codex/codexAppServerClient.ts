@@ -54,7 +54,6 @@ import type {
 } from './codexAppServerTypes';
 import type { SandboxConfig } from '@/persistence';
 import { initializeSandbox, wrapForMcpTransport } from '@/sandbox/manager';
-import { codeModeHistoryIdle, codeModeHistoryPosition } from './codeModeSleep';
 import type { ProcessProbe } from './taskSleepProcesses';
 import packageJson from '../../package.json';
 
@@ -238,7 +237,6 @@ export class CodexAppServerClient {
     // Session state
     private _threadId: string | null = null;
     private _turnId: string | null = null;
-    private resumedHistory: Awaited<ReturnType<typeof codeModeHistoryPosition>> | undefined;
     private threadDefaults: {
         model?: string;
         cwd?: string;
@@ -1052,7 +1050,6 @@ export class CodexAppServerClient {
         const result = await this.request('thread/start', params) as NewConversationResponse;
         this._threadId = result.thread.id;
         this._turnId = null;
-        this.resumedHistory = undefined;
         this.rawSubagentActivitySignaturesByItemId.clear();
         this.rememberThreadDefaults(opts);
         logger.debug('[CodexAppServer] Thread started:', this._threadId);
@@ -1090,7 +1087,6 @@ export class CodexAppServerClient {
         const result = await this.request('thread/resume', params) as ResumeConversationResponse;
         this._threadId = result.thread.id;
         this._turnId = null;
-        if (this.host?.taskSleep) this.resumedHistory = await codeModeHistoryPosition(result.thread.path);
         this.rawSubagentActivitySignaturesByItemId.clear();
         this.rememberThreadDefaults({
             model: opts?.model ?? defaults.model,
@@ -1186,18 +1182,6 @@ export class CodexAppServerClient {
         if (children.some(child => !child)) return null;
         const processes = await checkProcesses?.();
         if (processes && !processes.idle) return null;
-        if (processes?.codeModeHost !== undefined) {
-            const idle = await Promise.all([
-                codeModeHistoryIdle(thread.path, this.resumedHistory, {
-                    allowOrphanedYieldedCells: processes.codeModeHostsChildless === true,
-                }),
-                ...children.map(child => codeModeHistoryIdle(child?.path)),
-            ]);
-            if (idle.some(value => !value) || this.pending.size > 0) {
-                logger.debug('[Codex] Code Mode sleep readiness could not be confirmed', { pid: processes.codeModeHost });
-                return null;
-            }
-        }
         if (!this.connected || this.process !== transport || this._threadId !== threadId || this._turnId || this.pendingTurnCompletion
             || this.pendingInterrupt || this.pendingApprovalCallIds.size > 0 || this.pendingUserInputIds.size > 0) return null;
         return thread;

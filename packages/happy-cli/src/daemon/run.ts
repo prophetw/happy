@@ -75,6 +75,7 @@ import {
 import { hasPersistedProcessConflict, isPersistedSessionStopped, isPidAlive, machineBootTimeMs } from './sessionLiveness';
 import { AUTOMATION_CREATE_ENV, AUTOMATION_CREATE_PROOF_FD, NO_SESSION_REQUEST, type AutomationCreateBinding, type AutomationCreateCode, type AutomationCreateLaunch } from './automationCreate';
 import { taskBackendExited, taskRunnerStartTicks } from '@/codex/taskSleepProcesses';
+import { defaultIdleSleepMinutes, readIdleSleepMinutesSync } from './sessionSleepPolicy';
 import { matchesSleepOwner, sessionSleepOwner, nativeSleepSessionId, readCodexSleepPage, readOrdinarySleepProcess, readPreviousCodexTaskProcess, readyTaskSleep, sameSessionKey } from './codexSleep';
 
 // Keep the on-disk codexSleep shape and the local hibernate endpoint from
@@ -308,7 +309,11 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     // so the inactive session can still be resumed.
     const reconcileStoppedSessions = async () => {
       const stoppedSessionIds = Object.entries(persisted)
-        .filter(([, session]) => !session.codexSleep && session.metadata?.machineId === machineId && isPersistedSessionStopped(session, bootTimeMs))
+        .filter(([, session]) => !session.codexSleep
+          && session.metadata?.machineId === machineId
+          && session.metadata?.lifecycleState !== 'archived'
+          && session.metadata?.lifecycleState !== 'archiveRequested'
+          && isPersistedSessionStopped(session, bootTimeMs))
         .map(([id]) => id);
       for (let offset = 0; offset < stoppedSessionIds.length; offset += 5) {
         const results = await Promise.all(stoppedSessionIds.slice(offset, offset + 5).map(async (id) => {
@@ -322,7 +327,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         if (results.some(result => !result)) break;
       }
     };
-    if (!options.automation) await reconcileStoppedSessions();
+    await reconcileStoppedSessions();
 
     // Session spawning awaiter system
     const pidToAwaiter = new Map<number, (session: TrackedSession) => void>();
@@ -2198,7 +2203,8 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
       status: 'offline',
       pid: process.pid,
       httpPort: controlPort,
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      idleSleepMinutes: readIdleSleepMinutesSync() ?? defaultIdleSleepMinutes,
     };
 
     const beforeRelayConnect = <T>(verify: () => Promise<T>) => options.existingOnly ? verifyManagedStartupMachine(verify, {

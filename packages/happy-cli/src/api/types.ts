@@ -233,7 +233,8 @@ export const DaemonStateSchema = z.object({
     z.union([
       z.enum(['mobile-app', 'cli', 'os-signal', 'unknown']),
       z.string() // Forward compatibility
-    ]).optional()
+    ]).optional(),
+  idleSleepMinutes: z.number().int().min(0).max(1440).optional(),
 })
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>

@@ -8,7 +8,8 @@ import { decodeBase64, encodeBase64 } from '@/encryption/base64';
 import { storage } from './storage';
 // Circular at module level (ops.ts imports sync) but safe: both sides only
 // touch each other's exports at runtime, never during module initialization.
-import { sessionSetAgentModes } from './ops';
+import { machineSetIdleSleepMinutes, sessionSetAgentModes } from './ops';
+import { isMachineOnline } from '@/utils/machineUtils';
 import { rigComposerClear } from './rigComposer';
 import { getImageAttachmentSendPlan, isAttachmentAllowedByPolicy } from './attachmentSupport';
 import {
@@ -1414,12 +1415,32 @@ class Sync {
         return true;
     }
 
+    private idleSleepPushInFlight = new Map<string, number>();
+
+    private syncIdleSleepToMachines = (minutes: number, candidates?: Machine[], onlyIfDifferent = false) => {
+        if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return;
+        const list = candidates ?? Object.values(storage.getState().machines);
+        for (const machine of list) {
+            if (!isMachineOnline(machine)) continue;
+            const current = machine.daemonState?.idleSleepMinutes;
+            if (onlyIfDifferent && (typeof current !== 'number' || current === minutes)) continue;
+            if (this.idleSleepPushInFlight.get(machine.id) === minutes) continue;
+            this.idleSleepPushInFlight.set(machine.id, minutes);
+            void machineSetIdleSleepMinutes(machine.id, minutes).finally(() => {
+                if (this.idleSleepPushInFlight.get(machine.id) === minutes) {
+                    this.idleSleepPushInFlight.delete(machine.id);
+                }
+            });
+        }
+    }
+
     /** Server sent us settings — merge any pending local changes on top, then apply as one update. */
     private applyServerSettings = (serverSettings: Settings, version: number) => {
         const merged = Object.keys(this.pendingSettings).length > 0
             ? applySettings(serverSettings, this.pendingSettings)
             : serverSettings;
         storage.getState().applySettings(merged, version);
+        this.syncIdleSleepToMachines(merged.sessionIdleSleepMinutes, undefined, true);
     }
 
     applySettings = (delta: Partial<Settings>) => {
@@ -1428,6 +1449,10 @@ class Sync {
         // Save pending settings
         this.pendingSettings = { ...this.pendingSettings, ...delta };
         savePendingSettings(this.pendingSettings);
+
+        if (typeof delta.sessionIdleSleepMinutes === 'number') {
+            this.syncIdleSleepToMachines(delta.sessionIdleSleepMinutes);
+        }
 
         // Sync PostHog opt-out state if it was changed
         if (tracking && 'analyticsOptOut' in delta) {
@@ -2369,6 +2394,9 @@ class Sync {
             return;
         }
         storage.getState().applyMachines(decryptedMachines, true);
+        if (storage.getState().settingsVersion !== null) {
+            this.syncIdleSleepToMachines(storage.getState().settings.sessionIdleSleepMinutes, decryptedMachines, true);
+        }
         log.log(`🖥️ fetchMachines completed - processed ${decryptedMachines.length} machines`);
     }
 

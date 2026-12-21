@@ -201,6 +201,7 @@ describe('settings', () => {
                 userMessageBubbleColor: 'gray',
                 usageLimitShowRemaining: false,
                 hideInactiveSessions: true,
+                sessionIdleSleepMinutes: 30,
                 sortSessionsByActivity: true,
                 expResumeSession: true,
                 fileDiffsSidebar: false,

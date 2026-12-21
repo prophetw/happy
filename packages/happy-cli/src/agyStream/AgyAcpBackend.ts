@@ -332,6 +332,7 @@ export class AgyAcpBackend {
 
   idleProcessPID(): number | undefined { return this.unconfirmed ? undefined : this.backend?.idleProcessPID(); }
   isIdleWithoutChild(): boolean { return !this.backend && !this.active && !this.unconfirmed; }
+  isBusy(): boolean { return Boolean(this.active) || this.unconfirmed; }
   hasPendingTools(): boolean { return !this.isIdleWithoutChild() && this.idleProcessPID() === undefined; }
 
   async hasSavedConversation(id: string): Promise<boolean> {

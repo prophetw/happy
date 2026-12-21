@@ -149,6 +149,11 @@ export const recoverableBlockedReasons = new Set([
     'turn_interrupted_awaiting_user',
     'verification_required_awaiting_user',
 ]);
+const dormantBlockedReasons = new Set([
+    ...recoverableBlockedReasons,
+    'turn_ended_process_unconfirmed',
+    'usage_limit_exceeded',
+]);
 export const recoverableFailedReasons = new Set([
     'partial_success',
     'turn_failed',
@@ -157,6 +162,9 @@ export const recoverableFailedReasons = new Set([
 ]);
 export const interruptedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
     t.state === 'blocked' && Boolean(t.reason && recoverableBlockedReasons.has(t.reason))
+    && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
+export const dormantSleepableTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
+    t.state === 'blocked' && Boolean(t.reason && dormantBlockedReasons.has(t.reason))
     && !t.legacy && t.dispatched && !!t.workspaceID && !!t.seq && !!t.messageID && !!t.turnID;
 export const recoverableFailedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
     t.state === 'failed' && Boolean(t.reason && recoverableFailedReasons.has(t.reason))
@@ -169,7 +177,7 @@ export const manualReview = (t: QueueTask) => !t.legacy && !t.dispatched && t.st
     && t.seq === undefined && !t.messageID && !t.turnID
     && (t.reason === 'manual_turn_completed_review_required' || t.reason === 'manual_turn_interrupted_review_required');
 export const occupiesSlot = (t: QueueTask) => !terminalTask(t) && !manualReview(t) && !['queued', 'waiting-resource'].includes(t.state)
-    && !(t.sleepLease?.phase === 'parked' && (interruptedTask(t) || t.state === 'canceling'));
+    && !(t.sleepLease?.phase === 'parked' && (dormantSleepableTask(t) || t.state === 'canceling'));
 const cooperativePrefix = 'checkout-cooperative:';
 const checkoutPrefix = 'checkout:';
 export const isCheckoutResource = (key: string) => key.startsWith(checkoutPrefix) || key.startsWith(cooperativePrefix);

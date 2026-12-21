@@ -101,6 +101,8 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
 vi.mock('@/claude/registerKillSessionHandler', () => ({ registerKillSessionHandler: vi.fn() }));
 vi.mock('./taskSleepProcesses', () => ({
     taskRunnerProcessesIdle: mocks.taskRunnerProcessesIdle,
+    snapshotOwnedDescendants: vi.fn(async () => []),
+    releaseOwnProcessTree: vi.fn(async () => {}),
 }));
 vi.mock('./codexAppServerClient', () => ({
     CodexAppServerClient: class {
@@ -137,6 +139,12 @@ describe('Codex resume startup readiness', () => {
         vi.stubEnv('HAPPY_FORK_CODEX_THREAD_ID', '');
         vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
         vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', undefined);
+        vi.stubEnv('HAPPY_TASK_IDLE_SLEEP', undefined);
+        vi.stubEnv('HAPPY_TASK_ID', undefined);
+        vi.stubEnv('HAPPY_TASK_ROOT', undefined);
+        vi.stubEnv('HAPPY_TASK_TITLE', undefined);
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS', undefined);
+        vi.stubEnv('HAPPY_TASK_IDLE_SLEEP_MS', undefined);
         mocks.taskRunnerProcessesIdle.mockReset().mockResolvedValue({ idle: true });
         mocks.transportPID = 12346;
         mocks.setupSession.mockReturnValue({ session: mocks.session });
@@ -354,6 +362,13 @@ describe('background Codex sleep handoff', () => {
         vi.stubEnv('HAPPY_RECONNECT_SESSION_ID', '');
         vi.stubEnv('HAPPY_CODEX_WAKE_AFTER_SEQ', undefined);
         vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', undefined);
+        vi.stubEnv('HAPPY_TASK_IDLE_SLEEP', undefined);
+        vi.stubEnv('HAPPY_TASK_ID', undefined);
+        vi.stubEnv('HAPPY_TASK_ROOT', undefined);
+        vi.stubEnv('HAPPY_TASK_TITLE', undefined);
+        vi.stubEnv('HAPPY_IDLE_SLEEP_MS', undefined);
+        vi.stubEnv('HAPPY_TASK_IDLE_SLEEP_MS', undefined);
+        vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', undefined);
         mocks.taskRunnerProcessesIdle.mockReset().mockResolvedValue({ idle: true });
         mocks.transportPID = 12346;
         mocks.eventHandler = null;
@@ -775,7 +790,7 @@ describe('background Codex sleep handoff', () => {
         expect(mocks.sendTurn.mock.calls[1][0]).toContain('Blue');
     });
 
-    it('can sleep after a new user turn succeeds following a failed turn', async () => {
+    it('starts idle countdown after a failed turn and cancels it when a newer turn arrives before expiry', async () => {
         vi.stubEnv('HAPPY_CODEX_IDLE_SLEEP_MS', '1000');
         vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
         mocks.requestSleep.mockResolvedValue({ status: 'accepted' });
@@ -788,11 +803,13 @@ describe('background Codex sleep handoff', () => {
         await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
         sendUserMessage('First turn', 11);
         await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'failed' })));
-        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.advanceTimersByTimeAsync(500);
         expect(mocks.requestSleep).not.toHaveBeenCalled();
         sendUserMessage('Try again', 22);
         await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'done' })));
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(999);
+        expect(mocks.requestSleep).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
             trigger: 'idle', afterSeq: 22,
         })));
@@ -1055,7 +1072,7 @@ describe('background Codex sleep handoff', () => {
         await run;
     });
 
-    it.skipIf(process.platform !== 'linux')('clears stale pending-input to awaiting-completed-turn after a failed turn in a managed Codex task', async () => {
+    it.skipIf(process.platform !== 'linux')('starts idle countdown from end time and sleeps after a failed turn in a managed Codex task', async () => {
         const workspace = '2'.repeat(64);
         vi.stubEnv('HAPPY_TASK_ID', workspace);
         vi.stubEnv('HAPPY_CODEX_TASK_SLEEP', '1');
@@ -1073,16 +1090,17 @@ describe('background Codex sleep handoff', () => {
         await vi.waitFor(() => expect(mocks.eventHandler).not.toBeNull());
         sendUserMessage('Failing manual prompt', 11, { sentFrom: 'web', appendSystemPrompt: '# Options' });
         await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'failed' })));
-        expect((mocks.session.getMetadata() as { sleep?: { block?: string } } | null)?.sleep?.block).toBe('awaiting-completed-turn');
+        const sleepMeta = (mocks.session.getMetadata() as { sleep?: { block?: string; idleSince?: number; dueAt?: number } } | null)?.sleep;
+        expect(sleepMeta?.block).toBeUndefined();
+        expect(sleepMeta?.idleSince).toBeDefined();
+        expect(sleepMeta?.dueAt).toBe(sleepMeta!.idleSince! + 1000);
 
-        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.advanceTimersByTimeAsync(999);
         expect(mocks.requestSleep).not.toHaveBeenCalled();
 
-        sendUserMessage('Recovered manual prompt', 12, { sentFrom: 'web', appendSystemPrompt: '# Options' });
-        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'done' })));
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(1);
         await vi.waitFor(() => expect(mocks.requestSleep).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-            trigger: 'idle', afterSeq: 12,
+            trigger: 'idle', afterSeq: 11,
         })));
         await run;
     });

@@ -4,7 +4,7 @@ import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
-import { TaskQueue, manualReview, interruptedTask, continuableTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TaskQueue, manualReview, dormantSleepableTask, interruptedTask, continuableTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { continuationLink, oldEndStateForTask } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
@@ -570,7 +570,7 @@ export class ScopedWorker {
         return live;
     }
     private dormantInterruptedTask(t: QueueTask, workspace: Workspace) {
-        return interruptedTask(t) && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id;
+        return dormantSleepableTask(t) && t.grantID === workspace.grantID && t.workspaceID === workspace.id && t.workerID === this.registration.id;
     }
     /** UI resumes do not carry the dispatch workspace, and untitled tasks lack display metadata. */
     manualSleepWorkspaceID(sessionID: string, cwd: string, agent: string, taskID?: string) {
@@ -594,9 +594,18 @@ export class ScopedWorker {
             const tasks = s.tasks.filter(t => t.sessionID === sessionID);
             const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
             if (tasks.some(t => !terminalTask(t) && !this.dormantInterruptedTask(t, workspace))) return;
-            const receipt = dormantInterrupted.length === 0 ? tasks.find(t => t.state === 'completed' && t.dispatched
+            const dormantSelf = dormantInterrupted.find(t => t.seq === afterSeq && t.processID === pid);
+            if (dormantSelf) {
+                return {
+                    workspace,
+                    completed: dormantSelf,
+                    dormant: dormantInterrupted.map(t => `${t.id}:${t.state}:${t.reason ?? ''}:${t.turnID ?? ''}:${t.seq ?? ''}`),
+                };
+            }
+            const receipt = dormantInterrupted.length === 0 ? tasks.find(t => terminalTask(t) && t.dispatched
                 && t.grantID === workspace.grantID && t.workspaceID === workspaceID && t.workerID === this.registration.id
-                && t.turnID && t.messageID && t.endedAt && t.finishedAt && t.seq !== undefined
+                && t.messageID && t.finishedAt && t.seq !== undefined
+                && (t.state !== 'completed' || (t.turnID && t.endedAt))
                 && (t.seq === afterSeq && t.processID === pid || t.seq < afterSeq && afterSeq < t.cursor)) : undefined;
             if (receipt?.seq === afterSeq) return { workspace, completed: receipt, dormant: [] as string[] };
             const agent = String(obj(workspace.resolvedOptions).agent ?? '');
@@ -691,7 +700,7 @@ export class ScopedWorker {
             if (latest?.state === 'cancelled' && latest.reason === 'execution_stopped' && latest.seq! < afterSeq) return;
             const dormantInterrupted = tasks.filter(t => this.dormantInterruptedTask(t, workspace));
             const dormantMaxSeq = dormantInterrupted.reduce((max, t) => Math.max(max, t.seq ?? 0), 0);
-            if (dormantInterrupted.length > 0 && afterSeq <= dormantMaxSeq) return;
+            if (dormantInterrupted.length > 0 && afterSeq < dormantMaxSeq) return;
             const parkedSend = dormantInterrupted.find(t => t.sleepLease?.phase === 'parked');
             if (parkedSend && (dormantInterrupted.length !== 1 || parkedSend.sleepLease?.afterSeq !== afterSeq)) return;
             const hasBlockingTask = tasks.some(t => {

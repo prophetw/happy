@@ -98,10 +98,16 @@ describe('manual turn & wake Relay evidence', () => {
             manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }), turnEnd(16, 't-active', 'completed'),
         ]))).toBe(16);
 
-        // 4. Steered manual input whose active turn failed is rejected.
+        // 4. Steered manual input whose active turn ended in a terminal state (failed/partial/cancelled) is also accepted as settled.
         expect(await readManualCompletedTurn(15, makePageReader([
             manualRow(15, { sentFrom: 'ios', deliveryMode: 'steer' }), turnEnd(16, 't-active', 'failed'),
-        ]))).toBeUndefined();
+        ]))).toBe(16);
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15), turnStart(16, 't-manual'), turnEnd(17, 't-manual', 'partial'),
+        ]))).toBe(17);
+        expect(await readManualCompletedTurn(15, makePageReader([
+            manualRow(15), turnStart(16, 't-manual'), turnEnd(17, 't-manual', 'cancelled'),
+        ]))).toBe(17);
 
         // 5. Steered input that fell back to queue requires the newly started turn to finish.
         expect(await readManualCompletedTurn(15, makePageReader([
@@ -493,9 +499,11 @@ describe.skipIf(process.platform !== 'linux')('managed task manual sleep & wake 
         const interruptedTask = f.worker.queue.tasks().find(t => t.requestID === origReqID)!;
         expect(interruptedTask).toMatchObject({ state: 'blocked', reason: 'turn_interrupted_awaiting_user', turnID: oldTurnID });
 
-        // 2. Without a later completed manual turn, confirmTaskIdle MUST reject (protects legitimate awaiting_user).
+        // 2. An ended cancelled/failed Dot turn is itself eligible for idle sleep after its timeout,
+        //    while an earlier seq or wrong PID is still rejected.
         f.setSessionState(sessionID, { lifecycleState: 'sleeping', requests: {} });
-        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, interruptedTask.seq!)).toBe(false);
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, interruptedTask.seq!)).toMatchObject({ grantID: 'grant-a' });
+        expect(await f.worker.confirmTaskIdle(sessionID, ws.id, identity.pid, interruptedTask.seq! - 1)).toBe(false);
         f.setSessionState(sessionID, { lifecycleState: 'running', requests: {} });
 
         // 3. User continues directly in ordinary Happy conversation (NO dotSendRequestId) and finishes + trailing usage envelopes.

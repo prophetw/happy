@@ -53,6 +53,8 @@ interface Settings {
   webappUrl?: string
   /** Which agy backend engine sessions spawn with (see src/agy/engine.ts). */
   agyEngine?: 'legacy' | 'stream-json' | 'sdk' | 'acp'
+  /** Idle auto-sleep delay in minutes (0 disables auto-sleep; undefined uses default 30 min). */
+  idleSleepMinutes?: number
 }
 
 const defaultSettings: Settings = {
@@ -118,6 +120,13 @@ export async function readSettings(): Promise<Settings> {
         logger.warn(`⚠️ Invalid sandbox config - skipping. Error: ${error.message}`);
         migrated.sandboxConfig = undefined;
       }
+    }
+
+    if (migrated.idleSleepMinutes !== undefined) {
+      const value = migrated.idleSleepMinutes;
+      migrated.idleSleepMinutes = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 1440
+        ? value
+        : undefined;
     }
 
     // Merge with defaults to ensure all required fields exist
@@ -669,7 +678,11 @@ export function markSessionStopped(sessionId: string): void {
     const data: SessionsFile = JSON.parse(readFileSync(configuration.sessionsFile, 'utf-8'));
     const session = data.sessions?.[sessionId];
     if (!session) return;
-    persistSession(sessionId, { ...session, lastAliveAt: Date.now() });
+    const now = Date.now();
+    const metadata = !session.codexSleep && session.metadata?.lifecycleState === 'running'
+      ? { ...session.metadata, lifecycleState: 'archived' as const, lifecycleStateSince: now }
+      : session.metadata;
+    persistSession(sessionId, { ...session, metadata, lastAliveAt: now });
   } catch (error) {
     logger.debug(`[PERSISTENCE] Failed to mark session ${sessionId} stopped:`, error);
   }

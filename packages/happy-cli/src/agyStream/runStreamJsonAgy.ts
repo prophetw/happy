@@ -22,7 +22,7 @@ import { randomUUID } from 'node:crypto';
 import React from 'react';
 import { render, type Instance as InkInstance } from 'ink';
 import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
-import { taskBackendIdle } from '@/codex/taskSleepProcesses';
+import { releaseOwnProcessTree, snapshotOwnedDescendants, taskBackendIdle } from '@/codex/taskSleepProcesses';
 import { AgyBackend } from './AgyBackend';
 import { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
@@ -789,7 +789,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       };
     }
     return await taskSleep.requestManualSleep(() => {
-      if (thinking || nativeBackend.hasPendingTools()) return 'native-work';
+      if (thinking || nativeBackend.isBusy()) return 'native-work';
       if (messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input';
       return undefined;
     });
@@ -817,7 +817,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     while (!shouldExit) {
       const signal = abortController.signal;
       if (taskSleep && sleepScope && nativeBackend && await taskSleep.trySleep(
-        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !nativeBackend.hasPendingTools(),
+        () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0 && !nativeBackend.isBusy(),
         async id => {
           const pid = nativeBackend.idleProcessPID();
           const noChildIdle = pid === undefined && nativeBackend.isIdleWithoutChild();
@@ -950,7 +950,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('failed'));
-          taskSleep?.settledWithoutCheckpoint(batch.seq);
+          const usageFailConvId = (acpBackend ? metadata.agyAcpSessionId : metadata.agyConversationId) || backend.getConversationId();
+          if (usageFailConvId) taskSleep?.completed(batch.seq, usageFailConvId);
+          else taskSleep?.settledWithoutCheckpoint(batch.seq);
         } finally {
           thinking = false;
           session.keepAlive(false, 'remote');
@@ -1009,7 +1011,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
             }),
           );
           sendEnvelopes(sessionManager.endTurn('failed'));
-          taskSleep?.settledWithoutCheckpoint(batch.seq);
+          const usageFailConvId = (acpBackend ? metadata.agyAcpSessionId : metadata.agyConversationId) || backend.getConversationId();
+          if (usageFailConvId) taskSleep?.completed(batch.seq, usageFailConvId);
+          else taskSleep?.settledWithoutCheckpoint(batch.seq);
         } finally {
           thinking = false;
           session.keepAlive(false, 'remote');
@@ -1109,7 +1113,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           }
         } else {
           sendEnvelopes(sessionManager.endTurn('cancelled'));
-          taskSleep?.settledWithoutCheckpoint(batch.seq);
+          const cancelledConvId = (acpBackend ? metadata.agyAcpSessionId : metadata.agyConversationId) || backend.getConversationId();
+          if (cancelledConvId) taskSleep?.completed(batch.seq, cancelledConvId);
+          else taskSleep?.settledWithoutCheckpoint(batch.seq);
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -1124,7 +1130,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         }
         sendEnvelopes(sessionManager.endTurn(cancelled ? 'cancelled' : failure?.status ?? 'failed',
           cancelled ? undefined : failure?.errorCode));
-        taskSleep?.settledWithoutCheckpoint(batch.seq);
+        const endedConvId = (acpBackend ? metadata.agyAcpSessionId : metadata.agyConversationId) || backend.getConversationId();
+        if (!unconfirmed && endedConvId) taskSleep?.completed(batch.seq, endedConvId);
+        else taskSleep?.settledWithoutCheckpoint(batch.seq);
       } finally {
         progress = undefined;
         tokenSpeed.finishTurn();
@@ -1153,10 +1161,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
     unsubscribeQuota();
 
+    taskSleep?.dispose();
     taskSleep?.cancelManual();
     backend.offMessage(onBackendMessage);
+    const preSleepProcesses = taskSleep?.closing ? await snapshotOwnedDescendants() : [];
     if (taskSleep?.closing && nativeBackend) await nativeBackend.dispose(true);
     else await backend.dispose();
+    if (taskSleep?.closing) await releaseOwnProcessTree(preSleepProcesses);
     inkInstance?.unmount();
 
     try {

@@ -462,6 +462,9 @@ export class AgyBackend implements AgentBackend {
       // Allow terminal tool frames in the same read. A previous turn's late
       // completion must neither settle nor block this turn.
       if (turnTools.size) throw new AgyIncompleteTurnError(false, turnTools.size);
+      // This turn finished cleanly; retire any orphaned tool-call markers left
+      // over from an earlier partial turn so they cannot poison idle checks.
+      if (this.child) this.liveParsers.get(this.child)?.clearPriorTurnTools();
       this.emit({ type: 'status', status: 'idle' });
     } catch (err) {
       const failure = handedOff && !(err instanceof AgyTurnError) && !(err instanceof AgyTurnCancelledError)
@@ -779,6 +782,10 @@ export class AgyBackend implements AgentBackend {
       && !this.stopping
       && !this.cancellationUnconfirmed
       && !this.hasPendingTools();
+  }
+
+  isBusy(): boolean {
+    return this.isTurnRunning || this.isStartingChild || this.pendingModelRestart || Boolean(this.stopping);
   }
 
   hasPendingTools(): boolean {

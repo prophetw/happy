@@ -195,19 +195,11 @@ describe('CodexAppServerClient sandbox integration', () => {
             await client.connect();
             await client.startThread({ cwd: dir });
             expect(await client.readSleepReadyThread(parentThreadId,
-                async () => ({ idle: true, codeModeHost: 1 }))).toBeNull();
-            expect(await client.readSleepReadyThread(parentThreadId,
-                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true })))
+                async () => ({ idle: true })))
                 .toMatchObject({ id: parentThreadId });
 
-            await write(childPath, yielded('child-yielded'));
             expect(await client.readSleepReadyThread(parentThreadId,
-                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true }))).toBeNull();
-
-            await write(childPath, settled('child-settled'));
-            await write(parentPath, [exec('parent-unfinished')]);
-            expect(await client.readSleepReadyThread(parentThreadId,
-                async () => ({ idle: true, codeModeHost: 1, codeModeHostsChildless: true }))).toBeNull();
+                async () => ({ idle: false, reason: 'transport-owner' }))).toBeNull();
         } finally {
             await client.disconnect();
             await rm(dir, { recursive: true, force: true });

@@ -123,41 +123,36 @@ describe('Windows native idle sleep, child checks, and cross-restart handoff', (
             },
         ];
 
-        // Truly idle with childless conhost + childless code-mode-host
+        // Truly idle with helper children (conhost + code-mode-host + bridge): helper children do not block sleep
         setWin32ProcessProviderForTests({
             querySnapshotSync: () => snap(baseProcs),
             querySnapshotAsync: async () => snap(baseProcs),
         });
         const idleRes = await taskRunnerProcessesIdle(transportPid, WORKSPACE_ID, bridgeEntrypoint, bridgeUrl);
-        expect(idleRes).toEqual({ idle: true, codeModeHost: codeModePid, codeModeHostsChildless: true });
+        expect(idleRes).toEqual({ idle: true });
 
-        // Active child command spawned under codex => MUST block sleep
-        const busyProcs = [...baseProcs, {
+        // Lingering helper/sub-process under transport or code-mode-host does NOT block sleep (owned tree is released on sleep exit)
+        const withHelperChild = [...baseProcs, {
             pid: activeShellPid, parentPid: transportPid, creationTicks: '179723520001200', bootID,
             ownerSid: OWNER_SID, logonSessionId: 1,
             executablePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
             commandLine: 'powershell.exe -Command "Start-Sleep 60"',
         }];
         setWin32ProcessProviderForTests({
-            querySnapshotSync: () => snap(busyProcs),
-            querySnapshotAsync: async () => snap(busyProcs),
+            querySnapshotSync: () => snap(withHelperChild),
+            querySnapshotAsync: async () => snap(withHelperChild),
         });
-        const busyRes = await taskRunnerProcessesIdle(transportPid, WORKSPACE_ID, bridgeEntrypoint, bridgeUrl);
-        expect(busyRes.idle).toBe(false);
+        expect(await taskRunnerProcessesIdle(transportPid, WORKSPACE_ID, bridgeEntrypoint, bridgeUrl)).toEqual({ idle: true });
 
-        // Active child spawned under code-mode-host => MUST block sleep
-        const codeModeBusy = [...baseProcs, {
-            pid: activeShellPid, parentPid: codeModePid, creationTicks: '179723520001210', bootID,
-            ownerSid: OWNER_SID, logonSessionId: 1,
-            executablePath: 'C:\\Windows\\System32\\cmd.exe',
-            commandLine: 'cmd.exe /c echo busy',
-        }];
+        // Foreign owner SID on transport => MUST block as transport-owner
+        const foreignTransport = baseProcs.map(p => p.pid === transportPid ? { ...p, ownerSid: OTHER_SID } : p);
         setWin32ProcessProviderForTests({
-            querySnapshotSync: () => snap(codeModeBusy),
-            querySnapshotAsync: async () => snap(codeModeBusy),
+            querySnapshotSync: () => snap(foreignTransport),
+            querySnapshotAsync: async () => snap(foreignTransport),
         });
-        const cmBusyRes = await taskRunnerProcessesIdle(transportPid, WORKSPACE_ID, bridgeEntrypoint, bridgeUrl);
-        expect(cmBusyRes.idle).toBe(false);
+        expect(await taskRunnerProcessesIdle(transportPid, WORKSPACE_ID, bridgeEntrypoint, bridgeUrl)).toMatchObject({
+            idle: false, reason: 'transport-owner',
+        });
 
         // taskBackendIdle for Claude/AGY backend
         const backendProcs: Win32ProcessRecord[] = [

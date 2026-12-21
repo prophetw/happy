@@ -1,6 +1,7 @@
 import { createRestrictedTaskClient, startInspectionServer } from './restrictedTask';
-import { taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
-import { clearedBlock, processSleepBlock, sleepObservationAfter, type SleepObservation, idleSleepDelay, isOrdinarySleepSession, nextSleepRetryDelayMs, ordinarySleepGeneration, previousSleepSummary, sessionSleepPolicy } from '@/daemon/sessionSleepPolicy';
+import { releaseOwnProcessTree, snapshotOwnedDescendants, taskRunnerProcessesIdle, type ProcessProbe } from './taskSleepProcesses';
+import { isOrdinarySleepSession } from '@/daemon/sessionSleepPolicy';
+import { backendIdleSleep, createTaskIdleSleep, taskWakeAfterSeq } from '@/daemon/taskIdleSleep';
 import type { SessionSleep } from '@slopus/happy-wire';
 import { CodexSessionTextStream } from './utils/sessionTextStream';
 import { render } from "ink";
@@ -15,7 +16,7 @@ import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
 import { createEnvelope } from '@slopus/happy-wire';
-import { acknowledgeWorkspaceIdleClose, isWin32HostOrTest, readWorkspaceIdleClose, sameHostPath } from 'happy-agent/automation';
+import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose, sameHostPath } from 'happy-agent/automation';
 import { lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { execSync } from 'node:child_process';
@@ -32,7 +33,7 @@ import { startHappyServer } from '@/claude/utils/startHappyServer';
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { CodexDisplay } from "@/ui/ink/CodexDisplay";
 import { trimIdent } from "@/utils/trimIdent";
-import { notifyDaemonSessionStarted, notifyDaemonSessionStartupFailed, requestCodexSessionSleep } from '@/daemon/controlClient';
+import { notifyDaemonSessionStarted, notifyDaemonSessionStartupFailed } from '@/daemon/controlClient';
 import { readAutomationCreateBinding } from '@/daemon/automationCreate';
 import { encodeBase64, decodeBase64 } from '@/api/encryption';
 import type { Metadata, Session as ApiSession, UserMessage } from '@/api/types';
@@ -43,7 +44,6 @@ import {
     applyManualWakeMetadata,
     FRESH_CONTEXT_WAKE_NOTICE,
     registerSleepSessionHandler,
-    sleepBlockMessage,
     sleepPolicyReasonMessage,
     type SleepSessionResponse,
 } from '@/daemon/registerSleepSessionHandler';
@@ -109,7 +109,6 @@ function hasCodexSubagentReference(message: Record<string, unknown>): boolean {
 
 const SLEEP_COMMAND_NAME = 'sleep';
 const SLEEP_COMMAND = `/${SLEEP_COMMAND_NAME}`;
-const IDLE_SLEEP_RECHECK_MS = 5_000;
 
 function isArchived(metadata: Metadata): boolean {
     return metadata.lifecycleState === 'archived' || metadata.lifecycleState === 'archiveRequested';
@@ -225,16 +224,10 @@ export async function runCodex(opts: {
     const launchWorkspace = opts.startedBy === 'daemon' ? process.env.HAPPY_TASK_ID : undefined;
     const autoCloseWorkspace = launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
         && sameHostPath(process.cwd(), join(dirname(dirname(process.cwd())), 'worktrees', launchWorkspace)) ? launchWorkspace : undefined;
-    const taskSleepSupported = backgroundRunner && process.env.HAPPY_CODEX_TASK_SLEEP === '1'
-        && !!launchWorkspace && /^[a-f0-9]{64}$/.test(launchWorkspace)
-        && (process.platform === 'linux' || isWin32HostOrTest());
-    const sleepPolicy = sessionSleepPolicy(metadata, {
-        managed: taskSleepSupported, nativeSupported: true, idleMs: idleSleepDelay(process.env.HAPPY_CODEX_IDLE_SLEEP_MS, true),
-    });
+    const { policy: sleepPolicy, scope: sleepScope, generation: sleepGeneration } = backendIdleSleep(metadata, sleepSupported, true, { allowRestricted: true });
     metadata.sleep = sleepPolicy;
-    const idleSleepMs = sleepSupported || taskSleepSupported ? sleepPolicy.idleMs ?? 0 : 0;
-    const generation = sleepSupported ? ordinarySleepGeneration() : undefined;
-    const sleepProcessScope = taskSleepSupported ? launchWorkspace : generation && { generation };
+    const taskSleepSupported = typeof sleepScope === 'string';
+    const sleepProcessScope = taskSleepSupported ? sleepScope : sleepGeneration ? { generation: sleepGeneration } : undefined;
 
     const skillCommands = restriction ? [] : await discoverCodexSkillCommands();
     metadata.dotSteerVersion = 1;
@@ -255,18 +248,11 @@ export async function runCodex(opts: {
     const reconnecting = reconnectSessionId && reconnectKeyBase64 && reconnectVariant;
     if (restriction === 'text' && !reconnecting)
         throw Error('TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH');
-    const rawWakeAfterSeq = process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
-    delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
-    const explicitWake = process.env.HAPPY_WAKE_EXPLICIT === '1';
-    delete process.env.HAPPY_WAKE_EXPLICIT;
     const freshContextWake = process.env.HAPPY_WAKE_FRESH_CONTEXT === '1';
     delete process.env.HAPPY_WAKE_FRESH_CONTEXT;
-    const wakeAfterSeq = rawWakeAfterSeq === undefined ? undefined : Number(rawWakeAfterSeq);
-    const previousSleep = wakeAfterSeq === undefined ? undefined : previousSleepSummary();
-    if (wakeAfterSeq !== undefined && ((!sleepSupported && !taskSleepSupported) || !reconnecting || !opts.resumeThreadId
-        || !/^[1-9][0-9]*$/.test(rawWakeAfterSeq ?? '') || !Number.isSafeInteger(wakeAfterSeq))) {
-        throw new Error('Invalid Codex wake checkpoint');
-    }
+    const wakeAfterSeq = taskWakeAfterSeq(sleepScope, reconnectSessionId, opts.resumeThreadId);
+    delete process.env.HAPPY_CODEX_WAKE_AFTER_SEQ;
+    delete process.env.HAPPY_TASK_WAKE_AFTER_SEQ;
 
     let response: ApiSession | null;
     if (reconnecting) {
@@ -391,58 +377,9 @@ export async function runCodex(opts: {
 
     const messageQueue = new MessageQueue2<EnhancedMode>(hashCodexEnhancedMode);
 
-    type CompletedInputs = { threadId: string; afterSeq?: number; failedThrough: number; successfulTurnSeq: number };
-    type TurnInput = { checkpoint: CompletedInputs; originalSeq?: number; afterSeq?: number; started?: boolean; outcome?: 'completed' | 'failed' };
-    let completedInputs: CompletedInputs | undefined;
+    type TurnInput = { originalSeq?: number; afterSeq?: number; started?: boolean };
     let activeTurnInput: TurnInput | undefined;
-    let idleSleepInputUnconfirmed = false;
-    const rememberSettledInput = (turn: TurnInput) => {
-        if (turn.afterSeq === undefined) return;
-        if (turn.outcome === 'completed') {
-            turn.checkpoint.afterSeq = Math.max(turn.checkpoint.afterSeq ?? 0, turn.afterSeq);
-        } else if (turn.outcome === 'failed') {
-            turn.checkpoint.failedThrough = Math.max(turn.checkpoint.failedThrough, turn.afterSeq);
-        }
-    };
-    let idleSleep: {
-        phase: 'confirm' | 'sleep';
-        signal: AbortSignal;
-        timer: ReturnType<typeof setTimeout>;
-    } | undefined;
-    type IdleSleepProbe = {
-        ready: AbortController;
-        result?: SleepPreparation;
-    };
-    let idleSleepProbe: IdleSleepProbe | undefined;
-    let idleSleepBaseline: number | undefined;
-    let idleSleepRetryAttempt = 0;
-    const resetIdleSleepBaseline = () => {
-        idleSleepBaseline = undefined;
-        idleSleepRetryAttempt = 0;
-    };
-    const cancelIdleSleep = () => {
-        if (idleSleep) clearTimeout(idleSleep.timer);
-        idleSleep = undefined;
-        idleSleepProbe?.ready.abort();
-        idleSleepProbe = undefined;
-    };
-    const scheduleIdleSleep = (phase: 'confirm' | 'sleep', delay: number) => {
-        cancelIdleSleep();
-        const deadline = new AbortController();
-        const timer = setTimeout(() => deadline.abort(), delay);
-        timer.unref();
-        idleSleep = { phase, signal: deadline.signal, timer };
-    };
-    let sleepObservation: SleepObservation = { block: 'awaiting-completed-turn' };
-    const observeSleep = (change: SleepObservation) => {
-        if (!sleepPolicy.applicable) return;
-        const next = sleepObservationAfter(sleepObservation, change);
-        if (Object.keys(next).every(key => next[key as keyof SleepObservation] === sleepObservation[key as keyof SleepObservation])) return;
-        sleepObservation = next;
-        void session.updateMetadata(current => current.hostPid === process.pid && current.lifecycleState === 'running'
-            ? { ...current, sleep: { ...sleepPolicy, ...current.sleep, ...next } } : current, true)
-            .catch(error => logger.debug('[Codex] Could not publish idle state:', error));
-    };
+    const manualSleepExitController = new AbortController();
 
     session.onFileEvent((fileEvent) => {
         if (restriction) return;
@@ -457,6 +394,18 @@ export async function runCodex(opts: {
     // Track current overrides to apply per message
     // Use shared PermissionMode type from api/types for cross-agent compatibility
     const remoteModeState = new CodexRemoteModeState(launchMode);
+    const taskSleep = sleepScope && response
+        ? createTaskIdleSleep(session, response, wakeAfterSeq, {
+            policy: sleepPolicy,
+            ordinary: typeof sleepScope !== 'string',
+            ...(sleepGeneration ? {
+                resume: () => ({
+                    permissionMode: remoteModeState.currentPermissionMode,
+                    model: remoteModeState.currentModel,
+                    effort: remoteModeState.currentEffort,
+                }),
+            } : {}),
+        }) : undefined;
     let currentAppendSystemPrompt: string | undefined = undefined;
 
     const resetCurrentModeDefaults = () => {
@@ -564,9 +513,7 @@ export async function runCodex(opts: {
     let receivedInput = 0;
     let receivedSequence: number | undefined;
     session.onUserMessage(message => {
-        cancelIdleSleep();
-        resetIdleSleepBaseline();
-        observeSleep({ idleSince: undefined, dueAt: undefined, block: 'pending-input' });
+        taskSleep?.received(message.seq);
         receivedInput++;
         receivedSequence = message.seq;
         inputHandlersPending++;
@@ -588,8 +535,9 @@ export async function runCodex(opts: {
     let activeTurnPermissionMode: PermissionMode | undefined = undefined;
     let wakeReady = wakeAfterSeq === undefined;
     let sleepHandoff = false;
+    const isSleepClosing = () => Boolean(sleepHandoff || taskSleep?.closing);
     const keepAlive = () => {
-        if (wakeReady && !sleepHandoff) session.keepAlive(thinking, 'remote');
+        if (wakeReady && !isSleepClosing()) session.keepAlive(thinking, 'remote');
     };
     keepAlive();
     const keepAliveInterval = setInterval(keepAlive, 2000);
@@ -654,7 +602,7 @@ export async function runCodex(opts: {
      * happening but keeps the session alive for new prompts.
      */
     async function handleAbort() {
-        if (sleepHandoff || !wakeReady) return;
+        if (isSleepClosing() || !wakeReady) return;
         if (abortInProgress) {
             await abortInProgress;
             return;
@@ -712,7 +660,7 @@ export async function runCodex(opts: {
      * Kill terminates the entire process.
      */
     const handleKillSession = async () => {
-        if (sleepHandoff) return;
+        if (isSleepClosing()) return;
         killRequested = true;
         logger.debug('[Codex] Kill session requested - terminating process');
         await handleAbort();
@@ -806,7 +754,7 @@ export async function runCodex(opts: {
         ? createRestrictedTaskClient(taskSleepSupported)
         : new CodexAppServerClient(sandboxConfig, { excludeResumeTurns: wakeAfterSeq !== undefined, taskSleep: taskSleepSupported });
     session.rpcHandlerManager.registerHandler('dot-steer', createCodexDotSteerHandler(() => session, client, () => {
-        if (!wakeReady || sleepHandoff || shouldExit || killRequested || abortInProgress || turnOutcome) return;
+        if (!wakeReady || isSleepClosing() || shouldExit || killRequested || abortInProgress || turnOutcome) return;
         return { originalSeq: activeTurnInput?.originalSeq, turnID: currentTurnId };
     }));
     async function trySteer(text: string, attachments?: PendingAttachment[], seq?: number): Promise<boolean> {
@@ -816,8 +764,6 @@ export async function runCodex(opts: {
         const steered = await client.steerTurn(text, images.inputItems);
         if (steered && turn && seq !== undefined) {
             turn.afterSeq = Math.max(turn.afterSeq ?? 0, seq);
-            // The native turn can complete before the steer response arrives.
-            rememberSettledInput(turn);
         }
         return steered;
     }
@@ -927,7 +873,7 @@ export async function runCodex(opts: {
     };
     session.rpcHandlerManager.registerHandler('goal-action', async (params: Record<string, unknown>) => {
         if (restriction) throw Error('TASK_GOAL_DISABLED');
-        if (sleepHandoff || !wakeReady) throw new Error('Codex session handoff is in progress');
+        if (isSleepClosing() || !wakeReady) throw new Error('Codex session handoff is in progress');
         const command = parseCodexGoalActionParams(params);
         if (!command) {
             throw new Error('Unsupported Codex goal action');
@@ -1165,316 +1111,50 @@ export async function runCodex(opts: {
         && (!sandboxConfig?.enabled || client.sandboxEnabled);
     const sleepEligible = (current: Metadata, trigger?: 'idle') => !isArchived(current)
         && (sleepSupported && isOrdinarySleepSession(current) || trigger === 'idle' && taskSleepEligible(current));
-    const isIdleAt = (afterSeq: number) => !shouldExit && !killRequested && !thinking && !client.turnId
+    const isIdleNow = () => !shouldExit && !killRequested && !thinking && !client.turnId
         && !happyServer?.busy?.() && !abortInProgress && pendingGoalActions === 0 && !inputHandlingFailed
-        && receivedSequence === afterSeq && inputHandlersPending === 0 && messageQueue.size() === 0
+        && inputHandlersPending === 0 && messageQueue.size() === 0
         && !session.hasPendingAttachments() && !communicationHandler?.hasPendingQuestions()
         && !permissionHandler.hasPendingRequests() && codexActiveSubagents.size === 0;
-
-    const completedInputCheckpoint = () => {
-        const checkpoint = completedInputs;
-        return !idleSleepInputUnconfirmed && checkpoint && checkpoint.threadId === client.threadId
-            && checkpoint.failedThrough <= checkpoint.successfulTurnSeq ? checkpoint : undefined;
-    };
-    const markSleepIneligible = () => {
-        if (!sleepPolicy.applicable) return;
-        sleepObservation = {};
-        void session.updateMetadata(current => current.hostPid === process.pid && current.lifecycleState === 'running'
-            && current.sleep?.applicable
-            ? { ...current, sleep: { applicable: false, reason: 'managed-policy' } } : current, true)
-            .catch(error => logger.debug('[Codex] Could not publish ineligible idle state:', error));
-    };
-    const markAwaitingTurnIfIdle = () => {
-        if (shouldExit || killRequested || inputHandlingFailed || !sleepPolicy.applicable) return;
-        if (inputHandlersPending === 0 && messageQueue.size() === 0 && !session.hasPendingAttachments()
-            && !permissionHandler.hasPendingRequests() && !communicationHandler?.hasPendingQuestions()) {
-            observeSleep({ idleSince: undefined, dueAt: undefined, block: 'awaiting-completed-turn' });
-        }
-    };
-    const armIdleSleep = () => {
-        const current = session.getMetadata();
-        const checkpoint = completedInputCheckpoint();
-        if (idleSleepMs === 0 || shouldExit || killRequested || inputHandlingFailed || !response || !current) return;
-        if (!sleepEligible(current, 'idle')) {
-            if (!isArchived(current)) markSleepIneligible();
-            return;
-        }
-        if (!checkpoint) {
-            markAwaitingTurnIfIdle();
-            return;
-        }
-        const afterSeq = checkpoint.afterSeq;
-        if (afterSeq !== undefined && isIdleAt(afterSeq) && session.hasConfirmedOutbox()) {
-            const idleSince = Date.now();
-            idleSleepBaseline = idleSince;
-            idleSleepRetryAttempt = 0;
-            observeSleep({ idleSince, dueAt: idleSince + idleSleepMs, block: undefined });
-            scheduleIdleSleep('sleep', idleSleepMs);
-        } else if ((afterSeq !== undefined && afterSeq === receivedSequence) || inputHandlersPending > 0) {
-            resetIdleSleepBaseline();
-            observeSleep({ idleSince: undefined, dueAt: undefined, retryAt: Date.now() + IDLE_SLEEP_RECHECK_MS,
-                block: permissionHandler.hasPendingRequests() ? 'pending-approval'
-                    : inputHandlersPending || session.hasPendingAttachments() ? 'pending-input'
-                    : !isIdleAt(afterSeq ?? -1) ? 'native-work' : 'unconfirmed-output' });
-            // Receipts and any outstanding steer can settle after the native turn.
-            scheduleIdleSleep('confirm', IDLE_SLEEP_RECHECK_MS);
-        }
-    };
-
-    let wakeCompletionPending = wakeAfterSeq !== undefined;
-    const confirmWakeCompletion = async () => {
-        const afterSeq = completedInputCheckpoint()?.afterSeq;
-        if (!wakeCompletionPending || wakeAfterSeq === undefined || afterSeq === undefined || afterSeq <= wakeAfterSeq
-            || client.threadId !== opts.resumeThreadId || !isIdleAt(afterSeq)) return;
-        try {
-            if (!await session.confirmSleepCheckpoint(afterSeq) || !isIdleAt(afterSeq)) return;
-            const current = session.getMetadata();
-            if (current?.lifecycleState === 'running' && current.hostPid === process.pid
-                && current.codexThreadId === opts.resumeThreadId) {
-                wakeCompletionPending = !await reportSessionStarted(current, false);
-            }
-        } catch (error) {
-            logger.debug('[Codex] Post-wake completion could not be confirmed:', error);
-        }
-    };
-
-    type SleepResult = 'running' | 'retry-transient' | 'retry-backoff' | 'exit';
-    type SleepPreparation = Exclude<SleepResult, 'exit'> | (() => Promise<SleepResult>);
-    type SleepAttemptReport = {
-        block?: SessionSleep['block'];
-        processBlock?: SessionSleep['processBlock'];
-        message?: string;
-        status?: 'accepted' | 'rejected' | 'unknown';
-    };
-    const manualSleepExitController = new AbortController();
-    const prepareSleep = async (
-        afterSeq?: number,
-        trigger?: 'idle',
-        cancelled = () => false,
-        options?: { manualRpc?: boolean; report?: SleepAttemptReport },
-    ): Promise<SleepPreparation> => {
-        const manualRpc = Boolean(options?.manualRpc);
-        const report = options?.report;
-        const showStatus = (message: string) => {
-            if (report && !report.message) report.message = message;
-            if (trigger === 'idle' || manualRpc) {
-                logger.debug(`[Codex] ${manualRpc ? 'Manual' : 'Idle'} sleep: ${message}`);
-                return;
-            }
-            messageBuffer.addMessage(message, 'status');
-            session.sendSessionEvent({ type: 'message', message });
-        };
-
-        const threadId = client.threadId;
-        const currentMetadata = session.getMetadata();
-        if (!response || !currentMetadata || !sleepEligible(currentMetadata, trigger)) {
-            showStatus('Sleep is available in ordinary background Codex sessions started by the Happy daemon.');
-            return 'running';
-        }
-        if (afterSeq === undefined || !Number.isSafeInteger(afterSeq) || afterSeq <= 0
-            || !threadId || completedThreadId !== threadId) {
-            if (report) report.block = 'awaiting-completed-turn';
-            showStatus('Complete a Codex turn in this runner before putting the session to sleep.');
-            return 'running';
-        }
-
-        const observedInput = receivedInput;
-        const observedGoalRevision = goalRevision;
+    const isIdleAt = (afterSeq: number) => isIdleNow() && receivedSequence === afterSeq;
+    const verifyCodexSleepReady = async (threadId: string) => {
+        if (!client.threadId || client.threadId !== threadId) return false;
         const transportPID = client.transportPID;
-        const isIdle = () => isIdleAt(afterSeq) && receivedInput === observedInput
-            && client.threadId === threadId && goalRevision === observedGoalRevision
-            && (!sleepProcessScope || client.transportPID === transportPID);
-        const verifyCheckpoint = async () => {
-            try {
-                return await (trigger === 'idle' && !manualRpc
-                    ? session.confirmSleepCheckpoint(afterSeq, { waitForReceipts: false })
-                    : session.confirmSleepCheckpoint(afterSeq));
-            } catch (error) {
-                if (trigger !== 'idle' && !manualRpc) throw error;
-                logger.debug('[Codex] Idle sleep checkpoint has not been confirmed', {
-                    errorName: error instanceof Error ? error.name : typeof error,
-                });
-                return false;
+        let nativeActive = false;
+        let processProbe: ProcessProbe | undefined;
+        const nativeThread = await client.readSleepReadyThread(threadId, sleepProcessScope ? async () => {
+            if (!isIdleNow() || !transportPID) return { idle: false, reason: 'transport-missing' };
+            const processes = await taskRunnerProcessesIdle(transportPID, sleepProcessScope, bridgeEntrypoint, happyServer?.url);
+            processProbe = processes;
+            if (!processes.idle) {
+                logger.debug('[Codex] Task sleep process check declined', { reason: processes.reason, pid: processes.pid });
             }
-        };
+            return processes;
+        } : undefined, () => { nativeActive = true; });
+        if (nativeActive) return 'native-work' as const;
+        if (processProbe && !processProbe.idle) return processProbe;
+        if (!nativeThread?.path) return 'native-session-unavailable' as const;
+        const history = await open(nativeThread.path, 'r');
         try {
-            if (cancelled() || !isIdle()) {
-                if (report) {
-                    report.block = permissionHandler.hasPendingRequests() || communicationHandler?.hasPendingQuestions()
-                        ? 'pending-approval'
-                        : thinking || client.turnId || happyServer?.busy?.() || abortInProgress || pendingGoalActions > 0 || codexActiveSubagents.size > 0
-                            ? 'native-work'
-                            : 'pending-input';
-                }
-                showStatus('Codex still has pending input or active work. Try /sleep again when it is idle.');
-                return 'running';
+            const stat = await history.stat();
+            if (!stat.isFile() || stat.size === 0) return 'native-session-unavailable' as const;
+            if (process.platform === 'win32') {
+                const tail = Buffer.alloc(1);
+                const { bytesRead } = await history.read(tail, 0, 1, stat.size - 1);
+                if (bytesRead !== 1 || tail[0] !== 10) return 'native-session-unavailable' as const;
+            } else {
+                await history.sync();
             }
-            let nativeActive = false;
-            let processProbe: ProcessProbe | undefined;
-            const nativeThread = await client.readSleepReadyThread(threadId, sleepProcessScope ? async () => {
-                if (cancelled() || !isIdle() || !transportPID) return { idle: false, reason: 'transport-or-input-changed' };
-                const processes = await taskRunnerProcessesIdle(transportPID, sleepProcessScope, bridgeEntrypoint, happyServer?.url);
-                processProbe = processes;
-                if (!processes.idle) {
-                    logger.debug('[Codex] Task sleep process check declined', { reason: processes.reason, pid: processes.pid });
-                }
-                return processes;
-            } : undefined, () => { nativeActive = true; });
-            if (trigger === 'idle' && (cancelled() || !isIdle())) {
-                if (report) report.block = 'pending-input';
-                return 'running';
-            }
-            if ((trigger === 'idle' || manualRpc) && nativeActive) {
-                idleSleepBaseline = undefined;
-                if (report) report.block = 'native-work';
-                observeSleep({ probedAt: Date.now(), block: 'native-work', idleSince: undefined, dueAt: undefined });
-                return 'retry-transient';
-            }
-            const failure = processProbe && !processProbe.idle ? processSleepBlock(processProbe) : undefined;
-            observeSleep({ probedAt: Date.now(), processBlock: failure?.processBlock,
-                block: nativeThread?.path ? undefined : failure?.block ?? 'native-session-unavailable' });
-            if (!nativeThread?.path) {
-                if (report) {
-                    report.block = failure?.block ?? 'native-session-unavailable';
-                    report.processBlock = failure?.processBlock;
-                }
-                if (trigger === 'idle' && isIdle()) {
-                    if (failure?.transient) {
-                        showStatus('Could not verify backend processes for idle sleep. Will retry shortly.');
-                        return 'retry-transient';
-                    }
-                    showStatus('Codex still has active work or its thread cannot be resumed.');
-                    return 'retry-backoff';
-                }
-                showStatus('Codex still has active work or its thread cannot be resumed.');
-                return 'running';
-            }
-            // If actual native work was seen, confirm a fresh idle period before parking.
-            if (trigger === 'idle' && !manualRpc && idleSleepBaseline === undefined) return 'running';
-            const history = await open(nativeThread.path, 'r');
-            try {
-                const stat = await history.stat();
-                if (!stat.isFile() || stat.size === 0) throw new Error('Codex thread history is missing');
-                if (process.platform === 'win32') {
-                    // Windows FlushFileBuffers returns EPERM on read-only handles; verify the
-                    // persisted JSONL ends on a complete newline record instead.
-                    const tail = Buffer.alloc(1);
-                    const { bytesRead } = await history.read(tail, 0, 1, stat.size - 1);
-                    if (bytesRead !== 1 || tail[0] !== 10) throw new Error('Codex thread history is incomplete');
-                } else {
-                    await history.sync();
-                }
-            } finally {
-                await history.close();
-            }
-            if (cancelled() || !isIdle() || !await verifyCheckpoint() || cancelled() || !isIdle()) {
-                showStatus('Could not confirm that Codex is idle and its outputs are saved. The session is still running.');
-                if ((trigger === 'idle' || manualRpc) && !cancelled() && isIdle()) {
-                    if (!session.hasConfirmedOutbox()) {
-                        if (report) report.block = 'unconfirmed-output';
-                        observeSleep({ block: 'unconfirmed-output' });
-                        return 'retry-transient';
-                    }
-                    if (report) report.block = 'relay-checkpoint';
-                    observeSleep({ block: 'relay-checkpoint' });
-                    return 'retry-backoff';
-                }
-                if (report) report.block = 'pending-input';
-                return 'running';
-            }
-        } catch (error) {
-            logger.debug('[Codex] Sleep checkpoint could not be verified:', error);
-            showStatus('Could not verify a safe sleep checkpoint. The session is still running.');
-            if ((trigger === 'idle' || manualRpc) && !cancelled() && isIdle()) {
-                if (report) report.block = 'process-check-unavailable';
-                observeSleep({ probedAt: Date.now(), block: 'process-check-unavailable' });
-                return 'retry-backoff';
-            }
-            return 'running';
+        } finally {
+            await history.close();
         }
-
-        // The queue loop owns metadata and the handoff. A timed probe can finish
-        // its reads in the background while the loop handles newer input.
-        return async () => {
-            if (!isIdle()) {
-                if (report) report.block = 'pending-input';
-                showStatus('Codex received new activity. The session is still running.');
-                return 'running';
-            }
-            sleepHandoff = true;
-            session.pauseMessageReception();
-            const cancelHandoff = (message: string, result: SleepResult = 'running', block?: SessionSleep['block']): SleepResult => {
-                if (report) {
-                    if (block) report.block = block;
-                    report.message = message;
-                }
-                const preserveIdle = result === 'retry-backoff' || result === 'retry-transient';
-                const preservedIdleSince = preserveIdle ? idleSleepBaseline : undefined;
-                if (block && sleepPolicy.applicable) {
-                    sleepObservation = sleepObservationAfter(sleepObservation, { idleSince: preservedIdleSince, dueAt: undefined, block });
-                }
-                void session.updateMetadata(current => isArchived(current) ? current : {
-                    ...runningMetadata(current),
-                    ...(block && sleepPolicy.applicable && current.sleep
-                        ? { sleep: { ...sleepPolicy, ...current.sleep, ...sleepObservation } }
-                        : {}),
-                });
-                session.resumeMessageReception();
-                sleepHandoff = false;
-                showStatus(message);
-                return result;
-            };
-            try {
-                await session.updateMetadata(current => {
-                    if (!sleepEligible(current, trigger)) throw new Error('Session is ineligible for sleep');
-                    return { ...current, lifecycleState: 'sleeping', lifecycleStateSince: Date.now(),
-                        ...(current.sleep && { sleep: { ...current.sleep, sleepingAt: undefined, ...clearedBlock } }) };
-                }, true);
-                if (trigger === 'idle' && isIdle() && !await verifyCheckpoint()) {
-                    return session.hasConfirmedOutbox()
-                        ? cancelHandoff('Could not confirm that Codex is still idle.', 'retry-backoff', 'relay-checkpoint')
-                        : cancelHandoff('Waiting for output receipts.', 'retry-transient', 'unconfirmed-output');
-                }
-                if (trigger === 'idle' && isIdle() && !session.hasConfirmedOutbox()) {
-                    return cancelHandoff('Waiting for output receipts.', 'retry-transient', 'unconfirmed-output');
-                }
-                if (session.getMetadata()?.lifecycleState !== 'sleeping' || !isIdle() || !session.hasConfirmedOutbox()) {
-                    return cancelHandoff('Codex received new activity. The session is still running.', 'running', 'pending-input');
-                }
-            } catch {
-                // No daemon handoff was requested, even if Relay accepted the metadata update.
-                return cancelHandoff(
-                    'Could not save the sleep state to Relay. The session is still running.',
-                    (trigger === 'idle' || manualRpc) && isIdle() ? 'retry-backoff' : 'running',
-                    (trigger === 'idle' || manualRpc) && isIdle() ? 'relay-checkpoint' : undefined,
-                );
-            }
-
-            const result = await requestCodexSessionSleep({
-                sessionId: session.sessionId,
-                pid: process.pid,
-                threadId,
-                afterSeq,
-                proof: encodeBase64(response.encryptionKey),
-                ...(trigger ? { trigger } : {}),
-                ...(generation && { resume: { permissionMode: remoteModeState.currentPermissionMode,
-                    model: remoteModeState.currentModel, effort: remoteModeState.currentEffort } }),
-            }).catch(() => ({ status: 'unknown' as const, reason: 'The daemon response was unavailable' }));
-            if (report) report.status = result.status;
-            const reason = result.reason ? ` (${result.reason})` : '';
-            if (result.status === 'rejected') {
-                return cancelHandoff(
-                    `The Happy daemon declined the sleep request${reason}. The session is still running.`,
-                    (trigger === 'idle' || manualRpc) && isIdle() ? 'retry-backoff' : 'running',
-                    'handoff-declined',
-                );
-            }
-            // Only a definite rejection allows this runner to consume after the checkpoint.
-            if (result.status !== 'accepted') {
-                showStatus(`Could not confirm the daemon sleep handoff${reason}. New messages remain saved on Relay.`);
-            }
-            return 'exit';
-        };
+        return true as const;
+    };
+    const codexManualBusyBlock = () => {
+        if (permissionHandler.hasPendingRequests() || communicationHandler?.hasPendingQuestions()) return 'pending-approval' as const;
+        if (thinking || client.turnId || happyServer?.busy?.() || abortInProgress || pendingGoalActions > 0 || codexActiveSubagents.size > 0) return 'native-work' as const;
+        if (inputHandlersPending > 0 || messageQueue.size() > 0 || session.hasPendingAttachments()) return 'pending-input' as const;
+        return undefined;
     };
 
     registerSleepSessionHandler(session.rpcHandlerManager, async (params): Promise<SleepSessionResponse> => {
@@ -1485,7 +1165,6 @@ export async function runCodex(opts: {
                 || permissionHandler.hasPendingRequests() || communicationHandler?.hasPendingQuestions(),
             );
             const interrupted = wasActive || params.interrupted === true;
-            cancelIdleSleep();
             sleepHandoff = true;
             shouldExit = true;
             session.pauseMessageReception();
@@ -1512,7 +1191,7 @@ export async function runCodex(opts: {
                 message: 'Session is entering manual sleep.',
             };
         }
-        if (sleepHandoff) {
+        if (isSleepClosing()) {
             return {
                 success: true,
                 status: 'already-sleeping',
@@ -1521,91 +1200,14 @@ export async function runCodex(opts: {
             };
         }
         const currentMetadata = session.getMetadata();
-        if (!response || !currentMetadata || !sleepEligible(currentMetadata, 'idle')) {
+        if (!taskSleep || !sleepScope || !response || !currentMetadata || !sleepEligible(currentMetadata, 'idle')) {
             return {
                 success: false,
                 reason: sleepPolicy.reason,
                 message: sleepPolicyReasonMessage(sleepPolicy.reason),
             };
         }
-        if (permissionHandler.hasPendingRequests() || communicationHandler?.hasPendingQuestions()) {
-            return {
-                success: false,
-                block: 'pending-approval',
-                message: sleepBlockMessage('pending-approval'),
-            };
-        }
-        if (thinking || client.turnId || happyServer?.busy?.() || abortInProgress || pendingGoalActions > 0 || codexActiveSubagents.size > 0) {
-            return {
-                success: false,
-                block: 'native-work',
-                message: sleepBlockMessage('native-work'),
-            };
-        }
-        if (inputHandlersPending > 0 || messageQueue.size() > 0 || session.hasPendingAttachments()) {
-            return {
-                success: false,
-                block: 'pending-input',
-                message: sleepBlockMessage('pending-input'),
-            };
-        }
-        const checkpoint = completedInputCheckpoint();
-        const afterSeq = checkpoint?.afterSeq;
-        if (afterSeq === undefined || !client.threadId || completedThreadId !== client.threadId) {
-            return {
-                success: false,
-                block: 'awaiting-completed-turn',
-                message: sleepBlockMessage('awaiting-completed-turn'),
-            };
-        }
-        if (!isIdleAt(afterSeq)) {
-            return {
-                success: false,
-                block: 'pending-input',
-                message: sleepBlockMessage('pending-input'),
-            };
-        }
-        cancelIdleSleep();
-        const report: SleepAttemptReport = {};
-        const prepared = await prepareSleep(afterSeq, 'idle', () => shouldExit || killRequested, {
-            manualRpc: true,
-            report,
-        });
-        if (typeof prepared !== 'function') {
-            const block = report.block;
-            return {
-                success: false,
-                ...(block ? { block } : {}),
-                ...(report.processBlock ? { processBlock: report.processBlock } : {}),
-                message: block ? sleepBlockMessage(block, report.processBlock) : (report.message || 'Could not put session to sleep.'),
-            };
-        }
-        const outcome = await prepared();
-        if (outcome === 'exit') {
-            shouldExit = true;
-            setImmediate(() => manualSleepExitController.abort());
-            if (report.status === 'accepted') {
-                return {
-                    success: true,
-                    status: 'sleeping',
-                    afterSeq,
-                    pid: process.pid,
-                    message: 'Session is now sleeping.',
-                };
-            }
-            return {
-                success: false,
-                block: 'handoff-declined',
-                message: report.message || 'Could not confirm daemon sleep handoff; please verify session status.',
-            };
-        }
-        const block = report.block;
-        return {
-            success: false,
-            ...(block ? { block } : {}),
-            ...(report.processBlock ? { processBlock: report.processBlock } : {}),
-            message: block ? sleepBlockMessage(block, report.processBlock) : (report.message || 'Could not put session to sleep.'),
-        };
+        return await taskSleep.requestManualSleep(codexManualBusyBlock);
     });
 
     let first = true;
@@ -1647,47 +1249,23 @@ export async function runCodex(opts: {
                 announce: !isSideChat && wakeAfterSeq === undefined,
                 publishMetadata: wakeAfterSeq === undefined,
                 restricted: !!restriction,
-                ...(wakeAfterSeq !== undefined && (taskSleepSupported || previousSleep?.reason === 'background-session') && !restriction ? {
+                ...(wakeAfterSeq !== undefined && (taskSleepSupported || sleepPolicy.reason === 'background-session') && !restriction ? {
                     launchPolicy: { ...resolveCodexExecutionPolicy(initialPermissionMode, client.sandboxEnabled), model: launchMode.model },
                 } : {}),
             });
             threadMode = resumed;
             publishExecution(resumed.model, resumed.effort);
-            if (wakeAfterSeq !== undefined) {
+            if (taskSleep && wakeAfterSeq !== undefined) {
                 await session.updateMetadata(current => {
                     if (!current || isArchived(current)) throw new Error('Codex session was archived while waking');
-                    return { ...runningMetadata(current), codexThreadId: resumed.threadId,
-                        sleep: { ...previousSleep, ...sleepPolicy, ...clearedBlock, wokeAt: Date.now(), idleSince: undefined, dueAt: undefined, block: explicitWake ? undefined : 'pending-input' } };
+                    return { ...runningMetadata(current), flavor: current.flavor ?? 'codex', codexThreadId: resumed.threadId };
                 }, true);
-            }
-            // Wake ownership must be acknowledged before this process consumes input.
-            await reportSessionStarted({ ...metadata, codexThreadId: resumed.threadId });
-            if (wakeAfterSeq !== undefined) {
-                await session.activateWakePresence(wakeAfterSeq);
-                const current = session.getMetadata();
-                if (current?.lifecycleState !== 'running' || current.codexThreadId !== resumed.threadId
-                    || current.hostPid !== process.pid) {
-                    throw new Error('Codex session ownership changed while waking');
-                }
+                await taskSleep.wake(resumed.threadId);
                 wakeReady = true;
                 keepAlive();
-                if (explicitWake && receivedInput === 0 && await session.confirmSleepCheckpoint(wakeAfterSeq, { waitForReceipts: false })) {
-                    const cleared = await reportSessionStarted(current, false);
-                    if (cleared) {
-                        wakeCompletionPending = false;
-                        completedThreadId = resumed.threadId;
-                        receivedSequence = Math.max(receivedSequence ?? 0, wakeAfterSeq);
-                        completedInputs = {
-                            afterSeq: wakeAfterSeq,
-                            successfulTurnSeq: wakeAfterSeq,
-                            failedThrough: 0,
-                            threadId: resumed.threadId,
-                        };
-                        armIdleSleep();
-                    }
-                }
-                session.resumeMessageReception();
                 publishModelCatalog();
+            } else {
+                await reportSessionStarted({ ...metadata, codexThreadId: resumed.threadId });
             }
             resumeReady = true;
             first = false;
@@ -1731,65 +1309,27 @@ export async function runCodex(opts: {
 
         while (!shouldExit) {
             logActiveHandles('loop-top');
-            if (idleSleepProbe?.result) {
-                const { result: prepared } = idleSleepProbe;
-                const observedInput = receivedInput;
-                cancelIdleSleep();
-                const result = typeof prepared === 'function' ? await prepared() : prepared;
-                if (result === 'exit') break;
-                if (!shouldExit && receivedInput === observedInput) {
-                    if (result === 'retry-transient' || result === 'retry-backoff') {
-                        const retryMs = nextSleepRetryDelayMs(idleSleepRetryAttempt, idleSleepMs, result === 'retry-transient');
-                        idleSleepRetryAttempt += 1;
-                        const retryAt = Date.now() + retryMs;
-                        observeSleep({ idleSince: idleSleepBaseline, dueAt: idleSleepBaseline === undefined ? undefined : retryAt, retryAt });
-                        scheduleIdleSleep('sleep', retryMs);
-                    } else {
-                        resetIdleSleepBaseline();
-                        scheduleIdleSleep('confirm', IDLE_SLEEP_RECHECK_MS);
-                    }
-                }
-            }
-            const scheduled = idleSleep;
-            if (scheduled?.signal.aborted) {
-                cancelIdleSleep();
-                const afterSeq = completedInputCheckpoint()?.afterSeq;
-                const pendingWorkspaceClose = Boolean(
-                    autoCloseWorkspace && afterSeq !== undefined
-                    && readWorkspaceIdleClose(process.cwd(), autoCloseWorkspace, session.sessionId, afterSeq),
-                );
-                if (scheduled.phase === 'sleep' && afterSeq !== undefined && isIdleAt(afterSeq) && !pendingWorkspaceClose) {
-                    // A late receipt is a handoff fence, not another user turn. Keep
-                    // the acknowledged baseline and re-run all checks when it settles.
-                    if (!session.hasConfirmedOutbox()) {
-                        const now = Date.now();
-                        observeSleep({ block: 'unconfirmed-output', probedAt: now, idleSince: idleSleepBaseline,
-                            retryAt: now + IDLE_SLEEP_RECHECK_MS, dueAt: now + IDLE_SLEEP_RECHECK_MS });
-                        scheduleIdleSleep('sleep', IDLE_SLEEP_RECHECK_MS);
-                        continue;
-                    }
-                    const probe: IdleSleepProbe = { ready: new AbortController() };
-                    idleSleepProbe = probe;
-                    void prepareSleep(afterSeq, 'idle', () => idleSleepProbe !== probe).then(result => {
-                        probe.result = result;
-                        probe.ready.abort();
-                    }, error => {
-                        logger.debug('[Codex] Idle sleep probe failed:', error);
-                        probe.result = 'running';
-                        probe.ready.abort();
-                    });
-                } else if (!pendingWorkspaceClose) {
-                    armIdleSleep();
-                }
+            const pendingWorkspaceClose = Boolean(
+                autoCloseWorkspace && receivedSequence !== undefined
+                && readWorkspaceIdleClose(process.cwd(), autoCloseWorkspace, session.sessionId, receivedSequence),
+            );
+            if (taskSleep && !pendingWorkspaceClose && await taskSleep.trySleep(
+                () => {
+                    const current = session.getMetadata();
+                    return Boolean(current && sleepEligible(current, 'idle') && isIdleNow());
+                },
+                verifyCodexSleepReady,
+            )) {
+                sleepHandoff = true;
+                break;
             }
             if (shouldExit) break;
             let message: Batch = pending;
             pending = null;
             if (!message) {
-                const checkpoint = completedInputCheckpoint();
-                const sequence = checkpoint?.afterSeq;
+                const sequence = receivedSequence;
                 const canClose = () => !!autoCloseWorkspace && sequence !== undefined
-                    && checkpoint?.successfulTurnSeq === sequence && isIdleAt(sequence);
+                    && completedThreadId === client.threadId && isIdleAt(sequence);
                 if (canClose()) {
                     try {
                         const close = readWorkspaceIdleClose(process.cwd(),autoCloseWorkspace,session.sessionId,receivedSequence);
@@ -1808,15 +1348,14 @@ export async function runCodex(opts: {
                         }
                     } catch { /* No verified close or history means keep the session. */ }
                 }
-                // Capture the current signal to distinguish idle-abort from queue close
-                const sleepSignal = idleSleep?.signal ?? idleSleepProbe?.ready.signal;
                 const idleSignals = [
                     ...(canClose() ? [AbortSignal.timeout(5000)] : []),
-                    ...(sleepSignal ? [sleepSignal] : []),
                     manualSleepExitController.signal,
                 ];
-                const idleSignal = idleSignals.length > 1 ? AbortSignal.any(idleSignals) : idleSignals[0];
-                const waitSignal = idleSignal ? AbortSignal.any([abortController.signal, idleSignal]) : abortController.signal;
+                const baseSignal = idleSignals.length > 0
+                    ? AbortSignal.any([abortController.signal, ...idleSignals])
+                    : abortController.signal;
+                const waitSignal = taskSleep ? taskSleep.waitSignal(baseSignal) : baseSignal;
                 const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
                 if (!batch) {
                     // If wait was aborted (e.g., remote abort with no active inference), ignore and continue
@@ -1834,13 +1373,32 @@ export async function runCodex(opts: {
             if (!message) {
                 break;
             }
-            cancelIdleSleep();
-            resetIdleSleepBaseline();
 
             if (message.isolate && message.message === SLEEP_COMMAND) {
-                const prepared = await prepareSleep(message.seq);
-                if (typeof prepared === 'function' && await prepared() === 'exit') break;
-                markAwaitingTurnIfIdle();
+                const threadId = client.threadId;
+                const currentMetadata = session.getMetadata();
+                if (!taskSleep || !sleepSupported || !currentMetadata || !sleepEligible(currentMetadata)) {
+                    const notice = 'Sleep is available in ordinary background Codex sessions started by the Happy daemon.';
+                    messageBuffer.addMessage(notice, 'status');
+                    session.sendSessionEvent({ type: 'message', message: notice });
+                    continue;
+                }
+                if (!threadId || !message.seq || (!completedThreadId && !taskSleep.hasCheckpoint)) {
+                    const notice = 'Complete a Codex turn in this runner before putting the session to sleep.';
+                    messageBuffer.addMessage(notice, 'status');
+                    session.sendSessionEvent({ type: 'message', message: notice });
+                    taskSleep.settledWithoutCheckpoint(message.seq);
+                    continue;
+                }
+                taskSleep.completed(message.seq, threadId);
+                await Promise.resolve();
+                await Promise.resolve();
+                void taskSleep.requestManualSleep(codexManualBusyBlock, { command: true }).then((sleepResult) => {
+                    if (!sleepResult.success) {
+                        messageBuffer.addMessage(sleepResult.message, 'status');
+                        session.sendSessionEvent({ type: 'message', message: sleepResult.message });
+                    }
+                });
                 continue;
             }
 
@@ -1850,8 +1408,6 @@ export async function runCodex(opts: {
                 client.clearThreadState();
                 threadMode = undefined;
                 completedThreadId = null;
-                completedInputs = undefined;
-                idleSleepInputUnconfirmed = false;
                 currentTurnId = null;
                 codexTextStream.clear();
                 tokenSpeedTracker = new CodexTokenSpeedTracker();
@@ -1883,7 +1439,7 @@ export async function runCodex(opts: {
                     hasPendingQuestions: communicationHandler?.hasPendingQuestions(),
                     sendReady,
                 });
-                markAwaitingTurnIfIdle();
+                taskSleep?.resetToAwaitingTurn();
                 continue;
             }
 
@@ -1925,10 +1481,6 @@ export async function runCodex(opts: {
                 if (goalCommand && await handleCodexGoalCommand(goalCommand, activeThreadId)) {
                     continue;
                 }
-                if (completedInputs?.threadId !== activeThreadId) {
-                    completedInputs = { threadId: activeThreadId, failedThrough: 0, successfulTurnSeq: 0 };
-                }
-                const checkpoint = completedInputs;
 
                 const includeAppendSystemPrompt = Boolean(
                     message.mode.appendSystemPrompt && !appendSystemPromptInjected,
@@ -1944,7 +1496,6 @@ export async function runCodex(opts: {
                 }
                 const hasUserText = message.message.trim().length > 0;
                 if ((message.attachments?.length ?? 0) > 0 && imageInputs.inputItems.length === 0 && !hasUserText) {
-                    rememberSettledInput({ checkpoint, afterSeq: message.seq, outcome: 'failed' });
                     session.sendSessionEvent({
                         type: 'message',
                         message: 'No supported images were available to send to Codex.',
@@ -1958,7 +1509,7 @@ export async function runCodex(opts: {
                     includeTitleInstruction: first && !restriction,
                 });
 
-                const input: TurnInput = { checkpoint, originalSeq: message.seq, afterSeq: message.seq };
+                const input: TurnInput = { originalSeq: message.seq, afterSeq: message.seq };
                 activeTurnInput = input;
                 const result = await client.sendTurnAndWait(turnPrompt, {
                     model: message.mode.model,
@@ -1968,16 +1519,6 @@ export async function runCodex(opts: {
                     extraInputItems: imageInputs.inputItems,
                     onAcceptedTurnId: () => publishExecution(message.mode.model ?? threadMode?.model, message.mode.effort ?? threadMode?.effort),
                 });
-                const nativeOutcome = turnOutcome as CodexTurnOutcome | null;
-                if (nativeOutcome || input.started) {
-                    input.outcome = !result.aborted && nativeOutcome?.status === 'completed' ? 'completed' : 'failed';
-                    if (input.outcome === 'completed' && message.seq !== undefined) {
-                        checkpoint.successfulTurnSeq = Math.max(checkpoint.successfulTurnSeq, message.seq);
-                    }
-                    rememberSettledInput(input);
-                } else {
-                    idleSleepInputUnconfirmed = true;
-                }
                 first = false;
                 if (includeAppendSystemPrompt) {
                     appendSystemPromptInjected = true;
@@ -1991,12 +1532,6 @@ export async function runCodex(opts: {
                 }
             } catch (error) {
                 // Only actual errors reach here (process crash, connection failure, etc.)
-                if (activeTurnInput && (activeTurnInput.started || turnOutcome)) {
-                    activeTurnInput.outcome = 'failed';
-                    rememberSettledInput(activeTurnInput);
-                } else if (message.seq !== undefined || activeTurnInput) {
-                    idleSleepInputUnconfirmed = true;
-                }
                 logger.warn('Error in codex session:', error);
                 const errorMessage = error instanceof Error ? error.message : String(error);
                 messageBuffer.addMessage(`Codex error: ${errorMessage}`, 'status');
@@ -2008,6 +1543,10 @@ export async function runCodex(opts: {
                     codexTextStream.clear();
                 }
             } finally {
+                const baseSeq = activeTurnInput?.afterSeq ?? message.seq ?? receivedSequence;
+                const settledSeq = messageQueue.size() === 0 && receivedSequence !== undefined
+                    ? Math.max(baseSeq ?? 0, receivedSequence)
+                    : baseSeq;
                 activeTurnInput = undefined;
                 // Reset permission handler, reasoning processor, and diff processor
                 permissionHandler.reset();
@@ -2029,11 +1568,10 @@ export async function runCodex(opts: {
                     sendReady,
                     notify: notifyTurnOutcome,
                 });
-                if (completed) {
-                    armIdleSleep();
-                    await confirmWakeCompletion();
+                if (!inputHandlingFailed && client.threadId && settledSeq !== undefined) {
+                    taskSleep?.completed(settledSeq, client.threadId);
                 } else {
-                    markAwaitingTurnIfIdle();
+                    taskSleep?.settledWithoutCheckpoint(settledSeq);
                 }
                 logActiveHandles('after-turn');
             }
@@ -2055,7 +1593,9 @@ export async function runCodex(opts: {
         }
         throw error;
     } finally {
-        cancelIdleSleep();
+        const closingForSleep = isSleepClosing();
+        taskSleep?.dispose();
+        taskSleep?.cancelManual();
         communicationHandler?.cancelAll();
         // Clean up resources when main loop exits
         logger.debug('[codex]: Final cleanup start');
@@ -2067,10 +1607,11 @@ export async function runCodex(opts: {
             reconnectionHandle.cancel();
         }
 
+        const preSleepProcesses = closingForSleep ? await snapshotOwnedDescendants() : [];
         let sessionClosed = false;
         try {
             logger.debug('[codex]: sendSessionDeath');
-            if (wakeReady) session.sendSessionDeath(sleepHandoff);
+            if (wakeReady) session.sendSessionDeath(closingForSleep);
             logger.debug('[codex]: flush begin');
             await session.flush();
             logger.debug('[codex]: flush done');
@@ -2095,6 +1636,9 @@ export async function runCodex(opts: {
         // Stop Happy MCP server
         logger.debug('[codex]: happyServer.stop');
         happyServer?.stop();
+        if (closingForSleep) {
+            await releaseOwnProcessTree(preSleepProcesses);
+        }
 
         // Clean up ink UI
         if (process.stdin.isTTY) {

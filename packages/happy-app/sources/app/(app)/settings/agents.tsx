@@ -24,7 +24,7 @@ import {
     type AgentKey,
 } from '@/sync/agentDefaults';
 import { getHarnessName, isRetiredHarness } from '@/utils/harnessCatalog';
-import { t } from '@/text';
+import { getCurrentLanguage, t } from '@/text';
 import { Modal } from '@/modal';
 import { preferredAgentMachineIds, selectAgentCatalogMetadata, sortAgentSettingsMachineChoices } from '@/sync/agentSettingsCatalog';
 import { collectMachineChoices } from '@/sync/machineChoices';
@@ -72,10 +72,20 @@ function optionName(options: ModeOption[], key: string | null | undefined, unkno
     return options.find((option) => option.key === key)?.name ?? unknownKeyLabel ?? key;
 }
 
+const IDLE_SLEEP_PRESETS = [5, 15, 30, 60, 0] as const;
+
+function formatIdleSleepMinutes(minutes: number, zh: boolean): string {
+    if (minutes === 0) return zh ? '已关闭' : 'Off';
+    return zh ? `${minutes} 分钟` : `${minutes} min`;
+}
+
 export default function AgentsSettingsScreen() {
     const { theme } = useUnistyles();
     const router = useRouter();
+    const zh = getCurrentLanguage().startsWith('zh');
     const [agentDefaultOverrides, setAgentDefaultOverrides] = useSettingMutable('agentDefaultOverrides');
+    const [sessionIdleSleepMinutes, setSessionIdleSleepMinutes] = useSettingMutable('sessionIdleSleepMinutes');
+    const [idleSleepExpanded, setIdleSleepExpanded] = React.useState(false);
     const [expanded, setExpanded] = React.useState<ExpandedField>(null);
     const machines = useAllMachines({ includeOffline: true });
     const sessions = useSessions();
@@ -106,6 +116,24 @@ export default function AgentsSettingsScreen() {
     ) => {
         setAgentDefaultOverrides(setAgentDefaultOverride(agentDefaultOverrides, agent, field, value));
     }, [agentDefaultOverrides, setAgentDefaultOverrides]);
+
+    const editCustomIdleSleepMinutes = React.useCallback(async () => {
+        const value = await Modal.prompt(
+            zh ? '自定义自动休眠时间（分钟）' : 'Custom idle auto-sleep (minutes)',
+            zh ? '输入 1 到 1440 之间的整数分钟数（输入 0 关闭自动休眠）。' : 'Enter an integer between 1 and 1440 (0 disables auto-sleep).',
+            {
+                defaultValue: String(sessionIdleSleepMinutes),
+                placeholder: '30',
+                confirmText: zh ? '保存' : 'Save',
+            },
+        );
+        const trimmed = value?.trim();
+        if (!trimmed || !/^\d+$/.test(trimmed)) return;
+        const parsed = Number(trimmed);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 1440) {
+            setSessionIdleSleepMinutes(parsed);
+        }
+    }, [sessionIdleSleepMinutes, setSessionIdleSleepMinutes, zh]);
 
     const editCustomCodexModel = React.useCallback(async (currentValue?: string) => {
         const value = await Modal.prompt(
@@ -204,9 +232,66 @@ export default function AgentsSettingsScreen() {
 
     const simple = useLocalSetting('menuMode') === 'simple';
     const isLocalWinWeb = Platform.OS === 'web' && isLocalClientWeb();
+    const onlineHappyMachines = machineChoices.filter((choice) => choice.online && choice.happyMachine);
+    const syncedMachineCount = onlineHappyMachines.filter(
+        (choice) => choice.happyMachine?.daemonState?.idleSleepMinutes === sessionIdleSleepMinutes,
+    ).length;
+    const isCustomIdleSleep = !(IDLE_SLEEP_PRESETS as readonly number[]).includes(sessionIdleSleepMinutes);
+    const idleSleepSubtitle = onlineHappyMachines.length === 0
+        ? (zh ? '任务结束后按此空闲时间自动休眠并释放执行进程（下次设备上线自动同步）' : 'Auto-sleep sessions after turn completion (syncs when machines come online)')
+        : syncedMachineCount === onlineHappyMachines.length
+            ? (zh ? `已同步到 ${syncedMachineCount} 台在线设备（对普通会话与 Dot 执行会话生效）` : `Synced to ${syncedMachineCount} online machine(s)`)
+            : (zh ? `正在同步到在线设备（${syncedMachineCount}/${onlineHappyMachines.length} 已生效）` : `Syncing to online machines (${syncedMachineCount}/${onlineHappyMachines.length})`);
 
     return (
         <ItemList style={{ paddingTop: 0 }}>
+            <ItemGroup title={zh ? '空闲自动休眠' : 'Idle Auto-Sleep'}>
+                <Item
+                    testID="settings-idle-sleep-toggle"
+                    title={zh ? '任务结束后自动休眠' : 'Auto-sleep after task ends'}
+                    subtitle={idleSleepSubtitle}
+                    detail={formatIdleSleepMinutes(sessionIdleSleepMinutes, zh)}
+                    icon={<Ionicons name="moon-outline" size={29} color="#5856D6" />}
+                    onPress={() => setIdleSleepExpanded((prev) => !prev)}
+                />
+                {idleSleepExpanded && (
+                    <>
+                        {IDLE_SLEEP_PRESETS.map((minutes) => (
+                            <Item
+                                key={`idle-sleep-${minutes}`}
+                                testID={`settings-idle-sleep-option-${minutes}`}
+                                title={minutes === 30
+                                    ? (zh ? '30 分钟（默认）' : '30 min (Default)')
+                                    : formatIdleSleepMinutes(minutes, zh)}
+                                subtitle={minutes === 0
+                                    ? (zh ? '不自动休眠，仅手动休眠' : 'Disable automatic idle sleep')
+                                    : (zh ? `轮次结束空闲 ${minutes} 分钟后自动释放执行器并保留可恢复会话` : `Release executor ${minutes} min after turn ends; session stays resumable`)}
+                                onPress={() => {
+                                    setSessionIdleSleepMinutes(minutes);
+                                    setIdleSleepExpanded(false);
+                                }}
+                                showChevron={false}
+                                rightElement={sessionIdleSleepMinutes === minutes ? (
+                                    <Ionicons name="checkmark" size={20} color={theme.colors.header.tint} />
+                                ) : undefined}
+                            />
+                        ))}
+                        <Item
+                            testID="settings-idle-sleep-custom"
+                            title={zh ? '自定义分钟数…' : 'Custom minutes…'}
+                            subtitle={isCustomIdleSleep
+                                ? formatIdleSleepMinutes(sessionIdleSleepMinutes, zh)
+                                : (zh ? '输入 1–1440 分钟' : 'Enter 1–1440 minutes')}
+                            onPress={editCustomIdleSleepMinutes}
+                            showChevron={false}
+                            rightElement={isCustomIdleSleep ? (
+                                <Ionicons name="checkmark" size={20} color={theme.colors.header.tint} />
+                            ) : undefined}
+                        />
+                    </>
+                )}
+            </ItemGroup>
+
             <ItemGroup title={simple ? '已连接设备' : 'Machines'}>
                 {machineChoices.length === 0 ? (
                     isLocalWinWeb ? (
