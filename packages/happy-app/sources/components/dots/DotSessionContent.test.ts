@@ -58,7 +58,7 @@ vi.mock('@/components/PickerSheet', async () => {
 vi.mock('@/sync/sync', () => ({ sync: { ensureSessionReady: mocks.ready, getCredentials: () => mocks.credentials } }));
 vi.mock('@/sync/apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
 vi.mock('@/auth/AuthContext', () => ({ useAuth: () => ({ credentials: mocks.credentials, isAuthenticated: mocks.authenticated }) }));
-vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server }));
+vi.mock('@/sync/serverConfig', () => ({ getServerUrl: () => mocks.server, isLocalDotWeb: () => false }));
 vi.mock('@/sync/dotGlobalInstructions', () => ({
     useDotGlobalInstructions: () => ({
         value: { text: '账号默认\n  保留缩进', version: 1 }, reload: vi.fn(),

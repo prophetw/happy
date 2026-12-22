@@ -23,7 +23,7 @@ import { t } from '@/text';
 import { DotTaskReclaimNotice } from './DotTaskReclaimNotice';
 import { useAuth } from '@/auth/AuthContext';
 import { DotChoicePicker } from './DotDispatchDefaultsFields';
-import { getServerUrl } from '@/sync/serverConfig';
+import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
 import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEMORY_VALUE_MAX_BYTES, readDotMemoryTombstone, requestDotMemoryEdit, type DotMemoryEditRequest } from '@/sync/dotMemoryEdit';
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
@@ -169,6 +169,9 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     currentDots.current = data;
     const dispatchConfigEpoch = React.useRef(0);
     React.useEffect(() => {
+        dispatchConfigEpoch.current++;
+        setOncePermission(undefined);
+        setDispatchConfigLoading(false);
         setDispatchOverride(null);
         setDispatchConfig(null);
         setDispatchConfigUnsupported(false);
@@ -1006,7 +1009,10 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                                 disabled={dispatchConfigLoading}
                                 invalid={!!oncePermission && !dispatchConfig.localCodex.permissionModes.includes(oncePermission)}
                                 onSelect={value => setOncePermission(value || undefined)} />
-                        </View> : simple && !dispatchOverride ? null : <DotComposerDispatchBar
+                        </View> : simple && !dispatchOverride ? (isLocalDotWeb() ? <View style={{ paddingHorizontal: 12, paddingVertical: 4 }}>
+                            {action(dispatchConfigLoading ? '正在读取派活权限…' : '重新读取派活权限',
+                                () => void refreshDispatchConfig(), dispatchConfigLoading || !data.ready, true)}
+                        </View> : null) : <DotComposerDispatchBar
                             config={dispatchConfig}
                             loading={dispatchConfigLoading}
                             override={dispatchOverride}
