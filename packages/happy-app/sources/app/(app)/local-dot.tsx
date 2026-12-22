@@ -33,6 +33,7 @@ function Setup({ account, token }: { account: string; token: string }) {
     const [instruction, setInstruction] = React.useState('负责整理我的工作和待办，按要求派给本机 Worker 执行，核对结果并向我汇报。');
     const [pending, setPending] = React.useState(false);
     const [showResetConfirm, setShowResetConfirm] = React.useState(false);
+    const [enrollConflict, setEnrollConflict] = React.useState(false);
     const active = React.useRef(true);
     const lastFocusProbeRef = React.useRef(0);
     const scope = (host: Host) => ({ serverUrl: getServerUrl(), workspaceId: host.workspaceId, sessionId: host.sessionId, encryption: sync.encryption });
@@ -58,6 +59,18 @@ function Setup({ account, token }: { account: string; token: string }) {
                 pairError: '本机没有完成配对。请检查网络后重新配对，或在本机控制台查看诊断。',
                 DOT_PAIR_REQUIRED: '配对尚未完成，请稍候刷新。若更换账号，请在控制台明确换绑。',
                 DOT_APPROVAL_REQUIRED: '请刷新并核对这台电脑的审批状态。',
+                WORKER_ALREADY_REGISTERED: '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击「使用新登记编号重新登记」。',
+                'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED': '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击「使用新登记编号重新登记」。',
+                WORKER_REGISTRATION_CONFLICT: '当前登记编号已有待审批记录，不会覆盖或接管旧申请。可先刷新核对，或点击「使用新登记编号重新登记」。',
+                'ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT': '当前登记编号已有待审批记录，不会覆盖或接管旧申请。可先刷新核对，或点击「使用新登记编号重新登记」。',
+                ENROLL_ID_STILL_CONFLICTS: '分配的新登记编号仍与 Control 现有记录冲突（可能涉及本机 machineID 重复）。已停止自动换号，请核对本机身份或执行恢复出厂设置。',
+                OWNER_MISMATCH: '当前登记请求与登录账号不匹配，已拒绝提交。',
+                'ENROLL_REJECTED:OWNER_MISMATCH': '当前登记请求与登录账号不匹配，已拒绝提交。',
+                INVALID_PROOF: '本机签名校验失败，请检查系统时间是否准确后重试。',
+                'ENROLL_REJECTED:INVALID_PROOF': '本机签名校验失败，请检查系统时间是否准确后重试。',
+                PROOF_REPLAY: '登记请求已重复提交，请刷新状态核对。',
+                'ENROLL_REJECTED:PROOF_REPLAY': '登记请求已重复提交，请刷新状态核对。',
+                WORKER_RUNNING_BEFORE_REENROLL: '本机 Worker 仍在运行，请先停止 Worker 后再更换登记编号。',
                 DOT_CODEX_REQUIRED: '请先完成 Codex 登录或绑定可用的模型。',
                 mismatch: '登记指纹、机器或目录不一致。请到本机控制台核对，未批准任何申请。',
                 login: 'Codex 尚未登录。请完成浏览器授权后刷新，也可以选择配置供应商。',
@@ -95,6 +108,7 @@ function Setup({ account, token }: { account: string; token: string }) {
             || item.registration.projects.length !== 1 || item.registration.projects[0].directory !== worker.projectMapping.effectiveProjectDir)
             throw Error('mismatch');
         setRegistration(item);
+        setEnrollConflict(false);
         if (item.state === 'approved' && data.localHost?.sessionId) {
             const command = await unfinished(data.localHost);
             setPending(!!command);
@@ -212,7 +226,37 @@ function Setup({ account, token }: { account: string; token: string }) {
                     {button('批准本机执行任务', () => run('正在确认批准结果', async () => {
                         await api.approveWorkerRegistration(registration); await refresh();
                     }), true)}
-                </> : button('向 Control 登记本机', () => run('正在登记', async () => { await local('worker/enroll', {}); await refresh(); }), true)}
+                </> : <>
+                    {button('向 Control 登记本机', () => run('正在登记', async () => {
+                        try {
+                            await local('worker/enroll', {});
+                            setEnrollConflict(false);
+                            await refresh();
+                        } catch (err) {
+                            const code = err instanceof Error ? err.message : '';
+                            if (code === 'WORKER_ALREADY_REGISTERED'
+                                || code === 'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED'
+                                || code === 'WORKER_REGISTRATION_CONFLICT'
+                                || code === 'ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT') {
+                                setEnrollConflict(true);
+                            } else if (code === 'ENROLL_ID_STILL_CONFLICTS') {
+                                setEnrollConflict(false);
+                            }
+                            throw err;
+                        }
+                    }), true)}
+                    {enrollConflict && button('使用新登记编号重新登记', () => run('正在分配新编号并重新登记', async () => {
+                        try {
+                            await local('worker/enroll', { rotateWorkerId: true });
+                            setEnrollConflict(false);
+                            await refresh();
+                        } catch (err) {
+                            const code = err instanceof Error ? err.message : '';
+                            if (code === 'ENROLL_ID_STILL_CONFLICTS') setEnrollConflict(false);
+                            throw err;
+                        }
+                    }), false)}
+                </>}
             </> : step === 2 ? <>
                 <Text style={body}>{codex?.authenticated ? '已检测到登录，暂时读不到模型，请检查网络后刷新。' : '内置 Codex 可用你的 ChatGPT 账号登录。也可以绑定支持 Responses 的供应商，模型调用按你的账号计费。'}</Text>
                 {button('登录内置 Codex', () => run('请在浏览器完成 Codex 登录，完成后自动检查', login), true)}

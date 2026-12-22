@@ -71,10 +71,23 @@ const hints: Record<string, string> = {
     directory_mismatch: '授权工作目录缺失或已变化。不能通过切换账号绕过，请在高级设置核对目录绑定。',
     partial_credentials: '本机凭据或状态不完整。请先刷新或到高级设置修复权限，或执行恢复出厂设置后重新安装引导。',
     DOT_INTENT_CHANGED: '运行状态已变化，请重新检查后确认是否启动。',
+    STOPPED: '本机已手动停止。需要继续时，请确认重新启动。',
     stopped: '本机已手动停止。需要继续时，请确认重新启动。',
     pair: '配对未完成。请检查网络，稍后重试。如果已有请求，请等待该请求结束。',
     pair_canceled: '已取消切换账号。原账号本机绑定未被修改，你可以返回原账号继续使用。',
     approval: '登记未获确认。请在高级设置核对本机审批状态，再重试。',
+    WORKER_ALREADY_REGISTERED: '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
+    'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED': '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
+    WORKER_REGISTRATION_CONFLICT: '当前登记编号已有待审批记录（可能是旧实例遗留或正在审批中）。不会覆盖或接管旧申请；可先刷新核对，或点击下方「分配新登记编号并继续登记」。',
+    'ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT': '当前登记编号已有待审批记录（可能是旧实例遗留或正在审批中）。不会覆盖或接管旧申请；可先刷新核对，或点击下方「分配新登记编号并继续登记」。',
+    ENROLL_ID_STILL_CONFLICTS: '分配的新登记编号仍与 Control 现有记录冲突（可能涉及本机 machineID 重复）。为避免覆盖或复制设备身份，已停止自动换号，请在高级设置核对或执行恢复出厂设置。',
+    OWNER_MISMATCH: '当前登记请求与登录账号不匹配，已拒绝提交。请核对账号后重试或切换账号。',
+    'ENROLL_REJECTED:OWNER_MISMATCH': '当前登记请求与登录账号不匹配，已拒绝提交。请核对账号后重试或切换账号。',
+    INVALID_PROOF: '本机签名校验失败，请检查系统时间是否准确后重试。',
+    'ENROLL_REJECTED:INVALID_PROOF': '本机签名校验失败，请检查系统时间是否准确后重试。',
+    PROOF_REPLAY: '登记请求已重复提交，请刷新状态核对当前登记结果。',
+    'ENROLL_REJECTED:PROOF_REPLAY': '登记请求已重复提交，请刷新状态核对当前登记结果。',
+    WORKER_RUNNING_BEFORE_REENROLL: '本机 Worker 仍在运行，请先停止 Worker 后再更换登记编号重试。',
     create: '还未确认助手状态。请重试以查询原请求，或到高级设置查看本机工作台。',
     model: '模型连接失败。请检查地址、模型名称、密钥和额度，或选择其他模型。',
     login: '尚未完成浏览器登录授权。请完成登录后返回此页（会自动刷新），也可以改用 API Key 配置。',
@@ -95,6 +108,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const { processAuthUrl } = useConnectTerminal({ onError: () => {} });
     const [state, set] = React.useState<Local>();
     const [mismatch, setMismatch] = React.useState<{ code: ComputerMismatchCode; data: Local } | null>(null);
+    const [enrollConflict, setEnrollConflict] = React.useState<{ code: string; workerID?: string } | null>(null);
     const [showResetConfirm, setShowResetConfirm] = React.useState(false);
     const [showSwitchConfirm, setShowSwitchConfirm] = React.useState(false);
     const [switchCancelRequested, setSwitchCancelRequested] = React.useState(false);
@@ -119,13 +133,18 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         () => automationApprovalApi(getServerUrl(), () => { check(); return 'Bearer ' + token; }),
         [account, token],
     );
-    const inspect = async (probe = false, allowDirChange = false): Promise<Local> => {
+    const inspect = async (
+        probe = false,
+        options: boolean | { allowDirChange?: boolean; allowWorkerIdRotation?: boolean } = false,
+    ): Promise<Local> => {
+        const allowDirChange = typeof options === 'boolean' ? options : Boolean(options.allowDirChange);
+        const allowWorkerIdRotation = typeof options === 'object' && Boolean(options.allowWorkerIdRotation);
         check();
         const data: Local = await local(probe ? 'status?probe=1' : 'status');
         check();
         if (data.probeError || !data.worker.status) throw Error(data.probeError?.code || 'host');
         try {
-            if (!allowDirChange && state) {
+            if (!allowDirChange && !allowWorkerIdRotation && state) {
                 verifyComputer(state, data, account);
             } else {
                 verifyComputer(data, data, account);
@@ -138,6 +157,9 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             throw err;
         }
         setMismatch(null);
+        if (data.worker.status.enrollment?.id) {
+            setEnrollConflict(null);
+        }
         set(data);
         const dir = data.worker.status.projectMapping.effectiveProjectDir;
         if (dir) {
@@ -187,9 +209,14 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         return () => window.removeEventListener('focus', onFocus);
     }, [account, token, state]);
 
-    async function authorize(data: Local, desiredDir?: string): Promise<Local> {
+    async function authorize(
+        data: Local,
+        desiredDir?: string,
+        options?: { rotateWorkerId?: boolean },
+    ): Promise<Local> {
         let currentData = data;
         let worker = currentData.worker.status!;
+        const rotateWorkerId = Boolean(options?.rotateWorkerId);
 
         // Allow updating the authorized working directory before enrollment/approval.
         const trimmedDir = desiredDir?.trim();
@@ -223,13 +250,42 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             if (!worker.paired) throw Error('pair');
         }
 
-        progress('正在核对本机与授权工作目录');
+        progress(rotateWorkerId ? '正在分配新登记编号并重新登记' : '正在核对本机与授权工作目录');
         if (!worker.enrollment) {
             check();
-            const submitted = await local('worker/enroll', {});
-            currentData = await inspect(true);
+            const beforeEnroll = currentData;
+            let submitted: { enrollment?: { id?: string; registration?: { id?: string } } };
+            try {
+                submitted = await local('worker/enroll', rotateWorkerId ? { rotateWorkerId: true } : {});
+            } catch (err) {
+                const code = err instanceof Error ? err.message : '';
+                if (code === 'WORKER_ALREADY_REGISTERED'
+                    || code === 'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED'
+                    || code === 'WORKER_REGISTRATION_CONFLICT'
+                    || code === 'ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT') {
+                    setEnrollConflict({ code, workerID: worker.workerID });
+                } else if (code === 'ENROLL_ID_STILL_CONFLICTS') {
+                    setEnrollConflict(null);
+                }
+                throw err;
+            }
+            currentData = await inspect(true, { allowWorkerIdRotation: rotateWorkerId });
             worker = currentData.worker.status!;
-            if (!submitted.enrollment?.id || worker.enrollment?.id !== submitted.enrollment.id) throw Error('mismatch');
+            if (rotateWorkerId) {
+                // Only workerID is allowed to change during explicit rotation; machineID, key, directory, and account must stay identical.
+                if (beforeEnroll.worker.status?.machineID !== worker.machineID
+                    || beforeEnroll.worker.registration?.publicKey !== currentData.worker.registration?.publicKey
+                    || beforeEnroll.worker.status?.projectMapping.effectiveProjectDir !== worker.projectMapping.effectiveProjectDir
+                    || beforeEnroll.worker.status?.userID !== worker.userID
+                    || !submitted.enrollment?.id
+                    || worker.enrollment?.id !== submitted.enrollment.id
+                    || (submitted.enrollment?.registration?.id && submitted.enrollment.registration.id !== worker.workerID)) {
+                    throw Error('mismatch');
+                }
+            } else if (!submitted.enrollment?.id || worker.enrollment?.id !== submitted.enrollment.id) {
+                throw Error('mismatch');
+            }
+            setEnrollConflict(null);
         }
 
         const identity = currentData.worker.registration.publicKey;
@@ -404,10 +460,38 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                 }
             } catch {}
             setMismatch(null);
+            setEnrollConflict(null);
             await inspect(true);
         } catch (e) {
             const code = e instanceof Error ? e.message : '';
             warn(hints[code] ?? `恢复出厂设置未完成（${code || '未知错误'}）。请在高级设置查看本机状态或重试。`);
+        } finally {
+            progress('');
+            lock.current = false;
+        }
+    }
+
+    async function reenrollWithFreshWorkerId() {
+        if (!state || lock.current) return;
+        lock.current = true;
+        warn('');
+        try {
+            const data = await inspect(true);
+            const intent = state.launcherIntent;
+            if (data.launcherIntent.workerDesired === 'stopped'
+                && (intent.workerDesired !== 'stopped' || data.launcherIntent.updatedAt !== intent.updatedAt)) {
+                throw Error('stopped');
+            }
+            const ready = await authorize(data, projectDirInput, { rotateWorkerId: true });
+            setEnrollConflict(null);
+            const st = ready.worker.status!;
+            const hasModel = st.executors.codex.executable || Boolean(preferredProfile(st));
+            if (hasModel) {
+                await ensureDotHostAndMaybeOpen(ready, intent, false);
+            }
+        } catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? '更换登记编号未完成，请核对本机状态或打开高级设置。');
         } finally {
             progress('');
             lock.current = false;
@@ -712,7 +796,22 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                 </View>
             )}
 
-            {!!error && !mismatch && <View style={{ ...card, borderColor: '#dc2626' }}>
+            {!busy && enrollConflict && !mismatch && !showResetConfirm && (
+                <View style={{ ...card, borderColor: '#d97706' }} testID="local-dot-enroll-conflict-card">
+                    <Text accessibilityRole="alert" style={{ ...body, fontWeight: '700', color: '#b45309' }}>
+                        登记编号已被占用（无需重置或重装）
+                    </Text>
+                    <Text style={body}>{hints[enrollConflict.code] ?? hints.WORKER_ALREADY_REGISTERED}</Text>
+                    <Text style={hint}>
+                        当前冲突编号：{enrollConflict.workerID || worker?.workerID || '未知'} · 将仅更新本机登记编号并重新发起审批，不会覆盖、删除或接管 Control 上原有记录，也不会影响项目目录与旧账号历史。
+                    </Text>
+                    <View style={{ gap: 8 }}>
+                        {button('分配新登记编号并继续登记', () => void reenrollWithFreshWorkerId(), true, false, 'local-dot-reenroll-rotate-btn')}
+                    </View>
+                </View>
+            )}
+
+            {!!error && !mismatch && !enrollConflict && <View style={{ ...card, borderColor: '#dc2626' }}>
                 <Text accessibilityRole="alert" style={{ ...body, color: '#dc2626' }}>{error}</Text>
             </View>}
 

@@ -501,7 +501,26 @@ function ensurePrivateStateDir(cfg, { hardenAcl = false } = {}) {
   return realpathSync(stateDir);
 }
 
-async function loadOrCreateIdentity(stateDir) {
+function effectiveWorkerId(cfg, identity) {
+  if (typeof identity?.workerID === 'string' && identity.workerID.trim()) {
+    return identity.workerID.trim();
+  }
+  return cfg.workerID;
+}
+
+function allocateFreshWorkerId(baseWorkerID, seed) {
+  const base = String(baseWorkerID || 'win-worker')
+    .trim()
+    .replace(/-r[0-9a-f]{10}$/i, '')
+    .replace(/-[0-9a-f]{12}$/i, '')
+    .slice(0, 48)
+    .replace(/[^A-Za-z0-9_-]/g, '-')
+    .replace(/-+$/, '') || 'win-worker';
+  const suffix = createHash('sha256').update(`happy-worker-id:${seed}`).digest('hex').slice(0, 10);
+  return `${base}-r${suffix}`;
+}
+
+async function loadOrCreateIdentity(stateDir, options = {}) {
   const credentialsDirectory = join(stateDir, 'credentials');
   await mkdir(credentialsDirectory, { recursive: true, mode: 0o700 });
   if (!IS_WIN) {
@@ -515,12 +534,14 @@ async function loadOrCreateIdentity(stateDir) {
       publicKeyEncoding: { type: 'spki', format: 'pem' },
       privateKeyEncoding: { type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase },
     });
+    const machineID = randomUUID();
     identity = {
       publicKey,
       privateKey,
       passphrase,
-      machineID: randomUUID(),
+      machineID,
       machineKey: randomBytes(32).toString('base64'),
+      ...(options.freshWorkerBase ? { workerID: allocateFreshWorkerId(options.freshWorkerBase, `${machineID}:${publicKey}`) } : {}),
       createdAt: new Date().toISOString(),
     };
     await writePrivate(identityFile, JSON.stringify(identity, null, 2) + '\n');
@@ -1023,14 +1044,15 @@ async function buildRegistration(cfg, identity, projectInfo, stateDir) {
   // The service probes executors independently. A provider refresh must not change approval.
   const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
   const previous = enrollment?.registration ?? await readPrivateJson(join(stateDir, 'registration.json'));
-  const sameMachine = previous?.id === cfg.workerID && previous.machineID === identity.machineID
+  const workerID = effectiveWorkerId(cfg, identity);
+  const sameMachine = previous?.id === workerID && previous.machineID === identity.machineID
     && previous.publicKey === identity.publicKey;
   const launchOptions = sameMachine ? previous.launchOptions : { version: 1, agentSource: 'machine', agents: [] };
   const defaultName = IS_WIN
     ? `Windows Native Worker (${cfg.instanceName || 'default'})`
     : `Windows WSL2 Worker (${cfg.instanceName || 'default'})`;
   return {
-    id: cfg.workerID,
+    id: workerID,
     userID: cfg.userID || 'UNSET_USER_ID',
     name: cfg.workerName || defaultName,
     publicKey: identity.publicKey,
@@ -1553,15 +1575,17 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
       }
       for (const rel of accountFiles) rmSync(join(stateDir, rel), { force: true });
     }
-    // Allocate fresh machineID so Relay's globally unique Machine.id does not collide with previous account
+    // Allocate fresh machineID & deterministic workerID so Control/Relay never collide with previous binding.
     rmSync(accessKeyPath, { force: true });
     rmSync(join(stateDir, 'happy', 'settings.json'), { force: true });
     rmSync(join(stateDir, 'enrollment.json'), { force: true });
     rmSync(join(stateDir, 'owner.json'), { force: true });
+    const nextMachineID = randomUUID();
     const updatedIdentity = {
       ...identity,
-      machineID: randomUUID(),
+      machineID: nextMachineID,
       machineKey: randomBytes(32).toString('base64'),
+      workerID: allocateFreshWorkerId(cfg.workerID, `${nextMachineID}:${identity.publicKey}`),
       reboundAt: new Date().toISOString(),
     };
     await writePrivate(join(stateDir, 'credentials', 'identity.json'), JSON.stringify(updatedIdentity, null, 2) + '\n');
@@ -1621,19 +1645,89 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
  * Submit signed Proof-of-Possession dynamic Worker registration to remote Control.
  * Control holds it as `pending` until the Owner explicitly approves it in Happy Web.
  */
-async function cmdEnroll(cfg) {
+async function findMatchingOwnerEnrollment(endpoint, origin, token, userID, registration, fingerprint) {
+  try {
+    const res = await fetch(`${endpoint}/workers/registrations`, {
+      headers: { Authorization: `Bearer ${token}`, Origin: origin },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const payload = await res.json();
+    const items = Array.isArray(payload?.data) ? payload.data : [];
+    return items.find((item) =>
+      (item?.state === 'pending' || item?.state === 'approved')
+      && item.userID === userID
+      && item.workerFingerprint === fingerprint
+      && item.registration?.id === registration.id
+      && item.registration?.machineID === registration.machineID
+      && item.registration?.projects?.[0]?.directory === registration.projects?.[0]?.directory
+    ) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function cmdEnroll(cfg, options = {}) {
   const stateDir = ensurePrivateStateDir(cfg);
   await configureCustomCa(cfg, stateDir);
   const projectInfo = resolveProjectPath(cfg);
-  const identity = await loadOrCreateIdentity(stateDir);
+  let identity = await loadOrCreateIdentity(stateDir);
   const owner = await readPrivateJson(join(stateDir, 'owner.json'));
   const access = await readPrivateJson(join(stateDir, 'happy', 'access.key'));
   if (!owner?.userID || !access?.token) {
     throw new Error('WORKER_NOT_PAIRED_BEFORE_ENROLL');
   }
-  const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const origin = new URL(endpoint).origin;
+  const fingerprint = createHash('sha256').update(identity.publicKey).digest('hex');
+
+  if (options.rotateWorkerId) {
+    const runningProc = isWorkerRunning(stateDir);
+    if (runningProc.running) {
+      throw new Error(`WORKER_RUNNING_BEFORE_REENROLL:pid=${runningProc.pid}`);
+    }
+    const candidateWorkerID = allocateFreshWorkerId(cfg.workerID, `${identity.machineID}:${identity.publicKey}`);
+    const currentWorkerID = effectiveWorkerId(cfg, identity);
+    if (currentWorkerID === candidateWorkerID) {
+      const candidateReg = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
+      const existing = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, candidateReg, fingerprint);
+      if (!existing) {
+        throw new Error(`ENROLL_ID_STILL_CONFLICTS:${currentWorkerID}`);
+      }
+    } else {
+      const rawIdentity = await readPrivateJson(join(stateDir, 'credentials', 'identity.json'));
+      await writePrivate(join(stateDir, 'credentials', 'identity.json'), JSON.stringify({
+        ...rawIdentity,
+        workerID: candidateWorkerID,
+        workerIdRotatedAt: new Date().toISOString(),
+      }, null, 2) + '\n');
+      identity = await loadOrCreateIdentity(stateDir);
+    }
+  }
+
+  const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
+  const persistEnrollment = async (enrollment) => {
+    const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
+    await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
+    await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
+    const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, statusLabel);
+    await writeExportedFiles(cfg, registration, statusObj, enrollment);
+  };
+
+  // Recover lost receipts idempotently when this exact identity already has a pending/approved registration.
+  const matched = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, registration, fingerprint);
+  if (matched) {
+    await persistEnrollment(matched);
+    logEvent('ENROLLMENT_RECOVERED', {
+      enrollmentID: matched.id,
+      state: matched.state,
+      workerID: registration.id,
+      machineID: registration.machineID,
+      workerFingerprint: matched.workerFingerprint,
+    });
+    return;
+  }
 
   const { signWorkerRegistrationProof } = await importLocalModule(
     join(runtimeRoot, 'packages', 'happy-agent', 'dist', 'automation', 'rest', 'index.mjs'),
@@ -1658,13 +1752,24 @@ async function cmdEnroll(cfg) {
   const payload = await res.json();
   if (!res.ok || !payload.ok) {
     const code = payload?.error?.code || `HTTP_${res.status}`;
+    if (res.status === 409 && (code === 'WORKER_ALREADY_REGISTERED' || code === 'WORKER_REGISTRATION_CONFLICT')) {
+      const retryMatched = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, registration, fingerprint);
+      if (retryMatched) {
+        await persistEnrollment(retryMatched);
+        logEvent('ENROLLMENT_RECOVERED', {
+          enrollmentID: retryMatched.id,
+          state: retryMatched.state,
+          workerID: registration.id,
+          machineID: registration.machineID,
+          workerFingerprint: retryMatched.workerFingerprint,
+        });
+        return;
+      }
+    }
     throw new Error(`ENROLL_REJECTED:${code}`);
   }
   const enrollment = payload.data;
-  await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
-  await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
-  const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, 'enrolled-pending');
-  await writeExportedFiles(cfg, registration, statusObj, enrollment);
+  await persistEnrollment(enrollment);
   logEvent('ENROLLMENT_SUBMITTED', {
     enrollmentID: enrollment.id,
     state: enrollment.state,
@@ -1845,8 +1950,9 @@ async function cmdEnableDot(cfg, account) {
     redirect: 'error', signal: AbortSignal.timeout(15000),
   });
   const remote = (await result.json()).data;
+  const identity = await loadOrCreateIdentity(stateDir);
   if (!result.ok || remote?.state !== 'approved' || remote.userID !== account ||
-      remote.workerFingerprint !== enrollment.workerFingerprint || remote.registration.id !== cfg.workerID ||
+      remote.workerFingerprint !== enrollment.workerFingerprint || remote.registration.id !== effectiveWorkerId(cfg, identity) ||
       remote.registration.machineID !== owner.machineID ||
       remote.registration.projects[0]?.directory !== resolveProjectPath(cfg).effectiveProjectDir) throw Error('DOT_APPROVAL_REQUIRED');
   // Persist the verified approved enrollment state locally so /client-setup & onboarding never stay stuck on pending.
@@ -2077,6 +2183,9 @@ async function cmdFactoryReset(cfg) {
   } else {
     await chmod(canonicalState, 0o700).catch(() => {});
   }
+  // Allocate a fresh identity + deterministic workerID immediately after reset so
+  // subsequent enrollment never collides with the old registered cfg.workerID on Control.
+  await loadOrCreateIdentity(canonicalState, { freshWorkerBase: cfg.workerID });
   logEvent('FACTORY_RESET_DONE', { clearedCount: cleared.length });
   process.stdout.write(JSON.stringify({ ok: true, reset: true, cleared }) + '\n');
 }
@@ -2090,7 +2199,7 @@ try {
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
-  else if (cmd === 'enroll') await cmdEnroll(cfg);
+  else if (cmd === 'enroll') await cmdEnroll(cfg, { rotateWorkerId: Boolean(flags['rotate-worker-id']) });
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
   else if (cmd === 'save-provider') await cmdSaveProvider(cfg, flags['payload-file']);

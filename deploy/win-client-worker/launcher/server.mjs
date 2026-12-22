@@ -561,6 +561,13 @@ let pairChild = null;
 function extractBootstrapErrorCode(rawMessage) {
   const text = String(rawMessage || '');
   if (/STATE_ACL_EPERM/i.test(text) || /\bEPERM\b/i.test(text)) return 'STATE_ACL_EPERM';
+  if (/ENROLL_REJECTED:WORKER_ALREADY_REGISTERED/i.test(text)) return 'WORKER_ALREADY_REGISTERED';
+  if (/ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT/i.test(text)) return 'WORKER_REGISTRATION_CONFLICT';
+  if (/ENROLL_REJECTED:OWNER_MISMATCH/i.test(text)) return 'OWNER_MISMATCH';
+  if (/ENROLL_REJECTED:INVALID_PROOF/i.test(text)) return 'INVALID_PROOF';
+  if (/ENROLL_REJECTED:PROOF_REPLAY/i.test(text)) return 'PROOF_REPLAY';
+  if (/ENROLL_ID_STILL_CONFLICTS/i.test(text)) return 'ENROLL_ID_STILL_CONFLICTS';
+  if (/WORKER_RUNNING_BEFORE_REENROLL/i.test(text)) return 'WORKER_RUNNING_BEFORE_REENROLL';
   if (/PAIR_ACCOUNT_CONFLICT/i.test(text)) return 'PAIR_ACCOUNT_CONFLICT';
   if (/WORKER_RUNNING_BEFORE_REBIND/i.test(text)) return 'WORKER_RUNNING_BEFORE_REBIND';
   if (/PAIR_TIMEOUT/i.test(text)) return 'PAIR_TIMEOUT';
@@ -1598,12 +1605,36 @@ async function startPair(forceRebind = false) {
     } catch {}
   }, 1500);
 }
-async function enrollWorker() {
+async function enrollWorker(rotateWorkerId = false) {
   const msg = document.getElementById('actionMsg');
-  msg.textContent = '正在提交 Ed25519 公钥签名登记申请...';
-  const res = await fetch('/api/local/worker/enroll', { method: 'POST' });
+  msg.textContent = rotateWorkerId
+    ? '正在分配新登记编号并提交 Ed25519 公钥签名登记申请...'
+    : '正在提交 Ed25519 公钥签名登记申请...';
+  const reqInit = rotateWorkerId
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rotateWorkerId: true }) }
+    : { method: 'POST' };
+  const res = await fetch('/api/local/worker/enroll', reqInit);
   const data = await res.json();
-  if (!res.ok) { msg.textContent = '登记申请失败: ' + (data.error || res.status); return; }
+  if (!res.ok) {
+    if (data.errorCode === 'WORKER_ALREADY_REGISTERED' || data.errorCode === 'WORKER_REGISTRATION_CONFLICT') {
+      msg.textContent = '⚠️ 当前登记编号已在 Control 存在其他记录（可能是恢复出厂/换绑前遗留或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录。 ';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'rotateReenrollBtn';
+      btn.className = 'secondary';
+      btn.style.marginLeft = '8px';
+      btn.textContent = '分配新登记编号并重新登记';
+      btn.onclick = () => enrollWorker(true);
+      msg.appendChild(btn);
+      return;
+    }
+    if (data.errorCode === 'ENROLL_ID_STILL_CONFLICTS') {
+      msg.textContent = '❌ 分配的新登记编号仍与 Control 现有记录冲突（可能涉及本机 machineID 重复）。已停止自动换号，请核对本机身份或执行恢复出厂设置。';
+      return;
+    }
+    msg.textContent = '登记申请失败: ' + (data.errorCode || data.error || res.status);
+    return;
+  }
   msg.textContent = '登记申请已提交（ID=' + data.enrollment.id + '），请前往 /settings/automation 核对指纹并批准！';
   refreshStatus(true);
 }
@@ -2316,11 +2347,15 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/worker/enroll' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
-      await runWorkerBootstrap(cfg, ['enroll'], 25000);
+      const body = await readJsonBody(req).catch(() => ({}));
+      const enrollArgs = body?.rotateWorkerId ? ['enroll', '--rotate-worker-id'] : ['enroll'];
+      await runWorkerBootstrap(cfg, enrollArgs, 25000);
       const { enrollment } = readWorkerSummaryFiles();
       sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });
     } catch (err) {
-      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message });
+      const msg = err?.message || String(err);
+      const errorCode = extractBootstrapErrorCode(msg);
+      sendJson(res, msg === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: msg, errorCode });
     }
     return;
   }
