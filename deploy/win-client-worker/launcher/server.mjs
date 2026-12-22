@@ -731,8 +731,10 @@ async function startWorkerProcess(cfg) {
     const logFd = fs.openSync(logPath, 'a');
     let child;
     try {
+      // Avoid DETACHED_PROCESS on Windows: Win32 ignores CREATE_NO_WINDOW when detached,
+      // which leaves descendants without a hidden console and can pop blank black windows.
       child = spawn(nodeBin, [script, 'run', '--config', configPath], {
-        detached: true,
+        detached: false,
         stdio: ['ignore', logFd, logFd],
         env: buildWinBootstrapEnv(cfg),
         windowsHide: true,
@@ -1694,11 +1696,13 @@ async function testProviderSetup() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       profileId: draft.id,
+      preset: draft.preset,
       protocol: draft.protocol,
       baseUrl: draft.baseUrl,
       defaultModel: draft.defaultModel,
       headerStyle: draft.headerStyle,
       apiKey: draft.apiKey || undefined,
+      checkCodexCompat: draft.protocol === 'openai-responses' && draft.bindToHarness === 'codex',
     }),
   });
   const data = await res.json();
@@ -2067,7 +2071,13 @@ function localHostStatus(cfg, worker, dotSession) {
       const execution = state.executions?.[dotSession];
       return typeof execution === 'string' ? { execution, account: worker.status.userID, workspace: state.workspaceId } : null;
     }
-    return { workspaceId: state.workspaceId, sessionId: state.sessionId, error: state.error, count: state.count };
+    return {
+      workspaceId: state.workspaceId,
+      sessionId: state.sessionId,
+      error: state.error,
+      count: state.count,
+      ...(state.lastPlanError ? { lastPlanError: state.lastPlanError } : {}),
+    };
   } catch { return null; }
 }
 

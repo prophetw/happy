@@ -8,6 +8,7 @@
 
 import { existsSync } from 'node:fs';
 import { execSync } from 'node:child_process';
+import { findWindowsExecutable } from '@/utils/findWindowsExecutable';
 
 /** Default command name for the dsh binary (looked up on PATH). */
 export const DSH_BIN = 'dsh';
@@ -30,12 +31,14 @@ export function findDshBin(): string | undefined {
     return override;
   }
 
+  // Pure-FS check on Windows avoids spawning cmd.exe (`where dsh`) every 20s keep-alive.
+  if (process.platform === 'win32') {
+    return findWindowsExecutable(DSH_BIN) ? DSH_BIN : undefined;
+  }
+
   // Already on PATH? Then the bare name is enough (and respects PATH ordering).
   try {
-    const probe = process.platform === 'win32'
-      ? `where ${DSH_BIN}`
-      : `command -v ${DSH_BIN}`;
-    execSync(probe, { stdio: 'ignore', windowsHide: true });
+    execSync(`command -v ${DSH_BIN}`, { stdio: 'ignore', windowsHide: true });
     return DSH_BIN;
   } catch {
     // not on PATH

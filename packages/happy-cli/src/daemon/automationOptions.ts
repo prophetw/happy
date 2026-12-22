@@ -77,21 +77,28 @@ export function buildAutomationCatalog(
     // daemon. Only a positive local availability result can enable dispatch.
     if (!metadata?.cliAvailability) return [];
     const effectiveCodexDefault = providerOverrides?.codex?.defaultModel ?? codexDefaultModel;
-    const codexModels: AutomationOption[] = (metadata?.codexModels?.options ?? [])
-        .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
-    // Keep the current and previous automation defaults available during catalog refresh.
-    if (!codexModels.some(m => m.key === 'gpt-6.1-sol')) codexModels.unshift({ key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' });
-    if (!codexModels.some(m => m.key === CODEX_AUTOMATION_DEFAULTS.model))
-        codexModels.unshift({ key: CODEX_AUTOMATION_DEFAULTS.model, name: 'GPT-6.2 Sol' });
-    for (const modelKey of [...(providerOverrides?.codex?.models ?? [])].reverse()) {
-        if (!codexModels.some(m => m.key === modelKey)) {
-            codexModels.unshift({ key: modelKey, name: modelKey, description: 'Configured provider model' });
-        }
+    const hasCodexByok = Boolean(providerOverrides?.codex?.models?.length || providerOverrides?.codex?.defaultModel);
+    const codexModels: AutomationOption[] = hasCodexByok
+        ? [...new Set([...(providerOverrides?.codex?.defaultModel ? [providerOverrides.codex.defaultModel] : []), ...(providerOverrides?.codex?.models ?? [])])]
+            .map(modelKey => {
+                const reported = metadata?.codexModels?.options?.find(m => m.code === modelKey);
+                return { key: modelKey, name: reported?.value ?? modelKey, description: reported?.description ?? 'Configured provider model' };
+            })
+        : (metadata?.codexModels?.options ?? [])
+            .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
+    if (!hasCodexByok) {
+        // Keep the current and previous automation defaults available during catalog refresh.
+        if (!codexModels.some(m => m.key === 'gpt-6.1-sol')) codexModels.unshift({ key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' });
+        if (!codexModels.some(m => m.key === CODEX_AUTOMATION_DEFAULTS.model))
+            codexModels.unshift({ key: CODEX_AUTOMATION_DEFAULTS.model, name: 'GPT-6.2 Sol' });
+        if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
+            codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
     }
-    if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
-        codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
-    const codexEfforts = new Set<string>(CODEX_EFFORTS_FALLBACK);
-    for (const m of metadata?.codexModels?.options ?? []) for (const level of m.thinkingLevels) codexEfforts.add(level);
+    const codexEfforts = new Set<string>(hasCodexByok ? [] : CODEX_EFFORTS_FALLBACK);
+    for (const m of metadata?.codexModels?.options ?? []) {
+        if (hasCodexByok && !codexModels.some(cm => cm.key === m.code)) continue;
+        for (const level of m.thinkingLevels) codexEfforts.add(level);
+    }
     const claudeModels: AutomationOption[] = [
         { key: 'default', name: providerOverrides?.claude?.defaultModel ?? metadata?.claudeModels?.currentCode ?? 'Default model', description: 'Claude Code default' },
         ...(metadata?.claudeModels?.options ?? []).filter(m => m.code !== 'default')

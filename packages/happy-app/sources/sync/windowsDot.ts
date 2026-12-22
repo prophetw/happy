@@ -1,6 +1,12 @@
 import type { WorkerRegistrationItem } from '@/auth/automationApproval';
 
-export type Host = { workspaceId: string; sessionId: string; count: number; error?: string };
+export type Host = {
+    workspaceId: string;
+    sessionId: string;
+    count: number;
+    error?: string;
+    lastPlanError?: { dotId: string; code: string; message: string; at: string };
+};
 export type Profile = { id: string; name: string; protocol: string; baseUrl: string; defaultModel: string; hasApiKey: boolean };
 export type LocalExecutorStatus = {
     installed?: boolean;
@@ -57,7 +63,12 @@ export async function local(path: string, body?: object) {
         body: body ? JSON.stringify(body) : undefined,
     });
     const data = await response.json();
-    if (!response.ok || !data.ok) throw Error(data.errorCode || data.code || data.error);
+    if (!response.ok || !data.ok) {
+        const providerMsg = path.startsWith('providers') && typeof data.message === 'string' && data.message.trim()
+            ? data.message.trim()
+            : null;
+        throw Error(providerMsg || data.errorCode || data.code || data.error);
+    }
     return data;
 }
 
@@ -95,6 +106,37 @@ export function preferredProfile(st: Worker) {
     const profiles = st.providers.profiles.filter(p => p.hasApiKey && p.protocol === 'openai-responses' && p.defaultModel);
     if (codex.boundProviderId) return profiles.find(p => p.id === codex.boundProviderId);
     if (!codex.authenticated && profiles.length === 1) return profiles[0];
+}
+
+export type LocalDotModelInfo = {
+    model: string | null;
+    providerName: string | null;
+    supportedEfforts: string[] | null;
+};
+
+/** Read active local Dot planner model from /api/local/status without triggering subprocess probes. */
+export async function readLocalDotModel(): Promise<LocalDotModelInfo | null> {
+    try {
+        const data: Local = await local('status');
+        const st = data.worker.status;
+        if (!st) return null;
+        const codex = st.executors.codex;
+        const profile = preferredProfile(st);
+        const model = codex.boundModel || profile?.defaultModel || null;
+        const providerName = codex.boundProviderName || profile?.name || null;
+        const isDeepSeek = Boolean(
+            (profile?.baseUrl && profile.baseUrl.toLowerCase().includes('deepseek.com'))
+            || (model && /^deepseek-/i.test(model)),
+        );
+        const isOpenAi = Boolean(
+            (profile?.baseUrl && profile.baseUrl.toLowerCase().includes('api.openai.com'))
+            || (model && /^(gpt-|o\d)/i.test(model)),
+        );
+        const supportedEfforts = isDeepSeek ? ['low', 'high', 'max'] : isOpenAi ? ['low', 'medium', 'high', 'xhigh', 'max'] : null;
+        return { model, providerName, supportedEfforts };
+    } catch {
+        return null;
+    }
 }
 
 // One request per local workspace, including concurrent browser profiles.

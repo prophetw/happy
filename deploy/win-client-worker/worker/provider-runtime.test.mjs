@@ -160,14 +160,19 @@ describe('provider-runtime.mjs', () => {
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         requests.push({ url: req.url, headers: req.headers, body });
-        if (req.url === '/redirect/v1/responses') {
+        if (req.url === '/redirect/responses' || req.url === '/redirect/v1/responses') {
           res.writeHead(302, { Location: 'https://evil.example.com/steal' });
           res.end();
           return;
         }
-        if (req.url === '/html/v1/responses') {
+        if (req.url === '/html/responses' || req.url === '/html/v1/responses') {
           res.writeHead(200, { 'Content-Type': 'text/html' });
           res.end('<html>Login Page</html>');
+          return;
+        }
+        if (req.url === '/only-v1/v1/responses') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'resp_v1', object: 'response', output: [] }));
           return;
         }
         if (req.url === '/anthropic/v1/messages') {
@@ -180,7 +185,29 @@ describe('provider-runtime.mjs', () => {
           res.end(JSON.stringify({ id: 'msg_1', type: 'message', content: [{ type: 'text', text: 'pong' }] }));
           return;
         }
-        if (req.url === '/v1/responses') {
+        if (req.url === '/schema-fallback/responses') {
+          const parsedBody = JSON.parse(body || '{}');
+          if (parsedBody?.text?.format?.type === 'json_schema') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'text.format.type json_schema is not supported' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'resp_sf', object: 'response', output: [] }));
+          return;
+        }
+        if (req.url === '/reject-reasoning/responses') {
+          const parsedBody = JSON.parse(body || '{}');
+          if (parsedBody?.reasoning) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'resp_rr', object: 'response', output: [] }));
+          return;
+        }
+        if (req.url === '/responses' || req.url === '/v1/responses') {
           if (req.headers.authorization === 'Bearer sk-empty-balance-0002') {
             res.writeHead(402, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: { message: 'Insufficient Balance' } }));
@@ -189,6 +216,12 @@ describe('provider-runtime.mjs', () => {
           if (req.headers.authorization !== 'Bearer sk-good-codex-key-0001') {
             res.writeHead(401, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+            return;
+          }
+          const parsedBody = JSON.parse(body || '{}');
+          if (parsedBody?.stream) {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.end('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_sse","status":"completed"}}\n\n');
             return;
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -201,15 +234,65 @@ describe('provider-runtime.mjs', () => {
     });
 
     try {
-      // Valid OpenAI Responses
+      // Valid OpenAI Responses (matches Codex 0.173.0 appending /responses directly to base_url)
       const okResp = await testProviderConnection(stateDir, {}, {
         protocol: 'openai-responses',
         baseUrl: fixture.baseUrl,
         defaultModel: 'deepseek-flash',
+        preset: 'deepseek-codex',
         apiKey: 'sk-good-codex-key-0001',
+        checkCodexCompat: true,
       });
       expect(okResp.ok).toBe(true);
+      expect(okResp.endpointTested).toBe(`${fixture.baseUrl}/responses`);
+      expect(okResp.codexSchemaSupported).toBe(true);
       expect(okResp.compatibleHarnesses).toEqual(['codex']);
+
+      // Valid OpenAI Responses with /v1 base
+      const okRespV1 = await testProviderConnection(stateDir, {}, {
+        protocol: 'openai-responses',
+        baseUrl: `${fixture.baseUrl}/v1`,
+        defaultModel: 'gpt-6.1-sol',
+        apiKey: 'sk-good-codex-key-0001',
+      });
+      expect(okRespV1.ok).toBe(true);
+      expect(okRespV1.endpointTested).toBe(`${fixture.baseUrl}/v1/responses`);
+
+      // Server serving only /v1/responses fails cleanly when base omits /v1
+      const onlyV1 = await testProviderConnection(stateDir, {}, {
+        protocol: 'openai-responses',
+        baseUrl: `${fixture.baseUrl}/only-v1`,
+        defaultModel: 'deepseek-flash',
+        apiKey: 'sk-good-codex-key-0001',
+      });
+      expect(onlyV1.ok).toBe(false);
+      expect(onlyV1.code).toBe('ENDPOINT_MISMATCH_404');
+      expect(onlyV1.message).toMatch(/\/responses/);
+
+      // Schema unsupported triggers warning instead of false failure
+      const sf = await testProviderConnection(stateDir, {}, {
+        protocol: 'openai-responses',
+        baseUrl: `${fixture.baseUrl}/schema-fallback`,
+        defaultModel: 'deepseek-flash',
+        preset: 'deepseek-codex',
+        apiKey: 'sk-good-codex-key-0001',
+        checkCodexCompat: true,
+      });
+      expect(sf.ok).toBe(true);
+      expect(sf.codexSchemaSupported).toBe(false);
+      expect(sf.warnings).toContain('SCHEMA_FALLBACK_MODE');
+
+      // Reasoning unsupported fails compat probe instead of ping-pass-chat-fail
+      const rr = await testProviderConnection(stateDir, {}, {
+        protocol: 'openai-responses',
+        baseUrl: `${fixture.baseUrl}/reject-reasoning`,
+        defaultModel: 'deepseek-flash',
+        preset: 'deepseek-codex',
+        apiKey: 'sk-good-codex-key-0001',
+        checkCodexCompat: true,
+      });
+      expect(rr.ok).toBe(false);
+      expect(rr.code).toBe('INVALID_MODEL_400');
 
       // Valid Anthropic Messages
       const okAnthropic = await testProviderConnection(stateDir, {}, {

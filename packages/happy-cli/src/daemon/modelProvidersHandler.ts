@@ -93,15 +93,41 @@ export interface DaemonProviderEffectStatus {
     claudeInstalled: boolean;
 }
 
-function standardResponsesModelEntry(model: string, priority = 1) {
+function resolveReasoningCatalog(model: string, context: { preset?: string; baseUrl?: string } = {}) {
+    const preset = String(context.preset || '').toLowerCase();
+    const baseUrl = String(context.baseUrl || '').toLowerCase();
+    const slug = String(model || '').toLowerCase();
+    if (preset === 'deepseek-codex' || baseUrl.includes('deepseek.com') || slug.startsWith('deepseek-')) {
+        return {
+            default_reasoning_level: 'high',
+            supported_reasoning_levels: [
+                { effort: 'low', description: 'Fast responses with lighter reasoning' },
+                { effort: 'high', description: 'Extra high reasoning depth for complex problems' },
+                { effort: 'max', description: 'Maximum reasoning depth for the hardest problems' },
+            ],
+        };
+    }
+    if (preset === 'openai' || baseUrl.includes('api.openai.com') || /^gpt-|^o\d/.test(slug)) {
+        return {
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+                .map((effort) => ({ effort, description: effort })),
+        };
+    }
+    return {
+        default_reasoning_level: 'none',
+        supported_reasoning_levels: [],
+    };
+}
+
+function standardResponsesModelEntry(model: string, priority = 1, context: { preset?: string; baseUrl?: string } = {}) {
+    const reasoning = resolveReasoningCatalog(model, context);
     return {
         slug: model,
         display_name: model === 'gpt-6.1-sol' ? 'GPT-6.1-Sol' : model,
         description: 'Happy Dot standard Responses model',
         base_instructions: 'Use the tools available to answer the user.',
-        default_reasoning_level: 'low',
-        supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-            .map((effort) => ({ effort, description: effort })),
+        ...reasoning,
         shell_type: 'default',
         visibility: 'list',
         supported_in_api: true,
@@ -114,11 +140,11 @@ function standardResponsesModelEntry(model: string, priority = 1) {
     };
 }
 
-function buildMultiModelResponsesCatalog(models: readonly string[]) {
+function buildMultiModelResponsesCatalog(models: readonly string[], context: { preset?: string; baseUrl?: string } = {}) {
     const unique = [...new Set(models.filter(Boolean))];
     const list = unique.length ? unique : ['gpt-6.1-sol'];
     return {
-        models: list.map((slug, idx) => standardResponsesModelEntry(slug, idx + 1)),
+        models: list.map((slug, idx) => standardResponsesModelEntry(slug, idx + 1, context)),
     };
 }
 
@@ -314,8 +340,8 @@ export async function applyDaemonProviderRuntime(
         await mkdir(codexHome, { recursive: true, mode: 0o700 });
         if (process.platform !== 'win32') await chmod(codexHome, 0o700).catch(() => {});
         await writePrivate(join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: apiKey }) + '\n');
-        const modelCatalogFile = join(codexHome, 'models.json');
-        await writePrivate(modelCatalogFile, JSON.stringify(buildMultiModelResponsesCatalog(profile.models), null, 2) + '\n');
+        const modelCatalogFile = join(stateDir, 'codex', 'models.json');
+        await writePrivate(modelCatalogFile, JSON.stringify(buildMultiModelResponsesCatalog(profile.models, { preset: profile.preset, baseUrl: profile.baseUrl }), null, 2) + '\n');
 
         const baseCheck = validateProviderBaseUrl(profile.baseUrl, 'openai-responses');
         if (!baseCheck.ok) throw new Error(baseCheck.code);
@@ -324,7 +350,6 @@ export async function applyDaemonProviderRuntime(
 
         const lines = [
             `model = ${JSON.stringify(profile.defaultModel)}`,
-            `preferred_auth_method = "apikey"`,
             `forced_login_method = "api"`,
             `model_catalog_json = ${JSON.stringify(modelCatalogFile)}`,
         ];
@@ -800,7 +825,30 @@ function classifyHttpFailure(status: number, bodyText: string): { code: string; 
     return { code: `HTTP_${status}`, detail };
 }
 
-function verifyProtocolSuccessPayload(protocol: ModelProviderProtocol, parsed: any): boolean {
+function verifyResponsesSsePayload(text: string): { ok: boolean; failedDetail?: string } | null {
+    if (!/(?:^|\n)\s*(?:event|data):/.test(text)) return null;
+    let sawLifecycle = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') continue;
+        let ev: any;
+        try { ev = JSON.parse(dataStr); } catch { continue; }
+        if (ev?.type === 'response.failed' || ev?.type === 'error' || ev?.error) {
+            return { ok: false, failedDetail: ev?.response?.error?.message || ev?.error?.message || ev?.message || ev?.type || 'SSE error' };
+        }
+        if (ev?.type === 'response.created' || ev?.type === 'response.completed' || ev?.type === 'response.output_text.delta' || ev?.type === 'response.output_item.done') {
+            sawLifecycle = true;
+        }
+    }
+    return sawLifecycle ? { ok: true } : null;
+}
+
+function verifyProtocolSuccessPayload(protocol: ModelProviderProtocol, parsed: any, rawText = '', contentType = ''): boolean {
+    if (protocol === 'openai-responses' && (!parsed || typeof parsed !== 'object') && (contentType.includes('text/event-stream') || /^(?:event|data):/m.test(rawText))) {
+        return Boolean(verifyResponsesSsePayload(rawText)?.ok);
+    }
     if (!parsed || typeof parsed !== 'object') return false;
     if (protocol === 'anthropic-messages') {
         return parsed.type === 'message' || Array.isArray(parsed.content) || typeof parsed.id === 'string';
@@ -821,7 +869,7 @@ function buildProbeEndpoint(baseUrl: string, protocol: ModelProviderProtocol): s
         return hasVersionSegment ? `${clean}/messages` : `${clean}/v1/messages`;
     }
     if (protocol === 'openai-responses') {
-        return hasVersionSegment ? `${clean}/responses` : `${clean}/v1/responses`;
+        return `${clean}/responses`;
     }
     return hasVersionSegment ? `${clean}/chat/completions` : `${clean}/v1/chat/completions`;
 }
@@ -951,7 +999,21 @@ async function testDaemonProviderConnection(
         }
         let parsed: any = null;
         try { parsed = JSON.parse(text); } catch {}
-        if (!verifyProtocolSuccessPayload(protocol, parsed)) {
+        const contentType = res.headers?.get?.('content-type') || '';
+        const sseCheck = protocol === 'openai-responses' && !parsed ? verifyResponsesSsePayload(text) : null;
+        if (sseCheck && !sseCheck.ok) {
+            return {
+                ok: false,
+                code: 'PROTOCOL_RESPONSE_MISMATCH',
+                message: describeProviderTestError('PROTOCOL_RESPONSE_MISMATCH', res.status, sseCheck.failedDetail),
+                httpStatus: res.status,
+                latencyMs,
+                endpointTested: endpoint,
+                protocol,
+                compatibleHarnesses,
+            };
+        }
+        if (!verifyProtocolSuccessPayload(protocol, parsed, text, contentType)) {
             return {
                 ok: false,
                 code: 'PROTOCOL_RESPONSE_MISMATCH',

@@ -34,7 +34,7 @@ function startProtocolFixture() {
           body: bodyJson,
         });
 
-        if (req.url === '/v1/responses') {
+        if (req.url === '/responses' || req.url === '/v1/responses') {
           const auth = req.headers.authorization || '';
           if (auth === 'Bearer sk-fixture-balance-402000') {
             res.writeHead(402, { 'Content-Type': 'application/json' });
@@ -409,7 +409,7 @@ describe('isolated Windows launcher + WSL2 runtime + Daemon dispatch E2E', () =>
           if (launch.agent === 'codex') {
             const toml = readFileSync(join(env.CODEX_HOME, 'config.toml'), 'utf8');
             const baseMatch = toml.match(/base_url = "([^"]+)"/);
-            const resp = await fetch(`${baseMatch[1]}/v1/responses`, {
+            const resp = await fetch(`${baseMatch[1]}/responses`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.OPENAI_API_KEY}` },
               body: JSON.stringify({ model: launch.model, input: 'hello from codex dispatch' }),
@@ -482,7 +482,7 @@ describe('isolated Windows launcher + WSL2 runtime + Daemon dispatch E2E', () =>
         { agent: 'codex', model: 'deepseek-flash', status: 200, text: 'DEEPSEEK_RESPONSES_OK:deepseek-flash' },
         { agent: 'claude', model: 'deepseek-flash', status: 200, text: 'DEEPSEEK_ANTHROPIC_OK:deepseek-flash' },
       ]);
-      const codexFixtureReq = fixture.seenRequests.find((r) => r.url === '/v1/responses' && r.body?.input === 'hello from codex dispatch');
+      const codexFixtureReq = fixture.seenRequests.find((r) => r.url === '/responses' && r.body?.input === 'hello from codex dispatch');
       expect(codexFixtureReq?.authorization).toBe('Bearer sk-fixture-codex-v2-8899');
       const claudeFixtureReq = fixture.seenRequests.find((r) => r.url === '/anthropic/v1/messages' && r.body?.messages?.[0]?.content === 'hello from claude dispatch');
       expect(claudeFixtureReq?.authorization).toBe('Bearer sk-fixture-claude-ds-7766');

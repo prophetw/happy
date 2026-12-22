@@ -22,7 +22,7 @@ import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomU
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import tls from 'node:tls';
-import { delimiter, dirname, extname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
@@ -1879,18 +1879,24 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
     Object.assign(env, runtime.set);
     return { executable: join(getWindowsRuntimeBase(cfg), 'codex', 'bin', 'codex.exe'), managed: Boolean(runtime.profileId), env };
   };
+  const root = join(stateDir, 'dots', createHash('sha256').update(binding).digest('hex').slice(0, 24));
+  const titleSuffix = `${basename(registration.projects[0].directory) || 'workspace'} · ${registration.machineID.slice(0, 8)}`;
+  let aclVerified = false;
   while (!signal.aborted) {
     let wait = 2500;
     try {
       if (existsSync(marker) && (await readPrivateJson(marker))?.binding === binding) {
-        verifyHostAcl(cfg, stateDir);
+        if (!aclVerified) {
+          verifyHostAcl(cfg, stateDir);
+          aclVerified = true;
+        }
         const { runLocalHost } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
-        const root = join(stateDir, 'dots', createHash('sha256').update(binding).digest('hex').slice(0, 24));
         const machine = { workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
-        await runLocalHost({ root, happyHome, machine, model }, signal, status);
+        await runLocalHost({ root, happyHome, machine, model, binding, titleSuffix }, signal, status);
       }
     } catch (err) {
       if (signal.aborted) break;
+      if (err?.message === 'STATE_ACL_EPERM') aclVerified = false;
       const code = /^(STATE_ACL_EPERM|assistant_[a-z0-9_]+|lock_held)$/.test(err?.message) ? err.message : 'DOT_HOST_UNAVAILABLE';
       logEvent('DOT_HOST_RETRY', { reason: code });
       status({ error: code });

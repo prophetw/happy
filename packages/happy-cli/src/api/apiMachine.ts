@@ -203,6 +203,7 @@ export class ApiMachineClient {
     private keepAliveInterval: NodeJS.Timeout | null = null;
     private lastKnownCLIAvailability: CLIAvailability | null = null;
     private lastKnownResumeSupport: ResumeSupport | null = null;
+    private lastProviderEnvKey = '';
     /**
      * dsh model catalog probe lifecycle: 'pending' means a probe should run at
      * the next keep-alive that sees dsh installed, 'in-flight' suppresses
@@ -987,7 +988,7 @@ export class ApiMachineClient {
             }).then(catalog => {
                 if (this.shutdownRequested || this.dispatchProbes.get(agent) !== probe) return;
                 probe.catalog = catalog;
-                probe.next = Date.now() + (agent === 'claude' ? 20_000 : catalog ? 300_000 : 60_000);
+                probe.next = Date.now() + (agent === 'claude' ? 120_000 : catalog ? 300_000 : 60_000);
                 probe.pending = undefined;
                 // Ordinary app pickers retain their previous catalog on a
                 // transient failure. CodeBuddy already clears failed ACP data.
@@ -1003,10 +1004,17 @@ export class ApiMachineClient {
             await probe.pending;
         };
         const providerOverrides = readDynamicProviderCatalogOverrides(resolveProviderRuntimeEnvPath(configuration.happyHomeDir));
+        const providerEnvKey = JSON.stringify(providerOverrides ?? null);
+        if (providerEnvKey !== this.lastProviderEnvKey) {
+            this.lastProviderEnvKey = providerEnvKey;
+            clearExecutorAuthCache();
+            this.dispatchProbes.delete('codex');
+            this.dispatchProbes.delete('claude');
+        }
         await Promise.all([
             refresh('claude', async () => {
-                const catalog = await discoverClaudeModels();
                 const bound = providerOverrides?.claude;
+                const catalog = await discoverClaudeModels();
                 if (!catalog && !bound) return undefined;
                 const baseOptions = catalog?.options ?? [];
                 const mergedOptions = [...baseOptions];
@@ -1020,27 +1028,35 @@ export class ApiMachineClient {
             }),
             refresh('codex', async () => {
                 const bound = providerOverrides?.codex;
-                const catalog = await discoverCodexModels().catch(err => {
-                    if (bound?.models?.length) return { options: [], currentCode: null };
-                    throw err;
-                });
-                const mergedOptions = [...catalog.options];
-                for (const modelCode of [...(bound?.models ?? [])].reverse()) {
-                    if (modelCode && !mergedOptions.some(o => o.code === modelCode)) {
-                        mergedOptions.unshift({
-                            code: modelCode,
-                            value: modelCode,
-                            description: 'Configured provider model',
-                            thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
-                            defaultThinkingLevel: 'low',
+                if (bound?.models?.length) {
+                    // BYOK Codex mode uses configured models directly; avoid spawning
+                    // `codex app-server` / `codex --version` every 60s/300s in the background.
+                    const options = bound.models
+                        .filter(Boolean)
+                        .map((modelCode) => {
+                            const isDeepSeek = /^deepseek-/i.test(modelCode);
+                            return {
+                                code: modelCode,
+                                value: modelCode,
+                                description: 'Configured provider model',
+                                thinkingLevels: isDeepSeek ? ['low', 'high', 'max'] : [],
+                                defaultThinkingLevel: isDeepSeek ? 'high' : '',
+                            };
                         });
-                    }
+                    if (!options.length) return undefined;
+                    return { codexModels: {
+                        options,
+                        currentCode: bound.defaultModel ?? options[0].code,
+                        ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}),
+                        detectedAt: Date.now(),
+                    } };
                 }
+                const catalog = await discoverCodexModels();
+                const mergedOptions = [...catalog.options];
                 if (!mergedOptions.length) return undefined;
-                const currentCode = bound?.defaultModel ?? catalog.currentCode;
                 return { codexModels: {
                     options: mergedOptions,
-                    currentCode,
+                    currentCode: catalog.currentCode,
                     ...(this.codexDispatchDefault ? { dispatchDefaultModel: this.codexDispatchDefault } : {}),
                     detectedAt: Date.now(),
                 } };

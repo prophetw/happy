@@ -516,10 +516,16 @@ export default function ModelProvidersSettingsScreen() {
         return () => { requestSeqRef.current++; };
     }, [reload]);
 
-    // Refresh executor auth status automatically when returning from an external browser OAuth callback.
+    // Refresh executor auth status automatically when returning from an external browser OAuth callback (throttled).
+    const lastFocusReloadRef = React.useRef(0);
     React.useEffect(() => {
         if (Platform.OS !== 'web' || activeTarget?.kind !== 'local-launcher') return;
-        const onFocus = () => { void reload(); };
+        const onFocus = () => {
+            const now = Date.now();
+            if (now - lastFocusReloadRef.current < 30_000) return;
+            lastFocusReloadRef.current = now;
+            void reload();
+        };
         window.addEventListener('focus', onFocus);
         return () => window.removeEventListener('focus', onFocus);
     }, [activeTarget, reload]);
@@ -626,7 +632,10 @@ export default function ModelProvidersSettingsScreen() {
                 headerStyle: draft.headerStyle,
                 defaultModel: modelsCheck.defaultModel,
                 apiKey: draft.apiKey.trim() || undefined,
-            });
+                ...(activeTarget.kind === 'local-launcher' && draft.protocol === 'openai-responses' && draft.bindToHarness === 'codex'
+                    ? { preset: draft.preset, checkCodexCompat: true }
+                    : {}),
+            } as Parameters<typeof testProviderForTarget>[1]);
             setTestResult(res);
         } catch (err) {
             setActionMessage({ kind: 'error', text: err instanceof Error ? err.message : '连接测试失败。' });

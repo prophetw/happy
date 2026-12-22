@@ -92,7 +92,7 @@ export async function killRunawayHappyProcesses(): Promise<{ killed: number, err
       
       if (process.platform === 'win32') {
         // Windows: use taskkill
-        const result = spawn.sync('taskkill', ['/F', '/PID', pid.toString()], { stdio: 'pipe' });
+        const result = spawn.sync('taskkill', ['/F', '/PID', pid.toString()], { stdio: 'pipe', windowsHide: true });
         if (result.error) throw result.error;
         if (result.status !== 0) throw new Error(`taskkill exited with code ${result.status}`);
       } else {

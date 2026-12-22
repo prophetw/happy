@@ -33,6 +33,7 @@ function Setup({ account, token }: { account: string; token: string }) {
     const [instruction, setInstruction] = React.useState('负责整理我的工作和待办，按要求派给本机 Worker 执行，核对结果并向我汇报。');
     const [pending, setPending] = React.useState(false);
     const active = React.useRef(true);
+    const lastFocusProbeRef = React.useRef(0);
     const scope = (host: Host) => ({ serverUrl: getServerUrl(), workspaceId: host.workspaceId, sessionId: host.sessionId, encryption: sync.encryption });
     const unfinished = async (host: Host) => (await loadDotsWorkspaceCommandStates(scope(host)))
         .find(s => !s.result && s.command.action === 'create')?.command;
@@ -107,7 +108,13 @@ function Setup({ account, token }: { account: string; token: string }) {
 
     React.useEffect(() => {
         if (step !== 2 || busy) return;
-        const onFocus = () => { if (current()) void run('正在检查模型配置', refresh); };
+        const onFocus = () => {
+            if (!current()) return;
+            const now = Date.now();
+            if (now - lastFocusProbeRef.current < 30_000) return;
+            lastFocusProbeRef.current = now;
+            void run('正在检查模型配置', refresh);
+        };
         window.addEventListener('focus', onFocus);
         return () => window.removeEventListener('focus', onFocus);
     }, [step, busy, account, api]);

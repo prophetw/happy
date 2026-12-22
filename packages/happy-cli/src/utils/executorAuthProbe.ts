@@ -236,7 +236,7 @@ export function probeCodexOfficialAuth(
 }
 
 const authCache = new Map<string, { authenticated: boolean; expiresAt: number }>();
-const AUTH_CACHE_TTL_MS = 20_000;
+const AUTH_CACHE_TTL_MS = 120_000;
 
 export function clearExecutorAuthCache() {
     authCache.clear();

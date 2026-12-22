@@ -12,6 +12,7 @@ import type { ModelMode, PermissionMode } from '@/components/PermissionModeSelec
 import { resolveAgentDefaultConfig, retireModelMode } from '@/sync/agentDefaults';
 import { getRigReasoningSelection, isRigMetadata } from '@/sync/rig';
 import { useMachine, useSetting } from '@/sync/storage';
+import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 import type { Session } from '@/sync/storageTypes';
 import { t } from '@/text';
 
@@ -48,6 +49,7 @@ export function useComposerModes(
     const flavor = metadata?.flavor;
     const cliVersion = metadata?.version;
     const isRig = isRigMetadata(metadata);
+    const isUnboundDot = readTestloopDotsMetadata(metadata)?.kind === 'dot' && !metadata?.hostedDotSettings;
     const isClaude = !flavor || flavor === 'claude';
     const isAgyAcp = flavor === 'agy' && (metadata?.agyEngine === 'acp' || !!metadata?.agyAcpSessionId);
     const effortUnsupported = isAgyAcp && metadata?.thoughtLevels?.length === 0;
@@ -134,6 +136,12 @@ export function useComposerModes(
         ? availableModels.find(model => model.key === reportedModel)?.name ?? reportedModel
         : null;
     const modelMode = React.useMemo<ModelMode | null>(() => {
+        if (isUnboundDot) {
+            const key = metadata?.currentModelCode && metadata.currentModelCode !== 'default'
+                ? metadata.currentModelCode
+                : null;
+            return key ? resolveCurrentOption(availableModels, [key]) ?? { key, name: key } : null;
+        }
         if (showExecution) {
             const key = sessionModelMode ?? reportedModel;
             return key ? resolveCurrentOption(availableModels, [key]) ?? { key, name: key } : null;
@@ -149,14 +157,20 @@ export function useComposerModes(
             isRig ? undefined
                 : showsRunningModel ? effectiveAgentDefaults.modelMode : metadata?.currentModelCode,
         ]);
-    }, [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, showsRunningModel, flavor, options?.established, showExecution, reportedModel]);
+    }, [availableModels, sessionModelMode, effectiveAgentDefaults.modelMode, metadata, isRig, isUnboundDot, showsRunningModel, flavor, options?.established, showExecution, reportedModel]);
 
     const modelKey = modelMode?.key ?? 'default';
     const availableEffortLevels = React.useMemo<EffortLevel[]>(() => (
-        getEffortLevelsForModel(flavor, modelKey, metadata, machine?.metadata)
-    ), [flavor, modelKey, metadata, machine?.metadata]);
+        isUnboundDot ? [] : getEffortLevelsForModel(flavor, modelKey, metadata, machine?.metadata)
+    ), [flavor, isUnboundDot, modelKey, metadata, machine?.metadata]);
     const savedEffort = session?.effortLevel;
     const effortLevel = React.useMemo<EffortLevel | null>(() => {
+        if (isUnboundDot) {
+            const key = savedEffort ?? (metadata?.currentThoughtLevelCode && metadata.currentThoughtLevelCode !== 'default'
+                ? metadata.currentThoughtLevelCode
+                : undefined);
+            return key ? { key, name: effortDisplayName(key) } : null;
+        }
         if (isAgyAcp) {
             return resolveCurrentOption(availableEffortLevels, [savedEffort, metadata?.currentThoughtLevelCode]);
         }
@@ -174,7 +188,7 @@ export function useComposerModes(
             isRig ? getRigReasoningSelection(metadata, modelKey)
                 : flavor === 'codebuddy' ? metadata?.currentThoughtLevelCode : effectiveAgentDefaults.effortLevel,
         ]);
-    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, isAgyAcp, flavor, showExecution, reportedModel, reportedEffort]);
+    }, [availableEffortLevels, savedEffort, effectiveAgentDefaults.effortLevel, metadata, modelKey, isRig, isUnboundDot, isAgyAcp, flavor, showExecution, reportedModel, reportedEffort]);
 
     return {
         availableModes,

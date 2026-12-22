@@ -28,12 +28,12 @@ function startProtocolFixture() {
                 try { body = raw ? JSON.parse(raw) : null; } catch {}
                 requests.push({ url: req.url || '', authorization: String(req.headers.authorization || ''), body });
 
-                if (req.url === '/redirect/v1/responses') {
+                if (req.url === '/redirect/responses' || req.url === '/redirect/v1/responses') {
                     res.writeHead(302, { Location: 'https://evil.example.com' });
                     res.end();
                     return;
                 }
-                if (req.url === '/v1/responses') {
+                if (req.url === '/responses' || req.url === '/v1/responses') {
                     const auth = req.headers.authorization || '';
                     if (auth === 'Bearer sk-rpc-balance-402000') {
                         res.writeHead(402, { 'Content-Type': 'application/json' });

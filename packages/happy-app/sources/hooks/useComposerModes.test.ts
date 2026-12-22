@@ -223,4 +223,27 @@ describe('useComposerModes', () => {
         }), { established: true, dotExecution: true });
         expect(switched.permissionMode?.key).toBe('safe-yolo');
     });
+
+    it('never fabricates GPT-6.1 Sol / Medium defaults for an unbound local Dot session', () => {
+        mocks.agentDefaultOverrides = { codex: { modelMode: 'gpt-6.1-sol', effortLevel: 'medium' } };
+        const dotSession = agySession({
+            modelMode: null,
+            effortLevel: null,
+            metadata: {
+                ...BASE_METADATA,
+                flavor: 'codex',
+                testloopDots: {
+                    schemaVersion: 1,
+                    kind: 'dot',
+                    workspaceId: '11111111-1111-4111-8111-111111111111',
+                    workspaceSessionId: 'ws-1',
+                    dotId: '22222222-2222-4222-8222-222222222222',
+                },
+            },
+        });
+        const modes = useComposerModes(dotSession, { established: true });
+        expect(modes.modelMode).toBeNull();
+        expect(modes.effortLevel).toBeNull();
+        expect(modes.availableEffortLevels).toEqual([]);
+    });
 });

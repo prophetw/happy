@@ -117,11 +117,20 @@ function parseCodexCliVersion(version: string): { major: number; minor: number; 
     return { major, minor, patch };
 }
 
+let cachedCodexCliVersion: { value: { major: number; minor: number; patch: number } | null; expiresAt: number } | null = null;
+const CODEX_VERSION_CACHE_TTL_MS = 10 * 60 * 1000;
+
 function readCodexCliVersion(): { major: number; minor: number; patch: number } | null {
+    if (cachedCodexCliVersion && Date.now() < cachedCodexCliVersion.expiresAt) {
+        return cachedCodexCliVersion.value;
+    }
     try {
         const version = execSync('codex --version', { encoding: 'utf8', windowsHide: true }).trim();
-        return parseCodexCliVersion(version);
+        const parsed = parseCodexCliVersion(version);
+        cachedCodexCliVersion = { value: parsed, expiresAt: Date.now() + CODEX_VERSION_CACHE_TTL_MS };
+        return parsed;
     } catch {
+        cachedCodexCliVersion = { value: null, expiresAt: Date.now() + 60_000 };
         return null;
     }
 }

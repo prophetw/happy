@@ -3,15 +3,41 @@ import { chmod, mkdir, open, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
-function standardResponsesModelEntry(model, priority = 1) {
+function resolveReasoningCatalog(model, context = {}) {
+  const preset = String(context.preset || '').toLowerCase();
+  const baseUrl = String(context.baseUrl || '').toLowerCase();
+  const slug = String(model || '').toLowerCase();
+  if (preset === 'deepseek-codex' || baseUrl.includes('deepseek.com') || slug.startsWith('deepseek-')) {
+    return {
+      default_reasoning_level: 'high',
+      supported_reasoning_levels: [
+        { effort: 'low', description: 'Fast responses with lighter reasoning' },
+        { effort: 'high', description: 'Extra high reasoning depth for complex problems' },
+        { effort: 'max', description: 'Maximum reasoning depth for the hardest problems' },
+      ],
+    };
+  }
+  if (preset === 'openai' || baseUrl.includes('api.openai.com') || /^gpt-|^o\d/.test(slug)) {
+    return {
+      default_reasoning_level: 'low',
+      supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+        .map((effort) => ({ effort, description: effort })),
+    };
+  }
+  return {
+    default_reasoning_level: 'none',
+    supported_reasoning_levels: [],
+  };
+}
+
+function standardResponsesModelEntry(model, priority = 1, context = {}) {
+  const reasoning = resolveReasoningCatalog(model, context);
   return {
     slug: model,
     display_name: model === 'gpt-6.1-sol' ? 'GPT-6.1-Sol' : model,
     description: 'Happy Dot standard Responses model',
     base_instructions: 'Use the tools available to answer the user.',
-    default_reasoning_level: 'low',
-    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-      .map((effort) => ({ effort, description: effort })),
+    ...reasoning,
     shell_type: 'default',
     visibility: 'list',
     supported_in_api: true,
@@ -213,7 +239,7 @@ export function describeTestError(code, httpStatus = null, detail = '') {
     case 'FORBIDDEN_403':
       return `当前凭证无权访问该模型或接口（HTTP 403）。请检查账号权限或地区限制${suffix}。`;
     case 'ENDPOINT_MISMATCH_404':
-      return '接口路径不匹配（HTTP 404）。请核对 Base URL 与所选协议是否一致（如 DeepSeek 接 Codex 填 https://api.deepseek.com + OpenAI Responses；接 Claude Code 填 https://api.deepseek.com/anthropic + Anthropic Messages）。';
+      return `接口路径不匹配（HTTP 404）。Codex 直连 OpenAI Responses 时会在 Base URL 后直接请求 /responses（不会自动补 /v1）；如供应商接口为 /v1/responses，请把 Base URL 改为 .../v1。DeepSeek 接 Codex 填 https://api.deepseek.com + OpenAI Responses；接 Claude Code 填 https://api.deepseek.com/anthropic + Anthropic Messages${suffix}。`;
     case 'INVALID_MODEL_400':
       return `模型名或请求参数不被供应商接受（HTTP 400）。请确认模型 ID 拼写正确${suffix}。`;
     case 'RATE_LIMITED_429':
@@ -304,11 +330,11 @@ function defaultEmptyState() {
   };
 }
 
-function buildMultiModelResponsesCatalog(models) {
+function buildMultiModelResponsesCatalog(models, context = {}) {
   const unique = [...new Set(models.filter(Boolean))];
   const list = unique.length ? unique : ['gpt-6.1-sol'];
   return {
-    models: list.map((slug, idx) => standardResponsesModelEntry(slug, idx + 1)),
+    models: list.map((slug, idx) => standardResponsesModelEntry(slug, idx + 1, context)),
   };
 }
 
@@ -447,7 +473,7 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
     if (process.platform !== 'win32') await chmod(codexHome, 0o700).catch(() => {});
     await writePrivate(join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: apiKey }) + '\n');
     const modelCatalogFile = join(codexHome, 'models.json');
-    await writePrivate(modelCatalogFile, JSON.stringify(buildMultiModelResponsesCatalog(profile.models), null, 2) + '\n');
+    await writePrivate(modelCatalogFile, JSON.stringify(buildMultiModelResponsesCatalog(profile.models, { preset: profile.preset, baseUrl: profile.baseUrl }), null, 2) + '\n');
 
     const baseCheck = validateProviderBaseUrl(profile.baseUrl, 'openai-responses');
     if (!baseCheck.ok) throw new Error(baseCheck.code);
@@ -456,7 +482,6 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
 
     const lines = [
       `model = ${JSON.stringify(profile.defaultModel)}`,
-      `preferred_auth_method = "apikey"`,
       `forced_login_method = "api"`,
       `model_catalog_json = ${JSON.stringify(modelCatalogFile)}`,
     ];
@@ -766,7 +791,33 @@ function classifyHttpFailure(status, bodyText) {
   return { code: `HTTP_${status}`, detail };
 }
 
-function verifyProtocolSuccessPayload(protocol, parsed) {
+function verifyResponsesSsePayload(text) {
+  if (!/(?:^|\n)\s*(?:event|data):/.test(text)) return null;
+  let sawLifecycle = false;
+  let failedDetail = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') continue;
+    let ev;
+    try { ev = JSON.parse(dataStr); } catch { continue; }
+    if (ev?.type === 'response.failed' || ev?.type === 'error' || ev?.error) {
+      failedDetail = ev?.response?.error?.message || ev?.error?.message || ev?.message || ev?.type || 'SSE error';
+      return { ok: false, failedDetail };
+    }
+    if (ev?.type === 'response.created' || ev?.type === 'response.completed' || ev?.type === 'response.output_text.delta' || ev?.type === 'response.output_item.done') {
+      sawLifecycle = true;
+    }
+  }
+  return sawLifecycle ? { ok: true } : null;
+}
+
+function verifyProtocolSuccessPayload(protocol, parsed, rawText = '', contentType = '') {
+  if (protocol === 'openai-responses' && (!parsed || typeof parsed !== 'object') && (String(contentType).includes('text/event-stream') || /^(?:event|data):/m.test(rawText))) {
+    const sse = verifyResponsesSsePayload(rawText);
+    return Boolean(sse?.ok);
+  }
   if (!parsed || typeof parsed !== 'object') return false;
   if (protocol === 'anthropic-messages') {
     return parsed.type === 'message' || Array.isArray(parsed.content) || typeof parsed.id === 'string';
@@ -787,7 +838,8 @@ function buildProbeEndpoint(baseUrl, protocol) {
     return hasVersionSegment ? `${clean}/messages` : `${clean}/v1/messages`;
   }
   if (protocol === 'openai-responses') {
-    return hasVersionSegment ? `${clean}/responses` : `${clean}/v1/responses`;
+    // Codex 0.173.0 appends /responses directly to base_url without inserting /v1.
+    return `${clean}/responses`;
   }
   return hasVersionSegment ? `${clean}/chat/completions` : `${clean}/v1/chat/completions`;
 }
@@ -926,7 +978,21 @@ export async function testProviderConnection(stateDir, cfg, input, fetchImpl = f
     }
     let parsed = null;
     try { parsed = JSON.parse(text); } catch {}
-    if (!verifyProtocolSuccessPayload(protocol, parsed)) {
+    const contentType = res.headers?.get?.('content-type') || '';
+    const sseCheck = protocol === 'openai-responses' && !parsed ? verifyResponsesSsePayload(text) : null;
+    if (sseCheck && !sseCheck.ok) {
+      return {
+        ok: false,
+        code: 'PROTOCOL_RESPONSE_MISMATCH',
+        message: describeTestError('PROTOCOL_RESPONSE_MISMATCH', res.status, sseCheck.failedDetail),
+        httpStatus: res.status,
+        latencyMs,
+        endpointTested: endpoint,
+        protocol,
+        compatibleHarnesses,
+      };
+    }
+    if (!verifyProtocolSuccessPayload(protocol, parsed, text, contentType)) {
       return {
         ok: false,
         code: 'PROTOCOL_RESPONSE_MISMATCH',
@@ -939,18 +1005,86 @@ export async function testProviderConnection(stateDir, cfg, input, fetchImpl = f
       };
     }
 
+    let codexSchemaSupported;
+    const warnings = [];
+    if (protocol === 'openai-responses' && input?.checkCodexCompat) {
+      const reasoning = resolveReasoningCatalog(modelCheck.model, { preset: input?.preset, baseUrl: baseCheck.normalizedUrl });
+      const compatRes = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { ...headers, Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          model: modelCheck.model,
+          input: 'Return {"ok":true}',
+          stream: true,
+          store: false,
+          reasoning: { effort: reasoning.default_reasoning_level, summary: 'auto' },
+          text: {
+            format: {
+              type: 'json_schema',
+              strict: true,
+              name: 'happy_probe',
+              schema: { type: 'object', additionalProperties: false, required: ['ok'], properties: { ok: { type: 'boolean' } } },
+            },
+          },
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10000),
+      });
+      const compatText = await compatRes.text();
+      if (compatRes.ok) {
+        let compatParsed = null;
+        try { compatParsed = JSON.parse(compatText); } catch {}
+        const compatSse = !compatParsed ? verifyResponsesSsePayload(compatText) : null;
+        if (compatSse && !compatSse.ok) {
+          return {
+            ok: false,
+            code: 'CODEX_STREAM_FAILED',
+            message: describeTestError('PROTOCOL_RESPONSE_MISMATCH', compatRes.status, compatSse.failedDetail),
+            httpStatus: compatRes.status,
+            latencyMs: Date.now() - startedAt,
+            endpointTested: endpoint,
+            protocol,
+            compatibleHarnesses,
+          };
+        }
+        codexSchemaSupported = true;
+      } else {
+        const { code: compatCode, detail: compatDetail } = classifyHttpFailure(compatRes.status, compatText);
+        if (compatRes.status === 400 && /(json_schema|output[_ ]?schema|response_format|text\.format|structured)/i.test(compatDetail)) {
+          codexSchemaSupported = false;
+          warnings.push('SCHEMA_FALLBACK_MODE');
+        } else {
+          return {
+            ok: false,
+            code: compatCode,
+            message: `基础连通通过，但 Codex 流式决策请求失败：${describeTestError(compatCode, compatRes.status, compatDetail)}`,
+            httpStatus: compatRes.status,
+            latencyMs: Date.now() - startedAt,
+            endpointTested: endpoint,
+            protocol,
+            compatibleHarnesses,
+          };
+        }
+      }
+    }
+
     const compatNote = compatibleHarnesses.length
       ? `可直接驱动：${compatibleHarnesses.join(' / ')}。`
       : '注意：该端点为 Chat Completions，Codex 与 Claude Code 均无法直连（需外部协议转换网关）。';
+    const schemaNote = codexSchemaSupported === false
+      ? ' 注意：供应商不支持严格 json_schema，本地 Dot 决策将自动使用同模型 JSON 校验回退。'
+      : '';
     return {
       ok: true,
       code: 'OK',
-      message: `连接与协议校验通过（HTTP ${res.status}，${latencyMs}ms）。${compatNote}`,
+      message: `连接与协议校验通过（HTTP ${res.status}，${latencyMs}ms）。${compatNote}${schemaNote}`,
       httpStatus: res.status,
       latencyMs,
       endpointTested: endpoint,
       protocol,
       compatibleHarnesses,
+      ...(codexSchemaSupported !== undefined ? { codexSchemaSupported } : {}),
+      ...(warnings.length ? { warnings } : {}),
     };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;

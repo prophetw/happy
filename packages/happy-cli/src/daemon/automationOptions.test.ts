@@ -137,4 +137,15 @@ describe('automation catalog parity with published Happy machine models', () => 
         expect(agyCatalog.modelEfforts?.['gemini-4-neon-high']).toEqual(['high']);
         expect(agyCatalog.modelEfforts?.['gemini-4-neon-xhigh']).toEqual(['xhigh']);
     });
+
+    it('does not inject gpt-6.1-sol/gpt-6.2-sol or fake efforts when BYOK Codex is bound', () => {
+        const codex = buildAutomationCatalog({
+            cliAvailability: { claude: false, codex: true, agy: false, codebuddy: false, gemini: false, openclaw: false, dsh: false, detectedAt: 1 },
+            codexModels: { options: [{ code: 'deepseek-flash', value: 'deepseek-flash', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high' }], currentCode: 'deepseek-flash', detectedAt: 1 },
+        } as any, 'gpt-6.1-sol', { codex: { defaultModel: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-v4-pro'] } }).find(a => a.agent === 'codex')!;
+        expect(codex.defaultModel).toBe('deepseek-flash');
+        expect(codex.models.map(m => m.key)).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
+        expect(codex.efforts).toEqual(['low', 'high', 'max']);
+        expect(codex.defaultEffort).toBe('');
+    });
 });

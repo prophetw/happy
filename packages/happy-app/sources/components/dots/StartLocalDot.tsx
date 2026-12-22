@@ -82,6 +82,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [loginAuthUrl, setLoginAuthUrl] = React.useState('');
     const alive = React.useRef(false);
     const lock = React.useRef(false);
+    const lastFocusProbeRef = React.useRef(0);
     const check = () => {
         if (!alive.current || !account || new URL(getServerUrl()).origin !== location.origin || storage.getState().profile.id !== account) throw Error('mismatch');
     };
@@ -128,11 +129,18 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         return () => { alive.current = false; };
     }, [account, token]);
 
-    // Auto-refresh when returning from browser OAuth callback.
+    // Auto-refresh when returning from browser OAuth callback, throttled to prevent focus-loop probe storms.
     React.useEffect(() => {
         const onFocus = () => {
             if (!alive.current || lock.current) return;
-            void inspect(true).catch(() => {});
+            const st = state?.worker.status;
+            const loginPending = state?.executorLogins && Object.values(state.executorLogins).some(l => l.status === 'pending');
+            const needsRefresh = !st?.paired || Boolean(loginPending) || !(st.executors.codex.executable || preferredProfile(st));
+            if (!needsRefresh) return;
+            const now = Date.now();
+            if (now - lastFocusProbeRef.current < 30_000) return;
+            lastFocusProbeRef.current = now;
+            void inspect(false).catch(() => {});
         };
         window.addEventListener('focus', onFocus);
         return () => window.removeEventListener('focus', onFocus);
@@ -327,27 +335,39 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             const codex = current.executors.codex;
             const profile = selected ?? preferredProfile(current);
             if (mode === 'custom' || profile) {
+                const trimmedBase = base.trim();
+                const trimmedModel = model.trim();
+                let isDeepSeek = false;
+                if (mode === 'custom') {
+                    try { isDeepSeek = new URL(trimmedBase).hostname.toLowerCase().endsWith('deepseek.com'); } catch { isDeepSeek = trimmedBase.toLowerCase().includes('deepseek.com'); }
+                }
                 const payload = mode === 'custom'
                     ? {
-                        id: 'dot-' + crypto.randomUUID(),
-                        name: model.trim(),
-                        preset: 'custom',
+                        id: isDeepSeek ? 'deepseek-codex' : 'custom-setup',
+                        name: isDeepSeek ? 'DeepSeek (Codex)' : trimmedModel,
+                        preset: isDeepSeek ? 'deepseek-codex' : 'custom',
                         protocol: 'openai-responses',
-                        baseUrl: base.trim(),
-                        defaultModel: model.trim(),
-                        models: [model.trim()],
+                        baseUrl: trimmedBase,
+                        headerStyle: 'bearer',
+                        defaultModel: trimmedModel,
+                        models: isDeepSeek && trimmedModel === 'deepseek-flash' ? ['deepseek-flash', 'deepseek-v4-pro'] : [trimmedModel],
+                        disableServerWebSearch: true,
                         apiKey: key.trim(),
                         bindToHarness: 'codex',
                     }
                     : {
                         profileId: profile!.id,
+                        preset: (profile as { preset?: string }).preset,
                         baseUrl: profile!.baseUrl,
                         protocol: profile!.protocol,
                         defaultModel: profile!.defaultModel,
                     };
                 try {
-                    await local('providers/test', payload);
+                    const testRes = await local('providers/test', { ...payload, checkCodexCompat: true });
                     check();
+                    if (testRes?.warnings?.includes('SCHEMA_FALLBACK_MODE')) {
+                        progress('已检测到该接口不支持严格 json_schema，本地 Dot 将自动使用同模型 JSON 回退校验');
+                    }
                     if (mode === 'custom') {
                         await local('providers', payload);
                         setKey('');
@@ -355,7 +375,13 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                     } else if (codex.boundProviderId !== profile!.id) {
                         await local('providers/bind', { harness: 'codex', profileId: profile!.id });
                     }
-                } catch { throw Error('model'); }
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message.trim() : '';
+                    if (msg && msg !== 'mismatch' && msg !== 'stopped') {
+                        throw Error('modelDetail:' + msg.slice(0, 240));
+                    }
+                    throw Error('model');
+                }
             } else if (!codex.executable || codex.boundProviderId) {
                 throw Error('model');
             }
@@ -363,8 +389,13 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             await ensureDotHostAndMaybeOpen(afterModel, intent, openDotNow);
         } catch (e) {
             const code = e instanceof Error ? e.message : '';
-            if (['model', 'DOT_CODEX_REQUIRED'].includes(code)) setShowApiKeyForm(true);
-            warn(hints[code] ?? '操作未完成，请检查网络后重试。需要核对运行状态时可打开高级设置。');
+            if (code.startsWith('modelDetail:')) {
+                setShowApiKeyForm(true);
+                warn(code.slice('modelDetail:'.length));
+            } else {
+                if (['model', 'DOT_CODEX_REQUIRED'].includes(code)) setShowApiKeyForm(true);
+                warn(hints[code] ?? '操作未完成，请检查网络后重试。需要核对运行状态时可打开高级设置。');
+            }
         } finally {
             progress('');
             lock.current = false;
@@ -455,6 +486,14 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             {!!error && <View style={{ ...card, borderColor: '#dc2626' }}>
                 <Text accessibilityRole="alert" style={{ ...body, color: '#dc2626' }}>{error}</Text>
             </View>}
+
+            {!!state?.localHost?.lastPlanError?.message && !error && (
+                <View style={{ ...card, borderColor: '#d97706' }}>
+                    <Text accessibilityRole="alert" style={{ ...hint, color: '#b45309' }}>
+                        最近一次对话决策失败：{state.localHost.lastPlanError.message}
+                    </Text>
+                </View>
+            )}
 
             {!busy && worker && activeStep === 0 && (
                 <View style={card} testID="local-dot-step-enable">
