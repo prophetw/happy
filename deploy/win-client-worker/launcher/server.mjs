@@ -2129,6 +2129,7 @@ function localHostStatus(cfg, worker, dotSession) {
       error: state.error,
       count: state.count,
       inFlightCount: state.executions && typeof state.executions === 'object' ? Object.keys(state.executions).length : 0,
+      ...(state.dispatchHint ? { dispatchHint: state.dispatchHint } : {}),
       ...(state.lastPlanError ? { lastPlanError: state.lastPlanError } : {}),
     };
   } catch { return null; }

@@ -13,7 +13,8 @@ import { NativeOptionsPicker } from '@/components/NativeOptionsPicker';
 import { DotChoicePicker } from '@/components/dots/DotDispatchDefaultsFields';
 import { Modal } from '@/modal';
 import { t } from '@/text';
-import { getServerUrl } from '@/sync/serverConfig';
+import { local, localDispatchHint } from '@/sync/windowsDot';
+import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
 import { collectDotDispatchCatalog, dispatchTargetsSchema, migrateDispatchPolicyForCatalog, readDispatchCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
@@ -45,17 +46,40 @@ function Settings({ server, token }: Access) {
     }, [server, token]);
     const [targets, setTargets] = React.useState<DispatchTarget[] | null>();
     const [selection, setSelection] = React.useState<Selection>();
+    const [hint, setHint] = React.useState('');
     const [refresh, setRefresh] = React.useState(0);
     const editing = React.useRef({ changed: false, saving: false });
     useFocusEffect(React.useCallback(() => {
         let active = true;
         if (!api) { setTargets(null); return; }
-        api.dispatchTargets().then(data => dispatchTargetsSchema.parse(data)).then(
-            ({ targets }) => {
+        const read = async () => dispatchTargetsSchema.parse(await api.dispatchTargets()).targets;
+        const load = async () => {
+            const rows = await read();
+            if (rows.length || !active || !isLocalDotWeb()) return rows;
+            const data = await local('status').catch(() => null);
+            if (active && data) setHint(localDispatchHint(data));
+            if (!data?.localHost?.count || data.localHost.dispatchHint) return rows;
+            // A new local Dot registers its connection asynchronously.
+            for (let i = 0; active && i < 3; i++) {
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                if (!active) break;
+                const next = await read();
+                if (next.length) return next;
+            }
+            return rows;
+        };
+        setHint('');
+        load().then(
+            targets => {
                 if (!active) return;
                 setTargets(targets);
                 const first = targets.find(row => row.online) ?? targets[0];
-                if (first) setSelection(previous => previous ?? { target: first, account: false });
+                if (first) setSelection(previous => {
+                    if (!previous) return { target: first, account: false };
+                    if (targets.some(row => row.connectionID === previous.target.connectionID) || editing.current.changed || editing.current.saving) return previous;
+                    const replacement = targets.find(row => row.machineID === previous.target.machineID);
+                    return replacement ? { ...previous, target: replacement } : previous;
+                });
             },
             () => { if (active) setTargets(null); },
         );
@@ -87,7 +111,7 @@ function Settings({ server, token }: Access) {
         <Card>
             <Text style={[styles.title, { color: theme.colors.text }]}>派活模型</Text>
             {!targets ? <Text style={caption}>无法获取授权机器，请检查 Control 版本和连接。</Text>
-                : !targets.length ? <Text style={caption}>没有已授权派活和查询模型的连接。</Text>
+                : !targets.length ? <Text style={caption}>没有已授权派活和查询模型的连接。{hint || '请在助手连接核对模型查询（options.list）和创建任务（tasks.create）两项授权。'}</Text>
                 : <>
                     <Text style={caption}>执行机器</Text>
                     <DotChoicePicker title="执行机器" choices={choices} disabled={choices.length === 1 && !!target}

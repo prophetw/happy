@@ -1,6 +1,7 @@
 import { it, expect, describe } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+    localDispatchHint,
     classifyComputerMismatch,
     ComputerMismatchError,
     preferredProfile,
@@ -21,6 +22,16 @@ function setup() {
         projectMapping: { effectiveProjectDir: 'home' }, providers: { profiles: [a, b] },
         executors: { codex: { authenticated: false } }, enrollment } } } as unknown as Local;
 }
+
+it('explains missing local dispatch prerequisites without granting any capability', () => {
+    const data = setup();
+    expect(localDispatchHint(data)).toContain('配对');
+    data.worker.status!.enrollment!.state = 'approved';
+    expect(localDispatchHint(data)).toContain('启动');
+    data.worker.status!.workerProcess = { running: true, pid: 1 };
+    data.localHost = { count: 1, sessionId: 's', workspaceId: 'w', dispatchHint: '缺少 requests.get' };
+    expect(localDispatchHint(data)).toContain('requests.get');
+});
 
 it('keeps the same request across concurrent starts in one workspace', () => {
     const id = randomUUID();

@@ -6,6 +6,7 @@ export type Host = {
     count: number;
     error?: string;
     inFlightCount?: number;
+    dispatchHint?: string;
     lastPlanError?: { dotId: string; code: string; message: string; at: string };
 };
 export type Profile = { id: string; name: string; protocol: string; baseUrl: string; defaultModel: string; hasApiKey: boolean };
@@ -56,6 +57,16 @@ export type Local = {
     };
     launcherIntent: { workerDesired: string; updatedAt: string };
 };
+export function localDispatchHint(data: Local) {
+    const worker = data.worker.status;
+    if (!worker?.paired || worker.enrollment?.state !== 'approved')
+        return '请从本机引导核对账号和配对，在助手连接确认本机登记已批准。';
+    if (!worker.workerProcess?.running || !data.localHost)
+        return '请从本机引导启动已批准的 Worker 和本地 Dot，再刷新授权目录。';
+    if (!data.localHost.count) return '请从本机引导创建或启用本地 Dot，再刷新授权目录。';
+    return data.localHost.dispatchHint || '正在核对本机 Dot 的派活授权。请稍后刷新，若持续为空，请核对助手连接和 Worker 所属账号。';
+}
+
 export const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export async function local(path: string, body?: object) {
     const response = await fetch('/api/local/' + path, {
