@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import http from 'node:http';
 import {
   bindHarnessProvider,
+  buildLocalDotModelCatalog,
   deleteProviderProfile,
   loadProvidersState,
   runtimeEnvFilePath,
   saveProviderProfile,
+  syncLocalDotModelCatalog,
   testProviderConnection,
 } from './provider-runtime.mjs';
 
@@ -365,6 +367,55 @@ describe('provider-runtime.mjs', () => {
       expect(crossOrigin.code).toBe('ORIGIN_CHANGED_REQUIRES_API_KEY');
     } finally {
       await fixture.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('projects real non-secret model catalogs for DeepSeek and custom providers and clears stale models on change', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'happy-dot-catalog-'));
+    const dotRoot = join(stateDir, 'dots', 'demo');
+    try {
+      await saveProviderProfile(stateDir, {}, {
+        id: 'deepseek-codex',
+        name: 'DeepSeek (Codex)',
+        preset: 'deepseek-codex',
+        protocol: 'openai-responses',
+        baseUrl: 'https://api.deepseek.com',
+        headerStyle: 'bearer',
+        defaultModel: 'deepseek-flash',
+        models: ['deepseek-flash', 'deepseek-v4-pro'],
+        apiKey: 'sk-never-leak-into-catalog-999999',
+        bindToHarness: 'codex',
+      });
+      const ds = syncLocalDotModelCatalog(stateDir, dotRoot);
+      expect(ds).toEqual([
+        { code: 'deepseek-flash', value: 'deepseek-flash', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high', isDefault: true },
+        { code: 'deepseek-v4-pro', value: 'deepseek-v4-pro', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high' },
+      ]);
+      const raw = readFileSync(join(dotRoot, 'hosted-models.json'), 'utf8');
+      expect(raw).not.toContain('sk-never-leak-into-catalog-999999');
+
+      await saveProviderProfile(stateDir, {}, {
+        id: 'custom-gw',
+        name: 'Custom GW',
+        preset: 'custom',
+        protocol: 'openai-responses',
+        baseUrl: 'https://gw.example.com/v1',
+        headerStyle: 'bearer',
+        defaultModel: 'my-custom-1',
+        models: ['my-custom-1', 'my-custom-2'],
+        apiKey: 'sk-custom-never-leak-888888',
+        bindToHarness: 'codex',
+      });
+      const custom = buildLocalDotModelCatalog(stateDir);
+      expect(custom).toEqual([
+        { code: 'my-custom-1', value: 'my-custom-1', thinkingLevels: ['none'], defaultThinkingLevel: 'none', isDefault: true },
+        { code: 'my-custom-2', value: 'my-custom-2', thinkingLevels: ['none'], defaultThinkingLevel: 'none' },
+      ]);
+      const synced = syncLocalDotModelCatalog(stateDir, dotRoot);
+      expect(synced.map((m) => m.code)).toEqual(['my-custom-1', 'my-custom-2']);
+      expect(readFileSync(join(dotRoot, 'hosted-models.json'), 'utf8')).not.toContain('deepseek-flash');
+    } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });

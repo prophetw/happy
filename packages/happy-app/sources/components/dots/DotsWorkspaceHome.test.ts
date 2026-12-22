@@ -967,6 +967,73 @@ it('generates deduplicated code-point-safe clone names and falls back chat setti
         .toEqual({ agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' });
 });
 
+it('supports local Windows Dot creation following machine default or selecting real DeepSeek model without false AGY/edit warnings', async () => {
+    const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
+    const emptyLocalSnapshot = {
+        schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list-1', ok: true,
+        localDotHost: true,
+        dots: [dot],
+        hostedAgentBlocks: { agy: 'agy_hosted_acp_unverified' },
+        modelOptions: [],
+        agentModelOptions: {},
+    };
+    mocks.data = { projection: { snapshot: emptyLocalSnapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
+    await press(button(renderer, '新建 Dot'));
+    expect(renderer.root.findAllByProps({ testID: 'dots-form-agy-hosted-block' })).toHaveLength(0);
+    const createTexts = texts(renderer).join(' ');
+    expect(createTexts).not.toContain('当前轮次完成后应用');
+    expect(createTexts).toContain('跟随本机当前模型配置');
+    expect(renderer.root.findAllByType('Text').some((n: any) => n.props.testID === 'dots-form-required-hint')).toBe(true);
+    expect(button(renderer, '创建 Dot').props.disabled).toBe(true);
+
+    // Fill name & duty -> enabled even without hosted-models.json, submits without settings!
+    await act(async () => {
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('测试一下');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('负责日常问答');
+    });
+    expect(renderer.root.findAllByType('Text').some((n: any) => n.props.testID === 'dots-form-required-hint')).toBe(false);
+    expect(button(renderer, '创建 Dot').props.disabled).toBe(false);
+    await press(button(renderer, '创建 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'create',
+        name: '测试一下', instruction: '负责日常问答',
+    });
+    await press(button(renderer, '关闭创建表单'));
+
+    // With real DeepSeek catalog, user can explicitly select model/effort on create.
+    const deepSeekSnapshot = {
+        ...emptyLocalSnapshot,
+        modelOptions: [
+            { code: 'deepseek-flash', value: 'deepseek-flash', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high', isDefault: true },
+            { code: 'deepseek-v4-pro', value: 'deepseek-v4-pro', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high' },
+        ],
+        agentModelOptions: {
+            codex: [
+                { code: 'deepseek-flash', value: 'deepseek-flash', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high', isDefault: true },
+                { code: 'deepseek-v4-pro', value: 'deepseek-v4-pro', thinkingLevels: ['low', 'high', 'max'], defaultThinkingLevel: 'high' },
+            ],
+        },
+    };
+    mocks.data = { projection: { snapshot: deepSeekSnapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    await act(async () => renderer.update(React.createElement(DotsWorkspacePanel, props)));
+    await press(button(renderer, '新建 Dot'));
+    await pick(renderer, '对话模型', 'deepseek-v4-pro');
+    await pick(renderer, '对话推理强度', 'max');
+    await act(async () => {
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 名称')!.props.onChangeText('深度助理');
+        renderer.root.findAllByType('TextInput').find((n: any) => n.props.accessibilityLabel === 'Dot 长期职责')!.props.onChangeText('复杂分析');
+    });
+    await press(button(renderer, '创建 Dot'));
+    expect(mocks.submit).toHaveBeenLastCalledWith({
+        schemaVersion: 1, requestId: deleteRequest.requestId, action: 'create',
+        name: '深度助理', instruction: '复杂分析',
+        settings: { agent: 'codex', model: 'deepseek-v4-pro', effort: 'max' },
+    });
+    await act(async () => renderer.unmount());
+});
+
 it('gates clone entries behind cloneDotEditor=1, supports dual entries, switches agent/model/effort, submits explicit copyModules, and shows warning + quick-open', async () => {
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
     const sourceDot = {

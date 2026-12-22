@@ -261,9 +261,16 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         setCreating(false);
         setCloning(null);
         setCloneName('');
-        setEditVersion(currentData.current.projection?.snapshot?.editVersions?.[dot.id]);
-        setAgent(dot.settings?.agent ?? 'codex');
-        setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
+        const currentSnapshot = currentData.current.projection?.snapshot;
+        setEditVersion(currentSnapshot?.editVersions?.[dot.id]);
+        if (currentSnapshot?.localDotHost && !dot.settings) {
+            setAgent('codex');
+            setModel('__follow_machine__');
+            setEffort('');
+        } else {
+            setAgent(dot.settings?.agent ?? 'codex');
+            setModel(dot.settings?.model ?? 'gpt-6.1-sol'); setEffort(dot.settings?.effort ?? 'xhigh');
+        }
         setDispatchChanges([]);
         setEditing(dot); setEditName(dot.name); setEditInstruction(dot.instruction); setEditWorkerInstruction(dot.workerInstruction ?? '');
     }, []);
@@ -306,7 +313,14 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const launchChanged = dispatchChanges.length > 0;
     const invalidChanges = invalidDotDispatchChanges(dispatchChanges, dispatchOptions.catalogFor, projects.changed || legacyMulti);
     const launchValid = !invalidChanges.length && !(launchChanged && dispatchOptions.loading);
-    const chatSettingsChanged = Boolean(editing?.settings && (model !== editing.settings.model || effort !== editing.settings.effort));
+    const FOLLOW_MACHINE_MODEL = '__follow_machine__';
+    const isLocalHost = Boolean(snapshot?.localDotHost);
+    const followMachine = isLocalHost && model === FOLLOW_MACHINE_MODEL;
+    const chatSettingsChanged = Boolean(editing && (
+        editing.settings
+            ? (!followMachine && (model !== editing.settings.model || effort !== editing.settings.effort))
+            : (isLocalHost && !followMachine && Boolean(model) && Boolean(effort))
+    ));
     const supportsWorkerInstruction = Boolean(snapshot?.workerInstructionEditor);
     const savedWorkerInstruction = editing?.workerInstruction ?? '';
     const normalizedEditWorkerInstruction = editWorkerInstruction.trim() ? editWorkerInstruction : '';
@@ -356,7 +370,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                 await currentData.current.submit({ schemaVersion: 1, requestId, action: 'create', name: name.trim(), instruction: instruction.trim(),
                     ...(supportsWorkerInstruction && workerInstruction.trim() ? { workerInstruction } : {}),
                     ...(supportsProjectSelection ? { projectSelection: projects.selection ?? { projects: [] } } : {}),
-                    settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } });
+                    ...(!followMachine ? { settings: { agent, model, effort: effort as NonNullable<TestloopDot['settings']>['effort'] } } : {}) });
             }
         } finally { formSubmitting.current.delete(target); }
     };
@@ -409,12 +423,17 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     ];
     const agentLabel = { codex: 'Codex', claude: 'Claude Code', agy: 'AGY' }[activeAgent];
     const modelOptions = chatCatalog(activeAgent).options;
-    const chatSettingsValid = (editing && !chatSettingsChanged) || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
-    const modelChoices = modelOptions.map(option => ({ key: option.code, label: option.value }));
+    const allowFollowOption = isLocalHost && !cloning && (!editing || !editing.settings);
+    const chatSettingsValid = (editing && !chatSettingsChanged) || followMachine || modelOptions.some(o => o.code === model && o.thinkingLevels.includes(effort));
+    const modelChoices = [
+        ...(allowFollowOption ? [{ key: FOLLOW_MACHINE_MODEL, label: '跟随本机当前模型配置' }] : []),
+        ...modelOptions.map(option => ({ key: option.code, label: option.value })),
+    ];
     const selectedModel = modelOptions.find(option => option.code === model);
-    const effortChoices = (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: level }));
-    const modelLabel = selectedModel?.value ?? model;
-    const effortLabel = effort || '无可选推理强度';
+    const formatEffort = (level: string) => level === 'none' ? '默认（不指定档位）' : level;
+    const effortChoices = followMachine ? [] : (selectedModel?.thinkingLevels ?? []).map(level => ({ key: level, label: formatEffort(level) }));
+    const modelLabel = followMachine ? '跟随本机当前模型配置' : (selectedModel?.value ?? model);
+    const effortLabel = followMachine ? '跟随本机当前配置' : (effort ? formatEffort(effort) : '无可选推理强度');
     const legacyCreateNotice = isDotSetupWeb()
         ? '当前宿主会使用首次配置时授权的项目。升级宿主后可在此选择执行项目或仅聊天。'
         : '当前宿主尚未支持在此选择执行项目。新建 Dot 后可以聊天。';
@@ -425,6 +444,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
         setEffort(choice.effort);
     };
     const selectModel = (code: string) => {
+        if (code === FOLLOW_MACHINE_MODEL) {
+            setModel(FOLLOW_MACHINE_MODEL);
+            setEffort('');
+            return;
+        }
         const option = modelOptions.find(candidate => candidate.code === code);
         if (!option) return;
         setModel(option.code);
@@ -433,7 +457,13 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
     const openCreate = () => {
         closeEdit();
         closeClone();
-        selectAgent('codex');
+        if (isLocalHost) {
+            setAgent('codex');
+            setModel(FOLLOW_MACHINE_MODEL);
+            setEffort('');
+        } else {
+            selectAgent('codex');
+        }
         setWorkerInstruction('');
         setCreating(true);
     };
@@ -562,22 +592,32 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <Text accessibilityRole="header" style={s.heading}>{editing ? '管理 Dot' : cloning ? '复制 Dot' : '创建一个 Dot'}</Text>
                     <Text style={s.muted}>名称</Text><TextInput accessibilityLabel="Dot 名称" value={editing ? editName : cloning ? cloneName : name}
                         onChangeText={editing ? setEditName : cloning ? setCloneName : setName} maxLength={80} editable={!formPending} style={s.input} />
-                    {(!editing || editing.settings) && <>
+                    {(!editing || editing.settings || isLocalHost) && <>
                     {!editing && (claudeAvailable || agyAvailable) && <>
                         <Text style={s.muted}>对话后端</Text>
                         <View style={s.choiceField}><DotChoicePicker title="对话后端" value={agent} label={agentLabel} choices={agentChoices}
                             disabled={Boolean(formPending)} onSelect={value => selectAgent(value as DotConversationAgent)} /></View>
                     </>}
-                    {!editing && !agyAvailable && snapshot?.hostedAgentBlocks?.agy === 'agy_hosted_acp_unverified' &&
+                    {!editing && !agyAvailable && !isLocalHost && snapshot?.hostedAgentBlocks?.agy === 'agy_hosted_acp_unverified' &&
                         <Text testID="dots-form-agy-hosted-block" style={s.muted}>AGY（Antigravity）主对话暂不可用。本机宿主尚未配置可用的 AGY ACP 主对话。派活执行器可单独选择。</Text>}
-                    <Text style={s.muted}>Dot 对话：{activeAgent} · 当前轮次完成后应用</Text>
+                    <Text style={s.muted}>
+                        {editing
+                            ? `Dot 对话：${activeAgent} · 当前轮次完成后应用`
+                            : cloning
+                                ? `Dot 对话：${activeAgent} · 复制创建后生效`
+                                : followMachine
+                                    ? 'Dot 对话：跟随本机当前模型配置 · 创建后生效'
+                                    : `Dot 对话：${activeAgent} · 创建后生效`}
+                    </Text>
                     <Text style={s.muted}>模型</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话模型" value={model} label={modelLabel} choices={modelChoices}
                         disabled={Boolean(formPending) || !modelChoices.length} onSelect={selectModel} /></View>
                     <Text style={s.muted}>推理强度</Text>
                     <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
-                    {!modelOptions.length && <Text style={s.muted}>{!preferences.value ? '正在等待账号模型设置。'
+                    {!modelOptions.length && <Text style={s.muted}>{isLocalHost
+                        ? '当前未读取到单独模型列表，创建后将默认跟随本机已配置模型。'
+                        : !preferences.value ? '正在等待账号模型设置。'
                         : nativeOptionsFor(activeAgent).length ? '账号可见选项与此宿主的模型、推理档位没有交集。请调整模型设置或选择其他后端。'
                         : '宿主尚未提供模型目录，请等待宿主启动后刷新。'}</Text>}
                     {editing?.settings && preferences.value && !modelOptions.some(option => option.code === editing.settings?.model
@@ -670,6 +710,11 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         </View>
                     </View>}
                     {formError && <DotsErrorBanner message={formError} />}
+                    {!editing && !cloning && (!name.trim() || !instruction.trim()) && (
+                        <Text testID="dots-form-required-hint" style={[s.muted, { color: '#b45309' }]}>
+                            请先填写必填项：{[...(!name.trim() ? ['名称'] : []), ...(!instruction.trim() ? ['长期职责'] : [])].join('、')}，填完即可点击「创建 Dot」。
+                        </Text>
+                    )}
                     <Pressable accessibilityRole="button" accessibilityLabel={editing ? '保存 Dot' : cloning ? '复制 Dot' : '创建 Dot'} disabled={!canSubmit} onPress={() => void saveForm()}
                         style={[s.button, { backgroundColor: '#6650b7', opacity: canSubmit ? 1 : 0.5 }]}><Text style={{ color: '#fff' }}>{editing ? '保存修改' : cloning ? '确认复制' : '创建 Dot'}</Text></Pressable>
                     <Pressable accessibilityRole="button" accessibilityLabel={editing ? '关闭编辑表单' : cloning ? '关闭复制表单' : '关闭创建表单'}

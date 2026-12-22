@@ -34,6 +34,7 @@ import {
   loadProvidersState,
   runtimeEnvFilePath,
   saveProviderProfile,
+  syncLocalDotModelCatalog,
   testProviderConnection,
 } from './provider-runtime.mjs';
 
@@ -1998,7 +1999,8 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
         }
         const { runLocalHost } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
         const machine = { workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
-        await runLocalHost({ root, happyHome, machine, model, binding, titleSuffix }, signal, status);
+        const syncModels = (dotRoot) => syncLocalDotModelCatalog(stateDir, dotRoot);
+        await runLocalHost({ root, happyHome, machine, model, syncModels, binding, titleSuffix }, signal, status);
       }
     } catch (err) {
       if (signal.aborted) break;

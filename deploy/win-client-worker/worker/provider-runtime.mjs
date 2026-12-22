@@ -1,6 +1,7 @@
-import { constants, existsSync, lstatSync } from 'node:fs';
+import { constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, open, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 function resolveReasoningCatalog(model, context = {}) {
@@ -319,6 +320,88 @@ async function readPrivateJson(filePath) {
 function providersFilePath(stateDir) { return join(stateDir, 'providers.json'); }
 function secretsFilePath(stateDir) { return join(stateDir, 'provider-secrets.json'); }
 export function runtimeEnvFilePath(stateDir) { return join(stateDir, 'runtime-env.json'); }
+
+function safeReadJsonSync(filePath) {
+  try {
+    if (!existsSync(filePath) || lstatSync(filePath).isSymbolicLink()) return null;
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Project the machine's real, non-secret Codex model catalog into hosted-models.json
+ * so local Dot creation/editing reflects actual configured providers (incl. DeepSeek)
+ * without fabricating models or reasoning efforts.
+ */
+export function buildLocalDotModelCatalog(stateDir) {
+  const runtimeEnv = safeReadJsonSync(runtimeEnvFilePath(stateDir));
+  const codexEnv = runtimeEnv?.byAgent?.codex;
+  if (codexEnv?.authMode === 'api_key' && codexEnv.profileId) {
+    const providers = safeReadJsonSync(providersFilePath(stateDir));
+    const profile = providers?.profiles?.find((p) => p.id === codexEnv.profileId);
+    if (!profile) return [];
+    const rawModels = [
+      ...(profile.defaultModel ? [profile.defaultModel] : []),
+      ...(Array.isArray(profile.models) ? profile.models : []),
+    ];
+    const unique = [...new Set(rawModels.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()))];
+    return unique.map((slug) => {
+      const reasoning = resolveReasoningCatalog(slug, { preset: profile.preset, baseUrl: profile.baseUrl });
+      const levels = reasoning.supported_reasoning_levels?.length
+        ? reasoning.supported_reasoning_levels.map((l) => l.effort)
+        : ['none'];
+      const defaultEffort = levels.includes(reasoning.default_reasoning_level)
+        ? reasoning.default_reasoning_level
+        : levels[0];
+      return {
+        code: slug,
+        value: slug === 'gpt-6.1-sol' ? 'GPT-6.1 Sol' : slug,
+        thinkingLevels: levels,
+        defaultThinkingLevel: defaultEffort,
+        ...(slug === profile.defaultModel ? { isDefault: true } : {}),
+      };
+    });
+  }
+  const cache = safeReadJsonSync(join(homedir(), '.codex', 'models_cache.json'));
+  if (Array.isArray(cache?.models) && cache.models.length > 0) {
+    return cache.models.flatMap((entry) => {
+      const slug = typeof entry?.slug === 'string' ? entry.slug.trim() : '';
+      if (!slug || entry?.visibility === 'hide') return [];
+      const levels = Array.isArray(entry?.supported_reasoning_levels) && entry.supported_reasoning_levels.length
+        ? entry.supported_reasoning_levels.map((l) => (typeof l === 'string' ? l : l?.effort)).filter(Boolean)
+        : ['none'];
+      const defaultEffort = typeof entry?.default_reasoning_level === 'string' && levels.includes(entry.default_reasoning_level)
+        ? entry.default_reasoning_level
+        : levels[0];
+      return [{
+        code: slug,
+        value: typeof entry?.display_name === 'string' && entry.display_name.trim() ? entry.display_name.trim() : slug,
+        thinkingLevels: levels,
+        defaultThinkingLevel: defaultEffort,
+      }];
+    });
+  }
+  return [];
+}
+
+export function syncLocalDotModelCatalog(stateDir, dotRoot) {
+  if (!dotRoot) return [];
+  const catalog = buildLocalDotModelCatalog(stateDir);
+  const file = join(dotRoot, 'hosted-models.json');
+  const next = JSON.stringify(catalog, null, 2) + '\n';
+  try {
+    if (existsSync(file) && readFileSync(file, 'utf8') === next) return catalog;
+    mkdirSync(dotRoot, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, next, { mode: 0o600, flush: true });
+    renameSync(tmp, file);
+  } catch {
+    // Non-fatal: local Dot can still run following runtime-env.json defaults.
+  }
+  return catalog;
+}
 
 function defaultEmptyState() {
   return {

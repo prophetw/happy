@@ -76,7 +76,13 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
         if (!draft || !target || inFlight.current) return;
         editPath(machineID, path);
         const machine = draft.catalog.machines.find(item => item.machineID === machineID);
-        if (!draft.catalog.shortcuts && !machine?.directoryRoots.some(root => target !== root && target.startsWith(root.endsWith('/') ? root : root + '/'))) {
+        const beneath = (candidate: string, root: string) => {
+            if (candidate === root) return false;
+            if (root.startsWith('/')) return candidate.startsWith(root.endsWith('/') ? root : root + '/');
+            const normRoot = root.endsWith('\\') ? root : root + '\\';
+            return candidate.toLowerCase().startsWith(normRoot.toLowerCase());
+        };
+        if (!draft.catalog.shortcuts && !machine?.directoryRoots.some(root => beneath(target, root))) {
             setFailure({ scope, text: '请选择允许根目录下的具体项目目录。' }); return;
         }
         const request = {};
@@ -164,7 +170,7 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
                             accessibilityLabel={`${title} · ${label}`} disabled={inactive} accessibilityState={{ checked, disabled: inactive }}
                             onPress={() => editor.toggle(project)} style={{ minHeight: 44, flexDirection: 'row', gap: 10, alignItems: 'center', opacity: inactive ? 0.6 : 1 }}>
                             <Text style={{ color: checked ? theme.colors.textLink : theme.colors.textSecondary }}>{checked ? '☑' : '☐'}</Text>
-                            <View style={{ flex: 1 }}><Text style={text}>{project.directory.split('/').filter(Boolean).at(-1) ?? project.projectID}</Text>
+                            <View style={{ flex: 1 }}><Text style={text}>{project.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? project.projectID}</Text>
                                 <Text numberOfLines={2} style={muted}>{project.directory}</Text>
                                 {(!draft?.catalog.shortcuts && project.sourceLabel || !project.available) && <Text style={muted}>{[project.sourceLabel, !project.available && '当前不可用'].filter(Boolean).join(' · ')}</Text>}</View>
                         </Pressable>

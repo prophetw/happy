@@ -125,10 +125,16 @@ const modelOptionSchema = z.object({ code: z.string(), value: z.string(), descri
 export const dotWorkspaceInstruction = z.string().trim().min(1).max(2000);
 export const dotWorkspaceWorkerInstruction = z.string().max(2000);
 export const dotProjectRevision = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+function isCanonicalProjectDirectory(value: string): boolean {
+    if (value.length < 2 || value.length > 4096) return false;
+    if (value.startsWith('/')) return !/[\\\x00-\x1f\x7f]/.test(value) && !value.includes('/../') && !value.endsWith('/..') && (value.length === 1 || !value.endsWith('/'));
+    if (value.length < 4 || !/^[A-Za-z]:\\/.test(value) || /[\/\x00-\x1f\x7f]/.test(value) || value.includes('\\\\') || value.endsWith('\\')) return false;
+    return value.slice(3).split('\\').every(seg => seg.length > 0 && seg !== '.' && seg !== '..');
+}
 export const dotMachineProject = z.object({
     machineID: dispatchTargetID,
     projectID: dispatchTargetID,
-    directory: z.string().startsWith('/').max(4096).optional(),
+    directory: z.string().min(2).max(4096).refine(isCanonicalProjectDirectory, 'Canonical directory path required').optional(),
     alias: z.string().trim().max(48).optional(),
     legacyBinding: dotProjectRevision.optional(),
 }).strict();
@@ -142,6 +148,7 @@ export function formatDotProjectSummary(project: DotMachineProject, machineLabel
 const projectErrors: Record<string, string> = {
     dot_edit_version_conflict: '其他设备已更新这个 Dot。请刷新并重新打开编辑，核对后再保存。',
     dot_project_catalog_unavailable: '暂时无法读取机器和项目。请确认项目执行器在线，然后刷新项目。',
+    dot_project_catalog_invalid: '控制服务返回的机器或项目路径格式异常。请升级宿主或核对 Control 服务后重试。',
     dot_project_scope_denied: '当前账号没有该项目的管理权限，或目录超出机器允许的范围。请重新选择。',
     dot_project_selection_changed: '项目绑定或授权范围已变化。请刷新项目并核对最新选择。',
     dot_project_binding_pending: '项目绑定尚待确认。请核对原请求回执，再刷新查看实际绑定。',
@@ -378,6 +385,7 @@ export const TestloopDotsSnapshotSchema = z.object({
     workerInstructionEditor: z.literal(true).optional(),
     projectSelectionEditor: z.literal(1).optional(),
     cloneDotEditor: z.literal(1).optional(),
+    localDotHost: z.boolean().optional(),
     cloneResult: dotCloneResultSchema.optional(),
     editVersions: z.record(uuid, dotProjectRevision).optional(),
     controllerMachineID: dispatchTargetID.optional(),
