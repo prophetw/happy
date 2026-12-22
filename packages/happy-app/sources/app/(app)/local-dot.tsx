@@ -32,6 +32,7 @@ function Setup({ account, token }: { account: string; token: string }) {
     const [name, setName] = React.useState('本机助理');
     const [instruction, setInstruction] = React.useState('负责整理我的工作和待办，按要求派给本机 Worker 执行，核对结果并向我汇报。');
     const [pending, setPending] = React.useState(false);
+    const [showResetConfirm, setShowResetConfirm] = React.useState(false);
     const active = React.useRef(true);
     const lastFocusProbeRef = React.useRef(0);
     const scope = (host: Host) => ({ serverUrl: getServerUrl(), workspaceId: host.workspaceId, sessionId: host.sessionId, encryption: sync.encryption });
@@ -235,9 +236,27 @@ function Setup({ account, token }: { account: string; token: string }) {
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                 {button('刷新状态', () => run('正在检查', refresh))}
                 {failedProbe && button('修复权限', () => run('正在修复', async () => { await local('repair-acl', {}); await refresh(); }))}
+                {button('恢复出厂设置', () => setShowResetConfirm(true))}
                 {button('本机控制台', openLocalClientSetup)}
                 {button('返回 Happy', () => { localStorage.setItem('local-dot-intro-' + account, 'seen'); location.assign('/'); })}
             </View>
+            {showResetConfirm && (
+                <View style={{ padding: 14, borderRadius: 10, borderWidth: 1, borderColor: '#dc2626', backgroundColor: colors.surface, gap: 8 }}>
+                    <Text style={{ ...body, fontWeight: '700', color: '#dc2626' }}>确认恢复出厂设置？</Text>
+                    <Text style={{ color: colors.textSecondary, fontSize: 13, lineHeight: 20 }}>
+                        仅清除当前 Happy 安装实例的本地配对、凭据、模型配置与 Worker/Dot 状态。不影响项目目录、个人 ~/.codex / ~/.claude 配置、其他 Happy 实例与云端历史。
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                        {button('确认重置本实例', () => run('正在重置本实例', async () => {
+                            await local('factory-reset', { confirm: 'FACTORY_RESET' });
+                            setShowResetConfirm(false);
+                            localStorage.removeItem('local-dot-intro-' + account);
+                            location.replace('/local-dot');
+                        }), true)}
+                        {button('取消', () => setShowResetConfirm(false))}
+                    </View>
+                </View>
+            )}
         </View>
     </ScrollView>;
 }

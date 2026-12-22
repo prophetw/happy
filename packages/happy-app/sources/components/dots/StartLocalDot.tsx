@@ -1,13 +1,26 @@
 import * as React from 'react';
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { useUnistyles } from 'react-native-unistyles';
+import { useAuth } from '@/auth/AuthContext';
 import { automationApprovalApi } from '@/auth/automationApproval';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
 import { useNewSessionDraft } from '@/hooks/useNewSessionDraft';
 import { getServerUrl } from '@/sync/serverConfig';
 import { storage } from '@/sync/storage';
 import { sync } from '@/sync/sync';
-import { local, personalAssistant, preferredProfile, verifyComputer, verifyRegistration, wait, type Local, type Host, type Profile } from '@/sync/windowsDot';
+import {
+    ComputerMismatchError,
+    local,
+    personalAssistant,
+    preferredProfile,
+    verifyComputer,
+    verifyRegistration,
+    wait,
+    type ComputerMismatchCode,
+    type Local,
+    type Host,
+    type Profile,
+} from '@/sync/windowsDot';
 import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 import { readDotsWorkspace } from '@/sync/dotsWorkspaceRead';
 import { requestDotsWorkspaceCommand, readDotsWorkspaceCommandReceipt, loadDotsWorkspaceCommandStates,
@@ -53,9 +66,14 @@ async function assistant(host: Host, check: () => void, custom?: { name: string;
 
 const hints: Record<string, string> = {
     mismatch: '账号、本机身份或工作目录不一致。请用原账号登录，在高级设置中核对本机绑定。',
+    account_mismatch: '这台电脑当前仍绑定到另一个账号。退出登录不会解除本机绑定或删除旧账号云端历史。',
+    machine_mismatch: '本机身份（machineID / workerID / 公钥）已变化。不能通过切换账号绕过，请在高级设置核对或执行恢复出厂设置。',
+    directory_mismatch: '授权工作目录缺失或已变化。不能通过切换账号绕过，请在高级设置核对目录绑定。',
+    partial_credentials: '本机凭据或状态不完整。请先刷新或到高级设置修复权限，或执行恢复出厂设置后重新安装引导。',
     DOT_INTENT_CHANGED: '运行状态已变化，请重新检查后确认是否启动。',
     stopped: '本机已手动停止。需要继续时，请确认重新启动。',
     pair: '配对未完成。请检查网络，稍后重试。如果已有请求，请等待该请求结束。',
+    pair_canceled: '已取消切换账号。原账号本机绑定未被修改，你可以返回原账号继续使用。',
     approval: '登记未获确认。请在高级设置核对本机审批状态，再重试。',
     create: '还未确认助手状态。请重试以查询原请求，或到高级设置查看本机工作台。',
     model: '模型连接失败。请检查地址、模型名称、密钥和额度，或选择其他模型。',
@@ -66,10 +84,20 @@ const hints: Record<string, string> = {
     projectDir: '工作目录无效。请填写本机存在的磁盘路径（例如 D:\\my-workspace）。',
 };
 
+function shortId(id?: string): string {
+    if (!id) return '未知';
+    return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
+}
+
 export function StartLocalDot({ account, token }: { account: string; token: string }) {
+    const auth = useAuth();
     const { theme: { colors } } = useUnistyles();
     const { processAuthUrl } = useConnectTerminal({ onError: () => {} });
     const [state, set] = React.useState<Local>();
+    const [mismatch, setMismatch] = React.useState<{ code: ComputerMismatchCode; data: Local } | null>(null);
+    const [showResetConfirm, setShowResetConfirm] = React.useState(false);
+    const [showSwitchConfirm, setShowSwitchConfirm] = React.useState(false);
+    const [switchCancelRequested, setSwitchCancelRequested] = React.useState(false);
     const [busy, progress] = React.useState('正在检查本机');
     const [error, warn] = React.useState('');
     const [showApiKeyForm, setShowApiKeyForm] = React.useState(false);
@@ -82,6 +110,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [loginAuthUrl, setLoginAuthUrl] = React.useState('');
     const alive = React.useRef(false);
     const lock = React.useRef(false);
+    const cancelSwitchRef = React.useRef(false);
     const lastFocusProbeRef = React.useRef(0);
     const check = () => {
         if (!alive.current || !account || new URL(getServerUrl()).origin !== location.origin || storage.getState().profile.id !== account) throw Error('mismatch');
@@ -95,11 +124,20 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         const data: Local = await local(probe ? 'status?probe=1' : 'status');
         check();
         if (data.probeError || !data.worker.status) throw Error(data.probeError?.code || 'host');
-        if (!allowDirChange && state) {
-            verifyComputer(state, data, account);
-        } else {
-            verifyComputer(data, data, account);
+        try {
+            if (!allowDirChange && state) {
+                verifyComputer(state, data, account);
+            } else {
+                verifyComputer(data, data, account);
+            }
+        } catch (err) {
+            if (err instanceof ComputerMismatchError) {
+                setMismatch({ code: err.code, data });
+                set(undefined);
+            }
+            throw err;
         }
+        setMismatch(null);
         set(data);
         const dir = data.worker.status.projectMapping.effectiveProjectDir;
         if (dir) {
@@ -125,7 +163,10 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                 check();
                 location.replace('/session/' + encodeURIComponent(session));
             }
-        }).catch(e => warn(hints[e.message] ?? hints.host)).finally(() => progress(''));
+        }).catch(e => {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? hints.host);
+        }).finally(() => progress(''));
         return () => { alive.current = false; };
     }, [account, token]);
 
@@ -287,6 +328,97 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             useNewSessionDraft.getState().setPath(ready.worker.status!.projectMapping.effectiveProjectDir);
             localStorage.setItem('local-dot-intro-' + account, 'seen');
             location.replace('/session/' + encodeURIComponent(session));
+        }
+    }
+
+    async function switchToCurrentAccount() {
+        if (lock.current || mismatch?.code !== 'account_mismatch') return;
+        lock.current = true;
+        cancelSwitchRef.current = false;
+        setSwitchCancelRequested(false);
+        setShowSwitchConfirm(false);
+        warn('');
+        try {
+            progress('正在停用旧实例绑定并准备切换到当前账号');
+            const pair = await local('pair/start', { forceRebind: true, stopWorkerFirst: true });
+            const url = new URL(pair.connectUrl);
+            check();
+            if (cancelSwitchRef.current) {
+                await local('pair/cancel', {}).catch(() => {});
+                throw Error('pair_canceled');
+            }
+            if (url.origin !== location.origin || url.pathname !== '/terminal/connect' || !/^#key=[\w-]{43}=?$/.test(url.hash)
+                || !await processAuthUrl('happy://terminal?' + url.hash.slice(5))) {
+                await local('pair/cancel', {}).catch(() => {});
+                throw Error('pair');
+            }
+            progress('正在等待新账号完成安全换绑');
+            let pairedOk = false;
+            for (let i = 0; i < 60; i++) {
+                if (cancelSwitchRef.current) {
+                    await local('pair/cancel', {}).catch(() => {});
+                    throw Error('pair_canceled');
+                }
+                await wait(1000);
+                check();
+                const next = await local('pair/status');
+                if (next.status === 'paired') { pairedOk = true; break; }
+                if (next.status !== 'waiting' && next.status !== 'starting') break;
+            }
+            if (!pairedOk) throw Error('pair');
+            setMismatch(null);
+            await inspect(true);
+        } catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? '切换账号未完成，原账号本机绑定未被破坏。你可以重试或返回原账号。');
+        } finally {
+            cancelSwitchRef.current = false;
+            setSwitchCancelRequested(false);
+            progress('');
+            lock.current = false;
+        }
+    }
+
+    async function cancelAccountSwitch() {
+        cancelSwitchRef.current = true;
+        setSwitchCancelRequested(true);
+        await local('pair/cancel', {}).catch(() => {});
+    }
+
+    async function runFactoryReset() {
+        if (lock.current) return;
+        lock.current = true;
+        setShowResetConfirm(false);
+        warn('');
+        try {
+            progress('正在重置当前 Happy 安装实例的本地数据');
+            await local('factory-reset', { confirm: 'FACTORY_RESET' });
+            try {
+                for (let i = localStorage.length - 1; i >= 0; i--) {
+                    const k = localStorage.key(i);
+                    if (k && k.startsWith('local-dot-intro-')) localStorage.removeItem(k);
+                }
+                for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                    const k = sessionStorage.key(i);
+                    if (k && k.startsWith('dot-visit-')) sessionStorage.removeItem(k);
+                }
+            } catch {}
+            setMismatch(null);
+            await inspect(true);
+        } catch (e) {
+            const code = e instanceof Error ? e.message : '';
+            warn(hints[code] ?? `恢复出厂设置未完成（${code || '未知错误'}）。请在高级设置查看本机状态或重试。`);
+        } finally {
+            progress('');
+            lock.current = false;
+        }
+    }
+
+    async function returnToOriginalAccount() {
+        try {
+            await auth.logout();
+        } finally {
+            location.assign('/');
         }
     }
 
@@ -481,9 +613,106 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                         </Text>
                     </Text>
                 )}
+                {mismatch?.code === 'account_mismatch' && !switchCancelRequested && (
+                    <Pressable accessibilityRole="button" testID="local-dot-cancel-switch-btn" onPress={() => void cancelAccountSwitch()}
+                        style={{ paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, borderWidth: 1, borderColor: colors.divider, alignSelf: 'flex-start' }}>
+                        <Text style={{ color: colors.text, fontSize: 13 }}>取消切换</Text>
+                    </Pressable>
+                )}
             </View>}
 
-            {!!error && <View style={{ ...card, borderColor: '#dc2626' }}>
+            {!busy && mismatch && (
+                <View style={{ ...card, borderColor: '#d97706' }} testID={`local-dot-conflict-${mismatch.code}`}>
+                    <Text style={{ ...body, fontWeight: '700', color: '#b45309' }}>
+                        {mismatch.code === 'account_mismatch'
+                            ? '当前电脑已绑定到另一个账号'
+                            : mismatch.code === 'machine_mismatch'
+                                ? '本机身份已变化'
+                                : mismatch.code === 'directory_mismatch'
+                                    ? '授权工作目录不一致'
+                                    : '本机绑定状态不完整'}
+                    </Text>
+                    <Text style={body}>{hints[mismatch.code]}</Text>
+                    <Text style={hint}>
+                        {mismatch.code === 'account_mismatch'
+                            ? `已绑定账号：${shortId(mismatch.data.worker.status?.userID)} · 当前登录账号：${shortId(account)} · 工作目录：${mismatch.data.worker.status?.projectMapping.effectiveProjectDir || '未配置'}`
+                            : `本机 ID：${shortId(mismatch.data.worker.status?.machineID)} · 工作目录：${mismatch.data.worker.status?.projectMapping.effectiveProjectDir || '未配置'}`}
+                    </Text>
+                    {(mismatch.data.localHost?.inFlightCount ?? 0) > 0 && (
+                        <Text accessibilityRole="alert" style={{ ...hint, color: '#dc2626', fontWeight: '600' }}>
+                            检测到当前仍有 {mismatch.data.localHost?.inFlightCount} 个在途任务。切换账号或重置会先停止本机 Worker，请确认任务已收尾后再操作。
+                        </Text>
+                    )}
+                    {mismatch.code === 'account_mismatch' && !showSwitchConfirm && !showResetConfirm && (
+                        <View style={{ gap: 8 }}>
+                            <Pressable testID="local-dot-switch-account-btn" accessibilityRole="button"
+                                onPress={() => setShowSwitchConfirm(true)}
+                                style={{ paddingVertical: 14, paddingHorizontal: 14, borderRadius: 11, backgroundColor: '#2358bd' }}>
+                                <Text style={{ color: 'white', textAlign: 'center', fontSize: 16, fontWeight: '600' }}>切换到新账号</Text>
+                            </Pressable>
+                            <Pressable testID="local-dot-conflict-reset-btn" accessibilityRole="button"
+                                onPress={() => setShowResetConfirm(true)}
+                                style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11, borderWidth: 1, borderColor: '#dc2626', backgroundColor: colors.surfaceHigh }}>
+                                <Text style={{ color: '#dc2626', textAlign: 'center', fontSize: 14, fontWeight: '600' }}>恢复出厂设置</Text>
+                            </Pressable>
+                            <Pressable testID="local-dot-return-original-btn" accessibilityRole="button"
+                                onPress={() => void returnToOriginalAccount()}
+                                style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11, borderWidth: 1, borderColor: colors.divider, backgroundColor: colors.surfaceHigh }}>
+                                <Text style={{ color: colors.text, textAlign: 'center', fontSize: 14, fontWeight: '600' }}>返回原账号</Text>
+                            </Pressable>
+                        </View>
+                    )}
+                    {mismatch.code !== 'account_mismatch' && !showResetConfirm && (
+                        <View style={{ gap: 8 }}>
+                            <Pressable testID="local-dot-conflict-reset-btn" accessibilityRole="button"
+                                onPress={() => setShowResetConfirm(true)}
+                                style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 11, borderWidth: 1, borderColor: '#dc2626', backgroundColor: colors.surfaceHigh }}>
+                                <Text style={{ color: '#dc2626', textAlign: 'center', fontSize: 14, fontWeight: '600' }}>恢复出厂设置</Text>
+                            </Pressable>
+                        </View>
+                    )}
+                    {showSwitchConfirm && mismatch.code === 'account_mismatch' && (
+                        <View style={{ ...card, borderColor: '#2358bd', backgroundColor: colors.surfaceHigh }} testID="local-dot-switch-confirm">
+                            <Text style={{ ...body, fontWeight: '600' }}>确认将这台电脑切换到当前新账号？</Text>
+                            <Text style={hint}>• 将先停止本机 Worker，停用旧账号的本地实例绑定（备份隔离旧凭据/模型/状态，不删除旧账号云端历史）。</Text>
+                            <Text style={hint}>• 新账号不会继承旧账号的会话、身份、密钥、模型配置或任务。</Text>
+                            <Text style={hint}>• 切换过程中如取消或失败，原账号本地绑定保持不变。</Text>
+                            <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                                <Pressable testID="local-dot-switch-confirm-btn" accessibilityRole="button"
+                                    onPress={() => void switchToCurrentAccount()}
+                                    style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, backgroundColor: '#2358bd' }}>
+                                    <Text style={{ color: 'white', fontWeight: '600' }}>确认停用旧绑定并切换</Text>
+                                </Pressable>
+                                <Pressable accessibilityRole="button" onPress={() => setShowSwitchConfirm(false)}
+                                    style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: colors.divider }}>
+                                    <Text style={{ color: colors.text }}>取消</Text>
+                                </Pressable>
+                            </View>
+                        </View>
+                    )}
+                </View>
+            )}
+
+            {!busy && showResetConfirm && (
+                <View style={{ ...card, borderColor: '#dc2626', backgroundColor: colors.surfaceHigh }} testID="local-dot-reset-confirm">
+                    <Text style={{ ...body, fontWeight: '700', color: '#dc2626' }}>确认恢复出厂设置？</Text>
+                    <Text style={hint}>仅清除当前 Happy 安装实例的本地数据：配对绑定、凭据、模型配置、Worker/Dot 状态与引导缓存。重置后将重新进入首次安装流程。</Text>
+                    <Text style={hint}>不会删除：你的项目工作目录、个人 ~/.codex / ~/.claude 配置、其他 Happy 安装实例、以及任何云端账号与历史记录。</Text>
+                    <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                        <Pressable testID="local-dot-reset-confirm-btn" accessibilityRole="button"
+                            onPress={() => void runFactoryReset()}
+                            style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, backgroundColor: '#dc2626' }}>
+                            <Text style={{ color: 'white', fontWeight: '600' }}>确认重置本实例</Text>
+                        </Pressable>
+                        <Pressable accessibilityRole="button" onPress={() => setShowResetConfirm(false)}
+                            style={{ paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, borderColor: colors.divider }}>
+                            <Text style={{ color: colors.text }}>取消</Text>
+                        </Pressable>
+                    </View>
+                </View>
+            )}
+
+            {!!error && !mismatch && <View style={{ ...card, borderColor: '#dc2626' }}>
                 <Text accessibilityRole="alert" style={{ ...body, color: '#dc2626' }}>{error}</Text>
             </View>}
 
@@ -622,6 +851,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
 
             {!busy && <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}>
                 {button('刷新状态', () => void inspect(true).catch(e => warn(hints[e.message] ?? hints.host)))}
+                {!mismatch && button('恢复出厂设置', () => setShowResetConfirm(true), false, false, 'local-dot-footer-reset-btn')}
                 {button('高级设置', () => location.assign('/local-dot?advanced=1'))}
                 {button('返回 Happy', () => { localStorage.setItem('local-dot-intro-' + account, 'seen'); location.assign('/'); })}
             </View>}

@@ -1535,8 +1535,8 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
     if (runningProc.running) {
       throw new Error(`WORKER_RUNNING_BEFORE_REBIND:pid=${runningProc.pid}`);
     }
-    const accountFiles = IS_WIN ? ['dot-enabled.json', 'dot-status.json', 'providers.json', 'provider-secrets.json',
-      'model.env.json', 'runtime-env.json', 'worker.json', join('happy', 'sessions.json'), join('happy', 'testloop-sessions.json')] : [];
+    const accountFiles = ['dot-enabled.json', 'dot-status.json', 'providers.json', 'provider-secrets.json',
+      'model.env.json', 'runtime-env.json', 'worker.json', join('happy', 'sessions.json'), join('happy', 'testloop-sessions.json')];
     if (IS_WIN) verifyHostAcl(cfg, stateDir);
     const backup = await backupExistingStateFiles(stateDir, 'rebind-account', [
       ...accountFiles,
@@ -1547,7 +1547,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
       join('happy', 'access.key'),
       join('happy', 'settings.json'),
     ]);
-    if (backup && IS_WIN) {
+    if (backup) {
       for (const rel of [join('happy', 'testloop-dot-intents'), 'codex', 'claude-api']) {
         if (existsSync(join(stateDir, rel))) renameSync(join(stateDir, rel), join(backup, rel));
       }
@@ -2014,6 +2014,73 @@ async function cmdStopWorker(cfg) {
   process.stdout.write('STOPPED\n');
 }
 
+const FACTORY_RESET_STATE_ENTRIES = [
+  'happy',
+  'credentials',
+  'codex',
+  'claude-api',
+  'dots',
+  'backups',
+  'owner.json',
+  'enrollment.json',
+  'registration.json',
+  'worker.json',
+  'worker.pid',
+  'worker.proc.json',
+  'providers.json',
+  'provider-secrets.json',
+  'model.env.json',
+  'runtime-env.json',
+  'dot-enabled.json',
+  'dot-status.json',
+];
+
+function isSameOrParentPath(parent, child) {
+  const norm = (p) => {
+    const r = resolve(p).replace(/[\\/]+$/, '');
+    return IS_WIN ? r.toLowerCase() : r;
+  };
+  const a = norm(parent);
+  const b = norm(child);
+  const sep = IS_WIN ? '\\' : '/';
+  return a === b || b.startsWith(a + sep);
+}
+
+async function cmdFactoryReset(cfg) {
+  const stateDir = ensurePrivateStateDir(cfg);
+  const canonicalState = existsSync(stateDir) ? realpathSync(stateDir) : resolve(stateDir);
+  const homeDir = resolve(os.homedir());
+  const stateRoot = resolve(canonicalState, '..');
+  if (canonicalState === stateRoot || canonicalState.toLowerCase() === homeDir.toLowerCase()) {
+    throw new Error('FACTORY_RESET_UNSAFE_STATE_DIR');
+  }
+  const projectCandidates = [cfg.windowsProjectDir, cfg.wslProjectDir].filter(Boolean);
+  for (const proj of projectCandidates) {
+    if (isSameOrParentPath(canonicalState, proj)) {
+      throw new Error('FACTORY_RESET_STATE_CONTAINS_PROJECT');
+    }
+  }
+  await cmdStopWorker(cfg);
+  const stillRunning = isWorkerRunning(stateDir);
+  if (stillRunning.running) {
+    throw new Error(`WORKER_RUNNING_BEFORE_RESET:pid=${stillRunning.pid}`);
+  }
+  const cleared = [];
+  for (const rel of FACTORY_RESET_STATE_ENTRIES) {
+    const target = join(canonicalState, rel);
+    if (!existsSync(target)) continue;
+    rmSync(target, { recursive: true, force: true });
+    cleared.push(rel);
+  }
+  if (IS_WIN) {
+    repairWindowsPrivateStateAcl(canonicalState, { createIfMissing: true, cfg });
+  } else {
+    await chmod(canonicalState, 0o700).catch(() => {});
+  }
+  logEvent('FACTORY_RESET_DONE', { clearedCount: cleared.length });
+  process.stdout.write(JSON.stringify({ ok: true, reset: true, cleared }) + '\n');
+}
+
 const { cmd, flags } = parseArgs(process.argv.slice(2));
 try {
   if (!flags.config) throw new Error('CONFIG_FLAG_REQUIRED');
@@ -2034,7 +2101,8 @@ try {
   else if (cmd === 'run') await cmdRun(cfg);
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
-  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker> --config <path>');
+  else if (cmd === 'factory-reset') await cmdFactoryReset(cfg);
+  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|factory-reset> --config <path>');
 } catch (err) {
   logEvent('ERROR', { message: err?.message || String(err) });
   process.stderr.write((err?.stack || String(err)) + '\n');

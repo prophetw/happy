@@ -1,9 +1,19 @@
 import { readTestloopDotsMetadata } from './testloopDots';
 
-type EntrySession = { id: string; metadata: unknown; createdAt?: number };
-export type DotsWorkspaceChoice = { sessionId: string; workspaceId: string; title: string;
-    dotNames: string[]; archived: boolean };
-type Reference = Pick<DotsWorkspaceChoice, 'sessionId' | 'workspaceId' | 'dotNames'>;
+type EntrySession = { id: string; metadata: unknown; createdAt?: number; updatedAt?: number; active?: boolean };
+export type DotsWorkspaceChoice = {
+    sessionId: string;
+    workspaceId: string;
+    title: string;
+    dotNames: string[];
+    dotCount?: number;
+    archived: boolean;
+    active?: boolean;
+    host?: string;
+    path?: string;
+    lastActivityAt?: number;
+};
+type Reference = Pick<DotsWorkspaceChoice, 'sessionId' | 'workspaceId' | 'dotNames'> & { dotCount: number; anyDotActive: boolean; lastActivityAt: number };
 export type DotsWorkspaceDiscovery = { canceled: boolean; workspaces: DotsWorkspaceChoice[]; unresolved: number };
 export type DotsWorkspaceDiscoveryDependencies = {
     refreshSessions: (signal?: AbortSignal) => Promise<void>;
@@ -36,10 +46,16 @@ function workspaceReferences(sessions: readonly EntrySession[]) {
         const sessionId = binding.kind === 'workspace' ? session.id : binding.workspaceSessionId;
         if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) continue;
         const key = `${binding.workspaceId}:${sessionId}`;
-        const ref = refs.get(key) ?? { workspaceId: binding.workspaceId, sessionId, dotNames: [] };
-        if (binding.kind === 'dot' && ref.dotNames.length < 3) {
-            const name = sessionTitle(session);
-            if (!ref.dotNames.includes(name)) ref.dotNames.push(name);
+        const ref = refs.get(key) ?? { workspaceId: binding.workspaceId, sessionId, dotNames: [], dotCount: 0, anyDotActive: false, lastActivityAt: 0 };
+        const ts = typeof session.updatedAt === 'number' ? session.updatedAt : (typeof session.createdAt === 'number' ? session.createdAt : 0);
+        if (ts > ref.lastActivityAt) ref.lastActivityAt = ts;
+        if (binding.kind === 'dot') {
+            ref.dotCount++;
+            if (session.active) ref.anyDotActive = true;
+            if (ref.dotNames.length < 3) {
+                const name = sessionTitle(session);
+                if (!ref.dotNames.includes(name)) ref.dotNames.push(name);
+            }
         }
         refs.set(key, ref);
     }
@@ -71,8 +87,21 @@ async function discover(deps: DotsWorkspaceDiscoveryDependencies): Promise<DotsW
         if (!deps.isCurrent()) return canceled();
         const session = deps.readSession(ref.sessionId);
         if (!matchesDotsWorkspace(ref, session)) { unresolved++; continue; }
-        workspaces.set(ref.sessionId, { ...ref, title: sessionTitle(session!),
-            archived: explicitlyArchived(session!) });
+        const meta = (session!.metadata && typeof session!.metadata === 'object' ? session!.metadata : {}) as Record<string, unknown>;
+        const host = typeof meta.host === 'string' && meta.host.trim() ? meta.host.trim() : undefined;
+        const path = typeof meta.path === 'string' && meta.path.trim() ? meta.path.trim() : undefined;
+        workspaces.set(ref.sessionId, {
+            workspaceId: ref.workspaceId,
+            sessionId: ref.sessionId,
+            dotNames: ref.dotNames,
+            dotCount: ref.dotCount,
+            title: sessionTitle(session!),
+            archived: explicitlyArchived(session!),
+            active: Boolean(session!.active || ref.anyDotActive),
+            ...(host ? { host } : {}),
+            ...(path ? { path } : {}),
+            ...(ref.lastActivityAt ? { lastActivityAt: ref.lastActivityAt } : {}),
+        });
     }
     return { canceled: false, workspaces: [...workspaces.values()].sort((a, b) => a.title.localeCompare(b.title)), unresolved };
 }

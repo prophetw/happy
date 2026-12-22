@@ -7,11 +7,18 @@ export function testloopDotsKind(session: Pick<Session, 'metadata'>): 'workspace
     return readTestloopDotsMetadata(session.metadata)?.kind ?? null;
 }
 
+function isExplicitlyArchivedDot(session: Pick<Session, 'metadata'>): boolean {
+    const state = session.metadata?.lifecycleState;
+    return state === 'archived' || state === 'archiveRequested';
+}
+
 export function buildTestloopDotsListItem(
     sessions: readonly Session[],
     toRow: (session: Session) => SessionRowData,
 ): Extract<SessionListViewItem, { type: 'dots' }> | null {
-    const rows = sessions.filter(session => testloopDotsKind(session) !== null).map(toRow);
+    const rows = sessions
+        .filter(session => testloopDotsKind(session) !== null && !isExplicitlyArchivedDot(session))
+        .map(toRow);
     if (rows.length === 0) return null;
     rows.sort((left, right) => Number(right.testloopDotsKind === 'workspace') - Number(left.testloopDotsKind === 'workspace')
         || right.lastActivityAt - left.lastActivityAt || left.id.localeCompare(right.id));

@@ -1,7 +1,9 @@
-param(
+﻿param(
     [string]$InstallDir = "",
+    [switch]$KeepState,
     [switch]$RemoveState,
-    [switch]$RemoveWslState
+    [switch]$RemoveWslState,
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Continue"
@@ -18,7 +20,25 @@ if ($cfg) {
     if ($cfg.runtimeMode -eq "wsl2") { $runtimeMode = "wsl2" }
     elseif (-not $cfg.runtimeMode -and $cfg.wslDistro -and $cfg.wslRuntimeDir) { $runtimeMode = "wsl2" }
 }
+if ($KeepState -and ($RemoveState -or $RemoveWslState)) {
+    throw "Cannot specify -KeepState together with -RemoveState or -RemoveWslState."
+}
 $purgeState = [bool]($RemoveState -or $RemoveWslState)
+if (-not $KeepState -and -not $purgeState -and -not $NonInteractive -and [Environment]::UserInteractive) {
+    Write-Host ""
+    Write-Host "卸载 Happy Windows 实例：$InstallDir"
+    Write-Host "  [1] 保留本机配置与状态（默认，重装后可继续使用）"
+    Write-Host "  [2] 完全清除本实例本地数据（不影响项目目录、个人 CLI 配置、其他实例和云端历史）"
+    $choice = Read-Host "请选择 [1/2]（直接回车默认为 1）"
+    if ($choice -and $choice.Trim() -eq "2") {
+        $confirm = Read-Host "请输入 DELETE 确认完全清除本实例本地数据"
+        if ($confirm -eq "DELETE") {
+            $purgeState = $true
+        } else {
+            Write-Host "未确认 DELETE，将保留本机配置与状态。"
+        }
+    }
+}
 
 $stopScript = Join-Path $InstallDir "scripts\stop.ps1"
 if (Test-Path $stopScript) {
@@ -70,9 +90,17 @@ foreach ($fileName in @(
 if ($runtimeMode -eq "windows") {
     $winStateDir = if ($cfg -and $cfg.windowsStateDir) { [string]$cfg.windowsStateDir } else { Join-Path $InstallDir "state" }
     if ($purgeState) {
-        if (Test-Path $winStateDir) { Remove-Item -Recurse -Force $winStateDir -ErrorAction SilentlyContinue }
+        $resolvedState = [System.IO.Path]::GetFullPath($winStateDir).TrimEnd('\')
+        $stateRoot = [System.IO.Path]::GetPathRoot($resolvedState).TrimEnd('\')
+        $userHome = if ($env:USERPROFILE) { [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\') } else { "" }
+        $projDir = if ($cfg -and $cfg.windowsProjectDir) { [System.IO.Path]::GetFullPath([string]$cfg.windowsProjectDir).TrimEnd('\') } else { "" }
+        $containsProj = $projDir -and ($resolvedState.Equals($projDir, [System.StringComparison]::OrdinalIgnoreCase) -or $projDir.StartsWith($resolvedState + '\', [System.StringComparison]::OrdinalIgnoreCase))
+        if (-not $resolvedState -or $resolvedState.Equals($stateRoot, [System.StringComparison]::OrdinalIgnoreCase) -or ($userHome -and $resolvedState.Equals($userHome, [System.StringComparison]::OrdinalIgnoreCase)) -or $containsProj) {
+            throw "Refusing to remove unsafe state directory: $resolvedState"
+        }
+        if (Test-Path $resolvedState) { Remove-Item -Recurse -Force $resolvedState -ErrorAction SilentlyContinue }
         if (Test-Path $configPath) { Remove-Item -Force $configPath -ErrorAction SilentlyContinue }
-        Write-Host "Removed native Windows state and config: $winStateDir"
+        Write-Host "Removed native Windows state and config: $resolvedState"
     } else {
         Write-Host "Preserved native Windows private state at: $winStateDir (pass -RemoveState to delete)"
     }

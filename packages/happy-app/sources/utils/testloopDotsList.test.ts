@@ -70,6 +70,13 @@ describe('Dots presentation does not imply an unknown development machine', () =
         expect(toFlatSessionRow(group.sessions[0])).toMatchObject({ projectName: '工作台入口', workspaceName: null });
         expect(toFlatSessionRow(group.sessions[1])).toMatchObject({ projectName: 'Dot 专属对话', workspaceName: null });
     });
+    it('omits explicitly archived workspaces and Dots from the active sidebar group while keeping inactive ones visible', () => {
+        const archivedWs = { ...workspace, id: 'ws-archived', metadata: { ...workspace.metadata!, lifecycleState: 'archived' as const } };
+        const archivedDot = { ...dot, id: 'dot-archived', metadata: { ...dot.metadata!, lifecycleState: 'archived' as const } };
+        const group = buildTestloopDotsListItem([workspace, dot, archivedWs, archivedDot], row)!;
+        expect(group.sessions.map(s => s.id)).toEqual(['workspace', 'dot']);
+        expect(buildTestloopDotsListItem([archivedWs, archivedDot], row)).toBeNull();
+    });
 });
 
 

@@ -1197,6 +1197,9 @@ function renderSetupHtml(cfg, localOrigin) {
       <div><strong>检测到已有账号绑定冲突：</strong><span id="rebindText"></span></div>
       <button class="danger" onclick="confirmForceRebind()">停止 Worker 并确认换绑到新账号</button>
     </div>
+    <div class="row" style="margin-top:8px;">
+      <button class="danger" onclick="confirmFactoryReset()">恢复出厂设置（仅重置本实例本地数据）</button>
+    </div>
     <div class="msg" style="color:#94a3b8;font-size:12px;">
       提示：网页启动器（本页面所在进程）与本机 Worker（后台执行机）相互独立。日常无需重跑安装程序：在安装目录双击 <code>Open-Happy-Web.cmd</code> 打开网页，<code>Open-Happy-Console.cmd</code> 打开本控制台，<code>Restart-Happy.cmd</code> / <code>Stop-Happy.cmd</code> 管理启停，<code>Repair-Happy.cmd</code> 原地安全修复权限。
     </div>
@@ -1526,6 +1529,24 @@ async function confirmForceRebind() {
   document.getElementById('rebindBox').style.display = 'none';
   await workerAction('stop');
   await startPair(true);
+}
+async function confirmFactoryReset() {
+  const ok = window.confirm('恢复出厂设置将仅重置当前 Happy 安装实例的本地配对、凭据、模型配置与 Worker/Dot 状态，并清除当前网页登录引导记录。\\n\\n不会删除：你的项目目录、个人 ~/.codex / ~/.claude 配置、其他 Happy 安装实例、云端账号与历史记录。\\n\\n确认执行恢复出厂设置吗？');
+  if (!ok) return;
+  const msg = document.getElementById('actionMsg');
+  msg.textContent = '正在执行恢复出厂设置...';
+  const res = await fetch('/api/local/factory-reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Happy-Local': '1' },
+    body: JSON.stringify({ confirm: 'FACTORY_RESET' }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    msg.textContent = '❌ 恢复出厂设置失败: ' + (data.error || res.status);
+    return;
+  }
+  msg.textContent = '✅ 已重置当前实例本地数据。你可以打开网页重新开始首次安装引导。';
+  refreshStatus(true);
 }
 async function startPair(forceRebind = false) {
   const msg = document.getElementById('actionMsg');
@@ -2076,6 +2097,7 @@ function localHostStatus(cfg, worker, dotSession) {
       sessionId: state.sessionId,
       error: state.error,
       count: state.count,
+      inFlightCount: state.executions && typeof state.executions === 'object' ? Object.keys(state.executions).length : 0,
       ...(state.lastPlanError ? { lastPlanError: state.lastPlanError } : {}),
     };
   } catch { return null; }
@@ -2201,10 +2223,87 @@ const server = http.createServer(async (req, res) => {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req).catch(() => ({}));
-      const state = await startWebPairing(cfg, localOrigin, { forceRebind: Boolean(body?.forceRebind) });
+      const forceRebind = Boolean(body?.forceRebind);
+      if (forceRebind && body?.stopWorkerFirst) {
+        await stopWorkerProcess(cfg).catch(() => {});
+        writeLauncherIntent('stopped', 'rebind-stop');
+      }
+      const state = await startWebPairing(cfg, localOrigin, { forceRebind });
       sendJson(res, 200, { ok: true, ...state });
     } catch (err) {
       sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { error: err.message, errorCode: extractBootstrapErrorCode(err.message) });
+    }
+    return;
+  }
+
+  if (pathname === '/api/local/pair/cancel' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (pairChild) {
+        try { pairChild.kill(); } catch {}
+        pairChild = null;
+      }
+      pairState = {
+        status: 'idle',
+        connectUrl: '',
+        mobileUrl: '',
+        userID: '',
+        machineID: '',
+        error: '',
+        errorCode: '',
+        transientWarning: '',
+        updatedAt: new Date().toISOString(),
+      };
+      sendJson(res, 200, { ok: true, ...pairState });
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === '/api/local/factory-reset' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (!req.headers.origin || req.headers['x-happy-local'] !== '1') {
+        throw new Error('FORBIDDEN_ORIGIN');
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      if (body?.confirm !== 'FACTORY_RESET') {
+        sendJson(res, 400, { ok: false, error: 'FACTORY_RESET_CONFIRM_REQUIRED' });
+        return;
+      }
+      if (pairChild) {
+        try { pairChild.kill(); } catch {}
+        pairChild = null;
+      }
+      await stopWorkerProcess(cfg).catch(() => {});
+      const { stdout } = await runWorkerBootstrap(cfg, ['factory-reset'], 30000);
+      for (const fileName of ['launcher-state.json', 'worker-registration.json', 'worker-status.json', 'worker-enrollment.json']) {
+        try { fs.rmSync(path.join(installDir, fileName), { force: true }); } catch {}
+      }
+      pairState = {
+        status: 'idle',
+        connectUrl: '',
+        mobileUrl: '',
+        userID: '',
+        machineID: '',
+        error: '',
+        errorCode: '',
+        transientWarning: '',
+        updatedAt: new Date().toISOString(),
+      };
+      let parsedReset = { ok: true, reset: true };
+      try {
+        const lastLine = stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
+        if (lastLine) parsedReset = JSON.parse(lastLine);
+      } catch {}
+      sendJson(res, 200, { ok: true, reset: true, cleared: parsedReset.cleared || [] });
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, {
+        ok: false,
+        error: err.message,
+        errorCode: extractBootstrapErrorCode(err.message),
+      });
     }
     return;
   }

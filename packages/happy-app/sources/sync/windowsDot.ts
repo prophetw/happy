@@ -5,6 +5,7 @@ export type Host = {
     sessionId: string;
     count: number;
     error?: string;
+    inFlightCount?: number;
     lastPlanError?: { dotId: string; code: string; message: string; at: string };
 };
 export type Profile = { id: string; name: string; protocol: string; baseUrl: string; defaultModel: string; hasApiKey: boolean };
@@ -74,16 +75,57 @@ export async function local(path: string, body?: object) {
 
 type Worker = NonNullable<Local['worker']['status']>;
 
-export function verifyComputer(before: Local, data: Local, account: string) {
+export type ComputerMismatchCode =
+    | 'partial_credentials'
+    | 'account_mismatch'
+    | 'machine_mismatch'
+    | 'directory_mismatch';
+
+export class ComputerMismatchError extends Error {
+    constructor(
+        public readonly code: ComputerMismatchCode,
+        public readonly details: {
+            existingUserID?: string;
+            incomingUserID?: string;
+            machineID?: string;
+            directory?: string;
+        } = {},
+    ) {
+        super(code);
+        this.name = 'ComputerMismatchError';
+    }
+}
+
+export function classifyComputerMismatch(before: Local, data: Local, account: string): ComputerMismatchCode | null {
     const initial = before.worker.status;
     const now = data.worker.status;
-    if (!initial || !now || data.probeError || !account || now.bindingState === 'partial_credentials'
-        || (now.paired && now.userID !== account) || initial.machineID !== now.machineID
-        || initial.workerID !== now.workerID || !now.projectMapping.effectiveProjectDir
-        || initial.projectMapping.effectiveProjectDir !== now.projectMapping.effectiveProjectDir
-        || !before.worker.registration?.publicKey || before.worker.registration.publicKey !== data.worker.registration?.publicKey)
-        throw Error('mismatch');
-    return now;
+    if (!initial || !now || data.probeError || !account) return 'partial_credentials';
+    if (now.bindingState === 'partial_credentials') return 'partial_credentials';
+    if (!now.projectMapping.effectiveProjectDir || initial.projectMapping.effectiveProjectDir !== now.projectMapping.effectiveProjectDir) {
+        return 'directory_mismatch';
+    }
+    if (initial.machineID !== now.machineID
+        || initial.workerID !== now.workerID
+        || !before.worker.registration?.publicKey
+        || before.worker.registration.publicKey !== data.worker.registration?.publicKey) {
+        return 'machine_mismatch';
+    }
+    if (now.paired && now.userID !== account) return 'account_mismatch';
+    return null;
+}
+
+export function verifyComputer(before: Local, data: Local, account: string) {
+    const reason = classifyComputerMismatch(before, data, account);
+    if (reason) {
+        const now = data.worker.status;
+        throw new ComputerMismatchError(reason, {
+            existingUserID: now?.userID,
+            incomingUserID: account,
+            machineID: now?.machineID,
+            directory: now?.projectMapping?.effectiveProjectDir,
+        });
+    }
+    return data.worker.status!;
 }
 
 export async function verifyRegistration(worker: Worker, key: string, item?: WorkerRegistrationItem) {
