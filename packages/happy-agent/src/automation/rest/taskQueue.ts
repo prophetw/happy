@@ -706,6 +706,18 @@ export class TaskQueue {
             s.tasks.push(task); return task;
         });
     }
+    // Keep the strict queue format readable by previous Workers. One revision
+    // per distinct Dot lease, never per tick. Original registrations start at 0.
+    rememberDotRevision(authorization: string, revision: number) {
+        const key = 'dot-revision:' + authorization;
+        if (this.store.get(key) === null) this.store.set(key, revision);
+    }
+    dotRevision(authorization: string) {
+        const value = this.store.get<number>('dot-revision:' + authorization);
+        if (value === null) return 0;
+        if (!Number.isSafeInteger(value) || value <= 0) throw new ApiError('GRANT_REVOKED', 403);
+        return value;
+    }
     private readQueuedSupplements(taskID: string): QueuedSupplement[] {
         const raw = this.store.get<unknown>('queued-supplements:' + taskID);
         if (raw === null) return [];

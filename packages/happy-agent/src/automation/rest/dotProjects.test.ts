@@ -381,6 +381,9 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     await r.pump();
     expect((await r.ownerRequest('/dot-access', 'POST', { ...change, roots: null, revision: 1 })).status).toBe(200);
     await r.pump();
+    const receipt = async (id: string) => (await client.request('GET', '/requests/' + id)).data;
+    await expect.poll(async () => { await r.pump(); return (await receipt('first'))?.executionState; }).toBe('completed');
+    await expect.poll(async () => { await r.pump(); return (await receipt('second'))?.executionState; }).toBe('failed');
     expect(r.sendCount).toBe(1);
     expect(r.spawnCount).toBe(2);
     expect((await create('after')).data.state).toBe('confirmed');
@@ -402,6 +405,29 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     const access = await r.ownerRequest('/dot-access?' + new URLSearchParams({ workspaceId: change.workspaceId, dotId: change.dotId }));
     expect(access.body.data.workers[0].denied).toEqual([]);
     expect(r.gateway.grants.find(input.grantID)?.state).toBe('revoked');
+});
+
+it('settles only the admitted Dot turn after restoring access across nonzero revisions', async () => {
+    const r = await setup(), { input, token } = selection();
+    const { workspaceId, dotId, machineID } = input;
+    const change = (revision: number, roots: string[] | null) =>
+        r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, revision, roots });
+    expect((await change(0, null)).status).toBe(200);
+    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
+    await r.startWorker();
+    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
+    const sessionID = (await client.request('POST', '/tasks', { machineID, projectID: 'projectA', requestID: 'create' })).data.sessionID;
+    const read = () => client.request('GET', '/requests/one');
+    await client.request('POST', '/sessions/' + sessionID + '/messages', { requestID: 'one', text: 'fixture only' });
+    const sent = await r.waitForSubmitted(input.grantID, 'one', read);
+    expect((await change(1, [])).status).toBe(200);
+    r.complete(sessionID);
+    await r.pump();
+    expect((await read()).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await change(2, null)).status).toBe(200);
+    await expect.poll(async () => { await r.pump(); return (await read()).data; })
+        .toMatchObject({ queueID: sent.data.queueID, executionState: 'completed' });
+    expect(r.sendCount).toBe(1);
 });
 
 it('probes machine launch catalog without directory or project binding and still blocks non-isolated restricted machines', async () => {

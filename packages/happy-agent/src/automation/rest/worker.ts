@@ -593,7 +593,15 @@ export class ScopedWorker {
         if (!this.authorizeGrant) throw new ApiError('QUEUE_AUTHORITY_UNAVAILABLE', 503);
         const live = await this.authorizeGrant(t.grantID, observe);
         // Accept the pre-edit full-body lease for tasks enqueued before identity leases.
-        if (t.authorization !== leaseFingerprint(live) && t.authorization !== hash(canonicalBody(live))) throw new ApiError('GRANT_REVOKED', 403);
+        if (t.authorization !== leaseFingerprint(live) && t.authorization !== hash(canonicalBody(live))) {
+            // Only reconcile the already dispatched send. Verify its original
+            // identity against today's approved grant, never reuse its old scope.
+            if (!observe || !t.dispatched || !live.dotBinding || !live.dotAccessRevision
+                || observe.requestID !== t.requestID || observe.sessionID !== t.sessionID) throw new ApiError('GRANT_REVOKED', 403);
+            const revision = this.queue.dotRevision(t.authorization);
+            if (revision >= live.dotAccessRevision || t.authorization !== leaseFingerprint({ ...live, dotAccessRevision: revision }))
+                throw new ApiError('GRANT_REVOKED', 403);
+        }
         if (!t.workspaceID && t.resources.some(r=>r.key.startsWith('repo:'))) {
             const session=await this.localSession(t.sessionID);
             const project=checkBoundProjects(live,this.registration,this.now()).find(p=>p.directory===(session.metadata as any)?.path);
@@ -1957,8 +1965,10 @@ export class ScopedWorker {
             const project = session ? projects.find(p=>p.directory===(session.metadata as any)?.path) : undefined;
             const binding = w ?? (project ? {repository:canonicalRepository(project.directory),root:project.directory,cwd:project.directory,execution:{mode:'legacy' as const,resources:[]}} : undefined);
             if (job.sendAttempt && job.sendAttempt.id !== job.id) throw new ApiError('REQUEST_ID_CONFLICT', 409);
+            const authorization = leaseFingerprint(live);
+            if (live.dotBinding && live.dotAccessRevision) this.queue.rememberDotRevision(authorization, live.dotAccessRevision);
             const task = this.queue.enqueue({ requestID: command.requestID, grantID: live.id, workerID: this.registration.id, sessionID: String(command.sessionID),
-                workspaceID: w?.id, authorization: leaseFingerprint(live), text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) }, job.sendAttempt);
+                workspaceID: w?.id, authorization, text: command.text, resources: accepted?.resources ?? workspaceResources(binding, String(command.sessionID), !!w) }, job.sendAttempt);
             await check(true); return reply(this.queue.receipt(task, this.checking()));
         }
         let sessionCancelTarget: { sessionID: string; requestID: string } | undefined;
