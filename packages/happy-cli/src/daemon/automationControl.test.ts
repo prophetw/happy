@@ -241,10 +241,10 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
     }
     it('advertises the options capability only with a catalog and serves keys-only entries', async () => {
         const legacy = setup();
-        expect(await legacy.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'restricted-task-v1'] });
+        expect(await legacy.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel'] });
         expect(await legacy.control({ version: 1, operation: 'options' })).toMatchObject({ errorCode: 'UNSUPPORTED_VERSION' });
         const s = optionSetup(policy);
-        expect(await s.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'restricted-task-v1', 'options'] });
+        expect(await s.control({ version: 1, operation: 'capabilities' })).toMatchObject({ operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'options'] });
         const reply = await s.control({ version: 1, operation: 'options' }) as any;
         expect(reply.defaultAgent).toBe('codex');
         const codex = reply.agents.find((a: any) => a.agent === 'codex');
@@ -260,6 +260,32 @@ describe('launch options: catalog discovery and owner allowlist enforcement', ()
         expect(s.spawn).toHaveBeenCalledWith('/fixture', { agent: 'codex', model: 'gpt-6-sol', permissionMode: 'yolo', effort: 'low' },
             undefined, { binding: { requestID: 'r1', launchID: expect.any(String) }, bindPid: expect.any(Function), report: expect.any(Function) });
         expect(await s.control({ ...create, options: { agent: 'claude', permissionMode: 'acceptEdits' } })).toMatchObject({ errorCode: 'REQUEST_ID_CONFLICT' });
+        expect(s.spawn).toHaveBeenCalledTimes(1);
+    });
+    it('rejects new creates carrying HAPPY_TASK_RESTRICTION without spawning while keeping real read-only permission', async () => {
+        const s = optionSetup({ version: 1, agents: [
+            { agent: 'codex', models: ['gpt-6-sol'], permissionModes: ['auto', 'read-only', 'yolo'] },
+        ] });
+        expect(await s.control({
+            ...create,
+            requestID: 'r-inspect',
+            options: { agent: 'codex', permissionMode: 'read-only' },
+            taskEnvironment: { HAPPY_TASK_RESTRICTION: 'inspect' },
+        })).toEqual({ version: 1, errorCode: 'INSPECT_MODE_RETIRED_USE_ORDINARY_DISPATCH' });
+        expect(await s.control({
+            ...create,
+            requestID: 'r-text',
+            options: { agent: 'codex', permissionMode: 'read-only' },
+            taskEnvironment: { HAPPY_TASK_RESTRICTION: 'text' },
+        })).toEqual({ version: 1, errorCode: 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' });
+        expect(s.spawn).not.toHaveBeenCalled();
+
+        const ordinaryReadOnly = await s.control({
+            ...create,
+            requestID: 'r-ro-perm',
+            options: { agent: 'codex', permissionMode: 'read-only' },
+        });
+        expect(ordinaryReadOnly).toMatchObject({ state: 'confirmed', options: { agent: 'codex', permissionMode: 'read-only' } });
         expect(s.spawn).toHaveBeenCalledTimes(1);
     });
     it('denies unlisted or unknown overrides without spawning, and permits default launches', async () => {

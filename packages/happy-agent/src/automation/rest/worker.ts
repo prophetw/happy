@@ -9,9 +9,9 @@ import { continuationLink, oldEndStateForTask } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
 import { TaskScheduler, candidateError, type Dispatch, type Observation } from './taskScheduler';
-import { prepareInspection, prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
+import { prepareWorkspace, workspaceGit, workspaceLock, releaseWorkspaceLock, verifyWorkspace, workspaceResources, workspaceResult, canonicalRepository, withWorkspaceAccess,
     verifyReviewCandidate, checkoutVersion, candidateInstruction, preserveCheckoutInstruction, workspaceReportInstruction, finishTestCheckout } from './taskWorkspaces';
-import { retiredTextError, restrictedExecution, type TestEvidence } from './execution';
+import { retiredExecutionError, retiredExecutionModeError, restrictedExecution, type TestEvidence } from './execution';
 import { closeSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { AutomationControl, projectMessage, type Policy } from '../control';
@@ -225,11 +225,8 @@ export class ScopedWorker {
                 const workspace = this.queue.workspaces(t.grantID).find(w => w.id === t.workspaceID);
                 if (workspace?.execution.mode === 'inspect') {
                     await withWorkspaceAccess(this.queue, workspace.id, async () => {
-                        const alreadyUsed = this.queue.transaction(s => s.tasks.some(task => task.workspaceID === workspace.id && task.dispatched), true);
-                        const pinned = pinnedTaskInspection(this.queue, workspace);
-                        const firstUse = !alreadyUsed && !pinned;
-                        await prepareInspection(workspace, firstUse);
-                        await verifyTaskInspection(this.queue, workspace, firstUse);
+                        if (!await verifyTaskInspection(this.queue, workspace))
+                            throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE', 409);
                     });
                 }
             },
@@ -1682,9 +1679,9 @@ export class ScopedWorker {
             return { version: 1, ok: true, data: dispatchOptionCatalog(reply, launchPolicy, live.options, dispatchPolicy) };
         }
         if (command.method === 'tasks.create') {
-            if ((command.execution as { mode?: unknown } | undefined)?.mode === 'text'
-                && !workspaces.some(w => w.id === hash(live.id+'\n'+String(command.requestID))))
-                throw new ApiError(retiredTextError, 409);
+            const retiredCode = retiredExecutionError(command.execution);
+            if (retiredCode && !workspaces.some(w => w.id === hash(live.id+'\n'+String(command.requestID))))
+                throw new ApiError(retiredCode, 409);
             const requested = taskOptionsSchema.parse(command.options ?? {});
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
@@ -1734,6 +1731,11 @@ export class ScopedWorker {
         };
         for (const w of workspaces.filter(w => typeof command.sessionID === 'string' && w.sessionID === command.sessionID)) {
             if (historyOnly) continue;
+            if (!internal && command.method === 'sessions.send' && !command.sendRequestID
+                && !this.queue.taskByRequest(live.id, String(command.requestID))) {
+                const retiredMode = retiredExecutionModeError(w.execution.mode);
+                if (retiredMode) throw new ApiError(retiredMode, 409);
+            }
             if (!w.execution.candidate) verifyWorkspace(w);
             else if (command.method === 'sessions.send') {
                 if (w.testCleanup) throw new ApiError('TEST_CHECKOUT_SETTLED', 409);
@@ -1901,7 +1903,8 @@ export class ScopedWorker {
             const accepted = this.queue.taskByRequest(live.id, command.requestID);
             if (parsed.data.sendRequestID) {
                 const w = workspaces.find(w => w.sessionID === sessionID);
-                if (w?.execution.mode === 'text') throw new ApiError(retiredTextError, 409);
+                const retiredMode = retiredExecutionModeError(w?.execution.mode);
+                if (w?.execution.mode === 'text' && retiredMode) throw new ApiError(retiredMode, 409);
                 if (previous || accepted || this.queue.cancellation(live.id, command.requestID)) {
                     // A repeated handoff can arrive after a queued supplement has already dispatched.
                     if (!accepted || !await steering().lookup(command.requestID)) throw new ApiError('REQUEST_ID_CONFLICT', 409);
@@ -1942,7 +1945,8 @@ export class ScopedWorker {
                 return readCore({ version: 1, method: 'requests.get', requestID: command.requestID });
             }
             const w = workspaces.find(w => w.sessionID === command.sessionID);
-            if (!accepted && w?.execution.mode === 'text') throw new ApiError(retiredTextError, 409);
+            const retiredMode = retiredExecutionModeError(w?.execution.mode);
+            if (!accepted && retiredMode) throw new ApiError(retiredMode, 409);
             // A new turn on an authorized pre-queue session is ordinary project work.
             // Importing its already-live old turn still retains global exclusion in tick().
             const session = !w && !accepted ? await this.localSession(String(command.sessionID)) : undefined;
@@ -2191,16 +2195,9 @@ export class HTTPWorkerRunner {
         catch (error) {
             if (error instanceof QueueLedgerError) reportQueueError?.(error);
             const code = error instanceof ApiError || error instanceof ControlError ? error.code : 'UNAVAILABLE_OR_UNKNOWN';
-            const execution = job.command.execution as { mode?: unknown; candidate?: unknown } | undefined;
-            const requestID = typeof job.command.requestID === 'string' ? job.command.requestID : undefined;
-            const preCreateNotSent = job.command.method === 'tasks.create'
-                && error instanceof ApiError && error.code === 'CANDIDATE_REQUIRED' && error.dispatch === 'not_sent'
-                && execution?.mode === 'read-only' && execution.candidate === undefined
-                && !!requestID && !this.worker.queue.workspaces(job.grantID).some(w => w.id === hash(`${job.grantID}\n${requestID}`));
             result = {
                 version: 1,
                 ok: false,
-                ...(preCreateNotSent ? { dispatch: 'not_sent' as const, requestID } : {}),
                 error: { code, retryable: false },
             };
         }

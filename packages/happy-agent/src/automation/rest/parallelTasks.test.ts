@@ -11,8 +11,8 @@ import { ApiError } from './schema';
 import { ScopedWorker } from './worker';
 import { canonicalBody } from './auth';
 import { methods } from '../control';
-import { TaskQueue } from './taskQueue';
-import { cleanCompletedWorkspace } from './taskWorkspaces';
+import { TaskQueue, type Workspace } from './taskQueue';
+import { cleanCompletedWorkspace, workspaceResources } from './taskWorkspaces';
 import { projectResponse } from './projection';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
@@ -557,8 +557,29 @@ it('dispatches after the last conflicting legacy check settles, within the same 
         const promise = new Promise<void>(resolve => { release = resolve; });
         gates.set(String(previous.sessionID), { promise, release });
     }
-    const next = await f.create('after-last-check', { mode: 'integration' });
-    await f.send(next.sessionID, 'after-last-check-send');
+    const seedHistInteg = async (target: ReturnType<typeof setup>, requestID: string) => {
+        const id = hash(`grant-a\n${requestID}`);
+        const created: any = await target.transport.rpc((await target.transport.machines())[0], { version: 1, operation: 'create', requestID, directory: target.repo });
+        const execution: Workspace['execution'] = { mode: 'integration', resources: [] };
+        const ws: Workspace = {
+            id, grantID: 'grant-a', projectID: 'project', root: target.repo, repository: join(target.repo, '.git'), cwd: target.repo,
+            execution, fingerprint: hash(canonicalBody({ requestID, execution })), sessionID: created.sessionID,
+            temporaryDirectory: join(target.root, 'queue', 'temporary', id), port: 20000 + target.worker.queue.workspaces('grant-a').length, stage: 'ready',
+        };
+        mkdirSync(ws.temporaryDirectory, { recursive: true });
+        target.worker.queue.transaction(s => { s.workspaces.push(ws); });
+        const g = target.grant('grant-a');
+        new Journal(join(target.root, 'worker', hash(`${g.clientID}\n${g.id}`))).save({
+            requestID, method: 'tasks.create', machineID: g.machineID, directory: target.repo,
+            sessionID: ws.sessionID, fingerprint: ws.fingerprint, state: 'confirmed',
+        });
+        return { sessionID: ws.sessionID!, ws };
+    };
+    const next = await seedHistInteg(f, 'after-last-check');
+    f.worker.queue.enqueue({
+        requestID: 'after-last-check-send', grantID: 'grant-a', workerID: 'worker', sessionID: next.sessionID, workspaceID: next.ws.id,
+        authorization: hash(canonicalBody(f.grant('grant-a'))), text: 'after-last-check-send.txt', resources: workspaceResources(next.ws, next.sessionID),
+    });
     const read = f.transport.messages, entered = new Set<string>();
     f.transport.messages = async (session, cursor, limit) => {
         const gate = gates.get(session.id);
@@ -592,8 +613,25 @@ it('dispatches after the last conflicting legacy check settles, within the same 
 it('holds the checkout while another session on the same path is being checked', async () => {
     const f = setup(4);
     const old = await f.transport.rpc((await f.transport.machines())[0], { version: 1, operation: 'create', requestID: 'same-checkout-old', directory: f.repo });
-    const b = await f.create('same-checkout-b', {mode:'integration'});
-    await f.send(b.sessionID, 'waiting-b');
+    const bId = hash('grant-a\nsame-checkout-b');
+    const bCreated: any = await f.transport.rpc((await f.transport.machines())[0], { version: 1, operation: 'create', requestID: 'same-checkout-b', directory: f.repo });
+    const bWs: Workspace = {
+        id: bId, grantID: 'grant-a', projectID: 'project', root: f.repo, repository: join(f.repo, '.git'), cwd: f.repo,
+        execution: { mode: 'integration', resources: [] }, fingerprint: hash('same-checkout-b'), sessionID: bCreated.sessionID,
+        temporaryDirectory: join(f.root, 'queue', 'temporary', bId), port: 20000 + f.worker.queue.workspaces('grant-a').length, stage: 'ready',
+    };
+    mkdirSync(bWs.temporaryDirectory, { recursive: true });
+    f.worker.queue.transaction(s => { s.workspaces.push(bWs); });
+    const bg = f.grant('grant-a');
+    new Journal(join(f.root, 'worker', hash(`${bg.clientID}\n${bg.id}`))).save({
+        requestID: 'same-checkout-b', method: 'tasks.create', machineID: bg.machineID, directory: f.repo,
+        sessionID: bWs.sessionID, fingerprint: bWs.fingerprint, state: 'confirmed',
+    });
+    const b = { sessionID: bWs.sessionID! };
+    f.worker.queue.enqueue({
+        requestID: 'waiting-b', grantID: 'grant-a', workerID: 'worker', sessionID: b.sessionID, workspaceID: bWs.id,
+        authorization: hash(canonicalBody(f.grant('grant-a'))), text: 'waiting-b.txt', resources: workspaceResources(bWs, b.sessionID),
+    });
     let release!: () => void, entered = false;
     const held = new Promise<void>(resolve => { release = resolve; });
     const read = f.transport.messages;
@@ -641,10 +679,74 @@ module.exports = (instruction, cwd) => {
     config.registration.launchOptions = { version: 1, agents: [{ agent: 'codex', models: ['fixture-model'], permissionModes: ['default', 'read-only'] }] };
     writeFileSync(configPath, JSON.stringify(config));
     const scope = fixtureWorker(f.root);
-    const createReview = async (requestID: string, candidate: unknown) => (await scope.call('tasks.create', { requestID, machineID: 'machine', projectID: 'project',
-        options: {permissionMode:'read-only'}, execution: {mode:'read-only', candidate} })).data;
+    const seedHistorical = async (requestID: string, execution: Workspace['execution'], options?: Record<string, unknown>) => {
+        const id = hash(`grant-a\n${requestID}`);
+        const tempDir = join(f.root, 'queue', 'temporary', id);
+        mkdirSync(tempDir, { recursive: true });
+        let cwd = f.repo, baseCommit: string | undefined, candidateTree: string | undefined;
+        const candidate = execution.candidate;
+        if (candidate?.kind === 'commit') {
+            if (git(f.repo, 'cat-file', '-t', candidate.commit) !== 'commit') throw new ApiError('CANDIDATE_UNAVAILABLE', 409);
+            cwd = tempDir; baseCommit = candidate.commit;
+            candidateTree = git(f.repo, 'rev-parse', `${candidate.commit}^{tree}`);
+        } else if (candidate?.kind === 'test') {
+            cwd = join(f.root, 'queue', 'worktrees', id); baseCommit = candidate.commit;
+            candidateTree = git(f.repo, 'rev-parse', `${candidate.commit}^{tree}`);
+            mkdirSync(join(f.root, 'queue', 'worktrees'), { recursive: true });
+            git(f.repo, 'worktree', 'add', '--detach', cwd, candidate.commit);
+        } else if (candidate?.kind === 'checkout') {
+            const srcTask = scope.worker.queue.tasks().find(t => t.requestID === candidate.requestID);
+            cwd = scope.worker.queue.workspaces('grant-a').find(w => w.id === srcTask?.workspaceID)!.cwd;
+        }
+        const created: any = await scope.transport.rpc((await scope.transport.machines())[0], {
+            version: 1, operation: 'create', requestID, directory: cwd,
+        });
+        const ws: Workspace = {
+            id, grantID: 'grant-a', projectID: 'project', root: f.repo, repository: join(f.repo, '.git'), cwd,
+            baseCommit, candidateTree, execution, fingerprint: hash(canonicalBody({ requestID, execution })),
+            sessionID: created.sessionID, options,
+            resolvedOptions: { agent: 'codex', model: 'fixture-model', permissionMode: options?.permissionMode ?? 'default', effort: '' },
+            temporaryDirectory: tempDir, port: 20000 + scope.worker.queue.workspaces('grant-a').length, stage: 'ready',
+        };
+        scope.worker.queue.transaction(s => { s.workspaces.push(ws); });
+        const g = scope.grant('grant-a');
+        new Journal(join(f.root, 'worker', hash(`${g.clientID}\n${g.id}`))).save({
+            requestID, method: 'tasks.create', machineID: g.machineID, directory: cwd,
+            sessionID: ws.sessionID, fingerprint: ws.fingerprint, state: 'confirmed',
+        });
+        return {
+            sessionID: ws.sessionID!,
+            execution: {
+                mode: ws.execution.mode, directory: ws.cwd,
+                candidateCommit: candidate && candidate.kind !== 'checkout' ? candidate.commit : undefined,
+                candidateTree, checkoutDigest: candidate?.kind === 'checkout' ? candidate.digest : undefined,
+            },
+        };
+    };
+    const createReview = async (requestID: string, candidate: any) => {
+        if (!candidate) {
+            const rejected = await scope.call('tasks.create', { requestID, machineID: 'machine', projectID: 'project',
+                options: { permissionMode: 'read-only' }, execution: { mode: 'read-only' } });
+            throw new ApiError(rejected.error.code, 409);
+        }
+        let exists = true;
+        if (candidate.kind === 'commit') {
+            try { git(f.repo, 'cat-file', '-e', `${candidate.commit}^{commit}`); } catch { exists = false; }
+        }
+        if (!exists) throw new ApiError('CANDIDATE_UNAVAILABLE', 409);
+        return seedHistorical(requestID, { mode: 'read-only', candidate, resources: [] }, { permissionMode: 'read-only' });
+    };
     const gitState = () => ({ worktrees: git(f.repo,'worktree','list','--porcelain'), branches: git(f.repo,'for-each-ref','refs/heads','--format=%(refname) %(objectname)') });
-    const send = (sessionID: string, requestID: string, text: string) => scope.call('sessions.send',{sessionID,requestID,text});
+    const send = async (sessionID: string, requestID: string, text: string) => {
+        const ws = scope.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID);
+        if (ws && (ws.execution.mode === 'read-only' || ws.execution.handoff)) {
+            return scope.worker.queue.enqueue({
+                requestID, grantID: 'grant-a', workerID: 'worker', sessionID, workspaceID: ws.id,
+                authorization: hash(canonicalBody(scope.grant('grant-a'))), text, resources: workspaceResources(ws, sessionID),
+            });
+        }
+        return scope.call('sessions.send',{sessionID,requestID,text});
+    };
     const tick = () => scope.worker.tick();
     const receipt = async (requestID: string) => (await scope.call('requests.get', {requestID})).data;
     const finish = async (id: string, sessionID: string) => {
@@ -653,7 +755,7 @@ module.exports = (instruction, cwd) => {
         await tick();
         return scope.messages(sessionID).find(m => m.content?.content?.ev?.t === 'text')?.content.content.ev.text;
     };
-    return { ...scope, createReview, send, tick, receipt, finish, gitState };
+    return { ...scope, seedHistorical, createReview, send, tick, receipt, finish, gitState };
 }
 
 it('reviews an exact historic commit, tree, diff and blob without changing Git worktrees or branches', async () => {
@@ -664,7 +766,7 @@ it('reviews an exact historic commit, tree, diff and blob without changing Git w
     writeFileSync(join(f.repo,'uncommitted'),'existing work');
     const before = a.gitState();
     await expect(a.createReview('unknown-commit', {kind:'commit',commit:'a'.repeat(40)})).rejects.toThrow('CANDIDATE_UNAVAILABLE');
-    await expect(a.createReview('no-commit', undefined)).rejects.toThrow('CANDIDATE_REQUIRED');
+    await expect(a.createReview('no-commit', undefined)).rejects.toThrow('READ_ONLY_MODE_RETIRED_USE_ORDINARY_DISPATCH');
     const review = await a.createReview('pinned-review', {kind:'commit',commit,baseCommit});
     expect(review.execution).toMatchObject({candidateCommit:commit,candidateTree:tree});
     expect(review.execution.directory).not.toBe(f.repo);
@@ -678,7 +780,7 @@ it('reviews an exact historic commit, tree, diff and blob without changing Git w
 
 for (const changed of [false, true]) it(`hands the original checkout to an independent reviewer${changed ? ' and refuses changed bytes' : ' including an untracked file'}`, async () => {
     const f = setup(3), a = candidateFixture(f), before = a.gitState();
-    const source = (await a.call('tasks.create',{requestID:'source',machineID:'machine',projectID:'project',execution:{mode:'legacy',handoff:true}})).data;
+    const source = await a.seedHistorical('source', { mode: 'legacy', handoff: true, resources: [] });
     const writer = (await a.call('tasks.create',{requestID:'writer',machineID:'machine',projectID:'project'})).data;
     await a.send(source.sessionID,'source-send','write candidate');await a.tick();
     await a.send(writer.sessionID,'waiting-write','parallel.txt');
@@ -707,7 +809,7 @@ for (const changed of [false, true]) it(`hands the original checkout to an indep
 
 it('releases a completed handoff through its original targeted cancel receipt', async () => {
     const f = setup(3), a = candidateFixture(f);
-    const source = (await a.call('tasks.create',{requestID:'source',machineID:'machine',projectID:'project',execution:{handoff:true}})).data;
+    const source = await a.seedHistorical('source', { mode: 'legacy', handoff: true, resources: [] });
     const writer = (await a.call('tasks.create',{requestID:'writer',machineID:'machine',projectID:'project'})).data;
     await a.send(source.sessionID,'source-send','write candidate');await a.tick();await a.finish('source-send',source.sessionID);
     await a.send(writer.sessionID,'waiting-write','parallel.txt');await a.tick();
@@ -931,12 +1033,34 @@ it('allows cooperative legacy writes alongside an ordinary active legacy-import 
     const f = setup(4), machine = (await f.transport.machines())[0];
     const old: any = await f.transport.rpc(machine, { version: 1, operation: 'create', requestID: 'ext-session', directory: f.repo });
     appendFileSync(join(f.root, 'sessions', old.sessionID, 'events'), JSON.stringify({ id: 'm1', seq: 1, content: { role: 'session', content: { role: 'agent', turn: 'ext-turn', ev: { t: 'turn-start' } } } }) + '\n');
+    const seedRetired = async (target: ReturnType<typeof setup>, requestID: string, execution: Workspace['execution']) => {
+        const id = hash(`grant-a\n${requestID}`);
+        const created: any = await target.transport.rpc((await target.transport.machines())[0], { version: 1, operation: 'create', requestID, directory: target.repo });
+        const ws: Workspace = {
+            id, grantID: 'grant-a', projectID: 'project', root: target.repo, repository: join(target.repo, '.git'), cwd: target.repo,
+            execution, fingerprint: hash(canonicalBody({ requestID, execution })), sessionID: created.sessionID,
+            temporaryDirectory: join(target.root, 'queue', 'temporary', id), port: 20000 + target.worker.queue.workspaces('grant-a').length, stage: 'ready',
+        };
+        mkdirSync(ws.temporaryDirectory, { recursive: true });
+        target.worker.queue.transaction(s => { s.workspaces.push(ws); });
+        const g = target.grant('grant-a');
+        new Journal(join(target.root, 'worker', hash(`${g.clientID}\n${g.id}`))).save({
+            requestID, method: 'tasks.create', machineID: g.machineID, directory: target.repo,
+            sessionID: ws.sessionID, fingerprint: ws.fingerprint, state: 'confirmed',
+        });
+        return { sessionID: ws.sessionID!, ws };
+    };
+    const sendSeeded = (target: ReturnType<typeof setup>, seeded: { sessionID: string; ws: Workspace }, requestID: string) =>
+        target.worker.queue.enqueue({
+            requestID, grantID: 'grant-a', workerID: 'worker', sessionID: seeded.sessionID, workspaceID: seeded.ws.id,
+            authorization: hash(canonicalBody(target.grant('grant-a'))), text: requestID + '.txt', resources: workspaceResources(seeded.ws, seeded.sessionID),
+        });
     const coop = await f.create('coop', { mode: 'legacy' });
-    const integ = await f.create('integ', { mode: 'integration' });
-    const handoff = await f.create('handoff', { mode: 'legacy', handoff: true });
+    const integ = await seedRetired(f, 'integ', { mode: 'integration', resources: [] });
+    const handoff = await seedRetired(f, 'handoff', { mode: 'legacy', handoff: true, resources: [] });
     await f.send(coop.sessionID, 'coop-send');
-    await f.send(integ.sessionID, 'integ-send');
-    await f.send(handoff.sessionID, 'handoff-send');
+    sendSeeded(f, integ, 'integ-send');
+    sendSeeded(f, handoff, 'handoff-send');
     await f.worker.tick();
     expect(f.state('coop-send')).toBe('running');
     expect(f.state('integ-send')).toBe('waiting-resource');
@@ -1041,11 +1165,28 @@ it('reports structured blockers for same_grant_session, other_grant, reserved_wa
     // Running task must not carry blockers.
     expect((await f.call('requests.get', { requestID: 'svc-a-send' })).data.blockers).toBeUndefined();
 
-    // Verify review_hold blocker in a clean checkout.
+    // Verify review_hold blocker for a pre-upgrade handoff record in a clean checkout.
     const fHandoff = setup(4);
-    const handoffSource = await fHandoff.create('handoff-src', { mode: 'legacy', handoff: true });
+    const handoffId = hash('grant-a\nhandoff-src');
+    const handoffCreated: any = await fHandoff.transport.rpc((await fHandoff.transport.machines())[0], { version: 1, operation: 'create', requestID: 'handoff-src', directory: fHandoff.repo });
+    const handoffWs: Workspace = {
+        id: handoffId, grantID: 'grant-a', projectID: 'project', root: fHandoff.repo, repository: join(fHandoff.repo, '.git'), cwd: fHandoff.repo,
+        execution: { mode: 'legacy', handoff: true, resources: [] }, fingerprint: hash('handoff-src'), sessionID: handoffCreated.sessionID,
+        temporaryDirectory: join(fHandoff.root, 'queue', 'temporary', handoffId), port: 20500, stage: 'ready',
+    };
+    mkdirSync(handoffWs.temporaryDirectory, { recursive: true });
+    fHandoff.worker.queue.transaction(s => { s.workspaces.push(handoffWs); });
+    const hg = fHandoff.grant('grant-a');
+    new Journal(join(fHandoff.root, 'worker', hash(`${hg.clientID}\n${hg.id}`))).save({
+        requestID: 'handoff-src', method: 'tasks.create', machineID: hg.machineID, directory: fHandoff.repo,
+        sessionID: handoffWs.sessionID, fingerprint: handoffWs.fingerprint, state: 'confirmed',
+    });
+    const handoffSource = { sessionID: handoffWs.sessionID! };
     const writer = await fHandoff.create('handoff-writer', { mode: 'legacy' });
-    await fHandoff.send(handoffSource.sessionID, 'handoff-src-send');
+    fHandoff.worker.queue.enqueue({
+        requestID: 'handoff-src-send', grantID: 'grant-a', workerID: 'worker', sessionID: handoffSource.sessionID, workspaceID: handoffWs.id,
+        authorization: hash(canonicalBody(fHandoff.grant('grant-a'))), text: 'handoff-src-send.txt', resources: workspaceResources(handoffWs, handoffSource.sessionID),
+    });
     await fHandoff.worker.tick();
     await until(() => fHandoff.messages(handoffSource.sessionID).length >= 2);
     fHandoff.release('handoff-src-send');
@@ -1062,8 +1203,24 @@ it('reports structured blockers for same_grant_session, other_grant, reserved_wa
     // Verify legacy_observation blocker in an isolated checkout without review holds.
     const f2 = setup(4);
     const ext: any = await f2.transport.rpc((await f2.transport.machines())[0], { version: 1, operation: 'create', requestID: 'obs-ext', directory: f2.repo });
-    const integWaiter = await f2.create('obs-integ', { mode: 'integration' });
-    await f2.send(integWaiter.sessionID, 'obs-integ-send');
+    const obsId = hash('grant-a\nobs-integ');
+    const obsCreated: any = await f2.transport.rpc((await f2.transport.machines())[0], { version: 1, operation: 'create', requestID: 'obs-integ', directory: f2.repo });
+    const obsWs: Workspace = {
+        id: obsId, grantID: 'grant-a', projectID: 'project', root: f2.repo, repository: join(f2.repo, '.git'), cwd: f2.repo,
+        execution: { mode: 'integration', resources: [] }, fingerprint: hash('obs-integ'), sessionID: obsCreated.sessionID,
+        temporaryDirectory: join(f2.root, 'queue', 'temporary', obsId), port: 20000 + f2.worker.queue.workspaces('grant-a').length, stage: 'ready',
+    };
+    mkdirSync(obsWs.temporaryDirectory, { recursive: true });
+    f2.worker.queue.transaction(s => { s.workspaces.push(obsWs); });
+    const og = f2.grant('grant-a');
+    new Journal(join(f2.root, 'worker', hash(`${og.clientID}\n${og.id}`))).save({
+        requestID: 'obs-integ', method: 'tasks.create', machineID: og.machineID, directory: f2.repo,
+        sessionID: obsWs.sessionID, fingerprint: obsWs.fingerprint, state: 'confirmed',
+    });
+    f2.worker.queue.enqueue({
+        requestID: 'obs-integ-send', grantID: 'grant-a', workerID: 'worker', sessionID: obsWs.sessionID!, workspaceID: obsWs.id,
+        authorization: hash(canonicalBody(f2.grant('grant-a'))), text: 'obs-integ-send.txt', resources: workspaceResources(obsWs, obsWs.sessionID!),
+    });
     let releaseRead!: () => void, enteredRead = false;
     const heldRead = new Promise<void>(resolve => { releaseRead = resolve; });
     const baseMessages = f2.transport.messages;

@@ -8,12 +8,14 @@ const cliSource = new URL('../../../../happy-cli/src/daemon/automationControl.ts
 const { createAutomationControl, observeOwnedProcess, observePersistedProcess } = await import(/* @vite-ignore */ cliSource);
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { ScopedWorker } from './worker';
+import { canonicalBody } from './auth';
+import { pinTaskSleepDirectory } from './taskSleepWorkspace';
 import { ApiError } from './schema';
 import { SessionProcessProofs, readLinuxProcess } from './sessionProcessProofs';
 import { requestWorkspaceIdleClose } from './workspaceIdleProof';
 import { saveReclaimRequest } from './workspaceReclaimRequests';
 import { methods } from '../control';
-import { hash } from '../journal';
+import { hash, Journal } from '../journal';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const fixtures: Array<{ root: string; children: Map<number, string> }> = [];
@@ -347,7 +349,7 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
     const createdTaskEnv = new Map<string, Record<string, string> | undefined>();
     f.transport.rpc = async (machine, input) => {
         if (input.operation === 'capabilities') {
-            return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options', 'restricted-task-v1'] };
+            return { version: 1, operations: ['create', 'request', 'cancel', 'status', 'options'] };
         }
         if (input.operation === 'options') return catalog;
         const reply = await origRpc(machine, input);
@@ -374,10 +376,7 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
 
     const cases = [
         { key: 'legacy', execution: { mode: 'legacy' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
-        { key: 'integration', execution: { mode: 'integration', resources: ['service:fixture'] }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
         { key: 'worktree', execution: { mode: 'worktree' }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: true },
-        { key: 'inspect', execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' }, expectedIdleSleep: true },
-        { key: 'handoff', execution: { mode: 'legacy', handoff: true }, options: { agent: 'codex', permissionMode: 'default' }, expectedIdleSleep: undefined },
     ] as const;
 
     const sessionsByKey = new Map<string, string>();
@@ -399,6 +398,32 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
         f.saved.delete(sessionID);
     }
 
+    // Seed historical handoff workspace (must never get idleSleep on wake).
+    const handoffId = hash('grant-a\ncreate-handoff');
+    const handoffTemp = join(f.root, 'queue', 'temporary', handoffId);
+    mkdirSync(handoffTemp, { recursive: true });
+    const handoffCreated: any = await f.transport.rpc((await f.transport.machines())[0], {
+        version: 1, operation: 'create', requestID: 'create-handoff', directory: f.repoB,
+    });
+    const handoffSessionID = handoffCreated.sessionID as string;
+    worker.queue.transaction(s => {
+        s.workspaces.push({
+            id: handoffId, grantID: 'grant-a', projectID: 'project', root: f.repoB, repository: join(f.repoB, '.git'), cwd: f.repoB,
+            execution: { mode: 'legacy', handoff: true, resources: [] }, fingerprint: hash('create-handoff'),
+            sessionID: handoffSessionID, options: { agent: 'codex', permissionMode: 'default' },
+            resolvedOptions: { agent: 'codex', model: 'gpt-5', permissionMode: 'default', effort: 'medium' },
+            temporaryDirectory: handoffTemp, port: 20510, stage: 'ready',
+        });
+    });
+    new Journal(join(f.root, 'worker', hash(`${grantWithOptions.clientID}\n${grantWithOptions.id}`))).save({
+        requestID: 'create-handoff', method: 'tasks.create', machineID: grantWithOptions.machineID, directory: f.repoB,
+        sessionID: handoffSessionID, fingerprint: hash('create-handoff'), state: 'confirmed',
+    });
+    const handoffPid = f.session(handoffSessionID).metadata.hostPid as number;
+    try { process.kill(-handoffPid, 'SIGKILL'); } catch { /* already stopped */ }
+    await until(() => f.state(handoffSessionID) === 'stopped');
+    f.saved.delete(handoffSessionID);
+
     // Override status RPC to report live fixture state (stopped -> running after resume).
     const rpcAfterCreate = f.transport.rpc;
     f.transport.rpc = async (machine, input) => {
@@ -410,14 +435,14 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
         const sessionID = sessionsByKey.get(c.key)!;
         const sent = await f.send(worker, sessionID, `resume-${c.key}`);
         expect(sent.state).toBe('queued');
-        if (['legacy', 'integration'].includes(c.key)) {
+        if (c.key === 'legacy') {
             writeFileSync(join(f.root, 'sessions', sessionID, 'release-1'), '');
         }
         await until(async () => {
             await worker.tick();
             const task = worker.queue.tasks().find(t => t.requestID === `resume-${c.key}`);
             return resumedWorkspaces.has(sessionID)
-                && (!['legacy', 'integration'].includes(c.key) || task?.state === 'completed');
+                && (c.key !== 'legacy' || task?.state === 'completed');
         });
     }
 
@@ -427,31 +452,67 @@ it('sets workspace.idleSleep on non-parked resume for pinned legacy, integration
         expect(ws.idleSleep, `unexpected idleSleep for ${c.key}`).toBe(c.expectedIdleSleep);
     }
 
-    // An inspect workspace that was already used before source-pinning existed (missing ':source' pin) must not receive idleSleep.
-    const unpinnedCreated = await f.call(worker, 'tasks.create', {
-        requestID: 'create-unpinned-inspect', machineID: 'machine', projectID: 'project',
-        execution: { mode: 'inspect', source: 'baseline' }, options: { agent: 'codex', permissionMode: 'read-only' },
+    // Resume pre-existing historical handoff workspace directly via queue (new sends are retired).
+    const handoffWs = worker.queue.workspaces('grant-a').find(w => w.id === handoffId)!;
+    worker.queue.enqueue({
+        requestID: 'resume-handoff', grantID: 'grant-a', workerID: 'worker', sessionID: handoffSessionID, workspaceID: handoffId,
+        authorization: hash(canonicalBody(grantWithOptions)), text: 'resume-handoff',
+        resources: [{ key: 'machine', mode: 'shared' }, { key: 'repo:' + hash(join(f.repoB, '.git')), mode: 'shared' }, { key: 'checkout:' + hash(f.repoB), mode: 'exclusive' }, { key: 'session:' + handoffSessionID, mode: 'exclusive' }],
     });
-    expect(unpinnedCreated.ok).toBe(true);
-    const unpinnedID = unpinnedCreated.data.sessionID as string;
+    pinTaskSleepDirectory(worker.queue, handoffWs);
+    await until(async () => {
+        await worker.tick();
+        return resumedWorkspaces.has(handoffSessionID);
+    });
+    expect(resumedWorkspaces.get(handoffSessionID)?.idleSleep).toBeUndefined();
+
+    // A pre-upgrade unpinned inspect workspace must not receive idleSleep or proceed without its sealed snapshot.
+    const unpinnedId = hash('grant-a\ncreate-unpinned-inspect');
+    const unpinnedTemp = join(f.root, 'queue', 'temporary', unpinnedId);
+    mkdirSync(join(unpinnedTemp, 'source'), { recursive: true });
+    const unpinnedCreated: any = await f.transport.rpc((await f.transport.machines())[0], {
+        version: 1, operation: 'create', requestID: 'create-unpinned-inspect', directory: unpinnedTemp,
+    });
+    const unpinnedID = unpinnedCreated.sessionID as string;
     const unpinnedPid = f.session(unpinnedID).metadata.hostPid as number;
     try { process.kill(-unpinnedPid, 'SIGKILL'); } catch { /* already stopped */ }
     await until(() => f.state(unpinnedID) === 'stopped');
-    // Simulate a pre-pin workspace that already had a dispatched turn (so authorize will not create ':source').
-    const unpinnedWs = worker.queue.workspaces('grant-a').find(w => w.sessionID === unpinnedID)!;
-    mkdirSync(join(unpinnedWs.cwd, 'source'), { recursive: true });
-    await f.send(worker, unpinnedID, 'prior-turn');
+    f.saved.delete(unpinnedID);
+    worker.queue.transaction(s => {
+        s.workspaces.push({
+            id: unpinnedId, grantID: 'grant-a', projectID: 'project', root: f.repoB, repository: join(f.repoB, '.git'), cwd: unpinnedTemp,
+            baseCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.repoB, encoding: 'utf8' }).trim(),
+            execution: { mode: 'inspect', source: 'baseline', resources: [] }, fingerprint: hash('create-unpinned-inspect'),
+            sessionID: unpinnedID, options: { agent: 'codex', permissionMode: 'read-only' },
+            resolvedOptions: { agent: 'codex', model: 'gpt-5', permissionMode: 'read-only', effort: 'medium' },
+            temporaryDirectory: unpinnedTemp, port: 20511, stage: 'ready',
+        });
+    });
+    new Journal(join(f.root, 'worker', hash(`${grantWithOptions.clientID}\n${grantWithOptions.id}`))).save({
+        requestID: 'create-unpinned-inspect', method: 'tasks.create', machineID: grantWithOptions.machineID, directory: unpinnedTemp,
+        sessionID: unpinnedID, fingerprint: hash('create-unpinned-inspect'), state: 'confirmed',
+    });
+    worker.queue.enqueue({
+        requestID: 'prior-turn', grantID: 'grant-a', workerID: 'worker', sessionID: unpinnedID, workspaceID: unpinnedId,
+        authorization: hash(canonicalBody(grantWithOptions)), text: 'prior-turn',
+        resources: [{ key: 'machine', mode: 'shared' }, { key: 'repo:' + hash(join(f.repoB, '.git')), mode: 'shared' }, { key: 'session:' + unpinnedID, mode: 'exclusive' }],
+    });
     const prior = worker.queue.tasks().find(t => t.requestID === 'prior-turn')!;
     worker.queue.update(prior.id, t => { t.state = 'completed'; t.dispatched = true; t.finishedAt = Date.now(); });
-    await f.send(worker, unpinnedID, 'resume-unpinned-inspect');
+    worker.queue.enqueue({
+        requestID: 'resume-unpinned-inspect', grantID: 'grant-a', workerID: 'worker', sessionID: unpinnedID, workspaceID: unpinnedId,
+        authorization: hash(canonicalBody(grantWithOptions)), text: 'resume-unpinned-inspect',
+        resources: [{ key: 'machine', mode: 'shared' }, { key: 'repo:' + hash(join(f.repoB, '.git')), mode: 'shared' }, { key: 'session:' + unpinnedID, mode: 'exclusive' }],
+    });
     await until(async () => {
         await worker.tick();
-        return resumedWorkspaces.has(unpinnedID);
+        return worker.queue.tasks().find(t => t.requestID === 'resume-unpinned-inspect')?.state === 'failed';
     });
-    expect(resumedWorkspaces.get(unpinnedID)?.idleSleep).toBeUndefined();
+    expect(worker.queue.tasks().find(t => t.requestID === 'resume-unpinned-inspect')?.reason).toBe('INSPECTION_SOURCE_UNAVAILABLE');
+    expect(resumedWorkspaces.has(unpinnedID)).toBe(false);
 }, 20000);
 
-it('confirms idle sleep for integration and worktree tasks, respects reclaim fences, and preserves WORKSPACE_RETIRED after retirement', async () => {
+it('confirms idle sleep for legacy and worktree tasks, respects reclaim fences, and preserves WORKSPACE_RETIRED after retirement', async () => {
     const f = fixture();
     const createAndComplete = async (key: string, execution: Record<string, unknown>, agent: 'codex' | 'claude') => {
         const created = await f.call(f.worker, 'tasks.create', {
@@ -483,7 +544,7 @@ it('confirms idle sleep for integration and worktree tasks, respects reclaim fen
         return { sessionID, workspaceID, pid, identity, ws, completed };
     };
 
-    const integ = await createAndComplete('integ', { mode: 'integration', resources: ['service:db'] }, 'codex');
+    const integ = await createAndComplete('integ', { mode: 'legacy', resources: ['service:db'] }, 'codex');
     const wt = await createAndComplete('wt', { mode: 'worktree' }, 'codex');
     const wtClaude = await createAndComplete('wt-claude', { mode: 'worktree' }, 'claude');
     expect(wt.ws.permanentReclaim).toBe(true);

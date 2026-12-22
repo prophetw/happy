@@ -42,7 +42,7 @@ create 的可选 `title` 是去空白后1–200字的初始展示标题，不代
 {"projectID":"approved-project","remote":"github","ref":"refs/heads/feature/oauth","path":"docs/guide.md","ancestor":"0123456789abcdef0123456789abcdef01234567"}
 ```
 
-`path` 和 `ancestor` 都可省略。省略两者时仅查询远端 tip。`path` 指仓库根目录下的精确 Git 路径，返回固定 tip 的根 `tree` ID 与条目的对象 ID、类型和模式。`entry: null` 表示该路径在该树中缺失。`ancestor` 接受完整提交 SHA，`reachable` 表示该提交是否可从观察到的 tip 到达。文件存在只证明当前树含该文件。查询本地已提交 HEAD 使用 `inspect + baseline`，明确需要未提交改动时使用 `inspect + checkout`。只有问题同时需要两种来源时才分别查询。
+`path` 和 `ancestor` 都可省略。省略两者时仅查询远端 tip。`path` 指仓库根目录下的精确 Git 路径，返回固定 tip 的根 `tree` ID 与条目的对象 ID、类型和模式。`entry: null` 表示该路径在该树中缺失。`ancestor` 接受完整提交 SHA，`reachable` 表示该提交是否可从观察到的 tip 到达。文件存在只证明当前树含该文件。本地仓库调查与开发统一使用普通 `legacy` 会话（默认原目录），按需使用真实 `permissionMode` 限制权限。只有问题同时需要远端与本地证据时才分别查询。
 
 结果的 `checkedAt` 为观测时间。`ref_not_found` 表示该远端当前未公布精确分支，`remote_unavailable` 表示缺少实时确认，`ref_moved` 给出初始 `tip` 与后续 `currentTip`（`null` 表示分支已消失）。`object_unavailable` 表示已观察到 tip，但缺少对象证据。发生这些情况时报告缺少的证据。
 
@@ -56,20 +56,12 @@ Worker 使用系统 Git worktree 和 Linux flock，复用既有 MetadataStore、
 
 | mode | cwd | 默认资源 |
 | --- | --- | --- |
-| legacy（省略时） | 授权原目录；可接续已有未提交改动的开发和测试 | machine/repo 共享、实际 checkout 排他、session 排他 |
-| worktree | 任务独立 worktree | machine/repo 共享、实际 checkout 排他、session 排他 |
-| read-only + `candidate.kind: commit` | 会话临时目录，通过完整提交 ID 读 Git tree、diff 和 blob | 指定项目与会话，另计声明资源 |
-| read-only + `candidate.kind: checkout` | 执行者同一目录，包含未提交和新增文件 | 共享原 checkout、会话排他及声明资源 |
-| read-only + `candidate.kind: test` | 指定提交的临时 detached checkout | 独立 checkout、会话排他及声明资源 |
-| integration | 授权原目录；保留未提交改动 | machine/repo 共享、实际 checkout 排他、session 排他 |
+| legacy（省略时） | 授权原目录；可接续已有未提交改动的开发、调查、测试和验收 | machine/repo 共享、协作 checkout、session 排他（另计声明资源） |
+| worktree | 任务独立 worktree | machine/repo 共享、实际 checkout 排他、session 排他（另计声明资源） |
 
-`resources` 为机器范围的排他名字，如 `service:relay`、`database:orders`、`port:3000`。不同项目/Dot 使用相同名字会串行；资源等待不会阻塞无冲突任务。ready FIFO，并防止后到的冲突任务饿死前面的等待者。集成任务应显式声明服务、迁移或 push 的资源；不声明资源的 shell 行为不受资源锁拦截。worktree 是文件隔离，不是权限沙箱。
+`read-only`、`inspect`、`integration`、`text` 执行模式及 `candidate`、`source`、`handoff` 参数已退役。新建请求（包括绕过界面直接调 REST / MCP / Worker / CLI）若显式携带已退役模式或参数，将在产生副作用前直接拒绝（HTTP 409），不会降级为可写派活。已有历史记录仍可通过 `storedExecutionSchema` 读取，在途或已完成的候选会话继续保留原有收尾（包括 `8f1d61015` 的进程身份核验、在途保护与已结束候选停止/清理），不自动重派或扩大旧授权。
 
-新建 `read-only` 会话须选定 `candidate`，并经 Worker 与 Agent 核实 `read-only` 权限。提交审查使用 `{ "kind": "commit", "commit": "<完整提交 ID>", "baseCommit": "<可选完整基线 ID>" }`。Worker 冻结 commit 和 tree，发送时附上限定对象的 Git 命令。缺失对象返回 `CANDIDATE_UNAVAILABLE`。已有只读工作树仍按其原记录核验。
-
-原目录验收时，执行侧在 create 声明 `execution.handoff: true`。Worker 以终态轮次中的 HEAD 和实际文件生成 `checkoutDigest` 并保留该 checkout。验收侧用 `{ "kind": "checkout", "requestID": "<执行 send 的原请求 ID>", "digest": "<回执 checkoutDigest>" }` 创建独立会话。内容在派发前和验收轮次结束时均核验，变化返回 `CANDIDATE_CHANGED`。验收结束释放 checkout，较早排队的写任务继续。取消已完成的指定执行交办可释放其待验收保留。
-
-需要在固定提交独立跑测试时，使用 `{ "kind": "test", "commit": "<完整提交 ID>", "command": "<实际测试命令>" }`。脱离分支的测试目录随执行进程组停止、Git 检出干净且工作区为空闲后清理。存在未提交、未跟踪或被忽略的产物时保留目录，并在回执中给出清理结果。只有绑定轮次中、在候选目录执行的指定 Codex 命令有实际退出码时，回执才提供 `testResult`。
+`resources` 为机器范围的排他名字，如 `service:relay`、`database:orders`、`port:3000`。不同项目/Dot 使用相同名字会串行；资源等待不会阻塞无冲突任务。ready FIFO，并防止后到的冲突任务饿死前面的等待者。服务、迁移、部署或主干集成应显式声明实际命名资源；不声明资源的 shell 行为不受资源锁拦截。worktree 是文件隔离，不是权限沙箱。执行模式与权限相互独立，需要限制写入时继续使用真实 `permissionMode`（如 `read-only`）。
 
 每个 worktree 拥有独立索引和目录；不复制/链接 node_modules 或共享可写 dist。Worker 给 worktree 会话提供独立 TMPDIR/TMP/TEMP、HAPPY_TASK_ID、HAPPY_TASK_PORT。任务需要自行显式使用端口变量，其他固定端口需声明资源；端口号是任务间互异的建议值，不保证不会被外部程序占用。包管理器可复用下载缓存，但应在本 worktree 安装/构建，包源遵循仓库 npmmirror 规则。
 
@@ -225,11 +217,11 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 
 旧 goal/delegation 入口继续采用原项目级保守 guard 和预算，本轮没有改写其 DAG 规划器；它已能持久识别 queued、按原ID恢复回执。新 queue-blocked 的只读恢复有专门 scanner 条件，绝不放开历史 blocked/not_sent。queued_canceled 与旧 not_dispatched 分开：前者有真实空闲 session、明确 executionDispatched=false，不能宣称进程已停止。
 
-## 受限执行和候选收尾
+## 存量受限执行与工作区收尾
 
 普通文本问题由当前 Dot 回复。明确授权的异步交办使用普通项目会话，在首条消息中要求仅输出文本。新建原目录会话沿用普通队列和工作区元数据，临时文件使用系统临时目录。
 
-`inspect` 由 Worker、daemon 和执行 CLI 共同约束，使用同一持久队列和现有并发配置，不创建 Git worktree。Codex 启动为只读、禁止审批，使用独立配置目录；调查只挂载固定的封存来源读取工具。当前 checkout 调查从原目录捕获工作文件快照；已提交调查固定创建时的 HEAD。快照只包含普通文本文件，最多 50,000 个文件与 128 MiB，超限时拒绝执行。首 8 KiB 含 NUL 的文件只校验摘要，不复制到调查快照。独立写入、固定提交测试及 main checkout 单独使用已有工作区与调度资源。每个共享服务、端口、数据库需使用与其它作业一致的资源名。
+`inspect` / `read-only` / `integration` / `text` 已停止新建并移除 `inspect` 快照生成。历史已封存的 `inspect` 快照仍只读校验（篡改或缺失即拒绝）；历史已结束或失败的 `read-only` 候选会话仍保留 `8f1d61015` 的进程停止与身份核验（`CANCEL_TARGET_CHANGED` 不误杀、在途/排队不抢停、已停不重拉、测试 worktree 仅在干净退出后移除）。
 
 专属 worktree 可声明 `retireAfterIntegration: true`，要求 Workspace Owner 显式提交业务验收。新工作区在项目启用 `allowApply` 且验证 Git 集成、原任务及占用后永久回收。旧登记仍按原归档策略处理。[工作区管理与回执](dots-workspace-management.md)
 
@@ -241,7 +233,7 @@ Worker 在队列锁内写入并同步临时文件，随后回读并验证密文�
 
 唤醒仍由原 daemon 处理。启动前重新校验权限和目录，在同一把队列锁内检查已有等待者、旧会话核对、候选验收、资源冲突和并发上限。资源不足时保留原输入等待下一轮检查，不启动进程、不重发原交办。旧检查点不能再次释放重新获取的资源。此行为需要匹配的 Worker 和 CLI daemon，不能混跑不同版本。已有符合条件的休眠记录由正常轮询核对，无需手工改账本或取消任务。
 
-Linux Worker 派发的原目录（`legacy`）、集成（`integration`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。Codex 的 `inspect` 与普通背景会话原有休眠行为继续适用，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
+Linux Worker 派发的原目录（`legacy`）和专属工作树（`worktree`）任务下的 Codex、Claude Code、原生 stream-json AGY 和 ACP CodeBuddy 在轮次结束且输出和终态持久化后开始计时，默认连续空闲 30 分钟时关闭 runner 和其专属后端（`worktree` 保留目录与分支）。交接前，Worker 核对完成回执、输入序号和 runner PID，审批、提问、工具、后台进程、未处理输入、尚未持久化的输出以及进行中的工作区回收/空闲关闭围栏都会阻止交接。存量 `inspect`/`integration` 与普通背景会话原有休眠兼容继续保留，`HAPPY_CODEX_IDLE_SLEEP_MS=0` 仍可关闭 Codex 自动休眠。
 
 在会话信息的「空闲休眠」中，正常计时显示预计休眠。遇到阻塞时显示首次发现该原因的时间、已阻塞时长、最近探测及下次重试。旧客户端仍能读原有分类。只有已核实的关联进程才提供探测时的 PID 和限定类别，不展示完整命令、路径或参数。归属不明、后端缺失、身份变化和读取失败都会阻止交接。Linux 上的 Happy MCP 桥须匹配本次启动的 Node、入口、会话地址及父进程，不能带有子进程或未完成的请求。其他 MCP 不按进程名豁免。探测失败按退避策略复核，最长间隔 5 分钟。临近到期的输出回执延迟保留已确认的空闲起点，新输入或已证实的执行活动会重新计时。
 

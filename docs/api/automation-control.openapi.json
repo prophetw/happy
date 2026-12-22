@@ -3296,7 +3296,7 @@
     "/tasks": {
       "post": {
         "operationId": "createTask",
-        "description": "tasks.create; one explicit projectID selected from this grant, creates empty real dedicated session; default writes can share the authorized checkout with other ordinary tasks and receive editing and commit guidance; explicit integration and checkout snapshots retain exclusion. Worktree mode creates a branch and checkout for independent parallel writes. Read-only mode binds an explicit candidate: commit reads Git objects, checkout reviews the original execution and test creates a temporary detached checkout; different authorized projects run concurrently by default, projectConcurrency defaults to five writes; text, inspections and pure review do not consume write slots. Independently configured machine and resource caps still apply. Machine/global maintenance requires integration with explicit named resources. execution.resources names machine-scoped exclusive resources. Optional options {agent,model,permissionMode,effort} select launch overrides; every override must be inside the worker allowlist AND this grant’s approved options subset (else OPTION_DENIED). Omit options for the worker defaults. Send text separately with another stable requestID. Idempotency remains grant-wide: reusing one requestID for a different selected project or different options conflicts.",
+        "description": "tasks.create; one explicit projectID selected from this grant, creates empty real dedicated session; default execution.mode is legacy (authorized original checkout; ordinary writes can share the checkout and receive editing and commit guidance). Worktree mode creates a branch and checkout for independent parallel writes. Retired modes (read-only, inspect, integration, text) and their parameters (candidate, source, handoff) are rejected with 409 before dispatch. Real permissionMode (including read-only) remains independent of execution mode. Different authorized projects run concurrently by default; projectConcurrency defaults to five writes; independently configured machine and resource caps still apply. execution.resources names machine-scoped exclusive resources. Optional options {agent,model,permissionMode,effort} select launch overrides; every override must be inside the worker allowlist AND this grant’s approved options subset (else OPTION_DENIED). Omit options for the worker defaults. Send text separately with another stable requestID. Idempotency remains grant-wide: reusing one requestID for a different selected project or different options conflicts.",
         "security": [
           {
             "ClientProof": []
@@ -3361,9 +3361,7 @@
                         "type": "string",
                         "enum": [
                           "legacy",
-                          "worktree",
-                          "integration",
-                          "read-only"
+                          "worktree"
                         ]
                       },
                       "resources": {
@@ -3374,6 +3372,18 @@
                           "type": "string",
                           "pattern": "^[a-zA-Z0-9_.:-]{1,128}$"
                         }
+                      },
+                      "closeout": {
+                        "type": "string",
+                        "enum": [
+                          "keep",
+                          "reclaim",
+                          "deliver"
+                        ]
+                      },
+                      "retireAfterIntegration": {
+                        "type": "boolean",
+                        "const": true
                       }
                     },
                     "required": [

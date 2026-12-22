@@ -20,7 +20,7 @@ import { projectResponse } from './projection';
 import { openapi } from './openapi';
 import { remoteRefQuerySchema } from './remoteRefSchema';
 import { lockGateway } from './gatewayLock';
-import { retiredTextError, storedExecutionSchema } from './execution';
+import { retiredExecutionError, retiredInspectError, retiredIntegrationError, retiredReadOnlyError, retiredTextError, storedExecutionSchema } from './execution';
 import { ApiError, directoryProjectID, cancelSchema, approvalSchema, connectionEditSchema, connectionLabelUpdateSchema, createTaskSchema, emptyQuerySchema, identifier, mutationSchema, querySchema, sendSchema, serviceConnectionSchema, serviceTokensConfigSchema, scopeProjectIDs, sessionReadQuerySchema, taskOptionsQuerySchema, MAX_SCOPE_PROJECTS, workerPollSchema, workerAuthorizeSchema, workerCheckSchema, workerResultSchema, additionalBrowserOriginsSchema, parseBrowserOrigin, type Connection, type Registration, type WorkerRegistration, type ServiceTokensConfig } from './schema';
 
 export type Intent = { supplement?: { sendRequestID: string; turnID?: string; delivery?: string }; requestID: string; method: string; grantID: string; fingerprint: string; projectID?: string; sessionID?: string; state: string; errorCode?: string; claimID?: string | null; closedCreateAttempt?: string; closedSendAttempt?: string; preparationBlocker?:string; createTitleDigest?: string };
@@ -49,7 +49,8 @@ const failure = (code: string) => ({ version: 1, ok: false, error: { code, retry
 // These refusals occur before enqueue (or inside its transaction before insertion).
 // Authorization, storage, and transport errors may also occur after the queue commit.
 const sendPreAdmissionRefusals = new Set(['INVALID_REQUEST', 'REQUEST_ID_CONFLICT', 'WORKSPACE_RETIRED', 'WORKTREE_BINDING_CHANGED',
-    'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED']);
+    'TEST_CHECKOUT_SETTLED', 'QUEUE_CAPACITY_EXCEEDED',
+    retiredTextError, retiredReadOnlyError, retiredInspectError, retiredIntegrationError]);
 function isDeterministicPreCreateNotSent(command: Record<string, unknown>, result: Record<string, unknown>) {
     if (command.method !== 'tasks.create' || result.ok !== false) return false;
     const error = result.error as { code?: unknown; retryable?: unknown } | undefined;
@@ -799,10 +800,12 @@ export function createGateway(options: GatewayOptions) {
     app.get(`${base}/sessions`, async req => invoke(active(req, 'sessions.list'), { method: 'sessions.list', ...querySchema.parse(req.query) }));
     app.post(`${base}/tasks`, async (req, reply) => {
         const c = active(req, 'tasks.create');
-        const raw = req.body as { execution?: { mode?: unknown }; requestID?: unknown } | null;
-        const historical = raw?.execution?.mode === 'text';
-        if (historical && !store.get<Intent>(intentKey(c, identifier.parse(raw.requestID))))
-            throw new ApiError(retiredTextError, 409);
+        const raw = req.body as { execution?: unknown; requestID?: unknown } | null;
+        const retiredCode = retiredExecutionError(raw?.execution);
+        const parsedID = retiredCode ? identifier.safeParse(raw?.requestID) : undefined;
+        const historical = Boolean(retiredCode && parsedID?.success && store.get<Intent>(intentKey(c, parsedID.data)));
+        if (retiredCode && !historical)
+            throw new ApiError(retiredCode, 409);
         const body = (historical ? createTaskSchema.extend({ execution: storedExecutionSchema }) : createTaskSchema).parse(raw);
         if (body.machineID !== c.machineID || !scopeProjectIDs(c).includes(body.projectID)) throw new ApiError('SCOPE_DENIED', 403);
         const result = await invoke(c, { method: 'tasks.create', requestID: body.requestID, machineID: c.machineID, projectID: body.projectID,

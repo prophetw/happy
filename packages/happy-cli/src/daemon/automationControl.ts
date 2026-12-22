@@ -227,7 +227,7 @@ export function createAutomationControl(deps: Dependencies) {
         try {
             const req = object(input);
             if (req.version !== 1) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
-            if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', 'restricted-task-v1', ...(deps.options ? ['options'] : [])] };
+            if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', ...(deps.options ? ['options'] : [])] };
             if (req.operation === 'options') {
                 if (!deps.options) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
                 const { defaultAgent, catalog } = await deps.options();
@@ -327,7 +327,8 @@ export function createAutomationControl(deps: Dependencies) {
                 }
                 return view(previous);
             } else if (attempt?.previous) return {version: 1, errorCode: 'REQUEST_ID_CONFLICT'};
-            if (restriction === 'text') return { version: 1, errorCode: 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' };
+            if (restriction !== undefined && !previous)
+                return { version: 1, errorCode: restriction === 'text' ? 'TEXT_MODE_RETIRED_USE_AUTHORIZED_ORDINARY_DISPATCH' : 'INSPECT_MODE_RETIRED_USE_ORDINARY_DISPATCH' };
             const receipt: Receipt = { version: 1, requestID, fingerprint, operation, state: 'pending', sessionID, createAttempt: attempt,
                 ...(operation === 'create' ? { options: launch, launchID: randomUUID(), directoryHash: digest(directory!),
                     workspaceID: environment?.HAPPY_TASK_ID as string | undefined } : {}) };

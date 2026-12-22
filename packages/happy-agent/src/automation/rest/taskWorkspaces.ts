@@ -1,7 +1,7 @@
 import type { WorkspaceAdmission } from '@slopus/happy-wire';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync, lstatSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, realpathSync, constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { join, resolve, relative } from 'node:path';
 import { tmpdir, userInfo } from 'node:os';
 import { promisify } from 'node:util';
@@ -14,7 +14,7 @@ import { rememberWorkspaceIdentity } from './workspaceIdentity';
 import { reclaimRecord, rememberReclaimCreation } from './workspaceReclaimState';
 import { readReclaimRequest, reclaimRequestFenced } from './workspaceReclaimRequests';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
-import { checkoutDigest, objectID, executionSchema, storedExecutionSchema, retiredTextError, restrictedExecution } from './execution';
+import { checkoutDigest, objectID, executionSchema, storedExecutionSchema, retiredExecutionError, restrictedExecution, type Execution } from './execution';
 
 const gitEnvironment = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' });
@@ -254,14 +254,14 @@ export function candidateInstruction(w: Workspace) {
         + `文件内容：${view} cat-file blob ${candidate.commit}:<路径>（按 shell 规则引用实际路径）。对象不可读时报告阻塞。`;
 }
 
-/** Worktrees are reserved for write isolation or explicitly requested detached tests. */
+/** Worktrees are reserved for explicit write isolation; ordinary work uses `legacy`. */
 export async function prepareWorkspace(queue: TaskQueue, input: { requestID: string; grantID: string; projectID: string; root: string; title?: string; execution?: unknown; options?: unknown }, authorize: () => Promise<void> = async()=>{},
     admit?: (choice: WorkspaceAdmission['choice']) => Promise<WorkspaceAdmission>): Promise<Workspace> {
     const id = hash(`${input.grantID}\n${input.requestID}`);
     let workspace = queue.workspaces(input.grantID).find(w=>w.id===id);
-    if (!workspace && (input.execution as { mode?: unknown } | undefined)?.mode === 'text')
-        throw new ApiError(retiredTextError, 409);
-    const execution = (workspace ? storedExecutionSchema : executionSchema).parse(input.execution ?? {});
+    const retiredCode = retiredExecutionError(input.execution);
+    if (!workspace && retiredCode) throw new ApiError(retiredCode, 409);
+    const execution: Execution = (workspace ? storedExecutionSchema : executionSchema).parse(input.execution ?? {});
     const fingerprint = hash(canonicalBody({ ...input, execution }));
     if (workspace?.retirement) throw new ApiError('WORKSPACE_RETIRED',409);
     if (workspace && workspace.fingerprint !== fingerprint) throw new ApiError('REQUEST_ID_CONFLICT',409);
@@ -272,18 +272,12 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
     const needsAdmission = explicitAdmission ?? autoAdmission;
     if (!workspace) {
         if (realpathSync(input.root) !== input.root) throw new ApiError('PROJECT_PATH_CHANGED',403);
-        const candidate = execution.candidate;
-        if (execution.mode === 'read-only' && !candidate) throw new ApiError('CANDIDATE_REQUIRED', 409, 'not_sent');
-        let repository: string = input.root, baseCommit: string | undefined, candidateTree: string | undefined;
+        let repository: string = input.root, baseCommit: string | undefined;
         try { repository = realpathSync(resolve(input.root,await gitAsync(input.root,['rev-parse','--git-common-dir']))); }
-        catch { if (!['legacy','integration'].includes(execution.mode)) throw new ApiError('WORKTREE_REQUIRES_GIT'); repository = input.root; }
-        if (['worktree','read-only','inspect'].includes(execution.mode)) {
+        catch { if (execution.mode !== 'legacy') throw new ApiError('WORKTREE_REQUIRES_GIT'); repository = input.root; }
+        if (execution.mode === 'worktree') {
             if (realpathSync(await gitAsync(input.root,['rev-parse','--show-toplevel'])) !== input.root) throw new ApiError('WORKTREE_REQUIRES_REPOSITORY_ROOT',403);
-            if (candidate && candidate.kind !== 'checkout') {
-                candidateTree = commitTree(input.root, candidate.commit);
-                if (candidate.kind === 'commit' && candidate.baseCommit) commitTree(input.root, candidate.baseCommit);
-                baseCommit = candidate.commit;
-            } else if (execution.mode === 'worktree' || execution.source === 'baseline') baseCommit = await gitAsync(input.root,['rev-parse','--verify','HEAD^{commit}']);
+            baseCommit = await gitAsync(input.root,['rev-parse','--verify','HEAD^{commit}']);
         }
         workspace = queue.transaction((s, cold)=>{
             if (s.tasks.some(t=>t.id===id)||cold?.task(id)||s.cancellations.some(c=>c.grantID===input.grantID&&c.requestID===input.requestID)
@@ -294,25 +288,12 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
             // Ordinary checkout sessions use the Linux system temp directory. Preserve the
             // recorded path for retries and for older Worker/daemon readers.
             const systemTmp = process.platform === 'win32' ? realpathSync(tmpdir()) : '/tmp';
-            const temporaryDirectory = execution.mode === 'legacy' && !execution.handoff ? systemTmp : join(queue.directory, 'temporary', id);
-            let cwd = input.root;
-            if (execution.mode === 'worktree' || candidate?.kind === 'test') cwd = join(queue.directory, 'worktrees', id);
-            if (candidate?.kind === 'commit' || restrictedExecution(execution.mode)) cwd = temporaryDirectory;
-            if (candidate?.kind === 'checkout') {
-                const candidateTask = s.tasks.find(t => t.grantID === input.grantID && t.requestID === candidate.requestID && t.state === 'completed')
-                    ?? cold?.taskByRequest(input.grantID, candidate.requestID);
-                const source = candidateTask?.state === 'completed' ? candidateTask : undefined;
-                const w = s.workspaces.find(w => w.id === source?.workspaceID);
-                if (!w || w.projectID !== input.projectID || w.root !== input.root || w.repository !== repository || w.retirement || w.execution.mode === 'read-only')
-                    throw new ApiError('CANDIDATE_UNAVAILABLE', 409);
-                if (reclaimRequestFenced(queue.directory,w.id)) throw new ApiError('WORKSPACE_RECLAIM_REQUESTED',409);
-                if (source!.checkoutDigest && source!.checkoutDigest !== candidate.digest) throw new ApiError('CANDIDATE_CHANGED', 409);
-                cwd = w.cwd;
-            }
+            const temporaryDirectory = execution.mode === 'legacy' ? systemTmp : join(queue.directory, 'temporary', id);
+            const cwd = execution.mode === 'worktree' ? join(queue.directory, 'worktrees', id) : input.root;
             const value: Workspace={id,fingerprint,...(execution.mode === 'worktree' ? {createRequestID:input.requestID} : {}),grantID:input.grantID,projectID:input.projectID,root:input.root,repository,
                 ...(queue.access.machineID ? { managedBy: { machineID: queue.access.machineID, uid: process.getuid ? process.getuid() : 0 } } : {}),
-                ...(execution.mode === 'worktree' && !candidate && execution.closeout !== 'keep' ? { permanentReclaim: true as const } : {}),
-                cwd,branch:execution.mode === 'worktree' ? `dot-task/${id}` : undefined,baseCommit,execution,candidateTree,
+                ...(execution.mode === 'worktree' && execution.closeout !== 'keep' ? { permanentReclaim: true as const } : {}),
+                cwd,branch:execution.mode === 'worktree' ? `dot-task/${id}` : undefined,baseCommit,execution,
                 options:input.options as Record<string,unknown>|undefined,temporaryDirectory,port,stage:'preparing',preparationPID:process.pid};
             s.workspaces.push(value);return value;
         });
@@ -350,8 +331,10 @@ export async function prepareWorkspace(queue: TaskQueue, input: { requestID: str
         }
         rememberReclaimCreation(queue.directory, workspace);
         if(workspace.stage==='preparing') {
+            const retiredPreparing = retiredExecutionError(workspace.execution);
+            if (retiredPreparing) throw new ApiError(retiredPreparing, 409);
             queue.transaction(s=>{s.workspaces.find(w=>w.id===id)!.preparationPID=process.pid;});
-            const isolated = workspace.branch || workspace.execution.candidate?.kind === 'test';
+            const isolated = Boolean(workspace.branch);
             if(isolated&&!existsSync(workspace.cwd)) {
                 privateDirectory(join(queue.directory,'worktrees'),true);
                 await authorize();
@@ -455,110 +438,4 @@ export async function workspaceResult(w: Workspace) {
     await workspaceGit(w.cwd, ['status', '--porcelain=v1', '--untracked-files=normal'], undefined, undefined, undefined,
         { onStdout: () => { worktreeDirty = true; } });
     return { resultCommit, worktreeDirty };
-}
-
-// A snapshot is captured after the scheduler reserves the checkout and before
-// dispatch. The session only gets a read tool for this sealed directory.
-const snapshotScript = String.raw`
-import contextlib, hashlib, json, os, stat, subprocess, sys
-dest, commit = sys.argv[1:]
-def git(*args):
- return subprocess.check_output(['git','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null',*args])
-def allowed(name):
- return not any(p in (b'',b'.',b'..',b'.git',b'.env') or p.startswith(b'.env.') for p in name.split(b'/'))
-def source_file(name):
- parts=name.split(b'/')
- fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY)
- try:
-  for part in parts[:-1]:
-   child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
-   os.close(fd)
-   fd=child
-  return os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
- finally:
-  os.close(fd)
-def save(name, f, size):
- global budget
- sample_size=min(size,8192)
- sample=f.read(sample_size)
- if len(sample)!=sample_size: raise RuntimeError('snapshot_short_read')
- binary=b'\0' in sample
- if not binary:
-  budget-=size
-  if budget<0: raise RuntimeError('snapshot_limit')
-  if not allowed(name): raise RuntimeError('snapshot_path_invalid')
-  target=os.path.join(os.fsencode(dest),name)
-  os.makedirs(os.path.dirname(target),exist_ok=True)
- digest=hashlib.sha256(sample)
- with contextlib.nullcontext() if binary else open(target,'xb') as out:
-  if out: out.write(sample)
-  remaining=size-sample_size
-  while remaining:
-   data=f.read(min(remaining,1048576))
-   if not data: raise RuntimeError('snapshot_short_read')
-   remaining-=len(data)
-   digest.update(data)
-   if out: out.write(data)
- return digest.hexdigest()
-budget=128*1024*1024
-if commit:
- names=git('ls-tree','-rz','--full-tree',commit).split(b'\0')
- if len(names)>50001: raise RuntimeError('snapshot_limit')
- with subprocess.Popen(['git','cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:
-  for record in filter(None,names):
-   meta,name=record.split(b'\t',1)
-   mode,kind,oid=meta.split()
-   if mode not in (b'100644',b'100755') or kind!=b'blob' or not allowed(name): continue
-   child.stdin.write(oid+b'\n')
-   child.stdin.flush()
-   obj,typ,size=child.stdout.readline().split()
-   if obj!=oid or typ!=b'blob': raise RuntimeError('snapshot_object_invalid')
-   save(name,child.stdout,int(size))
-   if child.stdout.read(1)!=b'\n': raise RuntimeError('snapshot_object_invalid')
-  child.stdin.close()
-  if child.wait()!=0: raise RuntimeError('snapshot_git_failed')
-else:
- names=sorted(set(git('ls-files','--cached','--others','--exclude-standard','-z').split(b'\0'))-{b''})
- if len(names)>50000: raise RuntimeError('snapshot_limit')
- rows=[]
- for name in names:
-  if not allowed(name): continue
-  try: info=os.lstat(name)
-  except FileNotFoundError: rows.append([name.hex(),'missing']);continue
-  if stat.S_ISLNK(info.st_mode):
-   rows.append([name.hex(),'symlink',bool(info.st_mode&0o111),hashlib.sha256(os.readlink(name)).hexdigest()])
-   continue
-  with os.fdopen(source_file(name),'rb') as f:
-   info=os.fstat(f.fileno())
-   if not stat.S_ISREG(info.st_mode): raise RuntimeError('snapshot_special_file')
-   rows.append([name.hex(),'file',bool(info.st_mode&0o111),save(name,f,info.st_size)])
- head=git('rev-parse','HEAD').strip().decode('ascii')
- value=json.dumps({'head':head,'files':rows},ensure_ascii=True,separators=(',',':')).encode('ascii')
- print('sha256:'+hashlib.sha256(value).hexdigest())
-`;
-
-export async function prepareInspection(workspace: Workspace, allowCreate = true) {
-    if (workspace.execution.mode !== 'inspect') return;
-    const destination = join(workspace.cwd, 'source');
-    if (existsSync(destination)) {
-        if (!lstatSync(destination).isDirectory()) throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE',409);
-        return;
-    }
-    if (!allowCreate) throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE',409);
-    const staging = mkdtempSync(join(workspace.cwd, 'source-'));
-    try {
-        const baseline = workspace.execution.source === 'baseline';
-        const before = baseline ? undefined : await checkoutVersion(workspace.root);
-        const { stdout } = await exec('python3', ['-c', snapshotScript, staging, baseline ? workspace.baseCommit! : ''], {
-            cwd: workspace.root, env: gitEnvironment(), timeout: 60000, maxBuffer: 4096,
-        });
-        if (!baseline && (stdout.trim() !== before || await checkoutVersion(workspace.root) !== before))
-            throw new ApiError('CANDIDATE_CHANGED',409);
-        renameSync(staging, destination);
-    } catch (error) {
-        if (error instanceof ApiError) throw error;
-        throw new ApiError('INSPECTION_SOURCE_UNAVAILABLE',409);
-    } finally {
-        rmSync(staging,{recursive:true,force:true});
-    }
 }

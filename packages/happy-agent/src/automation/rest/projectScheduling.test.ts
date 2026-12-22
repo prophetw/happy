@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
 import { methods } from '../control';
-import { hash } from '../journal';
+import { hash, Journal } from '../journal';
 import { TaskQueue } from './taskQueue';
 import { checkoutInstructionFor } from './taskWorkspaces';
 import { createCipheriv } from 'node:crypto';
@@ -266,10 +266,27 @@ it('runs five writes in one checkout and lets a pinned read bypass the sixth wri
         permissionModes:['default','read-only'],efforts:[],defaultModel:'fixture-model',defaultPermissionMode:'default',defaultEffort:''}]}};
     writeFileSync(configPath,JSON.stringify(config));
     const w=fixtureWorker(f.root,'grant-0');
-    const read=await w.call('tasks.create',{requestID:'create-pinned',machineID:'machine',projectID:'project0',
-        execution:{mode:'read-only',candidate:{kind:'commit',commit:head}},options:{permissionMode:'read-only'}});
-    expect(read.ok).toBe(true);
-    await w.call('sessions.send',{requestID:'pinned-read',sessionID:read.data.sessionID,text:'inspect objects'});
+    await expect(w.call('tasks.create',{requestID:'create-pinned-rejected',machineID:'machine',projectID:'project0',
+        execution:{mode:'read-only',candidate:{kind:'commit',commit:head}},options:{permissionMode:'read-only'}}))
+        .rejects.toMatchObject({code:'READ_ONLY_MODE_RETIRED_USE_ORDINARY_DISPATCH'});
+    // Simulate a pre-upgrade historical pinned commit review already in the queue ledger.
+    const wsId=hash('grant-0\ncreate-pinned'), tempDir=join(f.queue.directory,'temporary',wsId);
+    mkdirSync(tempDir,{recursive:true});
+    const sessionID=hash('historical-pinned-session');
+    const created:any=await w.transport.rpc((await w.transport.machines())[0],{version:1,operation:'create',requestID:'historical-pinned-session',directory:tempDir});
+    const tree=git(repo,'rev-parse',`${head}^{tree}`);
+    const ws={id:wsId,grantID:'grant-0',projectID:'project0',root:repo,repository:join(repo,'.git'),cwd:tempDir,baseCommit:head,candidateTree:tree,
+        execution:{mode:'read-only' as const,candidate:{kind:'commit' as const,commit:head},resources:[]},
+        fingerprint:hash('historical-pinned'),sessionID:created.sessionID??sessionID,options:{permissionMode:'read-only'},resolvedOptions:{agent:'codex',model:'fixture-model',permissionMode:'read-only',effort:''},
+        temporaryDirectory:tempDir,port:20500,stage:'ready' as const};
+    w.worker.queue.transaction(s=>{s.workspaces.push(ws);});
+    const g=w.grant('grant-0');
+    new Journal(join(f.root,'worker',hash(`${g.clientID}\n${g.id}`))).save({
+        requestID:'create-pinned',method:'tasks.create',machineID:g.machineID,directory:tempDir,
+        sessionID:ws.sessionID,fingerprint:ws.fingerprint,state:'confirmed',
+    });
+    w.worker.queue.enqueue({requestID:'pinned-read',grantID:'grant-0',workerID:'worker',sessionID:ws.sessionID,workspaceID:wsId,
+        authorization:hash(canonicalBody(w.grant('grant-0'))),text:'inspect objects',resources:[{key:'machine',mode:'shared'},{key:'repo:'+hash(join(repo,'.git')),mode:'shared'},{key:'session:'+ws.sessionID,mode:'exclusive'}]});
     await w.worker.scheduler.tick();
     for(let i=0;i<5;i++)expect(f.state('same-project-'+i).state).toBe('running');
     expect(f.state('same-project-5').reason).toBe('project-limit');

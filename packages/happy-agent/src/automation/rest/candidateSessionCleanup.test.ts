@@ -4,8 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { methods } from '../control';
-import { hash } from '../journal';
+import { hash, Journal } from '../journal';
+import { canonicalBody } from './auth';
 import { fixtureWorker } from './fixtures/parallelTaskHarness';
+import { workspaceResources } from './taskWorkspaces';
+import { type Workspace } from './taskQueue';
+import { ApiError } from './schema';
 
 const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -112,21 +116,96 @@ module.exports = (instruction, cwd) => {
 
     const attach = () => {
         const scope = fixtureWorker(root);
-        const createReview = async (requestID: string, candidate: unknown) => (await scope.call('tasks.create', {
-            requestID,
-            machineID: 'machine',
-            projectID: 'project',
-            options: { permissionMode: 'read-only' },
-            execution: { mode: 'read-only', candidate },
-        })).data;
-        const createOrdinary = async (requestID: string, mode: 'legacy' | 'worktree' = 'legacy', extra: Record<string, unknown> = {}) => (await scope.call('tasks.create', {
-            requestID,
-            machineID: 'machine',
-            projectID: 'project',
-            execution: { mode, ...extra },
-        })).data;
-        const send = (sessionID: string, requestID: string, text: string) =>
-            scope.call('sessions.send', { sessionID, requestID, text });
+        const leaseAuth = hash(canonicalBody(scope.grant('grant-a')));
+        const createReview = async (requestID: string, candidate: any) => {
+            if (!candidate) throw new ApiError('READ_ONLY_MODE_RETIRED_USE_ORDINARY_DISPATCH', 409);
+            const id = hash(`grant-a\n${requestID}`);
+            const tempDir = join(root, 'queue', 'temporary', id);
+            mkdirSync(tempDir, { recursive: true });
+            const repository = join(repo, '.git');
+            let cwd = tempDir;
+            let baseCommit: string | undefined;
+            let candidateTree: string | undefined;
+            if (candidate.kind === 'commit') {
+                baseCommit = candidate.commit;
+                candidateTree = git(repo, 'rev-parse', `${candidate.commit}^{tree}`);
+            } else if (candidate.kind === 'test') {
+                cwd = join(root, 'queue', 'worktrees', id);
+                baseCommit = candidate.commit;
+                candidateTree = git(repo, 'rev-parse', `${candidate.commit}^{tree}`);
+                mkdirSync(join(root, 'queue', 'worktrees'), { recursive: true });
+                git(repo, 'worktree', 'add', '--detach', cwd, candidate.commit);
+            } else if (candidate.kind === 'checkout') {
+                const srcTask = scope.worker.queue.tasks().find(t => t.requestID === candidate.requestID);
+                const srcWs = scope.worker.queue.workspaces('grant-a').find(w => w.id === srcTask?.workspaceID);
+                cwd = srcWs!.cwd;
+            }
+            const created: any = await scope.transport.rpc((await scope.transport.machines())[0], {
+                version: 1, operation: 'create', requestID, directory: cwd,
+            });
+            const execution: Workspace['execution'] = { mode: 'read-only', candidate, resources: [] };
+            const ws: Workspace = {
+                id, grantID: 'grant-a', projectID: 'project', root: repo, repository, cwd,
+                baseCommit, candidateTree, execution, fingerprint: hash(canonicalBody({ requestID, execution })),
+                sessionID: created.sessionID, options: { permissionMode: 'read-only' },
+                resolvedOptions: { agent: 'codex', model: 'fixture-model', permissionMode: 'read-only', effort: '' },
+                temporaryDirectory: tempDir, port: 20000 + scope.worker.queue.workspaces('grant-a').length, stage: 'ready',
+            };
+            scope.worker.queue.transaction(s => { s.workspaces.push(ws); });
+            const grant = scope.grant('grant-a');
+            new Journal(join(root, 'worker', hash(`${grant.clientID}\n${grant.id}`))).save({
+                requestID, method: 'tasks.create', machineID: grant.machineID, directory: cwd,
+                sessionID: ws.sessionID, fingerprint: ws.fingerprint, state: 'confirmed',
+            });
+            return {
+                sessionID: ws.sessionID!,
+                execution: {
+                    mode: ws.execution.mode, directory: ws.cwd,
+                    candidateCommit: candidate.kind !== 'checkout' ? candidate.commit : undefined,
+                    candidateTree, checkoutDigest: candidate.kind === 'checkout' ? candidate.digest : undefined,
+                },
+            };
+        };
+        const createOrdinary = async (requestID: string, mode: 'legacy' | 'worktree' = 'legacy', extra: Record<string, unknown> = {}) => {
+            if (extra.handoff) {
+                const id = hash(`grant-a\n${requestID}`);
+                const tempDir = join(root, 'queue', 'temporary', id);
+                mkdirSync(tempDir, { recursive: true });
+                const created: any = await scope.transport.rpc((await scope.transport.machines())[0], {
+                    version: 1, operation: 'create', requestID, directory: repo,
+                });
+                const execution: Workspace['execution'] = { mode, handoff: true, resources: [] };
+                const ws: Workspace = {
+                    id, grantID: 'grant-a', projectID: 'project', root: repo, repository: join(repo, '.git'), cwd: repo,
+                    execution, fingerprint: hash(canonicalBody({ requestID, execution })),
+                    sessionID: created.sessionID, resolvedOptions: { agent: 'codex', model: 'fixture-model', permissionMode: 'default', effort: '' },
+                    temporaryDirectory: tempDir, port: 20000 + scope.worker.queue.workspaces('grant-a').length, stage: 'ready',
+                };
+                scope.worker.queue.transaction(s => { s.workspaces.push(ws); });
+                const grant = scope.grant('grant-a');
+                new Journal(join(root, 'worker', hash(`${grant.clientID}\n${grant.id}`))).save({
+                    requestID, method: 'tasks.create', machineID: grant.machineID, directory: repo,
+                    sessionID: ws.sessionID, fingerprint: ws.fingerprint, state: 'confirmed',
+                });
+                return { sessionID: ws.sessionID!, execution: { mode, directory: repo } };
+            }
+            return (await scope.call('tasks.create', {
+                requestID,
+                machineID: 'machine',
+                projectID: 'project',
+                execution: { mode, ...extra },
+            })).data;
+        };
+        const send = (sessionID: string, requestID: string, text: string) => {
+            const ws = scope.worker.queue.workspaces('grant-a').find(w => w.sessionID === sessionID);
+            if (ws && (ws.execution.mode === 'read-only' || ws.execution.handoff)) {
+                return Promise.resolve(scope.worker.queue.enqueue({
+                    requestID, grantID: 'grant-a', workerID: 'worker', sessionID, workspaceID: ws.id,
+                    authorization: leaseAuth, text, resources: workspaceResources(ws, sessionID),
+                }));
+            }
+            return scope.call('sessions.send', { sessionID, requestID, text });
+        };
         const receipt = async (requestID: string) => (await scope.call('requests.get', { requestID })).data;
         const release = (requestID: string) => {
             const t = scope.worker.queue.tasks().find(row => row.requestID === requestID)!;
