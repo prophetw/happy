@@ -22,6 +22,7 @@ import { kindLabel } from '@/sync/dotMemoryKinds';
 import { t } from '@/text';
 import { DotTaskReclaimNotice } from './DotTaskReclaimNotice';
 import { useAuth } from '@/auth/AuthContext';
+import { DotChoicePicker } from './DotDispatchDefaultsFields';
 import { getServerUrl } from '@/sync/serverConfig';
 import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEMORY_VALUE_MAX_BYTES, readDotMemoryTombstone, requestDotMemoryEdit, type DotMemoryEditRequest } from '@/sync/dotMemoryEdit';
 import { observationError } from '@/sync/dotObservation';
@@ -99,6 +100,7 @@ const dispatchSourceLabels: Record<string, string> = {
 export type DotComposerDispatchBridge = {
     dispatchBar: React.ReactNode;
     dispatchOverride: DotDispatchOverride | null;
+    oncePermission?: string;
     onClearDispatchOverride: () => void;
 };
 
@@ -146,6 +148,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const [notice, setNotice] = React.useState<string | null>(null);
     const [clearConfirming, setClearConfirming] = React.useState(false);
     const [composeRequest, setComposeRequest] = React.useState<{ id: string; text: string } | null>(null);
+    const [oncePermission, setOncePermission] = React.useState<string>();
     const [dispatchOverride, setDispatchOverride] = React.useState<DotDispatchOverride | null>(null);
     const [dispatchConfig, setDispatchConfig] = React.useState<DotDispatchConfig | null>(null);
     const [dispatchConfigLoading, setDispatchConfigLoading] = React.useState(false);
@@ -995,7 +998,15 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                     {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
-                        dispatchBar: simple && !dispatchOverride ? null : <DotComposerDispatchBar
+                        dispatchBar: dispatchConfig?.localCodex ? <View style={{ paddingHorizontal: 12, paddingVertical: 4 }}>
+                            <DotChoicePicker title="本次派活权限" value={oncePermission ?? ''}
+                                label={'本次权限 · ' + (oncePermission ?? '继承 ' + dispatchConfig.localCodex.defaultPermissionMode)}
+                                choices={[{ key: '', label: '继承派活设置' }, ...dispatchConfig.localCodex.permissionModes.map(key =>
+                                    ({ key, label: key === 'yolo' ? 'yolo（全权限，无沙箱）' : key }))]}
+                                disabled={dispatchConfigLoading}
+                                invalid={!!oncePermission && !dispatchConfig.localCodex.permissionModes.includes(oncePermission)}
+                                onSelect={value => setOncePermission(value || undefined)} />
+                        </View> : simple && !dispatchOverride ? null : <DotComposerDispatchBar
                             config={dispatchConfig}
                             loading={dispatchConfigLoading}
                             override={dispatchOverride}
@@ -1007,7 +1018,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                             }}
                         />,
                         dispatchOverride,
-                        onClearDispatchOverride: () => setDispatchOverride(null),
+                        oncePermission,
+                        onClearDispatchOverride: () => { setDispatchOverride(null); setOncePermission(undefined); },
                     } : undefined)}
                 </ToolCallRendererContext.Provider>
             </View>

@@ -522,6 +522,7 @@ export async function runCodex(opts: {
     let thinking = false;
     let turnOutcome: CodexTurnOutcome | null = null;
     let currentTurnId: string | null = null;
+    let deniedTurn: string | null = null;
     let tokenSpeedTracker = new CodexTokenSpeedTracker();
     const codexTextStream = new CodexSessionTextStream();
     let codexStartedSubagents = new Set<string>();
@@ -928,7 +929,9 @@ export async function runCodex(opts: {
         }
 
         try {
+            const pendingTurn = currentTurnId;
             const result = await permissionHandler.handleToolCall(params.callId, toolName, input);
+            if (result.decision === 'abort' && pendingTurn && pendingTurn === currentTurnId) deniedTurn = pendingTurn;
             logger.debug('[Codex] Permission result:', result.decision);
             return result.decision;
         } catch (error) {
@@ -942,6 +945,13 @@ export async function runCodex(opts: {
         if (msg.type === 'token_speed_output_delta') {
             tokenSpeedTracker.observe(msg);
             return;
+        }
+        // Windows Codex can report a clean completion after the user chose
+        // "deny and stop". Preserve the decision on that exact turn.
+        if (deniedTurn && deniedTurn === currentTurnId && (msg.type === 'task_complete' || msg.type === 'turn_aborted')
+            && (!msg.turn_id || msg.turn_id === deniedTurn) && getCodexTurnOutcome(msg).status !== 'failed') {
+            msg = { ...msg, type: 'turn_aborted', status: 'cancelled' };
+            deniedTurn = null;
         }
         logger.debug(`[Codex] Event: ${JSON.stringify(msg)}`);
         const isSubagentScopedEvent = hasCodexSubagentReference(msg as Record<string, unknown>);

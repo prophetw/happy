@@ -2349,6 +2349,7 @@ const server = http.createServer(async (req, res) => {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
       const body = await readJsonBody(req).catch(() => ({}));
       const enrollArgs = body?.rotateWorkerId ? ['enroll', '--rotate-worker-id'] : ['enroll'];
+      if (body?.allowCodexYolo === true) enrollArgs.push('--allow-codex-yolo');
       await runWorkerBootstrap(cfg, enrollArgs, 25000);
       const { enrollment } = readWorkerSummaryFiles();
       sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });

@@ -588,6 +588,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                                 composeRequest={request}
                                 dotDispatchBar={dotDispatch?.dispatchBar}
                                 dotDispatchOverride={dotDispatch?.dispatchOverride}
+                                oncePermission={dotDispatch?.oncePermission}
                                 onClearDotDispatchOverride={dotDispatch?.onClearDispatchOverride}
                             />}
                         </DotSessionContent> : <SessionViewLoaded
@@ -881,6 +882,7 @@ export function SessionViewLoaded({
     composeRequest,
     dotDispatchBar,
     dotDispatchOverride,
+    oncePermission,
     onClearDotDispatchOverride,
 }: {
     /** Null until the chat exists. */
@@ -907,6 +909,7 @@ export function SessionViewLoaded({
     composeRequest?: { id: string; text: string } | null;
     dotDispatchBar?: React.ReactNode;
     dotDispatchOverride?: DotDispatchOverride | null;
+    oncePermission?: string;
     onClearDotDispatchOverride?: () => void;
 }) {
     const { theme } = useUnistyles();
@@ -1177,6 +1180,7 @@ export function SessionViewLoaded({
                         source: 'chat',
                         dotExecution,
                         dispatchOverride: activeDotDispatchOverride,
+                        oncePermission,
                         attachments,
                         awaitDelivery: communicationsToDismiss.length > 0,
                         onAccepted: () => {
@@ -1187,7 +1191,7 @@ export function SessionViewLoaded({
                                 if (unchanged && composerHandleRef.current === composer && composer?.getMessage() === liveMessage) {
                                     composer.clearMessage();
                                 }
-                                if (activeDotDispatchOverride) onClearDotDispatchOverride?.();
+                                if (activeDotDispatchOverride || oncePermission) onClearDotDispatchOverride?.();
                                 if (selectedFile) removeFile();
                                 for (const attachment of attachments ?? []) removeImage(attachment.id);
                             }
@@ -1211,7 +1215,7 @@ export function SessionViewLoaded({
                 }
             })();
         }
-    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution, dotDispatchOverride, onClearDotDispatchOverride]);
+    }, [sessionId, pendingChatId, selectedImages, removeImage, selectedFile, removeFile, pendingCommunications, flavor, dotExecution, dotDispatchOverride, oncePermission, onClearDotDispatchOverride]);
 
     const [stopEpoch, refreshAfterStop] = React.useReducer(n => n + 1, 0);
     const handleAbort = React.useCallback(() => {

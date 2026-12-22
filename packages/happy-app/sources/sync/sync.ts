@@ -135,6 +135,7 @@ type SendMessageOptions = {
     source?: MessageSentSource;
     dotExecution?: boolean;
     dispatchOverride?: DotDispatchOverride;
+    oncePermission?: string;
     dotConfirmationAction?: DotConfirmationAction;
     confirmationSeq?: number;
     /** Optional image attachments to send before the text message. */
@@ -1196,6 +1197,7 @@ class Sync {
             }
             throw error;
         }
+        if (isDot && options?.oncePermission) modeMeta.permissionMode = options.oncePermission;
         const { displayText, source = 'chat', attachments, awaitDelivery = false } = options ?? {};
 
         const flavor = session.metadata?.flavor;

@@ -1708,12 +1708,19 @@ async function cmdEnroll(cfg, options = {}) {
   }
 
   const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
+  // Only propose the additional modes at enrollment. An already signed
+  // registration (including a recovered receipt) remains authoritative.
+  const policy = registration.launchOptions;
+  if (policy?.agentSource === 'machine' && !policy.agents.some(row => row.agent === 'codex')) {
+    policy.agents.push({ agent: 'codex', models: [], modelSource: 'machine',
+      permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', ...(options.allowYolo ? ['yolo'] : [])] });
+  }
   const persistEnrollment = async (enrollment) => {
     const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
     await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
-    await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(registration, null, 2) + '\n');
+    await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(enrollment.registration, null, 2) + '\n');
     const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, statusLabel);
-    await writeExportedFiles(cfg, registration, statusObj, enrollment);
+    await writeExportedFiles(cfg, enrollment.registration, statusObj, enrollment);
   };
 
   // Recover lost receipts idempotently when this exact identity already has a pending/approved registration.
@@ -1998,7 +2005,8 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
           aclVerified = true;
         }
         const { runLocalHost } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
-        const machine = { workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
+        const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+        const machine = { enrollmentID: enrollment?.id, workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
         const syncModels = (dotRoot) => syncLocalDotModelCatalog(stateDir, dotRoot);
         await runLocalHost({ root, happyHome, machine, model, syncModels, binding, titleSuffix }, signal, status);
       }
@@ -2201,7 +2209,7 @@ try {
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
-  else if (cmd === 'enroll') await cmdEnroll(cfg, { rotateWorkerId: Boolean(flags['rotate-worker-id']) });
+  else if (cmd === 'enroll') await cmdEnroll(cfg, { allowYolo: flags['allow-codex-yolo'] === true, rotateWorkerId: Boolean(flags['rotate-worker-id']) });
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
   else if (cmd === 'save-provider') await cmdSaveProvider(cfg, flags['payload-file']);

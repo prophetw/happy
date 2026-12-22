@@ -151,6 +151,7 @@ const dotDispatchMachineItemSchema = z.object({
 });
 
 const dotDispatchConfigReply = z.object({
+    localCodex: z.object({ permissionModes: z.array(z.string()), defaultPermissionMode: z.string() }).optional(),
     schemaVersion: z.literal(1),
     workspaceId: z.string().uuid(),
     requestId: z.string().uuid(),

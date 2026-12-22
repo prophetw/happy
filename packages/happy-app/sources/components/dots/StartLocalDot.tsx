@@ -115,6 +115,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [busy, progress] = React.useState('正在检查本机');
     const [error, warn] = React.useState('');
     const [showApiKeyForm, setShowApiKeyForm] = React.useState(false);
+    const [allowCodexYolo, setAllowCodexYolo] = React.useState(false);
     const [projectDirInput, setProjectDirInput] = React.useState('');
     const [base, setBase] = React.useState('https://api.deepseek.com');
     const [model, setModel] = React.useState('deepseek-flash');
@@ -251,12 +252,12 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         }
 
         progress(rotateWorkerId ? '正在分配新登记编号并重新登记' : '正在核对本机与授权工作目录');
-        if (!worker.enrollment) {
+        if (!worker.enrollment || ['revoked', 'expired', 'rejected'].includes(worker.enrollment.state)) {
             check();
             const beforeEnroll = currentData;
             let submitted: { enrollment?: { id?: string; registration?: { id?: string } } };
             try {
-                submitted = await local('worker/enroll', rotateWorkerId ? { rotateWorkerId: true } : {});
+                submitted = await local('worker/enroll', { rotateWorkerId, allowCodexYolo });
             } catch (err) {
                 const code = err instanceof Error ? err.message : '';
                 if (code === 'WORKER_ALREADY_REGISTERED'
@@ -292,6 +293,8 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         const match = (await api.listWorkerRegistrations()).find(r => r.id === worker.enrollment?.id);
         let item = await verifyRegistration(worker, identity, match);
         if (item.state === 'pending') {
+            if (!allowCodexYolo && item.registration.launchOptions?.agents.some(row =>
+                row.agent === 'codex' && row.permissionModes.includes('yolo'))) throw Error('approval');
             progress('正在批准这台电脑');
             check();
             item = await verifyRegistration(worker, identity, await api.approveWorkerRegistration(item));
@@ -842,6 +845,13 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                     <Text style={hint}>
                         状态：配对 {isPaired ? '✓' : '待完成'} · 登记批准 {isApproved ? '✓' : (worker.enrollment?.state || '待完成')} · Worker {isWorkerRunning ? '运行中 ✓' : (stopped ? '已手动停止' : '待启动')}
                     </Text>
+                    {!isApproved && <>
+                        <Text style={hint}>登记后可选 Codex 默认、只读、自动和工作区免询问模式。未指定时继承派活设置。</Text>
+                        <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowCodexYolo }}
+                            onPress={() => setAllowCodexYolo(value => !value)} style={{ paddingVertical: 8 }}>
+                            <Text style={body}>{allowCodexYolo ? '☑' : '☐'} 允许选择 yolo（全权限，无沙箱、无询问）</Text>
+                        </Pressable>
+                    </>}
                     {!modelReady ? (
                         <>
                             {button(stopped ? '确认重启本机并登录 Codex（推荐）' : '同意并启用这台电脑，登录 Codex（推荐）', () => void runOfficialLogin('codex', { autoContinueDot: false }), true, false, 'local-dot-enable-codex-btn')}
