@@ -582,6 +582,9 @@ export async function applyProviderRuntimeToState(stateDir, cfg = {}, stateOverr
         'env_key = "OPENAI_API_KEY"',
       );
     }
+    // This private CODEX_HOME doesn't inherit the desktop user's sandbox setup.
+    // A never-approve turn otherwise cannot run ordinary PowerShell pipelines.
+    if (process.platform === 'win32') lines.push('', '[windows]', 'sandbox = "unelevated"');
     await writePrivate(join(codexHome, 'config.toml'), lines.join('\n') + '\n');
     await writePrivate(join(stateDir, 'model.env.json'), JSON.stringify({
       OPENAI_API_KEY: apiKey,

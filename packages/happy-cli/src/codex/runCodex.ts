@@ -523,6 +523,7 @@ export async function runCodex(opts: {
     let turnOutcome: CodexTurnOutcome | null = null;
     let currentTurnId: string | null = null;
     let deniedTurn: string | null = null;
+    let stopAfterDenial = false;
     let tokenSpeedTracker = new CodexTokenSpeedTracker();
     const codexTextStream = new CodexSessionTextStream();
     let codexStartedSubagents = new Set<string>();
@@ -931,7 +932,8 @@ export async function runCodex(opts: {
         try {
             const pendingTurn = currentTurnId;
             const result = await permissionHandler.handleToolCall(params.callId, toolName, input);
-            if (result.decision === 'abort' && pendingTurn && pendingTurn === currentTurnId) deniedTurn = pendingTurn;
+            if (process.platform === 'win32' && readAutomationCreateBinding()
+                && result.decision === 'abort' && pendingTurn && pendingTurn === currentTurnId) deniedTurn = pendingTurn;
             logger.debug('[Codex] Permission result:', result.decision);
             return result.decision;
         } catch (error) {
@@ -951,6 +953,7 @@ export async function runCodex(opts: {
         if (deniedTurn && deniedTurn === currentTurnId && (msg.type === 'task_complete' || msg.type === 'turn_aborted')
             && (!msg.turn_id || msg.turn_id === deniedTurn) && getCodexTurnOutcome(msg).status !== 'failed') {
             msg = { ...msg, type: 'turn_aborted', status: 'cancelled' };
+            stopAfterDenial = true;
             deniedTurn = null;
         }
         logger.debug(`[Codex] Event: ${JSON.stringify(msg)}`);
@@ -1568,6 +1571,11 @@ export async function runCodex(opts: {
                 // The push endpoint derives its sequence from persisted messages.
                 // Persist the outcome before recording its attention event.
                 if (turnOutcome && !shouldExit) await session.flush();
+                // Control reserves the machine slot for interrupted live sessions.
+                // An explicit deny-and-stop ends this idle Worker child after its receipt.
+                if (stopAfterDenial && !pending && !inputHandlersPending && !messageQueue.size()
+                    && !communicationHandler?.hasPendingQuestions()) shouldExit = true;
+                stopAfterDenial = false;
                 const completed = (turnOutcome as CodexTurnOutcome | null)?.status === 'completed';
                 if (completed) completedThreadId = client.threadId;
                 emitReadyIfIdle({

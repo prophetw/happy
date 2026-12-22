@@ -370,9 +370,12 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
 
     async function ensureDotHostAndMaybeOpen(data: Local, intent: Local['launcherIntent'], openDotNow: boolean) {
         let ready = data;
+        // worker/start has written a fresh running intent. Respect any later manual stop.
+        if (ready.launcherIntent.workerDesired === 'stopped' &&
+            (intent.workerDesired !== 'stopped' || ready.launcherIntent.updatedAt !== intent.updatedAt)) throw Error('stopped');
         if (!ready.localHost?.sessionId || ready.localHost.error) {
             progress('正在启动本地 Dot 工作台');
-            await local('dot/start', { account, expectedIntent: intent });
+            await local('dot/start', { account, expectedIntent: ready.launcherIntent });
             for (let i = 0; i < 30 && (!ready.localHost?.sessionId || ready.localHost.error); i++) {
                 await wait(1200);
                 ready = await inspect(false);
