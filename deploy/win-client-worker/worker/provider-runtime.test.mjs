@@ -6,6 +6,7 @@ import http from 'node:http';
 import {
   bindHarnessProvider,
   buildLocalDotModelCatalog,
+  codexEnrollmentPolicy,
   deleteProviderProfile,
   loadProvidersState,
   runtimeEnvFilePath,
@@ -13,6 +14,18 @@ import {
   syncLocalDotModelCatalog,
   testProviderConnection,
 } from './provider-runtime.mjs';
+
+it('requires fresh consent to offer full access on re-enrollment and keeps model limits', () => {
+  const original = { agentSource: 'machine', agents: [] };
+  const initial = codexEnrollmentPolicy(original, false);
+  expect(initial.agents[0].permissionModes).toEqual(['default', 'read-only', 'auto', 'safe-yolo']);
+  expect(original.agents).toEqual([]);
+  initial.agents[0].models = ['selected'];
+  const allowed = codexEnrollmentPolicy(initial, true);
+  expect(allowed.agents[0].permissionModes).toContain('yolo');
+  expect(codexEnrollmentPolicy(allowed, false)).toEqual(initial);
+  expect(allowed.agents[0].permissionModes).toContain('yolo');
+});
 
 function startFixtureServer(handler) {
   return new Promise((resolve) => {

@@ -30,6 +30,7 @@ import {
   MODEL_PROVIDER_PRESETS,
   applyProviderRuntimeToState,
   bindHarnessProvider,
+  codexEnrollmentPolicy,
   deleteProviderProfile,
   loadProvidersState,
   runtimeEnvFilePath,
@@ -1710,11 +1711,7 @@ async function cmdEnroll(cfg, options = {}) {
   const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
   // Only propose the additional modes at enrollment. An already signed
   // registration (including a recovered receipt) remains authoritative.
-  const policy = registration.launchOptions;
-  if (policy?.agentSource === 'machine' && !policy.agents.some(row => row.agent === 'codex')) {
-    policy.agents.push({ agent: 'codex', models: [], modelSource: 'machine',
-      permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', ...(options.allowYolo ? ['yolo'] : [])] });
-  }
+  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.allowYolo);
   const persistEnrollment = async (enrollment) => {
     const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
     await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');

@@ -76,6 +76,7 @@ const hints: Record<string, string> = {
     pair: '配对未完成。请检查网络，稍后重试。如果已有请求，请等待该请求结束。',
     pair_canceled: '已取消切换账号。原账号本机绑定未被修改，你可以返回原账号继续使用。',
     approval: '登记未获确认。请在高级设置核对本机审批状态，再重试。',
+    permissionMismatch: '待批准登记与所选全权限范围不一致。请核对助手连接中的登记，需要更改时撤销旧申请后重新登记。',
     WORKER_ALREADY_REGISTERED: '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
     'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED': '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
     WORKER_REGISTRATION_CONFLICT: '当前登记编号已有待审批记录（可能是旧实例遗留或正在审批中）。不会覆盖或接管旧申请；可先刷新核对，或点击下方「分配新登记编号并继续登记」。',
@@ -293,8 +294,9 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         const match = (await api.listWorkerRegistrations()).find(r => r.id === worker.enrollment?.id);
         let item = await verifyRegistration(worker, identity, match);
         if (item.state === 'pending') {
-            if (!allowCodexYolo && item.registration.launchOptions?.agents.some(row =>
-                row.agent === 'codex' && row.permissionModes.includes('yolo'))) throw Error('approval');
+            const offersYolo = item.registration.launchOptions?.agents.some(row =>
+                row.agent === 'codex' && row.permissionModes.includes('yolo')) ?? false;
+            if (offersYolo !== allowCodexYolo) throw Error('permissionMismatch');
             progress('正在批准这台电脑');
             check();
             item = await verifyRegistration(worker, identity, await api.approveWorkerRegistration(item));

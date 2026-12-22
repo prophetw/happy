@@ -4,6 +4,18 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+// Only called when proposing a new signed Worker registration. Don't reuse a
+// previous full-access choice or change the other executors and model limits.
+export function codexEnrollmentPolicy(policy, allowYolo) {
+  if (policy?.agentSource !== 'machine') return policy;
+  const prior = policy.agents.find(row => row.agent === 'codex');
+  const codex = prior ?? { agent: 'codex', models: [], modelSource: 'machine',
+    permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] };
+  const permissionModes = codex.permissionModes.filter(mode => mode !== 'yolo');
+  if (allowYolo === true) permissionModes.push('yolo');
+  return { ...policy, agents: [...policy.agents.filter(row => row.agent !== 'codex'), { ...codex, permissionModes }] };
+}
+
 function resolveReasoningCatalog(model, context = {}) {
   const preset = String(context.preset || '').toLowerCase();
   const baseUrl = String(context.baseUrl || '').toLowerCase();
