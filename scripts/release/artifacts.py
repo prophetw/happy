@@ -25,6 +25,49 @@ RUNTIME = '21'
 SDK = Path(os.getenv('ANDROID_HOME', HOME / '.local/share/kid-talk-android/sdk')) / 'build-tools/36.0.0'
 LEGACY_APK = '121d47dead48d5d4d6b9695dde39fc490794bf5cde05205fcb4d274456954c82'
 FLASH = APP / 'scripts/flashListWeb.cjs'
+WINDOWS_HAPPY_PATHS = (
+    'deploy/win-client-worker',
+    'deploy/dot-single-host/model-catalog.mjs',
+    'packages/happy-wire/src',
+    'packages/happy-wire/package.json',
+    'packages/happy-wire/tsconfig.json',
+    'packages/happy-agent/src',
+    'packages/happy-agent/bin',
+    'packages/happy-agent/skills',
+    'packages/happy-agent/package.json',
+    'packages/happy-agent/tsconfig.json',
+    'packages/happy-cli/src',
+    'packages/happy-cli/bin',
+    'packages/happy-cli/scripts',
+    'packages/happy-cli/tools/archives',
+    'packages/happy-cli/package.json',
+    'packages/happy-cli/tsconfig.json',
+    'packages/happy-app/sources',
+    'packages/happy-app/assets',
+    'packages/happy-app/public',
+    'packages/happy-app/scripts',
+    'packages/happy-app/patches',
+    'packages/happy-app/app.config.js',
+    'packages/happy-app/metro.config.js',
+    'packages/happy-app/package.json',
+    'patches',
+    'scripts/postinstall.cjs',
+    'scripts/release/prepare.sh',
+    'package.json',
+    'pnpm-lock.yaml',
+    'pnpm-workspace.yaml',
+    '.npmrc',
+)
+# Self-referential download metadata updated after packaging must not trigger a Windows rebuild loop.
+WINDOWS_EXCLUDED_PATHS = (
+    'packages/happy-app/sources/sync/windowsRelease.json',
+)
+WINDOWS_PEER_PATHS = (
+    'src',
+    'package.json',
+    'pnpm-lock.yaml',
+    'tsconfig.json',
+)
 
 
 def require(ok, why):
@@ -182,6 +225,85 @@ def verify_windows_downloads(directory):
         file = directory / name
         require(file.is_file() and not file.is_symlink() and file.stat().st_size == pin['bytes']
                 and sha(file) == pin['sha256'], 'Windows download mismatch ' + name)
+
+
+def _matches_prefix(path, prefixes):
+    return any(path == p or path.startswith(p + '/') for p in prefixes)
+
+
+def _windows_change_category(path):
+    if _matches_prefix(path, ('deploy/win-client-worker', 'deploy/dot-single-host/model-catalog.mjs')):
+        return 'packaging'
+    if _matches_prefix(path, ('packages/happy-app',)):
+        return 'embedded-web'
+    if _matches_prefix(path, ('packages/happy-wire', 'packages/happy-agent', 'packages/happy-cli')):
+        return 'worker-cli'
+    return 'deps-patches'
+
+
+def _git_changed_files(repo, base_sha, target_sha, prefixes, excluded=()):
+    if not (repo and re.fullmatch('[a-f0-9]{40}', base_sha or '') and re.fullmatch('[a-f0-9]{40}', target_sha or '')):
+        return None, 'baseline_invalid'
+    if base_sha == target_sha:
+        return [], None
+    anc = subprocess.run(['git', 'merge-base', '--is-ancestor', base_sha, target_sha], cwd=repo, check=False)
+    if anc.returncode != 0:
+        return None, 'baseline_not_ancestor'
+    raw = output('git', 'diff', '--name-only', f'{base_sha}..{target_sha}', cwd=repo)
+    files = [
+        line.strip() for line in raw.splitlines()
+        if line.strip() and _matches_prefix(line.strip(), prefixes) and not _matches_prefix(line.strip(), excluded)
+    ]
+    return sorted(set(files)), None
+
+
+def windows_rebuild_plan(commit, peer, *, repo=ROOT, peer_repo=None, baseline_file=None, release_info=None, current_lock=None):
+    """Compare HEAD and peer TestLoop commit against the current delivered Windows release."""
+    bfile = Path(baseline_file) if baseline_file is not None else HOME / '.local/share/happy-releases/windows/current/release.json'
+    try:
+        meta = read(bfile)
+    except Exception:
+        return dict(needed=True, reason='no_baseline', baseline=None, happyChanged=[], peerChanged=[], categories=[], metadataPending=False)
+    base_sha = meta.get('sourceSHA', '')
+    base_peer = meta.get('testloop', '')
+    if meta.get('target') != 'windows' or not re.fullmatch('[a-f0-9]{40}', base_sha) or not re.fullmatch('[a-f0-9]{40}', base_peer):
+        return dict(needed=True, reason='invalid_baseline', baseline=None, happyChanged=[], peerChanged=[], categories=[], metadataPending=False)
+    base_version = '0.5.0-win-native+' + base_sha[:12]
+    info = release_info
+    if info is None:
+        try:
+            info = read(APP / 'sources/sync/windowsRelease.json')
+        except Exception:
+            info = None
+    metadata_pending = bool(info and info.get('version') != base_version)
+    baseline = dict(sourceSHA=base_sha, testloop=base_peer, version=base_version)
+    happy_changed, happy_err = _git_changed_files(repo, base_sha, commit, WINDOWS_HAPPY_PATHS, WINDOWS_EXCLUDED_PATHS)
+    if happy_err:
+        return dict(needed=True, reason=happy_err, baseline=baseline, happyChanged=[], peerChanged=[], categories=[], metadataPending=metadata_pending)
+    peer_changed, peer_err = _git_changed_files(peer_repo, base_peer, peer, WINDOWS_PEER_PATHS)
+    if peer_err:
+        return dict(needed=True, reason='peer_' + peer_err, baseline=baseline, happyChanged=happy_changed, peerChanged=[], categories=[], metadataPending=metadata_pending)
+    lock = current_lock if current_lock is not None else sha(repo / 'pnpm-lock.yaml')
+    categories = sorted({_windows_change_category(p) for p in happy_changed})
+    if peer_changed:
+        categories.append('peer-testloop')
+        categories.sort()
+    if lock != meta.get('lock'):
+        if 'deps-patches' not in categories:
+            categories.append('deps-patches')
+        categories.sort()
+        return dict(needed=True, reason='lock_changed', baseline=baseline, happyChanged=happy_changed,
+                    peerChanged=peer_changed, categories=categories, metadataPending=metadata_pending)
+    if happy_changed and peer_changed:
+        reason = 'happy_and_peer_changed'
+    elif happy_changed:
+        reason = 'happy_changed'
+    elif peer_changed:
+        reason = 'peer_changed'
+    else:
+        reason = 'no_changes'
+    return dict(needed=bool(happy_changed or peer_changed), reason=reason, baseline=baseline,
+                happyChanged=happy_changed, peerChanged=peer_changed, categories=categories, metadataPending=metadata_pending)
 
 
 def web(root, commit, live=False):

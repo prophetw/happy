@@ -87,6 +87,86 @@ class FailClosed(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     main.inventory(root, dev)
 
+    def test_windows_rebuild_plan(self):
+        def init_repo(path, files):
+            path.mkdir(parents=True)
+            subprocess.run(['git', 'init', '-q', path], check=True)
+            subprocess.run(['git', '-C', path, 'config', 'user.email', 't@example.com'], check=True)
+            subprocess.run(['git', '-C', path, 'config', 'user.name', 'Test'], check=True)
+            return commit_files(path, files, 'init')
+
+        def commit_files(path, files, msg):
+            for rel, content in files.items():
+                f = path / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(content)
+            subprocess.run(['git', '-C', path, 'add', '.'], check=True)
+            subprocess.run(['git', '-C', path, 'commit', '-q', '-m', msg], check=True)
+            return a.output('git', '-C', path, 'rev-parse', 'HEAD')
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            happy = root / 'happy'
+            peer = root / 'testloop'
+            base_h = init_repo(happy, {
+                'pnpm-lock.yaml': 'lock-v1\n',
+                'docs/note.md': 'v1\n',
+                'packages/happy-app/sources/sync/windowsRelease.json': '{"version":"old"}\n',
+                'packages/happy-app/sources/app/(app)/connect-mobile.tsx': 'v1\n',
+                'packages/happy-cli/src/daemon/run.ts': 'v1\n',
+                'deploy/win-client-worker/scripts/install.ps1': 'v1\n',
+                'patches/fix.cjs': 'v1\n',
+            })
+            base_p = init_repo(peer, {'src/windows-dot-task.ts': 'v1\n', 'README.md': 'v1\n'})
+            lock = a.sha(happy / 'pnpm-lock.yaml')
+            bfile = root / 'release.json'
+            bfile.write_text(json.dumps(dict(target='windows', sourceSHA=base_h, testloop=base_p, lock=lock)))
+            info = dict(version='0.5.0-win-native+' + base_h[:12])
+
+            # Missing baseline fails safe to rebuild.
+            self.assertEqual(
+                a.windows_rebuild_plan(base_h, base_p, repo=happy, peer_repo=peer, baseline_file=root / 'missing.json')['reason'],
+                'no_baseline',
+            )
+            # Docs and self-referential windowsRelease.json do not trigger a Windows rebuild loop.
+            head_h = commit_files(happy, {
+                'docs/note.md': 'v2\n',
+                'packages/happy-app/sources/sync/windowsRelease.json': '{"version":"new"}\n',
+            }, 'docs-and-metadata')
+            head_p = commit_files(peer, {'README.md': 'v2\n'}, 'peer-docs')
+            res = a.windows_rebuild_plan(head_h, head_p, repo=happy, peer_repo=peer, baseline_file=bfile,
+                                         release_info=dict(version='0.5.0-win-native+' + '0' * 12))
+            self.assertFalse(res['needed'])
+            self.assertEqual(res['reason'], 'no_changes')
+            self.assertTrue(res['metadataPending'])
+
+            # Packaging, embedded Web, Worker/CLI, deps/patches, and peer TestLoop src all trigger rebuild.
+            head_h = commit_files(happy, {
+                'deploy/win-client-worker/scripts/install.ps1': 'v2\n',
+                'packages/happy-app/sources/app/(app)/connect-mobile.tsx': 'v2\n',
+                'packages/happy-cli/src/daemon/run.ts': 'v2\n',
+                'patches/fix.cjs': 'v2\n',
+            }, 'happy-changes')
+            head_p = commit_files(peer, {'src/windows-dot-task.ts': 'v2\n'}, 'peer-change')
+            res = a.windows_rebuild_plan(head_h, head_p, repo=happy, peer_repo=peer, baseline_file=bfile, release_info=info)
+            self.assertTrue(res['needed'])
+            self.assertEqual(res['reason'], 'happy_and_peer_changed')
+            self.assertEqual(res['categories'], ['deps-patches', 'embedded-web', 'packaging', 'peer-testloop', 'worker-cli'])
+            self.assertFalse(res['metadataPending'])
+
+            # Non-ancestor baseline fails safe.
+            (root / 'non-anc.json').write_text(json.dumps(dict(target='windows', sourceSHA=head_h, testloop=base_p, lock=lock)))
+            res = a.windows_rebuild_plan(base_h, head_p, repo=happy, peer_repo=peer,
+                                         baseline_file=root / 'non-anc.json', release_info=info)
+            self.assertTrue(res['needed'])
+            self.assertEqual(res['reason'], 'baseline_not_ancestor')
+
+            # Lock hash mismatch triggers rebuild even when git diff has no file changes.
+            bfile.write_text(json.dumps(dict(target='windows', sourceSHA=base_h, testloop=base_p, lock='0' * 64)))
+            res = a.windows_rebuild_plan(base_h, base_p, repo=happy, peer_repo=peer, baseline_file=bfile, release_info=info)
+            self.assertTrue(res['needed'])
+            self.assertEqual(res['reason'], 'lock_changed')
+
 
 def candidate(directory):
     # These tests operate on private copies and never rewrite the original.

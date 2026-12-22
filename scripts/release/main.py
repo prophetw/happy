@@ -73,7 +73,20 @@ def source(args, publish=False):
             a.verify_windows_downloads(args.windows)
     if args.target == 'windows':
         require(sys.platform == 'linux' and os.uname().machine == 'x86_64' and shutil.which('zip'), 'Linux x64 + zip')
-        git('rev-parse', 'HEAD', cwd=PEER)
+        peer_commit = git('rev-parse', 'HEAD', cwd=PEER)
+        if args.action == 'plan':
+            plan = a.windows_rebuild_plan(commit, peer_commit, repo=ROOT, peer_repo=PEER)
+            base = plan['baseline']['version'] if plan['baseline'] else 'none'
+            cats = ','.join(plan['categories']) or 'none'
+            print(
+                f"windows rebuild: needed={str(plan['needed']).lower()} reason={plan['reason']} "
+                f"baseline={base} categories={cats} happyChanged={len(plan['happyChanged'])} "
+                f"peerChanged={len(plan['peerChanged'])} metadataPending={str(plan['metadataPending']).lower()}",
+                flush=True,
+            )
+            samples = [f'happy:{p}' for p in plan['happyChanged'][:5]] + [f'testloop:{p}' for p in plan['peerChanged'][:5]]
+            if samples:
+                print('windows changed sample:', ' '.join(samples), flush=True)
     if args.action == 'remote' or args.target in ('ios', 'testflight') or (
             args.target.endswith('-ota') and args.action == 'publish'):
         require(output('eas', '--version').startswith('eas-cli/22.6.0 '), 'Use EAS CLI 22.6.0')
