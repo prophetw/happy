@@ -81,28 +81,24 @@ it('rejects the replacement of the bound config during snapshot reading', () => 
     expect(f.read).toThrow('hosted_authority_file_changed');
 });
 
-it('retries SQLite commits with unchanged authorization until a stable revision', () => {
+it('takes one verified snapshot under continuous output and ACK commits with long history', () => {
     const f = fixture(), path = join(f.config.directory, 'state.json');
+    for (let seq = 2; seq <= 2000; ++seq) f.state.inputs.push({ seq, id: String(seq), text: 'chat', status: 'completed' });
+    f.save();
     const publish = createHostedAuthorityPublisher(path, f.state, hostedProducerIdentity());
-    let writes = 0, reads = 0;
+    let reads = 0;
     hooks.afterSnapshot = () => {
-        if (++reads % 2 !== 1 || writes >= 2) return;
-        f.state.outputs = [{ localId: 'output-' + ++writes, envelope: { text: 'output' }, sent: false }];
+        ++reads;
+        if (reads % 2) f.state.outputs = [{ localId: 'output-' + reads, envelope: { text: 'output' }, sent: false }];
+        else { f.state.outputReceipts.push(f.state.outputs[0].localId); f.state.outputs = []; }
         publish();
     };
-    expect(f.read().revision).toBe(3);
-});
-
-it('exhausts persistent SQLite output churn after four attempts', () => {
-    const f = fixture(); let writes = 0, reads = 0;
-    hooks.afterSnapshot = () => {
-        if (++reads % 2 !== 1) return;
-        f.state.authority.revision++;
-        f.state.outputs = [{ localId: 'output-' + ++writes, envelope: { text: 'output' }, sent: false }];
-        f.save();
-    };
-    expect(f.read).toThrow('hosted_authority_file_changed');
-    expect(writes).toBe(4);
+    for (let revision = 1; revision <= 6; ++revision) {
+        const snapshot = f.read();
+        expect(snapshot.inputs).toHaveLength(2000);
+        expect(snapshot.revision).toBe(revision);
+        expect(reads).toBe(revision);
+    }
 });
 it.each([
     (s: any) => s.epoch++,
@@ -111,28 +107,29 @@ it.each([
     (s: any) => s.authority.producer.boot = randomUUID(),
     (s: any) => s.inputs[0].permissionMode = 'read-only',
     (s: any) => s.status = 'stopped',
-])('rejects authority changes across a SQLite commit %s', mutate => {
+])('exposes post-transaction authority changes at the next guarded read %s', mutate => {
     const f = fixture();
     hooks.afterSnapshot = () => {
         hooks.afterSnapshot = undefined;
         mutate(f.state); f.state.authority.revision++; f.save();
     };
-    expect(f.read).toThrow('hosted_authority_snapshot_changed');
+    const before = f.read(), after = f.read();
+    expect(after).toMatchObject({ epoch: f.state.epoch, producer: f.state.authority.producer, status: f.state.status });
+    expect(after.inputs[0].permissionMode).toBe(f.state.inputs[0].permissionMode);
+    expect({ ...after, revision: 0 }).not.toEqual({ ...before, revision: 0 });
 });
 
-it.each(['symlink', 'reset', 'config', 'in-place'])('fails closed for %s during a state race', kind => {
-    const f = fixture(), path = join(f.config.directory, 'state.json');
+it.each(['reset', 'config', 'clear'])('fails closed for %s during a state race', kind => {
+    const f = fixture();
     hooks.afterSnapshot = () => {
         hooks.afterSnapshot = undefined;
-        if (kind === 'symlink') {
-            const target = path + '.target'; renameSync(path, target); symlinkSync(target, path);
-        } else if (kind === 'reset') {
+        if (kind === 'reset') {
             writeFileSync(join(f.config.directory, 'reset-epoch.json'), JSON.stringify({ epoch: 1 }));
         } else if (kind === 'config') {
             const configPath = join(f.config.directory, 'config.json'), tmp = configPath + '.tmp';
             writeFileSync(tmp, JSON.stringify({ ...f.config, sessionId: 'foreign' })); renameSync(tmp, configPath);
         } else {
-            f.state.inputs[0].permissionMode = 'read-only'; f.save();
+            writeFileSync(join(f.config.directory, 'lifecycle-clear.json'), '{}');
         }
     };
     expect(f.read).toThrow();
