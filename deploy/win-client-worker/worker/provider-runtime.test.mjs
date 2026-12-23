@@ -27,6 +27,17 @@ it('requires fresh consent to offer full access on re-enrollment and keeps model
   expect(allowed.agents[0].permissionModes).toContain('yolo');
 });
 
+it('keeps Claude and Codex consents independent across signed proposals', () => {
+  const original = { agentSource: 'machine', agents: [] };
+  const allowed = codexEnrollmentPolicy(original, false, true, true);
+  expect(allowed.agents[0].permissionModes).not.toContain('yolo');
+  expect(allowed.agents[1].permissionModes).toEqual(['default', 'auto', 'acceptEdits', 'plan', 'bypassPermissions']);
+  expect(codexEnrollmentPolicy(allowed, true).agents[1].permissionModes).toEqual(['default']);
+  expect(codexEnrollmentPolicy(original, true, false, true).agents[1].permissionModes).toEqual(['default', 'bypassPermissions']);
+  const fixed = { ...original, agentSource: 'explicit' };
+  expect(codexEnrollmentPolicy(fixed, true, true, true)).toBe(fixed);
+});
+
 function startFixtureServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);

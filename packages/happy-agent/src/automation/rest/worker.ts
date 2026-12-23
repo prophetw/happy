@@ -30,7 +30,7 @@ import type { Job } from './gateway';
 import { readRemoteRef } from './remoteRef';
 import { remoteRefQuerySchema, type RemoteRefPins } from './remoteRefSchema';
 import { SessionProcessProofs, readHostProcess, retirementProcessProof, type LinuxProcessIdentity } from './sessionProcessProofs';
-import { sameHostPath } from './win32Process';
+import { isWin32HostOrTest, sameHostPath } from './win32Process';
 import { isSleepWorkspace, pinTaskSleepDirectory, pinnedTaskInspection, verifyTaskInspection, verifyTaskSleepDirectory } from './taskSleepWorkspace';
 import { workspaceIdleCloseFenced } from './workspaceIdleProof';
 import { reclaimRequestFenced, wakeWorkspaceReclaim } from './workspaceReclaimRequests';
@@ -325,11 +325,16 @@ export class ScopedWorker {
     }): Promise<Observation & { sourceSession: { id: string; metadata: unknown; daemonProcessID?: number } }> {
         const session = options.session ?? await this.localSession(sessionID), machine = (await this.transport.machines()).find(m => m.id === this.registration.machineID);
         if (!machine) throw new ApiError('MACHINE_UNAVAILABLE', 503);
-        const process = await this.transport.rpc(machine, { version: 1, operation: 'status', sessionID });
-        const state = String(process.process ?? 'unknown');
+        // On Windows a recovered process check synchronously queries the OS.
+        // Discovery only needs it if the message scan finds work to adopt.
+        // Existing leases still corroborate before reading, including on failure.
+        const deferred = options.discovery && isWin32HostOrTest();
+        const readState = async () => String((await this.transport.rpc(machine,
+            { version: 1, operation: 'status', sessionID })).process ?? 'unknown');
+        let state = deferred ? 'unknown' : await readState();
         if (options.discovery && state === 'stopped') return { process: state, cursor: 0, sourceSession: session };
-        const proof = this.schedulingProof(session, state);
-        options.checkProcess?.(state, proof.sessionOwnerVerified);
+        let proof = deferred ? undefined : this.schedulingProof(session, state);
+        if (proof) options.checkProcess?.(state, proof.sessionOwnerVerified);
         const metadata = session.metadata as { machineId?: unknown; hostPid?: unknown; path?: unknown } | null;
         const binding = hash(canonicalBody({ machineID: metadata?.machineId, pid: metadata?.hostPid, path: metadata?.path,
             encryption: session.encryption ? { variant: session.encryption.variant, key: Buffer.from(session.encryption.key).toString('base64') } : undefined }));
@@ -358,6 +363,12 @@ export class ScopedWorker {
                 this.legacyObservations.set(sessionID, { binding, sessionSeq: session.seq, cursor: next, turnID, outcome, lastInput, lastTurn, lastTurnActivitySeq });
                 if (this.legacyObservations.size > 1000) this.legacyObservations.delete(this.legacyObservations.keys().next().value!);
                 const pendingInput = lastInput > lastTurn;
+                if (deferred) {
+                    if (!pendingInput && outcome !== 'running') return { process: state, cursor: next, sourceSession: session };
+                    state = await readState();
+                    if (state === 'stopped') return { process: state, cursor: next, sourceSession: session };
+                    proof = this.schedulingProof(session, state);
+                }
                 if (!pendingInput && outcome === 'running' && turnID) {
                     const stopped = this.queue.stoppedTurnsForSession(sessionID).get(turnID);
                     if (stopped && lastInput <= stopped.cursor && Math.max(lastTurn, lastTurnActivitySeq) <= stopped.cursor) {
@@ -2064,7 +2075,7 @@ export class ScopedWorker {
             });
             if (!workspace.retirement && (result as any).data.process === 'running') {
                 // A corroboration cache failure cannot replace a confirmed create receipt.
-                try { this.processProofs.recordRunning(await this.localSession((result as any).data.sessionID), 'running'); } catch { /* Missing proof keeps later recovery conservative. */ }
+                try { this.schedulingProof(await this.localSession((result as any).data.sessionID), 'running'); } catch { /* Missing proof keeps later recovery conservative. */ }
             }
             let reclaimPolicy: Awaited<ReturnType<ReclaimPolicyLookup>> | undefined;
             if ((command.method === 'tasks.create' || command.method === 'requests.get')

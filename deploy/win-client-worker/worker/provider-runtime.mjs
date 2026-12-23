@@ -5,15 +5,24 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 // Only called when proposing a new signed Worker registration. Don't reuse a
-// previous full-access choice or change the other executors and model limits.
-export function codexEnrollmentPolicy(policy, allowYolo) {
+// previous full-access choice. Keep model limits and unrelated executors.
+export function codexEnrollmentPolicy(policy, allowYolo, claudeModes = false, claudeBypass = false) {
   if (policy?.agentSource !== 'machine') return policy;
   const prior = policy.agents.find(row => row.agent === 'codex');
   const codex = prior ?? { agent: 'codex', models: [], modelSource: 'machine',
     permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] };
   const permissionModes = codex.permissionModes.filter(mode => mode !== 'yolo');
   if (allowYolo === true) permissionModes.push('yolo');
-  return { ...policy, agents: [...policy.agents.filter(row => row.agent !== 'codex'), { ...codex, permissionModes }] };
+  const agents = policy.agents.filter(row => row.agent !== 'codex' && row.agent !== 'claude');
+  agents.push({ ...codex, permissionModes });
+  const claude = policy.agents.find(row => row.agent === 'claude');
+  if (claude || claudeModes === true || claudeBypass === true) {
+    const modes = ['default'];
+    if (claudeModes === true) modes.push('auto', 'acceptEdits', 'plan');
+    if (claudeBypass === true) modes.push('bypassPermissions');
+    agents.push({ ...(claude ?? { agent: 'claude', models: [], modelSource: 'machine' }), permissionModes: modes });
+  }
+  return { ...policy, agents };
 }
 
 function resolveReasoningCatalog(model, context = {}) {

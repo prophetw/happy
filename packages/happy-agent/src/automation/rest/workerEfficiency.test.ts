@@ -6,6 +6,7 @@ import { canonicalBody } from './auth';
 import { HTTPWorkerRunner, ScopedWorker } from './worker';
 import { ApiError, type Connection, type WorkerRegistration } from './schema';
 import { methods } from '../control';
+import { setWin32ProcessProviderForTests } from './win32Process';
 import { hash } from '../journal';
 import type { DecryptedSession } from '../../api';
 import type { MessagePage, Transport } from '../relay';
@@ -528,4 +529,19 @@ it('does not commit partial observeTask cursors on failure and invalidates cache
     vi.mocked(f.transport.messages).mockClear();
     await f.worker.scheduler.tick();
     expect(vi.mocked(f.transport.messages).mock.calls.map(call => call[1])).toEqual([250, 350]);
+});
+
+it('defers Windows discovery probes for idle sessions but verifies a new active turn before adoption', async () => {
+    const f = fixture(), worker = f.worker(), session = f.session('idle');
+    setWin32ProcessProviderForTests({ querySnapshotSync: () => null, querySnapshotAsync: async () => null });
+    try {
+        f.histories.set(session.id, [input(1), turn(2, 'old'), turn(3, 'old', 'completed')]);
+        await worker.tick();
+        expect(f.transport.rpc).not.toHaveBeenCalled();
+        f.histories.get(session.id)!.push(input(4), turn(5, 'fresh'));
+        await worker.tick();
+        expect(f.transport.rpc).toHaveBeenCalledTimes(1);
+        expect(worker.queue.tasks()).toMatchObject([{ sessionID: session.id, turnID: 'fresh' }]);
+        expect(f.transport.send).not.toHaveBeenCalled();
+    } finally { setWin32ProcessProviderForTests(null); }
 });

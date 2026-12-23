@@ -356,6 +356,22 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                 })}
                 {agent.permissionModes.length > 0 && <View style={[styles.permissions, { borderTopColor: theme.colors.divider }]}>
                     <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>可用于 Dot 的权限模式</Text>
+                    {agent.agent === 'codex' && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
+                        Workspace（safe-yolo）在工作区沙箱内免询问。YOLO 关闭沙箱和审批，允许使用当前系统账号的全部权限。
+                    </Text>}
+                    {agent.agent === 'claude' && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
+                        Claude Code 使用独立的权限模式。bypassPermissions 跳过审批。{isLocalDotWeb() ? 'Windows 本机 Dot 只派发 Codex。' : ''}
+                    </Text>}
+                    {(agent.agent === 'codex' || agent.agent === 'claude') && !agent.permissionModes.some(mode =>
+                        mode.key === (agent.agent === 'codex' ? 'yolo' : 'bypassPermissions')) && <View style={{ gap: 6 }}>
+                        <Text style={[styles.body, { color: theme.colors.text }]}>
+                            {agent.agent === 'codex' ? 'YOLO 全权限' : 'Claude 跳过审批'}未开放。当前执行器、Worker 登记或连接授权未提供此模式。
+                            {isLocalDotWeb() ? '本机旧登记需先等任务结束，在本机控制台停止 Worker，进入助手连接核对指纹并撤销旧登记，再从本机引导勾选相应权限、重新启用。请勿重置。' : '请在执行机核对登记和授权范围。'}
+                        </Text>
+                        {isLocalDotWeb() && <Pressable accessibilityRole="link" onPress={() => location.assign('/client-setup')}>
+                            <Text style={[styles.body, { color: theme.colors.textLink }]}>打开本机控制台</Text>
+                        </Pressable>}
+                    </View>}
                     {!agent.effectivePermission && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
                         {agent.label} 当前不能派发。请恢复系统默认权限，或明确选择一个已授权的可见权限。
                     </Text>}

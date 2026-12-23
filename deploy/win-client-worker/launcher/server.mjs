@@ -1195,6 +1195,8 @@ function renderSetupHtml(cfg, localOrigin) {
       <button class="secondary" onclick="enrollWorker()">Dot 派活需要登记本机</button>
       <a class="btn secondary" href="/settings/automation">核对并批准 Control 登记</a>
     </div>
+    <div class="sub">需选全权限？先等本机工作结束并停止 Worker，前往「核对并批准 Control 登记」核对指纹、撤销旧登记，再到
+      <a href="/local-dot">本机引导</a> 勾选所需权限并重新启用。直接申请登记只提供基础权限。无需重置或换号。</div>
     <div id="actionMsg" class="msg"></div>
     <div id="pairBox" style="margin-top:10px;display:none;" class="check">
       <div><strong>等待你在 Happy Web 批准本机绑定：</strong><span id="pairText"></span></div>
@@ -2121,7 +2123,9 @@ function localHostStatus(cfg, worker, dotSession) {
     process.kill(state.pid, 0);
     if (dotSession) {
       const execution = state.executions?.[dotSession];
-      return typeof execution === 'string' ? { execution, account: worker.status.userID, workspace: state.workspaceId } : null;
+      const phase = state.phases?.[dotSession];
+      if (typeof execution !== 'string' && typeof phase !== 'string') return null;
+      return { execution, phase, account: worker.status.userID, workspace: state.workspaceId };
     }
     return {
       workspaceId: state.workspaceId,
@@ -2351,6 +2355,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req).catch(() => ({}));
       const enrollArgs = body?.rotateWorkerId ? ['enroll', '--rotate-worker-id'] : ['enroll'];
       if (body?.allowCodexYolo === true) enrollArgs.push('--allow-codex-yolo');
+      if (body?.allowClaudeModes === true) enrollArgs.push('--allow-claude-modes');
+      if (body?.allowClaudeBypass === true) enrollArgs.push('--allow-claude-bypass');
       await runWorkerBootstrap(cfg, enrollArgs, 25000);
       const { enrollment } = readWorkerSummaryFiles();
       sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });

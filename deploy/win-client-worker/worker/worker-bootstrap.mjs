@@ -19,7 +19,8 @@
 import { writeFileSync, renameSync, accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, execFileSync } from 'node:child_process';
 import os from 'node:os';
 import tls from 'node:tls';
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
@@ -189,21 +190,20 @@ function repairWindowsPrivateStateAcl(dirPath, { verifyOnly = false, createIfMis
       `$res = Repair-WindowsPrivateStateAcl -DirPath $env:HAPPY_ACL_TARGET ${verifyOnly ? '-VerifyOnly' : ''} ${createIfMissing ? '-CreateIfMissing' : ''}`,
       `$res | ConvertTo-Json -Depth 6 -Compress`,
     ].join('; ');
-    const out = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
-      {
-        encoding: 'utf8',
-        timeout: 20000,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: {
-          ...process.env,
-          HAPPY_ACL_HELPER: helperPath,
-          HAPPY_ACL_TARGET: dirPath,
-        },
-      },
-    ).trim();
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd];
+    const options = {
+      encoding: 'utf8',
+      timeout: 45000,
+      windowsHide: true,
+      env: { ...process.env, HAPPY_ACL_HELPER: helperPath, HAPPY_ACL_TARGET: dirPath },
+    };
+    // A populated Codex home can contain thousands of files. Do not stall
+    // worker heartbeats or the Relay connection during the full startup audit.
+    if (verifyOnly) {
+      return promisify(execFile)('powershell.exe', args, { ...options, timeout: 90000 })
+        .then(({ stdout }) => ({ method: 'ntfs-dotnet-acl', ...JSON.parse(stdout) }));
+    }
+    const out = execFileSync('powershell.exe', args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
     const parsed = JSON.parse(out);
     return { method: 'ntfs-dotnet-acl', ...parsed };
   }
@@ -1561,7 +1561,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
     }
     const accountFiles = ['dot-enabled.json', 'dot-status.json', 'providers.json', 'provider-secrets.json',
       'model.env.json', 'runtime-env.json', 'worker.json', join('happy', 'sessions.json'), join('happy', 'testloop-sessions.json')];
-    if (IS_WIN) verifyHostAcl(cfg, stateDir);
+    if (IS_WIN) await verifyHostAcl(cfg, stateDir);
     const backup = await backupExistingStateFiles(stateDir, 'rebind-account', [
       ...accountFiles,
       'owner.json',
@@ -1711,7 +1711,7 @@ async function cmdEnroll(cfg, options = {}) {
   const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
   // Only propose the additional modes at enrollment. An already signed
   // registration (including a recovered receipt) remains authoritative.
-  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.allowYolo);
+  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.allowYolo, options.claudeModes, options.claudeBypass);
   const persistEnrollment = async (enrollment) => {
     const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
     await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
@@ -1933,15 +1933,15 @@ function dotBinding(cfg, registration) {
   return JSON.stringify([cfg.remoteOrigin, registration.userID, registration.machineID, registration.id, registration.projects[0].directory]);
 }
 
-function verifyHostAcl(cfg, stateDir) {
-  const audit = repairWindowsPrivateStateAcl(stateDir, { verifyOnly: true, cfg });
+async function verifyHostAcl(cfg, stateDir) {
+  const audit = await repairWindowsPrivateStateAcl(stateDir, { verifyOnly: true, cfg });
   if (!audit.ok || audit.method !== 'ntfs-dotnet-acl' || audit.skippedReparsePoints?.length) throw Error('STATE_ACL_EPERM');
 }
 
 async function cmdEnableDot(cfg, account) {
   if (!IS_WIN) throw Error('WINDOWS_REQUIRED');
   const stateDir = ensurePrivateStateDir(cfg);
-  verifyHostAcl(cfg, stateDir);
+  await verifyHostAcl(cfg, stateDir);
   const owner = await readPrivateJson(join(stateDir, 'owner.json'));
   const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
   const access = await readPrivateJson(join(stateDir, 'happy', 'access.key'));
@@ -1998,7 +1998,7 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
     try {
       if (existsSync(marker) && (await readPrivateJson(marker))?.binding === binding) {
         if (!aclVerified) {
-          verifyHostAcl(cfg, stateDir);
+          await verifyHostAcl(cfg, stateDir);
           aclVerified = true;
         }
         const { runLocalHost } = await importLocalModule(join(runtimeRoot, 'testloop.mjs'));
@@ -2206,7 +2206,9 @@ try {
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
-  else if (cmd === 'enroll') await cmdEnroll(cfg, { allowYolo: flags['allow-codex-yolo'] === true, rotateWorkerId: Boolean(flags['rotate-worker-id']) });
+  else if (cmd === 'enroll') await cmdEnroll(cfg, { allowYolo: flags['allow-codex-yolo'] === true,
+    claudeModes: flags['allow-claude-modes'] === true, claudeBypass: flags['allow-claude-bypass'] === true,
+    rotateWorkerId: Boolean(flags['rotate-worker-id']) });
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
   else if (cmd === 'save-provider') await cmdSaveProvider(cfg, flags['payload-file']);

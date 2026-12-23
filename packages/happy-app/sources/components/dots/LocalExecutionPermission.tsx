@@ -6,15 +6,29 @@ import { sync } from '@/sync/sync';
 import { sessionAllow, sessionDeny } from '@/sync/ops';
 import { local } from '@/sync/windowsDot';
 
-async function executionFor(dot: string, workspace: string): Promise<string> {
+const phases = new Map([
+    ['received', 'Dot 已收到消息，正在判断是否需要派活'],
+    ['preparing', '正在准备派活，核对授权和执行会话'],
+    ['sending', '执行会话已创建，正在核对发送回执'],
+    ['checking', '回执暂未确认，正在核对原请求，请勿重复发送'],
+    ['queued', 'Worker 已接单，正在排队'],
+    ['blocked', 'Worker 已接单，执行受阻，请查看工作详情'],
+    ['delivered', '任务已送达，等待执行回合'],
+    ['executing', 'Worker 已开始执行，等待结果'],
+    ['paused', '已暂停查询，请查看原工作回执'],
+]);
+
+async function executionFor(dot: string, workspace: string) {
     const { binding } = await local('dot/execution?dot=' + encodeURIComponent(dot));
     return binding && binding.account === storage.getState().profile.id && binding.workspace === workspace
-        && typeof binding.execution === 'string' ? binding.execution : '';
+        ? { target: typeof binding.execution === 'string' ? binding.execution : '', phase: phases.get(binding.phase) }
+        : { target: '', phase: undefined };
 }
 
 export function LocalExecutionPermission({ dot, workspace }: { dot: string; workspace: string }) {
     const { theme: { colors } } = useUnistyles();
     const [target, setTarget] = React.useState('');
+    const [phase, setPhase] = React.useState<string>();
     const [sending, setSending] = React.useState('');
     const [error, setError] = React.useState('');
     const session = useSession(target);
@@ -25,17 +39,20 @@ export function LocalExecutionPermission({ dot, workspace }: { dot: string; work
             try {
                 if (document.visibilityState !== 'visible') return;
                 const next = await executionFor(dot, workspace);
-                if (next && !closed) await sync.ensureSessionReady(next);
-                if (!closed) setTarget(next);
-            } catch { if (!closed) setTarget(''); }
-            finally { if (!closed) timer = setTimeout(poll, 2500); }
+                if (closed) return;
+                setPhase(next.phase);
+                if (next.target) await sync.ensureSessionReady(next.target);
+                if (!closed) setTarget(next.target);
+            } catch { if (!closed) { setTarget(''); setPhase(undefined); } }
+            finally { if (!closed) timer = setTimeout(poll, 900); }
         }
         void poll();
         return () => { closed = true; clearTimeout(timer); };
     }, [dot, workspace]);
 
     const pending = Object.entries(session?.agentState?.requests ?? {}).find(([id]) => !session?.agentState?.completedRequests?.[id]);
-    if (!pending || !target) return null;
+    if (!pending || !target) return phase ? <Text accessibilityLiveRegion="polite"
+        style={{ color: colors.textSecondary, paddingHorizontal: 14, paddingVertical: 6 }}>{phase}</Text> : null;
     const [id, request] = pending;
     const raw = JSON.stringify(request.arguments, null, 2);
     const args = request.arguments;
@@ -51,7 +68,7 @@ export function LocalExecutionPermission({ dot, workspace }: { dot: string; work
         setSending(id);
         try {
             // Re-check the local journal and the exact encrypted request on click.
-            if (await executionFor(dot, workspace) !== target) throw Error();
+            if ((await executionFor(dot, workspace)).target !== target) throw Error();
             const state = storage.getState().sessions[target]?.agentState;
             const fresh = state?.requests?.[id];
             if (!fresh || state?.completedRequests?.[id] || fresh.tool !== request.tool

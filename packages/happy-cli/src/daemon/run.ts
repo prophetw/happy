@@ -2345,6 +2345,12 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
         return readyTaskSleep(session, metadata as Metadata, machineId, sleepRelayUrl) ?? 'pending';
       },
       localSessionStopped: sessionID => {
+        // A live PID can only prevent a "stopped" shortcut. Never use it as
+        // proof of ownership. Adoption/dispatch still validate the handoff.
+        if (process.platform === 'win32') {
+          const candidate = findTrackedSessionById(sessionID);
+          if (candidate?.handoff && isPidAlive(candidate.pid)) return false;
+        }
         const state = observeAutomationSession(sessionID);
         if (state !== 'unknown') return state === 'stopped';
         const tracked = findTrackedSessionById(sessionID);

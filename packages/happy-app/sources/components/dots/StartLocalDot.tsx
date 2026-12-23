@@ -116,6 +116,8 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [busy, progress] = React.useState('正在检查本机');
     const [error, warn] = React.useState('');
     const [showApiKeyForm, setShowApiKeyForm] = React.useState(false);
+    const [allowClaudeModes, setAllowClaudeModes] = React.useState(false);
+    const [allowClaudeBypass, setAllowClaudeBypass] = React.useState(false);
     const [allowCodexYolo, setAllowCodexYolo] = React.useState(false);
     const [projectDirInput, setProjectDirInput] = React.useState('');
     const [base, setBase] = React.useState('https://api.deepseek.com');
@@ -258,7 +260,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             const beforeEnroll = currentData;
             let submitted: { enrollment?: { id?: string; registration?: { id?: string } } };
             try {
-                submitted = await local('worker/enroll', { rotateWorkerId, allowCodexYolo });
+                submitted = await local('worker/enroll', { rotateWorkerId, allowCodexYolo, allowClaudeModes, allowClaudeBypass });
             } catch (err) {
                 const code = err instanceof Error ? err.message : '';
                 if (code === 'WORKER_ALREADY_REGISTERED'
@@ -296,7 +298,11 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         if (item.state === 'pending') {
             const offersYolo = item.registration.launchOptions?.agents.some(row =>
                 row.agent === 'codex' && row.permissionModes.includes('yolo')) ?? false;
-            if (offersYolo !== allowCodexYolo) throw Error('permissionMismatch');
+            const modes = item.registration.launchOptions?.agents.find(row => row.agent === 'claude')?.permissionModes ?? [];
+            if (offersYolo !== allowCodexYolo || modes.includes('bypassPermissions') !== allowClaudeBypass
+                || ['auto', 'acceptEdits', 'plan'].some(mode => modes.includes(mode) !== allowClaudeModes)) {
+                throw Error('permissionMismatch');
+            }
             progress('正在批准这台电脑');
             check();
             item = await verifyRegistration(worker, identity, await api.approveWorkerRegistration(item));
@@ -851,10 +857,19 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                         状态：配对 {isPaired ? '✓' : '待完成'} · 登记批准 {isApproved ? '✓' : (worker.enrollment?.state || '待完成')} · Worker {isWorkerRunning ? '运行中 ✓' : (stopped ? '已手动停止' : '待启动')}
                     </Text>
                     {!isApproved && <>
-                        <Text style={hint}>登记后可选 Codex 默认、只读、自动和工作区免询问模式。未指定时继承派活设置。</Text>
+                        <Text style={hint}>Codex 默认提供 Default、Read、Auto 和 Workspace（工作区沙箱内免询问）。以下授权允许账号在此机选用对应模式，请核对账号默认值。</Text>
                         <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowCodexYolo }}
                             onPress={() => setAllowCodexYolo(value => !value)} style={{ paddingVertical: 8 }}>
-                            <Text style={body}>{allowCodexYolo ? '☑' : '☐'} 允许选择 yolo（全权限，无沙箱、无询问）</Text>
+                            <Text style={body}>{allowCodexYolo ? '☑' : '☐'} 允许选择 Codex yolo（全权限，无沙箱、无询问）</Text>
+                        </Pressable>
+                        <Text style={hint}>Claude 独立授权，需安装可用的 Claude Code。本机 Windows Dot 目前只派发 Codex。</Text>
+                        <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowClaudeModes }}
+                            onPress={() => setAllowClaudeModes(value => !value)} style={{ paddingVertical: 8 }}>
+                            <Text style={body}>{allowClaudeModes ? '☑' : '☐'} 允许 Claude 自动审查、自动接受编辑和计划模式</Text>
+                        </Pressable>
+                        <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowClaudeBypass }}
+                            onPress={() => setAllowClaudeBypass(value => !value)} style={{ paddingVertical: 8 }}>
+                            <Text style={body}>{allowClaudeBypass ? '☑' : '☐'} 允许 Claude bypassPermissions（跳过权限询问）</Text>
                         </Pressable>
                     </>}
                     {!modelReady ? (

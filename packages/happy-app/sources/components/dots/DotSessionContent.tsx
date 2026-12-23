@@ -1005,10 +1005,12 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                             <DotChoicePicker title="本次派活权限" value={oncePermission ?? ''}
                                 label={'本次权限 · ' + (oncePermission ?? '继承 ' + dispatchConfig.localCodex.defaultPermissionMode)}
                                 choices={[{ key: '', label: '继承派活设置' }, ...dispatchConfig.localCodex.permissionModes.map(key =>
-                                    ({ key, label: key === 'yolo' ? 'yolo（全权限，无沙箱）' : key }))]}
+                                    ({ key, label: key === 'yolo' ? 'YOLO（全权限，无沙箱、无询问）' : key === 'safe-yolo' ? 'Workspace（工作区沙箱内免询问）' : key }))]}
                                 disabled={dispatchConfigLoading}
                                 invalid={!!oncePermission && !dispatchConfig.localCodex.permissionModes.includes(oncePermission)}
                                 onSelect={value => setOncePermission(value || undefined)} />
+                            {isLocalDotWeb() && !dispatchConfig.localCodex.permissionModes.includes('yolo') &&
+                                action('YOLO 全权限未开放 · 核对派活设置', () => location.assign('/settings/dispatch-models'), false, true)}
                         </View> : simple && !dispatchOverride ? (isLocalDotWeb() ? <View style={{ paddingHorizontal: 12, paddingVertical: 4 }}>
                             {action(dispatchConfigLoading ? '正在读取派活权限…' : '重新读取派活权限',
                                 () => void refreshDispatchConfig(), dispatchConfigLoading || !data.ready, true)}
