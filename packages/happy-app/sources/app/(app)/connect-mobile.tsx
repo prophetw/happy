@@ -440,7 +440,8 @@ function ConnectMobileWeb() {
                                 <View style={styles.row}>
                                     <DownloadLink url={windows.zip.url} label="下载 Windows ZIP" testID="windows-zip" />
                                 </View>
-                                <Text selectable style={styles.bodyText}>解压后打开 happy-win 文件夹，双击 Install-Happy-Windows.cmd。默认安装无需 WSL2。</Text>
+                                <Text selectable style={styles.bodyText}>解压后在 happy-win 中双击 Install-Happy-Windows.cmd。首次或配对不完整时显示本机引导，配置完成后直达正式 Web。升级请沿用原安装目录。</Text>
+                                <Text selectable style={styles.bodyText}>本机配置：双击解压或安装目录的 Open-Happy-Console.cmd，或在这台电脑上打开「设置 → Windows 本机配置」。</Text>
                                 <View style={styles.divider} />
                                 <View style={styles.row}>
                                     <DownloadLink url={windows.wsl.url} label="可选 WSL2 组件" testID="windows-wsl" secondary />

@@ -69,6 +69,57 @@ function formatBuildSubtitle(buildConfig: BuildConfig): string | undefined {
     ].filter(Boolean).join(' / ');
 }
 
+function WindowsSetupItem() {
+    const { theme: { colors } } = useUnistyles();
+    const [expanded, setExpanded] = React.useState(false);
+    const [port, setPort] = React.useState('18765');
+    const valid = /^\d{4,5}$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535;
+    const windows = typeof navigator !== 'undefined' && /Windows NT/i.test(navigator.userAgent);
+    const hint = { color: colors.textSecondary, fontSize: 14, lineHeight: 21 };
+
+    return (
+        <>
+            <Item
+                testID="settings-local-setup-entry"
+                title="Windows 本机配置"
+                subtitle="配对电脑、设置模型和管理 Worker"
+                icon={<Ionicons name="desktop-outline" size={29} color="#007AFF" />}
+                onPress={() => {
+                    if (isLocalClientWeb() && ['127.0.0.1', 'localhost'].includes(window.location.hostname)) {
+                        openLocalClientSetup();
+                    } else {
+                        setExpanded(value => !value);
+                    }
+                }}
+            />
+            {expanded && (
+                <View style={{ paddingHorizontal: 20, paddingVertical: 14, gap: 10, borderBottomWidth: 1, borderColor: colors.divider }}>
+                    <Text selectable style={hint}>请在安装 Happy 的 Windows 电脑上操作。手机或其他电脑无法打开那台电脑的本机设置。</Text>
+                    {windows && (
+                        <>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+                                <Text style={{ color: colors.text }}>本机端口</Text>
+                                <input aria-label="本机端口" value={port} inputMode="numeric"
+                                    onChange={e => setPort(e.target.value)}
+                                    style={{ width: 76, padding: 9, fontSize: 16, color: colors.text, background: colors.surface, border: '1px solid ' + colors.divider, borderRadius: 8 }} />
+                                {valid ? (
+                                    // Navigate on a user gesture. Never probe local APIs from the public site.
+                                    <a href={`http://127.0.0.1:${Number(port)}/client-setup`} target="_blank" rel="noopener noreferrer"
+                                        style={{ background: colors.button.primary.background, color: colors.button.primary.tint, padding: '10px 16px', borderRadius: 9, textDecoration: 'none' }}>
+                                        打开本机控制台 ↗
+                                    </a>
+                                ) : <Text style={{ color: colors.textDestructive }}>请输入 1024 至 65535 的端口号</Text>}
+                            </View>
+                            <Text selectable style={hint}>端口默认 18765，实际值见安装目录 Status-Happy.cmd 的 Console URL。服务未启动、连接失败或浏览器拦截时，请使用下方脚本。</Text>
+                        </>
+                    )}
+                    <Text selectable style={hint}>双击 happy-win 或安装目录里的 Open-Happy-Console.cmd，自动启动并打开本机配置。未安装请先到「下载与访问」获取 Windows 包。</Text>
+                </View>
+            )}
+        </>
+    );
+}
+
 export const SettingsView = React.memo(function SettingsView({
     topContentInset = 0,
     bottomContentInset = 0,
@@ -247,15 +298,7 @@ export const SettingsView = React.memo(function SettingsView({
                     icon={<Ionicons name="server-outline" size={29} color="#007AFF" />}
                     onPress={() => router.push('/server')}
                 />
-                {Platform.OS === 'web' && isLocalClientWeb() && (
-                    <Item
-                        testID="settings-local-setup-entry"
-                        title="本机 Worker 控制台"
-                        subtitle={simple ? '配对和管理这台电脑' : '配对本机、启停/重启 Worker、修复权限与探测网关 (/client-setup)'}
-                        icon={<Ionicons name="construct-outline" size={29} color="#007AFF" />}
-                        onPress={() => { openLocalClientSetup(); }}
-                    />
-                )}
+                {Platform.OS === 'web' && <WindowsSetupItem />}
                 {Platform.OS === 'web' && (
                     <Item
                         title="下载与访问"
