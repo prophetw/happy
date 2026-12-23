@@ -126,6 +126,24 @@ class Rotation(unittest.TestCase):
         m.run(a)
         self.assertEqual((root/'current/artifact/file').read_text(), '6'*40)
 
+    def test_unpublished_web_after_interrupted_stage(self):
+        a = self.make(1, 'web')
+        s.record_build_status(a.out, state='built', target='web', request=a.request,
+                              finishedAt=time.time(), sourceSHA=self.rev, seal=a.seal)
+        request = s.TESTLOOP/a.request
+        request.mkdir(parents=True, mode=0o700)
+        stage = request/'web-artifact'
+        stage.mkdir(mode=0o700)
+        m.write(request/'web-stage.json', dict(id=a.request))
+        (stage/'artifact').mkdir()
+        later = time.time() + 90000
+        self.assertFalse(s.failed_builds(['web'],now=later)[0])
+        (stage/'artifact').rmdir()
+        self.assertFalse(s.failed_builds(['web'])[0])
+        self.assertIn(a.out/'artifact',s.failed_builds(['web'],now=later)[0])
+        (request/'request.lock').touch()
+        self.assertFalse(s.failed_builds(['web'],now=later)[0])
+
     def test_no_accept_or_changed_pins(self):
         a = self.release(1, accept=False)
         with self.assertRaises(FileNotFoundError):

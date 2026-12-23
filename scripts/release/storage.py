@@ -659,8 +659,15 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                     require(rec.get('target') == target and rec.get('request') == d.name and
                             now - max(rec['finishedAt'], status_file.stat().st_mtime) >= retention,
                             '未发布构建保留期或记录不全')
-                    require(not (TESTLOOP/d.name).exists() and not (DOWNLOADS/target/d.name).exists(),
-                            '交付或切换记录仍在')
+                    request = TESTLOOP/d.name
+                    if os.path.lexists(request):
+                        private(request)
+                        stage = request/'web-artifact'
+                        require(target == 'web' and {f.name for f in request.iterdir()} == {'web-stage.json','web-artifact'}
+                                and read(request/'web-stage.json')['id'] == d.name
+                                and {f.name for f in private(stage).iterdir()} <= {'manifest.json','release.json','source-sha'},
+                                '交付或切换记录仍在')
+                    require(not os.path.lexists(DOWNLOADS/target/d.name), '交付目录仍在')
                     meta = policy.sealed_build(d, target, rec['seal'])
                     require(meta['sourceSHA'] == rec['sourceSHA'] and identity(artifact) == meta['artifactIdentity']
                             and inventory(artifact, target == '8989') == read(d/'manifest.json'), '未发布构建已变化')
