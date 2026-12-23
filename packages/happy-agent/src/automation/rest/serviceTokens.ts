@@ -80,7 +80,7 @@ export class ServiceTokens {
             const c = this.store.get<Connection>(`dot-grant:${match[2]}`);
             if (!c?.dotBinding || !c.dotCredentialDigest || !/^[a-f0-9]{64}$/.test(c.dotCredentialDigest)
                 || !timingSafeEqual(digest(match[1]), Buffer.from(c.dotCredentialDigest, 'hex'))) throw new ApiError('INVALID_SERVICE_TOKEN', 401);
-            this.grants.active(c.id, c.clientID);
+            this.grants.active(c.id, c.clientID, 'authenticate');
             this.touch(c.id);
             return { registration: dotClient(c.userID, c.dotBinding), grantID: c.id };
         }

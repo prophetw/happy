@@ -198,14 +198,14 @@ export function createGateway(options: GatewayOptions) {
         principals.set(req, `service:${auth.registration.id}`);
         return auth;
     }
-    function activeConnection(req: FastifyRequest) {
+    function activeConnection(req: FastifyRequest, method?: string) {
         const p = clientAuth(req);
-        const c = grants.active(p.grantID, p.registration.id);
+        const c = grants.active(p.grantID, p.registration.id, method);
         if (c.userID !== p.registration.userID || (c.dotBinding && !isServiceAuthorization(req.headers.authorization))) throw new ApiError('SCOPE_DENIED', 403);
         return c;
     }
     function active(req: FastifyRequest, method: string) {
-        const c = activeConnection(req);
+        const c = activeConnection(req, method);
         grants.checkMethod(c, method); return c;
     }
     const createdSessions = new Map<string, Set<string>>();
@@ -236,10 +236,10 @@ export function createGateway(options: GatewayOptions) {
     const unknown = () => failure('UNAVAILABLE_OR_UNKNOWN');
     const verifiedWithdrawal = Symbol('verified create withdrawal');
     function jobGrant(job: PendingJob) {
-        return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.active(job.grantID);
+        return job.history ? grants.dotHistory(job.grantID, job.deadline) : grants.active(job.grantID, undefined, String(job.command.method));
     }
     async function dispatch(c: Connection, command: Record<string, unknown>, intent?: Intent, lookupIntent?: Intent, timing?: DispatchTiming, history?: true): Promise<any> {
-        if (!history) grants.active(c.id, c.clientID);
+        if (!history) grants.active(c.id, c.clientID, String(command.method));
         if (!workerOnline(c.workerID)) {
             if (intent) return unsent(intent);
             throw new ApiError('WORKER_UNAVAILABLE', 503);
@@ -333,7 +333,7 @@ export function createGateway(options: GatewayOptions) {
             throw error;
         }
         // Preserve a settled revocation even when permanent record deletion follows it immediately.
-        if (result?.error?.code !== 'GRANT_REVOKED') grants.active(c.id, c.clientID); // Revocation during an in-flight call must not return content.
+        if (result?.error?.code !== 'GRANT_REVOKED') grants.active(c.id, c.clientID, String(command.method)); // Revocation during an in-flight call must not return content.
         if (mutation && result?.dispatch === 'not_sent') return result;
         if (result?.ok === false) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
@@ -872,7 +872,7 @@ export function createGateway(options: GatewayOptions) {
         });
         if (!job) return ok(null);
         try { jobGrant(job); } catch (error) {
-            if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(error.code)) throw error;
+            if (!(error instanceof ApiError) || !['GRANT_REVOKED', 'GRANT_EXPIRED', 'GRANT_NOT_APPROVED', 'DOT_EXECUTOR_NOT_ISOLATED', 'DOT_DIRECTORY_DENIED'].includes(error.code)) throw error;
             jobs.delete(job.id); clearTimeout(job.timer); job.resolve(failure(error.code)); return ok(null);
         }
         if (job.command.method === 'sessions.send' && job.command.sendRequestID && body.turnSteer !== 1) {
@@ -948,14 +948,20 @@ export function createGateway(options: GatewayOptions) {
     });
     // Only authenticated Workers see the host ceiling. Keep the grant wire shape for older Workers.
     const workerGrant = (c: Connection, registration: Registration) => {
-        const revision = c.dotBinding && readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID }).revision;
-        return { ...ok({ ...withoutCredential(c), ...(revision && { dotAccessRevision: revision }) }),
+        const access = c.dotBinding && readAccess(store, c.userID, { ...c.dotBinding, machineID: c.machineID });
+        return { ...ok({ ...withoutCredential(c), ...(access?.revision && { dotAccessRevision: access.revision }),
+            ...(access && limited(access) && { dotReceiptOnly: true }) }),
             launchOptions: (registration as WorkerRegistration).launchOptions ?? null };
     };
     // Queue authorization outlives the short-lived transport job, never the grant.
     app.post(`${base}/worker/authorize`, async req => {
         const p = proof(req, 'worker'), { grantID, observe } = workerAuthorizeSchema.parse(req.body);
-        const c = observe ? grants.dotHistory(grantID, observe.deadline, true) : grants.active(grantID);
+        let c: Connection;
+        if (observe && grants.get(grantID).state === 'approved') {
+            const live = grants.active(grantID, undefined, 'sessions.status');
+            c = { ...live, expiresAt: Math.min(live.expiresAt, observe.deadline),
+                methods: live.methods.filter(m => m === 'requests.get' || m === 'sessions.status') };
+        } else c = observe ? grants.dotHistory(grantID, observe.deadline, true) : grants.active(grantID);
         if (observe) {
             const intent = store.get<Intent>(intentKey(c, observe.requestID));
             if (observe.deadline > now() + 120000 || !intent || intent.grantID !== grantID || intent.requestID !== observe.requestID

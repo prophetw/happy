@@ -3,7 +3,7 @@ import { hash } from '../journal';
 import { canonicalBody, serviceClientFingerprint } from './auth';
 import { ApiError, checkBoundProjects, checkScopeProjects, scopeSchema, serviceScopeSchema, MAX_SERVICE_GRANT_MS, type Connection, type Registration, type ServiceClientRegistration, type Scope, type WorkerRegistration } from './schema';
 import { policyForCodeBuddyApproval, validateGrantOptions } from './options';
-import { assertExecutor, rememberGrantRevocation } from './dotAccess';
+import { assertExecutor, assertReceiptAccess, rememberGrantRevocation } from './dotAccess';
 import { MetadataStore } from './store';
 
 export type GrantScopeEdit = { projectID: string } | { scopeVersion: 2; projectIDs: string[] } | { scopeVersion: 3; projectIDs: string[]; projects: { id: string; directory: string }[] };
@@ -232,7 +232,7 @@ export class Grants {
         if (c.state !== 'revoked') throw new ApiError('CONNECTION_NOT_REVOKED', 409);
         this.store.delete(`connection:${id}`);
     }
-    active(id: string, clientID?: string) {
+    active(id: string, clientID?: string, method?: string) {
         const c = this.get(id);
         if (clientID !== undefined && c.clientID !== clientID) throw new ApiError('SCOPE_DENIED', 403);
         if (c.state === 'revoked') throw new ApiError('GRANT_REVOKED', 403);
@@ -241,7 +241,11 @@ export class Grants {
         const worker = this.workers.find(w => w.id === c.workerID && w.userID === c.userID);
         if (!worker || hash(worker.publicKey) !== c.workerFingerprint) this.invalidate(c, 'WORKER_IDENTITY_CHANGED');
         this.checkClient(c);
-        assertExecutor(this.store, c);
+        // A bearer handshake authenticates identity only. Dispatch, worker
+        // checks and response delivery each authorize the actual method.
+        if (method && ['requests.get', 'sessions.status', 'sessions.logs', 'sessions.result'].includes(method))
+            assertReceiptAccess(this.store, c);
+        else if (method !== 'authenticate') assertExecutor(this.store, c);
         // The owner choice is durable. The signed worker still receives a bounded
         // lease. Refresh only near its end, and persist only after identity/scope checks.
         const now = this.now();
@@ -265,7 +269,7 @@ export class Grants {
         if (!worker || hash(worker.publicKey) !== c.workerFingerprint) throw new ApiError('WORKER_IDENTITY_CHANGED', 403);
         const read: Connection = { ...c, state: 'approved', expiresAt: deadline,
             methods: c.methods.filter(m => m === 'sessions.status' || m === 'requests.get' || (!observation && ['sessions.result','sessions.logs'].includes(m))) };
-        assertExecutor(this.store, c);
+        assertReceiptAccess(this.store, c);
         checkBoundProjects(read, worker, this.now());
         return read;
     }

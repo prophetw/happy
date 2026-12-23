@@ -86,6 +86,7 @@ export type Connection = Omit<Scope, 'projectID'> & {
     /** Only issued by the authenticated owner path route. Never accepted in a service scope. */
     dotOwnerPath?: true;
     dotAccessRevision?: number;
+    dotReceiptOnly?: true;
     dotCredentialDigest?: string;
     /** Managed selection state stays private to the Control store. */
     dotPersistent?: true;

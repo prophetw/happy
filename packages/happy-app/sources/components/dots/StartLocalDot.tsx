@@ -837,9 +837,9 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                         一次确认即可完成本机连接、Control 登记、批准并启动本机 Worker（已完成的步骤会自动跳过）。
                     </Text>
                     <Text style={hint}>
-                        Worker 将按你当前 Windows 用户的权限在下方授权目录内执行任务。其他已登录你 Happy 账号的设备也可查看会话并派发任务。
+                        默认沿用这台电脑上当前用户的可用权限，无需绑定项目。下方目录是任务的起始位置。执行器仍按自己的权限设置运行，可能要求确认。其他已登录你 Happy 账号的设备也可查看会话并派发任务。
                     </Text>
-                    <Text style={{ ...body, fontWeight: '600' }}>授权工作目录</Text>
+                    <Text style={{ ...body, fontWeight: '600' }}>默认工作目录</Text>
                     {worker.enrollment ? (
                         <Text selectable style={{ ...body, padding: 10, borderRadius: 8, backgroundColor: colors.surfaceHigh }}>
                             {worker.projectMapping.effectiveProjectDir}

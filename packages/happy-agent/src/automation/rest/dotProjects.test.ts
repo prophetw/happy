@@ -407,6 +407,34 @@ it('dispatches an unregistered owner directory and fences old credentials, sessi
     expect(r.gateway.grants.find(input.grantID)?.state).toBe('revoked');
 });
 
+it('reads only the admitted Dot turn with its directory still allowed and execution fenced', async () => {
+    const r = await setup(), { input, token } = selection();
+    const { workspaceId, dotId, machineID } = input;
+    const change = (revision: number, roots: string[] | null) =>
+        r.ownerRequest('/dot-access', 'POST', { workspaceId, dotId, machineID, revision, roots });
+    expect((await change(0, null)).status).toBe(200);
+    expect((await r.ownerRequest('/dot-projects/bind', 'POST', input)).status).toBe(200);
+    await r.startWorker();
+    const client = new ServiceTokenClient(r.address + '/happy-control/v1', token, { allowLoopback: true });
+    const sessionID = (await client.request('POST', '/tasks', { machineID, projectID: 'projectA', requestID: 'create' })).data.sessionID;
+    const read = () => client.request('GET', '/requests/one');
+    await client.request('POST', '/sessions/' + sessionID + '/messages', { requestID: 'one', text: 'fixture only' });
+    const sent = await r.waitForSubmitted(input.grantID, 'one', read);
+    expect((await change(1, [r.project])).status).toBe(200);
+    r.complete(sessionID);
+    await r.pump();
+    expect((await read()).ok).toBe(true);
+    expect((await client.request('GET', '/sessions/' + sessionID + '/result?turnID=unrelated')).error.code).toBe('SCOPE_DENIED');
+    for (const page of ['status','events','result?turnID=turn1']) {
+        expect((await client.request('GET', '/sessions/' + sessionID + '/' + page)).ok).toBe(true);
+        expect((await client.request('GET', '/sessions/existing/' + page)).ok).toBe(false);
+    }
+    expect((await client.request('POST', '/sessions/' + sessionID + '/messages', { requestID: 'two', text: 'blocked' })).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    await expect.poll(async () => { await r.pump(); return (await read()).data; })
+        .toMatchObject({ queueID: sent.data.queueID, executionState: 'completed' });
+    expect(r.sendCount).toBe(1);
+});
+
 it('settles only the admitted Dot turn after restoring access across nonzero revisions', async () => {
     const r = await setup(), { input, token } = selection();
     const { workspaceId, dotId, machineID } = input;
@@ -423,7 +451,7 @@ it('settles only the admitted Dot turn after restoring access across nonzero rev
     expect((await change(1, [])).status).toBe(200);
     r.complete(sessionID);
     await r.pump();
-    expect((await read()).error.code).toBe('DOT_EXECUTOR_NOT_ISOLATED');
+    expect((await read()).error.code).toBe('DOT_DIRECTORY_DENIED');
     expect((await change(2, null)).status).toBe(200);
     await expect.poll(async () => { await r.pump(); return (await read()).data; })
         .toMatchObject({ queueID: sent.data.queueID, executionState: 'completed' });

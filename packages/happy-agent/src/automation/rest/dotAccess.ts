@@ -100,6 +100,16 @@ export function assertDirectory(access: DotAccess, directory: string) {
         || access.denied.some(root => contains(root, directory) || contains(directory, root)))
         throw new ApiError('DOT_DIRECTORY_DENIED', 403);
 }
+// Reading a stored receipt does not launch an executor. Recheck every frozen
+// directory, including revocations. A missing binding never implies owner access.
+export function assertReceiptAccess(store: MetadataStore, grant: Connection) {
+    if (!grant.dotBinding) return;
+    const access = readAccess(store, grant.userID, { ...grant.dotBinding, machineID: grant.machineID });
+    for (const path of grant.projects?.map(p => p.directory) ?? [grant.projectDirectory]) {
+        if (!path) throw new ApiError('SCOPE_DENIED', 403);
+        assertDirectory(access, path);
+    }
+}
 // A cwd, read-only label, or a project token is not a filesystem sandbox.
 export function assertExecutor(store: MetadataStore, grant: Pick<Connection, 'userID'|'machineID'|'dotBinding'>) {
     if (!grant.dotBinding) return;

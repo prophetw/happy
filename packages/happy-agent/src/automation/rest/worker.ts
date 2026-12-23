@@ -1529,16 +1529,21 @@ export class ScopedWorker {
         }
         const command = { ...job.command };
         const readingTurn = command.method === 'sessions.result';
-        const snapshot = this.queue.transaction(s => ({
-            workspaces: s.workspaces.filter(w => w.grantID === live.id),
-            task: readingTurn ? target ?? s.tasks.find(t => t.grantID === live.id && t.workerID === live.workerID
-                && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched && terminalTask(t)) : undefined,
-        }), true);
+        const snapshot = this.queue.transaction((s, cold) => {
+            const matches = (t: QueueTask) => t.grantID === live.id && t.workerID === live.workerID
+                && t.sessionID === command.sessionID && t.turnID === command.turnID && t.dispatched;
+            const bound = readingTurn ? target ?? s.tasks.find(matches)
+                ?? (live.dotReceiptOnly ? cold!.listTasks().find(matches) : undefined) : undefined;
+            return { workspaces: s.workspaces.filter(w => w.grantID === live.id),
+                boundTurn: !!bound, task: bound && (target || terminalTask(bound)) ? bound : undefined };
+        }, true);
         let workspaces = snapshot.workspaces;
+        if (live.dotReceiptOnly && !internal && readingTurn && !snapshot.boundTurn)
+            throw new ApiError('SCOPE_DENIED', 403);
         const pinned = snapshot.task;
         const resultWindow = pinned?.seq && pinned.cursor > pinned.seq
             ? { seq: pinned.seq, cursor: pinned.cursor, closeout: !!closeout } : undefined;
-        const permittedDirectory = (directory: unknown) => projects.some(p => p.directory === directory) || workspaces.some(w => w.cwd === directory && projects.some(p => p.id === w.projectID && p.directory === w.root));
+        const permittedDirectory = (directory: unknown) => projects.some(p => p.directory === directory) || !live.dotReceiptOnly && workspaces.some(w => w.cwd === directory && projects.some(p => p.id === w.projectID && p.directory === w.root));
         // Bound projected JSON below the worker-result byte budget; cursor advances only over this page.
         if (['sessions.logs', 'sessions.status', 'sessions.result'].includes(String(command.method))) command.limit = Math.min(Number(command.limit ?? 100), 100);
         if (command.method === 'tasks.create') {
@@ -2127,7 +2132,7 @@ export class HTTPWorkerRunner {
             return checked(response);
         }, now, canonicalDirectory, async (grantID, observe) => {
             const response = await client.request('POST', '/worker/authorize', { grantID });
-            if (observe && !response.ok && response.error?.code === 'GRANT_REVOKED') {
+            if (observe && !response.ok && ['GRANT_REVOKED', 'DOT_EXECUTOR_NOT_ISOLATED'].includes(response.error?.code)) {
                 const read = checked(await client.request('POST', '/worker/authorize', { grantID, observe }));
                 if (read.expiresAt !== observe.deadline || !read.dotBinding
                     || read.methods.some(m => m !== 'requests.get' && m !== 'sessions.status')) throw new ApiError('SCOPE_DENIED', 403);

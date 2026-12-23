@@ -100,7 +100,7 @@ function MachineAccess({ machine, busy, saved, save }: {
             <Switch accessibilityLabel="仅允许指定目录" value={limited} disabled={busy} onValueChange={setLimited} />
         </View>
         {limited && <>
-            <Text style={muted}>范围包含子目录。执行器或外部工具无法隔离目录时，系统会拒绝执行，包括只读调查。</Text>
+            <Text style={muted}>范围包含子目录。Windows 原生 Worker 不能隔离目录，保存限制后会阻止新派活。仍在授权范围内的原任务可继续读取回执。</Text>
             {roots.map((root, index) => <View key={root} style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }}>
                 <Text selectable style={{ ...text, flex: 1 }}>{root}</Text>
                 <Pressable accessibilityRole="button" accessibilityLabel={'移除目录 ' + root} disabled={busy}
