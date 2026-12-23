@@ -946,7 +946,12 @@ export class TaskQueue {
     }
     /** Reclaim only the same parked send. Never prepare, send or reorder it. */
     reacquireSleepLease(observed: QueueTask, checking: readonly LegacyCheck[]) {
-        return !!this.claimNext(observed.workerID, checking, observed);
+        return interruptedTask(observed) && !!this.claimNext(observed.workerID, checking, observed);
+    }
+    // Check the same reservations as a parked send. The failed row stays terminal
+    // until the scheduler sees the linked successor, never requeue the old text.
+    canResumeStopped(observed: QueueTask, checking: readonly LegacyCheck[]) {
+        return recoverableFailedTask(observed) && !!this.claimNext(observed.workerID, checking, observed);
     }
     private claimNext(workerID: string | undefined, checking: readonly LegacyCheck[], wake?: QueueTask): QueueTask | null {
         return this.transaction(s => {
@@ -975,10 +980,12 @@ export class TaskQueue {
             // exactly the same reservations, review and quota checks under flock.
             if (wake) {
                 const current = s.tasks.find(t => t.id === wake.id);
-                if (!current || !interruptedTask(current) || current.fingerprint !== wake.fingerprint
+                const failed = recoverableFailedTask(wake);
+                if (!current || !continuableTask(current) || current.state !== wake.state || current.reason !== wake.reason
+                    || current.fingerprint !== wake.fingerprint
                     || current.turnID !== wake.turnID || current.seq !== wake.seq || current.messageID !== wake.messageID || current.cursor !== wake.cursor
-                    || current.sleepLease?.phase !== 'parked' || wake.sleepLease?.phase !== 'parked'
-                    || current.sleepLease.afterSeq !== wake.sleepLease.afterSeq || current.sleepLease.throughSeq !== wake.sleepLease.throughSeq
+                    || !failed && (current.sleepLease?.phase !== 'parked' || wake.sleepLease?.phase !== 'parked'
+                        || current.sleepLease.afterSeq !== wake.sleepLease.afterSeq || current.sleepLease.throughSeq !== wake.sleepLease.throughSeq)
                     || workspaces.get(current.workspaceID)?.stage !== 'ready' || workspaces.get(current.workspaceID)?.retirement
                     || reclaimRequestFenced(this.directory, current.workspaceID) || workspaceIdleCloseFenced(this.directory, current.workspaceID)) return null;
                 waiting.push(current);
@@ -1008,7 +1015,7 @@ export class TaskQueue {
                     defer(task, 'resource-wait'); reserved.push(...task.resources); continue;
                 }
                 if (wake && task.id === wake.id) {
-                    task.sleepLease!.phase = 'resumed';
+                    if (interruptedTask(task)) task.sleepLease!.phase = 'resumed';
                     return task;
                 }
                 if (wake || workerID && task.workerID !== workerID) {
@@ -1022,7 +1029,7 @@ export class TaskQueue {
                 return task;
             }
             return null;
-        });
+        }, !!wake && recoverableFailedTask(wake));
     }
     beginDispatch(id: string, checking: readonly LegacyCheck[]) {
         return this.transaction(s => {

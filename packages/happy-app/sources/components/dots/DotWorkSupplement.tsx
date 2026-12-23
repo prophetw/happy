@@ -45,7 +45,8 @@ const reasons: Record<string, string> = {
     steer_target_changed: '原轮次已结束或更换',
     steer_rejected: '执行器拒绝了这条补充',
     continuation_unverified: '无法核实这轮来自独立手动输入，请核对原会话。',
-    continuation_wake_unavailable: '暂时无法唤醒原会话，请核对资源与连接。',
+    continuation_wake_unavailable: '原执行会话暂时无法恢复，请检查执行机连接、权限和可用资源后重试',
+    continuation_already_requested: '已有续办请求，请刷新工作项核对原回执，勿重复发送',
     steer_conflict: '请求与原记录不一致',
     assistant_dots_invalid_command: '此宿主尚不支持补充或参数无效',
     hosted_task_supplement_target_changed: '原任务已结束、取消或切换轮次',
@@ -61,9 +62,18 @@ export function canSupplement(task: Work) {
             || task.status === 'failed' && (task.canContinueInSession === true || Boolean(task.confirmableTurn))));
 }
 
-function receiptText(receipt: Receipt) {
+function receiptText(receipt: Receipt, resume: boolean) {
     if (receipt.reason === 'continuation_confirmed') return '已确认关联，正在核对原任务结果';
     if (receipt.reason === 'continuation_submitted') return '续办已提交，正在核对新轮次';
+    if (resume && receipt.status === 'pending') return '尚未确认续办是否送达。请等执行机恢复连接后核对回执，勿重复发送。';
+    if (resume && receipt.status === 'failed') {
+        if (receipt.delivery === 'immediate' || receipt.delivery === 'queue') return '上次补充未送达，仍可继续原任务';
+        if (receipt.reason === 'steer_target_changed' || receipt.reason === 'hosted_task_supplement_target_changed')
+            return '未能确认原任务与执行轮次的关联。请刷新工作项，核对执行会话中是否已有后续轮次。';
+        if (receipt.reason === 'continuation_unverified') return '原会话有无法确认归属的记录，请打开执行会话核对后再继续。';
+        if (receipt.reason === 'worker_not_reached' || receipt.reason === 'WORKER_UNAVAILABLE') return '执行机尚未接收续办请求，请在恢复连接后重试。';
+        return '续办未送达 · ' + (reasons[receipt.reason ?? ''] ?? '请刷新工作项并检查执行机连接与授权');
+    }
     const label = { delivered: '已送达当前轮次', queued: '已排队，本轮结束后处理', pending: '待确认，请核对原请求，勿重发', failed: '补充失败' }[receipt.status];
     return receipt.reason && receipt.reason !== 'requested_queue' ? label + ' · ' + (reasons[receipt.reason] ?? receipt.reason) : label;
 }
@@ -83,11 +93,12 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         mounted.current = true;
         return () => { mounted.current = false; };
     }, []);
-    const last = local ?? task.lastSupplement;
+    const last = local?.status === 'pending' && task.lastSupplement?.requestID === local.requestID
+        ? task.lastSupplement : local ?? task.lastSupplement;
     const receipt = last?.turnID && task.turnID && last.turnID !== task.turnID ? undefined : last;
     const pending = receipt?.status === 'pending';
     const resume = interrupted(task);
-    const submitted = resume && !!receipt && receipt.turnID === task.turnID && receipt.status === 'delivered'
+    const submitted = !!receipt && receipt.turnID === task.turnID && receipt.status === 'delivered'
         && (receipt.reason === 'continuation_submitted' || receipt.reason === 'continuation_confirmed');
     const enabled = canSupplement(task) && !submitted;
     const [inputTooLong, setInputTooLong] = React.useState(false);
@@ -140,7 +151,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                 : delivery ? { operation: 'supplement', delivery, text } : { operation: 'supplement-receipt' }),
         }).catch((): Receipt => ({ requestID, turnID, status: 'pending' }));
         if (mounted.current && current()) {
-            setLocal(result);
+            setLocal({ ...result, delivery: delivery ?? receipt?.delivery });
             if (result.status === 'delivered' || result.status === 'queued') {
                 if (input?.composer.current?.getMessage() === sentText.current) input?.composer.current?.clearMessage();
                 setDraft(previous => previous === sentText.current ? '' : previous);
@@ -193,7 +204,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         {busy ? <Text accessibilityLiveRegion="polite" style={muted}>{pending ? '正在核对回执…' : resume ? '正在核对原任务…' : '正在提交补充…'}</Text>
             : ignoreError ? <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>忽略失败，请刷新后重试。</Text>
             : receipt && <Text accessibilityLiveRegion="polite" selectable style={{ ...muted, color: receipt.status === 'failed' ? colors.textDestructive : colors.text }}>
-                {receiptText(receipt)}
+                {receiptText(receipt, resume)}
             </Text>}
         {(pending || enabled) && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {pending ? button(resume ? '核对续办回执' : '核对补充回执') : resume ? <>

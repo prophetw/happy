@@ -567,7 +567,11 @@ export function useDotsWorkspace(sessionId: string, workspaceId: string, active:
     };
     const workDetail = detailDotId ? raw.details[detailDotId]?.data : undefined;
     const waitingForWorkCancel = workDetail?.selectedTask?.cancelPending || workDetail?.tasks.some(task => task.cancelPending);
-    const pollWork = waitingForWorkCancel || (workVisible && (workDetail?.selectedTask && needsWorkRefresh(workDetail.selectedTask)
+    const selected = workDetail?.selectedTask;
+    // The process can exit while a permission prompt or stop reconciliation is open.
+    const waitingOnExecutor = selected?.executionSessionId && !selected.dismissedAt
+        && (selected.status === 'awaiting_user' || selected.reason === 'hosted_task_stopped_without_result');
+    const pollWork = waitingForWorkCancel || (workVisible && (waitingOnExecutor || selected && needsWorkRefresh(selected)
         || workDetail?.tasks.some(needsWorkRefresh)));
     const asOf = detailDotId && raw.details[detailDotId]?.asOf;
     const staleWork = Boolean(pollWork && asOf && Date.now() - Date.parse(asOf) > 30_000);

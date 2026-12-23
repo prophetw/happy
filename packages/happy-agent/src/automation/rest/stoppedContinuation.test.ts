@@ -8,6 +8,7 @@ import type { MessagePage, Transport } from '../relay';
 import { TaskQueue, continuableTask, recoverableFailedTask } from './taskQueue';
 import { TaskScheduler } from './taskScheduler';
 import { claimContinuation, continuationLink, verifyManualTurn, oldEndStateForTask } from './turnContinuation';
+import { TurnSteering } from './turnSteer';
 import { ScopedWorker } from './worker';
 import type { Connection, WorkerRegistration } from './schema';
 
@@ -162,6 +163,54 @@ function createRig() {
 }
 
 describe('stopped task continuation recovery', () => {
+    it('sends once across resume events, a late old end and a lost Relay reply', async () => {
+        const rig = createRig();
+        const queue = rig.worker().queue, task = rig.getTask();
+        const [workspace] = queue.workspaces(task.grantID);
+        const steering = () => new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const body = { requestID: 'resume-1', sendRequestID: task.requestID, delivery: 'continue' as const,
+            turnID: task.turnID, text: '继续' };
+        let launches = 0, sends = 0;
+        const wake = async () => {
+            launches++;
+            expect(queue.canResumeStopped(task, [])).toBe(true);
+            rig.setProcess('running', 2002);
+            rig.rows.push({ id: 'event', seq: 5, localId: null, content: { role: 'agent', content: { type: 'event' } } },
+                { id: 'usage', seq: 6, localId: null, content: { role: 'session', content: { role: 'agent', ev: { t: 'service' } } } },
+                turnRow(7, 'turn-1', 'failed'));
+            return true;
+        };
+        rig.transport.send = async (_, id, text) => {
+            sends++;
+            rig.rows.push(userRow(8, text, 'automation:' + id));
+            throw Error('lost response');
+        };
+        expect(await steering().send(task.sessionID, body, workspace, wake)).toMatchObject({ deliveryState: 'pending' });
+        expect(await steering().send(task.sessionID, { ...body, requestID: 'resume-2' }, workspace, wake))
+            .toMatchObject({ deliveryReason: 'continuation_already_requested' });
+        expect(await steering().send(task.sessionID, body, workspace, wake))
+            .toMatchObject({ deliveryState: 'delivered', deliveryReason: 'continuation_submitted' });
+        expect([launches, sends]).toEqual([1, 1]);
+        rig.rows.push(turnRow(9, 'new', 'running'), turnRow(10, 'turn-1', 'completed'), turnRow(11, 'new', 'completed'));
+        await rig.restart().tick();
+        expect(rig.getTask()).toMatchObject({ turnID: 'new', state: 'completed' });
+    });
+
+    it.each(['before', 'during'])('refuses unrelated input %s wake and never sends the continuation', async when => {
+        const rig = createRig();
+        const queue = rig.worker().queue, task = rig.getTask();
+        const steering = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const unrelated = () => rig.rows.push(userRow(5, 'other', 'manual', { sentFrom: 'web' }), turnRow(6, 'other', 'running'));
+        if (when === 'before') unrelated();
+        const result = await steering.send(task.sessionID, { requestID: 'resume-1', sendRequestID: task.requestID,
+            delivery: 'continue', turnID: task.turnID, text: '继续' }, queue.workspaces(task.grantID)[0],
+            async () => { unrelated(); return true; });
+        expect(result).toMatchObject({ deliveryState: 'failed', deliveryReason: 'continuation_unverified' });
+        expect(continuationLink(queue, task, 'turn-1')).toBeUndefined();
+    });
+
     it('advances a reboot-stopped task across continuation link, serves paginated result, rejects cross-grant read, and stays idempotent on restart and late reads', async () => {
         const rig = createRig();
         const stopped = rig.getTask();

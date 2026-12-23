@@ -302,6 +302,7 @@ const hostedWorkerInstructions = z.object({
     inputDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
 }).refine(value => Boolean(value.account || value.dot), 'hosted_worker_instructions_empty');
 export const dotSupplementReceipt = z.object({
+    delivery: z.enum(['immediate', 'queue', 'continue', 'confirm']).optional(),
     requestID: dispatchTargetID, turnID: z.string().min(1).max(200).optional(),
     status: z.enum(['delivered', 'pending', 'queued', 'failed']), reason: z.string().max(500).optional(),
 });

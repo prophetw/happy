@@ -4,7 +4,7 @@ import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
 import { userInfo } from 'node:os';
-import { TaskQueue, manualReview, dormantSleepableTask, interruptedTask, continuableTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
+import { TaskQueue, manualReview, dormantSleepableTask, recoverableFailedTask, continuableTask, isCheckoutResource, occupiesSlot, pendingConflict, terminalTask, type LegacyCheck, type QueueTask, type Workspace } from './taskQueue';
 import { continuationLink, oldEndStateForTask } from './turnContinuation';
 import { TurnSteering } from './turnSteer';
 import { DotFileInvalidError, hasDotFileReference, sweepDotFiles } from './dotFile';
@@ -1830,15 +1830,18 @@ export class ScopedWorker {
             const dispatchState = this.dispatchSessionState(session, allowed.data?.process ?? 'unknown');
             if (dispatchState.manualSleeping) return reply({});
             if (dispatchState.process !== 'stopped') return reply({});
-            if (paused && (!this.transport.resumeSession || obj(session.metadata).lifecycleState !== 'sleeping'
-                || !this.transport.taskSleepState?.(sessionID,session.metadata))) return reply({});
+            const cold = paused && recoverableFailedTask(paused) && oldEndStateForTask(paused) === 'stopped'
+                && obj(session.metadata).lifecycleState !== 'sleeping';
+            if (paused && (!this.transport.resumeSession || !cold && (obj(session.metadata).lifecycleState !== 'sleeping'
+                || !this.transport.taskSleepState?.(sessionID,session.metadata)))) return reply({});
             const directory = (session.metadata as { path: string }).path;
             const w = workspaces.find(w => w.sessionID === sessionID);
             if (w && !sameHostPath(w.cwd, directory)) throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
             const preparingTask = () => {
                 const task = this.queue.taskById(paused?.id ?? job.id);
                 if (paused) {
-                    if (!task || !interruptedTask(task) || task.turnID !== paused.turnID || task.cursor !== paused.cursor
+                    if (!task || !continuableTask(task) || task.state !== paused.state || task.reason !== paused.reason
+                        || task.turnID !== paused.turnID || task.cursor !== paused.cursor
                         || task.authorization !== paused.authorization || task.workspaceID !== w?.id || task.sessionID !== sessionID)
                         throw new ApiError('STEER_TARGET_CHANGED', 409);
                     return task;
@@ -1848,6 +1851,8 @@ export class ScopedWorker {
                 return task;
             };
             const preparing = preparingTask();
+            if (cold && (!w?.resolvedOptions || !isSleepWorkspace(w) || !this.haveLegacyInventory
+                || !this.queue.canResumeStopped(preparing, this.checking()))) return reply({});
             let options = w?.resolvedOptions as ResolvedTaskOptions | undefined;
             if (!options && canResolveResumeOptions) {
                 const available = await catalog();
@@ -1864,14 +1869,16 @@ export class ScopedWorker {
                 beforeLaunch: async (parked, codeBuddySelection) => {
                     if (w && options?.agent === 'agy') {
                         await verifyAgyLaunch(w);
-                    } else if (w && options && (parked || codeBuddySelection)) {
+                    } else if (w && options && (parked || cold || codeBuddySelection)) {
                         const available = await catalog();
                         verifyResumedNonAgyWorkspaceOptions(w, options, available, launchPolicy, live.options, codeBuddySelection);
                     }
-                    if (w && parked && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
+                    if (w && (parked || cold) && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
                         throw new ApiError('WORKTREE_BINDING_CHANGED', 403);
                     await check(true);
                     const current = preparingTask();
+                    if (cold && !this.queue.canResumeStopped(current, this.checking()))
+                        throw new ApiError('TASK_RESOURCES_UNAVAILABLE', 409);
                     if (paused && current.sleepLease?.phase === 'parked'
                         && (!this.haveLegacyInventory || !this.queue.reacquireSleepLease(current, this.checking())))
                         throw new ApiError('TASK_RESOURCES_UNAVAILABLE', 409);

@@ -139,6 +139,25 @@ export class TurnSteering {
         return this.receipt(entry);
     }
 
+    // Reconnect emits an agent event and service messages before the first
+    // resumed input. A sequence change alone does not imply a different turn.
+    private async unchangedTurn(session: TransportSession, cursor: number, turnID: string) {
+        if (session.seq < cursor) return false;
+        if (session.seq === cursor) return true;
+        const page = await this.transport.messages(session, cursor, 100);
+        if (page.hasMore) return false;
+        for (const row of page.messages) {
+            if (row.seq !== ++cursor) return false;
+            const record = obj(row.content), content = obj(record.content);
+            if (record.role === 'agent' && content.type === 'event') continue;
+            const event = obj(content.ev);
+            if (record.role !== 'session' || content.role !== 'agent'
+                || !(event.t === 'service' || event.t === 'turn-end' && content.turn === turnID)) return false;
+        }
+        // The messages read may already include another verified service event.
+        return cursor >= session.seq;
+    }
+
     private async continueTurn(entry: Entry, body: z.infer<typeof sendSchema>, task: QueueTask | undefined,
         workspace: Workspace | undefined, wake?: (t: QueueTask) => Promise<boolean>) {
         const previous = this.journal.get(entry.requestID);
@@ -157,6 +176,11 @@ export class TurnSteering {
             || task.workerID !== this.grant.workerID || task.authorization !== entry.authorization
             || !workspace || workspace.id !== task.workspaceID || workspace.grantID !== task.grantID
             || workspace.retirement || workspace.execution.candidate || workspace.sessionID !== task.sessionID) return reject();
+        const prior = continuationLink(this.queue, task, task.turnID);
+        if (prior) {
+            await this.lookup(prior.operationID);
+            return reject('continuation_already_requested');
+        }
         const session = await this.session(entry.sessionID);
         const meta = obj(session.metadata);
         if (meta.path !== workspace.cwd || meta.happyTask && obj(meta.happyTask).taskId !== workspace.id
@@ -165,11 +189,24 @@ export class TurnSteering {
         if (confirmed) {
             if (!await verifyManualTurn(this.transport, session, task, confirmed, { oldEndState: oldEndStateForTask(task), allowActive: true }))
                 return reject('continuation_unverified');
-        } else if (wake && !await wake(task)) return reject('continuation_wake_unavailable');
+        } else {
+            if (oldEndStateForTask(task) === 'stopped' && !await this.unchangedTurn(session, task.cursor, task.turnID))
+                return reject('continuation_unverified');
+            if (wake && !await wake(task)) return reject('continuation_wake_unavailable');
+        }
         return withWorkspaceAccess(this.queue, workspace.id, async () => {
             await this.check();
             const current = await this.session(entry.sessionID);
-            if (obj(current.metadata).path !== workspace.cwd || current.seq !== session.seq) return reject();
+            const now = obj(current.metadata);
+            if (now.path !== workspace.cwd || now.flavor !== meta.flavor
+                || obj(now.happyTask).taskId !== obj(meta.happyTask).taskId
+                || ['codexThreadId', 'claudeSessionId', 'agyConversationId', 'agyAcpSessionId', 'codebuddySessionId']
+                    .some(key => meta[key] && now[key] !== meta[key])) return reject();
+            if (current.seq !== session.seq) {
+                if (confirmed || oldEndStateForTask(task) !== 'stopped'
+                    || !await this.unchangedTurn(current, session.seq, task.turnID)) return reject('continuation_unverified');
+                await this.check();
+            }
             entry.continuation = true;
             entry.cursor = task.cursor;
             entry.state = 'sending';
