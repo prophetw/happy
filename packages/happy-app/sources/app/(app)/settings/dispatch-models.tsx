@@ -58,8 +58,10 @@ function Settings({ server, token }: Access) {
             if (rows.length || !active || !isLocalDotWeb()) return rows;
             const data = await local('status').catch(() => null);
             if (active && data) setHint(localDispatchHint(data));
-            if (!data?.localHost?.count || data.localHost.dispatchHint) return rows;
-            // A new local Dot registers its connection asynchronously.
+            if (!data?.localHost?.count) return rows;
+            // A (re)started Worker can still be registering the local connection.
+            // Show the hint immediately while refreshing the read-only directory.
+            setTargets(rows);
             for (let i = 0; active && i < 3; i++) {
                 await new Promise(resolve => setTimeout(resolve, 1500));
                 if (!active) break;
@@ -111,7 +113,7 @@ function Settings({ server, token }: Access) {
         <Card>
             <Text style={[styles.title, { color: theme.colors.text }]}>派活模型</Text>
             {!targets ? <Text style={caption}>无法获取授权机器，请检查 Control 版本和连接。</Text>
-                : !targets.length ? <Text style={caption}>没有已授权派活和查询模型的连接。{hint || '请在助手连接核对模型查询（options.list）和创建任务（tasks.create）两项授权。'}</Text>
+                : !targets.length ? <Text style={caption}>暂未查到可派活和查询模型的连接。{hint || '请在助手连接核对模型查询（options.list）和创建任务（tasks.create）两项授权。'}</Text>
                 : <>
                     <Text style={caption}>执行机器</Text>
                     <DotChoicePicker title="执行机器" choices={choices} disabled={choices.length === 1 && !!target}
