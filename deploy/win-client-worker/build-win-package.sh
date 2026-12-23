@@ -309,7 +309,7 @@ cp "$SCRIPT_DIR/scripts/download-component.mjs" "$STAGE/pkg/scripts/download-com
 cp "$SCRIPT_DIR/scripts/wsl-ops.sh" "$STAGE/pkg/scripts/wsl-ops.sh"
 chmod +x "$STAGE/pkg/scripts/wsl-ops.sh"
 bash -n "$STAGE/pkg/scripts/wsl-ops.sh"
-cp "$SCRIPT_DIR/templates/Install-Happy-Windows.cmd" "$STAGE/pkg/Install-Happy-Windows.cmd"
+cp "$SCRIPT_DIR/templates/"{Install-Happy-Windows,Open-Happy-Console}.cmd "$STAGE/pkg/"
 cp "$SCRIPT_DIR/README-WINDOWS.md" "$STAGE/pkg/README-WINDOWS.md"
 
 node -e '
@@ -394,7 +394,7 @@ EOF
 
 # Zero-secret & personal-host sanity guard
 if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p|taild92624|100\.116\.89\.36" \
-    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
+    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/"*.cmd "$STAGE/pkg/VERSION" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
     echo "[win-pkg] ERROR: Sensitive or hardcoded live credential marker detected in package!" >&2
     exit 1
 fi

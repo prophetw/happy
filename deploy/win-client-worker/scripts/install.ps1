@@ -19,6 +19,7 @@
     [switch]$DownloadWslRuntime,
     [switch]$AllowLoopbackHttpComponent,
     [switch]$NonInteractive,
+    [switch]$OpenConsole,
     [switch]$NoOpenBrowser,
     [switch]$NoDesktopShortcut,
     [switch]$SkipStart,
@@ -509,6 +510,12 @@ if (Test-Path $defaultsPath) {
 # Detect existing installation config if reinstalling into the same directory
 $configPath = Join-Path $InstallDir "config.json"
 $hasExistingConfig = Test-Path -LiteralPath $configPath -PathType Leaf
+# The unpacked console shortcut must not reinstall or restart an existing instance.
+# With no installation, continue through the normal first-run wizard.
+if ($OpenConsole -and $hasExistingConfig) {
+    & (Join-Path $InstallDir "scripts\start.ps1") -InstallDir $InstallDir -OpenConsole -LauncherOnly
+    return
+}
 $existingConfig = $null
 if ($hasExistingConfig) {
     try {
@@ -1098,6 +1105,10 @@ if (-not $NoDesktopShortcut) {
             $lnk.WorkingDirectory = $InstallDir
             $lnk.Description = "Open Happy Web Client ($SafeInstance)"
             $lnk.Save()
+            $consoleLink = $shell.CreateShortcut((Join-Path $desktop "Happy 本机配置 ($SafeInstance).lnk"))
+            $consoleLink.TargetPath = Join-Path $InstallDir "Open-Happy-Console.cmd"
+            $consoleLink.WorkingDirectory = $InstallDir
+            $consoleLink.Save()
         }
     } catch {
         Write-Warning "Desktop shortcut skipped: $($_.Exception.Message)"

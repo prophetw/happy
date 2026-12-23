@@ -276,6 +276,21 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(upd.config.runtimeMode).toBe('windows');
         expect(upd.config.windowsProjectDir).toBe('D:\\native-proj-2');
 
+        // Old installers could persist completion even after worker startup failed.
+        const rootLocation = async () => (await fetch(launcher.origin, { redirect: 'manual' })).headers.get('location');
+        expect(await rootLocation()).toBe('/setup');
+        const incomplete = await fetch(launcher.origin + '/api/local/setup/complete', {
+          method: 'POST', headers: { Origin: launcher.origin, 'X-Happy-Local': '1' },
+        });
+        expect(await incomplete.json()).toEqual({ ok: false, error: 'SETUP_INCOMPLETE' });
+        writeFileSync(join(installDir, 'worker-status.json'), JSON.stringify({ paired: true, userID: 'local' }));
+        const state = join(installDir, 'state');
+        mkdirSync(join(state, 'happy'), { recursive: true });
+        writeFileSync(join(state, 'owner.json'), JSON.stringify({ userID: 'local' }));
+        expect(await rootLocation()).toBe('/setup');
+        writeFileSync(join(state, 'happy', 'access.key'), JSON.stringify({ token: 'fixture' }));
+        expect((await fetch(launcher.origin + '/client-setup')).redirected).toBe(false);
+
         // Configured root redirects directly to formal Happy Web
         const rootConfigured = await fetch(`${launcher.origin}/`, { redirect: 'manual' });
         expect(rootConfigured.status).toBe(302);

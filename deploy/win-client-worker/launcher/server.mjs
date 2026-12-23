@@ -165,11 +165,25 @@ function hasExistingLocalDotState(cfg) {
   return false;
 }
 
+function hasLocalPairing(cfg, st) {
+  if (!st?.paired || !cfg.relayURL || !resolveFormalWebUrl(cfg)) return false;
+  if (resolveRuntimeMode(cfg) !== 'windows') return true;
+  if (!cfg.windowsProjectDir) return false;
+  // A cached status and the old completion flag can both outlive the credentials.
+  const dir = cfg.windowsStateDir || path.join(installDir, 'state');
+  try {
+    const owner = JSON.parse(fs.readFileSync(path.join(dir, 'owner.json'), 'utf8'));
+    const access = JSON.parse(fs.readFileSync(path.join(dir, 'happy', 'access.key'), 'utf8'));
+    return Boolean(owner.userID && owner.userID === st.userID && access.token);
+  } catch {
+    return false;
+  }
+}
+
 function isLocalClientConfigured(cfg, worker) {
-  if (!resolveFormalWebUrl(cfg)) return false;
-  if (cfg?.setupCompleted === true) return true;
   const st = worker?.status;
-  if (!st?.paired) return false;
+  if (!hasLocalPairing(cfg, st)) return false;
+  if (cfg.setupCompleted === true) return true;
   if (st.enrollment?.state === 'approved') return true;
   if (st.workerProcess?.running) return true;
   if (hasExistingLocalDotState(cfg)) return true;
@@ -1350,7 +1364,7 @@ async function refresh() {
     document.getElementById('btnEnableDot').style.display = 'none';
     document.getElementById('msg4').textContent = '请在正式 Happy Web「设置 → 助手连接」核对指纹并批准后返回刷新。';
   } else {
-    setBadge('bStep4', data.config?.setupCompleted ? '已完成' : '待完成', data.config?.setupCompleted ? 'ok' : '');
+    setBadge('bStep4', data.configured ? '已完成' : '待完成', data.configured ? 'ok' : '');
   }
   if (st.paired) void loadCandidates();
 }
@@ -1463,11 +1477,17 @@ async function enableDotAndOpen() {
 }
 async function finishWorkerOnly() {
   const msg = document.getElementById('msg4');
-  await fetch('/api/local/worker/start', { method: 'POST', headers: LOCAL_HDR, body: '{}' }).catch(() => {});
-  const res = await fetch('/api/local/setup/complete', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
-  const data = await res.json();
-  if (res.ok && data.formalWebUrl) location.assign(data.formalWebUrl);
-  else msg.textContent = '请先配置正式 Happy Web 地址。';
+  msg.textContent = '正在检查配对并启动 Worker…';
+  try {
+    const res = await fetch('/api/local/setup/complete', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
+    const data = await res.json();
+    if (res.ok && data.ok && data.formalWebUrl) location.assign(data.formalWebUrl);
+    else msg.textContent = data.error === 'SETUP_INCOMPLETE'
+      ? '请先保存站点和工作目录，并在第 2 步完成本机配对。'
+      : 'Worker 启动失败，请打开下方本机设置控制台检查状态。';
+  } catch {
+    msg.textContent = '本机服务不可用，请双击 Open-Happy-Console.cmd 重新启动。';
+  }
 }
 refresh();
 </script>
@@ -2522,6 +2542,12 @@ const server = http.createServer(async (req, res) => {
       if (!req.headers.origin || req.headers['x-happy-local'] !== '1') {
         throw new Error('FORBIDDEN_ORIGIN');
       }
+      if (!hasLocalPairing(cfg, readWorkerSummaryFiles().status)) {
+        sendJson(res, 200, { ok: false, error: 'SETUP_INCOMPLETE' });
+        return;
+      }
+      await startWorkerProcess(cfg);
+      writeLauncherIntent('running', 'setup');
       const updated = writeConfig({ setupCompleted: true }, { port: listenPort });
       sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(updated) });
     } catch (err) {

@@ -71,6 +71,8 @@ $desktop = [Environment]::GetFolderPath("Desktop")
 if ($cfg -and $desktop) {
     $lnk = Join-Path $desktop "Happy Client ($($cfg.instanceName)).lnk"
     if (Test-Path $lnk) { Remove-Item -Force $lnk -ErrorAction SilentlyContinue }
+    $consoleLink = Join-Path $desktop "Happy 本机配置 ($($cfg.instanceName)).lnk"
+    if (Test-Path $consoleLink) { Remove-Item -Force $consoleLink -ErrorAction SilentlyContinue }
 }
 
 foreach ($dirName in @("web", "launcher", "runtime-win", "worker-win", "logs")) {
