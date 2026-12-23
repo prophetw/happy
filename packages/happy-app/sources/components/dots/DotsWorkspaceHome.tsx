@@ -651,6 +651,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                         </View>
                     ) : <>
                     {supportsProjectSelection && (creating || editing) && <DotProjectFields editor={projects} editing={!!editing} machineLabel={machineLabel}
+                        localDotHost={isLocalHost}
                         saved={editing && snapshot?.projectBindings?.[editing.id] || undefined}
                         disabled={!active || !data.ready || Boolean(formPending)} />}
                     {!simple && editing && <DotDispatchDefaultsFields key={JSON.stringify([editing.id, target?.machineID, target?.connectionID])} value={dispatch} onChange={setDispatch}

@@ -115,7 +115,8 @@ export function useDotProjectEditor(open: boolean, dotId: string | undefined, re
     };
 }
 
-export function DotProjectFields({ editor, editing, saved, disabled, machineLabel }: {
+export function DotProjectFields({ editor, editing, saved, disabled, machineLabel, localDotHost }: {
+    localDotHost?: boolean;
     machineLabel: (id: string, workerName?: string) => string;
     editor: ReturnType<typeof useDotProjectEditor>; editing: boolean; saved?: DotMachineProject[]; disabled: boolean;
 }) {
@@ -142,6 +143,7 @@ export function DotProjectFields({ editor, editing, saved, disabled, machineLabe
         <Text accessibilityRole="header" style={{ ...text, fontSize: 18, fontWeight: '600' }}>{draft?.catalog.shortcuts ? '快捷项目' : '执行项目'}</Text>
         {draft?.catalog.shortcuts ? <Text style={muted}>已选 {selected.length} 项。可直接在对话中指定其他目录。添加或移除快捷项目不会改变访问范围。</Text> : <>
         {draft ? <Text style={muted}>{selected.length ? `已选 ${selected.length} 项，其中 ${selected.filter(project => project.available).length} 项可派发任务。`
+            : localDotHost ? '无需选择项目即可向本机派活。工作目录只决定任务从哪里开始，目录限制在「本 Dot」中管理。'
             : '仅聊天。选择项目后，此 Dot 可向对应机器派发任务。'}</Text>
             : error ? <Text style={muted}>{editing ? '项目绑定尚未读取，仍可保存其他设置。' : '可先创建 Dot，稍后再添加项目。'}</Text>
                 : <ActivityIndicator accessibilityLabel="正在读取项目绑定" />}

@@ -967,7 +967,7 @@ it('generates deduplicated code-point-safe clone names and falls back chat setti
         .toEqual({ agent: 'codex', model: 'gpt-6.1-sol', effort: 'xhigh' });
 });
 
-it('supports local Windows Dot creation following machine default or selecting real DeepSeek model without false AGY/edit warnings', async () => {
+it.each([undefined, 1])('supports local Windows Dot creation following machine default or selecting real DeepSeek model with project editor %s', async projectSelectionEditor => {
     const props = { session: { id: 'workspace-session' } as any, workspaceId: 'workspace-id', active: true };
     const emptyLocalSnapshot = {
         schemaVersion: 1, workspaceId: 'workspace-id', revision: 1, requestId: 'list-1', ok: true,
@@ -977,7 +977,8 @@ it('supports local Windows Dot creation following machine default or selecting r
         modelOptions: [],
         agentModelOptions: {},
     };
-    mocks.data = { projection: { snapshot: emptyLocalSnapshot, receipts: {}, deletions: {}, details: {}, pendingRequests: [] } };
+    mocks.data = { projection: { snapshot: { ...emptyLocalSnapshot, projectSelectionEditor }, receipts: {}, deletions: {}, details: {}, pendingRequests: [] },
+        loadProjectOptions: vi.fn().mockResolvedValue({ projectAccess: 'persistent', machines: [], projects: [] }) };
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotsWorkspacePanel, props)); });
     await press(button(renderer, '新建 Dot'));
@@ -985,6 +986,8 @@ it('supports local Windows Dot creation following machine default or selecting r
     const createTexts = texts(renderer).join(' ');
     expect(createTexts).not.toContain('当前轮次完成后应用');
     expect(createTexts).toContain('跟随本机当前模型配置');
+    if (projectSelectionEditor) expect(createTexts).toContain('无需选择项目即可向本机派活');
+    expect(createTexts).not.toContain('仅聊天');
     expect(renderer.root.findAllByType('Text').some((n: any) => n.props.testID === 'dots-form-required-hint')).toBe(true);
     expect(button(renderer, '创建 Dot').props.disabled).toBe(true);
 
@@ -999,6 +1002,7 @@ it('supports local Windows Dot creation following machine default or selecting r
     expect(mocks.submit).toHaveBeenLastCalledWith({
         schemaVersion: 1, requestId: deleteRequest.requestId, action: 'create',
         name: '测试一下', instruction: '负责日常问答',
+        ...(projectSelectionEditor && { projectSelection: { projects: [] } }),
     });
     await press(button(renderer, '关闭创建表单'));
 
