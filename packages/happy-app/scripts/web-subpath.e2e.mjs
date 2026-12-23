@@ -42,7 +42,7 @@ const browserEvents = [];
 const expectedFaultEvents = [];
 const gatewayBrowserSockets = new Set();
 let phase = 'setup';
-let browser, page, diagnosticPage, gateway, proxy, sessionClient, machineClient, heartbeat, inspectFixture;
+let browser, context, page, diagnosticPage, gateway, proxy, sessionClient, machineClient, heartbeat, inspectFixture;
 const isOfflineFault = text => ['network-offline', 'network-recovery'].includes(phase)
     && /net::ERR_(INTERNET_DISCONNECTED|NETWORK_CHANGED)/.test(text);
 
@@ -221,14 +221,16 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
     ping();
     heartbeat = setInterval(ping, 2000);
 
-    browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
-    const context = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'en-US', colorScheme: 'dark' });
+    browser = process.env.HAPPY_SUBPATH_CDP
+        ? await chromium.connectOverCDP(process.env.HAPPY_SUBPATH_CDP)
+        : await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    context = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'en-US', colorScheme: 'dark' });
     await context.addInitScript(({ serverUrl, token, secret }) => {
         if (location.protocol === 'about:') return;
         window.__HAPPY_CONFIG__ = { serverUrl, disableAnalytics: true };
         if (!localStorage.getItem('auth_credentials')) localStorage.setItem('auth_credentials', JSON.stringify({ token, secret }));
         const prefix = 'mmkv.default' + String.fromCharCode(92, 92);
-        localStorage.setItem(prefix + 'settings', JSON.stringify({ settings: { preferredLanguage: 'en', sessionListGrouping: 'project' }, version: null }));
+        localStorage.setItem(prefix + 'settings', JSON.stringify({ settings: { preferredLanguage: location.search === '?presence' ? 'zh-Hans' : 'en', sessionListGrouping: 'project' }, version: null }));
     }, { serverUrl, token, secret: Buffer.from(secret).toString('base64') });
     const routeLocalOnly = route => {
         const url = new URL(route.request().url());
@@ -292,6 +294,62 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
     await waitFor(() => webSockets.some(socket => socket.pathname === '/home-relay/v1/updates/' && socket.connected), 'prefixed browser Socket.IO connection');
     assert.equal(await page.evaluate(() => new URL(document.querySelector('link[rel="icon"]').href).pathname), '/happy/favicon.ico');
     pass('Production export loads an authenticated desktop page and Socket.IO through /home-relay');
+
+    if (process.env.HAPPY_SUBPATH_PRESENCE === '1') {
+        phase = 'machine-presence';
+        // Drop only the online event. The machine RPC, heartbeat, socket and
+        // HTTP snapshots still use the isolated Relay and real client code.
+        await page.addInitScript(() => {
+            if (location.search !== '?presence') return;
+            window.droppedOnline = 0;
+            window.WebSocket = class extends WebSocket {
+                constructor(...args) {
+                    super(...args);
+                    this.addEventListener('message', event => {
+                        if (typeof event.data === 'string' && event.data.includes('"machine-activity"') && event.data.includes('"active":true')) {
+                            window.droppedOnline++;
+                            event.stopImmediatePropagation();
+                        }
+                    });
+                }
+            };
+        });
+        await page.goto(webOrigin + '/happy/?presence');
+        await page.getByText(sessionTitle, { exact: true }).first().waitFor();
+        const reconnecting = page.getByText('正在重新连接电脑…');
+        const offline = page.getByText('排查连接问题').first();
+        const reconnect = async () => {
+            machineClient.connect();
+            await waitFor(() => machineClient.isReady(), 'machine RPC registration');
+        };
+        const reads = () => responses.filter(r => r.pathname === '/home-relay/v1/machines').length;
+        const dropped = () => page.evaluate(() => window.droppedOnline);
+        const initial = await dropped();
+        machineClient.shutdown();
+        await reconnecting.waitFor({ timeout: 5000 });
+        await page.screenshot({ path: path.join(artifacts, 'reconnecting.png') });
+        await reconnect();
+        await waitFor(async () => (await dropped()) > initial, 'dropped online event');
+        await reconnecting.waitFor({ state: 'hidden', timeout: 5000 });
+        assert.equal(await offline.count(), 0);
+        pass('Short machine interruption recovers by RPC without the online event');
+
+        machineClient.shutdown();
+        await offline.waitFor({ timeout: 12000 });
+        await page.screenshot({ path: path.join(artifacts, 'offline.png') });
+        const other = await context.newPage();
+        await other.bringToFront();
+        await waitFor(() => page.evaluate(() => document.hidden), 'tab in background');
+        await reconnect();
+        const before = reads();
+        await page.bringToFront();
+        await waitFor(() => reads() > before, 'fresh foreground machine snapshot');
+        await offline.waitFor({ state: 'hidden', timeout: 5000 });
+        await other.close();
+        await page.screenshot({ path: path.join(artifacts, 'online.png') });
+        pass('Real offline warning and foreground machine recovery');
+        await page.goto(webOrigin + '/happy/');
+    }
 
     phase = 'settings-navigation';
     await page.getByText('Settings', { exact: true }).last().click();
@@ -588,6 +646,7 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
 } finally {
     phase = 'cleanup';
     clearInterval(heartbeat);
+    await context?.close();
     await browser?.close();
     await sessionClient?.close();
     machineClient?.shutdown();

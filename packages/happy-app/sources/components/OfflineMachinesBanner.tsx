@@ -28,6 +28,14 @@ export const OfflineMachinesBanner = React.memo(({
     const choices = React.useMemo(() => collectMachineChoices(machines), [machines]);
     const onlineCount = choices.filter((choice) => choice.online).length;
 
+    if (machines.some(m => m.reconnecting) && !machines.some(m => m.active && !m.reconnecting)) {
+        return (
+            <ItemGroup style={style} headerStyle={headerStyle}>
+                <Item title={t('troubleshoot.reconnecting')} icon={<Ionicons name="sync-outline" size={24} color={theme.colors.text} />} />
+            </ItemGroup>
+        );
+    }
+
     if (!shouldShowOfflineMachinesBanner({ machineCount: choices.length, onlineMachineCount: onlineCount })) {
         return null;
     }

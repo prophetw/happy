@@ -1140,6 +1140,7 @@ export const en = {
     },
 
     troubleshoot: {
+        reconnecting: 'Reconnecting to your computer…',
         // Plaque at the top of the session list when every computer is
         // offline, and the screen it opens.
         bannerTitleOne: ({ name }: { name: string }) => `${name} is offline`,

@@ -515,6 +515,9 @@ describe('ApiMachineClient keepalive availability republish', () => {
         await vi.advanceTimersByTimeAsync(20000);
         expect(updateSpy).not.toHaveBeenCalled();
         mockDiscoverClaudeModels.mockResolvedValue({ currentCode: 'new-model', options: [] });
+        // The Claude probe refreshes every 120 seconds, on the sixth heartbeat.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(updateSpy).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(20000);
         expect(machine.metadata.claudeModels?.currentCode).toBe('new-model');
         expect(updateSpy).toHaveBeenCalledOnce();

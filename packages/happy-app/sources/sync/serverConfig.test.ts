@@ -92,3 +92,19 @@ describe('custom server configuration', () => {
         expect(getPublicRelayUrl()).toBeNull();
     });
 });
+
+it('scopes the personal Web gateway to its verified origins and preserves mobile and custom URLs', () => {
+    const external = 'https://szsp.suitbim.com.cn:7100/home-relay';
+    vi.stubEnv('EXPO_PUBLIC_HAPPY_SERVER_URL', external);
+    for (const origin of ['http://127.0.0.1:18194', 'https://desktop-8ut4p0p.taild92624.ts.net']) {
+        vi.stubGlobal('window', { location: { origin, pathname: '/happy/' } });
+        expect(getServerUrl()).toBe(origin + '/home-relay');
+        expect(getPublicRelayUrl()).toBe(external);
+    }
+    setServerUrl('https://custom.example/relay');
+    expect(getServerUrl()).toBe('https://custom.example/relay');
+    expect(getPublicRelayUrl()).toBe(getServerUrl());
+    setServerUrl(null);
+    vi.stubGlobal('window', { location: { origin: 'http://127.0.0.1:9999', pathname: '/happy/' } });
+    expect(getServerUrl()).toBe(external);
+});

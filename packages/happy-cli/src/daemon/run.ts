@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 import { spawn } from 'node:child_process';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { unsupportedAgyPermission } from '@/agyStream/permissionModes';
@@ -1039,7 +1040,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
 
     const fetchServerSessionMetadata = async (sessionId: string, encryptionKey: Uint8Array, encryptionVariant: 'legacy' | 'dataKey'): Promise<Metadata | null> => {
       try {
-        const response = await axios.get(`${configuration.serverUrl}/v1/sessions`, {
+        const response = await axios.get(`${relayTransportUrl(configuration.serverUrl, credentials.token)}/v1/sessions`, {
           headers: { Authorization: `Bearer ${credentials.token}` },
           timeout: 10_000,
         });
@@ -2255,7 +2256,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     // ttlMs=0 ensures saving a default permission (e.g. switching back to Workspace)
     // takes effect on the very next dispatch while still falling back on transient errors.
     const dispatchModels = options.automation
-        ? createDotDispatchModelsReader({ machineId, serverUrl: () => configuration.serverUrl, token: () => credentials.token, ttlMs: 0 })
+        ? createDotDispatchModelsReader({ machineId, serverUrl: () => relayTransportUrl(configuration.serverUrl, credentials.token), token: () => credentials.token, ttlMs: 0 })
         : undefined;
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({

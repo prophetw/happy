@@ -137,9 +137,20 @@ export function isDotSetupWeb(): boolean {
     return process.env.EXPO_PUBLIC_DOT_SETUP === '1' && typeof window !== 'undefined';
 }
 
+// Only the personal /happy/ export shares these verified gateway origins.
+// Never infer an API host from an arbitrary page, launcher or custom server.
+function personalGateway() {
+    if (typeof window === 'undefined' || !window.location?.pathname?.startsWith('/happy/') ||
+        getInjectedHappyConfig()?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL !== 'https://szsp.suitbim.com.cn:7100/home-relay') return;
+    const origin = window.location.origin;
+    if (origin === 'https://desktop-8ut4p0p.taild92624.ts.net' || origin === 'http://127.0.0.1:18194') {
+        return origin + '/home-relay';
+    }
+}
+
 export function getDefaultServerUrl(): string {
     if (isDotSetupWeb()) return `${window.location.origin}/home-relay`;
-    return normalizeServerUrl(getInjectedHappyConfig()?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL || DEFAULT_SERVER_URL);
+    return personalGateway() ?? normalizeServerUrl(getInjectedHappyConfig()?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL || DEFAULT_SERVER_URL);
 }
 
 /**
@@ -150,6 +161,7 @@ export function getDefaultServerUrl(): string {
 export function getPublicRelayUrl(): string | null {
     const candidates = [
         getInjectedHappyConfig()?.publicRelayUrl,
+        !serverConfigStorage.getString(SERVER_KEY) && personalGateway() ? process.env.EXPO_PUBLIC_HAPPY_SERVER_URL : undefined,
         getServerUrl(),
         process.env.EXPO_PUBLIC_HAPPY_PUBLIC_RELAY_URL,
     ];

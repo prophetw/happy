@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 import { workspaceAdmissionSchema, type DotDispatchModelsPolicy } from '@slopus/happy-wire';
 import { createWorkspaceOwnerRpc, readWorkspaceReclaimPolicy } from '@/api/workspaceOwnerRpc';
 import { join } from 'node:path';
@@ -31,7 +32,7 @@ export async function startDaemonAutomation(options: DaemonAutomationOptions, bi
     await bindings.reconcileStoppedSessions?.();
     const machine = bindings.machine;
     const transport = createDaemonTransport({
-        get serverUrl() { return bindings.serverUrl; },
+        get serverUrl() { return relayTransportUrl(bindings.serverUrl, bindings.token); },
         get token() { return bindings.token; },
         control: bindings.control,
         dispatchModels: bindings.dispatchModels,

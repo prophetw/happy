@@ -702,6 +702,7 @@ export const MachineMetadataSchema = z.object({
 export type MachineMetadata = z.infer<typeof MachineMetadataSchema>;
 
 export interface Machine {
+    reconnecting?: boolean;
     id: string;
     seq: number;
     createdAt: number;

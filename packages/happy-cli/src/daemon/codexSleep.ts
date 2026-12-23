@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 import axios from 'axios';
 import { savedAgyEngine } from '@/agyStream/engine';
 import { timingSafeEqual } from 'node:crypto';
@@ -167,7 +168,7 @@ export async function readCodexSleepPage(
   relayUrl: string, token: string, id: string, afterSeq: number, limit: number, encryption: SessionEncryptionData,
 ) {
   const response = await axios.get<SleepMessagePage>(
-    `${relayUrl}/v3/sessions/${encodeURIComponent(id)}/messages`, {
+    `${relayTransportUrl(relayUrl, token)}/v3/sessions/${encodeURIComponent(id)}/messages`, {
       headers: { Authorization: `Bearer ${token}` },
       params: { after_seq: afterSeq, limit, include_sleep_state: true },
       timeout: 5_000,

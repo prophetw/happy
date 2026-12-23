@@ -17,6 +17,18 @@ export HAPPY_SERVER_URL='https://xxx.xxx.com:8193/relay'
 
 URL 必须包含 `http://` 或 `https://`，可包含自定义端口和多级路径前缀。首尾空白及结尾斜杠会规范化；不接受 URL 内的用户名/密码、查询参数或 fragment。清除 App 的覆盖配置会恢复原配置优先级，通常回到默认服务；如果构建环境或 Web 注入指定了服务器，则恢复那个地址。
 
+## 同机回环与 Web 在线状态
+
+4090Wsl2 的受管 Worker、daemon 和新 CLI 会话可在当前 Happy home 单独启用 `relay-local.json`（权限 0600）。只对已核实由本机管理的回环网关配置。先用同一账号分别读取外部和回环的 `GET /v1/relay`，要求版本 1、实例 ID、公钥和账号全部相同。不要把令牌写入配置或日志。
+
+- `localUrl` 为规范化的回环基址，本机为 `http://127.0.0.1:18194/home-relay`。
+- `binding` 为 `JSON.stringify([machineId, serverUrl, token, localUrl])` 的 SHA-256 十六进制摘要。这里的 machineId 取 Linux 的 `/etc/machine-id` 并去掉首尾空白。
+- `identity` 为 `JSON.stringify([relayId, publicKey, accountId])` 的同格式摘要。
+
+启动时先校验绑定，再向指定回环地址核对身份，失败沿用外部地址。更换账号、令牌、主机或 Relay 后须重新核验。移走配置即可让后续进程恢复外部连接。已有进程、休眠记录、签名控制端和外部配对地址保持原绑定。
+
+个人 Web 构建在已核实的 Tailscale 与本机 18194 入口默认走各自同源的 `/home-relay`，保留显式配置及手机连接地址。Web 在断线时短暂保留本机操作，通过已有加密机器 RPC `machine-presence` 校准，在线响应为 `{ online: true }`。旧版客户端仍可通过心跳和机器列表恢复。重连、回到前台或重新聚焦时重新读取机器列表。
+
 ## 在线切换，无需重新配对
 
 目标 Relay、App 和在线 CLI 均需包含此功能。App 使用已有账户密钥向目标 Relay

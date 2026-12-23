@@ -6,6 +6,7 @@ import { AuthCredentials } from '@/auth/tokenStorage';
 import { Encryption } from '@/sync/encryption/encryption';
 import { decodeBase64, encodeBase64 } from '@/encryption/base64';
 import { storage } from './storage';
+import { MachinePresence, mergeMachineSnapshot } from './machinePresence';
 // Circular at module level (ops.ts imports sync) but safe: both sides only
 // touch each other's exports at runtime, never during module initialization.
 import { machineSetIdleSleepMinutes, sessionSetAgentModes } from './ops';
@@ -255,6 +256,13 @@ class Sync {
     private profileSync: InvalidateSync;
     private purchasesSync: InvalidateSync;
     private machinesSync: InvalidateSync;
+    private machineRead = 0;
+    private presence = new MachinePresence(
+        id => storage.getState().machines[id],
+        machine => storage.getState().applyMachines([machine]),
+        async id => (await apiSocket.machineRPC<{ online: boolean }, {}>(id, 'machine-presence', {}))?.online === true,
+        () => this.machinesSync.invalidate(),
+    );
     private pushTokenSync: InvalidateSync;
     private nativeUpdateSync: InvalidateSync;
     private artifactsSync: InvalidateSync;
@@ -370,7 +378,10 @@ class Sync {
         // or window focus changes — so push routing can suppress only when
         // the user is actually looking at this client.
         if (Platform.OS === 'web' && typeof document !== 'undefined') {
-            const broadcast = () => {
+            const broadcast = (event: Event) => {
+                if (event.type === 'focus' || (event.type === 'visibilitychange' && document.visibilityState === 'visible')) {
+                    this.machinesSync.invalidate();
+                }
                 const state = storage.getState();
                 const active = getCurrentAppState() === 'active';
                 storage.setState({ appIsActive: active });
@@ -2266,9 +2277,13 @@ class Sync {
     private fetchMachines = async () => {
         if (!this.credentials) return;
 
+        const read = ++this.machineRead;
+        const credentials = this.credentials;
+        const initial = storage.getState().machines;
         console.log('📊 Sync: Fetching machines...');
         const API_ENDPOINT = getServerUrl();
         const response = await fetch(`${API_ENDPOINT}/v1/machines`, {
+            cache: 'no-store',
             headers: {
                 'Authorization': `Bearer ${this.credentials.token}`,
                 'Content-Type': 'application/json',
@@ -2283,6 +2298,7 @@ class Sync {
 
         const data = await response.json();
         console.log(`📊 Sync: Fetched ${Array.isArray(data) ? data.length : 0} machines from server`);
+        if (read !== this.machineRead || credentials !== this.credentials || API_ENDPOINT !== getServerUrl()) return;
         const machines = data as Array<{
             id: string;
             metadata: string;
@@ -2390,21 +2406,34 @@ class Sync {
         // a populated store with an empty result. An empty list here almost
         // always means a transient fetch/decrypt problem, not "user has no
         // machines"; destroying good state would blank /new until restart.
+        if (read !== this.machineRead || credentials !== this.credentials || API_ENDPOINT !== getServerUrl()) return;
         const existingMachines = storage.getState().machines;
         const existingMachineCount = Object.keys(existingMachines).length;
         if (decryptedMachines.length === 0 && existingMachineCount > 0) {
             log.log(`🖥️ fetchMachines: empty result, keeping ${existingMachineCount} existing machine(s)`);
             return;
         }
-        // Preserve fresher live socket activity when an in-flight /v1/machines snapshot arrives late.
-        const mergedMachines = decryptedMachines.map((fetched) => {
-            const current = existingMachines[fetched.id];
-            if (current && current.activeAt > fetched.activeAt) {
-                return { ...fetched, active: current.active, activeAt: current.activeAt };
-            }
-            return fetched;
-        });
+        const mergedMachines = decryptedMachines
+            .filter(m => !initial[m.id] || existingMachines[m.id])
+            .map(fetched => mergeMachineSnapshot(fetched, existingMachines[fetched.id]));
+        // A machine linked or deleted during decryption must not be undone by this GET.
+        const ids = new Set(mergedMachines.map(m => m.id));
+        for (const current of Object.values(existingMachines)) {
+            if (!initial[current.id] && !ids.has(current.id)) mergedMachines.push(current);
+        }
         storage.getState().applyMachines(mergedMachines, true);
+        if (Platform.OS === 'web') {
+            for (const fetched of decryptedMachines) {
+                const current = storage.getState().machines[fetched.id];
+                if (!current) continue;
+                if (current.reconnecting || (!current.active && fetched.active)) {
+                    this.presence.check(current.id);
+                } else if (!fetched.active && current.active && initial[current.id] === existingMachines[current.id]) {
+                    // A timeout can be persisted at the previous heartbeat timestamp.
+                    this.presence.activity(current.id, false, current.activeAt);
+                }
+            }
+        }
         if (storage.getState().settingsVersion !== null) {
             this.syncIdleSleepToMachines(storage.getState().settings.sessionIdleSleepMinutes, mergedMachines, true);
         }
@@ -3245,7 +3274,10 @@ class Sync {
         // healthy cold-start GET, or a fresh GET started after a network switch.
         let interrupted: AbortController | undefined;
         apiSocket.onStatusChange(status => {
+            if (status === 'connected' && apiSocket.recovered && Platform.OS === 'web') this.machinesSync.invalidate();
             if (status !== 'disconnected') return;
+            this.machineRead++;
+            this.presence.reset();
             const id = storage.getState().currentViewingSessionId;
             interrupted = id ? this.historyReads.get(id) : undefined;
         });
@@ -3270,6 +3302,8 @@ class Sync {
             apiSocket.sendAppState(getCurrentAppState());
 
             this.sessionsSync.invalidate();
+            this.machineRead++;
+            this.presence.reset();
             this.machinesSync.invalidate();
             log.log('🔌 Socket reconnected: Invalidating artifacts sync');
             this.artifactsSync.invalidate();
@@ -3628,13 +3662,13 @@ class Sync {
                 console.error(`Failed to decrypt new machine ${machineId}:`, error);
             }
 
-            storage.getState().applyMachines([newMachine]);
+            storage.getState().applyMachines([mergeMachineSnapshot(newMachine, storage.getState().machines[machineId])]);
         } else if (updateData.body.t === 'update-machine') {
             const machineUpdate = updateData.body;
             const machineId = machineUpdate.machineId;  // Changed from .id to .machineId
             const machine = storage.getState().machines[machineId];
 
-            const incomingActiveAt = machineUpdate.activeAt ?? updateData.createdAt;
+            const incomingActiveAt = machineUpdate.activeAt ?? machine?.activeAt ?? updateData.createdAt;
             const keepCurrentActivity = Boolean(machine && incomingActiveAt < machine.activeAt);
             // Create or update machine with all required fields
             const updatedMachine: Machine = {
@@ -3642,7 +3676,7 @@ class Sync {
                 seq: updateData.seq,
                 createdAt: machine?.createdAt ?? updateData.createdAt,
                 updatedAt: updateData.createdAt,
-                active: keepCurrentActivity ? machine!.active : (machineUpdate.active ?? true),
+                active: keepCurrentActivity ? machine!.active : (machineUpdate.active ?? machine?.active ?? true),
                 activeAt: keepCurrentActivity ? machine!.activeAt : incomingActiveAt,
                 metadata: machine?.metadata ?? null,
                 metadataVersion: machine?.metadataVersion ?? 0,
@@ -3682,9 +3716,10 @@ class Sync {
             }
 
             // Update storage using applyMachines which rebuilds sessionListViewData
-            storage.getState().applyMachines([updatedMachine]);
+            storage.getState().applyMachines([mergeMachineSnapshot(updatedMachine, storage.getState().machines[machineId])]);
         } else if (updateData.body.t === 'delete-machine') {
             const machineId = updateData.body.machineId;
+            this.presence.cancel(machineId);
             log.log(`🗑️ Delete machine update received for ${machineId}`);
             if (!storage.getState().machines[machineId]) {
                 log.log(`Machine ${machineId} not in storage, skipping delete`);
@@ -3904,6 +3939,10 @@ class Sync {
 
         // Handle machine activity updates
         if (updateData.type === 'machine-activity') {
+            if (Platform.OS === 'web') {
+                this.presence.activity(updateData.id, updateData.active, updateData.activeAt);
+                return;
+            }
             // Update machine's active status and lastActiveAt; ignore stale out-of-order events.
             // Equal timestamps are accepted so timeout.ts (active=false at lastActiveAt) still applies.
             const machine = storage.getState().machines[updateData.id];

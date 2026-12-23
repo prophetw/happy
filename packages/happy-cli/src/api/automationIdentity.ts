@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 import axios from 'axios';
 import { setTimeout as delay } from 'node:timers/promises';
 import { normalizeServerUrl } from '@slopus/happy-wire/serverUrl';
@@ -17,7 +18,7 @@ export async function readAutomationIdentity(serverUrl: string, token: string, p
   for (;;) {
     signal?.throwIfAborted();
     try {
-      const response = await axios.get(`${serverUrl}${path}`, {
+      const response = await axios.get(`${relayTransportUrl(serverUrl, token)}${path}`, {
         headers: { Authorization: `Bearer ${token}` }, timeout: 10000, maxRedirects: 0, signal,
       });
       signal?.throwIfAborted();

@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 /**
  * WebSocket client for machine/daemon communication with Happy server
  * Similar to ApiSessionClient but for machine-scoped connections
@@ -246,6 +247,8 @@ export class ApiMachineClient {
         // null = unrestricted: the daemon serves the whole machine, and its
         // process.cwd() is an accident of where it was started, not a workspace.
         registerCommonHandlers(this.rpcHandlerManager, null);
+        // The encrypted reply proves this machine is reachable even if the app missed machine-activity.
+        this.rpcHandlerManager.registerHandler('machine-presence', async () => ({ online: true }));
         this.rpcHandlerManager.registerHandler('set-idle-sleep-minutes', async (params: any) => {
             const minutes = normalizeIdleSleepMinutes(params?.minutes);
             if (minutes === undefined) {
@@ -651,7 +654,7 @@ export class ApiMachineClient {
     }
 
     private createSocket(target: RelayTarget): Socket<ServerToDaemonEvents, DaemonToServerEvents> {
-        const endpoint = getServerSocketEndpoint(target.serverUrl);
+        const endpoint = getServerSocketEndpoint(relayTransportUrl(target.serverUrl, target.token));
         const serverUrl = endpoint.origin.replace(/^http/, 'ws');
         logger.debug(`[API MACHINE] Connecting to ${serverUrl}`);
 

@@ -237,6 +237,10 @@ class ApiSocket {
     // Listener Management
     //
 
+    get recovered() {
+        return this.socket?.recovered === true;
+    }
+
     onReconnected = (listener: () => void) => {
         this.reconnectedListeners.add(listener);
         return () => this.reconnectedListeners.delete(listener);

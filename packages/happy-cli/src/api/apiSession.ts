@@ -1,3 +1,4 @@
+import { relayTransportUrl } from '@/relay/localTransport';
 import { readSessionFilePreview } from '@/modules/common/readSessionFilePreview';
 import { logger } from '@/ui/logger'
 import { EventEmitter } from 'node:events'
@@ -329,7 +330,7 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private createSocket(target: RelayTarget): Socket<ServerToClientEvents, ClientToServerEvents> {
-        const endpoint = getServerSocketEndpoint(target.serverUrl);
+        const endpoint = getServerSocketEndpoint(relayTransportUrl(target.serverUrl, target.token));
         const socket = io(endpoint.origin, {
             auth: {
                 token: target.token,
@@ -577,7 +578,7 @@ export class ApiSessionClient extends EventEmitter {
 
     private async requestAttachmentUpload(filename: string, size: number): Promise<AttachmentUploadResult> {
         const response = await axios.post<AttachmentUploadResult>(
-            `${this.serverUrl}/v1/sessions/${encodeURIComponent(this.sessionId)}/attachments/request-upload`,
+            `${relayTransportUrl(this.serverUrl, this.token)}/v1/sessions/${encodeURIComponent(this.sessionId)}/attachments/request-upload`,
             { filename, size },
             {
                 headers: this.authHeaders(),
@@ -653,7 +654,8 @@ export class ApiSessionClient extends EventEmitter {
      * presigned URL that does not accept extra headers.
      */
     async downloadAttachment(ref: string): Promise<Uint8Array> {
-        const { serverUrl, token } = this;
+        const { token } = this;
+        const serverUrl = relayTransportUrl(this.serverUrl, token);
         const requestUrl = `${serverUrl}/v1/sessions/${this.sessionId}/attachments/request-download`;
         const requestRes = await axios.post(
             requestUrl,
@@ -779,7 +781,7 @@ export class ApiSessionClient extends EventEmitter {
 
     private async readMessagePage(afterSeq: number, signal?: AbortSignal, limit = 100) {
         return axios.get<V3GetSessionMessagesResponse>(
-            `${this.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+            `${relayTransportUrl(this.serverUrl, this.token)}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
             { params: { after_seq: afterSeq, limit }, headers: this.authHeaders(), signal, timeout: this.options.receive ? 10000 : 60000 },
         );
     }
@@ -900,7 +902,7 @@ export class ApiSessionClient extends EventEmitter {
             const batch = ordered.length ? ordered.slice(0, ApiSessionClient.MAX_OUTBOX_BATCH_SIZE) : this.pendingOutbox.slice(-batchSize);
 
             const response = await axios.post<V3PostSessionMessagesResponse>(
-                `${this.serverUrl}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                `${relayTransportUrl(this.serverUrl, this.token)}/v3/sessions/${encodeURIComponent(this.sessionId)}/messages`,
                 {
                     messages: batch.map(({ content, localId }) => ({ content, localId }))
                 },

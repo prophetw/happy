@@ -1,3 +1,4 @@
+import { relayTransportUrl, verifyLocalTransport } from '@/relay/localTransport';
 import axios from 'axios'
 import { readAutomationIdentity } from './automationIdentity'
 import { logger } from '@/ui/logger'
@@ -16,7 +17,10 @@ import type { RelayTarget } from '@/relay/relaySwitch';
 export class ApiClient {
 
   static async create(credential: Credentials, options: { serverUrl?: string } = {}) {
-    return new ApiClient(credential, options.serverUrl);
+    if (options.serverUrl !== undefined) return new ApiClient(credential, options.serverUrl);
+    const { happyHomeDir, serverUrl } = configuration;
+    await verifyLocalTransport(happyHomeDir, serverUrl, credential.token);
+    return new ApiClient(credential, relayTransportUrl(serverUrl, credential.token));
   }
 
   private readonly credential: Credentials;
