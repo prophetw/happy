@@ -101,6 +101,33 @@ function assertValidEd25519PublicKey(pem: string) {
     return key;
 }
 
+const LEGACY_CODEX_PERMISSION_MODES = ['default', 'read-only', 'auto', 'safe-yolo'] as const;
+const DEFAULT_CODEX_PERMISSION_MODES = ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] as const;
+
+function hasExactModeSet(modes: readonly string[], expected: readonly string[]): boolean {
+    return modes.length === expected.length
+        && new Set(modes).size === expected.length
+        && expected.every(mode => modes.includes(mode));
+}
+
+function isStandardCodexDefaultUpgrade(target: WorkerRegistration, next: WorkerRegistration): boolean {
+    const { launchOptions: targetLaunch, ...targetRest } = target;
+    const { launchOptions: nextLaunch, ...nextRest } = next;
+    if (canonicalBody(targetRest) !== canonicalBody(nextRest)) return false;
+    if (targetLaunch?.agentSource !== 'machine' || nextLaunch?.agentSource !== 'machine') return false;
+    if (targetLaunch.allowCodeBuddyApproval !== nextLaunch.allowCodeBuddyApproval) return false;
+    const otherAgents = (policy: typeof targetLaunch) =>
+        policy.agents.filter(row => row.agent !== 'codex').sort((a, b) => a.agent.localeCompare(b.agent));
+    if (canonicalBody(otherAgents(targetLaunch)) !== canonicalBody(otherAgents(nextLaunch))) return false;
+    const targetCodex = targetLaunch.agents.find(row => row.agent === 'codex');
+    const nextCodex = nextLaunch.agents.find(row => row.agent === 'codex');
+    if (!targetCodex || !nextCodex) return false;
+    if (targetCodex.modelSource !== nextCodex.modelSource) return false;
+    if (canonicalBody(targetCodex.models) !== canonicalBody(nextCodex.models)) return false;
+    return hasExactModeSet(targetCodex.permissionModes, LEGACY_CODEX_PERMISSION_MODES)
+        && hasExactModeSet(nextCodex.permissionModes, DEFAULT_CODEX_PERMISSION_MODES);
+}
+
 /**
  * Dynamic, owner-approved Worker registry backed by the existing MetadataStore.
  * Static host.json workers remain immutable baseline registrations.
@@ -207,13 +234,15 @@ export class WorkerRegistry {
             throw new ApiError('WORKER_REGISTRATION_CONFLICT', 409);
         }
 
+        const autoApproveCodexDefault = Boolean(replacesTarget && isStandardCodexDefaultUpgrade(replacesTarget.registration, registration));
         const workerFingerprint = hash(registration.publicKey);
         const enrollment: WorkerEnrollment = {
             id: randomUUID(),
             userID,
-            state: 'pending',
+            state: autoApproveCodexDefault ? 'approved' : 'pending',
             createdAt: nowMs,
             pendingUntil: nowMs + PENDING_TTL_MS,
+            ...(autoApproveCodexDefault ? { decidedAt: nowMs } : {}),
             workerFingerprint,
             challenge: randomUUID(),
             digest: hash(canonicalBody({ userID, workerFingerprint, registration, ...(replacesTarget ? { replacesID: replacesTarget.id } : {}) })),
@@ -222,6 +251,14 @@ export class WorkerRegistry {
         };
         if (!this.store.claim(this.key(enrollment.id), enrollment)) {
             throw new ApiError('STORE_UNAVAILABLE', 503);
+        }
+        if (autoApproveCodexDefault && replacesTarget) {
+            const idx = this.activeWorkers.findIndex(w => w.id === replacesTarget.registration.id && w.userID === userID);
+            if (idx >= 0) this.activeWorkers.splice(idx, 1);
+            replacesTarget.state = 'revoked';
+            replacesTarget.decidedAt = nowMs;
+            this.store.set(this.key(replacesTarget.id), replacesTarget);
+            this.activeWorkers.push(registration);
         }
         return enrollment;
     }

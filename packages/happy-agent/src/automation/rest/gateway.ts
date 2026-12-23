@@ -739,7 +739,9 @@ export function createGateway(options: GatewayOptions) {
     app.post(`${base}/workers/registrations`, async req => {
         const userID = await owner(req);
         limit(`worker-reg:${userID}`, 20);
-        return ok(workerRegistry.create(userID, req.body));
+        const enrollment = workerRegistry.create(userID, req.body);
+        if (enrollment.state === 'approved' && enrollment.replacesID) grants.reconcileRegistrations();
+        return ok(enrollment);
     });
     app.get(`${base}/workers/registrations`, async req => {
         const userID = await owner(req);
@@ -779,7 +781,7 @@ export function createGateway(options: GatewayOptions) {
         try { store.list('connection:'); proofs.list('proof:'); serviceTokens?.validateStore(); if (!auditHealthy) throw new Error(); return ok({ ready: true, protocol: 1 }); }
         catch { return reply.code(503).send(failure('NOT_READY')); }
     });
-    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, hostRead: 1, dotPaths: 1, sendFence: 1, turnSteer: 1, readSlots: 1, workerRegistrations: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
+    app.get(`${base}/compatibility`, async () => ok({ protocol: 1, worker: 1, core: 1, approval: 1, projectScopes: 1, directoryScopes: 1, hostRead: 1, dotPaths: 1, sendFence: 1, turnSteer: 1, readSlots: 1, workerRegistrations: 1, codexDefaultPermissions: 1, httpMcp: options.httpMcp ? 'streamable-http' : null, auth: 'ed25519-proof-v1',
         serviceTokens: serviceConfig ? { protocol: 1, maxGrantMs: serviceConfig.maxGrantMs, oneTimeDelivery: true } : null }));
     app.get(`${base}/openapi.json`, async () => openapi);
     app.get(`${base}/capabilities`, async req => { await invoke(active(req, 'machines.list'), { method: 'machines.list', limit: 1 }); return ok({ protocol: 1, auth: 'ed25519-proof-v1', worker: 1, core: 1, offlineQueue: false }); });

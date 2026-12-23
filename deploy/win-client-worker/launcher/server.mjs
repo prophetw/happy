@@ -1292,10 +1292,7 @@ function renderOnboardingHtml(cfg, localOrigin) {
 
   <div class="card">
     <h2>4. 登记权限与进入正式 Happy Web <span id="bStep4" class="badge">待完成</span></h2>
-    <label class="inline">
-      <input id="allowYolo" type="checkbox" />
-      <span>同时申请 Codex YOLO 全权限（关闭沙箱与审批，可随时收回；仍需在正式站点确认授权）</span>
-    </label>
+    <div class="sub" style="margin:0 0 10px;">Codex 权限列表默认提供 Auto、Workspace（沙箱免询问）、Read、Default 和 YOLO（无沙箱、免询问）；默认选中 Default，可在正式 Happy Web「设置 → 派活模型」保存默认值或在对话栏单次指定。</div>
     <div id="workspaceCandidates" class="box" style="display:none;"></div>
     <div class="row">
       <button id="btnEnroll" onclick="submitEnroll()">申请登记本机 Dot</button>
@@ -1437,15 +1434,14 @@ async function saveApiKey() {
 }
 async function submitEnroll() {
   const msg = document.getElementById('msg4');
-  const allowCodexYolo = document.getElementById('allowYolo').checked;
   msg.textContent = '正在提交签名登记申请...';
   const res = await fetch('/api/local/worker/enroll', {
     method: 'POST', headers: LOCAL_HDR,
-    body: JSON.stringify({ allowCodexYolo }),
+    body: JSON.stringify({}),
   });
   const data = await res.json();
   if (!res.ok || !data.ok) {
-    msg.textContent = '登记失败：' + (data.errorCode || data.error || res.status) + '（若旧登记已存在，可前往本机设置控制台一键更新权限登记）';
+    msg.textContent = '登记失败：' + (data.errorCode || data.error || res.status);
     return;
   }
   document.getElementById('approveLink').href = data.approveUrl;
@@ -1547,11 +1543,9 @@ function renderSetupHtml(cfg, localOrigin) {
     <div class="row" style="margin-top:8px;">
       <a class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'connect-mobile' : '/setup')}">可选：连接手机（Android / iOS）</a>
       <button class="secondary" onclick="enrollWorker(false, false)">Dot 派活需要登记本机</button>
-      <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:12px;"><input id="replaceAllowYolo" type="checkbox" style="width:auto;" /> 允许 Codex YOLO 全权限</label>
-      <button class="secondary" onclick="enrollWorker(false, true)">更新权限登记（保留原身份与工作台）</button>
       <a class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'settings/automation' : '/setup')}">核对并批准 Control 登记</a>
     </div>
-    <div class="sub">需开通或收回 Codex YOLO 全权限？勾选/取消上方复选框，点击「更新权限登记（保留原身份与工作台）」，再到正式站点「助手连接」确认批准即可，无需停止 Worker、手动撤销或重装。</div>
+    <div class="sub">Codex 权限列表默认提供 Auto、Workspace（沙箱免询问）、Read、Default 和 YOLO（无沙箱、免询问）；默认仍为 Default，可在正式站点「设置 → 派活模型」保存默认值或在 Dot 对话栏单次指定。升级旧版客户端启动后会自动同步普通四档登记，保留原身份、工作台与历史。</div>
     <div id="actionMsg" class="msg"></div>
     <div id="pairBox" style="margin-top:10px;display:none;" class="check">
       <div><strong>等待你在 Happy Web 批准本机绑定：</strong><span id="pairText"></span></div>
@@ -1966,16 +1960,15 @@ async function startPair(forceRebind = false) {
 }
 async function enrollWorker(rotateWorkerId = false, replaceCurrent = false) {
   const msg = document.getElementById('actionMsg');
-  const allowCodexYolo = Boolean(replaceCurrent && document.getElementById('replaceAllowYolo')?.checked);
   msg.textContent = replaceCurrent
-    ? '正在提交权限更新登记申请（保留原身份与工作台，需在正式站点确认批准）...'
+    ? '正在提交权限登记同步申请（保留原身份与工作台）...'
     : (rotateWorkerId
       ? '正在分配新登记编号并提交 Ed25519 公钥签名登记申请...'
       : '正在提交 Ed25519 公钥签名登记申请...');
   const reqInit = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Happy-Local': '1' },
-    body: JSON.stringify({ rotateWorkerId: Boolean(rotateWorkerId), replaceCurrent: Boolean(replaceCurrent), allowCodexYolo }),
+    body: JSON.stringify({ rotateWorkerId: Boolean(rotateWorkerId), replaceCurrent: Boolean(replaceCurrent) }),
   };
   const res = await fetch('/api/local/worker/enroll', reqInit);
   const data = await res.json();
@@ -2728,7 +2721,6 @@ const server = http.createServer(async (req, res) => {
       const enrollArgs = ['enroll'];
       if (body?.rotateWorkerId) enrollArgs.push('--rotate-worker-id');
       if (body?.replaceCurrent) enrollArgs.push('--replace-current');
-      if (body?.allowCodexYolo === true) enrollArgs.push('--allow-codex-yolo');
       if (body?.allowClaudeModes === true) enrollArgs.push('--allow-claude-modes');
       if (body?.allowClaudeBypass === true) enrollArgs.push('--allow-claude-bypass');
       await runWorkerBootstrap(cfg, enrollArgs, 25000);

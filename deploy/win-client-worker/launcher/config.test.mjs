@@ -255,14 +255,17 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         // /setup serves minimal onboarding, /client-setup serves management console
         const onboardingHtml = await (await fetch(`${launcher.origin}/setup`)).text();
         expect(onboardingHtml).toContain('Happy 本机首次配置');
-        expect(onboardingHtml).toContain('同时申请 Codex YOLO 全权限');
+        expect(onboardingHtml).not.toContain('同时申请 Codex YOLO 全权限');
+        expect(onboardingHtml).toContain('YOLO（无沙箱、免询问）');
 
         const setupHtml = await (await fetch(`${launcher.origin}/client-setup`)).text();
         expect(setupHtml).toContain('Windows 原生');
         expect(setupHtml).toContain("workerAction('restart')");
         expect(setupHtml).toContain('repairAcl()');
         expect(setupHtml).toContain('普通本地会话无需此项');
-        expect(setupHtml).toContain('更新权限登记（保留原身份与工作台）');
+        expect(setupHtml).not.toContain('允许 Codex YOLO 全权限');
+        expect(setupHtml).not.toContain('更新权限登记（保留原身份与工作台）');
+        expect(setupHtml).toContain('自动同步普通四档登记');
 
         const upd = await (await fetch(`${launcher.origin}/api/local/config`, {
           method: 'POST',

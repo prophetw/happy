@@ -76,7 +76,7 @@ const hints: Record<string, string> = {
     pair: '配对未完成。请检查网络，稍后重试。如果已有请求，请等待该请求结束。',
     pair_canceled: '已取消切换账号。原账号本机绑定未被修改，你可以返回原账号继续使用。',
     approval: '登记未获确认。请在高级设置核对本机审批状态，再重试。',
-    permissionMismatch: '待批准登记与所选全权限范围不一致。请核对助手连接中的登记，需要更改时撤销旧申请后重新登记。',
+    permissionMismatch: '待批准登记与所选 Claude 权限范围不一致。请核对助手连接中的登记，需要更改时撤销旧申请后重新登记。',
     WORKER_ALREADY_REGISTERED: '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
     'ENROLL_REJECTED:WORKER_ALREADY_REGISTERED': '当前登记编号在 Control 已有其他有效记录（可能是恢复出厂/换绑前遗留，或已被其他实例/账号占用）。不会覆盖、删除或接管旧记录；可点击下方「分配新登记编号并继续登记」。',
     WORKER_REGISTRATION_CONFLICT: '当前登记编号已有待审批记录（可能是旧实例遗留或正在审批中）。不会覆盖或接管旧申请；可先刷新核对，或点击下方「分配新登记编号并继续登记」。',
@@ -118,7 +118,6 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
     const [showApiKeyForm, setShowApiKeyForm] = React.useState(false);
     const [allowClaudeModes, setAllowClaudeModes] = React.useState(false);
     const [allowClaudeBypass, setAllowClaudeBypass] = React.useState(false);
-    const [allowCodexYolo, setAllowCodexYolo] = React.useState(false);
     const [projectDirInput, setProjectDirInput] = React.useState('');
     const [base, setBase] = React.useState('https://api.deepseek.com');
     const [model, setModel] = React.useState('deepseek-flash');
@@ -260,7 +259,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
             const beforeEnroll = currentData;
             let submitted: { enrollment?: { id?: string; registration?: { id?: string } } };
             try {
-                submitted = await local('worker/enroll', { rotateWorkerId, allowCodexYolo, allowClaudeModes, allowClaudeBypass });
+                submitted = await local('worker/enroll', { rotateWorkerId, allowClaudeModes, allowClaudeBypass });
             } catch (err) {
                 const code = err instanceof Error ? err.message : '';
                 if (code === 'WORKER_ALREADY_REGISTERED'
@@ -296,10 +295,8 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
         const match = (await api.listWorkerRegistrations()).find(r => r.id === worker.enrollment?.id);
         let item = await verifyRegistration(worker, identity, match);
         if (item.state === 'pending') {
-            const offersYolo = item.registration.launchOptions?.agents.some(row =>
-                row.agent === 'codex' && row.permissionModes.includes('yolo')) ?? false;
             const modes = item.registration.launchOptions?.agents.find(row => row.agent === 'claude')?.permissionModes ?? [];
-            if (offersYolo !== allowCodexYolo || modes.includes('bypassPermissions') !== allowClaudeBypass
+            if (modes.includes('bypassPermissions') !== allowClaudeBypass
                 || ['auto', 'acceptEdits', 'plan'].some(mode => modes.includes(mode) !== allowClaudeModes)) {
                 throw Error('permissionMismatch');
             }
@@ -857,11 +854,7 @@ export function StartLocalDot({ account, token }: { account: string; token: stri
                         状态：配对 {isPaired ? '✓' : '待完成'} · 登记批准 {isApproved ? '✓' : (worker.enrollment?.state || '待完成')} · Worker {isWorkerRunning ? '运行中 ✓' : (stopped ? '已手动停止' : '待启动')}
                     </Text>
                     {!isApproved && <>
-                        <Text style={hint}>Codex 默认提供 Default、Read、Auto 和 Workspace（工作区沙箱内免询问）。以下授权允许账号在此机选用对应模式，请核对账号默认值。</Text>
-                        <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowCodexYolo }}
-                            onPress={() => setAllowCodexYolo(value => !value)} style={{ paddingVertical: 8 }}>
-                            <Text style={body}>{allowCodexYolo ? '☑' : '☐'} 允许选择 Codex yolo（全权限，无沙箱、无询问）</Text>
-                        </Pressable>
+                        <Text style={hint}>Codex 默认提供 Auto、Workspace（工作区沙箱内免询问）、Read、Default 和 YOLO（无沙箱、免询问，使用当前系统账号全部权限）。默认仍为 Default，可选不代表自动选中；可在正式 Web「设置 → 派活模型」保存默认值或在对话栏单次指定。</Text>
                         <Text style={hint}>Claude 独立授权，需安装可用的 Claude Code。本机 Windows Dot 目前只派发 Codex。</Text>
                         <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: allowClaudeModes }}
                             onPress={() => setAllowClaudeModes(value => !value)} style={{ paddingVertical: 8 }}>

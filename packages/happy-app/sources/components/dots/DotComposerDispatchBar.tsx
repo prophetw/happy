@@ -6,6 +6,7 @@ import type { DotDispatchConfig, DotDispatchMachineItem } from '@/sync/dotsWorks
 import { dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel } from '@/sync/testloopDots';
 import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines } from '@/sync/storage';
+import { sortPermissionModes } from '@/utils/permissionModeLabels';
 import { dotPanelColors } from './dotPanelColors';
 
 const executorNames: Record<string, string> = {
@@ -17,8 +18,10 @@ const executorNames: Record<string, string> = {
 const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
 
 function permissionModeLabel(mode: string): string {
-    if (mode === 'yolo') return 'YOLO（全权限）';
+    if (mode === 'auto') return 'Auto';
+    if (mode === 'yolo') return 'YOLO（无沙箱、免询问）';
     if (mode === 'safe-yolo') return 'Workspace（沙箱免询问）';
+    if (mode === 'read-only') return 'Read（只读）';
     if (mode === 'bypassPermissions') return 'Bypass（跳过审批）';
     if (mode === 'default') return 'Default（默认）';
     return mode;
@@ -52,7 +55,6 @@ export function DotComposerDispatchBar({
     onOncePermissionChange,
     onRefreshConfig,
     onOpenSettings,
-    onOpenPermissionSettings,
 }: {
     config: DotDispatchConfig | null;
     loading?: boolean;
@@ -62,7 +64,6 @@ export function DotComposerDispatchBar({
     onOncePermissionChange?: (next: string | undefined) => void;
     onRefreshConfig?: () => void;
     onOpenSettings?: () => void;
-    onOpenPermissionSettings?: () => void;
 }) {
     const { theme } = useUnistyles();
     const { colors } = theme;
@@ -142,9 +143,10 @@ export function DotComposerDispatchBar({
         ?? draftAgents[0];
     const draftModels = draftAgentEntry?.models ?? [];
     const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draft.model ?? draftMachine?.defaultDispatch?.model);
-    const draftPermissionModes = draftAgentEntry?.permissionModes
+    const rawDraftPermissionModes = draftAgentEntry?.permissionModes
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.permissionModes : undefined)
         ?? [];
+    const draftPermissionModes = sortPermissionModes(rawDraftPermissionModes.map(key => ({ key, name: permissionModeLabel(key) }))).map(item => item.key);
     const draftDefaultPermission = draftAgentEntry?.defaultPermissionMode
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.defaultPermissionMode : undefined);
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
@@ -384,7 +386,7 @@ export function DotComposerDispatchBar({
                             )}
 
                             {/* 6. Permission mode (single-turn override using real authorized capabilities only) */}
-                            {onOncePermissionChange && (draftPermissionModes.length > 0 || draftAgentEntry?.agent === 'codex') && (
+                            {onOncePermissionChange && draftPermissionModes.length > 0 && (
                                 <View style={{ gap: 8 }}>
                                     <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>本次权限模式（可选）</Text>
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -398,15 +400,15 @@ export function DotComposerDispatchBar({
                                             () => setDraftPermission(mode),
                                             { key: mode, selected: draftPermission === mode, testID: `dot-override-permission-${mode}` },
                                         ))}
-                                        {draftAgentEntry?.agent === 'codex' && !draftPermissionModes.includes('yolo') && chip(
-                                            'YOLO（全权限 · 需先授权）',
-                                            () => { setOpen(false); onOpenPermissionSettings?.(); },
-                                            { key: 'yolo-locked', testID: 'dot-override-permission-yolo-locked' },
-                                        )}
                                     </View>
+                                    {draftAgentEntry?.agent === 'codex' && draftPermissionModes.includes('yolo') && (
+                                        <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
+                                            Workspace 在工作区沙箱内免询问；YOLO 无沙箱、免询问。仅对下一条消息生效，发送后恢复继承。
+                                        </Text>
+                                    )}
                                     {draftAgentEntry?.agent === 'codex' && !draftPermissionModes.includes('yolo') && (
                                         <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
-                                            当前登记尚未授权 Codex YOLO 全权限；未授权不会自动提权。点选上方入口查看开通步骤。
+                                            当前连接或执行端未提供 YOLO（旧版四档登记请升级该电脑客户端；受限连接按原限制保留）。
                                         </Text>
                                     )}
                                 </View>

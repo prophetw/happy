@@ -1008,7 +1008,6 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                             oncePermission={oncePermission}
                             onOncePermissionChange={setOncePermission}
                             onRefreshConfig={() => void refreshDispatchConfig()}
-                            onOpenPermissionSettings={() => router.push('/settings/dispatch-models' as Href)}
                             onOpenSettings={() => {
                                 selectTab('about');
                                 if (wide) setExpanded(true);

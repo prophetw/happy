@@ -7,6 +7,8 @@ import {
   bindHarnessProvider,
   buildLocalDotModelCatalog,
   codexEnrollmentPolicy,
+  isLegacyCodexDefaultPolicy,
+  upgradeLegacyCodexPolicy,
   deleteProviderProfile,
   loadProvidersState,
   runtimeEnvFilePath,
@@ -15,27 +17,45 @@ import {
   testProviderConnection,
 } from './provider-runtime.mjs';
 
-it('requires fresh consent to offer full access on re-enrollment and keeps model limits', () => {
+it('exposes all five Codex modes by default while preserving model limits and narrowed policies', () => {
   const original = { agentSource: 'machine', agents: [] };
-  const initial = codexEnrollmentPolicy(original, false);
-  expect(initial.agents[0].permissionModes).toEqual(['default', 'read-only', 'auto', 'safe-yolo']);
+  const initial = codexEnrollmentPolicy(original);
+  expect(initial.agents[0].permissionModes).toEqual(['default', 'read-only', 'auto', 'safe-yolo', 'yolo']);
   expect(original.agents).toEqual([]);
-  initial.agents[0].models = ['selected'];
-  const allowed = codexEnrollmentPolicy(initial, true);
-  expect(allowed.agents[0].permissionModes).toContain('yolo');
-  expect(codexEnrollmentPolicy(allowed, false)).toEqual(initial);
-  expect(allowed.agents[0].permissionModes).toContain('yolo');
+
+  const legacy = {
+    agentSource: 'machine',
+    agents: [{ agent: 'codex', models: ['selected'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] }],
+  };
+  expect(isLegacyCodexDefaultPolicy(legacy)).toBe(true);
+  expect(upgradeLegacyCodexPolicy(legacy)).toEqual({
+    agentSource: 'machine',
+    agents: [{ agent: 'codex', models: ['selected'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] }],
+  });
+  expect(codexEnrollmentPolicy(legacy).agents[0]).toEqual({
+    agent: 'codex', models: ['selected'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'],
+  });
+
+  const narrowed = {
+    agentSource: 'machine',
+    agents: [{ agent: 'codex', models: [], modelSource: 'machine', permissionModes: ['default', 'read-only'] }],
+  };
+  expect(isLegacyCodexDefaultPolicy(narrowed)).toBe(false);
+  expect(upgradeLegacyCodexPolicy(narrowed)).toBeNull();
+  expect(codexEnrollmentPolicy(narrowed).agents[0].permissionModes).toEqual(['default', 'read-only']);
 });
 
 it('keeps Claude and Codex consents independent across signed proposals', () => {
   const original = { agentSource: 'machine', agents: [] };
-  const allowed = codexEnrollmentPolicy(original, false, true, true);
-  expect(allowed.agents[0].permissionModes).not.toContain('yolo');
+  const allowed = codexEnrollmentPolicy(original, true, true);
+  expect(allowed.agents[0].permissionModes).toEqual(['default', 'read-only', 'auto', 'safe-yolo', 'yolo']);
   expect(allowed.agents[1].permissionModes).toEqual(['default', 'auto', 'acceptEdits', 'plan', 'bypassPermissions']);
-  expect(codexEnrollmentPolicy(allowed, true).agents[1].permissionModes).toEqual(['default']);
-  expect(codexEnrollmentPolicy(original, true, false, true).agents[1].permissionModes).toEqual(['default', 'bypassPermissions']);
+  expect(codexEnrollmentPolicy(allowed).agents[1].permissionModes).toEqual(['default']);
+  expect(codexEnrollmentPolicy(original, false, true).agents[1].permissionModes).toEqual(['default', 'bypassPermissions']);
+  expect(codexEnrollmentPolicy(original).agents.find(a => a.agent === 'claude')).toBeUndefined();
   const fixed = { ...original, agentSource: 'explicit' };
-  expect(codexEnrollmentPolicy(fixed, true, true, true)).toBe(fixed);
+  expect(codexEnrollmentPolicy(fixed, true, true)).toBe(fixed);
+  expect(isLegacyCodexDefaultPolicy(fixed)).toBe(false);
 });
 
 function startFixtureServer(handler) {

@@ -32,6 +32,8 @@ import {
   applyProviderRuntimeToState,
   bindHarnessProvider,
   codexEnrollmentPolicy,
+  isLegacyCodexDefaultPolicy,
+  upgradeLegacyCodexPolicy,
   deleteProviderProfile,
   loadProvidersState,
   runtimeEnvFilePath,
@@ -1647,8 +1649,127 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
  * Submit signed Proof-of-Possession dynamic Worker registration to remote Control.
  * Control holds it as `pending` until the Owner explicitly approves it in Happy Web.
  */
+function canonicalLaunchJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalLaunchJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonicalLaunchJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
 function sameLaunchOptions(a, b) {
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  return canonicalLaunchJson(a ?? null) === canonicalLaunchJson(b ?? null);
+}
+
+function sameWorkerIdentity(item, registration, fingerprint) {
+  return item?.workerFingerprint === fingerprint
+    && item.registration?.id === registration.id
+    && item.registration?.machineID === registration.machineID
+    && item.registration?.projects?.[0]?.directory === registration.projects?.[0]?.directory;
+}
+
+async function syncLegacyCodexDefaultEnrollment(cfg, stateDir, owner, identity, projectInfo) {
+  const localEnrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  if (!localEnrollment?.id || !owner?.userID) return localEnrollment;
+  const access = await readPrivateJson(join(stateDir, 'happy', 'access.key')).catch(() => null);
+  if (!access?.token) return localEnrollment;
+  const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
+  const origin = new URL(endpoint).origin;
+  const fingerprint = createHash('sha256').update(identity.publicKey).digest('hex');
+
+  const remote = await refreshEnrollmentStateFromControl(cfg, stateDir, localEnrollment, owner);
+  if (!remote || remote.id !== localEnrollment.id || remote.workerFingerprint !== fingerprint) return localEnrollment;
+  const targetLaunch = remote.registration?.launchOptions ?? localEnrollment.registration?.launchOptions;
+  if (!isLegacyCodexDefaultPolicy(targetLaunch)) return remote;
+
+  const upgradedLaunchOptions = upgradeLegacyCodexPolicy(targetLaunch);
+  if (!upgradedLaunchOptions) return remote;
+  const saveSynced = async (enrollment) => {
+    await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
+    await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(enrollment.registration, null, 2) + '\n');
+    const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, 'running');
+    await writeExportedFiles(cfg, enrollment.registration, statusObj, enrollment);
+  };
+  const recoverApprovedReplacement = async () => {
+    const items = await listOwnerEnrollments(endpoint, origin, access.token, owner.userID);
+    return items.find((item) =>
+      item?.state === 'approved'
+      && item.replacesID === remote.id
+      && sameWorkerIdentity(item, remote.registration, fingerprint)
+      && sameLaunchOptions(item.registration?.launchOptions, upgradedLaunchOptions)
+    ) || null;
+  };
+
+  if (remote.state === 'revoked') {
+    // Only recover a lost receipt from a verified replacement; never resurrect a user-revoked Worker.
+    const recovered = await recoverApprovedReplacement();
+    if (recovered) {
+      await saveSynced(recovered);
+      logEvent('CODEX_DEFAULT_PERMISSIONS_RECOVERED', { enrollmentID: recovered.id, replacesID: remote.id, workerID: recovered.registration.id });
+      return recovered;
+    }
+    return remote;
+  }
+  if (remote.state !== 'approved') return remote;
+
+  try {
+    const compatRes = await fetch(`${endpoint}/compatibility`, {
+      method: 'GET',
+      headers: { Origin: origin },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    const compat = compatRes.ok ? await compatRes.json().catch(() => null) : null;
+    if (compat?.data?.codexDefaultPermissions !== 1) return remote;
+
+    const nextRegistration = { ...remote.registration, launchOptions: upgradedLaunchOptions };
+    const { signWorkerRegistrationProof } = await importLocalModule(
+      join(runtimeRoot, 'packages', 'happy-agent', 'dist', 'automation', 'rest', 'index.mjs'),
+    );
+    const privateKey = createPrivateKey({
+      key: identity.privateKey,
+      format: 'pem',
+      passphrase: identity.passphrase,
+    });
+    const proof = signWorkerRegistrationProof(owner.userID, nextRegistration, privateKey);
+    const res = await fetch(`${endpoint}/workers/registrations`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${access.token}`,
+        Origin: origin,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ registration: nextRegistration, proof, replacesID: remote.id }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    const payload = await res.json().catch(() => null);
+    if (res.ok && payload?.ok && payload.data?.state === 'approved') {
+      await saveSynced(payload.data);
+      logEvent('CODEX_DEFAULT_PERMISSIONS_SYNCED', {
+        enrollmentID: payload.data.id,
+        replacesID: remote.id,
+        workerID: payload.data.registration.id,
+        machineID: payload.data.registration.machineID,
+      });
+      return payload.data;
+    }
+    if (res.status === 409) {
+      const recovered = await recoverApprovedReplacement();
+      if (recovered) {
+        await saveSynced(recovered);
+        logEvent('CODEX_DEFAULT_PERMISSIONS_RECOVERED', { enrollmentID: recovered.id, replacesID: remote.id, workerID: recovered.registration.id });
+        return recovered;
+      }
+    }
+    logEvent('CODEX_DEFAULT_PERMISSIONS_SYNC_SKIPPED', {
+      status: res.status,
+      code: payload?.error?.code || payload?.data?.state || 'UNKNOWN',
+    });
+  } catch (err) {
+    logEvent('CODEX_DEFAULT_PERMISSIONS_SYNC_SKIPPED', { reason: err?.message || String(err) });
+  }
+  return remote;
 }
 
 async function listOwnerEnrollments(endpoint, origin, token, userID) {
@@ -1718,9 +1839,9 @@ async function cmdEnroll(cfg, options = {}) {
   }
 
   const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
-  // Only propose the additional modes at enrollment. An already signed
-  // registration (including a recovered receipt) remains authoritative.
-  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.allowYolo, options.claudeModes, options.claudeBypass);
+  // Default Codex enrollment exposes all five native modes (still defaulting to 'default').
+  // Preserve explicit restrictions, model limits, and independent Claude consents.
+  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.claudeModes, options.claudeBypass);
   const persistEnrollment = async (enrollment, { keepApprovedLocal = false } = {}) => {
     const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
     if (!keepApprovedLocal || enrollment.state === 'approved') {
@@ -1898,6 +2019,7 @@ async function cmdRun(cfg) {
   const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}/happy-control/v1`;
   const providersState = await loadProvidersState(stateDir, cfg);
   const runtimeEnv = await applyProviderRuntimeToState(stateDir, cfg, providersState);
+  await syncLegacyCodexDefaultEnrollment(cfg, stateDir, { ...owner, userID }, identity, projectInfo);
   const registration = await buildRegistration({ ...cfg, userID }, identity, projectInfo, stateDir);
 
   process.env.HAPPY_HOME_DIR = happyHomeDirectory;
@@ -2339,7 +2461,7 @@ try {
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
-  else if (cmd === 'enroll') await cmdEnroll(cfg, { allowYolo: flags['allow-codex-yolo'] === true,
+  else if (cmd === 'enroll') await cmdEnroll(cfg, {
     claudeModes: flags['allow-claude-modes'] === true, claudeBypass: flags['allow-claude-bypass'] === true,
     rotateWorkerId: Boolean(flags['rotate-worker-id']), replaceCurrent: Boolean(flags['replace-current']) });
   else if (cmd === 'workspace-candidates') await cmdWorkspaceCandidates(cfg);

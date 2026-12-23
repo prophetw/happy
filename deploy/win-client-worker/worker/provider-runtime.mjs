@@ -4,17 +4,45 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-// Only called when proposing a new signed Worker registration. Don't reuse a
-// previous full-access choice. Keep model limits and unrelated executors.
-export function codexEnrollmentPolicy(policy, allowYolo, claudeModes = false, claudeBypass = false) {
+export const CODEX_LEGACY_PERMISSION_MODES = ['default', 'read-only', 'auto', 'safe-yolo'];
+export const CODEX_DEFAULT_PERMISSION_MODES = ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'];
+
+function samePermissionModeSet(modes, expected) {
+  return Array.isArray(modes)
+    && modes.length === expected.length
+    && new Set(modes).size === expected.length
+    && expected.every(mode => modes.includes(mode));
+}
+
+export function isLegacyCodexDefaultPolicy(policy) {
+  if (policy?.agentSource !== 'machine' || !Array.isArray(policy.agents)) return false;
+  const codex = policy.agents.find(row => row.agent === 'codex');
+  return Boolean(codex && samePermissionModeSet(codex.permissionModes, CODEX_LEGACY_PERMISSION_MODES));
+}
+
+export function upgradeLegacyCodexPolicy(policy) {
+  if (!isLegacyCodexDefaultPolicy(policy)) return null;
+  return {
+    ...policy,
+    agents: policy.agents.map(row => row.agent === 'codex'
+      ? { ...row, permissionModes: [...CODEX_DEFAULT_PERMISSION_MODES] }
+      : row),
+  };
+}
+
+// Default Codex enrollment exposes all five native modes (still defaulting to
+// 'default', never auto-selecting 'yolo'). Preserve model limits, non-machine
+// explicit restrictions, narrowed Codex mode lists, and unrelated executors.
+export function codexEnrollmentPolicy(policy, claudeModes = false, claudeBypass = false) {
   if (policy?.agentSource !== 'machine') return policy;
   const prior = policy.agents.find(row => row.agent === 'codex');
-  const codex = prior ?? { agent: 'codex', models: [], modelSource: 'machine',
-    permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] };
-  const permissionModes = codex.permissionModes.filter(mode => mode !== 'yolo');
-  if (allowYolo === true) permissionModes.push('yolo');
+  const codex = prior
+    ? (samePermissionModeSet(prior.permissionModes, CODEX_LEGACY_PERMISSION_MODES)
+      ? { ...prior, permissionModes: [...CODEX_DEFAULT_PERMISSION_MODES] }
+      : prior)
+    : { agent: 'codex', models: [], modelSource: 'machine', permissionModes: [...CODEX_DEFAULT_PERMISSION_MODES] };
   const agents = policy.agents.filter(row => row.agent !== 'codex' && row.agent !== 'claude');
-  agents.push({ ...codex, permissionModes });
+  agents.push(codex);
   const claude = policy.agents.find(row => row.agent === 'claude');
   if (claude || claudeModes === true || claudeBypass === true) {
     const modes = ['default'];

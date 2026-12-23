@@ -381,4 +381,176 @@ describe('dynamic worker registrations', () => {
             await gw.app.close();
         }
     });
+
+    it('auto-approves only exact legacy 4-mode Codex machine upgrades with owner + Ed25519 proof and blocks every broadening or unauthorized attempt', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'happy-worker-reg-codex-default-'));
+        tempDirs.push(dir);
+        const clock = { now: 1_750_000_000_000 };
+        const keys = keypair();
+        const otherKeys = keypair();
+        const staticKeys = keypair();
+        const staticWorker = makeWorker('worker-static', 'machine-static', 'owner-1', staticKeys.publicKey, '/mnt/d/static');
+        staticWorker.launchOptions = {
+            version: 1,
+            agentSource: 'machine',
+            agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] }],
+        };
+        const gw = setupGateway(dir, [staticWorker], clock);
+
+        try {
+            const ownerHeaders = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+            const otherHeaders = { authorization: 'Bearer owner-token-2', origin: 'https://control.example.test' };
+            const createUrl = '/happy-control/v1/workers/registrations';
+
+            const compatRes = await gw.app.inject({ method: 'GET', url: '/happy-control/v1/compatibility' });
+            expect(compatRes.statusCode).toBe(200);
+            expect(compatRes.json().data.codexDefaultPermissions).toBe(1);
+
+            // 1. Standard legacy 4-mode machine registration with explicit model restriction and independent Claude mode
+            const legacy = makeWorker('worker-legacy-4', 'machine-legacy-4', 'owner-1', keys.publicKey, '/mnt/d/win-legacy');
+            legacy.launchOptions = {
+                version: 1,
+                agentSource: 'machine',
+                agents: [
+                    { agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo'] },
+                    { agent: 'claude', modelSource: 'machine', models: [], permissionModes: ['default'] },
+                ],
+            };
+            const initRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: legacy, proof: signWorkerRegistrationProof('owner-1', legacy, keys.privateKey, clock.now) },
+            });
+            const orig = initRes.json().data;
+            const origApprove = await gw.app.inject({
+                method: 'POST', url: `${createUrl}/${orig.id}/approve`, headers: ownerHeaders,
+                payload: { digest: orig.digest, challenge: orig.challenge, agentSource: 'machine' },
+            });
+            expect(origApprove.statusCode).toBe(200);
+
+            // Unauthorized owner or invalid proof must fail
+            const fiveMode: WorkerRegistration = {
+                ...legacy,
+                launchOptions: {
+                    version: 1,
+                    agentSource: 'machine',
+                    agents: [
+                        { agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] },
+                        { agent: 'claude', modelSource: 'machine', models: [], permissionModes: ['default'] },
+                    ],
+                },
+            };
+            const wrongOwnerRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: otherHeaders,
+                payload: { registration: fiveMode, proof: signWorkerRegistrationProof('owner-2', fiveMode, keys.privateKey, clock.now + 1), replacesID: orig.id },
+            });
+            expect(wrongOwnerRes.statusCode).toBe(403);
+
+            const wrongProofRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: fiveMode, proof: signWorkerRegistrationProof('owner-1', fiveMode, otherKeys.privateKey, clock.now + 2), replacesID: orig.id },
+            });
+            expect(wrongProofRes.statusCode).toBe(401);
+
+            // Broadening model allowlist or Claude permissions must stay pending
+            const broadenedModel: WorkerRegistration = {
+                ...legacy,
+                launchOptions: {
+                    version: 1,
+                    agentSource: 'machine',
+                    agents: [
+                        { agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] },
+                        { agent: 'claude', modelSource: 'machine', models: [], permissionModes: ['default'] },
+                    ],
+                },
+            };
+            const broadenModelRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: broadenedModel, proof: signWorkerRegistrationProof('owner-1', broadenedModel, keys.privateKey, clock.now + 3), replacesID: orig.id },
+            });
+            expect(broadenModelRes.statusCode).toBe(200);
+            expect(broadenModelRes.json().data.state).toBe('pending');
+            await gw.app.inject({ method: 'POST', url: `${createUrl}/${broadenModelRes.json().data.id}/reject`, headers: ownerHeaders });
+
+            const broadenedClaude: WorkerRegistration = {
+                ...legacy,
+                launchOptions: {
+                    version: 1,
+                    agentSource: 'machine',
+                    agents: [
+                        { agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] },
+                        { agent: 'claude', modelSource: 'machine', models: [], permissionModes: ['default', 'bypassPermissions'] },
+                    ],
+                },
+            };
+            const broadenClaudeRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: broadenedClaude, proof: signWorkerRegistrationProof('owner-1', broadenedClaude, keys.privateKey, clock.now + 4), replacesID: orig.id },
+            });
+            expect(broadenClaudeRes.statusCode).toBe(200);
+            expect(broadenClaudeRes.json().data.state).toBe('pending');
+            await gw.app.inject({ method: 'POST', url: `${createUrl}/${broadenClaudeRes.json().data.id}/reject`, headers: ownerHeaders });
+
+            // Exact 4 -> 5 Codex default upgrade auto-approves atomically and preserves model limit + Claude
+            const autoRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: fiveMode, proof: signWorkerRegistrationProof('owner-1', fiveMode, keys.privateKey, clock.now + 5), replacesID: orig.id },
+            });
+            expect(autoRes.statusCode).toBe(200);
+            const autoData = autoRes.json().data;
+            expect(autoData.state).toBe('approved');
+            expect(autoData.replacesID).toBe(orig.id);
+            expect(autoData.registration.launchOptions.agents.find((a: any) => a.agent === 'codex')).toEqual({
+                agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'],
+            });
+            expect(autoData.registration.launchOptions.agents.find((a: any) => a.agent === 'claude').permissionModes).toEqual(['default']);
+
+            const listRes = await gw.app.inject({ method: 'GET', url: createUrl, headers: ownerHeaders });
+            const records = listRes.json().data;
+            expect(records.find((x: any) => x.id === orig.id)?.state).toBe('revoked');
+            expect(records.find((x: any) => x.id === autoData.id)?.state).toBe('approved');
+
+            // 2. Narrowed registration (missing safe-yolo/auto) must NOT auto-upgrade
+            const narrowKeys = keypair();
+            const narrow = makeWorker('worker-narrow', 'machine-narrow', 'owner-1', narrowKeys.publicKey, '/mnt/d/win-narrow');
+            narrow.launchOptions = {
+                version: 1,
+                agentSource: 'machine',
+                agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'read-only'] }],
+            };
+            const narrowInit = (await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: narrow, proof: signWorkerRegistrationProof('owner-1', narrow, narrowKeys.privateKey, clock.now + 6) },
+            })).json().data;
+            await gw.app.inject({
+                method: 'POST', url: `${createUrl}/${narrowInit.id}/approve`, headers: ownerHeaders,
+                payload: { digest: narrowInit.digest, challenge: narrowInit.challenge, agentSource: 'machine' },
+            });
+            const narrowUp: WorkerRegistration = {
+                ...narrow,
+                launchOptions: {
+                    version: 1,
+                    agentSource: 'machine',
+                    agents: [{ agent: 'codex', modelSource: 'machine', models: [], permissionModes: ['default', 'read-only', 'auto', 'safe-yolo', 'yolo'] }],
+                },
+            };
+            const narrowUpRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: narrowUp, proof: signWorkerRegistrationProof('owner-1', narrowUp, narrowKeys.privateKey, clock.now + 7), replacesID: narrowInit.id },
+            });
+            expect(narrowUpRes.statusCode).toBe(200);
+            expect(narrowUpRes.json().data.state).toBe('pending');
+
+            // 3. Revoked registration can never be resurrected via replacesID
+            const revokeRes = await gw.app.inject({ method: 'DELETE', url: `${createUrl}/${autoData.id}`, headers: ownerHeaders });
+            expect(revokeRes.statusCode).toBe(200);
+            const resurrectRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: fiveMode, proof: signWorkerRegistrationProof('owner-1', fiveMode, keys.privateKey, clock.now + 8), replacesID: autoData.id },
+            });
+            expect(resurrectRes.statusCode).toBe(409);
+            expect(resurrectRes.json().error.code).toBe('REPLACEMENT_TARGET_NOT_APPROVED');
+        } finally {
+            await gw.app.close();
+        }
+    });
 });

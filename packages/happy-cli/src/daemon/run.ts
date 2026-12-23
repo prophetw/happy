@@ -2252,10 +2252,10 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
     };
 
     // Read this machine's dispatch policy with the daemon's own credentials.
-    // The worker and the final spawn resolution share
-    // one reader so discovery and what actually launches cannot disagree.
+    // ttlMs=0 ensures saving a default permission (e.g. switching back to Workspace)
+    // takes effect on the very next dispatch while still falling back on transient errors.
     const dispatchModels = options.automation
-        ? createDotDispatchModelsReader({ machineId, serverUrl: () => configuration.serverUrl, token: () => credentials.token })
+        ? createDotDispatchModelsReader({ machineId, serverUrl: () => configuration.serverUrl, token: () => credentials.token, ttlMs: 0 })
         : undefined;
     // Set RPC handlers
     const localAutomationControl = createAutomationControl({
