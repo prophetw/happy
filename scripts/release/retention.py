@@ -99,10 +99,31 @@ def lock_digest(commit):
     return digest(subprocess.check_output(['git', 'show', commit + ':pnpm-lock.yaml']))
 
 
-def point(target, rid):
+def point(target, rid, installed_only=False):
     out = s.private(directory(target, rid))
     require(not os.path.lexists(out / '.keep'), '发布被标记保留 ' + str(out))
     recorded = read(out / 'published.json')
+    if installed_only and not (out/'accepted.json').exists():
+        require(target in ('windows', '8989'), '不支持的交付类型')
+        meta = sealed_build(out, target, recorded['seal'])
+        commit = meta['sourceSHA']
+        path = receipt(target, rid)
+        s.identity(path)
+        dest = deployed(target, rid, commit)
+        require(recorded['target'] == target and recorded['request'] == rid and recorded['sourceSHA'] == commit
+                and recorded['installed'] == s.identity(dest) and sha(path) == recorded['receipt']
+                and read(path)['seal'] == recorded['seal'] and inventory(dest, target == '8989') == read(out/'manifest.json'),
+                '未通过交付核验')
+        rec = read(path)
+        if target == '8989':
+            _verify_8989_fixed_dir(dest, commit)
+            drop = Path(rec['drop'])
+            require(drop.parent == preview.OVERLAYS and not drop.is_symlink() and
+                    drop.read_text() == preview.overlay(dest), '覆盖配置变化')
+        else:
+            require(sha(dest.parent/'release.json') == recorded['seal'] and
+                    sha(dest.parent/'manifest.json') == meta['manifestSHA256'], '交付清单变化')
+        return out, dest, commit, rec, sha(out/'published.json')
     accepted = read(out / 'accepted.json')
     proof = accepted['proof']
     meta = read(out / 'release.json')
@@ -168,11 +189,6 @@ def generated_only(root):
 
 
 def keep_versions(target):
-    """8989 keeps current + 1 valid previous (2); official components keep current + 2 (3)."""
-    if target == '8989':
-        raw = os.environ.get('HAPPY_8989_KEEP', '2')
-        require(re.fullmatch(r'[2-9]|[1-9]\d', raw), 'Invalid HAPPY_8989_KEEP')
-        return int(raw)
     raw = os.environ.get('DOT_RECOVERY_KEEP', '2')
     require(re.fullmatch(r'[2-9]|[1-9]\d', raw), 'Invalid DOT_RECOVERY_KEEP')
     return int(raw) + 1
@@ -183,17 +199,14 @@ def _verify_8989_live(dest, r, state):
             and state['WorkingDirectory'] == str(dest / 'packages/happy-app')
             and state['DropInPaths'].split()[-1] == r['drop']
             and str(dest / 'launch-8989.py') in state['ExecStart'], '8989 版本变化')
-    pid = state.get('MainPID', '')
-    if pid.isdigit() and int(pid) > 0:
-        proc_dir = Path('/proc', pid)
-        try:
-            if proc_dir.is_dir() and proc_dir.stat().st_uid == os.getuid():
-                proc_cwd = proc_dir / 'cwd'
-                if proc_cwd.exists():
-                    resolved = proc_cwd.resolve()
-                    require(resolved == dest / 'packages/happy-app', '8989 活进程工作目录变化')
-        except (PermissionError, FileNotFoundError):
-            pass
+    require(_process_cwd(state['MainPID']) == dest / 'packages/happy-app', '8989 活进程工作目录变化')
+
+
+def _process_cwd(pid):
+    require(pid.isdigit() and int(pid) > 0, '8989 缺少在服进程')
+    proc = Path('/proc', pid)
+    require(proc.stat().st_uid == os.getuid(), '8989 进程属主不符')
+    return (proc/'cwd').resolve(strict=True)
 
 
 def _verify_8989_fixed_dir(dest, expected_sha=None):
@@ -219,7 +232,7 @@ def _receipt_hash_matches(directory, expected):
     return False
 
 
-def versions(target, current, remote=None):
+def versions(target, current, remote=None, maintenance=False, now=None):
     """Only walk back along verified handoffs. Missing proof is a boundary."""
     jobs = {}
     keep = keep_versions(target)
@@ -228,12 +241,12 @@ def versions(target, current, remote=None):
     for d in sorted(root.iterdir()):
         if not d.is_dir():
             continue
-        if d.is_symlink() or not (d / 'accepted.json').is_file():
+        if d.is_symlink() or not (d / ('published.json' if maintenance else 'accepted.json')).is_file():
             s.emit(path=str(d), retained='未验收、失败或未知目录')
             continue
         rec = read(d / 'published.json')
         accepted[d.name] = rec['sourceSHA']
-    head = point(target, current)
+    head = point(target, current, maintenance)
     out, dest, commit, r, proof = head
     head_r, head_proof = r, proof
     state = None
@@ -250,7 +263,7 @@ def versions(target, current, remote=None):
     elif target != 'web':
         require((dest.parent.parent / 'current').readlink() == Path(current), '交付指针变化')
     candidate = out / 'artifact'
-    if dest != candidate and os.path.lexists(candidate):
+    if dest != candidate and os.path.lexists(candidate) and not maintenance:
         if target == '8989':
             generated_only(candidate)
         require(s.identity(candidate) == read(out / 'release.json')['artifactIdentity'] and
@@ -260,13 +273,15 @@ def versions(target, current, remote=None):
         return {p: (s.fingerprint([[proof], proof]), links, hardlinks) for p, (proof, links, hardlinks) in jobs.items()}
     seen, chain, pins = set(), set(), []
     kept_drops = set()
-    kept_label = '当前及上一个有效版本' if target == '8989' and keep == 2 else f'当前及最近 {keep - 1} 个恢复点'
+    kept_label = f'当前及最近 {keep - 1} 个恢复点'
     while True:
         require(commit not in seen, '恢复链重复版本')
         seen.add(commit)
         pins.append(proof)
-        if len(seen) <= keep:
-            s.emit(path=str(dest), retained=kept_label, sourceSHA=commit)
+        recent = maintenance and not (out/'accepted.json').exists() and (
+            (time.time() if now is None else now) - (out/'published.json').stat().st_mtime < s.DAY)
+        if len(seen) <= keep or recent:
+            s.emit(path=str(dest), retained=kept_label if len(seen) <= keep else '发布后保留 24 小时', sourceSHA=commit)
             if target == '8989':
                 kept_drops.add(r['drop'])
         else:
@@ -305,9 +320,24 @@ def versions(target, current, remote=None):
                 break
             name = r['previous']['name']
         parent = deployed(target, name, accepted[name])
+        # Retired Windows payloads leave signed handoff metadata. Follow only
+        # intact handoffs after establishing the full live rollback window.
+        while maintenance and target == 'windows' and len(seen) >= keep and not parent.exists():
+            require(name not in chain and not os.path.lexists(parent), '交接链异常')
+            bridge = directory(target, name)
+            pub = read(bridge / 'published.json')
+            handoff = receipt(target, name)
+            require(pub['request'] == name and pub['target'] == target and sha(handoff) == pub['receipt']
+                    and read(handoff)['seal'] == pub['seal'] == sha(parent.parent/'release.json'), '历史交接变化')
+            r = read(handoff)
+            chain.add(name)
+            if not r['previous'] or r['previous']['name'] not in accepted:
+                break
+            name = r['previous']['name']
+            parent = deployed(target, name, accepted[name])
         if not parent.exists() and len(seen) >= keep:
             break
-        prev = point(target, name)
+        prev = point(target, name, maintenance)
         if target == '8989':
             drops = state['DropInPaths'].split()
             require(drops.index(prev[3]['drop']) + 1 == drops.index(r['drop']) and
@@ -321,7 +351,7 @@ def versions(target, current, remote=None):
 
     # For 8989: if the immediately previous rollback version is an existing fixed release
     # (e.g. published prior to managed builds/ tracking), verify its integrity and drop-in
-    # adjacency to establish the required kept pair (current + previous 1), then retire
+    # adjacency to establish the required rollback window, then retire
     # strictly older shadowed fixed releases under FIXED and OVERLAYS.
     if target == '8989' and state:
         drops = state['DropInPaths'].split()
@@ -329,11 +359,11 @@ def versions(target, current, remote=None):
             prior_commit = r['old']
             prior_dest = s.FIXED / prior_commit
             idx = drops.index(r['drop'])
-            if idx > 0 and prior_dest.exists() and prior_commit not in seen:
+            while idx > 0 and prior_dest.exists() and prior_commit not in seen and len(seen) < keep:
                 prior_drop = Path(drops[idx - 1])
                 try:
                     _verify_8989_fixed_dir(prior_dest, prior_commit)
-                    require(sha(prior_dest / 'fixed-entry.sha256') == r['rollback']
+                    require((idx != drops.index(r['drop']) or sha(prior_dest / 'fixed-entry.sha256') == r['rollback'])
                             and prior_drop.parent == preview.OVERLAYS
                             and not prior_drop.is_symlink()
                             and prior_drop.read_text() == preview.overlay(prior_dest), '8989 上一版本回退凭据不符')
@@ -341,8 +371,16 @@ def versions(target, current, remote=None):
                     kept_drops.add(str(prior_drop))
                     pins.append(sha(prior_dest / 'fixed-entry.sha256'))
                     s.emit(path=str(prior_dest), retained=kept_label, sourceSHA=prior_commit)
+                    idx -= 1
+                    if idx > 0 and len(seen) < keep:
+                        prev_drop = Path(drops[idx-1])
+                        prior_dest = Path(one(line.split('=',1)[1] for line in prev_drop.read_text().splitlines()
+                                              if line.startswith('WorkingDirectory='))).parents[1]
+                        require(prior_dest.parent == s.FIXED, '非受管路径')
+                        prior_commit = prior_dest.name
                 except Exception as exc:
                     s.emit(path=str(prior_dest), retained='8989 上一版本未通过核验，停止旧版轮换', reason=str(exc))
+                    break
         if len(seen) >= keep and kept_drops:
             oldest_kept_idx = min(drops.index(d) for d in kept_drops)
             kept_drop_texts = [Path(p).read_text() for p in kept_drops]
@@ -361,7 +399,7 @@ def versions(target, current, remote=None):
                     for md in matched_drops:
                         require(md.parent == preview.OVERLAYS and not md.is_symlink()
                                 and drops.index(str(md)) < oldest_kept_idx
-                                and all(k not in md.read_text() for k in seen), '覆盖配置超出可轮换边界')
+                                and md.read_text() == preview.overlay(old_dest), '覆盖配置超出可轮换边界')
                     generated_only(old_dest)
                     for md in matched_drops:
                         jobs[md] = (head_proof, False, False)
@@ -569,9 +607,127 @@ def orphan_8989_releases(now=None):
     return jobs, skipped
 
 
+
+def sealed_build(out, target, seal):
+    """Prove a managed output can be reproduced without depending on its acceptance."""
+    s.private(out)
+    require(not os.path.lexists(out / '.keep'), '标记保留')
+    for name in ('release.json', 'manifest.json', 'source-sha'):
+        s.identity(out / name)
+    meta = read(out / 'release.json')
+    commit = meta['sourceSHA']
+    require(re.fullmatch('[0-9a-f]{40}', commit) and meta['target'] == target and
+            sha(out / 'release.json') == seal and sha(out / 'manifest.json') == meta['manifestSHA256']
+            and (out / 'source-sha').read_text().strip() == commit and lock_digest(commit) == meta['lock'],
+            '构建封存信息不符')
+    git('merge-base', '--is-ancestor', commit, 'fork/main')
+    if target == 'windows':
+        require(re.fullmatch('[0-9a-f]{40}', meta['testloop']), '缺少 TestLoop 版本')
+        git('merge-base', '--is-ancestor', meta['testloop'], 'origin/main', cwd=PEER)
+    return meta
+
+
+def ota_history(target, keep):
+    # Use the release profile and personal project. Never install dependencies in a sweep.
+    from main import APP, environment
+    from artifacts import PROJECT, RUNTIME
+    platform = target.split('-')[0]
+    branch = 'preview-prophet' if platform == 'ios' else 'android-internal'
+    env = environment(target, git('rev-parse', 'HEAD'))
+    env['PATH'] = str(s.HOME/'.local/share/pnpm') + os.pathsep + env['PATH']
+    def eas(*cmd):
+        return output('eas', *cmd, cwd=APP, env=env, timeout=40, stderr=subprocess.PIPE)
+    require(PROJECT in eas('project:info'), 'OTA 项目不符')
+    page = json.loads(eas('update:list', '--branch', branch, '--platform', platform, '--limit', '50', '--json'))
+    require(page['name'] == branch, 'OTA 分支变化')
+    groups = [x['group'] for x in page['currentPage'] if x['branch'] == branch and
+              not x['isRollBackToEmbedded'] and x['runtimeVersion'] == RUNTIME and platform in x['platforms']]
+    require(len(set(groups[:keep])) == keep and groups[0] == page['currentPage'][0]['group'], 'OTA 恢复点不足')
+    return groups
+
+
+def redundant(target, now, skipped):
+    """Only disposable copies. Installed software has its own verified rollback chain."""
+    root = s.STATE / target / 'builds'
+    jobs = {}
+    remote = None
+    if target.endswith('-ota') and sum(1 for _ in root.glob('*/artifact')) <= keep_versions(target):
+        return jobs
+    for out in sorted(root.iterdir()):
+        artifact = out / 'artifact'
+        if not artifact.is_dir() or out.is_symlink() or not (out / 'published.json').is_file():
+            continue
+        try:
+            s.identity(out / 'published.json')
+            pub = read(out / 'published.json')
+            retry = target == 'web' and re.fullmatch(re.escape(out.name) + '-r[0-9]+', pub['request'])
+            require(pub['target'] == target and (pub['request'] == out.name or retry), '发布归属不符')
+            path = receipt(target, pub['request'])
+            s.identity(path)
+            rec = read(path)
+            seal = pub['seal']
+            if retry and not seal:
+                require(rec['target']['indexSHA256'] == pub['indexSHA256'], 'Web 重试首页不符')
+                seal = sha(out/'release.json')
+            require(now - max(path.stat().st_mtime, (out/'published.json').stat().st_mtime) >= s.DAY,
+                    '发布后保留 24 小时')
+            meta = sealed_build(out, target, seal)
+            commit = meta['sourceSHA']
+            require(commit == pub['sourceSHA'], '发布源码不符')
+            if target.endswith('-ota'):
+                after = rec['after']
+                require(rec['seal'] == seal and after['gitCommitHash'] == commit and
+                        (pub.get('receipt') == sha(path) or
+                         (pub.get('group') == after['group'] and pub.get('updateId') == after['id'])),
+                        'OTA 交付回执不符')
+                if remote is None:
+                    remote = []
+                    remote = ota_history(target, keep_versions(target))
+                require(after['group'] in remote[keep_versions(target):] and
+                        after['group'] not in remote[:keep_versions(target)], 'OTA 在服、回退组或远端未核实')
+            else:
+                require(pub['receipt'] == sha(path), '回执变化')
+                if target == 'web':
+                    require(rec['component'] == target and rec['requestId'] == pub['request'] and
+                            rec['status'] in ('deployed_pending_acceptance', 'rolled_back') and
+                            not rec.get('activeStep') and rec['pins']['manifestSHA256'] == meta['manifestSHA256']
+                            and rec['target']['sourceSHA'] == commit, 'Web 发布未确认')
+                else:
+                    require(rec['seal'] == seal, '交付不符')
+                    dest = deployed(target, out.name, commit)
+                    if dest.exists():
+                        require(s.identity(dest) == pub['installed'] and
+                                inventory(dest, target == '8989') == read(out/'manifest.json'), '交付副本变化')
+                    elif target == '8989':
+                        live = s._live_8989_commit()
+                        require(live and commit != live and not os.path.lexists(rec['drop']), '在服路径不明或覆盖仍引用')
+                        git('merge-base', '--is-ancestor', commit, live)
+                    else:
+                        require((dest.parent.parent/'current').resolve(strict=True) != dest.parent and
+                                sha(dest.parent/'release.json') == seal, '交付路径不明')
+            if target == '8989':
+                generated_only(artifact)
+            require(('artifactIdentity' not in meta and target.endswith('-ota') or
+                     s.identity(artifact) == meta.get('artifactIdentity')) and
+                    inventory(artifact, target == '8989') == sorted(read(out / 'manifest.json'), key=lambda row: row['path']), '构建内容变化')
+            jobs[artifact] = (s.fingerprint([seal, sha(path), sha(out/'published.json')]), target == '8989', target == '8989')
+        except Exception as exc:
+            skipped.append(dict(category='copies:'+target, path=str(artifact), reason=str(exc)))
+    return jobs
+
+
 def maintain(apply=False, now=None):
+    if apply and s.STATE.is_dir():
+        try:
+            with s.locked([s.STATE/'maintenance.lock'], create=True):
+                return _maintain(apply, now)
+        except BlockingIOError:
+            return dict(skipped=[dict(category='maintenance', reason='已有维护批次')], reclaimedBytes=0)
+    return _maintain(apply, now)
+
+
+def _maintain(apply=False, now=None):
     """Fault-isolated cross-target maintenance sweep. Never lets one target block others."""
-    from types import SimpleNamespace
     now = time.time() if now is None else now
     before_free = s.free()
     summary = {
@@ -590,7 +746,24 @@ def maintain(apply=False, now=None):
         cat = 'release:' + target
         summary['reclaimedByCategory'][cat] = 0
         summary['estimatedByCategory'][cat] = 0
+        installed = target in ('8989', 'windows')
+        if not (s.STATE / target / 'builds').is_dir():
+            continue
+        if target == '8989' and s.FIXED.is_dir() and len(list(s.FIXED.iterdir())) <= keep_versions(target):
+            summary['skipped'].append(dict(category=cat, reason='未超过 8989 保留上限'))
+            continue
         req = _latest_accepted_request(target)
+        if installed:
+            try:
+                if target == 'windows':
+                    req = str((s.DOWNLOADS/'windows/current').readlink())
+                else:
+                    live = s._live_8989_commit()
+                    req = one(f.parent.name for f in (s.STATE/target/'builds').glob('*/published.json')
+                              if read(f)['sourceSHA'] == live)
+            except Exception as exc:
+                summary['skipped'].append(dict(category=cat, reason='在服发布无法定位 '+str(exc)))
+                continue
         if not req:
             summary['skipped'].append({'category': cat, 'reason': '无已验收受管发布'})
             continue
@@ -600,7 +773,7 @@ def maintain(apply=False, now=None):
             continue
         try:
             with s.locked([lock_file]), locks(target):
-                detail = s.collect(lambda t=target, q=req: versions(t, q, None),
+                detail = s.collect(lambda t=target, q=req: versions(t, q, None, installed, now),
                                    automatic=apply, return_details=True)
                 summary['reclaimedByCategory'][cat] = detail['removedBytes']
                 summary['estimatedByCategory'][cat] = detail['estimatedBytes']
@@ -618,8 +791,27 @@ def maintain(apply=False, now=None):
         except Exception as exc:
             summary['skipped'].append({'category': cat, 'request': req, 'reason': str(exc)})
 
-    for ota_target in ('android-ota', 'ios-ota'):
-        summary['skipped'].append({'category': 'release:' + ota_target, 'reason': 'OTA 需在 accept 在线核验远端组后轮换'})
+    for target in ('web', 'windows', 'android-ota', 'ios-ota', '8989'):
+        cat = 'copies:' + target
+        lock_file = s.STATE / target / 'release.lock'
+        if not lock_file.exists():
+            continue
+        try:
+            quick = s.STATE.parent/'dot-quick-releases/quick-release.lock'
+            with s.locked(([quick] if quick.exists() else []) + [lock_file]), locks(target):
+                seen = []
+                def plan():
+                    seen.clear()
+                    return redundant(target, now, seen)
+                detail = s.collect(plan, automatic=apply, return_details=True)
+                summary['skipped'].extend(seen)
+                summary['reclaimedByCategory'][cat] = detail['removedBytes']
+                summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+                summary['reclaimedBytes'] += detail['removedBytes']
+                summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                summary['removedPaths'][cat] = detail['paths']
+        except Exception as exc:
+            summary['skipped'].append(dict(category=cat, reason=str(exc)))
 
     # Failed / abandoned unpublished builds (>=24h retention), fault-isolated per build
     cat = 'failed-builds'
@@ -628,14 +820,17 @@ def maintain(apply=False, now=None):
     all_targets = release_targets + ('android-ota', 'ios-ota')
     try:
         lock_paths = [s.STATE / t / 'release.lock' for t in all_targets if (s.STATE / t / 'release.lock').exists()]
+        quick = s.STATE.parent/'dot-quick-releases/quick-release.lock'
+        if quick.exists():
+            lock_paths.insert(0, quick)
         with s.locked(lock_paths):
-            jobs, skipped_builds = s.failed_builds(all_targets, now=now, record_interrupted=apply)
+            jobs, skipped_builds = s.failed_builds(all_targets, now=now, record_interrupted=apply, quick_locked=quick.exists())
             for item in skipped_builds:
                 summary['skipped'].append({'category': cat, **item})
             for build_path in sorted(jobs):
                 try:
                     detail = s.collect(
-                        lambda bp=build_path: {k: v for k, v in s.failed_builds(all_targets, now=now, record_interrupted=False)[0].items() if k == bp},
+                        lambda bp=build_path: {k: v for k, v in s.failed_builds(all_targets, now=now, record_interrupted=False, only=bp, quick_locked=quick.exists())[0].items() if k == bp},
                         automatic=apply,
                         return_details=True,
                     )
@@ -647,7 +842,8 @@ def maintain(apply=False, now=None):
                         summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
                         if apply:
                             for p in detail['paths']:
-                                s.record_build_status(Path(p).parent, state='failed', artifactCleanedAt=now)
+                                if Path(p).name == 'artifact':
+                                    s.record_build_status(Path(p).parent, artifactCleanedAt=now)
                 except Exception as exc:
                     summary['skipped'].append({'category': cat, 'path': str(build_path), 'reason': str(exc)})
     except BlockingIOError:
@@ -749,6 +945,14 @@ def maintain(apply=False, now=None):
     except Exception as exc:
         summary['skipped'].append({'category': cat, 'reason': str(exc)})
 
+    try:
+        sizes = s.du([Path(x) for x in dict.fromkeys(i['path'] for i in summary['skipped'] if i.get('path'))])
+    except Exception as exc:
+        sizes = {}
+        summary['skipped'].append(dict(category='measurement', reason=str(exc)))
+    for item in summary['skipped']:
+        if item.get('path'):
+            item['allocatedBytes'] = sizes.get(Path(item['path']))
     after_free = s.free()
     summary['freeBeforeBytes'] = before_free
     summary['freeAfterBytes'] = after_free

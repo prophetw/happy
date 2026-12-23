@@ -296,12 +296,20 @@ def main():
         base = st.STATE / target
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         st.private(base)
-        with st.locked([base / 'release.lock'], create=True):
-            if args.action == 'build' and args.out == managed:
-                managed.parent.mkdir(mode=0o700, exist_ok=True)
-                st.private(managed.parent)
-            with st.report(args):
-                run(args)
+        try:
+            with st.locked([base / 'release.lock'], create=True):
+                if args.action == 'build' and args.out == managed:
+                    managed.parent.mkdir(mode=0o700, exist_ok=True)
+                    st.private(managed.parent)
+                with st.report(args):
+                    run(args)
+        finally:
+            if args.action in ('publish','accept','rollback') and st.TESTLOOP.is_dir() and args.out == managed:
+                try:
+                    st.identity(st.TESTLOOP)
+                    st.replace_json(st.TESTLOOP/'.published', dict(target=target, request=args.request))
+                except Exception as exc:
+                    st.emit(maintenanceDeferred=str(exc))
     else:
         run(args)
 
@@ -336,7 +344,10 @@ def run(args):
     managed = args.request and args.out == retention.directory(args.target, args.request)
     installed = None
     if managed and args.action in ('live', 'rollback', 'accept', 'check') and not (args.out / 'artifact').exists():
-        require(read(args.out / 'accepted.json')['proof']['seal'] == args.seal, 'Missing acceptance')
+        pub = read(args.out / 'published.json')
+        require(pub['request'] == args.request and pub['target'] == args.target and pub['seal'] == args.seal
+                and pub['sourceSHA'] == commit and sha(retention.receipt(args.target, args.request)) == pub['receipt'],
+                'Installed copy no longer matches published receipt')
         installed = retention.deployed(args.target, args.request, commit)
         args.installed = installed
     meta = verify(args.target, args.out, args.seal, commit, installed)

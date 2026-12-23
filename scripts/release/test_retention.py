@@ -57,7 +57,7 @@ class Rotation(unittest.TestCase):
             (tree/'fixed-entry.sha256').write_text(m.sha(tree/'file')+'  file\n')
         (out / 'source-sha').write_text(self.rev)
         m.write(out / 'manifest.json', m.inventory(tree))
-        meta = dict(target=target, sourceSHA=self.rev, lock=m.sha(m.ROOT / 'pnpm-lock.yaml'),
+        meta = dict(target=target, sourceSHA=self.rev, testloop=self.rev, lock=m.sha(m.ROOT / 'pnpm-lock.yaml'),
                     artifactIdentity=s.identity(tree), manifestSHA256=m.sha(out/'manifest.json'))
         m.write(out / 'release.json', meta)
         a.seal = m.sha(out/'release.json')
@@ -90,6 +90,41 @@ class Rotation(unittest.TestCase):
             m.run(a)
             self.assertEqual((base/'current').resolve(), base/expected.request)
             self.assertEqual((base/'current/artifact/file').read_text(), (expected.out/'source-sha').read_text())
+
+    def test_live_process_must_match_unit(self):
+        dest = s.FIXED / ('a'*40)
+        state = dict(ActiveState='active', WorkingDirectory=str(dest/'packages/happy-app'),
+                     DropInPaths='current.conf', ExecStart=str(dest/'launch-8989.py'), MainPID=str(os.getpid()))
+        with self.assertRaisesRegex(ValueError, '活进程'):
+            r._verify_8989_live(dest, {'drop':'current.conf'}, state)
+
+    def test_unaccepted_rotation_real_publish_and_rollback(self):
+        root = s.DOWNLOADS / 'windows'
+        now = time.time() + 90000
+        sizes = []
+        for n in range(1, 8):
+            a = self.release(n, accept=False)
+            lock = s.STATE / 'windows/release.lock'
+            lock.touch()
+            real = s.output
+            with patch.object(s, 'output', side_effect=lambda *args, **kw: '' if args[0] == 'docker' else real(*args, **kw)):
+                with s.locked([lock]):
+                    self.assertEqual(r.maintain(True, now)['reclaimedBytes'], 0)
+                plan = r.maintain(False, now)
+                self.assertTrue((a.out/'artifact').exists())
+                first = r.maintain(True, now)
+                self.assertEqual(plan['estimatedReclaimableBytes'], first['reclaimedBytes'])
+                self.assertEqual(r.maintain(True, now)['reclaimedBytes'], 0)
+                self.assertFalse((a.out/'accepted.json').exists())
+                self.assertFalse((a.out/'artifact').exists(), str(first))
+                self.assertEqual((root/'current/artifact/file').read_text(), self.rev)
+                dirs = list(root.glob('sample-*/artifact'))
+                self.assertEqual(len(dirs), min(n, 3))
+                sizes.append(sum(s.du(dirs).values()))
+        self.assertEqual(len(set(sizes[2:])), 1)
+        a.action = 'rollback'
+        m.run(a)
+        self.assertEqual((root/'current/artifact/file').read_text(), '6'*40)
 
     def test_no_accept_or_changed_pins(self):
         a = self.release(1, accept=False)
@@ -162,7 +197,8 @@ class Rotation(unittest.TestCase):
         def live(commit):
             self.assertEqual(state()['WorkingDirectory'],str(s.FIXED/commit/'packages/happy-app'))
             return state()
-        with patch.multiple(p, state=state, ctl=ctl, live=live, probe=lambda *a:None, idle=lambda:None,
+        with patch.object(r, '_process_cwd', side_effect=lambda pid: Path(state()['WorkingDirectory'])), \
+                patch.multiple(p, state=state, ctl=ctl, live=live, probe=lambda *a:None, idle=lambda:None,
                             wait_port=lambda x:None), patch('time.sleep'):
             # All simulated commits use a private Git ancestry check.
             real = p.subprocess.run
@@ -171,10 +207,11 @@ class Rotation(unittest.TestCase):
                     return real(cmd, **kw)
             with patch.object(p.subprocess, 'run', side_effect=run):
                 versions = [self.release(i,'8989') for i in range(1,6)]
-                # 8989 retains current (5) + 1 valid previous (4), retiring 3, 2, 1, and baseline.
+                # 8989 retains current (5) and two verified predecessors.
                 self.assertTrue((s.FIXED/('5'*40)).exists())
                 self.assertTrue((s.FIXED/('4'*40)).exists())
-                for retired_rev in ('3'*40, '2'*40, '1'*40, '0'*40):
+                self.assertTrue((s.FIXED/('3'*40)).exists())
+                for retired_rev in ('2'*40, '1'*40, '0'*40):
                     self.assertFalse((s.FIXED/retired_rev).exists(), retired_rev)
                 self.assertTrue(unverified.exists())
                 # Post-reboot InvocationID change must NOT break maintenance or rollback.
@@ -232,7 +269,8 @@ class Rotation(unittest.TestCase):
         def live(commit):
             self.assertEqual(state()['WorkingDirectory'], str(s.FIXED/commit/'packages/happy-app'))
             return state()
-        with patch.multiple(p, state=state, ctl=ctl, live=live, probe=lambda *a:None, idle=lambda:None,
+        with patch.object(r, '_process_cwd', side_effect=lambda pid: Path(state()['WorkingDirectory'])), \
+                patch.multiple(p, state=state, ctl=ctl, live=live, probe=lambda *a:None, idle=lambda:None,
                             wait_port=lambda x:None), patch('time.sleep'):
             real = p.subprocess.run
             def run(cmd, **kw):
@@ -246,10 +284,11 @@ class Rotation(unittest.TestCase):
                 m.run(a)
                 self.assertTrue((s.FIXED/('5'*40)).exists())
                 self.assertTrue((s.FIXED/('d'*40)).exists())
-                for old_rev in ('a'*40, 'b'*40, 'c'*40):
+                self.assertTrue((s.FIXED/('c'*40)).exists())
+                for old_rev in ('a'*40, 'b'*40):
                     self.assertFalse((s.FIXED/old_rev).exists(), old_rev)
                 self.assertEqual(pnpm_store.read_bytes(), b's' * 8192)
-                self.assertEqual(len(list(p.OVERLAYS.glob('*.conf'))), 2)
+                self.assertEqual(len(list(p.OVERLAYS.glob('*.conf'))), 3)
                 # Idempotent second maintain run reclaims 0.
                 summary = r.maintain(apply=True)
                 self.assertEqual(summary['reclaimedByCategory']['release:8989'], 0)

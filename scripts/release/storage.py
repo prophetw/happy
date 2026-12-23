@@ -210,6 +210,7 @@ def report(args):
             after = usage(args)
             emit(action=args.action, request=args.request, success=ok, freeBytes=free(), freeDeltaBytes=free()-start if start is not None else None,
                  allocatedDeltaBytes=after-before if before is not None else None,
+                 addedAllocatedBytes=max(0, after-before+getattr(args, 'removed', 0)) if before is not None else None,
                  removedAllocatedBytes=getattr(args, 'removed', 0),
                  retained=getattr(args, 'reason', '等待独立验收' if ok else '操作未确认，保留现场'))
         except Exception as e:
@@ -513,7 +514,7 @@ def _referenced_8989_commits():
     return refs
 
 
-def failed_builds(targets, now=None, record_interrupted=False):
+def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_locked=False):
     """Select artifact/ trees from failed or interrupted unpublished builds after >=24h."""
     now = time.time() if now is None else now
     retention = failed_retention_seconds()
@@ -529,8 +530,28 @@ def failed_builds(targets, now=None, record_interrupted=False):
         for d in sorted(builds.iterdir()):
             if d.is_symlink() or not d.is_dir():
                 continue
-            if d.name.startswith('happy-build-'):
-                skipped.append({'target': target, 'path': str(d), 'reason': '中断临时构建目录需单独核对源码后清理'})
+            if only and not only.is_relative_to(d):
+                continue
+            if re.fullmatch('happy-build-[a-z0-9_]{8}', d.name):
+                try:
+                    src = d / 'src'
+                    nm = src / 'node_modules'
+                    require(now - d.stat().st_mtime >= retention and not os.path.lexists(d / '.keep')
+                            and nm.is_dir() and (nm/'.modules.yaml').is_file(), '临时检出保留或无可退役依赖')
+                    private(d)
+                    identity(src)
+                    identity(src/'.git')
+                    from main import git, ROOT
+                    rev = git('rev-parse', 'HEAD', cwd=src)
+                    require(git('remote','get-url','origin',cwd=src) in
+                            (str(ROOT),str(HOME/'.local/share/happy-release-source')) and
+                            not git('status','--porcelain=v1','-uall',cwd=src) and
+                            not git('ls-files','node_modules',cwd=src), '临时构建来源或工作区状态不符')
+                    git('merge-base','--is-ancestor',rev,'fork/main')
+                    idle([d])
+                    jobs[nm] = (fingerprint([identity(d), rev, sha(nm/'.modules.yaml')]), True, True)
+                except Exception as exc:
+                    skipped.append(dict(target=target, path=str(d), reason=str(exc)))
                 continue
             if os.path.lexists(d / '.keep'):
                 skipped.append({'target': target, 'path': str(d), 'reason': '已标记 .keep 保留'})
@@ -541,6 +562,34 @@ def failed_builds(targets, now=None, record_interrupted=False):
             if not os.path.lexists(artifact):
                 continue
             status_file = d / 'build-status.json'
+            # First-generation OTA exports sometimes lack build-status. An
+            # interrupted upload can only expire after a matching retry.
+            pending = d.parent.parent / (d.name + '.publish.pending')
+            if target.endswith('-ota') and (not status_file.exists() or pending.exists()):
+                try:
+                    import retention as policy
+                    require(not os.path.lexists(policy.receipt(target,d.name)) and
+                            now - max(artifact.stat().st_mtime, d.stat().st_mtime) >= retention,
+                            'OTA 未过期或已交付')
+                    seal = sha(d/'release.json')
+                    meta = policy.sealed_build(d,target,seal)
+                    if pending.exists():
+                        identity(pending)
+                        before = read(pending)
+                        require(before['seal'] == seal and now - pending.stat().st_mtime >= retention,
+                                'OTA 切换未确认')
+                        retry = [read(x) for x in pending.parent.glob(d.name+'-r*.json')
+                                 if x.is_file() and not x.is_symlink()]
+                        require(any(x.get('before') == before['before'] and
+                                    x.get('after',{}).get('gitCommitHash') == meta['sourceSHA'] and
+                                    x['after']['group'] != before['before']['group'] for x in retry),
+                                'OTA 缺少相同基线及提交的重试回执')
+                    require(identity(artifact) == meta['artifactIdentity'] and
+                            inventory(artifact) == read(d/'manifest.json'), 'OTA 清单变化')
+                    jobs[artifact] = (fingerprint([seal, identity(artifact)]),False,False)
+                except Exception as exc:
+                    skipped.append(dict(target=target,path=str(d),reason=str(exc)))
+                continue
             if not status_file.is_file() or status_file.is_symlink():
                 # Legacy quick-8989-* unpublished failed/aborted builds created prior to build-status.json tracking.
                 if target == '8989' and re.fullmatch(r'quick-8989-[a-f0-9]{12}', d.name):
@@ -549,7 +598,7 @@ def failed_builds(targets, now=None, record_interrupted=False):
                         if (STATE / '8989' / (d.name + '.json')).exists() or (STATE / '8989' / (d.name + '.pending')).exists():
                             skipped.append({'target': target, 'path': str(d), 'reason': '存在 8989 发布回执或切换记录，保留待核对'})
                             continue
-                        if _quick_release_lock_busy():
+                        if not quick_locked and _quick_release_lock_busy():
                             skipped.append({'target': target, 'path': str(d), 'reason': 'dot-quick-release 运行中，保留候选'})
                             continue
                         latest_mtime = max([d.lstat().st_mtime, artifact.lstat().st_mtime] + [c.lstat().st_mtime for c in d.iterdir()])
@@ -558,21 +607,21 @@ def failed_builds(targets, now=None, record_interrupted=False):
                             skipped.append({'target': target, 'path': str(d), 'reason': f'未发布 quick-8989 失败残留未满 24 小时（剩余约 {remain_h}h）'})
                             continue
                         rel_file = d / 'release.json'
-                        if rel_file.is_file() and not rel_file.is_symlink():
-                            meta = read(rel_file)
-                            sha_val = meta.get('sourceSHA') if isinstance(meta, dict) else None
-                            if not isinstance(sha_val, str) or not re.fullmatch(r'[a-f0-9]{40}', sha_val):
-                                skipped.append({'target': target, 'path': str(d), 'reason': 'release.json 缺少有效 sourceSHA，保留待核对'})
-                                continue
-                            if live_8989 is None:
-                                live_8989 = _live_8989_commit()
-                            if refs_8989 is None:
-                                refs_8989 = _referenced_8989_commits()
-                            if not live_8989 or sha_val == live_8989 or sha_val in refs_8989:
-                                skipped.append({'target': target, 'path': str(d), 'reason': 'quick-8989 提交仍被引用或线上基线未知，保留待核对'})
-                                continue
-                            from main import git
-                            git('merge-base', '--is-ancestor', sha_val, live_8989)
+                        require(rel_file.is_file() and not rel_file.is_symlink(), '旧构建缺少来源记录')
+                        meta = read(rel_file)
+                        sha_val = meta.get('sourceSHA') if isinstance(meta, dict) else None
+                        if meta.get('target') != target or not isinstance(sha_val, str) or not re.fullmatch(r'[a-f0-9]{40}', sha_val) or not d.name.endswith(sha_val[:12]):
+                            skipped.append({'target': target, 'path': str(d), 'reason': 'release.json 缺少有效 sourceSHA，保留待核对'})
+                            continue
+                        if live_8989 is None:
+                            live_8989 = _live_8989_commit()
+                        if refs_8989 is None:
+                            refs_8989 = _referenced_8989_commits()
+                        if not live_8989 or sha_val == live_8989 or sha_val in refs_8989:
+                            skipped.append({'target': target, 'path': str(d), 'reason': 'quick-8989 提交仍被引用或线上基线未知，保留待核对'})
+                            continue
+                        from main import git
+                        git('merge-base', '--is-ancestor', sha_val, live_8989)
                         proof = fingerprint([d.name, identity(d), identity(artifact), 'legacy-quick-8989'])
                         jobs[artifact] = (proof, True, True, True)
                         continue
@@ -588,6 +637,10 @@ def failed_builds(targets, now=None, record_interrupted=False):
             except Exception as exc:
                 skipped.append({'target': target, 'path': str(d), 'reason': str(exc)})
                 continue
+            import retention as policy
+            if os.path.lexists(policy.receipt(target, d.name)) or list((STATE/target).glob(d.name+'.*pending')):
+                skipped.append(dict(target=target, path=str(d), reason='存在交付或切换记录'))
+                continue
             state = rec.get('state')
             if state == 'building':
                 if _pid_alive(rec.get('pid')):
@@ -600,6 +653,21 @@ def failed_builds(targets, now=None, record_interrupted=False):
                     skipped.append({'target': target, 'path': str(d), 'reason': '中断构建首次发现，开始 24 小时保留期'})
                     continue
                 state = 'failed'
+            if state == 'built':
+                try:
+                    import retention as policy
+                    require(rec.get('target') == target and rec.get('request') == d.name and
+                            now - max(rec['finishedAt'], status_file.stat().st_mtime) >= retention,
+                            '未发布构建保留期或记录不全')
+                    require(not (TESTLOOP/d.name).exists() and not (DOWNLOADS/target/d.name).exists(),
+                            '交付或切换记录仍在')
+                    meta = policy.sealed_build(d, target, rec['seal'])
+                    require(meta['sourceSHA'] == rec['sourceSHA'] and identity(artifact) == meta['artifactIdentity']
+                            and inventory(artifact, target == '8989') == read(d/'manifest.json'), '未发布构建已变化')
+                    jobs[artifact] = (sha(status_file), target == '8989', target == '8989')
+                except Exception as exc:
+                    skipped.append(dict(target=target, path=str(d), reason=str(exc)))
+                continue
             if state != 'failed':
                 skipped.append({'target': target, 'path': str(d), 'reason': '已构建待发布或待验收，保留候选'})
                 continue
