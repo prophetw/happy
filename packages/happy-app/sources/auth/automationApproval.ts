@@ -29,6 +29,7 @@ export interface WorkerRegistrationItem {
     workerFingerprint: string;
     challenge: string;
     digest: string;
+    replacesID?: string;
     registration: {
         id: string;
         userID: string;

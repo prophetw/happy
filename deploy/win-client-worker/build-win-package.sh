@@ -299,12 +299,7 @@ if [[ "$BUNDLE_WIN_CODEX" == "1" ]]; then
     ls -lh "$STAGE/pkg/runtime-win/codex/bin/codex.exe"
 fi
 
-echo "[win-pkg] 6/8 Exporting Happy Web client static bundle (root baseUrl, no secrets)..."
-EXPO_NO_DOTENV=1 EXPO_PUBLIC_DISABLE_ANALYTICS=1 APP_ENV=production HAPPY_WEB_BASE_PATH= HAPPY_BUILD_COMMIT_SHA="$HAPPY_SHA" \
-    pnpm --filter happy-app exec expo export --platform web --max-workers 4 --output-dir "$STAGE/pkg/web"
-test -s "$STAGE/pkg/web/index.html"
-
-echo "[win-pkg] 7/8 Assembling launcher, scripts, defaults, metadata, and zero-secret check..."
+echo "[win-pkg] 6/7 Assembling launcher, scripts, defaults, metadata, and zero-secret check (formal Web served remotely, no duplicate web/ bundle)..."
 mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
 "$NODE_BIN" --check "$STAGE/pkg/launcher/server.mjs"
@@ -354,10 +349,12 @@ const wslTrustedOrigins = wslComponentUrl ? [new URL(wslComponentUrl).origin] : 
 if (!/^[a-f0-9]{64}$/.test(wslComponentSha256)) {
   throw new Error("Invalid WSL2 component SHA-256 digest");
 }
+const defaultFormalWebUrl = defaultRemoteOrigin ? `${defaultRemoteOrigin}/happy/` : "";
 fs.writeFileSync(process.argv[5], JSON.stringify({
   defaultRuntimeMode: "windows",
   defaultRelayUrl,
   defaultRemoteOrigin,
+  defaultFormalWebUrl,
   relayPath,
   controlPath: "/happy-control",
   mobileDownloads: {
@@ -395,10 +392,14 @@ DefaultRelay ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-generic}}
 BuiltAt $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 
-# Zero-secret & personal-host sanity guard (includes exported Web JS bundles)
+# Zero-secret & personal-host sanity guard
 if grep -rqE "BEGIN (ENCRYPTED )?PRIVATE KEY|hsvc1\.|sk-[A-Za-z0-9]{20,}|(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=[A-Za-z0-9_-]{8,}|desktop-8ut4p0p|taild92624|100\.116\.89\.36" \
-    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/web" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
+    "$STAGE/pkg/launcher" "$STAGE/pkg/scripts" "$STAGE/pkg/Install-Happy-Windows.cmd" "$STAGE/pkg/VERSION" "$STAGE/pkg/defaults.json" "$STAGE/pkg/README-WINDOWS.md" "$WIN_WORKER_DIR/worker-bootstrap.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"; then
     echo "[win-pkg] ERROR: Sensitive or hardcoded live credential marker detected in package!" >&2
+    exit 1
+fi
+if [[ -e "$STAGE/pkg/web" ]]; then
+    echo "[win-pkg] ERROR: Unexpected duplicate web/ bundle found in staged Windows package!" >&2
     exit 1
 fi
 
@@ -418,7 +419,7 @@ fi
 echo "[win-pkg] Package top-level uncompressed breakdown:"
 du -sh "$STAGE/pkg"/* | sort -hr
 
-echo "[win-pkg] 8/8 Creating slim default Windows ZIP + standalone optional WSL2 component + SHA-256 manifests..."
+echo "[win-pkg] 7/7 Creating slim default Windows ZIP + standalone optional WSL2 component + SHA-256 manifests..."
 mkdir -p "$OUTPUT_DIR"
 ZIP_DEST="$OUTPUT_DIR/${PKG_NAME}.zip"
 WSL_COMP_DEST="$OUTPUT_DIR/${WSL_COMPONENT_NAME}"

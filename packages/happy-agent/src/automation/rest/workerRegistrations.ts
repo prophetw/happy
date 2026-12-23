@@ -39,6 +39,7 @@ export const workerRegistrationProofSchema = z.object({
 export const createWorkerRegistrationSchema = z.object({
     registration: dynamicWorkerInputSchema,
     proof: workerRegistrationProofSchema,
+    replacesID: identifier.optional(),
 }).strict();
 
 export const approveWorkerRegistrationSchema = z.object({
@@ -59,6 +60,7 @@ export type WorkerEnrollment = {
     workerFingerprint: string;
     challenge: string;
     digest: string;
+    replacesID?: string;
     registration: WorkerRegistration;
 };
 
@@ -140,8 +142,23 @@ export class WorkerRegistry {
         }
     }
 
-    private hasActiveConflict(workerID: string, machineID: string): boolean {
-        return this.activeWorkers.some(w => w.id === workerID || w.machineID === machineID);
+    private hasActiveConflict(workerID: string, machineID: string, ignore?: Pick<WorkerRegistration, 'id' | 'machineID'>): boolean {
+        return this.activeWorkers.some(w => {
+            if (ignore && w.id === ignore.id && w.machineID === ignore.machineID) return false;
+            return w.id === workerID || w.machineID === machineID;
+        });
+    }
+
+    private assertReplaceable(replacesID: string, userID: string, registration: WorkerRegistration): WorkerEnrollment {
+        const target = this.get(replacesID, userID);
+        if (target.state !== 'approved') throw new ApiError('REPLACEMENT_TARGET_NOT_APPROVED', 409);
+        if (this.staticWorkerIDs.has(target.registration.id)) throw new ApiError('STATIC_WORKER_IMMUTABLE', 409);
+        const sameIdentity = target.registration.id === registration.id
+            && target.registration.machineID === registration.machineID
+            && hash(target.registration.publicKey) === hash(registration.publicKey)
+            && canonicalBody(target.registration.projects) === canonicalBody(registration.projects);
+        if (!sameIdentity) throw new ApiError('REPLACEMENT_TARGET_MISMATCH', 409);
+        return target;
     }
 
     private hasPendingConflict(workerID: string, machineID: string, ignoreID?: string): boolean {
@@ -180,7 +197,10 @@ export class WorkerRegistry {
             throw new ApiError('PROOF_REPLAY', 409);
         }
 
-        if (this.hasActiveConflict(registration.id, registration.machineID)) {
+        const replacesTarget = parsed.replacesID
+            ? this.assertReplaceable(parsed.replacesID, userID, registration)
+            : undefined;
+        if (this.hasActiveConflict(registration.id, registration.machineID, replacesTarget?.registration)) {
             throw new ApiError('WORKER_ALREADY_REGISTERED', 409);
         }
         if (this.hasPendingConflict(registration.id, registration.machineID)) {
@@ -196,7 +216,8 @@ export class WorkerRegistry {
             pendingUntil: nowMs + PENDING_TTL_MS,
             workerFingerprint,
             challenge: randomUUID(),
-            digest: hash(canonicalBody({ userID, workerFingerprint, registration })),
+            digest: hash(canonicalBody({ userID, workerFingerprint, registration, ...(replacesTarget ? { replacesID: replacesTarget.id } : {}) })),
+            ...(replacesTarget ? { replacesID: replacesTarget.id } : {}),
             registration,
         };
         if (!this.store.claim(this.key(enrollment.id), enrollment)) {
@@ -231,11 +252,22 @@ export class WorkerRegistry {
         if (record.digest !== digest || record.challenge !== challenge || record.registration.launchOptions?.agentSource !== agentSource) {
             throw new ApiError('APPROVAL_BINDING_MISMATCH', 409);
         }
-        if (this.hasActiveConflict(record.registration.id, record.registration.machineID)) {
+        const replacesTarget = record.replacesID
+            ? this.assertReplaceable(record.replacesID, userID, record.registration)
+            : undefined;
+        if (this.hasActiveConflict(record.registration.id, record.registration.machineID, replacesTarget?.registration)) {
             throw new ApiError('WORKER_ALREADY_REGISTERED', 409);
         }
+        const nowMs = this.now();
+        if (replacesTarget) {
+            const idx = this.activeWorkers.findIndex(w => w.id === replacesTarget.registration.id && w.userID === userID);
+            if (idx >= 0) this.activeWorkers.splice(idx, 1);
+            replacesTarget.state = 'revoked';
+            replacesTarget.decidedAt = nowMs;
+            this.store.set(this.key(replacesTarget.id), replacesTarget);
+        }
         record.state = 'approved';
-        record.decidedAt = this.now();
+        record.decidedAt = nowMs;
         this.store.set(this.key(record.id), record);
         this.activeWorkers.push(record.registration);
         return record;

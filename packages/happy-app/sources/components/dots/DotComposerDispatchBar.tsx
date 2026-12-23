@@ -16,6 +16,14 @@ const executorNames: Record<string, string> = {
 };
 const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
 
+function permissionModeLabel(mode: string): string {
+    if (mode === 'yolo') return 'YOLO（全权限）';
+    if (mode === 'safe-yolo') return 'Workspace（沙箱免询问）';
+    if (mode === 'bypassPermissions') return 'Bypass（跳过审批）';
+    if (mode === 'default') return 'Default（默认）';
+    return mode;
+}
+
 function shortDir(dir: string): string {
     const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
     return parts.at(-1) ?? dir;
@@ -40,15 +48,21 @@ export function DotComposerDispatchBar({
     loading,
     override,
     onChange,
+    oncePermission,
+    onOncePermissionChange,
     onRefreshConfig,
     onOpenSettings,
+    onOpenPermissionSettings,
 }: {
     config: DotDispatchConfig | null;
     loading?: boolean;
     override: DotDispatchOverride | null;
     onChange: (next: DotDispatchOverride | null) => void;
+    oncePermission?: string;
+    onOncePermissionChange?: (next: string | undefined) => void;
     onRefreshConfig?: () => void;
     onOpenSettings?: () => void;
+    onOpenPermissionSettings?: () => void;
 }) {
     const { theme } = useUnistyles();
     const { colors } = theme;
@@ -57,10 +71,12 @@ export function DotComposerDispatchBar({
 
     const [open, setOpen] = React.useState(false);
     const [draft, setDraft] = React.useState<DotDispatchOverride>({});
+    const [draftPermission, setDraftPermission] = React.useState<string | undefined>(undefined);
     const [customDir, setCustomDir] = React.useState('');
 
     const openPicker = () => {
         setDraft(override ? { ...override } : {});
+        setDraftPermission(oncePermission);
         setCustomDir(override?.directory ?? '');
         setOpen(true);
         if (!config && onRefreshConfig) onRefreshConfig();
@@ -74,26 +90,28 @@ export function DotComposerDispatchBar({
             : undefined);
 
     const activeOverride = hasActiveDotDispatchOverride(override) ? override : null;
+    const hasAnyOverride = Boolean(activeOverride || oncePermission);
     const selectedMachineForSummary = activeOverride?.machineID
         ? machines.find(m => m.machineID === activeOverride.machineID)
         : defaultMachine;
 
     const summaryText = React.useMemo(() => {
-        if (activeOverride) {
+        if (activeOverride || oncePermission) {
             const parts: string[] = [];
-            if (activeOverride.machineID) {
+            if (activeOverride?.machineID) {
                 const m = machines.find(row => row.machineID === activeOverride.machineID);
                 parts.push(m ? machineLabel(m.machineID, m.name) : activeOverride.machineID.slice(0, 8));
             }
-            if (activeOverride.directory) parts.push(shortDir(activeOverride.directory));
+            if (activeOverride?.directory) parts.push(shortDir(activeOverride.directory));
             const mCatalog = selectedMachineForSummary?.catalog ?? selectedMachineForSummary?.rawCatalog;
-            const mAgent = mCatalog?.agents.find(a => a.agent === (activeOverride.agent ?? selectedMachineForSummary?.defaultDispatch?.agent ?? mCatalog.defaultAgent));
+            const mAgent = mCatalog?.agents.find(a => a.agent === (activeOverride?.agent ?? selectedMachineForSummary?.defaultDispatch?.agent ?? mCatalog.defaultAgent));
             const exec = [
-                activeOverride.agent ? executorLabel(activeOverride.agent) : undefined,
-                activeOverride.model ? dispatchModelLabel(mAgent, activeOverride.model) : undefined,
-                activeOverride.effort,
+                activeOverride?.agent ? executorLabel(activeOverride.agent) : undefined,
+                activeOverride?.model ? dispatchModelLabel(mAgent, activeOverride.model) : undefined,
+                activeOverride?.effort,
             ].filter(Boolean).join('/');
             if (exec) parts.push(exec);
+            if (oncePermission) parts.push(`权限 ${permissionModeLabel(oncePermission)}`);
             return `本次：${parts.join(' · ')}`;
         }
         if (selectedMachineForSummary) {
@@ -112,7 +130,7 @@ export function DotComposerDispatchBar({
             return `默认：${name}${selectedMachineForSummary.isController ? ' [主控]' : ''} · ${exec}`;
         }
         return '单次派活选择（可选）';
-    }, [activeOverride, machines, machineLabel, selectedMachineForSummary]);
+    }, [activeOverride, oncePermission, machines, machineLabel, selectedMachineForSummary]);
 
     // Effective machine in modal: explicit draft.machineID or fallback defaultMachine
     const draftMachine = draft.machineID
@@ -124,6 +142,11 @@ export function DotComposerDispatchBar({
         ?? draftAgents[0];
     const draftModels = draftAgentEntry?.models ?? [];
     const draftReasoning = dispatchModelEfforts(draftCatalog, draftAgentEntry, draft.model ?? draftMachine?.defaultDispatch?.model);
+    const draftPermissionModes = draftAgentEntry?.permissionModes
+        ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.permissionModes : undefined)
+        ?? [];
+    const draftDefaultPermission = draftAgentEntry?.defaultPermissionMode
+        ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.defaultPermissionMode : undefined);
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
 
     const applyDraft = () => {
@@ -137,6 +160,7 @@ export function DotComposerDispatchBar({
             ...(draft.workspace ? { workspace: draft.workspace } : {}),
         };
         onChange(hasActiveDotDispatchOverride(next) ? next : null);
+        if (onOncePermissionChange) onOncePermissionChange(draftPermission || undefined);
         setOpen(false);
     };
 
@@ -169,27 +193,27 @@ export function DotComposerDispatchBar({
     );
 
     return (
-        <View testID="dot-composer-dispatch-bar" style={[styles.bar, { borderColor: activeOverride ? colors.textLink : colors.divider, backgroundColor: colors.surfaceHigh }]}>
+        <View testID="dot-composer-dispatch-bar" style={[styles.bar, { borderColor: hasAnyOverride ? colors.textLink : colors.divider, backgroundColor: colors.surfaceHigh }]}>
             <Pressable
                 testID="dot-composer-dispatch-trigger"
                 accessibilityRole="button"
-                accessibilityLabel={activeOverride ? `修改单次派活指定：${summaryText}` : '打开单次派活选择'}
+                accessibilityLabel={hasAnyOverride ? `修改单次派活指定：${summaryText}` : '打开单次派活选择'}
                 onPress={openPicker}
                 style={styles.barTrigger}
             >
-                <Text numberOfLines={1} style={{ flex: 1, color: activeOverride ? colors.textLink : secondary, fontSize: 12, fontWeight: activeOverride ? '600' : '400' }}>
+                <Text numberOfLines={1} style={{ flex: 1, color: hasAnyOverride ? colors.textLink : secondary, fontSize: 12, fontWeight: hasAnyOverride ? '600' : '400' }}>
                     {summaryText}
                 </Text>
                 <Text style={{ color: colors.textLink, fontSize: 12, fontWeight: '600' }}>
-                    {activeOverride ? '修改' : '单次指定 ▾'}
+                    {hasAnyOverride ? '修改' : '单次指定 ▾'}
                 </Text>
             </Pressable>
-            {activeOverride && (
+            {hasAnyOverride && (
                 <Pressable
                     testID="dot-composer-dispatch-clear"
                     accessibilityRole="button"
                     accessibilityLabel="清除单次派活指定"
-                    onPress={() => onChange(null)}
+                    onPress={() => { onChange(null); onOncePermissionChange?.(undefined); }}
                     style={styles.clearBtn}
                 >
                     <Text style={{ color: secondary, fontSize: 12 }}>清除</Text>
@@ -359,6 +383,35 @@ export function DotComposerDispatchBar({
                                 </View>
                             )}
 
+                            {/* 6. Permission mode (single-turn override using real authorized capabilities only) */}
+                            {onOncePermissionChange && (draftPermissionModes.length > 0 || draftAgentEntry?.agent === 'codex') && (
+                                <View style={{ gap: 8 }}>
+                                    <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>本次权限模式（可选）</Text>
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                        {chip(
+                                            draftDefaultPermission ? `继承派活设置（${permissionModeLabel(draftDefaultPermission)}）` : '继承派活设置',
+                                            () => setDraftPermission(undefined),
+                                            { selected: !draftPermission, testID: 'dot-override-permission-default' },
+                                        )}
+                                        {draftPermissionModes.map(mode => chip(
+                                            permissionModeLabel(mode),
+                                            () => setDraftPermission(mode),
+                                            { key: mode, selected: draftPermission === mode, testID: `dot-override-permission-${mode}` },
+                                        ))}
+                                        {draftAgentEntry?.agent === 'codex' && !draftPermissionModes.includes('yolo') && chip(
+                                            'YOLO（全权限 · 需先授权）',
+                                            () => { setOpen(false); onOpenPermissionSettings?.(); },
+                                            { key: 'yolo-locked', testID: 'dot-override-permission-yolo-locked' },
+                                        )}
+                                    </View>
+                                    {draftAgentEntry?.agent === 'codex' && !draftPermissionModes.includes('yolo') && (
+                                        <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
+                                            当前登记尚未授权 Codex YOLO 全权限；未授权不会自动提权。点选上方入口查看开通步骤。
+                                        </Text>
+                                    )}
+                                </View>
+                            )}
+
                             {onOpenSettings && (
                                 <Pressable
                                     accessibilityRole="button"
@@ -376,8 +429,10 @@ export function DotComposerDispatchBar({
                         <View style={[styles.sheetFooter, { borderTopColor: colors.divider }]}>
                             {chip('清空本轮指定', () => {
                                 setDraft({});
+                                setDraftPermission(undefined);
                                 setCustomDir('');
                                 onChange(null);
+                                onOncePermissionChange?.(undefined);
                                 setOpen(false);
                             }, { testID: 'dot-override-reset' })}
                             <Pressable

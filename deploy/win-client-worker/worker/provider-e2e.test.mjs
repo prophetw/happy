@@ -228,8 +228,11 @@ describe('isolated Windows launcher + WSL2 runtime + Daemon dispatch E2E', () =>
       expect(setupHtml).toContain('deepseek-codex');
       expect(setupHtml).not.toContain('sk-fixture-codex-v1-1111');
 
-      const webHtml = await (await fetch(`${launcher.origin}/`)).text();
-      expect(webHtml).toContain('"localProvidersApi":true');
+      const webRes = await fetch(`${launcher.origin}/`, { redirect: 'manual' });
+      expect(webRes.status).toBe(302);
+      expect(webRes.headers.get('location')).toBe('/setup');
+      const setupOnboardingHtml = await (await fetch(`${launcher.origin}/setup`)).text();
+      expect(setupOnboardingHtml).toContain('Happy 本机首次配置');
 
       const initial = await (await fetch(`${launcher.origin}/api/local/providers`)).json();
       expect(initial.ok).toBe(true);

@@ -296,4 +296,89 @@ describe('dynamic worker registrations', () => {
             await gw.app.close();
         }
     });
+
+    it('replaces an approved worker permissions atomically via replacesID without stopping or auto-escalating', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'happy-worker-reg-replace-'));
+        tempDirs.push(dir);
+        const clock = { now: 1_750_000_000_000 };
+        const keys = keypair();
+        const otherKeys = keypair();
+        const base = makeWorker('worker-win-upd', 'machine-win-upd', 'owner-1', keys.publicKey, '/mnt/d/win-upd');
+        base.launchOptions = { version: 1, agents: [{ agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'safe-yolo'] }] };
+        const gw = setupGateway(dir, [], clock);
+
+        try {
+            const ownerHeaders = { authorization: 'Bearer owner-token-1', origin: 'https://control.example.test' };
+            const createUrl = '/happy-control/v1/workers/registrations';
+
+            // Initial registration & approval without yolo
+            const initRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: base, proof: signWorkerRegistrationProof('owner-1', base, keys.privateKey, clock.now) },
+            });
+            const orig = initRes.json().data;
+            const origApprove = await gw.app.inject({
+                method: 'POST', url: `${createUrl}/${orig.id}/approve`, headers: ownerHeaders,
+                payload: { digest: orig.digest, challenge: orig.challenge },
+            });
+            expect(origApprove.statusCode).toBe(200);
+
+            // Wrong key / project dir replacement must be rejected
+            const wrongKeyReg: WorkerRegistration = { ...base, publicKey: otherKeys.publicKey, launchOptions: { version: 1, agents: [{ agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'safe-yolo', 'yolo'] }] } };
+            const badKeyRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: wrongKeyReg, proof: signWorkerRegistrationProof('owner-1', wrongKeyReg, otherKeys.privateKey, clock.now + 1), replacesID: orig.id },
+            });
+            expect(badKeyRes.statusCode).toBe(409);
+            expect(badKeyRes.json().error.code).toBe('REPLACEMENT_TARGET_MISMATCH');
+
+            const wrongDirReg = { ...base, projects: [{ id: 'proj-1', directory: '/mnt/d/other', sessionIDs: [] }] };
+            const badDirRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: wrongDirReg, proof: signWorkerRegistrationProof('owner-1', wrongDirReg, keys.privateKey, clock.now + 2), replacesID: orig.id },
+            });
+            expect(badDirRes.statusCode).toBe(409);
+            expect(badDirRes.json().error.code).toBe('REPLACEMENT_TARGET_MISMATCH');
+
+            // Submit valid YOLO replacement
+            const upgraded: WorkerRegistration = { ...base, launchOptions: { version: 1, agents: [{ agent: 'codex', models: ['gpt-6.1-sol'], permissionModes: ['default', 'safe-yolo', 'yolo'] }] } };
+            const repRes = await gw.app.inject({
+                method: 'POST', url: createUrl, headers: ownerHeaders,
+                payload: { registration: upgraded, proof: signWorkerRegistrationProof('owner-1', upgraded, keys.privateKey, clock.now + 3), replacesID: orig.id },
+            });
+            expect(repRes.statusCode).toBe(200);
+            const rep = repRes.json().data;
+            expect(rep.replacesID).toBe(orig.id);
+            expect(rep.state).toBe('pending');
+
+            // Before approval: old worker stays live and keeps polling (no downtime, no auto-escalation)
+            const pollBody = { protocol: 1, projectScopes: 1 };
+            const pollBefore = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: pollBody,
+                headers: signedHeaders({ id: base.id, privateKey: keys.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', pollBody, '', clock.now + 4),
+            });
+            expect(pollBefore.statusCode).toBe(200);
+
+            // Owner approves replacement -> old revoked, new approved atomically, worker keeps polling
+            const repApprove = await gw.app.inject({
+                method: 'POST', url: `${createUrl}/${rep.id}/approve`, headers: ownerHeaders,
+                payload: { digest: rep.digest, challenge: rep.challenge },
+            });
+            expect(repApprove.statusCode).toBe(200);
+            expect(repApprove.json().data.state).toBe('approved');
+
+            const listRes = await gw.app.inject({ method: 'GET', url: createUrl, headers: ownerHeaders });
+            const items = listRes.json().data;
+            expect(items.find((x: any) => x.id === orig.id)?.state).toBe('revoked');
+            expect(items.find((x: any) => x.id === rep.id)?.state).toBe('approved');
+
+            const pollAfter = await gw.app.inject({
+                method: 'POST', url: '/happy-control/v1/worker/poll', payload: pollBody,
+                headers: signedHeaders({ id: base.id, privateKey: keys.privateKey }, 'worker', 'POST', '/happy-control/v1/worker/poll', pollBody, '', clock.now + 5),
+            });
+            expect(pollAfter.statusCode).toBe(200);
+        } finally {
+            await gw.app.close();
+        }
+    });
 });

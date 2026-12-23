@@ -22,8 +22,7 @@ import { kindLabel } from '@/sync/dotMemoryKinds';
 import { t } from '@/text';
 import { DotTaskReclaimNotice } from './DotTaskReclaimNotice';
 import { useAuth } from '@/auth/AuthContext';
-import { DotChoicePicker } from './DotDispatchDefaultsFields';
-import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
+import { getServerUrl } from '@/sync/serverConfig';
 import { dotMemoryEditError, dotMemoryEditRejected, dotMemoryValueBytes, DOT_MEMORY_VALUE_MAX_BYTES, readDotMemoryTombstone, requestDotMemoryEdit, type DotMemoryEditRequest } from '@/sync/dotMemoryEdit';
 import { observationError } from '@/sync/dotObservation';
 import { useDotsWorkspace } from './useDotsWorkspace';
@@ -1001,26 +1000,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 <DotRecoveryNotice key={session.id} workspaceId={metadata.workspaceId} dotId={metadata.dotId} sessionId={session.id} online={session.presence === 'online'} />
                 <ToolCallRendererContext.Provider value={renderDotMemoryTool}>
                     {children(composeRequest, !retired && loadDispatchConfig && !dispatchConfigUnsupported ? {
-                        dispatchBar: dispatchConfig?.localCodex ? <View style={{ paddingHorizontal: 12, paddingVertical: 4 }}>
-                            <DotChoicePicker title="本次派活权限" value={oncePermission ?? ''}
-                                label={'本次权限 · ' + (oncePermission ?? '继承 ' + dispatchConfig.localCodex.defaultPermissionMode)}
-                                choices={[{ key: '', label: '继承派活设置' }, ...dispatchConfig.localCodex.permissionModes.map(key =>
-                                    ({ key, label: key === 'yolo' ? 'YOLO（全权限，无沙箱、无询问）' : key === 'safe-yolo' ? 'Workspace（工作区沙箱内免询问）' : key }))]}
-                                disabled={dispatchConfigLoading}
-                                invalid={!!oncePermission && !dispatchConfig.localCodex.permissionModes.includes(oncePermission)}
-                                onSelect={value => setOncePermission(value || undefined)} />
-                            {isLocalDotWeb() && !dispatchConfig.localCodex.permissionModes.includes('yolo') &&
-                                action('YOLO 全权限未开放 · 核对派活设置', () => location.assign('/settings/dispatch-models'), false, true)}
-                        </View> : simple && !dispatchOverride ? (isLocalDotWeb() ? <View style={{ paddingHorizontal: 12, paddingVertical: 4 }}>
-                            {action(dispatchConfigLoading ? '正在读取派活权限…' : '重新读取派活权限',
-                                () => void refreshDispatchConfig(), dispatchConfigLoading || !data.ready, true)}
-                        </View> : null) : <DotComposerDispatchBar
+                        dispatchBar: <DotComposerDispatchBar
                             config={dispatchConfig}
                             loading={dispatchConfigLoading}
                             override={dispatchOverride}
                             onChange={setDispatchOverride}
+                            oncePermission={oncePermission}
+                            onOncePermissionChange={setOncePermission}
                             onRefreshConfig={() => void refreshDispatchConfig()}
-                            onOpenSettings={simple ? undefined : () => {
+                            onOpenPermissionSettings={() => router.push('/settings/dispatch-models' as Href)}
+                            onOpenSettings={() => {
                                 selectTab('about');
                                 if (wide) setExpanded(true);
                             }}

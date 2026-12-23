@@ -2,6 +2,7 @@ import { db } from "@/storage/db";
 import { delay } from "@/utils/delay";
 import { forever } from "@/utils/forever";
 import { shutdownSignal } from "@/utils/shutdown";
+import { activityCache } from "@/app/presence/sessionCache";
 import { buildMachineActivityEphemeral, buildSessionActivityEphemeral, eventRouter } from "@/app/events/eventRouter";
 
 export function startTimeout() {
@@ -32,22 +33,30 @@ export function startTimeout() {
             }
 
             // Find timed out machines
+            const machineCutoff = new Date(Date.now() - 1000 * 60 * 10); // 10 minutes
             const machines = await db.machine.findMany({
                 where: {
                     active: true,
                     lastActiveAt: {
-                        lte: new Date(Date.now() - 1000 * 60 * 10) // 10 minutes
+                        lte: machineCutoff
                     }
                 }
             });
             for (const machine of machines) {
                 const updated = await db.machine.updateManyAndReturn({
-                    where: { id: machine.id, active: true },
+                    where: {
+                        id: machine.id,
+                        active: true,
+                        lastActiveAt: {
+                            lte: machineCutoff
+                        }
+                    },
                     data: { active: false }
                 });
                 if (updated.length === 0) {
                     continue;
                 }
+                activityCache.clearMachineCache(machine.id);
                 eventRouter.emitEphemeral({
                     userId: machine.accountId,
                     payload: buildMachineActivityEphemeral(machine.id, false, updated[0].lastActiveAt.getTime()),

@@ -13,7 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Typography } from '@/constants/Typography';
 import { ShortcutHintBadge, useShortcutHints } from './ShortcutHints';
 import { useDormantSessionsCount } from '@/hooks/useVisibleSessionListViewData';
-import { isLocalClientWeb, isLocalDotWeb, openLocalClientSetup } from '@/sync/serverConfig';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 
 const stylesheet = StyleSheet.create((theme) => ({
     container: {
@@ -172,13 +172,13 @@ export const SidebarView = React.memo(() => {
             {Platform.OS === 'web' && isLocalClientWeb() && (
                 <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={isLocalDotWeb() ? '本地 Dot 与 Worker' : '本机 Worker 控制台'}
+                    accessibilityLabel="本机 Worker 控制台"
                     testID="sidebar-local-setup-entry"
-                    onPress={() => isLocalDotWeb() ? window.location.assign('/local-dot') : openLocalClientSetup()}
+                    onPress={() => openLocalClientSetup()}
                     style={styles.settingsRow}
                 >
                     <Ionicons name="construct-outline" size={18} color={stylesheet.settingsText.color} />
-                    <Text style={styles.settingsText}>{isLocalDotWeb() ? '本地 Dot 与 Worker' : '本机 Worker 控制台'}</Text>
+                    <Text style={styles.settingsText}>本机 Worker 控制台</Text>
                 </Pressable>
             )}
             {!simple && Platform.OS === 'web' && (

@@ -13,8 +13,8 @@ import { NativeOptionsPicker } from '@/components/NativeOptionsPicker';
 import { DotChoicePicker } from '@/components/dots/DotDispatchDefaultsFields';
 import { Modal } from '@/modal';
 import { t } from '@/text';
-import { local, localDispatchHint } from '@/sync/windowsDot';
-import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
+import { useRouter } from 'expo-router';
+import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
 import { collectDotDispatchCatalog, dispatchTargetsSchema, migrateDispatchPolicyForCatalog, readDispatchCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
@@ -53,23 +53,7 @@ function Settings({ server, token }: Access) {
         let active = true;
         if (!api) { setTargets(null); return; }
         const read = async () => dispatchTargetsSchema.parse(await api.dispatchTargets()).targets;
-        const load = async () => {
-            const rows = await read();
-            if (rows.length || !active || !isLocalDotWeb()) return rows;
-            const data = await local('status').catch(() => null);
-            if (active && data) setHint(localDispatchHint(data));
-            if (!data?.localHost?.count) return rows;
-            // A (re)started Worker can still be registering the local connection.
-            // Show the hint immediately while refreshing the read-only directory.
-            setTargets(rows);
-            for (let i = 0; active && i < 3; i++) {
-                await new Promise(resolve => setTimeout(resolve, 1500));
-                if (!active) break;
-                const next = await read();
-                if (next.length) return next;
-            }
-            return rows;
-        };
+        const load = async () => read();
         setHint('');
         load().then(
             targets => {
@@ -146,6 +130,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
     editing: React.MutableRefObject<{ changed: boolean; saving: boolean }>;
 }) {
     const { theme } = useUnistyles();
+    const router = useRouter();
     const machineId = account ? undefined : target.machineID;
     const { value, reload, acceptSaved } = useDotDispatchModelsPolicy(server, token, machineId);
     const [live, setLive] = React.useState<AuthorizedDispatchCatalog | null>();
@@ -362,17 +347,25 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                         Workspace（safe-yolo）在工作区沙箱内免询问。YOLO 关闭沙箱和审批，允许使用当前系统账号的全部权限。
                     </Text>}
                     {agent.agent === 'claude' && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
-                        Claude Code 使用独立的权限模式。bypassPermissions 跳过审批。{isLocalDotWeb() ? 'Windows 本机 Dot 只派发 Codex。' : ''}
+                        Claude Code 使用独立的权限模式。bypassPermissions 跳过审批。
                     </Text>}
                     {(agent.agent === 'codex' || agent.agent === 'claude') && !agent.permissionModes.some(mode =>
-                        mode.key === (agent.agent === 'codex' ? 'yolo' : 'bypassPermissions')) && <View style={{ gap: 6 }}>
-                        <Text style={[styles.body, { color: theme.colors.text }]}>
-                            {agent.agent === 'codex' ? 'YOLO 全权限' : 'Claude 跳过审批'}未开放。当前执行器、Worker 登记或连接授权未提供此模式。
-                            {isLocalDotWeb() ? '本机旧登记需先等任务结束，在本机控制台停止 Worker，进入助手连接核对指纹并撤销旧登记，再从本机引导勾选相应权限、重新启用。请勿重置。' : '请在执行机核对登记和授权范围。'}
+                        mode.key === (agent.agent === 'codex' ? 'yolo' : 'bypassPermissions')) && <View style={{ gap: 6, padding: 10, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.divider }} testID={`dispatch-permission-locked-${agent.agent}`}>
+                        <View style={styles.permissionTitle}>
+                            <Ionicons name="lock-closed-outline" size={16} color={theme.colors.textSecondary} />
+                            <Text style={[styles.modelLabel, { color: theme.colors.text }]}>
+                                {agent.agent === 'codex' ? 'YOLO（全权限）' : 'Bypass（跳过审批）'}
+                            </Text>
+                            <Text style={[styles.modelKey, { color: theme.colors.textSecondary }]}>未授权</Text>
+                        </View>
+                        <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
+                            {agent.agent === 'codex'
+                                ? '当前登记尚未授权 Codex YOLO 全权限（不会自动提权）。如需开通，请在执行机本机设置控制台勾选「允许 Codex YOLO 全权限」并点击「更新权限登记（保留原身份与工作台）」，再到「设置 → 助手连接」确认批准即可，无需停止 Worker、手动撤销或重装。'
+                                : '当前执行器、Worker 登记或连接授权未开放此模式。如需调整，请更新执行机登记后在「设置 → 助手连接」确认批准。'}
                         </Text>
-                        {isLocalDotWeb() && <Pressable accessibilityRole="link" onPress={() => location.assign('/client-setup')}>
-                            <Text style={[styles.body, { color: theme.colors.textLink }]}>打开本机控制台</Text>
-                        </Pressable>}
+                        <Pressable accessibilityRole="link" onPress={() => router.push('/settings/automation')}>
+                            <Text style={[styles.body, { color: theme.colors.textLink }]}>打开助手连接确认授权 →</Text>
+                        </Pressable>
                     </View>}
                     {!agent.effectivePermission && <Text style={[styles.body, { color: theme.colors.textDestructive }]}>
                         {agent.label} 当前不能派发。请恢复系统默认权限，或明确选择一个已授权的可见权限。

@@ -2390,14 +2390,23 @@ class Sync {
         // a populated store with an empty result. An empty list here almost
         // always means a transient fetch/decrypt problem, not "user has no
         // machines"; destroying good state would blank /new until restart.
-        const existingMachineCount = Object.keys(storage.getState().machines).length;
+        const existingMachines = storage.getState().machines;
+        const existingMachineCount = Object.keys(existingMachines).length;
         if (decryptedMachines.length === 0 && existingMachineCount > 0) {
             log.log(`🖥️ fetchMachines: empty result, keeping ${existingMachineCount} existing machine(s)`);
             return;
         }
-        storage.getState().applyMachines(decryptedMachines, true);
+        // Preserve fresher live socket activity when an in-flight /v1/machines snapshot arrives late.
+        const mergedMachines = decryptedMachines.map((fetched) => {
+            const current = existingMachines[fetched.id];
+            if (current && current.activeAt > fetched.activeAt) {
+                return { ...fetched, active: current.active, activeAt: current.activeAt };
+            }
+            return fetched;
+        });
+        storage.getState().applyMachines(mergedMachines, true);
         if (storage.getState().settingsVersion !== null) {
-            this.syncIdleSleepToMachines(storage.getState().settings.sessionIdleSleepMinutes, decryptedMachines, true);
+            this.syncIdleSleepToMachines(storage.getState().settings.sessionIdleSleepMinutes, mergedMachines, true);
         }
         log.log(`🖥️ fetchMachines completed - processed ${decryptedMachines.length} machines`);
     }
@@ -3625,14 +3634,16 @@ class Sync {
             const machineId = machineUpdate.machineId;  // Changed from .id to .machineId
             const machine = storage.getState().machines[machineId];
 
+            const incomingActiveAt = machineUpdate.activeAt ?? updateData.createdAt;
+            const keepCurrentActivity = Boolean(machine && incomingActiveAt < machine.activeAt);
             // Create or update machine with all required fields
             const updatedMachine: Machine = {
                 id: machineId,
                 seq: updateData.seq,
                 createdAt: machine?.createdAt ?? updateData.createdAt,
                 updatedAt: updateData.createdAt,
-                active: machineUpdate.active ?? true,
-                activeAt: machineUpdate.activeAt ?? updateData.createdAt,
+                active: keepCurrentActivity ? machine!.active : (machineUpdate.active ?? true),
+                activeAt: keepCurrentActivity ? machine!.activeAt : incomingActiveAt,
                 metadata: machine?.metadata ?? null,
                 metadataVersion: machine?.metadataVersion ?? 0,
                 daemonState: machine?.daemonState ?? null,
@@ -3893,9 +3904,10 @@ class Sync {
 
         // Handle machine activity updates
         if (updateData.type === 'machine-activity') {
-            // Update machine's active status and lastActiveAt
+            // Update machine's active status and lastActiveAt; ignore stale out-of-order events.
+            // Equal timestamps are accepted so timeout.ts (active=false at lastActiveAt) still applies.
             const machine = storage.getState().machines[updateData.id];
-            if (machine) {
+            if (machine && updateData.activeAt >= machine.activeAt) {
                 const updatedMachine: Machine = {
                     ...machine,
                     active: updateData.active,

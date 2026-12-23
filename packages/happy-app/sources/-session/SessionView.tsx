@@ -40,9 +40,7 @@ import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
 import { getSessionForkSource } from '@/utils/sessionFork';
 import { useHappyAction } from '@/hooks/useHappyAction';
 import { useAuth } from '@/auth/AuthContext';
-import { getServerUrl, isLocalDotWeb } from '@/sync/serverConfig';
-import { readLocalDotModel, type LocalDotModelInfo } from '@/sync/windowsDot';
-import { LocalExecutionPermission } from '@/components/dots/LocalExecutionPermission';
+import { getServerUrl } from '@/sync/serverConfig';
 import { HappyError } from '@/utils/errors';
 import { Session, type SessionAgentModesPatch } from '@/sync/storageTypes';
 import { sync } from '@/sync/sync';
@@ -1393,52 +1391,17 @@ export function SessionViewLoaded({
         : undefined;
     const mode = executionKey && binding?.key === executionKey ? binding.mode : undefined;
     const supplement = mode && ordinaryFor !== executionKey;
-    const localDot = active && isLocalDotWeb() ? readTestloopDotsMetadata(session?.metadata) : null;
-    const isUnboundLocalDot = localDot?.kind === 'dot' && !session?.metadata?.hostedDotSettings;
-    const [localDotModel, setLocalDotModel] = React.useState<LocalDotModelInfo | null>(null);
-    React.useEffect(() => {
-        if (!isUnboundLocalDot) {
-            setLocalDotModel(null);
-            return;
-        }
-        let cancelled = false;
-        let lastRead = 0;
-        const load = () => {
-            lastRead = Date.now();
-            void readLocalDotModel().then((info) => {
-                if (!cancelled) setLocalDotModel(info);
-            });
-        };
-        load();
-        const onFocus = () => {
-            if (Date.now() - lastRead >= 30_000) load();
-        };
-        window.addEventListener('focus', onFocus);
-        return () => {
-            cancelled = true;
-            window.removeEventListener('focus', onFocus);
-        };
-    }, [isUnboundLocalDot, sessionId]);
     const composerModelMode = session?.metadata?.hostedDotSettings
         ? { key: session.metadata.hostedDotSettings.model, name: session.metadata.hostedDotSettings.model }
-        : isUnboundLocalDot
-            ? (localDotModel?.model ? { key: localDotModel.model, name: localDotModel.model } : modelMode)
-            : modelMode;
-    const composerAvailableModels = isUnboundLocalDot
-        ? (composerModelMode ? [composerModelMode] : [])
-        : availableModels;
+        : modelMode;
+    const composerAvailableModels = availableModels;
     const composerEffortLevel = session?.metadata?.hostedDotSettings
         ? { key: session.metadata.hostedDotSettings.effort, name: session.metadata.hostedDotSettings.effort }
-        : isUnboundLocalDot
-            ? (effortLevel && localDotModel?.supportedEfforts?.includes(effortLevel.key) ? effortLevel : null)
-            : effortLevel;
-    const composerAvailableEffortLevels = isUnboundLocalDot ? [] : availableEffortLevels;
+        : effortLevel;
+    const composerAvailableEffortLevels = availableEffortLevels;
     const composer = (
         <View onLayout={usesFloatingMobileDock ? handleComposerLayout : undefined}>
             {readError && sessionId && messages.length > 0 && <SessionReadError sessionId={sessionId} />}
-            {sessionId && localDot?.kind === 'dot' && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
-                <LocalExecutionPermission key={sessionId} dot={sessionId} workspace={localDot.workspaceId} />
-            </CenteredInputWidth>}
             {executionKey && <CenteredInputWidth horizontalPadding={sessionInputHorizontalPadding}>
                 <DotExecutionSupplement key={executionKey} dotSessionId={dotSessionId} taskId={dotTaskId}
                     sendRequestID={dotSendRequestId} turnID={dotTurnId} sessionId={sessionId!} active={active}
@@ -1466,11 +1429,11 @@ export function SessionViewLoaded({
                 availableModes={availableModes}
                 modelMode={composerModelMode}
                 availableModels={composerAvailableModels}
-                onModelModeChange={session && !session.metadata?.hostedDotSettings && !isUnboundLocalDot && isRigModelSelectionEnabled(session.metadata) ? updateModelMode : undefined}
+                onModelModeChange={session && !session.metadata?.hostedDotSettings && isRigModelSelectionEnabled(session.metadata) ? updateModelMode : undefined}
                 effortLevel={composerEffortLevel}
                 availableEffortLevels={composerAvailableEffortLevels}
                 executionConfiguration={running}
-                onEffortLevelChange={session && !session.metadata?.hostedDotSettings && !isUnboundLocalDot && isRigReasoningSelectionEnabled(session.metadata) ? updateEffortLevel : undefined}
+                onEffortLevelChange={session && !session.metadata?.hostedDotSettings && isRigReasoningSelectionEnabled(session.metadata) ? updateEffortLevel : undefined}
                 metadata={composerSession?.metadata ?? null}
                 connectionStatus={session ? connectionStatus : undefined}
                 blockSend={!!supplement && mode === 'checking' || !supplement && isRig && session?.thinking && session.metadata?.capabilities?.steering !== true}

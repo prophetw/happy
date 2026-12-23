@@ -16,7 +16,7 @@
  *   pair           --config <json> --account-file <json>     Non-interactive isolated pairing helper
  *   run            --config <json>                           Start real Happy Automation Worker via packages/happy-cli/dist/daemon/automationMain.mjs
  */
-import { writeFileSync, renameSync, accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { writeFileSync, renameSync, accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -1647,27 +1647,36 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
  * Submit signed Proof-of-Possession dynamic Worker registration to remote Control.
  * Control holds it as `pending` until the Owner explicitly approves it in Happy Web.
  */
-async function findMatchingOwnerEnrollment(endpoint, origin, token, userID, registration, fingerprint) {
+function sameLaunchOptions(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+async function listOwnerEnrollments(endpoint, origin, token, userID) {
   try {
     const res = await fetch(`${endpoint}/workers/registrations`, {
       headers: { Authorization: `Bearer ${token}`, Origin: origin },
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return [];
     const payload = await res.json();
     const items = Array.isArray(payload?.data) ? payload.data : [];
-    return items.find((item) =>
-      (item?.state === 'pending' || item?.state === 'approved')
-      && item.userID === userID
-      && item.workerFingerprint === fingerprint
-      && item.registration?.id === registration.id
-      && item.registration?.machineID === registration.machineID
-      && item.registration?.projects?.[0]?.directory === registration.projects?.[0]?.directory
-    ) || null;
+    return items.filter((item) => item && item.userID === userID);
   } catch {
-    return null;
+    return [];
   }
+}
+
+async function findMatchingOwnerEnrollment(endpoint, origin, token, userID, registration, fingerprint, { matchLaunchOptions = false } = {}) {
+  const items = await listOwnerEnrollments(endpoint, origin, token, userID);
+  return items.find((item) =>
+    (item?.state === 'pending' || item?.state === 'approved')
+    && item.workerFingerprint === fingerprint
+    && item.registration?.id === registration.id
+    && item.registration?.machineID === registration.machineID
+    && item.registration?.projects?.[0]?.directory === registration.projects?.[0]?.directory
+    && (!matchLaunchOptions || sameLaunchOptions(item.registration?.launchOptions, registration.launchOptions))
+  ) || null;
 }
 
 async function cmdEnroll(cfg, options = {}) {
@@ -1712,26 +1721,63 @@ async function cmdEnroll(cfg, options = {}) {
   // Only propose the additional modes at enrollment. An already signed
   // registration (including a recovered receipt) remains authoritative.
   registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, options.allowYolo, options.claudeModes, options.claudeBypass);
-  const persistEnrollment = async (enrollment) => {
+  const persistEnrollment = async (enrollment, { keepApprovedLocal = false } = {}) => {
     const statusLabel = enrollment.state === 'approved' ? 'approved' : 'enrolled-pending';
-    await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
-    await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(enrollment.registration, null, 2) + '\n');
+    if (!keepApprovedLocal || enrollment.state === 'approved') {
+      await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
+      await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(enrollment.registration, null, 2) + '\n');
+    }
     const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, statusLabel);
     await writeExportedFiles(cfg, enrollment.registration, statusObj, enrollment);
   };
 
-  // Recover lost receipts idempotently when this exact identity already has a pending/approved registration.
-  const matched = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, registration, fingerprint);
-  if (matched) {
-    await persistEnrollment(matched);
-    logEvent('ENROLLMENT_RECOVERED', {
-      enrollmentID: matched.id,
-      state: matched.state,
-      workerID: registration.id,
-      machineID: registration.machineID,
-      workerFingerprint: matched.workerFingerprint,
-    });
-    return;
+  let replacesID;
+  if (options.replaceCurrent) {
+    const items = await listOwnerEnrollments(endpoint, origin, access.token, owner.userID);
+    const sameIdentity = (item) => item.workerFingerprint === fingerprint
+      && item.registration?.id === registration.id
+      && item.registration?.machineID === registration.machineID
+      && item.registration?.projects?.[0]?.directory === registration.projects?.[0]?.directory;
+    const currentApproved = items.find((item) => item.state === 'approved' && sameIdentity(item));
+    const existingPendingSame = items.find((item) => item.state === 'pending' && sameIdentity(item)
+      && sameLaunchOptions(item.registration?.launchOptions, registration.launchOptions));
+    if (currentApproved && sameLaunchOptions(currentApproved.registration?.launchOptions, registration.launchOptions)) {
+      await persistEnrollment(currentApproved);
+      logEvent('ENROLLMENT_RECOVERED', {
+        enrollmentID: currentApproved.id,
+        state: currentApproved.state,
+        workerID: registration.id,
+        machineID: registration.machineID,
+        workerFingerprint: currentApproved.workerFingerprint,
+      });
+      return;
+    }
+    if (existingPendingSame) {
+      await persistEnrollment(existingPendingSame, { keepApprovedLocal: Boolean(currentApproved) });
+      logEvent('ENROLLMENT_RECOVERED', {
+        enrollmentID: existingPendingSame.id,
+        state: existingPendingSame.state,
+        workerID: registration.id,
+        machineID: registration.machineID,
+        workerFingerprint: existingPendingSame.workerFingerprint,
+      });
+      return;
+    }
+    if (currentApproved) replacesID = currentApproved.id;
+  } else {
+    // Recover lost receipts idempotently when this exact identity already has a pending/approved registration.
+    const matched = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, registration, fingerprint);
+    if (matched) {
+      await persistEnrollment(matched);
+      logEvent('ENROLLMENT_RECOVERED', {
+        enrollmentID: matched.id,
+        state: matched.state,
+        workerID: registration.id,
+        machineID: registration.machineID,
+        workerFingerprint: matched.workerFingerprint,
+      });
+      return;
+    }
   }
 
   const { signWorkerRegistrationProof } = await importLocalModule(
@@ -1751,16 +1797,19 @@ async function cmdEnroll(cfg, options = {}) {
       Origin: origin,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ registration, proof }),
+    body: JSON.stringify({ registration, proof, ...(replacesID ? { replacesID } : {}) }),
     signal: AbortSignal.timeout(15000),
   });
   const payload = await res.json();
   if (!res.ok || !payload.ok) {
     const code = payload?.error?.code || `HTTP_${res.status}`;
     if (res.status === 409 && (code === 'WORKER_ALREADY_REGISTERED' || code === 'WORKER_REGISTRATION_CONFLICT')) {
-      const retryMatched = await findMatchingOwnerEnrollment(endpoint, origin, access.token, owner.userID, registration, fingerprint);
+      const retryMatched = await findMatchingOwnerEnrollment(
+        endpoint, origin, access.token, owner.userID, registration, fingerprint,
+        { matchLaunchOptions: Boolean(options.replaceCurrent) },
+      );
       if (retryMatched) {
-        await persistEnrollment(retryMatched);
+        await persistEnrollment(retryMatched, { keepApprovedLocal: Boolean(replacesID) });
         logEvent('ENROLLMENT_RECOVERED', {
           enrollmentID: retryMatched.id,
           state: retryMatched.state,
@@ -1774,10 +1823,11 @@ async function cmdEnroll(cfg, options = {}) {
     throw new Error(`ENROLL_REJECTED:${code}`);
   }
   const enrollment = payload.data;
-  await persistEnrollment(enrollment);
+  await persistEnrollment(enrollment, { keepApprovedLocal: Boolean(replacesID) });
   logEvent('ENROLLMENT_SUBMITTED', {
     enrollmentID: enrollment.id,
     state: enrollment.state,
+    replacesID: enrollment.replacesID || null,
     workerID: registration.id,
     machineID: registration.machineID,
     workerFingerprint: enrollment.workerFingerprint,
@@ -1970,6 +2020,76 @@ async function cmdEnableDot(cfg, account) {
   await writePrivate(join(stateDir, 'dot-enabled.json'), JSON.stringify({ binding: dotBinding(cfg, remote.registration) }));
 }
 
+function canonicalDirKey(dir) {
+  const cleaned = resolve(String(dir || '')).replace(/[\\/]+$/, '');
+  return IS_WIN ? cleaned.toLowerCase() : cleaned;
+}
+
+function listLocalDotWorkspaces(stateDir, userID, machineID, projectDir, expectedRootHash) {
+  const dotsDir = join(stateDir, 'dots');
+  if (!existsSync(dotsDir) || !userID) {
+    return { exactMachineMatch: null, uniqueDirMatch: null, dirCandidates: [] };
+  }
+  const targetDir = projectDir ? canonicalDirKey(projectDir) : '';
+  const entries = [];
+  for (const name of readdirSync(dotsDir)) {
+    const dir = join(dotsDir, name);
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+    } catch { continue; }
+    const wsFile = join(dir, 'workspace.json');
+    if (!existsSync(wsFile)) continue;
+    let wsMeta = {};
+    let bindMeta = null;
+    try { wsMeta = JSON.parse(readFileSync(wsFile, 'utf8')); } catch { continue; }
+    const bindFile = join(dir, 'dot-binding.json');
+    if (existsSync(bindFile)) {
+      try { bindMeta = JSON.parse(readFileSync(bindFile, 'utf8')); } catch {}
+    }
+    // Strictly isolate by account: never reuse a workspace without matching userID.
+    if (bindMeta?.userID && bindMeta.userID !== userID) continue;
+    if (!bindMeta?.userID && name !== expectedRootHash) continue;
+    entries.push({
+      dirName: name,
+      root: dir,
+      workspaceId: wsMeta.workspaceId || bindMeta?.workspaceId || wsMeta.requestId || name,
+      requestId: wsMeta.requestId || null,
+      title: wsMeta.title || name,
+      machineID: bindMeta?.machineID || (name === expectedRootHash ? machineID : ''),
+      projectDir: bindMeta?.projectDir || '',
+      updatedAt: bindMeta?.updatedAt || '',
+    });
+  }
+  const exactHash = entries.find((e) => e.dirName === expectedRootHash) || null;
+  if (exactHash) return { exactMachineMatch: exactHash, uniqueDirMatch: null, dirCandidates: [exactHash] };
+  const exactMachineMatch = machineID ? (entries.find((e) => e.machineID === machineID) || null) : null;
+  const dirCandidates = targetDir ? entries.filter((e) => e.projectDir && canonicalDirKey(e.projectDir) === targetDir) : [];
+  const uniqueDirMatch = !exactMachineMatch && dirCandidates.length === 1 ? dirCandidates[0] : null;
+  return { exactMachineMatch, uniqueDirMatch, dirCandidates };
+}
+
+async function cmdWorkspaceCandidates(cfg) {
+  const stateDir = ensurePrivateStateDir(cfg);
+  const owner = await readPrivateJson(join(stateDir, 'owner.json'));
+  const identity = await loadOrCreateIdentity(stateDir);
+  const projectInfo = resolveProjectPath(cfg);
+  if (!owner?.userID) {
+    process.stdout.write(JSON.stringify({ ok: true, localMatch: null, remoteCandidates: [], ambiguousLocalCandidates: [] }) + '\n');
+    return;
+  }
+  const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
+  const binding = dotBinding(cfg, registration);
+  const expectedHash = createHash('sha256').update(binding).digest('hex').slice(0, 24);
+  const found = listLocalDotWorkspaces(stateDir, owner.userID, registration.machineID, registration.projects[0]?.directory, expectedHash);
+  const match = found.exactMachineMatch || found.uniqueDirMatch;
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    localMatch: match ? { workspaceId: match.workspaceId, title: match.title, machineID: match.machineID, reason: found.exactMachineMatch ? 'same-account-machine' : 'unique-account-project-dir' } : null,
+    remoteCandidates: [],
+    ambiguousLocalCandidates: found.dirCandidates.length > 1 ? found.dirCandidates.map((c) => ({ workspaceId: c.workspaceId, title: c.title, machineID: c.machineID })) : [],
+  }) + '\n');
+}
+
 async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
   const marker = join(stateDir, 'dot-enabled.json');
   const binding = dotBinding(cfg, registration);
@@ -1990,7 +2110,20 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
     Object.assign(env, runtime.set);
     return { executable: join(getWindowsRuntimeBase(cfg), 'codex', 'bin', 'codex.exe'), managed: Boolean(runtime.profileId), env };
   };
-  const root = join(stateDir, 'dots', createHash('sha256').update(binding).digest('hex').slice(0, 24));
+  const expectedHash = createHash('sha256').update(binding).digest('hex').slice(0, 24);
+  const reused = listLocalDotWorkspaces(stateDir, registration.userID, registration.machineID, registration.projects[0]?.directory, expectedHash);
+  const root = (reused.exactMachineMatch || reused.uniqueDirMatch)?.root || join(stateDir, 'dots', expectedHash);
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(join(root, 'dot-binding.json'), JSON.stringify({
+      userID: registration.userID,
+      machineID: registration.machineID,
+      workerID: registration.id,
+      projectDir: registration.projects[0].directory,
+      remoteOrigin: cfg.remoteOrigin,
+      updatedAt: new Date().toISOString(),
+    }, null, 2) + '\n', { mode: 0o600 });
+  } catch {}
   const titleSuffix = `${basename(registration.projects[0].directory) || 'workspace'} · ${registration.machineID.slice(0, 8)}`;
   let aclVerified = false;
   while (!signal.aborted) {
@@ -2208,7 +2341,8 @@ try {
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
   else if (cmd === 'enroll') await cmdEnroll(cfg, { allowYolo: flags['allow-codex-yolo'] === true,
     claudeModes: flags['allow-claude-modes'] === true, claudeBypass: flags['allow-claude-bypass'] === true,
-    rotateWorkerId: Boolean(flags['rotate-worker-id']) });
+    rotateWorkerId: Boolean(flags['rotate-worker-id']), replaceCurrent: Boolean(flags['replace-current']) });
+  else if (cmd === 'workspace-candidates') await cmdWorkspaceCandidates(cfg);
   else if (cmd === 'set-model-key') await cmdSetModelKey(cfg, flags['key-file']);
   else if (cmd === 'list-providers') await cmdListProviders(cfg);
   else if (cmd === 'save-provider') await cmdSaveProvider(cfg, flags['payload-file']);

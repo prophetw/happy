@@ -16,7 +16,7 @@ import { OnboardingScreen } from "@/components/onboarding/OnboardingScreen";
 import { WelcomeContent } from "@/components/onboarding/OnboardingContent";
 import { shouldShowFirstRunInstall } from "@/components/onboarding/firstRunOnboarding";
 import { useLocalSetting, useAllMachines, useIsDataReady, useProfile } from "@/sync/storage";
-import { isLocalClientWeb, isLocalDotWeb, openLocalClientSetup } from "@/sync/serverConfig";
+import { isLocalClientWeb, openLocalClientSetup } from "@/sync/serverConfig";
 import { Modal } from "@/modal";
 import { Typography } from "@/constants/Typography";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
@@ -92,16 +92,6 @@ export default function Home() {
 
 function Authenticated() {
     const isDataReady = useIsDataReady();
-    const { id } = useProfile();
-    const simple = useLocalSetting('menuMode') === 'simple';
-    React.useEffect(() => {
-        if (!id || !isDataReady || !isLocalDotWeb() || location.pathname !== '/' || location.search || location.hash) return;
-        const seen = localStorage.getItem('local-dot-intro-' + id);
-        if (!seen || (simple && !sessionStorage.getItem('dot-visit-' + id))) {
-            sessionStorage.setItem('dot-visit-' + id, '1');
-            location.replace(seen ? '/local-dot?resume=1' : '/local-dot');
-        }
-    }, [id, isDataReady, simple]);
     const machines = useAllMachines({ includeOffline: true });
     // Until a computer is linked there is nothing for the home chrome to do:
     // the dock, filters, session list, and tablet sidebar all need a machine.
@@ -148,7 +138,6 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
             if (token && secret) {
                 await auth.login(token, encodeBase64(secret, 'base64url'));
                 trackAccountCreated();
-                if (!returnSessionId && isLocalDotWeb()) window.location.replace('/local-dot');
             }
         } catch (error) {
             console.error('Error creating account', error);
@@ -170,17 +159,13 @@ export function NotAuthenticated({ returnSessionId }: { returnSessionId?: string
         }
     };
 
-    const simple = useLocalSetting('menuMode') === 'simple';
-    if (simple && isLocalDotWeb() && !returnSessionId)
-        return <QuickRestore register={createAccount} error={authError} other={openRestore} />;
-
     const content = (
         <View>
-            <WelcomeContent localDot={isLocalDotWeb()} />
+            <WelcomeContent />
             {isLocalWinWeb && (
                 <View style={welcomeStyles.localHintBox} testID="welcome-local-desktop-guide">
                     <Text style={welcomeStyles.localHintText}>
-                        {isLocalDotWeb() ? '已有账号请用恢复密钥登录，无需手机。服务器允许时也可创建账号。登录后将引导你连接本机、登录模型并创建本地 Dot。' : '已有或受邀账号请用恢复密钥登录，无需手机。服务器允许时也可在下方创建账号。'}
+                        已有或受邀账号请用恢复密钥登录，无需手机。服务器允许时也可在下方创建账号。
                     </Text>
                     <View style={welcomeStyles.actionRow}>
                         <Pressable

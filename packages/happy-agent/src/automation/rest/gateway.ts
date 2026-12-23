@@ -751,7 +751,9 @@ export function createGateway(options: GatewayOptions) {
     });
     app.post<{ Params: { id: string } }>(`${base}/workers/registrations/:id/approve`, async req => {
         const userID = await owner(req);
-        return ok(workerRegistry.approve(req.params.id, userID, req.body));
+        const approved = workerRegistry.approve(req.params.id, userID, req.body);
+        if (approved.replacesID) grants.reconcileRegistrations();
+        return ok(approved);
     });
     app.post<{ Params: { id: string } }>(`${base}/workers/registrations/:id/reject`, async req => {
         const userID = await owner(req);

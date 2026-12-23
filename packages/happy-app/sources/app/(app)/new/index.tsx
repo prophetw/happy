@@ -32,7 +32,7 @@ import Constants from 'expo-constants';
 import { useHeaderHeight } from '@/utils/responsive';
 import { t } from '@/text';
 import { useAllMachines, useLocalSetting, useProjects, useSessions, useSetting, storage } from '@/sync/storage';
-import { getLocalDefaultProjectDir, isLocalClientWeb, isLocalDotWeb } from '@/sync/serverConfig';
+import { getLocalDefaultProjectDir, isLocalClientWeb } from '@/sync/serverConfig';
 import type { NewSessionAgentType } from '@/sync/persistence';
 import { sync } from '@/sync/sync';
 import { isMachineOnline } from '@/utils/machineUtils';
@@ -2144,16 +2144,6 @@ function NewSessionScreen() {
                                         请先完成 Codex / Claude / AGY 登录，或配置一个可用的 API Key 供应商后再开始会话。
                                     </Text>
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                                        {Platform.OS === 'web' && isLocalDotWeb() && (
-                                            <Pressable
-                                                accessibilityRole="button"
-                                                testID="new-session-goto-local-dot-btn"
-                                                onPress={() => window.location.assign('/local-dot')}
-                                                style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, backgroundColor: '#2358bd' }}
-                                            >
-                                                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>登录 Codex / 连接模型</Text>
-                                            </Pressable>
-                                        )}
                                         <Pressable
                                             accessibilityRole="button"
                                             testID="new-session-goto-providers-btn"
@@ -2369,16 +2359,6 @@ function NewSessionScreen() {
                                         请先完成 Codex / Claude / AGY 登录，或配置一个可用的 API Key 供应商后再开始会话。
                                     </Text>
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                                        {Platform.OS === 'web' && isLocalDotWeb() && (
-                                            <Pressable
-                                                accessibilityRole="button"
-                                                testID="new-session-goto-local-dot-btn"
-                                                onPress={() => window.location.assign('/local-dot')}
-                                                style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, backgroundColor: '#2358bd' }}
-                                            >
-                                                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>登录 Codex / 连接模型</Text>
-                                            </Pressable>
-                                        )}
                                         <Pressable
                                             accessibilityRole="button"
                                             testID="new-session-goto-providers-btn"

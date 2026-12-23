@@ -6,6 +6,7 @@
     [int]$Port = 18765,
     [string]$RelayUrl = "",
     [string]$RemoteOrigin = "",
+    [string]$FormalWebUrl = "",
     [string]$AndroidApkUrl = "",
     [string]$IosTestFlightUrl = "",
     [string]$ProjectDir = "",
@@ -32,6 +33,7 @@ $explicitInstanceName     = $PSBoundParameters.ContainsKey("InstanceName") -and 
 $explicitPort             = $PSBoundParameters.ContainsKey("Port")
 $explicitRelayUrl         = $PSBoundParameters.ContainsKey("RelayUrl")
 $explicitRemoteOrigin     = $PSBoundParameters.ContainsKey("RemoteOrigin")
+$explicitFormalWebUrl     = $PSBoundParameters.ContainsKey("FormalWebUrl")
 $explicitAndroidApkUrl    = $PSBoundParameters.ContainsKey("AndroidApkUrl")
 $explicitIosTestFlightUrl = $PSBoundParameters.ContainsKey("IosTestFlightUrl")
 $explicitProjectDir       = $PSBoundParameters.ContainsKey("ProjectDir") -and -not [string]::IsNullOrWhiteSpace($ProjectDir)
@@ -237,8 +239,7 @@ function Get-LockedInstallFiles([string]$TargetInstallDir) {
         (Join-Path $TargetInstallDir "worker-win\worker-bootstrap.mjs"),
         (Join-Path $TargetInstallDir "launcher\server.mjs"),
         (Join-Path $TargetInstallDir "config.json"),
-        (Join-Path $TargetInstallDir "VERSION"),
-        (Join-Path $TargetInstallDir "web\index.html")
+        (Join-Path $TargetInstallDir "VERSION")
     )
     $locked = @()
     foreach ($file in $candidates) {
@@ -906,7 +907,7 @@ Write-Host "[2/6] Installing Happy Client files to $InstallDir..."
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ProjectDir -Force | Out-Null
 
-$foldersToCopy = @("web", "launcher", "scripts", "runtime-win")
+$foldersToCopy = @("launcher", "scripts", "runtime-win")
 $winWorkerTar = Join-Path $PackageRoot "worker-runtime-win-x64.tar.gz"
 $useWinWorkerTar = ($resolvedRuntimeMode -eq "windows") -and (Test-Path -LiteralPath $winWorkerTar -PathType Leaf)
 if ($resolvedRuntimeMode -eq "windows" -and -not $useWinWorkerTar) {
@@ -917,6 +918,11 @@ foreach ($folder in $foldersToCopy) {
     if (-not (Test-Path $src)) { continue }
     $dst = Join-Path $InstallDir $folder
     Copy-TreeSafe $src $dst
+}
+# Remove legacy duplicate bundled web/ folder on upgrade (UI is now served by formal Happy Web).
+$legacyWebDir = Join-Path $InstallDir "web"
+if (Test-Path -LiteralPath $legacyWebDir) {
+    Remove-Item -Recurse -Force $legacyWebDir -ErrorAction SilentlyContinue
 }
 foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json")) {
     $src = Join-Path $PackageRoot $file
@@ -964,12 +970,39 @@ $exportReg = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path
 $exportSt  = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path $InstallDir "worker-status.json") } else { Join-Path $InstallDir "worker-status.json" }
 $exportEnr = if ($resolvedRuntimeMode -eq "wsl2") { Convert-ToWslPath (Join-Path $InstallDir "worker-enrollment.json") } else { Join-Path $InstallDir "worker-enrollment.json" }
 
+$resolvedFormalWebUrl = ""
+if ($explicitFormalWebUrl) {
+    $resolvedFormalWebUrl = $FormalWebUrl.Trim()
+} elseif ($hasExistingConfig -and $existingConfig.formalWebUrl -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.formalWebUrl)) {
+    $resolvedFormalWebUrl = ([string]$existingConfig.formalWebUrl).Trim()
+} elseif ($pkgDefaults -and $pkgDefaults.defaultFormalWebUrl -and -not [string]::IsNullOrWhiteSpace([string]$pkgDefaults.defaultFormalWebUrl)) {
+    $resolvedFormalWebUrl = ([string]$pkgDefaults.defaultFormalWebUrl).Trim()
+} elseif ($cleanOrigin) {
+    $resolvedFormalWebUrl = "$cleanOrigin/happy/"
+}
+if ($resolvedFormalWebUrl) {
+    try {
+        $fwUri = [System.Uri]$resolvedFormalWebUrl
+        if (($fwUri.Scheme -ne "https" -and $fwUri.Scheme -ne "http") -or $fwUri.UserInfo -or $fwUri.Query -or $fwUri.Fragment) {
+            throw "FormalWebUrl must be a clean http(s) URL without credentials, query, or hash."
+        }
+        if (-not $resolvedFormalWebUrl.EndsWith("/")) { $resolvedFormalWebUrl = "$resolvedFormalWebUrl/" }
+    } catch {
+        throw "Invalid FormalWebUrl '$resolvedFormalWebUrl': $($_.Exception.Message)"
+    }
+}
+$resolvedSetupCompleted = $false
+if ($hasExistingConfig -and $null -ne $existingConfig.setupCompleted) {
+    $resolvedSetupCompleted = [bool]$existingConfig.setupCompleted
+}
+
 $configObj = [ordered]@{
     version                = 2
     runtimeMode            = $resolvedRuntimeMode
     instanceName           = $SafeInstance
     port                   = $chosenPort
     remoteOrigin           = $cleanOrigin
+    formalWebUrl           = $resolvedFormalWebUrl
     relayPath              = $resolvedRelayPath
     controlPath            = $resolvedControlPath
     proxyMode              = "local-proxy"
@@ -989,6 +1022,7 @@ $configObj = [ordered]@{
     wslProjectDir          = $wslProjectDir
     relayURL               = $cleanRelayUrl
     controlEndpoint        = if ($cleanOrigin) { "$cleanOrigin$resolvedControlPath/v1" } else { "" }
+    setupCompleted         = $resolvedSetupCompleted
     mobileDownloads        = [ordered]@{
         androidStoreUrl  = $resolvedAndroidStoreUrl
         androidApkUrl    = $resolvedAndroidApkUrl
@@ -1083,9 +1117,10 @@ Write-Host "Installation complete!"
 Write-Host "  RuntimeMode : $resolvedRuntimeMode"
 Write-Host "  InstallDir  : $InstallDir"
 Write-Host "  Port        : $chosenPort"
-Write-Host "  Web URL     : http://127.0.0.1:$chosenPort/"
-Write-Host "  ConnectMob  : http://127.0.0.1:$chosenPort/connect-mobile"
-Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/client-setup"
+Write-Host "  Entry URL   : http://127.0.0.1:$chosenPort/"
+Write-Host "  Formal Web  : $(if ($resolvedFormalWebUrl) { $resolvedFormalWebUrl } else { '<unconfigured>' })"
+Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/setup"
+Write-Host "  Console URL : http://127.0.0.1:$chosenPort/client-setup"
 Write-Host "  Relay URL   : $(if ($cleanRelayUrl) { $cleanRelayUrl } else { '<unconfigured>' })"
 Write-Host "  CLI Entry   : $(Join-Path $InstallDir 'happy.cmd')"
 Write-Host "  Daily Ops   : Open-Happy-Web.cmd | Open-Happy-Console.cmd | Start-Happy.cmd | Stop-Happy.cmd | Restart-Happy.cmd | Status-Happy.cmd | Repair-Happy.cmd"

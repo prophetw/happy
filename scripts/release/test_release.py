@@ -128,11 +128,12 @@ class FailClosed(unittest.TestCase):
                 a.windows_rebuild_plan(base_h, base_p, repo=happy, peer_repo=peer, baseline_file=root / 'missing.json')['reason'],
                 'no_baseline',
             )
-            # Docs and self-referential windowsRelease.json do not trigger a Windows rebuild loop.
+            # Docs, self-referential windowsRelease.json, and ordinary Web UI changes do not trigger a Windows rebuild.
             head_h = commit_files(happy, {
                 'docs/note.md': 'v2\n',
                 'packages/happy-app/sources/sync/windowsRelease.json': '{"version":"new"}\n',
-            }, 'docs-and-metadata')
+                'packages/happy-app/sources/app/(app)/connect-mobile.tsx': 'v2\n',
+            }, 'docs-and-web')
             head_p = commit_files(peer, {'README.md': 'v2\n'}, 'peer-docs')
             res = a.windows_rebuild_plan(head_h, head_p, repo=happy, peer_repo=peer, baseline_file=bfile,
                                          release_info=dict(version='0.5.0-win-native+' + '0' * 12))
@@ -140,10 +141,9 @@ class FailClosed(unittest.TestCase):
             self.assertEqual(res['reason'], 'no_changes')
             self.assertTrue(res['metadataPending'])
 
-            # Packaging, embedded Web, Worker/CLI, deps/patches, and peer TestLoop src all trigger rebuild.
+            # Packaging, Worker/CLI, deps/patches, and peer TestLoop src still trigger rebuild.
             head_h = commit_files(happy, {
                 'deploy/win-client-worker/scripts/install.ps1': 'v2\n',
-                'packages/happy-app/sources/app/(app)/connect-mobile.tsx': 'v2\n',
                 'packages/happy-cli/src/daemon/run.ts': 'v2\n',
                 'patches/fix.cjs': 'v2\n',
             }, 'happy-changes')
@@ -151,7 +151,7 @@ class FailClosed(unittest.TestCase):
             res = a.windows_rebuild_plan(head_h, head_p, repo=happy, peer_repo=peer, baseline_file=bfile, release_info=info)
             self.assertTrue(res['needed'])
             self.assertEqual(res['reason'], 'happy_and_peer_changed')
-            self.assertEqual(res['categories'], ['deps-patches', 'embedded-web', 'packaging', 'peer-testloop', 'worker-cli'])
+            self.assertEqual(res['categories'], ['deps-patches', 'packaging', 'peer-testloop', 'worker-cli'])
             self.assertFalse(res['metadataPending'])
 
             # Non-ancestor baseline fails safe.

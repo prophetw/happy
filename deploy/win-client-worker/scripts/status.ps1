@@ -28,8 +28,10 @@ Write-Host "=== Happy Windows Client & Worker Status ==="
 Write-Host "RuntimeMode : $runtimeMode"
 Write-Host "Instance    : $($cfg.instanceName)"
 Write-Host "InstallDir  : $InstallDir"
-Write-Host "Web URL     : http://127.0.0.1:$port/"
+Write-Host "Entry URL   : http://127.0.0.1:$port/"
+Write-Host "Setup URL   : http://127.0.0.1:$port/setup"
 Write-Host "Console URL : http://127.0.0.1:$port/client-setup"
+Write-Host "Formal Web  : $(if ($cfg.formalWebUrl) { $cfg.formalWebUrl } elseif ($cfg.remoteOrigin) { "$($cfg.remoteOrigin)/happy/" } else { '<unconfigured>' })"
 Write-Host "RemoteOrigin: $($cfg.remoteOrigin)"
 if ($runtimeMode -eq "windows") {
     $winStateDir = if ($cfg.windowsStateDir) { [string]$cfg.windowsStateDir } else { Join-Path $InstallDir "state" }

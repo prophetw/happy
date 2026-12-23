@@ -52,6 +52,8 @@ export const dotDispatchCatalog = z.object({
     agents: z.array(z.object({
         agent: launchID, models: z.array(launchModel).max(256), efforts: z.array(launchID).max(32),
         defaultModel: launchModel, defaultEffort: launchID.or(z.literal('')),
+        permissionModes: z.array(launchID).max(16).optional(),
+        defaultPermissionMode: launchID.optional(),
         modelOptions: z.array(dispatchModelOptionSchema).max(257).optional(),
     })).max(8),
     codebuddy: z.object({

@@ -1,6 +1,6 @@
 # Happy Windows 客户端 + Worker 安装说明
 
-本安装包为独立 Windows 桌面客户端与执行机（Worker）分发包，内置 Happy Web、Happy CLI、自动化 Worker 与 Windows 本地 TestLoop Host。登录和跨端连接使用远端 Relay 与 Control。安装包不含账号和模型密钥。
+本安装包为独立 Windows 桌面客户端与执行机（Worker）分发包，内置 Happy CLI、自动化 Worker、本地启动器与 Windows 本地 TestLoop Host。**日常界面直接使用正式 Happy Web**（跟随远端站点自动更新，不再内置重复的 `web/` 静态包），安装包仅保留最小首次配置页 `/setup` 与本机设置控制台 `/client-setup`。安装包不含账号和模型密钥。
 
 ## 1. 运行环境与分包结构（默认原生 Windows 精简包 + 可选 WSL2 组件）
 
@@ -8,7 +8,7 @@
 
 | 分发产物 | 用途 | 系统前置依赖 | 私有状态保护 |
 | --- | --- | --- | --- |
-| **默认主包** `happy-client-worker-<ver>-win-x64.zip` | **Windows 原生模式完整离线包**（内置便携 Windows Node.js `v22.22.0` + 便携 Windows Codex `0.173.0-win32-x64` + 零符号链接 Windows Worker + Happy Web） | **无需 WSL2，无需预装 Node.js，无需管理员权限** | `<InstallDir>\state`（NTFS ACL 仅当前用户 SID 可访问） |
+| **默认主包** `happy-client-worker-<ver>-win-x64.zip` | **Windows 原生模式完整离线包**（内置便携 Windows Node.js `v22.22.0` + 便携 Windows Codex `0.173.0-win32-x64` + 零符号链接 Windows Worker + 轻量启动器 `/setup` 与 `/client-setup`） | **无需 WSL2，无需预装 Node.js，无需管理员权限** | `<InstallDir>\state`（NTFS ACL 仅当前用户 SID 可访问） |
 | **可选 WSL2 组件** `happy-worker-wsl2-runtime-<ver>-linux-x64.tar.gz` | 仅当安装时显式选择 `wsl2` 模式所需（与主包版本及 `defaults.json` 内置 SHA-256 严格绑定） | 需已安装 WSL2 及 Linux 发行版（如 Ubuntu-24.04），无需管理员权限 | WSL2 ext4 `~/.local/share/happy-win-client/<instance>/state`（`0700`/`0600`） |
 
 > 安全约束：
@@ -41,8 +41,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -R
 
 默认安装到 `%LOCALAPPDATA%\HappyClientWorker\<instance>`，网页启动器（本地 Web 与控制台 `http://127.0.0.1:<port>/`）与本机 Worker（后台执行机）相互独立。日常使用**无需重新运行安装程序**，直接使用安装目录中的以下入口：
 
-- `Open-Happy-Web.cmd`：启动并打开本地 Happy Web (`http://127.0.0.1:<port>/`)；若本机已配对且未手动停止 Worker，会自动拉起 Worker（若此前执行过手动停止，则尊重显式停止，不会擅自拉起；重复双击幂等安全）。
-- `Open-Happy-Console.cmd`：仅确保本地网页启动器运行并直接打开本机控制台 (`http://127.0.0.1:<port>/client-setup`)，不强制启动 Worker。
+- `Open-Happy-Web.cmd`：启动本机启动器并打开入口 `http://127.0.0.1:<port>/`——未完成配置时进入 `/setup` 首次引导，已完成配置（含老版本原目录升级用户）直接跳转正式 Happy Web（支持公网 `https://szsp.suitbim.com.cn:7100/happy/` 及自定义/内网实例）；若本机已配对且未手动停止 Worker，会自动拉起 Worker。
+- `Open-Happy-Console.cmd`：仅确保本地启动器运行并打开本机设置控制台 (`http://127.0.0.1:<port>/client-setup`)，用于管理 Worker、模型供应商、权限登记更新（支持保留原身份与工作台更新 Codex YOLO）、换绑与恢复出厂设置。
 - `Start-Happy.cmd`：启动本地网页启动器（已配对且未手动停止时同时恢复 Worker；加 `-LauncherOnly` 仅启启动器，加 `-StartWorker` 显式启动 Worker）。
 - `Stop-Happy.cmd`：优雅停止本地启动器与 Worker，并记录 Worker 为“显式停止”（支持 `-WorkerOnly` 仅停 Worker 或 `-LauncherOnly` 仅停启动器；原生模式先发 Daemon `/stop`，不误杀独立子会话）。
 - `Restart-Happy.cmd`：平滑重启启动器与运行中的 Worker（若 Worker 此前已显式停止则仅重启启动器；支持 `-LauncherOnly`、`-WorkerOnly`、`-StartWorker`）。
@@ -87,7 +87,7 @@ Worker 仅在**当前所选运行环境**内自动探测本地执行器（`codex
 - Codex 的 Workspace（safe-yolo）在工作区写入沙箱内免询问。YOLO 关闭沙箱和审批，可使用当前 Windows 用户的全部权限。只在可信环境中明确勾选。Claude Code 的 Auto、acceptEdits、plan 和跳过审批的 bypassPermissions 有独立授权，实际可用项受本机执行器与连接范围限制。Windows 本机 Dot 目前只派发 Codex。
 - 在「设置 → 派活模型」选择机器和连接，核对权限是否可见，再选择默认权限并保存。机器专属设置优先于账号默认值。切换后重新打开 Dot 核对「本次权限」。若机器或连接未授权，请先核对登记。已选的单次权限与执行会话回执不符时停止发送。
 - 本机对话显示 Dot 收到消息、准备派活、Worker 排队、任务送达和执行回合状态。只有创建会话的回执还不能说明任务已送达。遇到连接中断请核对原请求，不要重复派发。
-- 升级保留旧授权。如果原登记只有 Default 或 Codex 四项，请先等所有工作结束，在控制台停止本机 Worker，核对账号和机器后到「设置 → 助手连接」（`/settings/automation`）撤销该机旧登记，再从「本机引导」重新启用。撤销会使原连接授权失效，请按需重新授权。不要通过清空本机状态换权限。
+- 升级保留旧授权和本地 `state/`、`config.json`，并自动清理旧版残留 `<InstallDir>\web`。如需为旧登记开通或收回 Codex YOLO 全权限，只需在本机控制台 `/client-setup` 勾选/取消「允许 Codex YOLO 全权限」并点击「更新权限登记（保留原身份与工作台）」，再到正式站点「设置 → 助手连接」（`/settings/automation`）确认批准即可，无需停止 Worker、手动撤销或清空本机状态。
 - 原生 Windows 自带密钥配置使用 Codex 非提权沙盒。受限 PowerShell 可用内置命令和纯文本输出。只读模式下写入会被拒绝。「执行回合已结束」表示已经收到该回合的结果，是否完成目标需核对正文。工作详情的「移出待办」只将卡片放入历史，可恢复，保留执行会话和目录。
 - 本地 Dot 默认沿用本机权限，无需绑定项目。登记目录是起始位置，单次选择其他工作目录会单独核验路径。执行器权限、签名登记、明确设置的目录限制和撤销仍然有效。模型目录需要 options.list 和 tasks.create。执行还需要 sessions.send、requests.get、sessions.status、sessions.logs 和 sessions.result。若看到授权范围拒绝，请核对提示中的阶段、账号、机器、登记目录和权限。结果未知时保留原实例和连接，重连后核对原请求，勿撤销或重发。
 - 看到「尚无法核实」时，先保留配对和原工作目录，从「工作」进入详情并选择「在对话中跟进此工作」。跟进按当前对话中的工作编号查询，不再创建执行任务。新版暂停查询时也可发“进度如何”复查原请求。可在「本 Dot → ⋯ → 管理连接与授权 → 电脑访问范围」核对当前机器。Windows 原生执行器无法强制目录隔离，有限制时阻止新派活，原工作目录仍被允许时可查询原回执。升级请保留原安装目录和账号。若安装器提示文件占用，先确认执行回合已结束，再关闭该实例的空闲执行会话和 Worker，原目录安装后从本机引导启动。不要恢复出厂设置。只有显示「未送达」或「尚未创建执行会话或发送任务」才能确认这一阶段没有派出任务。

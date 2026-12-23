@@ -234,6 +234,10 @@ class ActivityCache {
         return this.sessionWakeFence(sessionId, now)?.state === 'stopped';
     }
 
+    clearMachineCache(machineId: string): void {
+        this.machineCache.delete(machineId);
+    }
+
     queueMachineUpdate(machineId: string, timestamp: number): boolean {
         const cached = this.machineCache.get(machineId);
         if (!cached) {

@@ -222,25 +222,61 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         const health = await (await fetch(`${launcher.origin}/api/local/health`)).json();
         expect(health.ok).toBe(true);
         expect(health.runtimeMode).toBe('windows');
+        expect(health.formalWebUrl).toBe('https://relay.example.com:7100/happy/');
 
-        const indexHtml = await (await fetch(`${launcher.origin}/`)).text();
-        expect(indexHtml).toContain('"runtimeMode":"windows"');
-        expect(indexHtml).toContain('"localSetupAvailable":true');
+        // Unconfigured root redirects to minimal local /setup
+        const rootUnconfigured = await fetch(`${launcher.origin}/`, { redirect: 'manual' });
+        expect(rootUnconfigured.status).toBe(302);
+        expect(rootUnconfigured.headers.get('location')).toBe('/setup');
+
+        // Deep link redirects to formal Happy Web and strips sensitive query params
+        const deepLink = await fetch(`${launcher.origin}/session/abc123?tab=work&token=secret-tok&apiKey=sk-bad`, { redirect: 'manual' });
+        expect(deepLink.status).toBe(302);
+        expect(deepLink.headers.get('location')).toBe('https://relay.example.com:7100/happy/session/abc123?tab=work');
+
+        // Open redirect attempts stay pinned to formal origin
+        const openRedir = await fetch(`${launcher.origin}//evil.example/steal`, { redirect: 'manual' });
+        expect(openRedir.status).toBe(302);
+        expect(openRedir.headers.get('location')).toBe('https://relay.example.com:7100/happy/');
+
+        // Cross-origin access to /api/local/* is strictly blocked (GET + POST + Sec-Fetch-Site)
+        const crossGet = await fetch(`${launcher.origin}/api/local/status`, { headers: { Origin: 'https://evil.example' } });
+        expect(crossGet.status).toBe(403);
+        expect(crossGet.headers.get('access-control-allow-origin')).toBeNull();
+        const crossSite = await fetch(`${launcher.origin}/api/local/health`, { headers: { 'Sec-Fetch-Site': 'cross-site' } });
+        expect(crossSite.status).toBe(403);
+        const crossPost = await fetch(`${launcher.origin}/api/local/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+          body: JSON.stringify({ windowsProjectDir: 'D:\\hacked' }),
+        });
+        expect(crossPost.status).toBe(403);
+
+        // /setup serves minimal onboarding, /client-setup serves management console
+        const onboardingHtml = await (await fetch(`${launcher.origin}/setup`)).text();
+        expect(onboardingHtml).toContain('Happy 本机首次配置');
+        expect(onboardingHtml).toContain('同时申请 Codex YOLO 全权限');
 
         const setupHtml = await (await fetch(`${launcher.origin}/client-setup`)).text();
         expect(setupHtml).toContain('Windows 原生');
         expect(setupHtml).toContain("workerAction('restart')");
         expect(setupHtml).toContain('repairAcl()');
         expect(setupHtml).toContain('普通本地会话无需此项');
+        expect(setupHtml).toContain('更新权限登记（保留原身份与工作台）');
 
         const upd = await (await fetch(`${launcher.origin}/api/local/config`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: launcher.origin },
-          body: JSON.stringify({ windowsProjectDir: 'D:\\native-proj-2' }),
+          body: JSON.stringify({ windowsProjectDir: 'D:\\native-proj-2', setupCompleted: true }),
         })).json();
         expect(upd.ok).toBe(true);
         expect(upd.config.runtimeMode).toBe('windows');
         expect(upd.config.windowsProjectDir).toBe('D:\\native-proj-2');
+
+        // Configured root redirects directly to formal Happy Web
+        const rootConfigured = await fetch(`${launcher.origin}/`, { redirect: 'manual' });
+        expect(rootConfigured.status).toBe(302);
+        expect(rootConfigured.headers.get('location')).toBe('https://relay.example.com:7100/happy/');
       } finally {
         await launcher.stop();
       }

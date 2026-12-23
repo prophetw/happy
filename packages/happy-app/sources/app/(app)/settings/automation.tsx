@@ -348,10 +348,20 @@ export default function AutomationConnections() {
             {signedIn && workerRegs.length > 0 && <ItemGroup title="执行机（Worker）登记审批">
                 {workerRegs.map(item => {
                     const effectiveState = item.state === 'pending' && item.pendingUntil <= now ? 'expired' : item.state;
+                    const replaced = item.replacesID ? workerRegs.find(r => r.id === item.replacesID) : undefined;
+                    const diffAgents = item.registration.launchOptions?.agents ?? [];
+                    const prevAgents = replaced?.registration.launchOptions?.agents ?? [];
+                    const permDiff = item.replacesID ? diffAgents.map(row => {
+                        const prev = prevAgents.find(p => p.agent === row.agent)?.permissionModes ?? [];
+                        const added = row.permissionModes.filter(m => !prev.includes(m));
+                        const removed = prev.filter(m => !row.permissionModes.includes(m));
+                        if (!added.length && !removed.length) return null;
+                        return `${row.agent}: ${[added.length ? `+${added.join('/')}` : '', removed.length ? `-${removed.join('/')}` : ''].filter(Boolean).join(' ')}`;
+                    }).filter((s): s is string => Boolean(s)) : [];
                     return <View key={item.id} style={styles.card}>
                         <View style={styles.identityRow}>
                             <View style={styles.grow}>
-                                <Text style={styles.label}>执行机登记申请</Text>
+                                <Text style={styles.label}>{item.replacesID ? '权限更新登记（保留原身份与工作台）' : '执行机登记申请'}</Text>
                                 <Text selectable style={styles.assistant}>{machineLabel(item.registration.machineID, item.registration.name)}</Text>
                             </View>
                             <View style={[styles.badge, effectiveState === 'approved' && styles.approvedBadge]}>
@@ -362,6 +372,9 @@ export default function AutomationConnections() {
                             <Detail label="Worker ID" value={item.registration.id} />
                             <Detail label="机器 ID" value={item.registration.machineID} />
                             <Detail label="Ed25519 公钥指纹" value={item.workerFingerprint} />
+                            {item.replacesID && <Detail label="替换原登记 ID" value={item.replacesID} />}
+                            {permDiff.length > 0 && <Detail label="权限变更" value={permDiff.join('；')} />}
+                            {item.replacesID && effectiveState === 'pending' && <Text style={styles.caption}>批准前旧登记保持有效；批准后原子切换并保留原工作台与历史。</Text>}
                             {item.registration.launchOptions?.agentSource === 'machine' &&
                                 <Detail label="执行器" value="自动发现本机当前及以后安装的受支持执行器和模型。未单独列出的执行器仅用默认权限。" />}
                             {item.registration.launchOptions?.agents.map(row =>
@@ -369,7 +382,7 @@ export default function AutomationConnections() {
                             {item.registration.projects.map((p, idx) => <Detail key={p.id} label={`授权目录 ${idx + 1} (${p.id})`} value={p.directory} />)}
                         </View>
                         {effectiveState === 'pending' && <>
-                            <Action primary label="批准该执行机登记" disabled={busy} onPress={() => void mutateWorkerReg(item, 'approve')} />
+                            <Action primary label={item.replacesID ? '批准权限更新' : '批准该执行机登记'} disabled={busy} onPress={() => void mutateWorkerReg(item, 'approve')} />
                             <Action destructive label="拒绝执行机登记" disabled={busy} onPress={() => void mutateWorkerReg(item, 'reject')} />
                         </>}
                         {effectiveState === 'approved' && <Action destructive label="撤销该执行机" disabled={busy} onPress={() => void mutateWorkerReg(item, 'revoke')} />}

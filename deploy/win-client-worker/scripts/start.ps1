@@ -84,8 +84,7 @@ if (-not $running) {
     if (-not (Test-Path -LiteralPath $serverScript -PathType Leaf)) {
         throw "Missing launcher script at '$serverScript'. Please reinstall or repair this instance."
     }
-    $webDir = Join-Path $InstallDir "web"
-    $cmdLine = "`"$nodeExe`" `"$serverScript`" --config `"$configPath`" --web-dir `"$webDir`" --port $port --log-file `"$launcherLog`""
+    $cmdLine = "`"$nodeExe`" `"$serverScript`" --config `"$configPath`" --port $port --log-file `"$launcherLog`""
     $launchedPid = $null
     try {
         $envPairs = [string[]](Get-ChildItem Env: | ForEach-Object { "$($_.Name)=$($_.Value)" })
@@ -104,7 +103,7 @@ if (-not $running) {
     } catch {}
     if (-not $launchedPid) {
         $proc = Start-Process -FilePath $nodeExe `
-            -ArgumentList @($serverScript, "--config", $configPath, "--web-dir", $webDir, "--port", "$port", "--log-file", $launcherLog) `
+            -ArgumentList @($serverScript, "--config", $configPath, "--port", "$port", "--log-file", $launcherLog) `
             -WorkingDirectory $InstallDir `
             -WindowStyle Hidden `
             -PassThru
@@ -197,7 +196,7 @@ if ($OpenConsole) {
     Start-Process $consoleUrl | Out-Null
     Write-Host "Opened local console: $consoleUrl"
 } elseif ($OpenBrowser) {
-    $targetUrl = if ($cfg.remoteOrigin) { "http://127.0.0.1:$port/" } else { "http://127.0.0.1:$port/client-setup" }
+    $targetUrl = "http://127.0.0.1:$port/"
     Start-Process $targetUrl | Out-Null
     Write-Host "Opened browser: $targetUrl"
 }

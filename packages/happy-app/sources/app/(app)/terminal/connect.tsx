@@ -7,7 +7,7 @@ import { RoundButton } from '@/components/RoundButton';
 import { useConnectTerminal } from '@/hooks/useConnectTerminal';
 import { useAuth } from '@/auth/AuthContext';
 import { classifyAuthError, type ClassifiedAuthError } from '@/auth/authError';
-import { isLocalClientWeb, isLocalDotWeb, openLocalClientSetup } from '@/sync/serverConfig';
+import { isLocalClientWeb, openLocalClientSetup } from '@/sync/serverConfig';
 import { Ionicons } from '@expo/vector-icons';
 import { ItemList } from '@/components/ItemList';
 import { ItemGroup } from '@/components/ItemGroup';
@@ -208,17 +208,15 @@ export default function TerminalConnectScreen() {
                             lineHeight: 20,
                             maxWidth: 440,
                         }}>
-                            {isLocalDotWeb()
-                                ? '授权已发送。请点「继续设置本地 Dot」，向导会等待本机完成配对，可能需要几十秒。无需再次申请。'
-                                : '授权已发送。请返回本机设置确认配对状态并继续。'}
+                            授权已发送。请返回本机设置确认配对状态并继续。
                         </Text>
                         <View style={{ width: '100%', maxWidth: 340, gap: 10, marginTop: 10 }}>
                             {isLocalWinWeb && (
                                 <RoundButton
                                     testID="terminal-connect-back-setup-btn"
-                                    title={isLocalDotWeb() ? '继续设置本地 Dot' : '返回本机 Worker 控制台'}
+                                    title="返回本机 Worker 控制台"
                                     size="large"
-                                    onPress={() => isLocalDotWeb() ? window.location.replace('/local-dot') : openLocalClientSetup()}
+                                    onPress={() => openLocalClientSetup()}
                                 />
                             )}
                             <RoundButton
@@ -280,9 +278,9 @@ export default function TerminalConnectScreen() {
                         {isLocalWinWeb && (
                             <View style={{ width: '100%', maxWidth: 320, marginTop: 8 }}>
                                 <RoundButton
-                                    title={isLocalDotWeb() ? '继续设置本地 Dot' : '返回本机 Worker 控制台'}
+                                    title="返回本机 Worker 控制台"
                                     size="normal"
-                                    onPress={() => isLocalDotWeb() ? window.location.replace('/local-dot') : openLocalClientSetup()}
+                                    onPress={() => openLocalClientSetup()}
                                 />
                             </View>
                         )}

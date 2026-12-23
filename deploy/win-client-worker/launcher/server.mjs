@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Happy Windows Client Local Launcher (Client-only Web + Local Setup UI + Remote Relay/Control Proxy)
- * - Serves bundled Happy Web static export on 127.0.0.1:<port>
- * - Dynamically injects window.__HAPPY_CONFIG__ (supports trusted-build defaults.json or single-URL fallback)
- * - Transparently proxies /home-relay (HTTP + WebSocket) and /happy-control to remoteOrigin
- * - Bridges local /client-setup actions to WSL2 worker-bootstrap.mjs (web-pair, probe, enroll, start/stop, model-key)
- * - Worker embeds the optional TestLoop Host. Relay and Control remain remote.
+ * Happy Windows Client Local Launcher (Minimal First-Run Setup + Local Console + Formal Web Redirect)
+ * - Redirects configured users and deep links directly to formal Happy Web (no duplicate bundled SPA)
+ * - Serves self-contained minimal onboarding at /setup and local management console at /client-setup
+ * - Transparently proxies /home-relay (HTTP + WebSocket) and /happy-control to remoteOrigin for local tooling
+ * - Bridges local setup/management actions to worker-bootstrap.mjs (web-pair, probe, enroll, start/stop, model-key)
+ * - Strictly blocks cross-origin browser access to /api/local/* (no CORS headers, rejects foreign Origin/Sec-Fetch-Site)
  */
 import http from 'node:http';
 import https from 'node:https';
@@ -34,7 +34,7 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 const defaultInstallRoot = path.resolve(__dirname, '..');
-const webRoot = path.resolve(args.webDir || path.join(defaultInstallRoot, 'web'));
+// --web-dir is accepted and ignored for backward compatibility with older start scripts.
 const configPath = path.resolve(
   args.config ||
   process.env.HAPPY_WIN_CONFIG ||
@@ -90,29 +90,91 @@ function writeLauncherIntent(workerDesired, updatedBy = 'launcher') {
   return payload;
 }
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.ico': 'image/x-icon',
-  '.ttf': 'font/ttf',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.otf': 'font/otf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
-};
-
 const OFFICIAL_ANDROID_STORE_URL = 'https://play.google.com/store/apps/details?id=com.ex3ndr.happy';
 const OFFICIAL_IOS_STORE_URL = 'https://apps.apple.com/us/app/happy-claude-code-client/id6748571505';
+
+const SENSITIVE_QUERY_PARAMS = new Set([
+  'token', 'secret', 'apikey', 'api_key', 'key', 'password', 'passwd',
+  'code', 'auth', 'access_token', 'refresh_token', 'recovery', 'recoverykey',
+  'recovery_key', 'credential', 'credentials',
+]);
+
+function normalizeFormalWebUrl(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return '';
+  const u = new URL(trimmed);
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('formalWebUrl must use https:// or http://');
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error('formalWebUrl must not include credentials, query, or hash');
+  }
+  const cleanPath = u.pathname.replace(/\/+$/, '');
+  return `${u.origin}${cleanPath}/`;
+}
+
+function resolveFormalWebUrl(cfg, pkgDefaults = readPackageDefaults()) {
+  for (const candidate of [cfg?.formalWebUrl, pkgDefaults?.defaultFormalWebUrl]) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    try { return normalizeFormalWebUrl(candidate); } catch {}
+  }
+  if (cfg?.remoteOrigin) {
+    try { return normalizeFormalWebUrl(`${normalizeOrigin(cfg.remoteOrigin)}/happy/`); } catch {}
+  }
+  return '';
+}
+
+function buildSafeFormalRedirect(formalWebUrl, pathname, searchParams) {
+  if (!formalWebUrl) return '';
+  const base = normalizeFormalWebUrl(formalWebUrl);
+  const raw = String(pathname || '/');
+  if (raw.includes('\\') || /[\u0000-\u001f\u007f]/.test(raw)) return base;
+  let rel = raw;
+  if (rel === '/happy' || rel === '/happy/') rel = '/';
+  else if (rel.startsWith('/happy/')) rel = rel.slice('/happy'.length);
+  if (rel.startsWith('//')) return base;
+  rel = rel.replace(/^\/+/, '');
+  const segments = rel ? rel.split('/') : [];
+  if (segments.some(seg => seg === '..' || seg === '.')) return base;
+  const target = new URL(segments.map(seg => encodeURIComponent(safeDecodeSegment(seg))).join('/'), base);
+  if (target.origin !== new URL(base).origin) return base;
+  if (searchParams) {
+    for (const [k, v] of searchParams.entries()) {
+      if (SENSITIVE_QUERY_PARAMS.has(k.toLowerCase())) continue;
+      target.searchParams.append(k, v);
+    }
+  }
+  return target.toString();
+}
+
+function safeDecodeSegment(seg) {
+  try { return decodeURIComponent(seg); } catch { return seg; }
+}
+
+function hasExistingLocalDotState(cfg) {
+  const mode = resolveRuntimeMode(cfg);
+  const stateDir = mode === 'windows'
+    ? (cfg?.windowsStateDir || path.join(installDir, 'state'))
+    : (cfg?.wslStateDir || '');
+  if (!stateDir) return false;
+  try {
+    if (fs.existsSync(path.join(stateDir, 'dot-enabled.json'))) return true;
+    const dotsDir = path.join(stateDir, 'dots');
+    if (fs.existsSync(dotsDir) && fs.readdirSync(dotsDir).length > 0) return true;
+  } catch {}
+  return false;
+}
+
+function isLocalClientConfigured(cfg, worker) {
+  if (!resolveFormalWebUrl(cfg)) return false;
+  if (cfg?.setupCompleted === true) return true;
+  const st = worker?.status;
+  if (!st?.paired) return false;
+  if (st.enrollment?.state === 'approved') return true;
+  if (st.workerProcess?.running) return true;
+  if (hasExistingLocalDotState(cfg)) return true;
+  return false;
+}
 
 function readPackageDefaults() {
   try {
@@ -193,15 +255,20 @@ function defaultConfig() {
           : '',
       };
   const controlPath = normalizePathPrefix(pkgDefaults.controlPath || '/happy-control') || '/happy-control';
+  const defaultFormalWebUrl = pkgDefaults.defaultFormalWebUrl
+    ? (() => { try { return normalizeFormalWebUrl(pkgDefaults.defaultFormalWebUrl); } catch { return ''; } })()
+    : (parsedDefault.remoteOrigin ? `${parsedDefault.remoteOrigin}/happy/` : '');
   return {
     version: 2,
     runtimeMode: 'windows',
     instanceName: args.instance || 'default',
     port: Number.isInteger(args.port) && args.port >= 1024 && args.port <= 65535 ? args.port : 18765,
     remoteOrigin: parsedDefault.remoteOrigin,
+    formalWebUrl: defaultFormalWebUrl,
     relayPath: parsedDefault.relayPath,
     controlPath,
     proxyMode: 'local-proxy',
+    setupCompleted: false,
     caCertPath: '',
     windowsRuntimeDir: '',
     windowsWorkerDir: '',
@@ -339,6 +406,16 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
   }
 
   const controlPath = normalizePathPrefix(patch.controlPath ?? prev.controlPath ?? '/happy-control') || '/happy-control';
+  const hasFormalWebUrl = Object.prototype.hasOwnProperty.call(patch, 'formalWebUrl') && patch.formalWebUrl !== undefined;
+  if (hasFormalWebUrl && typeof patch.formalWebUrl !== 'string') {
+    throw new Error('formalWebUrl must be a string');
+  }
+  const formalWebUrl = hasFormalWebUrl
+    ? (patch.formalWebUrl.trim() ? normalizeFormalWebUrl(patch.formalWebUrl) : (remoteOrigin ? `${remoteOrigin}/happy/` : ''))
+    : (prev.remoteOrigin && prev.formalWebUrl && prev.formalWebUrl === `${prev.remoteOrigin}/happy/` && remoteOrigin !== prev.remoteOrigin
+        ? (remoteOrigin ? `${remoteOrigin}/happy/` : '')
+        : (prev.formalWebUrl || (remoteOrigin ? `${remoteOrigin}/happy/` : '')));
+  const setupCompleted = typeof patch.setupCompleted === 'boolean' ? patch.setupCompleted : Boolean(prev.setupCompleted);
   const windowsProjectDir = typeof patch.windowsProjectDir === 'string' ? patch.windowsProjectDir.trim() : prev.windowsProjectDir;
   const wslProjectDir = windowsProjectDir ? toWslPath(windowsProjectDir) : (typeof patch.wslProjectDir === 'string' ? patch.wslProjectDir : prev.wslProjectDir);
   const caCertPath = typeof patch.caCertPath === 'string' ? patch.caCertPath.trim() : prev.caCertPath;
@@ -377,9 +454,11 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
     instanceName: String(patch.instanceName || prev.instanceName || 'default').replace(/[^a-zA-Z0-9._-]/g, '_'),
     port: resolvedPort,
     remoteOrigin,
+    formalWebUrl,
     relayPath,
     controlPath,
     proxyMode: nextProxyMode === 'direct' ? 'direct' : 'local-proxy',
+    setupCompleted,
     caCertPath,
     wslCaCertPath: resolvedMode === 'wsl2' ? wslCaCertPath : (prev.wslCaCertPath || ''),
     windowsProjectDir,
@@ -656,9 +735,11 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
         try {
           const ev = JSON.parse(line);
           if (ev.code === 'PAIR_REQUEST_CREATED') {
+            const formalBase = resolveFormalWebUrl(cfg);
+            const connectBase = formalBase ? formalBase.replace(/\/+$/, '') : localOrigin;
             pairState = {
               status: 'waiting',
-              connectUrl: `${localOrigin}${ev.connectPath}`,
+              connectUrl: `${connectBase}${ev.connectPath}`,
               mobileUrl: ev.mobileUrl || '',
               userID: '',
               machineID: '',
@@ -1129,6 +1210,275 @@ function readVersionInfo() {
   catch { return 'unknown'; }
 }
 
+function renderOnboardingHtml(cfg, localOrigin) {
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const formalWebUrl = resolveFormalWebUrl(cfg);
+  const effectiveRelay = cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : '');
+  const versionText = readVersionInfo().split('\n')[0] || '';
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Happy 本机首次配置</title>
+<style>
+  body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+  .wrap { max-width: 720px; margin: 28px auto; padding: 0 20px 44px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; line-height: 1.5; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 14px; }
+  .card h2 { font-size: 15px; margin: 0 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; color: #cbd5e1; }
+  .ok { background: #166534; color: #dcfce7; }
+  .warn { background: #854d0e; color: #fef9c3; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  label { display: block; font-size: 13px; color: #cbd5e1; margin: 8px 0 4px; }
+  label.inline { display: flex; align-items: center; gap: 8px; margin-top: 10px; cursor: pointer; }
+  input[type=text], input[type=password], select { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 13px; }
+  button, a.btn { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 0; background: #2563eb; color: #fff; text-decoration: none; font-size: 13px; cursor: pointer; }
+  a.btn.secondary, button.secondary { background: #334155; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .msg { font-size: 13px; color: #93c5fd; margin-top: 8px; line-height: 1.5; }
+  .err { color: #fca5a5; }
+  .box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0f172a; border: 1px solid #334155; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Happy 本机首次配置</h1>
+  <div class="sub">日常界面直接使用正式 Happy Web，并跟随站点自动更新。此页面仅用于首次绑定本机 Worker、模型与登记；完成后直接进入正式站点。版本：<code>${esc(versionText)}</code></div>
+
+  <div class="card">
+    <h2>1. 正式站点与工作目录 <span id="bStep1" class="badge">检查中</span></h2>
+    <label>正式 Happy Web 地址（留空跟随 Relay 域名 /happy/，兼容公网与内网实例）</label>
+    <input id="formalWebUrl" type="text" value="${esc(formalWebUrl)}" placeholder="https://your-domain:7100/happy/" />
+    <label>远端 Relay 地址</label>
+    <input id="relayUrl" type="text" value="${esc(effectiveRelay)}" placeholder="https://your-domain:7100/home-relay/" />
+    <label>授权工作目录（原生 Windows 本地目录）</label>
+    <input id="projectDir" type="text" value="${esc(cfg.windowsProjectDir)}" placeholder="D:\\happy-workspace" />
+    <div class="row">
+      <button class="secondary" onclick="saveInstance()">保存并检测连通性</button>
+    </div>
+    <div id="msg1" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. 配对本机 Worker 与账号 <span id="bStep2" class="badge">待配对</span></h2>
+    <div class="sub" style="margin:0;">配对链接直达正式站点 <code>/terminal/connect</code>，URL 中不传递账号密钥或长期令牌。</div>
+    <div class="row">
+      <button id="btnPair" onclick="startPair()">生成配对链接</button>
+      <a id="pairLink" class="btn secondary" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">在正式 Happy Web 确认绑定</a>
+    </div>
+    <div id="msg2" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>3. 模型登录或 API Key <span id="bStep3" class="badge">待配置</span></h2>
+    <div class="row">
+      <button onclick="startCodexLogin()">官方登录 Codex（推荐）</button>
+      <button class="secondary" onclick="toggleKeyForm()">改用 API Key（DeepSeek / OpenAI / 自定义）</button>
+    </div>
+    <div id="keyForm" class="box" style="display:none;">
+      <label>Base URL</label>
+      <input id="apiBase" type="text" value="https://api.deepseek.com" placeholder="https://api.deepseek.com" />
+      <label>模型 ID</label>
+      <input id="apiModel" type="text" value="deepseek-flash" placeholder="deepseek-flash" />
+      <label>API Key（仅写入本机 NTFS ACL 私有目录）</label>
+      <input id="apiKey" type="password" placeholder="sk-..." />
+      <div class="row"><button onclick="saveApiKey()">保存并绑定到 Codex</button></div>
+    </div>
+    <div id="msg3" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>4. 登记权限与进入正式 Happy Web <span id="bStep4" class="badge">待完成</span></h2>
+    <label class="inline">
+      <input id="allowYolo" type="checkbox" />
+      <span>同时申请 Codex YOLO 全权限（关闭沙箱与审批，可随时收回；仍需在正式站点确认授权）</span>
+    </label>
+    <div id="workspaceCandidates" class="box" style="display:none;"></div>
+    <div class="row">
+      <button id="btnEnroll" onclick="submitEnroll()">申请登记本机 Dot</button>
+      <a id="approveLink" class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'settings/automation' : '/client-setup')}" target="_blank" rel="noopener noreferrer" style="display:none;">前往正式站点批准登记</a>
+      <button id="btnEnableDot" onclick="enableDotAndOpen()" style="display:none;">启用 Dot 并进入正式站点</button>
+      <button class="secondary" onclick="finishWorkerOnly()">仅用普通 Worker，直接进入正式站点</button>
+    </div>
+    <div id="msg4" class="msg"></div>
+  </div>
+
+  <div class="row" style="justify-content: space-between; font-size: 12px; color: #94a3b8;">
+    <span>需要修改供应商、换绑账号、启停 Worker 或修复权限？ <a href="/client-setup" style="color:#93c5fd;">打开本机设置控制台</a></span>
+    <span id="formalEntry"></span>
+  </div>
+</div>
+<script>
+const LOCAL_HDR = { 'Content-Type': 'application/json', 'X-Happy-Local': '1' };
+let pairTimer = null;
+let latestFormal = ${JSON.stringify(formalWebUrl)};
+function setBadge(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = 'badge' + (cls ? ' ' + cls : '');
+}
+async function refresh() {
+  const res = await fetch('/api/local/status?probe=0');
+  const data = await res.json();
+  latestFormal = data.formalWebUrl || '';
+  const entry = document.getElementById('formalEntry');
+  if (latestFormal) {
+    entry.replaceChildren();
+    const a = document.createElement('a');
+    a.href = latestFormal;
+    a.style.color = '#93c5fd';
+    a.textContent = '直接打开正式站点';
+    entry.appendChild(a);
+    document.getElementById('approveLink').href = latestFormal + 'settings/automation';
+  }
+  const relayOk = Boolean(data.remoteProbe?.relay?.ok);
+  setBadge('bStep1', relayOk ? '已连通' : (data.config?.remoteOrigin ? '检查中/异常' : '未配置'), relayOk ? 'ok' : 'warn');
+  const st = data.worker?.status || {};
+  setBadge('bStep2', st.paired ? '已配对' : '待配对', st.paired ? 'ok' : 'warn');
+  if (st.paired) document.getElementById('msg2').textContent = '已绑定账号 ' + st.userID + ' · 机器 ' + (st.machineID || '').slice(0, 8);
+  const codexOk = Boolean(st.executors?.codex?.executable);
+  setBadge('bStep3', codexOk ? '已就绪' : '待配置', codexOk ? 'ok' : 'warn');
+  const enr = st.enrollment || data.worker?.enrollment;
+  if (enr?.state === 'approved') {
+    setBadge('bStep4', '已批准', 'ok');
+    document.getElementById('approveLink').style.display = 'none';
+    document.getElementById('btnEnableDot').style.display = 'inline-block';
+    document.getElementById('msg4').textContent = '登记已批准，点击「启用 Dot 并进入正式站点」即可完成。';
+  } else if (enr?.state === 'pending') {
+    setBadge('bStep4', '待批准', 'warn');
+    document.getElementById('approveLink').style.display = 'inline-block';
+    document.getElementById('btnEnableDot').style.display = 'none';
+    document.getElementById('msg4').textContent = '请在正式 Happy Web「设置 → 助手连接」核对指纹并批准后返回刷新。';
+  } else {
+    setBadge('bStep4', data.config?.setupCompleted ? '已完成' : '待完成', data.config?.setupCompleted ? 'ok' : '');
+  }
+  if (st.paired) void loadCandidates();
+}
+async function loadCandidates() {
+  try {
+    const res = await fetch('/api/local/workspace/candidates');
+    const data = await res.json();
+    const box = document.getElementById('workspaceCandidates');
+    if (!res.ok || !data.ok || (!data.localMatch && !(data.remoteCandidates || []).length)) {
+      box.style.display = 'none'; return;
+    }
+    box.style.display = 'block';
+    const lines = [];
+    if (data.localMatch) lines.push('已发现可复用的本机工作台：' + data.localMatch.workspaceId + '（将自动复用，保留原 Dot 与历史）');
+    else if (data.remoteCandidates?.length === 1) lines.push('检测到同账号下 1 个同机器工作台：' + data.remoteCandidates[0].workspaceId);
+    else if (data.remoteCandidates?.length > 1) lines.push('检测到多个历史工作台候选，请进入正式站点「Dots」核对选择（不会按主机名自动合并）。');
+    box.textContent = lines.join(' ');
+  } catch {}
+}
+async function saveInstance() {
+  const msg = document.getElementById('msg1');
+  msg.textContent = '正在保存并探测...';
+  const res = await fetch('/api/local/config', {
+    method: 'POST', headers: LOCAL_HDR,
+    body: JSON.stringify({
+      formalWebUrl: document.getElementById('formalWebUrl').value.trim(),
+      relayURL: document.getElementById('relayUrl').value.trim(),
+      windowsProjectDir: document.getElementById('projectDir').value.trim(),
+    }),
+  });
+  const data = await res.json();
+  msg.textContent = res.ok ? '已保存。' : ('保存失败：' + (data.error || res.status));
+  if (res.ok) refresh();
+}
+async function startPair() {
+  const msg = document.getElementById('msg2');
+  msg.textContent = '正在创建配对请求...';
+  const res = await fetch('/api/local/pair/start', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
+  const data = await res.json();
+  if (!res.ok) { msg.textContent = '配对失败：' + (data.error || res.status); return; }
+  const link = document.getElementById('pairLink');
+  link.href = data.connectUrl;
+  link.style.display = 'inline-block';
+  msg.textContent = '请点击按钮在正式 Happy Web 确认绑定（页面将自动检测完成）。';
+  if (pairTimer) clearInterval(pairTimer);
+  pairTimer = setInterval(async () => {
+    const r = await fetch('/api/local/pair/status');
+    const s = await r.json();
+    if (s.status === 'paired') { clearInterval(pairTimer); link.style.display = 'none'; refresh(); }
+    else if (s.status === 'error') { clearInterval(pairTimer); msg.textContent = '配对失败：' + s.error; }
+  }, 1500);
+}
+function toggleKeyForm() {
+  const el = document.getElementById('keyForm');
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+}
+async function startCodexLogin() {
+  const msg = document.getElementById('msg3');
+  msg.textContent = '正在启动官方 Codex 登录...';
+  const res = await fetch('/api/local/executor/login', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ executor: 'codex' }) });
+  const data = await res.json();
+  if (!res.ok || !data.ok) { msg.textContent = '启动失败：' + (data.error || res.status); return; }
+  msg.textContent = data.alreadyAuthenticated ? 'Codex 已登录。' : '请在弹出的浏览器窗口完成授权，完成后刷新本页。';
+  refresh();
+}
+async function saveApiKey() {
+  const msg = document.getElementById('msg3');
+  const models = document.getElementById('apiModel').value.split(',').map(s => s.trim()).filter(Boolean);
+  const res = await fetch('/api/local/providers', {
+    method: 'POST', headers: LOCAL_HDR,
+    body: JSON.stringify({
+      id: 'deepseek-codex', preset: 'custom', name: 'Setup Codex Provider',
+      protocol: 'openai-responses', baseUrl: document.getElementById('apiBase').value.trim(),
+      defaultModel: models[0] || '', models, headerStyle: 'bearer',
+      apiKey: document.getElementById('apiKey').value.trim(), bindToHarness: 'codex',
+    }),
+  });
+  const data = await res.json();
+  if (res.ok && data.ok) { document.getElementById('apiKey').value = ''; msg.textContent = '已保存并绑定。'; refresh(); }
+  else msg.textContent = '保存失败：' + (data.error || res.status);
+}
+async function submitEnroll() {
+  const msg = document.getElementById('msg4');
+  const allowCodexYolo = document.getElementById('allowYolo').checked;
+  msg.textContent = '正在提交签名登记申请...';
+  const res = await fetch('/api/local/worker/enroll', {
+    method: 'POST', headers: LOCAL_HDR,
+    body: JSON.stringify({ allowCodexYolo }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    msg.textContent = '登记失败：' + (data.errorCode || data.error || res.status) + '（若旧登记已存在，可前往本机设置控制台一键更新权限登记）';
+    return;
+  }
+  document.getElementById('approveLink').href = data.approveUrl;
+  document.getElementById('approveLink').style.display = 'inline-block';
+  msg.textContent = '已提交，请前往正式站点批准，然后点上方刷新或直接重开本页。';
+  refresh();
+}
+async function enableDotAndOpen() {
+  const msg = document.getElementById('msg4');
+  const stRes = await fetch('/api/local/status?probe=0');
+  const st = await stRes.json();
+  const account = st.worker?.status?.userID;
+  msg.textContent = '正在启用本机 Dot 并启动 Worker...';
+  const res = await fetch('/api/local/dot/start', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ account }) });
+  const data = await res.json();
+  if (!res.ok || !data.ok) { msg.textContent = '启用失败：' + (data.error || res.status); return; }
+  if (latestFormal) location.assign(latestFormal + 'dots');
+  else msg.textContent = '已启用。请配置正式站点地址后打开。';
+}
+async function finishWorkerOnly() {
+  const msg = document.getElementById('msg4');
+  await fetch('/api/local/worker/start', { method: 'POST', headers: LOCAL_HDR, body: '{}' }).catch(() => {});
+  const res = await fetch('/api/local/setup/complete', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
+  const data = await res.json();
+  if (res.ok && data.formalWebUrl) location.assign(data.formalWebUrl);
+  else msg.textContent = '请先配置正式 Happy Web 地址。';
+}
+refresh();
+</script>
+</body>
+</html>`;
+}
+
 function renderSetupHtml(cfg, localOrigin) {
   const esc = (s) => String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -1140,6 +1490,7 @@ function renderSetupHtml(cfg, localOrigin) {
   const hasPreset = Boolean(pkgDefaults.defaultRelayUrl || pkgDefaults.defaultRemoteOrigin);
   const downloads = resolveMobileDownloads(cfg, pkgDefaults);
   const effectiveRelayInput = cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : '');
+  const formalWebUrl = resolveFormalWebUrl(cfg, pkgDefaults);
   const runtimeMode = resolveRuntimeMode(cfg);
   const isWslMode = runtimeMode === 'wsl2';
   const modeDisplay = isWslMode ? `WSL2 Linux (${cfg.wslDistro || 'WSL2'})` : 'Windows 原生（默认，无需 WSL2）';
@@ -1174,14 +1525,17 @@ function renderSetupHtml(cfg, localOrigin) {
 <body>
 <div class="wrap">
   <h1>Happy Windows 客户端与 Worker 控制台</h1>
-  ${resolveRuntimeMode(cfg) === 'windows' ? '<p><a class="btn" href="/local-dot">设置本地 Dot 与本机 Worker</a></p>' : ''}
-  <div class="sub">运行环境：<span class="badge ok">${esc(modeDisplay)}</span> · 本地入口：<code>${esc(localOrigin)}/</code> · 实例：<code>${esc(cfg.instanceName)}</code>${hasPreset ? ' · 含默认 Relay（可随时覆盖）' : ' · 通用包（需填 Relay 地址）'}</div>
+  <div class="row" style="margin:8px 0 12px;">
+    ${formalWebUrl ? `<a class="btn" href="${esc(formalWebUrl)}">打开正式 Happy Web</a>` : ''}
+    ${resolveRuntimeMode(cfg) === 'windows' ? '<a class="btn secondary" href="/setup">打开首次配置引导</a>' : ''}
+  </div>
+  <div class="sub">运行环境：<span class="badge ok">${esc(modeDisplay)}</span> · 正式站点：<code>${esc(formalWebUrl || '未配置')}</code> · 本机设置：<code>${esc(localOrigin)}/client-setup</code> · 实例：<code>${esc(cfg.instanceName)}</code>${hasPreset ? ' · 含默认 Relay（可随时覆盖）' : ' · 通用包（需填 Relay 地址）'}</div>
 
   <div class="card">
     <div class="row" style="justify-content: space-between;">
       <strong>快速操作（网页启动器运行中 · 无需重装即可启停、重启或修复）</strong>
       <div class="row">
-        <a class="btn" href="/">1. 打开 Happy Web（免手机恢复密钥/登录）</a>
+        <a class="btn" href="${esc(formalWebUrl || '/setup')}">1. 打开正式 Happy Web</a>
         <button onclick="startPair(false)">2. 配对本机 Worker</button>
         <button onclick="workerAction('start')">3. 启动本机 Worker</button>
         <button class="secondary" onclick="workerAction('restart')">重启 Worker</button>
@@ -1191,12 +1545,13 @@ function renderSetupHtml(cfg, localOrigin) {
       </div>
     </div>
     <div class="row" style="margin-top:8px;">
-      <a class="btn secondary" href="/connect-mobile">可选：连接手机（Android / iOS）</a>
-      <button class="secondary" onclick="enrollWorker()">Dot 派活需要登记本机</button>
-      <a class="btn secondary" href="/settings/automation">核对并批准 Control 登记</a>
+      <a class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'connect-mobile' : '/setup')}">可选：连接手机（Android / iOS）</a>
+      <button class="secondary" onclick="enrollWorker(false, false)">Dot 派活需要登记本机</button>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:12px;"><input id="replaceAllowYolo" type="checkbox" style="width:auto;" /> 允许 Codex YOLO 全权限</label>
+      <button class="secondary" onclick="enrollWorker(false, true)">更新权限登记（保留原身份与工作台）</button>
+      <a class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'settings/automation' : '/setup')}">核对并批准 Control 登记</a>
     </div>
-    <div class="sub">需选全权限？先等本机工作结束并停止 Worker，前往「核对并批准 Control 登记」核对指纹、撤销旧登记，再到
-      <a href="/local-dot">本机引导</a> 勾选所需权限并重新启用。直接申请登记只提供基础权限。无需重置或换号。</div>
+    <div class="sub">需开通或收回 Codex YOLO 全权限？勾选/取消上方复选框，点击「更新权限登记（保留原身份与工作台）」，再到正式站点「助手连接」确认批准即可，无需停止 Worker、手动撤销或重装。</div>
     <div id="actionMsg" class="msg"></div>
     <div id="pairBox" style="margin-top:10px;display:none;" class="check">
       <div><strong>等待你在 Happy Web 批准本机绑定：</strong><span id="pairText"></span></div>
@@ -1220,7 +1575,9 @@ function renderSetupHtml(cfg, localOrigin) {
   </div>
 
   <div class="card">
-    <strong>Relay 地址、授权目录与移动端入口（不内置任何凭证）</strong>
+    <strong>正式站点、Relay 地址、授权目录与移动端入口（不内置任何凭证）</strong>
+    <label>正式 Happy Web 地址（默认跟随 Relay 域名 /happy/，支持公网与 Tailscale 实例）</label>
+    <input id="formalWebUrl" value="${esc(formalWebUrl)}" placeholder="https://your-remote-happy-gateway:7100/happy/" />
     <label>远端 Happy Relay 地址（支持端口与路径前缀/尾斜杠，例如 https://szsp.suitbim.com.cn:7100/home-relay/）</label>
     <input id="relayUrl" value="${esc(effectiveRelayInput)}" placeholder="https://your-remote-happy-gateway:7100/home-relay/" />
     <label>授权项目 Windows 目录（仅授予你明确选择的目录${isWslMode ? '，自动映射至 WSL2' : '，原生 Windows 路径直接授权'}）</label>
@@ -1607,14 +1964,19 @@ async function startPair(forceRebind = false) {
     } catch {}
   }, 1500);
 }
-async function enrollWorker(rotateWorkerId = false) {
+async function enrollWorker(rotateWorkerId = false, replaceCurrent = false) {
   const msg = document.getElementById('actionMsg');
-  msg.textContent = rotateWorkerId
-    ? '正在分配新登记编号并提交 Ed25519 公钥签名登记申请...'
-    : '正在提交 Ed25519 公钥签名登记申请...';
-  const reqInit = rotateWorkerId
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rotateWorkerId: true }) }
-    : { method: 'POST' };
+  const allowCodexYolo = Boolean(replaceCurrent && document.getElementById('replaceAllowYolo')?.checked);
+  msg.textContent = replaceCurrent
+    ? '正在提交权限更新登记申请（保留原身份与工作台，需在正式站点确认批准）...'
+    : (rotateWorkerId
+      ? '正在分配新登记编号并提交 Ed25519 公钥签名登记申请...'
+      : '正在提交 Ed25519 公钥签名登记申请...');
+  const reqInit = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Happy-Local': '1' },
+    body: JSON.stringify({ rotateWorkerId: Boolean(rotateWorkerId), replaceCurrent: Boolean(replaceCurrent), allowCodexYolo }),
+  };
   const res = await fetch('/api/local/worker/enroll', reqInit);
   const data = await res.json();
   if (!res.ok) {
@@ -1655,6 +2017,7 @@ async function saveConfig() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      formalWebUrl: document.getElementById('formalWebUrl').value,
       relayURL: document.getElementById('relayUrl').value,
       windowsProjectDir: document.getElementById('windowsProjectDir').value,
       caCertPath: document.getElementById('caCertPath').value,
@@ -1808,31 +2171,6 @@ function computePublicRelayUrl(cfg) {
   }
 }
 
-function injectHappyConfig(htmlBuffer, cfg, localOrigin) {
-  const html = htmlBuffer.toString('utf8');
-  const serverUrl = computeWebRelayUrl(cfg, localOrigin);
-  const publicRelayUrl = computePublicRelayUrl(cfg);
-  const mobileDownloads = resolveMobileDownloads(cfg, readPackageDefaults());
-  const mode = resolveRuntimeMode(cfg);
-  const defaultProjectDir = mode === 'windows' ? (cfg.windowsProjectDir || '') : (cfg.wslProjectDir || cfg.windowsProjectDir || '');
-  const payload = {
-    ...(serverUrl ? { serverUrl } : {}),
-    ...(publicRelayUrl ? { publicRelayUrl } : {}),
-    ...(defaultProjectDir ? { defaultProjectDir } : {}),
-    mobileDownloads,
-    localProvidersApi: true,
-    localSetupAvailable: true,
-    localDot: mode === 'windows',
-    runtimeMode: mode,
-  };
-  const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const snippet = `<script>window.__HAPPY_CONFIG__=${serialized};</script>`;
-  if (/window\.__HAPPY_CONFIG__\s*=/.test(html)) {
-    return Buffer.from(html.replace(/<script>window\.__HAPPY_CONFIG__=[\s\S]*?<\/script>/, snippet), 'utf8');
-  }
-  return Buffer.from(html.replace(/<head>/i, `<head>${snippet}`), 'utf8');
-}
-
 function proxyHttp(req, res, cfg) {
   if (!cfg.remoteOrigin) {
     sendJson(res, 503, { error: 'REMOTE_NOT_CONFIGURED', message: 'Configure remoteOrigin at /client-setup first.' });
@@ -1907,32 +2245,19 @@ function proxyUpgrade(req, socket, head, cfg) {
   socket.on('error', () => upstream.destroy());
 }
 
-function resolveStaticFile(urlPathname) {
-  let decoded;
-  try { decoded = decodeURIComponent(urlPathname); } catch { return null; }
-  if (decoded === '/happy') decoded = '/';
-  else if (decoded.startsWith('/happy/')) decoded = decoded.slice('/happy'.length);
-  if (decoded === '/' || decoded === '') decoded = '/index.html';
-  const candidate = path.resolve(webRoot, '.' + decoded);
-  if (candidate !== webRoot && !candidate.startsWith(webRoot + path.sep)) return null;
-  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-    const real = fs.realpathSync(candidate);
-    const realRoot = fs.realpathSync(webRoot);
-    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
-    return real;
+function assertLocalApiRequest(req, localOrigin, listenPort) {
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite === 'cross-site') {
+    throw new Error('FORBIDDEN_ORIGIN');
   }
-  if (!path.extname(decoded)) {
-    const indexPath = path.join(webRoot, 'index.html');
-    if (fs.existsSync(indexPath)) return fs.realpathSync(indexPath);
-  }
-  return null;
-}
-
-function assertLocalMutationOrigin(req, localOrigin, listenPort) {
   const reqOrigin = req.headers.origin;
   if (reqOrigin && reqOrigin !== localOrigin && reqOrigin !== `http://localhost:${listenPort}`) {
     throw new Error('FORBIDDEN_ORIGIN');
   }
+}
+
+function assertLocalMutationOrigin(req, localOrigin, listenPort) {
+  assertLocalApiRequest(req, localOrigin, listenPort);
 }
 
 const executorLoginProcs = new Map();
@@ -2149,10 +2474,27 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 403, { error: 'FORBIDDEN_HOST' });
     return;
   }
-  const parsed = new URL(req.url || '/', localOrigin);
+  const rawReqUrl = String(req.url || '/');
+  if (rawReqUrl.startsWith('//') || rawReqUrl.includes('\\')) {
+    const fallback = resolveFormalWebUrl(cfg) || '/setup';
+    res.writeHead(302, { Location: fallback, 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  const parsed = new URL(rawReqUrl, localOrigin);
   const pathname = parsed.pathname;
 
+  if (pathname.startsWith('/api/local/')) {
+    try {
+      assertLocalApiRequest(req, localOrigin, listenPort);
+    } catch {
+      sendJson(res, 403, { ok: false, error: 'FORBIDDEN_ORIGIN' });
+      return;
+    }
+  }
+
   if (pathname === '/api/local/health') {
+    const formalWebUrl = resolveFormalWebUrl(cfg);
     sendJson(res, 200, {
       ok: true,
       service: 'happy-windows-client-launcher',
@@ -2162,11 +2504,36 @@ const server = http.createServer(async (req, res) => {
       pid: process.pid,
       port: listenPort,
       localOrigin,
+      formalWebUrl,
       remoteOrigin: cfg.remoteOrigin,
       effectiveWebRelayUrl: computeWebRelayUrl(cfg, localOrigin),
       publicRelayUrl: computePublicRelayUrl(cfg),
       mobileDownloads: resolveMobileDownloads(cfg, readPackageDefaults()),
     });
+    return;
+  }
+
+  if (pathname === '/api/local/workspace/candidates' && req.method === 'GET') {
+    try {
+      const { stdout } = await runWorkerBootstrap(cfg, ['workspace-candidates'], 20000);
+      sendJson(res, 200, parseBootstrapJsonOutput(stdout, 'WORKSPACE_CANDIDATES_INVALID'));
+    } catch (err) {
+      sendJson(res, 200, { ok: false, localMatch: null, remoteCandidates: [], error: extractBootstrapErrorCode(err?.message || '') });
+    }
+    return;
+  }
+
+  if (pathname === '/api/local/setup/complete' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (!req.headers.origin || req.headers['x-happy-local'] !== '1') {
+        throw new Error('FORBIDDEN_ORIGIN');
+      }
+      const updated = writeConfig({ setupCompleted: true }, { port: listenPort });
+      sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(updated) });
+    } catch (err) {
+      sendJson(res, err.message === 'FORBIDDEN_ORIGIN' ? 403 : 400, { ok: false, error: err.message });
+    }
     return;
   }
 
@@ -2204,6 +2571,8 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       runtimeMode: resolveRuntimeMode(cfg),
       localOrigin,
+      formalWebUrl: resolveFormalWebUrl(cfg),
+      configured: isLocalClientConfigured(cfg, worker),
       installDir,
       config: cfg,
       effectiveWebRelayUrl: computeWebRelayUrl(cfg, localOrigin),
@@ -2352,14 +2721,21 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/local/worker/enroll' && req.method === 'POST') {
     try {
       assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (req.headers.origin && req.headers['x-happy-local'] !== '1') {
+        throw new Error('FORBIDDEN_ORIGIN');
+      }
       const body = await readJsonBody(req).catch(() => ({}));
-      const enrollArgs = body?.rotateWorkerId ? ['enroll', '--rotate-worker-id'] : ['enroll'];
+      const enrollArgs = ['enroll'];
+      if (body?.rotateWorkerId) enrollArgs.push('--rotate-worker-id');
+      if (body?.replaceCurrent) enrollArgs.push('--replace-current');
       if (body?.allowCodexYolo === true) enrollArgs.push('--allow-codex-yolo');
       if (body?.allowClaudeModes === true) enrollArgs.push('--allow-claude-modes');
       if (body?.allowClaudeBypass === true) enrollArgs.push('--allow-claude-bypass');
       await runWorkerBootstrap(cfg, enrollArgs, 25000);
       const { enrollment } = readWorkerSummaryFiles();
-      sendJson(res, 200, { ok: true, enrollment, approveUrl: `${localOrigin}/settings/automation` });
+      const formalWebUrl = resolveFormalWebUrl(cfg);
+      const approveUrl = formalWebUrl ? `${formalWebUrl}settings/automation` : `${localOrigin}/client-setup`;
+      sendJson(res, 200, { ok: true, enrollment, approveUrl });
     } catch (err) {
       const msg = err?.message || String(err);
       const errorCode = extractBootstrapErrorCode(msg);
@@ -2385,7 +2761,8 @@ const server = http.createServer(async (req, res) => {
           throw Error('DOT_INTENT_CHANGED');
         await startWorkerProcess(cfg);
         writeLauncherIntent('running', 'local-dot');
-        sendJson(res, 200, { ok: true });
+        writeConfig({ setupCompleted: true }, { port: listenPort });
+        sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(cfg) });
       } else {
         const executor = pathname.endsWith('/codex/login')
           ? 'codex'
@@ -2515,6 +2892,24 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/setup' || pathname === '/setup/') {
+    const html = renderOnboardingHtml(cfg, localOrigin);
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    });
+    res.end(html);
+    return;
+  }
+
+  if (pathname === '/local-dot' || pathname === '/local-dot/') {
+    res.writeHead(302, { Location: '/setup', 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+
   if (pathname === '/client-setup' || pathname === '/client-setup/') {
     const html = renderSetupHtml(cfg, localOrigin);
     res.writeHead(200, {
@@ -2535,34 +2930,24 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const filePath = resolveStaticFile(pathname);
-  if (!filePath) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not Found');
+  const formalWebUrl = resolveFormalWebUrl(cfg);
+  if (pathname === '/' || pathname === '') {
+    const worker = await enrichWorkerLiveStatus(cfg, readWorkerSummaryFiles()).catch(() => readWorkerSummaryFiles());
+    const dest = isLocalClientConfigured(cfg, worker) ? formalWebUrl : '/setup';
+    res.writeHead(302, { Location: dest, 'Cache-Control': 'no-store' });
+    res.end();
     return;
   }
 
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-  let data = fs.readFileSync(filePath);
-  if (path.basename(filePath) === 'index.html') {
-    data = injectHappyConfig(data, cfg, localOrigin);
-    res.writeHead(200, {
-      'Content-Type': contentType,
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-      'Content-Length': data.length,
-    });
-    res.end(data);
+  if (formalWebUrl) {
+    const dest = buildSafeFormalRedirect(formalWebUrl, pathname, parsed.searchParams);
+    res.writeHead(302, { Location: dest, 'Cache-Control': 'no-store' });
+    res.end();
     return;
   }
 
-  const immutable = pathname.includes('/_expo/') || pathname.includes('/assets/');
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-    'Content-Length': data.length,
-  });
-  res.end(data);
+  res.writeHead(302, { Location: '/setup', 'Cache-Control': 'no-store' });
+  res.end();
 });
 
 server.on('upgrade', (req, socket, head) => {
@@ -2584,9 +2969,10 @@ server.listen(listenPort, '127.0.0.1', () => {
     event: 'happy-win-launcher-ready',
     port: listenPort,
     webUrl: `http://127.0.0.1:${listenPort}/`,
-    setupUrl: `http://127.0.0.1:${listenPort}/client-setup`,
+    setupUrl: `http://127.0.0.1:${listenPort}/setup`,
+    consoleUrl: `http://127.0.0.1:${listenPort}/client-setup`,
+    formalWebUrl: resolveFormalWebUrl(initialConfig),
     configPath,
-    webRoot,
   }) + '\n');
 });
 

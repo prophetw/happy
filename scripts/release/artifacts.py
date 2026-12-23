@@ -42,14 +42,6 @@ WINDOWS_HAPPY_PATHS = (
     'packages/happy-cli/tools/archives',
     'packages/happy-cli/package.json',
     'packages/happy-cli/tsconfig.json',
-    'packages/happy-app/sources',
-    'packages/happy-app/assets',
-    'packages/happy-app/public',
-    'packages/happy-app/scripts',
-    'packages/happy-app/patches',
-    'packages/happy-app/app.config.js',
-    'packages/happy-app/metro.config.js',
-    'packages/happy-app/package.json',
     'patches',
     'scripts/postinstall.cjs',
     'scripts/release/prepare.sh',
@@ -368,9 +360,12 @@ def windows(root, commit, peer):
                 'Wsl2LinuxNode v22.22.0' in lines and 'Wsl2LinuxCodex 0.173.0-linux-x64' in lines,
                 'WSL version')
         defaults = json.loads(get('defaults.json'))
+        expected_web = RELAY.removesuffix('/home-relay') + '/happy/'
         require(defaults['defaultRelayUrl'].rstrip('/') == RELAY and defaults['wsl2Component']['sha256'] == hashes[wsl]
+                and defaults.get('defaultFormalWebUrl') == expected_web
                 and 'Wsl2OptionalComponentSha256 ' + hashes[wsl] in lines, 'WSL or relay mismatch')
-        entry(get('web/index.html'), lambda n: get('web/' + n), commit, '/')
+        require(not any(n.startswith('happy-win/web/') for n in names), 'Unexpected duplicate web/ bundle in Windows ZIP')
+        require('happy-win/launcher/server.mjs' in names, 'Missing launcher/server.mjs')
         for name in ['runtime-win/node.exe', 'runtime-win/codex/bin/codex.exe']:
             require(get(name).startswith(b'MZ'), name)
         files = {n[10:] for n in names if not n.endswith('/')} - {'SHA256SUMS'}
