@@ -140,8 +140,10 @@ export function isDotSetupWeb(): boolean {
 // Only the personal /happy/ export shares these verified gateway origins.
 // Never infer an API host from an arbitrary page, launcher or custom server.
 function personalGateway() {
+    const external = 'https://szsp.suitbim.com.cn:7100/home-relay';
+    const injected = getInjectedHappyConfig()?.serverUrl;
     if (typeof window === 'undefined' || !window.location?.pathname?.startsWith('/happy/') ||
-        getInjectedHappyConfig()?.serverUrl || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL !== 'https://szsp.suitbim.com.cn:7100/home-relay') return;
+        (injected && injected !== external) || process.env.EXPO_PUBLIC_HAPPY_SERVER_URL !== external) return;
     const origin = window.location.origin;
     if (origin === 'https://desktop-8ut4p0p.taild92624.ts.net' || origin === 'http://127.0.0.1:18194') {
         return origin + '/home-relay';

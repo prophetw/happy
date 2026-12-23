@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
-import { access, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -167,9 +167,12 @@ try {
     });
     assert.equal(auth.status, 200);
     const { token } = await auth.json();
+    process.env.HOME = temporary;
+    process.env.PATH = '/usr/bin:/bin';
     process.env.HAPPY_HOME_DIR = path.join(temporary, 'cli');
     process.env.HAPPY_SERVER_URL = serverUrl;
     const entry = path.join(artifacts, 'cli-fixture.mjs');
+    await symlink(path.join(repo, 'packages/happy-cli/node_modules'), path.join(artifacts, 'node_modules'), 'dir');
     await build({
         stdin: { contents: `export { ApiClient } from './packages/happy-cli/src/api/api.ts';
 export { decrypt, decodeBase64 } from './packages/happy-cli/src/api/encryption.ts';
@@ -178,6 +181,7 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         alias: {
             '@slopus/happy-wire': path.join(repo, 'packages/happy-wire/src/index.ts'),
             '@slopus/happy-wire/serverUrl': path.join(repo, 'packages/happy-wire/src/serverUrl.ts'),
+            '@slopus/happy-wire/modelProviders': path.join(repo, 'packages/happy-wire/src/modelProviders.ts'),
         },
         tsconfig: path.join(repo, 'packages/happy-cli/tsconfig.json'), logLevel: 'silent',
     });
@@ -227,9 +231,9 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
     context = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'en-US', colorScheme: 'dark' });
     await context.addInitScript(({ serverUrl, token, secret }) => {
         if (location.protocol === 'about:') return;
-        window.__HAPPY_CONFIG__ = { serverUrl, disableAnalytics: true };
+        Object.defineProperty(window, '__HAPPY_CONFIG__', { value: { serverUrl, disableAnalytics: true } });
         if (!localStorage.getItem('auth_credentials')) localStorage.setItem('auth_credentials', JSON.stringify({ token, secret }));
-        const prefix = 'mmkv.default' + String.fromCharCode(92, 92);
+        const prefix = 'mmkv.default' + String.fromCharCode(92);
         localStorage.setItem(prefix + 'settings', JSON.stringify({ settings: { preferredLanguage: location.search === '?presence' ? 'zh-Hans' : 'en', sessionListGrouping: 'project' }, version: null }));
     }, { serverUrl, token, secret: Buffer.from(secret).toString('base64') });
     const routeLocalOnly = route => {
@@ -241,8 +245,28 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         return route.continue();
     };
     await context.route('**/*', routeLocalOnly);
+    await context.routeWebSocket(url => url.host !== new URL(webOrigin).host, socket => {
+        failures.push('Blocked external WebSocket');
+        socket.close();
+    });
     page = await context.newPage();
     diagnosticPage = page;
+    // Capture the body at the fixture gateway. A page reload can discard a
+    // just-finished response before Playwright is able to retrieve its body.
+    let verifiedConflicts = 0;
+    let attentionConflicts = 0;
+    proxy.on('proxyRes', (res, req) => {
+        if (res.statusCode !== 409 || req.method !== 'POST' || req.url !== '/v1/kv') return;
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            if (body.success === false && body.errors?.length > 0 && body.errors.every(e =>
+                e.key === 'session-attention-v1:' + session.id && e.error === 'version-mismatch')) verifiedConflicts++;
+            else failures.push('Unexpected fixture KV conflict');
+        });
+    });
+    let conflictConsoleCount = 0;
     function observePage(observedPage, label) {
         observedPage.on('framenavigated', frame => {
             if (frame === observedPage.mainFrame()) browserEvents.push({ at: Date.now(), phase, page: label, kind: 'navigation', pathname: new URL(frame.url()).pathname });
@@ -250,7 +274,9 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         observedPage.on('pageerror', error => failures.push(`Page[${label}]: ${error.message}`));
         observedPage.on('console', message => {
             if (message.type() === 'error') {
-                if (isOfflineFault(message.text())) expectedFaultEvents.push({ at: Date.now(), phase, page: label, kind: 'console', message: message.text() });
+                if (message.location().url === serverUrl + '/v1/kv' && /^Failed to load resource:.*\b409\b/.test(message.text())) {
+                    conflictConsoleCount++;
+                } else if (isOfflineFault(message.text())) expectedFaultEvents.push({ at: Date.now(), phase, page: label, kind: 'console', message: message.text() });
                 else failures.push(`Console[${label}]: ${message.text()}`);
             }
             else if (message.type() === 'warning') {
@@ -261,7 +287,10 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         observedPage.on('response', response => {
             const url = new URL(response.url());
             responses.push({ page: label, pathname: url.pathname, status: response.status(), type: response.request().resourceType() });
-            if (response.status() >= 400) failures.push(`HTTP ${response.status()}: ${url.pathname}`);
+            // The CLI and Web may update the same versioned attention record, as in the sleep fixture.
+            if (response.status() === 409 && response.url() === serverUrl + '/v1/kv' && response.request().method() === 'POST') {
+                attentionConflicts++;
+            } else if (response.status() >= 400) failures.push(`HTTP ${response.status()}: ${url.pathname}`);
         });
         observedPage.on('requestfailed', request => {
             const requestLabel = `${new URL(request.url()).pathname}: ${request.failure()?.errorText}`;
@@ -337,9 +366,11 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         machineClient.shutdown();
         await offline.waitFor({ timeout: 12000 });
         await page.screenshot({ path: path.join(artifacts, 'offline.png') });
+        const tab = await context.newCDPSession(page);
+        await tab.send('Emulation.setFocusEmulationEnabled', { enabled: false });
         const other = await context.newPage();
         await other.bringToFront();
-        await waitFor(() => page.evaluate(() => document.hidden), 'tab in background');
+        await waitFor(() => page.evaluate(() => !document.hasFocus()), 'focus moved to another tab');
         await reconnect();
         const before = reads();
         await page.bringToFront();
@@ -372,6 +403,22 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
     const reply = 'Subpath encrypted reply received';
     sessionClient.sendSessionProtocolMessage({ id: randomUUID(), time: Date.now(), role: 'agent', turn: randomUUID(), ev: { t: 'text', text: reply } });
     await page.getByText(reply, { exact: true }).waitFor();
+    if (process.env.HAPPY_SUBPATH_PRESENCE === '1') {
+        const sockets = webSockets.length;
+        assert(gatewayBrowserSockets.size > 0);
+        for (const socket of gatewayBrowserSockets) socket.destroy();
+        const missed = 'Reply committed during the WebSocket interruption';
+        sessionClient.sendSessionProtocolMessage({ id: randomUUID(), time: Date.now(), role: 'agent', turn: randomUUID(), ev: { t: 'text', text: missed } });
+        await sessionClient.flush();
+        await waitFor(() => webSockets.slice(sockets).some(s => s.connected), 'automatic reconnection');
+        await page.getByText(missed, { exact: true }).waitFor();
+        assert.equal(await page.getByText(missed, { exact: true }).count(), 1);
+        const { messages } = await inspectFixture();
+        const seq = messages.map(m => m.seq).sort((a, b) => a - b);
+        assert.deepEqual(seq, seq.map((_, i) => i + 1));
+        assert.equal(received.filter(m => m.content.text === prompt).length, 1);
+        pass('Reconnected WebSocket recovers the missed reply once with consecutive message sequences');
+    }
     phase = 'session-refresh';
     assert.equal((await page.reload({ waitUntil: 'domcontentloaded' })).status(), 200);
     await page.getByText(reply, { exact: true }).waitFor();
@@ -570,8 +617,8 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         const qrContext = await browser.newContext({ viewport: { width: 1365, height: 900 }, locale: 'en-US', colorScheme: 'dark' });
         await qrContext.addInitScript(({ serverUrl }) => {
             if (location.protocol === 'about:') return;
-            window.__HAPPY_CONFIG__ = { serverUrl, disableAnalytics: true };
-            const prefix = 'mmkv.default' + String.fromCharCode(92, 92);
+            Object.defineProperty(window, '__HAPPY_CONFIG__', { value: { serverUrl, disableAnalytics: true } });
+            const prefix = 'mmkv.default' + String.fromCharCode(92);
             localStorage.setItem(prefix + 'settings', JSON.stringify({ settings: { preferredLanguage: 'en' }, version: null }));
         }, { serverUrl });
         await qrContext.route('**/*', routeLocalOnly);
@@ -632,6 +679,11 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
     assert.equal(redirect.status, 308);
     assert.equal(redirect.headers.get('location'), '/happy/?test=1');
     assert.equal((await fetch(`${webOrigin}/happy/_expo/missing.js`)).status, 404);
+    if (attentionConflicts || conflictConsoleCount) {
+        assert(verifiedConflicts === attentionConflicts && conflictConsoleCount <= attentionConflicts,
+            'Unexpected KV conflict');
+        expectedFaultEvents.push({ kind: 'verified-attention-conflict', count: attentionConflicts });
+    }
     assert.deepEqual(failures, [], 'Unexpected browser, network and HTTP errors');
     pass('No page/console errors, unexpected HTTP failures, external requests or prefix escapes');
 } catch (error) {
@@ -686,6 +738,7 @@ export { normalizeRawMessage } from './packages/happy-app/sources/sync/typesRaw.
         extended, expectedFaultEvents, cancelledRequests, browserEvents, webSockets, responses,
     }, null, 2));
     if (failures.length) process.exitCode = 1;
+    await rm(path.join(artifacts, 'node_modules'), { force: true });
     await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     console.log(`Artifacts: ${path.relative(repo, artifacts)}`);
 }
