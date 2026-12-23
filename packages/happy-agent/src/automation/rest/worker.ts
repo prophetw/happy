@@ -128,7 +128,7 @@ type TaskObservationCache = {
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
     latestQuotaFailure: boolean; boundQuotaFailure: boolean; boundVerificationRequired: boolean; lastInput: number; lastStart: number; boundStart: number;
-    lastInputSeq: number; lastInputManual: boolean; independentInput: boolean; lastInputDotSendRequestId?: string;
+    lastInputSeq: number; lastInputManual: boolean; lastInputLocalID?: string; independentInput: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
     startedCallTurn: Map<string, string>;
     endedTurns: Set<string>;
@@ -501,7 +501,7 @@ export class ScopedWorker {
             }
             refinements.push(work);
         }
-        const observed = this.scheduler.reconcile(tasks, schedulers);
+        const observed = this.scheduler.reconcile(tasks, schedulers, Boolean(background));
         this.collectReports(tasks, byID, background);
         const canDispatch = tasks.some(t => t.state === 'queued' || t.state === 'waiting-resource' || (occupiesSlot(t) && !t.dispatched && t.state !== 'canceling'));
         const dispatch = () => canDispatch ? this.scheduler.dispatch(this.checking) : [];
@@ -971,7 +971,7 @@ export class ScopedWorker {
         let latestQuotaFailure = false, boundQuotaFailure = false, boundVerificationRequired = false, lastInput = 0, lastStart = 0, boundStart = 0;
         let lastStartedTurn: string | undefined;
         let lastInputLocalID: string | undefined;
-        const link = interruptedTask(t)
+        const link = continuableTask(t)
             ? continuationLink(this.queue, t, t.turnID) : undefined;
         let lastInputSeq = 0, lastInputManual = false, independentInput = false, lastInputDotSendRequestId: string | undefined;
         let boundInputSeq = sentSeq ?? 0, boundTurnEndSeq = 0, turnContinued = false, isCodexThread = false;
@@ -992,6 +992,7 @@ export class ScopedWorker {
                 cacheBinding = hash(canonicalBody({
                     taskID: t.id, sessionID: t.sessionID, dispatched: t.dispatched, after, sentSeq: sentSeq ?? null,
                     turnID: t.turnID ?? null, canceling: t.state === 'canceling',
+                    continuation: link ? { requestID: link.requestID, localID: link.localID ?? null, confirmedTurnID: link.confirmed?.turnID ?? null } : null,
                     machineID: metadata?.machineId, pid: metadata?.hostPid, path: metadata?.path,
                     codexThreadId: isCodexThread ? metadata?.codexThreadId : undefined,
                     encryption: session.encryption ? { variant: session.encryption.variant, key: Buffer.from(session.encryption.key).toString('base64') } : undefined,
@@ -1015,6 +1016,7 @@ export class ScopedWorker {
                 boundStart = cached?.boundStart ?? 0;
                 lastInputSeq = cached?.lastInputSeq ?? 0;
                 lastInputManual = cached?.lastInputManual ?? false;
+                lastInputLocalID = cached?.lastInputLocalID;
                 independentInput = cached?.independentInput ?? false;
                 lastInputDotSendRequestId = cached?.lastInputDotSendRequestId;
                 boundInputSeq = cached?.boundInputSeq ?? (sentSeq ?? 0);
@@ -1149,26 +1151,38 @@ export class ScopedWorker {
                             // A delayed end from the preceding turn can arrive after this send.
                             if (message.state !== 'running' || !message.turnID) continue;
                             turnID = message.turnID;
-                        } else if (t.state !== 'canceling' && ((outcome === 'cancelled' || outcome === 'partial') && link && link.previous === turnID
-                            && (link.confirmed ? link.confirmed.turnID === message.turnID
-                                : link.localID && !lastInputManual && lastInputLocalID === 'automation:' + link.localID && lastInputSeq > boundTurnEndSeq)
-                            || outcome === 'failed' && boundQuotaFailure && lastInputManual && lastInputDotSendRequestId === t.requestID)
-                            && message.state === 'running'
-                            && message.turnID && message.turnID !== turnID
-                            && message.seq > boundTurnEndSeq
-                            && lastInputSeq > boundInputSeq && lastInputSeq < message.seq) {
-                            // Interrupted work requires a Worker claim. Navigation metadata is not a receipt.
-                            turnID = message.turnID;
-                            boundInputSeq = lastInputSeq;
-                            outcome = 'running';
-                            boundQuotaFailure = false;
-                            boundVerificationRequired = false;
-                            startedAt = message.time;
-                            endedAt = undefined;
-                            boundStart = message.seq;
-                            boundTurnEndSeq = 0;
-                            turnContinued = true;
-                            continue;
+                        } else {
+                            const stoppedTask = t.state === 'failed'
+                                && (t.reason === 'process_stopped_without_result' || t.reason === 'execution_stopped');
+                            const continuedFromFailure = t.state === 'failed'
+                                && (t.reason === 'turn_failed' || t.reason === 'partial_success' || stoppedTask);
+                            const endBoundary = Math.max(boundTurnEndSeq, stoppedTask ? t.cursor : 0);
+                            const linkMatched = Boolean(
+                                link && link.previous === turnID
+                                && (outcome === 'cancelled' || outcome === 'partial' || stoppedTask || continuedFromFailure && outcome === 'failed')
+                                && (link.confirmed
+                                    ? link.confirmed.turnID === message.turnID
+                                    : link.localID && !lastInputManual && lastInputLocalID === 'automation:' + link.localID && lastInputSeq > endBoundary),
+                            );
+                            if (t.state !== 'canceling'
+                                && (linkMatched || outcome === 'failed' && boundQuotaFailure && lastInputManual && lastInputDotSendRequestId === t.requestID)
+                                && message.state === 'running'
+                                && message.turnID && message.turnID !== turnID
+                                && message.seq > endBoundary
+                                && lastInputSeq > boundInputSeq && lastInputSeq < message.seq) {
+                                // Interrupted or stopped work requires a Worker claim. Navigation metadata is not a receipt.
+                                turnID = message.turnID;
+                                boundInputSeq = lastInputSeq;
+                                outcome = 'running';
+                                boundQuotaFailure = false;
+                                boundVerificationRequired = false;
+                                startedAt = message.time;
+                                endedAt = undefined;
+                                boundStart = message.seq;
+                                boundTurnEndSeq = 0;
+                                turnContinued = true;
+                                continue;
+                            }
                         }
                         if (turnID && message.turnID === turnID) {
                             outcome = message.state;
@@ -1221,7 +1235,7 @@ export class ScopedWorker {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 endedBeforeStart: turnID ? undefined : endedBeforeStart,
                 latest, latestTurn, latestQuotaFailure, boundQuotaFailure, boundVerificationRequired, lastInput, lastStart, boundStart,
-                lastInputSeq, lastInputManual, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
+                lastInputSeq, lastInputManual, lastInputLocalID, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
                 startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
                 inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnLastActivitySeq, latestTurnHadUserInput, latestTurnHasOwnWork,
                 latestTurnLateCloseoutCalls, unmappedLateCloseoutCalls, manualTurnAfterAdmit,

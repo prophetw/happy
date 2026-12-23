@@ -1,5 +1,5 @@
 import { continuationLink } from './turnContinuation';
-import { TaskQueue, interruptedTask, occupiesSlot, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
+import { TaskQueue, continuableTask, interruptedTask, occupiesSlot, recoverableFailedTask, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
 import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
@@ -59,6 +59,7 @@ export class TaskScheduler {
     /** Synchronous with shutdown. Never wait for the models to finish their turns. */
     fenceDispatch() { this.fenced = true; }
     private readonly work = new Map<string, Promise<void>>();
+    private readonly failedContinuationNextCheck = new Map<string, number>();
     constructor(readonly queue: TaskQueue, private executor: QueueExecutor, private workerID?: string) {}
     private start(task: QueueTask, action: () => Promise<void>) {
         const work = action().finally(() => { this.work.delete(task.id); });
@@ -84,7 +85,7 @@ export class TaskScheduler {
         if (current?.state === 'running' && current.fingerprint === task.fingerprint)
             await Promise.all(this.reconcile([current]));
     }
-    reconcile(tasks = this.queue.hotTasks(), schedulers?: Record<string, { lastSeen: number }>) {
+    reconcile(tasks = this.queue.hotTasks(), schedulers?: Record<string, { lastSeen: number }>, background = false) {
         if (this.workerID) {
             const now = Date.now();
             const previous = schedulers?.[this.workerID]?.lastSeen;
@@ -92,28 +93,54 @@ export class TaskScheduler {
                 this.queue.noteScheduler(this.workerID);
             }
         }
+        const now = Date.now();
         const work: Promise<void>[] = [];
         for (const task of tasks) {
-            const confirmedWhileParked = task.sleepLease?.phase === 'parked' && interruptedTask(task)
-                && continuationLink(this.queue, task, task.turnID)?.confirmed;
-            if ((!occupiesSlot(task) && task.state !== 'canceling' && !confirmedWhileParked) || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
+            const link = continuableTask(task) ? continuationLink(this.queue, task, task.turnID) : undefined;
+            const confirmedWhileParked = task.sleepLease?.phase === 'parked' && interruptedTask(task) && Boolean(link?.confirmed);
+            const continueFromFailed = recoverableFailedTask(task) && Boolean(link);
+            if ((!occupiesSlot(task) && task.state !== 'canceling' && !confirmedWhileParked && !continueFromFailed)
+                || this.workerID && task.workerID !== this.workerID || this.work.has(task.id)) continue;
+            if (continueFromFailed && background) {
+                const retryAt = this.failedContinuationNextCheck.get(`${task.id}:${task.turnID}`);
+                if (retryAt !== undefined && now < retryAt) continue;
+            }
             // A different live dispatcher may be between its durable claim and send.
             if (task.state === 'preparing' && alive(task.ownerPID)) continue;
             if (!task.dispatched && task.state !== 'canceling') {
                 this.queue.update(task.id, t => { if (!t.dispatched && t.state === 'preparing') { t.state = 'queued'; t.reason = 'dispatcher_recovered'; } });
                 continue;
             }
-            work.push(this.start(task, () => this.observe(task)));
+            work.push(this.start(task, () => this.observe(task, continueFromFailed)));
         }
         return work;
     }
-    private async observe(task: QueueTask) {
+    private noteFailedContinuationBackoff(linkKey: string, task: QueueTask, continued: boolean) {
+        if (continued) {
+            this.failedContinuationNextCheck.delete(linkKey);
+            return;
+        }
+        const ageMs = Math.max(0, Date.now() - (task.finishedAt ?? task.createdAt));
+        this.failedContinuationNextCheck.set(linkKey, Date.now() + (ageMs < 10 * 60_000 ? 5_000 : 60_000));
+        if (this.failedContinuationNextCheck.size > 1024) {
+            this.failedContinuationNextCheck.delete(this.failedContinuationNextCheck.keys().next().value!);
+        }
+    }
+    private async observe(task: QueueTask, continueFromFailed = false) {
         let writing = false;
+        const linkKey = continueFromFailed && task.turnID ? `${task.id}:${task.turnID}` : undefined;
         try {
             const observation = await this.executor.observe(task);
+            if (linkKey) this.noteFailedContinuationBackoff(linkKey, task, Boolean(observation.turnContinued));
             writing = true;
             const current = this.queue.update(task.id, (current, tasks) => {
-                if (terminalTask(current) || !sameLease(task, current)) return;
+                if (!sameLease(task, current)) return;
+                if (terminalTask(current)) {
+                    // Only advance a settled recoverable failure through its durable continuation link
+                    // once a verified successor turn has actually started.
+                    if (!continueFromFailed || !recoverableFailedTask(current) || !observation.turnContinued
+                        || !observation.turnID || observation.turnID === current.turnID) return;
+                }
                 // A sleeping owner has exited by design. An incomplete history
                 // cannot prove the original send failed or advance its cursor.
                 if (current.state !== 'canceling' && current.dispatched && !current.legacy
@@ -133,6 +160,7 @@ export class TaskScheduler {
                         current.endedAt = observation.endedAt;
                     }
                 }
+                if (continueFromFailed && observation.turnContinued) delete current.finishedAt;
                 if (current.workspaceID) {
                     current.startedAt ??= observation.startedAt;
                     current.endedAt ??= observation.endedAt;
@@ -187,6 +215,7 @@ export class TaskScheduler {
             // Never turn a failed checkpoint write into a failed send
             // using the sleeping owner's exit as a fallback.
             if (writing || e instanceof QueueLedgerError) throw e;
+            if (linkKey) this.noteFailedContinuationBackoff(linkKey, task, false);
             // The local process owner may still attest exit after grant revocation; it
             // does not disclose content or regain dispatch authority.
             let stopped = false; try { stopped = await this.executor.stopped?.(task) ?? false; } catch { /* Unknown keeps the lease. */ }
