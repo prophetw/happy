@@ -15,7 +15,7 @@ import { OnboardingLinkComputer } from "@/components/onboarding/LinkComputer";
 import { OnboardingScreen } from "@/components/onboarding/OnboardingScreen";
 import { WelcomeContent } from "@/components/onboarding/OnboardingContent";
 import { shouldShowFirstRunInstall } from "@/components/onboarding/firstRunOnboarding";
-import { useLocalSetting, useAllMachines, useIsDataReady, useProfile } from "@/sync/storage";
+import { useConfirmedEmptyAccount } from "@/sync/storage";
 import { isLocalClientWeb, openLocalClientSetup } from "@/sync/serverConfig";
 import { Modal } from "@/modal";
 import { Typography } from "@/constants/Typography";
@@ -91,16 +91,10 @@ export default function Home() {
 }
 
 function Authenticated() {
-    const isDataReady = useIsDataReady();
-    const machines = useAllMachines({ includeOffline: true });
-    // Until a computer is linked there is nothing for the home chrome to do:
-    // the dock, filters, session list, and tablet sidebar all need a machine.
-    // Native phones and tablets therefore share the same link screen. Web
-    // and desktop retain their existing account-linking flow.
+    const confirmedEmpty = useConfirmedEmptyAccount();
     const showInstallStep = shouldShowFirstRunInstall({
         isAuthenticated: true,
-        isDataReady,
-        machineCount: machines.length,
+        confirmedEmpty,
         isWeb: Platform.OS === 'web',
         isRunningOnMac: isRunningOnMac(),
     });

@@ -38,6 +38,7 @@ interface ChatHeaderViewProps {
     extraPathSegment?: string;
     /** Optional content rendered at the right edge of the header (used by file-view / diff overlays). */
     rightSlot?: React.ReactNode;
+    onDotSearch?: () => void;
     onTitlePress?: () => void;
     onBackPress?: () => void;
     backgroundColor?: string;
@@ -55,6 +56,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     gitChanges = null,
     extraPathSegment,
     rightSlot,
+    onDotSearch,
     onTitlePress,
     onBackPress,
     backdropVisible = false,
@@ -76,9 +78,9 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
     const [rightSlotWidth, setRightSlotWidth] = React.useState(0);
     const [titleAreaWidth, setTitleAreaWidth] = React.useState(0);
     const pillHorizontalPadding = hasTitleSegments ? 12 : 14;
-    const titlePillInset = HEADER_HORIZONTAL_PADDING + resolveTitlePillInset({
+    const titlePillInset = HEADER_HORIZONTAL_PADDING + (onDotSearch ? Math.max(insets.left, insets.right) : 0) + resolveTitlePillInset({
         leftControlWidth: showBackButton ? MOBILE_GLASS_CONTROL_SIZE : 0,
-        rightControlWidth: rightSlot ? Math.max(rightSlotWidth, MOBILE_GLASS_CONTROL_SIZE) : 0,
+        rightControlWidth: onDotSearch ? MOBILE_GLASS_CONTROL_SIZE : rightSlot ? Math.max(rightSlotWidth, MOBILE_GLASS_CONTROL_SIZE) : 0,
         gap: hasTitleSegments ? MOBILE_SEGMENTED_TITLE_PILL_GAP : undefined,
     });
     const segmentLayout = React.useMemo(
@@ -164,6 +166,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                         styles.title,
                         Platform.OS === 'web' && styles.webTitle,
                         glassEnabled && styles.mobileTitleText,
+                        onDotSearch && { textAlign: 'center' },
                         { color: theme.colors.header.tint, ...Typography.default('semiBold') },
                     ]}
                 >
@@ -207,13 +210,23 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
         </>
     );
 
+    const searchButton = onDotSearch && (
+        <Pressable accessibilityRole="button" accessibilityLabel="搜索本 Dot" testID="dot-search-open"
+            onPress={onDotSearch} style={({ pressed }) => [styles.backButton, Platform.OS === 'web' && styles.webDotControl,
+                pressed && styles.controlPressed]}>
+            <MobileGlassSurface enabled={glassEnabled} interactive material="static" intensity={76} style={styles.backButtonGlass}>
+                <Ionicons name="search" size={23} color={theme.colors.header.tint} />
+            </MobileGlassSurface>
+        </Pressable>
+    );
+
     if (Platform.OS === 'web') {
         return (
             <View style={[styles.container, { paddingTop: insets.top, backgroundColor: theme.colors.header.background }]}>
                 <View style={styles.contentWrapper}>
                     <View style={[styles.webContent, { height: headerHeight }]}>
                         {showBackButton && (
-                            <Pressable onPress={onBackPress} hitSlop={15} style={styles.webBackButton}>
+                            <Pressable onPress={onBackPress} hitSlop={onDotSearch ? 0 : 15} style={onDotSearch ? styles.webDotControl : styles.webBackButton}>
                                 <Ionicons name="arrow-back" size={24} color={theme.colors.header.tint} />
                             </Pressable>
                         )}
@@ -225,6 +238,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                         >
                             {titleBody}
                         </Pressable>
+                        {searchButton}
                         {rightSlot ? <View style={styles.webRightSlot}>{rightSlot}</View> : null}
                     </View>
                 </View>
@@ -282,7 +296,9 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                 </View>
             )}
             <View style={styles.contentWrapper}>
-                <View style={[styles.content, { height: contentHeight }]}>
+                <View style={[styles.content, { height: contentHeight }, onDotSearch && {
+                    paddingHorizontal: HEADER_HORIZONTAL_PADDING + Math.max(insets.left, insets.right),
+                }]}>
                     {showBackButton && (
                         <Pressable
                             onPress={onBackPress}
@@ -326,6 +342,7 @@ export const ChatHeaderView: React.FC<ChatHeaderViewProps> = ({
                             {nativeTitle}
                         </View>
                     )}
+                    {searchButton}
                     {rightSlot ? (
                         <MobileGlassSurface
                             enabled={glassEnabled}
@@ -496,6 +513,9 @@ const styles = StyleSheet.create((theme) => ({
         gap: 8,
         marginLeft: 12,
         flexShrink: 0,
+    },
+    webDotControl: {
+        width: 44, height: 44, justifyContent: 'center', alignItems: 'center',
     },
     webBackButton: {
         paddingHorizontal: 8,

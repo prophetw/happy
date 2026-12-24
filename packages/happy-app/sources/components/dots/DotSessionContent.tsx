@@ -1,3 +1,4 @@
+import { DotSearch } from './DotSearch';
 import { DotTaskTiming } from './DotTaskTiming';
 import { canSupplement, DotWorkSupplement } from './DotWorkSupplement';
 import { DotWorkReport } from './DotWorkReport';
@@ -104,7 +105,8 @@ export type DotComposerDispatchBridge = {
 };
 
 /** Keep Happy's real conversation mounted while its host-backed work/memory panel changes. */
-export function DotSessionContent({ session, metadata, active, children, topInset = 0, retired = false, simple = false }: {
+export function DotSessionContent({ session, metadata, active, children, search, topInset = 0, retired = false, simple = false }: {
+    search?: { close: () => void; workspaceLink: React.ReactNode };
     simple?: boolean;
     session: Pick<Session, 'id' | 'presence'>; metadata: DotMetadata; active: boolean; retired?: boolean;
     children: (request: { id: string; text: string } | null, dotDispatch?: DotComposerDispatchBridge) => React.ReactNode; topInset?: number;
@@ -222,9 +224,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     const selectedTask = workItem?.id === taskId ? workItem : undefined;
     // One sheet owns both the loading state and the loaded task so iOS never has to
     // present a second modal while the first is still being dismissed.
-    const workSheetRow = selectedTask ?? (workView ? selectedRow : undefined);
+    const [searchTask, setSearchTask] = React.useState<{ id: string; title: string }>();
+    const workSheetRow = selectedTask ?? (workView ? selectedRow : undefined) ?? (searchTask?.id === taskId ? searchTask : undefined);
     const closeWorkTask = () => {
         setTaskId(null);
+        setSearchTask(undefined);
         if (workView) void data.selectWorkTask();
     };
     const [releasedWorkspace, setReleasedWorkspace] = React.useState<{ scope:object; taskId:string }>();
@@ -282,7 +286,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         memoryAttempt.current = null; setMemoryEdit(null); setMemoryOpen(false); setMemoryBusy(false); setMemoryUnknown(false); setMemoryError(null);
         memoryConflictDrafts.current.clear();
         setNotice(null); setDiagnosticMode(null); setMemoryTarget(null);
-        setTaskId(null); setShowTools(false); setShowHistory(false); setWorkFilter(''); setShowDeliveries(false);
+        setSearchTask(undefined); setTaskId(null); setShowTools(false); setShowHistory(false); setWorkFilter(''); setShowDeliveries(false);
         setShowTaskDetails(false); setManagingConnections(false);
         setWorkBusy(null); setWorkFeedback(null);
     }, [memoryBinding]);
@@ -393,10 +397,11 @@ export function DotSessionContent({ session, metadata, active, children, topInse
     // mistaken for the page or another tab: weight and color move with it too.
     const tabButton = (label: string, selected: boolean, onPress: () => void, grow = false, disabled = false) => <Pressable key={label}
         accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected, disabled }} onPress={onPress} disabled={disabled}
-        style={[button, { paddingHorizontal: 10, paddingVertical: 8, alignItems: 'center',
+        style={[button, { paddingHorizontal: grow && width < 380 ? 4 : 10, paddingVertical: 8, alignItems: 'center',
             backgroundColor: selected ? colors.surfaceSelected : 'transparent' }, grow && { flexGrow: 1 }]}>
         <Text style={selected ? [body, { fontWeight: '600' as const }] : [body, { color: colors.textSecondary }]}>{label}</Text></Pressable>;
     const toConversation = (text: string) => {
+        search?.close();
         setComposeRequest({ id: `${session.id}:${Date.now()}`, text });
         setTab('chat'); closeWorkTask(); setMemoryOpen(false); if (!memoryAttempt.current) setMemoryEdit(null);
         setNotice('已放入对话输入框。核对后发送，结果会回到这个 Dot。');
@@ -985,7 +990,16 @@ export function DotSessionContent({ session, metadata, active, children, topInse
         </>}
         {(data.error || error) && <Text accessibilityRole="alert" style={body}>{data.error || error}</Text>}
     </View>;
+    const searching = search && !retired && memoryBindingIsCurrent();
     return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, paddingTop: topInset }}>
+        {searching && <DotSearch sessionId={session.id} metadata={metadata}
+            active={active} isCurrent={() => memoryBindingIsCurrent() && memoryCurrent.current.active}
+            onClose={search.close} onTask={task => {
+                if (!memoryIsCurrent()) { setNotice('工作台绑定已变化，请刷新后重试。'); search.close(); return; }
+                setSearchTask(task); setTaskId(task.id); setShowTaskDetails(false);
+                void data.selectWorkTask(task.id);
+            }}>{search.workspaceLink}</DotSearch>}
+        <View style={{ flex: 1, minHeight: 0, display: searching ? 'none' : 'flex' }}>
         {managingConnections && active && <DotsConnectionsPanel key={`${session.id}:${metadata.dotId}`} sessionId={metadata.workspaceSessionId} workspaceId={metadata.workspaceId} dotId={metadata.dotId} onClose={() => setManagingConnections(false)} />}
         {wide ? <View style={{ alignItems: 'flex-end', paddingHorizontal: 16 }}>{action(expanded ? '收起工作栏' : '展开工作栏', () => setExpanded(value => !value))}</View>
             : <View accessibilityRole="tablist" style={{ flexDirection: 'row', flexWrap: 'wrap', padding: 8, gap: 4 }}>
@@ -1020,6 +1034,7 @@ export function DotSessionContent({ session, metadata, active, children, topInse
                 </ToolCallRendererContext.Provider>
             </View>
             <View style={{ width: wide ? 320 : '100%', display: wide ? expanded ? 'flex' : 'none' : tab === 'chat' ? 'none' : 'flex', borderLeftWidth: wide ? 1 : 0, borderLeftColor: colors.divider }}>{panel}</View>
+        </View>
         </View>
         {diagnosticMode && active && own && sheet(compactPanel ? '本轮依据' : '诊断详情', () => setDiagnosticMode(null), <>
             {!compactPanel && <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
@@ -1151,8 +1166,8 @@ export function DotSessionContent({ session, metadata, active, children, topInse
             {action('在对话中跟进此工作', () => toConversation(`请跟进当前 Dot 的工作项 ${selectedTask.id}（${selectedTask.title}），说明最新进展和仍需处理的事项。`))}
             {compactPanel && taskDetails}
         </> : <>
-            <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || '正在读取工作详情…'}</Text>
-            {workError && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
+            <Text accessibilityLiveRegion="polite" style={muted}>{data.refreshing ? '正在读取工作详情…' : workError || (searchTask ? '工作详情暂不可用，请重新读取。' : '正在读取工作详情…')}</Text>
+            {(workError || searchTask && !data.refreshing) && action('重试读取详情', () => void data.selectWorkTask(workSheetRow.id), data.refreshing)}
         </>, selectedTask ? { visible: active && !taskRouteAfterDismiss, footer: narrowIos && <>{selectedWorkActions}{selectedWorkFeedback}</>, onDismiss: () => {
             if (!taskRouteAfterDismiss) return;
             setTaskRouteAfterDismiss(null);

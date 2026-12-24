@@ -514,6 +514,13 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
         ? <DotWorkspaceHeaderLink metadata={testloopDots} sessionId={dotSession.id} active={isFocused} />
         : null;
 
+    const phoneDot = !!dotHeaderRight && !isTablet && !isRunningOnMac() && !retiredDot;
+    const searchScope = React.useMemo(() => ({}), [routeBinding, liveDotMetadata?.workspaceId,
+        liveDotMetadata?.kind === 'dot' && liveDotMetadata.dotId, liveDotMetadata?.kind === 'dot' && liveDotMetadata.workspaceSessionId]);
+    const [searching, setSearching] = React.useState<object | null>(null);
+    const showSearch = phoneDot && searching === searchScope;
+    const closeSearch = React.useCallback(() => setSearching(null), []);
+
     const mainContent = (
         <>
             <MobileGlassBackdrop enabled={!isTablet && Platform.OS !== 'web'} />
@@ -575,6 +582,7 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}
                         /> : dotSession && testloopDots?.kind === 'dot' ? <DotSessionContent key={routeId} session={dotSession}
+                            search={showSearch ? { close: closeSearch, workspaceLink: dotHeaderRight } : undefined}
                             metadata={testloopDots} simple={simple} active={isFocused} retired={Boolean(retiredDot)}
                             topInset={contentRunsUnderHeader ? safeArea.top + mobileHeaderHeight + tabStripHeight
                                 + (realtimeStatus !== 'disconnected' ? VOICE_PILL_TOTAL_HEIGHT : 0) : 0}>
@@ -641,9 +649,14 @@ export const SessionView = React.memo((props: { id: string; dotExecution?: boole
                         gitChanges={!simple && !testloopDots && headerSession && isDataReady ? headerGit.changes : null}
                         backdropVisible={headerBackdropVisible}
                         extraPathSegment={fileViewPath ?? undefined}
-                        rightSlot={(diffViewOpen || !!fileViewPath) ? headerRightSlot : dotHeaderRight ?? headerRight}
+                        rightSlot={(diffViewOpen || !!fileViewPath) ? headerRightSlot : phoneDot ? null : dotHeaderRight ?? headerRight}
+                        onDotSearch={phoneDot && !fileViewPath && !diffViewOpen ? () => setSearching(showSearch ? null : searchScope) : undefined}
                         onTitlePress={session ? () => router.push(`/session/${session.id}/info`) : undefined}
-                        onBackPress={() => router.back()}
+                        onBackPress={showSearch ? closeSearch : () => {
+                            if (phoneDot && !router.canGoBack() && testloopDots?.kind === 'dot') {
+                                router.replace({ pathname: '/dots', params: { workspace: testloopDots.workspaceSessionId } });
+                            } else router.back();
+                        }}
                     />
                     {/* The strip goes by the route, which is where a chat that
                         does not exist yet still has a chip of its own. */}

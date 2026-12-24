@@ -25,7 +25,7 @@ vi.mock('expo-crypto', () => ({ randomUUID: () => 'id' }));
 vi.mock('expo-notifications', () => ({}));
 vi.mock('react-native', () => ({ Platform: { OS: 'ios' }, AppState: { currentState: 'active', addEventListener: vi.fn() } }));
 vi.mock('@/utils/platform', () => ({ isRunningOnMac: () => false }));
-vi.mock('@/sync/apiSocket', () => ({ apiSocket: { request: mocks.request }, getCurrentAppState: () => 'active', getHappyClientId: () => 'test' }));
+vi.mock('@/sync/apiSocket', () => ({ apiSocket: { request: mocks.request, onMessage: vi.fn(), onStatusChange: vi.fn(), onReconnected: vi.fn(), recovered: true }, getCurrentAppState: () => 'active', getHappyClientId: () => 'test' }));
 vi.mock('@/sync/webTabTitle', () => ({ notifyUnreadMessage: vi.fn() }));
 vi.mock('@/sync/encryption/encryption', () => ({ Encryption: class {} }));
 vi.mock('@/sync/encryption/artifactEncryption', () => ({ ArtifactEncryption: class {} }));
@@ -679,5 +679,81 @@ describe('history recovery and live batches', () => {
         expect(mocks.request).toHaveBeenCalledOnce();
         expect(mocks.request.mock.calls[0][0]).toContain('after_seq=100');
         expect(engine.sessionLastSeq.get('a')).toBe(102);
+    });
+});
+
+describe('native home discovery', () => {
+    beforeEach(() => {
+        engine.credentials = { token: 'isolated', secret: 'fixture' };
+        engine.encryption.initializeMachines = vi.fn();
+        engine.encryption.getMachineEncryption = vi.fn();
+        Object.assign(mocks.state, {
+            isDataReady: true, sessionsReadError: false, sessions: {}, machines: {}, settingsVersion: null,
+            machineDirectory: 'loading',
+            applyMachines(rows: any[]) { mocks.state.machines = Object.fromEntries(rows.map(row => [row.id, row])); },
+        });
+    });
+
+    it('waits for a successful empty response even if sessions finish first', async () => {
+        const { confirmedEmptyAccount } = await import('./sessionRead');
+        let release!: () => void;
+        vi.stubGlobal('fetch', () => new Promise(resolve => { release = () => resolve({ ok: true, json: async () => [] }); }));
+        const pending = engine.refreshMachines();
+        expect(confirmedEmptyAccount(mocks.state)).toBe(false);
+        release();
+        await pending;
+        expect(confirmedEmptyAccount(mocks.state)).toBe(true);
+        expect(confirmedEmptyAccount({ ...mocks.state, sessions: { archived: {} } })).toBe(false);
+        expect(confirmedEmptyAccount({ ...mocks.state, sessionsReadError: true })).toBe(false);
+        expect(confirmedEmptyAccount({ ...mocks.state, isDataReady: false })).toBe(false);
+    });
+
+    it.each([401, 503, 200])('does not pair after HTTP %s or malformed data, recovers an offline computer without sessions', async status => {
+        const { confirmedEmptyAccount } = await import('./sessionRead');
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce({ ok: status === 200, status, json: async () => ({}) })
+            .mockResolvedValueOnce({ ok: true, json: async () => [{ id: 'computer', active: false }] }));
+        await engine.refreshMachines();
+        expect(mocks.state.machineDirectory).toBe(status === 401 ? 'unauthorized' : 'error');
+        expect(confirmedEmptyAccount(mocks.state)).toBe(false);
+        await engine.refreshMachines();
+        expect(mocks.state.machineDirectory).toBe('ready');
+        expect(mocks.state.machines.computer.active).toBe(false);
+        expect(confirmedEmptyAccount(mocks.state)).toBe(false);
+    });
+
+    it('refetches a discarded machine GET on a recovered native socket without waiting for another foreground', async () => {
+        const { apiSocket } = await import('./apiSocket');
+        engine.subscribeToUpdates();
+        const status = vi.mocked(apiSocket.onStatusChange).mock.calls.at(-1)![0];
+        let finish!: () => void;
+        vi.stubGlobal('fetch', vi.fn()
+            .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(Response.json([])); }))
+            .mockResolvedValueOnce(Response.json([{ id: 'linked', active: true }])));
+        const first = engine.refreshMachines();
+        status('disconnected');
+        finish();
+        await first;
+        expect(mocks.state.machineDirectory).toBe('error');
+        status('connected');
+        await engine.machinesSync.awaitQueue();
+        expect(mocks.state.machineDirectory).toBe('ready');
+        expect(Object.keys(mocks.state.machines)).toEqual(['linked']);
+    });
+
+    it('bounds a hanging read and ignores late snapshots after a change of account', async () => {
+        vi.useFakeTimers();
+        let finish!: () => void;
+        vi.stubGlobal('fetch', () => new Promise(resolve => { finish = () => resolve({ ok: true, json: async () => [] }); }));
+        const stuck = engine.refreshMachines();
+        await vi.advanceTimersByTimeAsync(8100);
+        await stuck;
+        expect(mocks.state.machineDirectory).toBe('error');
+        finish();
+        const old = engine.refreshMachines();
+        engine.credentials = { token: 'other' };
+        finish();
+        await old;
+        expect(mocks.state.machineDirectory).toBe('loading');
+        expect(mocks.state.machines).toEqual({});
     });
 });

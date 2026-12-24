@@ -27,7 +27,7 @@ vi.mock('react-native', async () => {
         },
     };
 });
-vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0 }) }));
+vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, left: 0, right: 0, bottom: 0 }) }));
 vi.mock('@/utils/platform', () => ({ isRunningOnMac: () => false }));
 vi.mock('@/utils/responsive', () => ({ useHeaderHeight: () => 52, useIsTablet: () => state.tablet }));
 vi.mock('@/components/layout', () => ({ layout: { maxWidth: 800, headerMaxWidth: 800 } }));
@@ -214,4 +214,19 @@ describe('ChatHeaderView segmented execution title', () => {
         expect(texts(renderer)).toEqual(['Dot 自研']);
         expect(textByTestId(renderer, 'chat-header-title-project')).toBeUndefined();
     });
+});
+
+it.each(['ios', 'android', 'web'])('gives phone Dot search one control with a centred title on %s', platform => {
+    state.platform = platform;
+    const onDotSearch = vi.fn();
+    const view = render(React.createElement(ChatHeaderView, { title: '很长的助理名称', onDotSearch, onBackPress: vi.fn() }));
+    const control = view.root.findAllByType('Pressable').find((node: any) => node.props.testID === 'dot-search-open');
+    expect(control.props.accessibilityLabel).toBe('搜索本 Dot');
+    expect(control.findAllByType('Glass')).toHaveLength(1);
+    const size = flattenStyle(control.props.style({ pressed: false }));
+    expect(size.width).toBeGreaterThanOrEqual(44);
+    expect(size.height).toBeGreaterThanOrEqual(44);
+    expect(flattenStyle(textByTestId(view, 'chat-header-title').props.style).textAlign).toBe('center');
+    act(() => control.props.onPress());
+    expect(onDotSearch).toHaveBeenCalledOnce();
 });

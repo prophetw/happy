@@ -34,3 +34,16 @@ export async function retrySessionRead(read: () => Promise<void>, current: () =>
     }
     return false;
 }
+
+export type MachineDirectoryState = 'loading' | 'ready' | 'error' | 'unauthorized';
+
+export function confirmedEmptyAccount(state: {
+    isDataReady: boolean;
+    sessionsReadError: boolean;
+    machineDirectory: MachineDirectoryState;
+    machines: object;
+    sessions: object;
+}): boolean {
+    return state.isDataReady && !state.sessionsReadError && state.machineDirectory === 'ready'
+        && !Object.keys(state.machines).length && !Object.keys(state.sessions).length;
+}

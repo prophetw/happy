@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { View, ActivityIndicator, NativeScrollEvent, NativeSyntheticEvent } from 'react-native';
+import { Pressable, Text, View, ActivityIndicator, NativeScrollEvent, NativeSyntheticEvent } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { sync } from '@/sync/sync';
 import { SessionsList } from './SessionsList';
 import { EmptyMainScreen } from './EmptyMainScreen';
 import { ProjectHomeList } from './ProjectHomeList';
@@ -65,7 +66,26 @@ export const SessionsListWrapper = React.memo(({
     const groupByProject = useSetting('sessionListGrouping') === 'project';
     const styles = stylesheet;
 
+    const directory = storage(state => state.machineDirectory);
     const readError = storage(state => state.sessionsReadError);
+    // Never fall through to EmptyMainScreen's installation instructions during discovery.
+    if (!sessionListViewData?.length && !machines.length && (directory !== 'ready' || hasArchivedSessions)) {
+        const loading = directory === 'loading' && !readError;
+        return <View style={[styles.loadingContainer, { paddingHorizontal: 24, paddingTop: topContentInset }]}>
+            {loading && <ActivityIndicator color={theme.colors.textSecondary} />}
+            <Text accessibilityLiveRegion="polite" style={{ textAlign: 'center', color: theme.colors.textSecondary }}>
+                {loading ? '正在同步电脑和会话…' : directory === 'unauthorized' ? '无法验证登录状态，请检查服务器和账号。'
+                    : directory === 'ready' ? '当前没有可用的电脑。' : '暂时无法同步电脑和会话，请检查网络连接。'}
+            </Text>
+            {!loading && <Pressable accessibilityRole="button" style={{ padding: 14 }}
+                onPress={() => { void sync.refreshMachines(); void sync.refreshSessions(); }}>
+                <Text style={{ color: theme.colors.textLink }}>重新同步</Text>
+            </Pressable>}
+            {hasArchivedSessions && <Pressable accessibilityRole="button" style={{ padding: 14 }} onPress={() => setHideArchivedSessions(false)}>
+                <Text style={{ color: theme.colors.textLink }}>显示休眠会话</Text>
+            </Pressable>}
+        </View>;
+    }
     if (readError && !sessionListViewData?.length) {
         return <View style={styles.loadingContainer}><SessionReadError /></View>;
     }

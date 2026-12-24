@@ -1,3 +1,4 @@
+import { confirmedEmptyAccount, type MachineDirectoryState } from './sessionRead';
 import { create } from "zustand";
 import { messagePlanMode } from './messagePlanMode';
 import { useShallow } from 'zustand/react/shallow'
@@ -324,6 +325,7 @@ interface StorageState {
     socketLastDisconnectedAt: number | null;
     isDataReady: boolean;
     sessionsReadError: boolean;
+    machineDirectory: MachineDirectoryState;
     messageReadErrors: ReadonlySet<string>;
     nativeUpdateStatus: { available: boolean; updateUrl?: string } | null;
     applySessions: (sessions: (Omit<Session, 'presence'> & { presence?: "online" | number })[]) => void;
@@ -555,6 +557,7 @@ export const storage = create<StorageState>()((set, get) => {
         socketLastDisconnectedAt: null,
         isDataReady: false,
         sessionsReadError: false,
+        machineDirectory: 'loading',
         messageReadErrors: new Set<string>(),
         nativeUpdateStatus: null,
         unreadSessionIds: new Set<string>(),
@@ -2084,6 +2087,11 @@ export function useSessionFileCache(sessionId: string, filePath: string) {
 
 export function useAppIsActive(): boolean {
     return storage(state => state.appIsActive);
+}
+
+// Session readiness alone says nothing about the independently read machine directory.
+export function useConfirmedEmptyAccount() {
+    return storage(confirmedEmptyAccount);
 }
 
 export function useIsDataReady(): boolean {

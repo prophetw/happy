@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useLocalSearchParams, Stack, useRouter } from "expo-router";
-import { Text, View, ActivityIndicator } from "react-native";
+import { Text, View, ActivityIndicator, ScrollView } from "react-native";
 import { useMessage, useSession, useSessionMessages } from "@/sync/storage";
 import { sync } from '@/sync/sync';
 import { Deferred } from "@/components/Deferred";
@@ -107,19 +107,13 @@ function FullView(props: { message: Message; metadata: Metadata | null; focusFil
     if (props.message.kind === 'tool-call') {
         return <ToolFullView tool={props.message.tool} metadata={props.metadata} messages={props.message.children} focusFile={props.focusFile} />
     }
-    if (props.message.kind === 'agent-text') {
+    if (props.message.kind === 'agent-text' || props.message.kind === 'user-text') {
+        const text = props.message.kind === 'user-text' ? props.message.displayText || props.message.text : props.message.text;
         return (
-            <View style={styles.fullViewContainer}>
-                <Text style={styles.messageText}>{props.message.text}</Text>
-            </View>
-        )
-    }
-    if (props.message.kind === 'user-text') {
-        return (
-            <View style={styles.fullViewContainer}>
-                <Text style={styles.messageText}>{props.message.text}</Text>
-            </View>
-        )
+            <ScrollView style={styles.fullViewContainer}>
+                <Text selectable style={styles.messageText}>{text}</Text>
+            </ScrollView>
+        );
     }
     return null;
 }

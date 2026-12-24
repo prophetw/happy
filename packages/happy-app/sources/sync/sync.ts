@@ -286,9 +286,10 @@ class Sync {
         // Machine discovery runs independently and must not delay the list.
         this.sessionsSync = new InvalidateSync(async () => {
             const scope = this.credentials;
-            const current = () => !!scope && this.credentials === scope;
+            const endpoint = getServerUrl();
+            const current = () => !!scope && this.credentials === scope && endpoint === getServerUrl();
             if (storage.getState().sessionsReadError) storage.setState({ sessionsReadError: false });
-            const ok = await retrySessionRead(this.fetchSessions, current);
+            const ok = await retrySessionRead(() => readWithDeadline(signal => this.fetchSessions(undefined, signal), undefined, 20000), current);
             if (!current()) return;
             if (!ok) storage.setState({ sessionsReadError: true });
             else if (!storage.getState().isDataReady) storage.getState().applyReady();
@@ -2279,26 +2280,38 @@ class Sync {
 
         const read = ++this.machineRead;
         const credentials = this.credentials;
+        const endpoint = getServerUrl();
+        const current = () => read === this.machineRead && credentials === this.credentials && endpoint === getServerUrl();
+        if (storage.getState().machineDirectory !== 'ready') storage.setState({ machineDirectory: 'loading' });
+        try {
+            await readWithDeadline(signal => this.readMachines(endpoint, credentials, () => current() && !signal.aborted, signal));
+            if (current()) storage.setState({ machineDirectory: 'ready' });
+        } catch (error) {
+            if (!current()) return;
+            const unauthorized = error instanceof SessionDirectoryHttpError && (error.status === 401 || error.status === 403);
+            storage.setState({ machineDirectory: unauthorized ? 'unauthorized' : 'error' });
+            log.log('Machine directory unavailable: ' + String(error));
+        }
+    };
+
+    private async readMachines(API_ENDPOINT: string, credentials: AuthCredentials, current: () => boolean, signal: AbortSignal) {
         const initial = storage.getState().machines;
-        console.log('📊 Sync: Fetching machines...');
-        const API_ENDPOINT = getServerUrl();
+        const encryption = this.encryption;
         const response = await fetch(`${API_ENDPOINT}/v1/machines`, {
-            cache: 'no-store',
+            cache: 'no-store', signal,
             headers: {
-                'Authorization': `Bearer ${this.credentials.token}`,
+                'Authorization': `Bearer ${credentials.token}`,
                 'Content-Type': 'application/json',
                 'X-Happy-Client': getHappyClientId(),
             }
         });
 
-        if (!response.ok) {
-            console.error(`Failed to fetch machines: ${response.status}`);
-            return;
-        }
-
+        if (!response.ok) throw new SessionDirectoryHttpError('Machine directory unavailable', response.status);
         const data = await response.json();
-        console.log(`📊 Sync: Fetched ${Array.isArray(data) ? data.length : 0} machines from server`);
-        if (read !== this.machineRead || credentials !== this.credentials || API_ENDPOINT !== getServerUrl()) return;
+        if (!Array.isArray(data) || data.some(m => !m || typeof m.id !== 'string' || !m.id)) {
+            throw new Error('Invalid machine directory');
+        }
+        if (!current()) return;
         const machines = data as Array<{
             id: string;
             metadata: string;
@@ -2329,12 +2342,13 @@ class Sync {
             if (machine.dataEncryptionKey) {
                 let decryptedKey: Uint8Array | null = null;
                 try {
-                    decryptedKey = await this.encryption.decryptEncryptionKey(machine.dataEncryptionKey);
+                    decryptedKey = await encryption.decryptEncryptionKey(machine.dataEncryptionKey);
                 } catch (error) {
                     console.error(`Failed to decrypt data encryption key for machine ${machine.id}:`, error);
                 }
                 if (decryptedKey) {
                     machineKeysMap.set(machine.id, decryptedKey);
+                    if (!current()) return;
                     this.machineDataKeys.set(machine.id, decryptedKey);
                 } else {
                     console.error(`Failed to decrypt data encryption key for machine ${machine.id} - keeping machine with undecryptable metadata`);
@@ -2345,10 +2359,11 @@ class Sync {
             }
         }
 
+        if (!current()) return;
         // Initialize machine encryptions. Guard so an init failure cannot
         // reject the whole sync and wipe the machine list.
         try {
-            await this.encryption.initializeMachines(machineKeysMap);
+            await encryption.initializeMachines(machineKeysMap);
         } catch (error) {
             console.error('Failed to initialize machine encryptions:', error);
         }
@@ -2360,8 +2375,9 @@ class Sync {
         const decryptedMachines: Machine[] = [];
 
         for (const machine of machines) {
+            if (!current()) return;
             try {
-                const machineEncryption = this.encryption.getMachineEncryption(machine.id);
+                const machineEncryption = encryption.getMachineEncryption(machine.id);
 
                 // Use machine-specific encryption (which handles fallback internally)
                 const metadata = machineEncryption && machine.metadata
@@ -2406,7 +2422,7 @@ class Sync {
         // a populated store with an empty result. An empty list here almost
         // always means a transient fetch/decrypt problem, not "user has no
         // machines"; destroying good state would blank /new until restart.
-        if (read !== this.machineRead || credentials !== this.credentials || API_ENDPOINT !== getServerUrl()) return;
+        if (!current()) return;
         const existingMachines = storage.getState().machines;
         const existingMachineCount = Object.keys(existingMachines).length;
         if (decryptedMachines.length === 0 && existingMachineCount > 0) {
@@ -3274,9 +3290,14 @@ class Sync {
         // healthy cold-start GET, or a fresh GET started after a network switch.
         let interrupted: AbortController | undefined;
         apiSocket.onStatusChange(status => {
-            if (status === 'connected' && apiSocket.recovered && Platform.OS === 'web') this.machinesSync.invalidate();
+            if (status === 'connected' && apiSocket.recovered) {
+                this.machinesSync.invalidate();
+                const state = storage.getState();
+                if (!state.isDataReady || state.sessionsReadError) this.sessionsSync.invalidate();
+            }
             if (status !== 'disconnected') return;
             this.machineRead++;
+            if (storage.getState().machineDirectory !== 'unauthorized') storage.setState({ machineDirectory: 'error' });
             this.presence.reset();
             const id = storage.getState().currentViewingSessionId;
             interrupted = id ? this.historyReads.get(id) : undefined;
@@ -4052,7 +4073,11 @@ export const sync = new Sync();
 let isInitialized = false;
 export async function syncCreate(credentials: AuthCredentials) {
     if (isInitialized) {
-        console.warn('Sync already initialized: ignoring');
+        const existing = sync.getCredentials();
+        if (existing?.token !== credentials.token || existing.secret !== credentials.secret) {
+            // Logout normally reloads the runtime. Never attach a new login to a previous store.
+            throw new Error('请重新打开 Happy 以完成账号切换。');
+        }
         return;
     }
     isInitialized = true;

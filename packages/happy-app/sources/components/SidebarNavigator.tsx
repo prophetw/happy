@@ -4,7 +4,7 @@ import { Drawer } from 'expo-router/drawer';
 import { useIsTablet, useHeaderHeight, useLayoutDimensions } from '@/utils/responsive';
 import { SidebarView } from './SidebarView';
 import { View, Pressable, Platform } from 'react-native';
-import { useAllMachines, useIsDataReady, useLocalSetting, useLocalSettingMutable } from '@/sync/storage';
+import { useConfirmedEmptyAccount, useLocalSetting, useLocalSettingMutable } from '@/sync/storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePathname, useRouter } from 'expo-router';
 import { Image } from 'expo-image';
@@ -25,16 +25,14 @@ const TAURI_HEADER_CONTROL_LEFT = Math.ceil(92 / DEFAULT_APP_ZOOM);
 export const SidebarNavigator = React.memo(() => {
     const auth = useAuth();
     const isTablet = useIsTablet();
-    const isDataReady = useIsDataReady();
-    const machines = useAllMachines({ includeOffline: true });
+    const confirmedEmpty = useConfirmedEmptyAccount();
     const pathname = usePathname();
     const zenMode = useLocalSetting('zenMode');
     const isWeb = Platform.OS === 'web';
     const runningOnMac = isRunningOnMac();
     const showInstallStep = shouldShowFirstRunInstall({
         isAuthenticated: auth.isAuthenticated,
-        isDataReady,
-        machineCount: machines.length,
+        confirmedEmpty,
         isWeb,
         isRunningOnMac: runningOnMac,
     });

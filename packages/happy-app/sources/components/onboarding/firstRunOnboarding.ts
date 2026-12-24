@@ -1,19 +1,16 @@
 export function shouldShowFirstRunInstall({
     isAuthenticated,
-    isDataReady,
-    machineCount,
+    confirmedEmpty,
     isWeb,
     isRunningOnMac,
 }: {
     isAuthenticated: boolean;
-    isDataReady: boolean;
-    machineCount: number;
+    confirmedEmpty: boolean;
     isWeb: boolean;
     isRunningOnMac: boolean;
 }): boolean {
     return isAuthenticated
-        && isDataReady
-        && machineCount === 0
+        && confirmedEmpty
         && !isWeb
         && !isRunningOnMac;
 }
