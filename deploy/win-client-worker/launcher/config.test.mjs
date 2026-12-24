@@ -257,6 +257,10 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(onboardingHtml).toContain('Happy 本机首次配置');
         expect(onboardingHtml).not.toContain('同时申请 Codex YOLO 全权限');
         expect(onboardingHtml).toContain('YOLO（无沙箱、免询问）');
+        expect(onboardingHtml).toContain('value="D:\\native-proj"');
+        expect(onboardingHtml).not.toContain('申请登记本机 Dot');
+        expect(onboardingHtml).not.toContain('btnEnroll');
+        expect(onboardingHtml).toContain('自动完成');
 
         const setupHtml = await (await fetch(`${launcher.origin}/client-setup`)).text();
         expect(setupHtml).toContain('Windows 原生');
@@ -275,6 +279,25 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
         expect(upd.ok).toBe(true);
         expect(upd.config.runtimeMode).toBe('windows');
         expect(upd.config.windowsProjectDir).toBe('D:\\native-proj-2');
+
+        // Clearing the field in an old form must not erase the user's chosen directory.
+        const kept = await (await fetch(`${launcher.origin}/api/local/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: launcher.origin },
+          body: JSON.stringify({ windowsProjectDir: '', skipProbe: true }),
+        })).json();
+        expect(kept.ok).toBe(true);
+        expect(kept.config.windowsProjectDir).toBe('D:\\native-proj-2');
+
+        // Activation requires local mutation headers and a real pairing.
+        const crossActivate = await fetch(`${launcher.origin}/api/local/setup/activate`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' }, body: '{}',
+        });
+        expect(crossActivate.status).toBe(403);
+        const unpairedActivate = await fetch(`${launcher.origin}/api/local/setup/activate`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Origin: launcher.origin, 'X-Happy-Local': '1' }, body: '{}',
+        });
+        expect(await unpairedActivate.json()).toMatchObject({ ok: false, errorCode: 'SETUP_INCOMPLETE' });
 
         // Old installers could persist completion even after worker startup failed.
         const rootLocation = async () => (await fetch(launcher.origin, { redirect: 'manual' })).headers.get('location');
@@ -301,6 +324,31 @@ describe('Windows launcher POST /api/local/config normalization & persistence', 
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('derives a legacy Windows project path from wslProjectDir when upgrading an old config', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'happy-launcher-project-'));
+    try {
+      const installDir = join(root, 'install');
+      const webDir = join(installDir, 'web');
+      const configPath = join(installDir, 'config.json');
+      mkdirSync(webDir, { recursive: true });
+      writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><head></head><body>ok</body></html>');
+      const freePort = await getFreePort();
+      writeFileSync(configPath, JSON.stringify({
+        version: 2, runtimeMode: 'windows', instanceName: 'legacy-upgrade', port: freePort,
+        remoteOrigin: 'https://relay.example.com:7100', relayPath: '/home-relay', controlPath: '/happy-control',
+        relayURL: 'https://relay.example.com:7100/home-relay', formalWebUrl: 'https://relay.example.com:7100/happy/',
+        wslProjectDir: '/mnt/d/legacy-workspace',
+      }, null, 2) + '\n');
+      const launcher = await startLauncher({ configPath, webDir, port: freePort });
+      try {
+        const status = await (await fetch(`${launcher.origin}/api/local/status`)).json();
+        expect(status.config.windowsProjectDir).toBe('D:\\legacy-workspace');
+        const html = await (await fetch(`${launcher.origin}/setup`)).text();
+        expect(html).toContain('value="D:\\legacy-workspace"');
+      } finally { await launcher.stop(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('retries transient Relay 502 once transparently, preserves persistent 502 failures, exposes probeError/ACL diagnosis, and distinguishes optional Control enrollment', async () => {

@@ -1530,6 +1530,7 @@ async function cmdWebPair(cfg, timeoutMs = 180000, { forceRebind = false } = {})
     }
   }
   if (!authorized) throw new Error('PAIR_TIMEOUT');
+  logEvent('PAIR_AUTHORIZED', { authorizedAt: new Date().toISOString() });
 
   const bundle = Buffer.from(authorized.response, 'base64');
   const ephPub = new Uint8Array(bundle.subarray(0, 32));
@@ -1953,6 +1954,186 @@ async function cmdEnroll(cfg, options = {}) {
     machineID: registration.machineID,
     workerFingerprint: enrollment.workerFingerprint,
   });
+}
+
+async function listOwnerEnrollmentsStrict(endpoint, origin, token) {
+  const res = await fetch(`${endpoint}/workers/registrations`, {
+    headers: { Authorization: `Bearer ${token}`, Origin: origin },
+    redirect: 'error',
+    signal: AbortSignal.timeout(12000),
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.ok || !Array.isArray(payload.data)) {
+    throw new Error(`CONTROL_UNAVAILABLE:${payload?.error?.code || res.status}`);
+  }
+  return payload.data;
+}
+
+function sameActivationIdentity(item, registration, fingerprint, userID) {
+  const remote = item?.registration;
+  return Boolean(
+    item && remote
+    && item.userID === userID
+    && remote.userID === userID
+    && item.workerFingerprint === fingerprint
+    && remote.id === registration.id
+    && remote.machineID === registration.machineID
+    && remote.publicKey === registration.publicKey
+    && remote.projects?.length === registration.projects?.length
+    && remote.projects?.every((project, index) =>
+      project?.id === registration.projects?.[index]?.id
+      && project?.directory === registration.projects?.[index]?.directory)
+  );
+}
+
+async function fetchOwnedEnrollment(endpoint, origin, token, id, userID) {
+  const res = await fetch(`${endpoint}/workers/registrations/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${token}`, Origin: origin },
+    redirect: 'error',
+    signal: AbortSignal.timeout(12000),
+  });
+  const payload = await res.json().catch(() => null);
+  if (res.status === 404) return null;
+  if (!res.ok || !payload?.ok || !payload.data) {
+    throw new Error(`CONTROL_UNAVAILABLE:${payload?.error?.code || res.status}`);
+  }
+  if (payload.data.userID !== userID) throw new Error('OWNER_MISMATCH');
+  return payload.data;
+}
+
+function approvalBodyFor(enrollment) {
+  return {
+    digest: enrollment.digest,
+    challenge: enrollment.challenge,
+    ...(enrollment.registration?.launchOptions?.agentSource
+      ? { agentSource: enrollment.registration.launchOptions.agentSource }
+      : {}),
+  };
+}
+
+async function approveOwnedEnrollment(cfg, stateDir, endpoint, origin, token, userID, enrollment) {
+  try {
+    await configureCustomCa(cfg, stateDir);
+    const res = await fetch(`${endpoint}/workers/registrations/${encodeURIComponent(enrollment.id)}/approve`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: origin,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(approvalBodyFor(enrollment)),
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000),
+    });
+    const payload = await res.json().catch(() => null);
+    if (res.ok && payload?.ok && payload.data?.state === 'approved') return payload.data;
+    if (res.status === 409 || payload?.error?.code === 'APPROVAL_REPLAY') {
+      // Another tab or a retried click may already have approved the same request.
+      const observed = await fetchOwnedEnrollment(endpoint, origin, token, enrollment.id, userID);
+      if (observed?.state === 'approved') return observed;
+    }
+    if (res.status === 403 && payload?.error?.code === 'WORKER_REGISTRATION_EXPIRED') {
+      throw new Error('DOT_ENROLLMENT_EXPIRED');
+    }
+    throw new Error(`DOT_APPROVAL_FAILED:${payload?.error?.code || res.status}`);
+  } catch (err) {
+    await configureCustomCa(cfg, stateDir).catch(() => {});
+    throw err;
+  }
+}
+
+async function persistActivatedEnrollment(cfg, stateDir, identity, projectInfo, owner, enrollment) {
+  if (enrollment.state !== 'approved') throw new Error('DOT_APPROVAL_REQUIRED');
+  await writePrivate(join(stateDir, 'enrollment.json'), JSON.stringify(enrollment, null, 2) + '\n');
+  await writePrivate(join(stateDir, 'registration.json'), JSON.stringify(enrollment.registration, null, 2) + '\n');
+  const { statusObj } = await buildStatusSummary({ ...cfg, userID: owner.userID }, stateDir, identity, projectInfo, 'paired');
+  await writeExportedFiles(cfg, enrollment.registration, statusObj, enrollment);
+}
+
+async function cmdActivateDot(cfg, { pairingConfirmed = false } = {}) {
+  if (!IS_WIN) throw new Error('WINDOWS_REQUIRED');
+  const stateDir = ensurePrivateStateDir(cfg);
+  await configureCustomCa(cfg, stateDir);
+  const projectInfo = resolveProjectPath(cfg);
+  const owner = await readPrivateJson(join(stateDir, 'owner.json'));
+  const access = await readPrivateJson(join(stateDir, 'happy', 'access.key'));
+  if (!owner?.userID || !access?.token) throw new Error('WORKER_NOT_PAIRED_BEFORE_ENROLL');
+  const endpoint = cfg.controlEndpoint || `${cfg.remoteOrigin}${cfg.controlPath || '/happy-control'}/v1`;
+  if (!/^https?:\/\//i.test(endpoint)) throw new Error('CONTROL_NOT_CONFIGURED');
+  const origin = new URL(endpoint).origin;
+  const identity = await loadOrCreateIdentity(stateDir);
+  const fingerprint = createHash('sha256').update(identity.publicKey).digest('hex');
+  const registration = await buildRegistration({ ...cfg, userID: owner.userID }, identity, projectInfo, stateDir);
+  registration.launchOptions = codexEnrollmentPolicy(registration.launchOptions, false, false);
+
+  const finish = async (enrollment, reused) => {
+    if (!sameActivationIdentity(enrollment, registration, fingerprint, owner.userID)) {
+      throw new Error('DOT_ENROLLMENT_IDENTITY_MISMATCH');
+    }
+    if (enrollment.state !== 'approved') throw new Error('DOT_APPROVAL_REQUIRED');
+    await persistActivatedEnrollment(cfg, stateDir, identity, projectInfo, owner, enrollment);
+    logEvent('DOT_ACTIVATED', {
+      enrollmentID: enrollment.id,
+      workerID: registration.id,
+      machineID: registration.machineID,
+      reused,
+    });
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      enrollmentId: enrollment.id,
+      state: enrollment.state,
+      workerID: registration.id,
+      machineID: registration.machineID,
+      userID: owner.userID,
+      effectiveProjectDir: projectInfo.effectiveProjectDir,
+      reused,
+    }) + '\n');
+  };
+
+  const ensureApproved = async (item, reused) => {
+    if (item.state === 'approved') return finish(item, reused);
+    if (item.state === 'pending') {
+      const approved = await approveOwnedEnrollment(cfg, stateDir, endpoint, origin, access.token, owner.userID, item);
+      return finish(approved, reused);
+    }
+    return null;
+  };
+
+  const localEnrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  if (localEnrollment?.id) {
+    const remote = await fetchOwnedEnrollment(endpoint, origin, access.token, localEnrollment.id, owner.userID);
+    if (remote && sameActivationIdentity(remote, registration, fingerprint, owner.userID)) {
+      if (remote.state === 'approved') return await finish(remote, true);
+      if (remote.state === 'pending') return await ensureApproved(remote, true);
+      if (remote.state === 'revoked' || remote.state === 'rejected') {
+        if (!pairingConfirmed) throw new Error('DOT_APPROVAL_REVOKED');
+      } else if (remote.state === 'expired') {
+        if (!pairingConfirmed) throw new Error('DOT_ENROLLMENT_EXPIRED');
+      }
+    }
+  }
+
+  const items = await listOwnerEnrollmentsStrict(endpoint, origin, access.token);
+  const owned = items.filter(item => item?.userID === owner.userID && sameActivationIdentity(item, registration, fingerprint, owner.userID));
+  const approved = owned.find(item => item.state === 'approved');
+  if (approved) return await finish(approved, true);
+  const pending = owned.find(item => item.state === 'pending');
+  if (pending) return await ensureApproved(pending, true);
+  const blocked = owned.find(item => item.state === 'revoked' || item.state === 'rejected');
+  if (blocked && !pairingConfirmed) throw new Error('DOT_APPROVAL_REVOKED');
+
+  // No reusable pending/approved record. A fresh explicit pairing may replace a
+  // previously revoked registration with a new record; ordinary refreshes never do.
+  await cmdEnroll(cfg, {});
+  const created = await readPrivateJson(join(stateDir, 'enrollment.json'));
+  if (!created?.id) throw new Error('DOT_ENROLLMENT_MISSING');
+  if (!sameActivationIdentity(created, registration, fingerprint, owner.userID)) {
+    throw new Error('DOT_ENROLLMENT_IDENTITY_MISMATCH');
+  }
+  if (created.state === 'approved') return await finish(created, false);
+  if (created.state !== 'pending') throw new Error(`DOT_ENROLLMENT_STATE:${created.state}`);
+  const approvedNew = await approveOwnedEnrollment(cfg, stateDir, endpoint, origin, access.token, owner.userID, created);
+  return await finish(approvedNew, false);
 }
 
 async function cmdPair(cfg, accountFile) {
@@ -2461,6 +2642,7 @@ try {
   else if (cmd === 'repair-acl') await cmdRepairAcl(cfg);
   else if (cmd === 'web-pair') await cmdWebPair(cfg, flags['timeout-ms'], { forceRebind: Boolean(flags['force-rebind']) });
   else if (cmd === 'enable-dot') await cmdEnableDot(cfg, flags.account);
+  else if (cmd === 'activate-dot') await cmdActivateDot(cfg, { pairingConfirmed: flags['pairing-confirmed'] === true });
   else if (cmd === 'enroll') await cmdEnroll(cfg, {
     claudeModes: flags['allow-claude-modes'] === true, claudeBypass: flags['allow-claude-bypass'] === true,
     rotateWorkerId: Boolean(flags['rotate-worker-id']), replaceCurrent: Boolean(flags['replace-current']) });
@@ -2476,7 +2658,7 @@ try {
   else if (cmd === 'worker-status') await cmdWorkerStatus(cfg);
   else if (cmd === 'stop-worker') await cmdStopWorker(cfg);
   else if (cmd === 'factory-reset') await cmdFactoryReset(cfg);
-  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|factory-reset> --config <path>');
+  else throw new Error('Usage: worker-bootstrap.mjs <init|probe|repair-acl|web-pair|activate-dot|enroll|set-model-key|list-providers|save-provider|bind-provider|delete-provider|test-provider|pair|run|worker-status|stop-worker|factory-reset> --config <path>');
 } catch (err) {
   logEvent('ERROR', { message: err?.message || String(err) });
   process.stderr.write((err?.stack || String(err)) + '\n');

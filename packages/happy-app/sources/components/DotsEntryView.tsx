@@ -12,6 +12,7 @@ import { sync } from '@/sync/sync';
 import { getServerUrl } from '@/sync/serverConfig';
 import { createTestloopDotsNavigationGuard } from '@/sync/testloopDotsNavigation';
 import { discoverDotsWorkspaces, matchesDotsWorkspace, type DotsWorkspaceChoice } from '@/sync/testloopDotsEntry';
+import { readTestloopDotsMetadata } from '@/sync/testloopDots';
 
 type NavigationOperation = NonNullable<ReturnType<ReturnType<typeof createTestloopDotsNavigationGuard>['begin']>>;
 type EntryState = { scope: object; phase: 'loading' | 'opening' | 'choices' | 'workspace' | 'empty' | 'error';
@@ -35,6 +36,17 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
     const navigation = React.useMemo(createTestloopDotsNavigationGuard, []);
     const inFlight = React.useRef<AbortController | null>(null);
     const [state, setState] = React.useState<EntryState | null>(null);
+    const subscribeDots = React.useCallback((listener: () => void) => storage.subscribe(listener), []);
+    const dotsSignature = React.useSyncExternalStore(subscribeDots, () => {
+        const parts: string[] = [];
+        for (const session of Object.values(storage.getState().sessions)) {
+            const binding = readTestloopDotsMetadata(session.metadata);
+            if (!binding) continue;
+            parts.push([session.id, binding.kind, binding.workspaceId, session.metadataVersion, session.updatedAt, session.active ? 1 : 0].join(':'));
+        }
+        parts.sort();
+        return parts.join('|');
+    }, () => '');
     const sameAccount = React.useCallback(() => !!token && auth.isAuthenticated
         && sync.getCredentials()?.token === token && sync.getCredentials()?.secret === secret
         && getServerUrl() === server, [token, secret, server, auth.isAuthenticated]);
@@ -90,6 +102,20 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
         void refresh();
         return () => { navigation.invalidate(); inFlight.current?.abort(); };
     }, [navigation, refresh]));
+
+    // Local setup creates the workspace session asynchronously. A page opened
+    // just before it syncs must re-check when the workspace appears rather than
+    // leaving a stale "not found" page beside a newly visible sidebar entry.
+    const lastDotsSignature = React.useRef(dotsSignature);
+    React.useEffect(() => {
+        const previous = lastDotsSignature.current;
+        lastDotsSignature.current = dotsSignature;
+        if (dotsSignature === previous) return;
+        const currentView = state?.scope === scope ? state : null;
+        if (!currentView || ['loading', 'opening', 'workspace'].includes(currentView.phase)) return;
+        const timer = setTimeout(() => { void refresh(); }, 150);
+        return () => clearTimeout(timer);
+    }, [dotsSignature, state, scope, refresh]);
 
     const choose = async (choice: DotsWorkspaceChoice) => {
         const operation = navigation.begin();
@@ -261,7 +287,7 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
                                     ID {choice.workspaceId.slice(0, 8)} · 来源 {choice.host || '未知主机'}{choice.path ? ` · ${choice.path}` : ''} · 最近活动 {formatTime(choice.lastActivityAt)}
                                 </Text>
                                 <Text style={{ color: theme.colors.textSecondary, fontSize: 13 }}>
-                                    关联助理 {dotTotal} 个{choice.dotNames.length ? `（${choice.dotNames.join('、')}）` : ''}
+                                    {dotTotal ? `关联助理 ${dotTotal} 个${choice.dotNames.length ? `（${choice.dotNames.join('、')}）` : ''}` : '工作台已创建，尚未创建 Dot'}
                                 </Text>
                             </Pressable>
                             <View style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999,
@@ -308,24 +334,14 @@ export function DotsEntryView({ topContentInset = 0 }: { topContentInset?: numbe
                 );
             })}
         </> : <View style={{ paddingVertical: 20, gap: 14 }}>
-            <Text accessibilityRole={error ? 'alert' : 'header'} style={{ color: theme.colors.text, fontSize: 21, fontWeight: '600' }}>
+            <Text accessibilityRole={error ? 'alert' : 'header'} testID="dots-entry-empty-title" style={{ color: theme.colors.text, fontSize: 21, fontWeight: '600' }}>
                 {error ? '暂时无法读取工作台，请检查网络后重试' : '当前账号尚未找到 Dots 工作台'}
             </Text>
             <Text style={{ color: theme.colors.textSecondary, lineHeight: 22 }}>
                 {error
                     ? '请确认当前账号和服务器，也可以重试查找。'
-                    : '如果还没有配置可用模型或本机执行器，可先前往配置模型供应商，或确认当前账号与服务器后重试查找。'}
+                    : '如果刚在 Windows 本机完成配对或启用 Dot，工作台正在同步，出现后会自动打开，无需重复配对或再点申请登记。已有本机执行器可直接使用，不必额外配置 API Key。'}
             </Text>
-            {!error && (
-                <Pressable
-                    accessibilityRole="button"
-                    testID="dots-entry-providers-btn"
-                    onPress={() => router.push('/settings/providers')}
-                    style={{ alignItems: 'center', padding: 14, borderRadius: 10, borderWidth: 1, borderColor: theme.colors.divider, minHeight: 44 }}
-                >
-                    <Text style={{ color: theme.colors.text, fontWeight: '600' }}>配置大模型供应商 / API Key</Text>
-                </Pressable>
-            )}
         </View>}
         <Pressable accessibilityRole="button" accessibilityLabel="重试查找工作台" testID="dots-entry-retry"
             onPress={() => void refresh()} style={{ alignItems: 'center', padding: 14, borderRadius: 10,

@@ -675,7 +675,12 @@ if ($explicitProjectDir) {
     $ProjectDir = Assert-CanonicalWindowsDir $ProjectDir "ProjectDir"
 } elseif ($hasExistingConfig -and $existingConfig.windowsProjectDir -and -not [string]::IsNullOrWhiteSpace([string]$existingConfig.windowsProjectDir)) {
     $ProjectDir = Assert-CanonicalWindowsDir ([string]$existingConfig.windowsProjectDir) "ProjectDir"
+} elseif ($hasExistingConfig -and $existingConfig.wslProjectDir -and ([string]$existingConfig.wslProjectDir).Trim() -match '^/mnt/([A-Za-z])/(.+)$') {
+    $oldDrive = $matches[1].ToUpperInvariant()
+    $oldRest = ($matches[2] -replace '/', '\')
+    $ProjectDir = Assert-CanonicalWindowsDir ("${oldDrive}:\$oldRest") "ProjectDir"
 } else {
+    # Fresh installs always use the instance workspace, never the unpacked ZIP/download folder.
     $ProjectDir = Assert-CanonicalWindowsDir (Join-Path $InstallDir "workspace") "ProjectDir"
 }
 

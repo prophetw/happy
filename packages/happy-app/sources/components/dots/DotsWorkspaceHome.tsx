@@ -616,7 +616,7 @@ export function DotsWorkspacePanel({ session, workspaceId, active, topInset = 0 
                     <View style={s.choiceField}><DotChoicePicker title="对话推理强度" value={effort} label={effortLabel} choices={effortChoices}
                         disabled={Boolean(formPending) || !effortChoices.length} onSelect={setEffort} /></View>
                     {!modelOptions.length && <Text style={s.muted}>{isLocalHost
-                        ? '当前未读取到单独模型列表，创建后将默认跟随本机已配置模型。'
+                        ? '当前未读取到本机模型目录。已可用的本机 Codex 可直接使用，无需额外 API Key；如尚未连接模型，请从 Windows 本机配置控制台完成 Codex 登录或模型配置后刷新。'
                         : !preferences.value ? '正在等待账号模型设置。'
                         : nativeOptionsFor(activeAgent).length ? '账号可见选项与此宿主的模型、推理档位没有交集。请调整模型设置或选择其他后端。'
                         : '宿主尚未提供模型目录，请等待宿主启动后刷新。'}</Text>}

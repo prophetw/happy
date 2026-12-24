@@ -328,6 +328,10 @@ function readConfig() {
       if (!parsed.runtimeMode) {
         merged.runtimeMode = (parsed.wslDistro && parsed.wslRuntimeDir) ? 'wsl2' : 'windows';
       }
+      if (!merged.windowsProjectDir && typeof merged.wslProjectDir === 'string') {
+        const m = /^\/mnt\/([a-z])\/(.+)$/i.exec(merged.wslProjectDir.trim());
+        if (m) merged.windowsProjectDir = `${m[1].toUpperCase()}:\\${m[2].replace(/\//g, '\\')}`;
+      }
       return merged;
     }
   } catch (err) {
@@ -430,7 +434,8 @@ function mergeLauncherConfig(prev, patch, pkgDefaults, overrides = {}) {
         ? (remoteOrigin ? `${remoteOrigin}/happy/` : '')
         : (prev.formalWebUrl || (remoteOrigin ? `${remoteOrigin}/happy/` : '')));
   const setupCompleted = typeof patch.setupCompleted === 'boolean' ? patch.setupCompleted : Boolean(prev.setupCompleted);
-  const windowsProjectDir = typeof patch.windowsProjectDir === 'string' ? patch.windowsProjectDir.trim() : prev.windowsProjectDir;
+  const requestedProjectDir = typeof patch.windowsProjectDir === 'string' ? patch.windowsProjectDir.trim() : prev.windowsProjectDir;
+  const windowsProjectDir = requestedProjectDir || (prev.windowsProjectDir || '');
   const wslProjectDir = windowsProjectDir ? toWslPath(windowsProjectDir) : (typeof patch.wslProjectDir === 'string' ? patch.wslProjectDir : prev.wslProjectDir);
   const caCertPath = typeof patch.caCertPath === 'string' ? patch.caCertPath.trim() : prev.caCertPath;
   const wslCaCertPath = caCertPath ? toWslPath(caCertPath) : '';
@@ -647,6 +652,9 @@ let pairState = {
   errorCode: '',
   transientWarning: '',
   rebound: false,
+  requestedAt: 0,
+  authorizedAt: 0,
+  pairedAt: 0,
   updatedAt: '',
 };
 let pairChild = null;
@@ -654,6 +662,15 @@ let pairChild = null;
 function extractBootstrapErrorCode(rawMessage) {
   const text = String(rawMessage || '');
   if (/STATE_ACL_EPERM/i.test(text) || /\bEPERM\b/i.test(text)) return 'STATE_ACL_EPERM';
+  if (/\bDOT_APPROVAL_REVOKED\b/.test(text)) return 'DOT_APPROVAL_REVOKED';
+  if (/\bDOT_ENROLLMENT_EXPIRED\b/.test(text)) return 'DOT_ENROLLMENT_EXPIRED';
+  if (/\bDOT_APPROVAL_REQUIRED\b/.test(text)) return 'DOT_APPROVAL_REQUIRED';
+  if (/\bDOT_ENROLLMENT_IDENTITY_MISMATCH\b/.test(text)) return 'DOT_ENROLLMENT_IDENTITY_MISMATCH';
+  if (/\bDOT_ENROLLMENT_STATE:/.test(text)) return 'DOT_ENROLLMENT_STATE';
+  if (/\bDOT_APPROVAL_FAILED:/.test(text)) return 'DOT_APPROVAL_FAILED';
+  if (/\bCONTROL_UNAVAILABLE\b/.test(text)) return 'CONTROL_UNAVAILABLE';
+  if (/\bCONTROL_NOT_CONFIGURED\b/.test(text)) return 'CONTROL_NOT_CONFIGURED';
+  if (/\bOWNER_MISMATCH\b/.test(text)) return 'OWNER_MISMATCH';
   if (/ENROLL_REJECTED:WORKER_ALREADY_REGISTERED/i.test(text)) return 'WORKER_ALREADY_REGISTERED';
   if (/ENROLL_REJECTED:WORKER_REGISTRATION_CONFLICT/i.test(text)) return 'WORKER_REGISTRATION_CONFLICT';
   if (/ENROLL_REJECTED:OWNER_MISMATCH/i.test(text)) return 'OWNER_MISMATCH';
@@ -676,10 +693,15 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
       reject(new Error('REMOTE_ORIGIN_REQUIRED'));
       return;
     }
+    if (!forceRebind && pairChild && ['starting', 'waiting', 'syncing'].includes(pairState.status)) {
+      resolve(pairState);
+      return;
+    }
     if (pairChild) {
       try { pairChild.kill(); } catch {}
       pairChild = null;
     }
+    const startedAt = Date.now();
     const mode = resolveRuntimeMode(cfg);
     const extraPairArgs = forceRebind ? ['--force-rebind'] : [];
     let child;
@@ -727,6 +749,9 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
       errorCode: '',
       transientWarning: '',
       rebound: false,
+      requestedAt: startedAt,
+      authorizedAt: 0,
+      pairedAt: 0,
       updatedAt: new Date().toISOString(),
     };
 
@@ -761,9 +786,20 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
               errorCode: '',
               transientWarning: '',
               rebound: false,
+              requestedAt: pairState.requestedAt || startedAt,
+              authorizedAt: 0,
+              pairedAt: 0,
               updatedAt: new Date().toISOString(),
             };
             if (!settled) { settled = true; clearTimeout(timer); resolve(pairState); }
+          } else if (ev.code === 'PAIR_AUTHORIZED') {
+            pairState = {
+              ...pairState,
+              status: 'syncing',
+              authorizedAt: Date.now(),
+              transientWarning: '',
+              updatedAt: new Date().toISOString(),
+            };
           } else if (ev.code === 'PAIR_POLL_TRANSIENT_ERROR') {
             pairState = {
               ...pairState,
@@ -780,6 +816,7 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
               errorCode: '',
               transientWarning: '',
               rebound: Boolean(ev.rebound),
+              pairedAt: Date.now(),
               updatedAt: new Date().toISOString(),
             };
           } else if (ev.code === 'ERROR') {
@@ -799,7 +836,7 @@ function startWebPairing(cfg, localOrigin, { forceRebind = false } = {}) {
     child.stderr.on('data', chunk => { errBuf += chunk.toString('utf8').slice(0, 1000); });
     child.on('exit', code => {
       if (pairChild === child) pairChild = null;
-      if (pairState.status === 'waiting' || pairState.status === 'starting') {
+      if (pairState.status === 'waiting' || pairState.status === 'starting' || pairState.status === 'syncing') {
         const msg = errBuf.trim() || `EXIT_${code}`;
         pairState = {
           ...pairState,
@@ -1225,8 +1262,11 @@ function readVersionInfo() {
 }
 
 function renderOnboardingHtml(cfg, localOrigin) {
-  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const formalWebUrl = resolveFormalWebUrl(cfg);
+  const esc = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
   const effectiveRelay = cfg.relayURL || (cfg.remoteOrigin ? `${cfg.remoteOrigin}${cfg.relayPath || '/home-relay'}` : '');
   const versionText = readVersionInfo().split('\n')[0] || '';
   return `<!DOCTYPE html>
@@ -1245,6 +1285,7 @@ function renderOnboardingHtml(cfg, localOrigin) {
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #334155; color: #cbd5e1; }
   .ok { background: #166534; color: #dcfce7; }
   .warn { background: #854d0e; color: #fef9c3; }
+  .errb { background: #7f1d1d; color: #fecaca; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
   label { display: block; font-size: 13px; color: #cbd5e1; margin: 8px 0 4px; }
   label.inline { display: flex; align-items: center; gap: 8px; margin-top: 10px; cursor: pointer; }
@@ -1252,69 +1293,83 @@ function renderOnboardingHtml(cfg, localOrigin) {
   button, a.btn { display: inline-block; padding: 8px 14px; border-radius: 6px; border: 0; background: #2563eb; color: #fff; text-decoration: none; font-size: 13px; cursor: pointer; }
   a.btn.secondary, button.secondary { background: #334155; }
   button:disabled { opacity: .5; cursor: not-allowed; }
-  .msg { font-size: 13px; color: #93c5fd; margin-top: 8px; line-height: 1.5; }
+  .msg { font-size: 13px; color: #93c5fd; margin-top: 8px; line-height: 1.5; min-height: 18px; }
   .err { color: #fca5a5; }
   .box { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0f172a; border: 1px solid #334155; font-size: 13px; }
+  .spinner { display: inline-block; width: 12px; height: 12px; margin-right: 6px; border: 2px solid #93c5fd; border-top-color: transparent; border-radius: 50%; vertical-align: -1px; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  details summary { cursor: pointer; color: #93c5fd; font-size: 12px; }
+  .steps { margin: 8px 0 0; padding: 0; list-style: none; font-size: 13px; color: #cbd5e1; }
+  .steps li { padding: 4px 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>Happy 本机首次配置</h1>
-  <div class="sub">日常界面直接使用正式 Happy Web，并跟随站点自动更新。此页面仅用于首次绑定本机 Worker、模型与登记；完成后直接进入正式站点。版本：<code>${esc(versionText)}</code></div>
+  <div class="sub">日常使用正式 Happy Web。这里只需确认站点与工作目录、完成一次账号配对；本机 Dot 授权会自动完成并进入工作台。版本：<code>${esc(versionText)}</code></div>
 
   <div class="card">
     <h2>1. 正式站点与工作目录 <span id="bStep1" class="badge">检查中</span></h2>
-    <label>正式 Happy Web 地址（留空跟随 Relay 域名 /happy/，兼容公网与内网实例）</label>
-    <input id="formalWebUrl" type="text" value="${esc(formalWebUrl)}" placeholder="https://your-domain:7100/happy/" />
-    <label>远端 Relay 地址</label>
-    <input id="relayUrl" type="text" value="${esc(effectiveRelay)}" placeholder="https://your-domain:7100/home-relay/" />
-    <label>授权工作目录（原生 Windows 本地目录）</label>
-    <input id="projectDir" type="text" value="${esc(cfg.windowsProjectDir)}" placeholder="D:\\happy-workspace" />
-    <div class="row">
-      <button class="secondary" onclick="saveInstance()">保存并检测连通性</button>
-    </div>
+    <details id="advancedSite">
+      <summary>站点与目录（默认由安装包和当前实例提供，可修改）</summary>
+      <label>正式 Happy Web 地址</label>
+      <input id="formalWebUrl" type="text" value="${esc(resolveFormalWebUrl(cfg))}" placeholder="https://your-domain:7100/happy/" />
+      <label>Relay 地址</label>
+      <input id="relayUrl" type="text" value="${esc(effectiveRelay)}" placeholder="https://your-domain:7100/home-relay/" />
+      <label>本机授权工作目录（不会自动改成其他目录）</label>
+      <input id="projectDir" type="text" value="${esc(cfg.windowsProjectDir)}" placeholder="例如 D:\\happy-workspace" />
+      <div class="row"><button class="secondary" onclick="saveInstance()">保存并检测连通性</button></div>
+    </details>
+    <div class="row" style="margin-top:8px;"><button class="secondary" onclick="saveInstance()">保存并检测连通性</button></div>
     <div id="msg1" class="msg"></div>
   </div>
 
   <div class="card">
-    <h2>2. 配对本机 Worker 与账号 <span id="bStep2" class="badge">待配对</span></h2>
-    <div class="sub" style="margin:0;">配对链接直达正式站点 <code>/terminal/connect</code>，URL 中不传递账号密钥或长期令牌。</div>
+    <h2>2. 配对本机账号 <span id="bStep2" class="badge">待配对</span></h2>
+    <div class="sub" style="margin:0;">在正式 Happy Web 登录同一账号并确认一次，即可自动完成本机配对与 Dot 授权，无需再次进入「助手连接」批准。</div>
     <div class="row">
-      <button id="btnPair" onclick="startPair()">生成配对链接</button>
-      <a id="pairLink" class="btn secondary" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">在正式 Happy Web 确认绑定</a>
+      <button id="btnPair" onclick="startPair()">配对本机 Worker</button>
+      <a id="pairLink" class="btn secondary" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">在正式 Happy Web 确认配对</a>
     </div>
+    <div id="pairStatus" class="msg" aria-live="polite"></div>
     <div id="msg2" class="msg"></div>
   </div>
 
   <div class="card">
-    <h2>3. 模型登录或 API Key <span id="bStep3" class="badge">待配置</span></h2>
+    <h2>3. 连接对话模型 <span id="bStep3" class="badge">检查中</span></h2>
+    <div class="sub" style="margin:0;">本机已登录的 Codex 可直接使用，不需要额外 API Key；只有尚未登录时才需要选择下面一种方式。</div>
     <div class="row">
-      <button onclick="startCodexLogin()">官方登录 Codex（推荐）</button>
-      <button class="secondary" onclick="toggleKeyForm()">改用 API Key（DeepSeek / OpenAI / 自定义）</button>
+      <button onclick="startCodexLogin()">使用 Codex 账号登录</button>
+      <button class="secondary" onclick="toggleKeyForm()">改用 API Key（高级）</button>
     </div>
     <div id="keyForm" class="box" style="display:none;">
       <label>Base URL</label>
       <input id="apiBase" type="text" value="https://api.deepseek.com" placeholder="https://api.deepseek.com" />
       <label>模型 ID</label>
       <input id="apiModel" type="text" value="deepseek-flash" placeholder="deepseek-flash" />
-      <label>API Key（仅写入本机 NTFS ACL 私有目录）</label>
+      <label>API Key（仅保存在本机私有目录）</label>
       <input id="apiKey" type="password" placeholder="sk-..." />
       <div class="row"><button onclick="saveApiKey()">保存并绑定到 Codex</button></div>
     </div>
-    <div id="msg3" class="msg"></div>
+    <div id="msg3" class="msg" aria-live="polite"></div>
   </div>
 
   <div class="card">
-    <h2>4. 登记权限与进入正式 Happy Web <span id="bStep4" class="badge">待完成</span></h2>
-    <div class="sub" style="margin:0 0 10px;">Codex 权限列表默认提供 Auto、Workspace（沙箱免询问）、Read、Default 和 YOLO（无沙箱、免询问）；默认选中 Default，可在正式 Happy Web「设置 → 派活模型」保存默认值或在对话栏单次指定。</div>
-    <div id="workspaceCandidates" class="box" style="display:none;"></div>
+    <h2>4. 本机 Dot 与工作台 <span id="bStep4" class="badge">等待配对</span></h2>
+    <div id="msg4" class="msg" aria-live="polite">完成账号配对后会自动授权本机 Dot 并启动工作台。</div>
+    <ul class="steps" id="activationSteps">
+      <li id="stepApprove">· 本机 Dot 授权：等待配对</li>
+      <li id="stepWorker">· Worker 与 Dot 工作台：等待授权</li>
+      <li id="stepEnter">· 进入正式 Happy Web：完成后自动进入</li>
+    </ul>
     <div class="row">
-      <button id="btnEnroll" onclick="submitEnroll()">申请登记本机 Dot</button>
-      <a id="approveLink" class="btn secondary" href="${esc(formalWebUrl ? formalWebUrl + 'settings/automation' : '/client-setup')}" target="_blank" rel="noopener noreferrer" style="display:none;">前往正式站点批准登记</a>
-      <button id="btnEnableDot" onclick="enableDotAndOpen()" style="display:none;">启用 Dot 并进入正式站点</button>
+      <button id="btnEnableDot" class="secondary" onclick="maybeAutoEnter(true)" style="display:none;">立即进入正式站点</button>
       <button class="secondary" onclick="finishWorkerOnly()">仅用普通 Worker，直接进入正式站点</button>
     </div>
-    <div id="msg4" class="msg"></div>
+    <details style="margin-top:10px;">
+      <summary>权限说明（高级）</summary>
+      <div class="box">Codex 权限列表默认提供 Auto、Workspace（沙箱免询问）、Read、Default 和 YOLO（无沙箱、免询问）；默认仍为 Default。可在正式 Happy Web「设置 → 派活模型」保存默认值，或在对话栏单次指定。已在本机撤销的登记不会被自动恢复。</div>
+    </details>
   </div>
 
   <div class="row" style="justify-content: space-between; font-size: 12px; color: #94a3b8;">
@@ -1324,16 +1379,151 @@ function renderOnboardingHtml(cfg, localOrigin) {
 </div>
 <script>
 const LOCAL_HDR = { 'Content-Type': 'application/json', 'X-Happy-Local': '1' };
-let pairTimer = null;
-let latestFormal = ${JSON.stringify(formalWebUrl)};
+let latestFormal = ${JSON.stringify(resolveFormalWebUrl(cfg))};
+let currentData = null;
+let pairSnapshot = { status: 'idle' };
+let statusTimer = null;
+let loginTimer = null;
+let pairStarting = false;
+let activating = false;
+let entering = false;
+let autoEntered = false;
+let lastPairedKey = '';
+let lastActivationKey = '';
+let lastActivationFailed = '';
+let activationApproved = false;
+
 function setBadge(id, text, cls) {
   const el = document.getElementById(id);
+  if (!el) return;
   el.textContent = text;
   el.className = 'badge' + (cls ? ' ' + cls : '');
 }
-async function refresh() {
-  const res = await fetch('/api/local/status?probe=0');
-  const data = await res.json();
+function setMsg(id, text, isError) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'msg' + (isError ? ' err' : '');
+}
+function codexReady(st) {
+  const c = st && st.executors && st.executors.codex;
+  return Boolean(c && c.executable && c.authenticated);
+}
+function modelReady(st) {
+  return codexReady(st);
+}
+function enrollmentApproved(st) {
+  return Boolean(st && st.enrollment && st.enrollment.state === 'approved');
+}
+function isPairActive(s) {
+  return s && (s.status === 'starting' || s.status === 'waiting' || s.status === 'syncing');
+}
+function pairErrorText(s) {
+  const code = s.errorCode || '';
+  if (code === 'PAIR_TIMEOUT') return '等待确认超时，请重新生成配对链接并在正式站点确认。';
+  if (code === 'PAIR_ACCOUNT_CONFLICT') return '当前实例已绑定其他账号，已保护原绑定。如需换绑，请在本机设置控制台确认切换账号。';
+  if (code === 'STATE_ACL_EPERM') return '读取本机私有状态权限受限，请打开本机设置控制台修复权限后重试。';
+  if (code === 'AUTH_REQUEST_HTTP_403' || code === 'TIMEOUT' || /timeout|fetch failed|network/i.test(s.error || '')) return '网络波动导致配对中断，请检查网络后重新生成配对链接。';
+  if (code === 'WORKER_RUNNING_BEFORE_REBIND') return 'Worker 正在运行，请先在设置控制台停止后再重新配对。';
+  return '配对失败：' + (s.error || code || '未知错误');
+}
+function renderPairState(s) {
+  const btn = document.getElementById('btnPair');
+  const link = document.getElementById('pairLink');
+  const status = document.getElementById('pairStatus');
+  const msg = document.getElementById('msg2');
+  const st = currentData && currentData.worker && currentData.worker.status;
+  const active = isPairActive(s) || pairStarting;
+  if (active) {
+    btn.disabled = true;
+    btn.textContent = s.status === 'starting' || pairStarting ? '正在创建配对请求…' : (s.status === 'syncing' ? '正在同步配对…' : '等待网页确认…');
+    setBadge('bStep2', s.status === 'syncing' ? '同步中' : (s.status === 'starting' ? '准备中' : '等待确认'), 'warn');
+  } else if (s.status === 'paired' || (st && st.paired && s.status !== 'error')) {
+    btn.disabled = true;
+    btn.textContent = '本机已配对';
+    setBadge('bStep2', '已配对', 'ok');
+  } else if (s.status === 'error') {
+    btn.disabled = false;
+    btn.textContent = '重新生成配对链接';
+    setBadge('bStep2', '需重试', 'errb');
+  } else {
+    const configured = Boolean(currentData && currentData.config && currentData.config.remoteOrigin);
+    btn.disabled = !configured;
+    btn.textContent = configured ? '配对本机 Worker' : '请先保存站点配置';
+    setBadge('bStep2', '待配对', 'warn');
+  }
+  if (s.connectUrl && (s.status === 'waiting' || s.status === 'syncing')) {
+    link.href = s.connectUrl;
+    link.style.display = s.status === 'syncing' ? 'none' : 'inline-block';
+  } else if (s.status === 'paired' || (st && st.paired && s.status !== 'error')) {
+    link.style.display = 'none';
+  } else if (s.status === 'error' || !isPairActive(s)) {
+    link.style.display = 'none';
+  }
+  if (s.status === 'starting' || pairStarting) {
+    status.innerHTML = '<span class="spinner"></span>正在创建配对请求…';
+  } else if (s.status === 'waiting') {
+    status.innerHTML = '<span class="spinner"></span>等待你在正式 Happy Web 确认（点击上方按钮打开，本页会自动检测）…'
+      + (s.transientWarning ? '<br>网络波动，已自动重试：' + s.transientWarning : '');
+  } else if (s.status === 'syncing') {
+    status.innerHTML = '<span class="spinner"></span>已在正式站点确认，正在同步本机账号与身份…' + (s.transientWarning ? '<br>' + s.transientWarning : '');
+  } else if (s.status === 'paired' || (st && st.paired && s.status !== 'error')) {
+    const latency = s.pairedAt && s.requestedAt ? '（用时 ' + Math.max(0, Math.round((s.pairedAt - s.requestedAt) / 100) / 10) + ' 秒）' : '';
+    status.textContent = '配对成功' + latency;
+  } else if (s.status === 'error') {
+    status.textContent = pairErrorText(s);
+  } else if (!st || !st.paired) {
+    status.textContent = '';
+  }
+  if (s.status === 'waiting') {
+    msg.textContent = '请点击上方「在正式 Happy Web 确认配对」。确认后无需再点申请或批准，本页会自动继续。';
+  } else if (s.status === 'syncing') {
+    msg.textContent = '网页已确认。正在同步本机身份与账号，请稍候…';
+  } else if (s.status === 'error') {
+    msg.textContent = '';
+  }
+}
+function renderSteps(data) {
+  const st = data.worker && data.worker.status;
+  const pairOk = Boolean(st && st.paired);
+  const enr = st && st.enrollment;
+  const approved = enrollmentApproved(st) || activationApproved;
+  const ready = modelReady(st);
+  const workerRunning = Boolean(st && st.workerProcess && st.workerProcess.running);
+  const stepApprove = document.getElementById('stepApprove');
+  const stepWorker = document.getElementById('stepWorker');
+  const stepEnter = document.getElementById('stepEnter');
+  if (!pairOk) {
+    stepApprove.textContent = '· 本机 Dot 授权：等待账号配对';
+    stepWorker.textContent = '· Worker 与 Dot 工作台：等待授权';
+    stepEnter.textContent = '· 进入正式 Happy Web：完成后自动进入';
+    setBadge('bStep4', '等待配对', '');
+  } else if (!approved) {
+    stepApprove.textContent = '· 本机 Dot 授权：' + (enr && enr.state === 'pending' ? '正在完成本机确认…' : '等待自动授权…');
+    stepWorker.textContent = '· Worker 与 Dot 工作台：等待授权';
+    stepEnter.textContent = '· 进入正式 Happy Web：完成后自动进入';
+    setBadge('bStep4', activating ? '授权中' : (enr && enr.state === 'revoked' ? '已撤销' : '待授权'), enr && enr.state === 'revoked' ? 'errb' : 'warn');
+  } else {
+    stepApprove.textContent = '· 本机 Dot 授权：已完成';
+    if (!ready) {
+      stepWorker.textContent = '· Worker 与 Dot 工作台：等待连接模型';
+      stepEnter.textContent = '· 进入正式 Happy Web：完成第 3 步后自动进入';
+      setBadge('bStep4', '待连接模型', 'warn');
+    } else if (workerRunning) {
+      stepWorker.textContent = '· Worker 与 Dot 工作台：运行中';
+      stepEnter.textContent = '· 进入正式 Happy Web：正在进入…';
+      setBadge('bStep4', '已就绪', 'ok');
+    } else {
+      stepWorker.textContent = '· Worker 与 Dot 工作台：正在启动…';
+      stepEnter.textContent = '· 进入正式 Happy Web：启动后自动进入';
+      setBadge('bStep4', entering ? '启动中' : '已授权', entering ? 'warn' : 'ok');
+    }
+  }
+  const btnEnable = document.getElementById('btnEnableDot');
+  btnEnable.style.display = pairOk && approved && ready ? 'inline-block' : 'none';
+}
+function applyStatus(data) {
+  currentData = data;
   latestFormal = data.formalWebUrl || '';
   const entry = document.getElementById('formalEntry');
   if (latestFormal) {
@@ -1343,153 +1533,309 @@ async function refresh() {
     a.style.color = '#93c5fd';
     a.textContent = '直接打开正式站点';
     entry.appendChild(a);
-    document.getElementById('approveLink').href = latestFormal + 'settings/automation';
   }
-  const relayOk = Boolean(data.remoteProbe?.relay?.ok);
-  setBadge('bStep1', relayOk ? '已连通' : (data.config?.remoteOrigin ? '检查中/异常' : '未配置'), relayOk ? 'ok' : 'warn');
-  const st = data.worker?.status || {};
-  setBadge('bStep2', st.paired ? '已配对' : '待配对', st.paired ? 'ok' : 'warn');
-  if (st.paired) document.getElementById('msg2').textContent = '已绑定账号 ' + st.userID + ' · 机器 ' + (st.machineID || '').slice(0, 8);
-  const codexOk = Boolean(st.executors?.codex?.executable);
-  setBadge('bStep3', codexOk ? '已就绪' : '待配置', codexOk ? 'ok' : 'warn');
-  const enr = st.enrollment || data.worker?.enrollment;
-  if (enr?.state === 'approved') {
-    setBadge('bStep4', '已批准', 'ok');
-    document.getElementById('approveLink').style.display = 'none';
-    document.getElementById('btnEnableDot').style.display = 'inline-block';
-    document.getElementById('msg4').textContent = '登记已批准，点击「启用 Dot 并进入正式站点」即可完成。';
-  } else if (enr?.state === 'pending') {
-    setBadge('bStep4', '待批准', 'warn');
-    document.getElementById('approveLink').style.display = 'inline-block';
-    document.getElementById('btnEnableDot').style.display = 'none';
-    document.getElementById('msg4').textContent = '请在正式 Happy Web「设置 → 助手连接」核对指纹并批准后返回刷新。';
+  const relayOk = Boolean(data.remoteProbe && data.remoteProbe.relay && data.remoteProbe.relay.ok);
+  setBadge('bStep1', relayOk ? '已连通' : (data.config && data.config.remoteOrigin ? '异常' : '未配置'), relayOk ? 'ok' : 'warn');
+  if (data.probeError) setMsg('msg1', '检测异常：' + (data.probeError.code || '') + ' ' + (data.probeError.message || ''), true);
+
+  const st = data.worker && data.worker.status || {};
+  const pairingJustConfirmed = pairSnapshot && pairSnapshot.pairedNow === true;
+  const pairState = data.pairState || pairSnapshot;
+  pairSnapshot = pairState;
+  if (st.paired && !isPairActive(pairState)) {
+    if (pairState.status === 'paired') pairSnapshot = { ...pairState, ...(pairingJustConfirmed ? { pairedNow: true } : {}) };
+    else pairSnapshot = { ...pairState, status: 'paired', userID: st.userID, machineID: st.machineID, ...(pairingJustConfirmed ? { pairedNow: true } : {}) };
+  }
+  renderPairState(pairSnapshot);
+
+  const c = st.executors && st.executors.codex;
+  if (!c || !c.executable) {
+    setBadge('bStep3', c && c.installed ? '不可用' : '待配置', 'warn');
+  } else if (c.authenticated) {
+    setBadge('bStep3', '已就绪', 'ok');
   } else {
-    setBadge('bStep4', data.configured ? '已完成' : '待完成', data.configured ? 'ok' : '');
+    setBadge('bStep3', '待登录', 'warn');
+  }
+  renderSteps(data);
+
+  if (st.paired) {
+    const key = String(st.userID || '') + ':' + String(st.machineID || '');
+    if (!activating && !enrollmentApproved(st) && !activationApproved && lastActivationKey !== key) {
+      void activateDot({ pairingConfirmed: pairSnapshot.pairedNow === true });
+    } else if (enrollmentApproved(st) || activationApproved) {
+      if (activationApproved && lastActivationKey !== key) lastActivationKey = key;
+      maybeAutoEnter(false);
+    }
   }
   if (st.paired) void loadCandidates();
+}
+async function refresh(probe) {
+  try {
+    const res = await fetch('/api/local/status?probe=' + (probe ? '1' : '0'), { cache: 'no-store' });
+    if (!res.ok) throw new Error('status_' + res.status);
+    const data = await res.json();
+    applyStatus(data);
+  } catch (e) {
+    setMsg('msg1', '本机服务暂时不可用，请双击 Open-Happy-Console.cmd 重新打开本机配置。' + (e && e.message ? '（' + e.message + '）' : ''), true);
+  }
 }
 async function loadCandidates() {
   try {
     const res = await fetch('/api/local/workspace/candidates');
     const data = await res.json();
     const box = document.getElementById('workspaceCandidates');
+    if (!box) return;
     if (!res.ok || !data.ok || (!data.localMatch && !(data.remoteCandidates || []).length)) {
       box.style.display = 'none'; return;
     }
     box.style.display = 'block';
     const lines = [];
-    if (data.localMatch) lines.push('已发现可复用的本机工作台：' + data.localMatch.workspaceId + '（将自动复用，保留原 Dot 与历史）');
-    else if (data.remoteCandidates?.length === 1) lines.push('检测到同账号下 1 个同机器工作台：' + data.remoteCandidates[0].workspaceId);
-    else if (data.remoteCandidates?.length > 1) lines.push('检测到多个历史工作台候选，请进入正式站点「Dots」核对选择（不会按主机名自动合并）。');
+    if (data.localMatch) lines.push('已发现可复用的本机工作台：' + data.localMatch.workspaceId + '（自动复用并保留原 Dot 与历史）');
+    else if (data.remoteCandidates && data.remoteCandidates.length === 1) lines.push('检测到同账号下 1 个同机器工作台：' + data.remoteCandidates[0].workspaceId);
+    else if (data.remoteCandidates && data.remoteCandidates.length > 1) lines.push('检测到多个历史工作台，进入正式站点「Dots」后可核对选择。');
     box.textContent = lines.join(' ');
   } catch {}
 }
+async function pollPair() {
+  try {
+    const r = await fetch('/api/local/pair/status', { cache: 'no-store' });
+    const s = await r.json();
+    const previous = pairSnapshot.status;
+    if (s.status === 'paired' && previous !== 'paired') s.pairedNow = true;
+    pairSnapshot = s;
+    renderPairState(s);
+  } catch {}
+}
 async function saveInstance() {
-  const msg = document.getElementById('msg1');
-  msg.textContent = '正在保存并探测...';
-  const res = await fetch('/api/local/config', {
-    method: 'POST', headers: LOCAL_HDR,
-    body: JSON.stringify({
-      formalWebUrl: document.getElementById('formalWebUrl').value.trim(),
-      relayURL: document.getElementById('relayUrl').value.trim(),
-      windowsProjectDir: document.getElementById('projectDir').value.trim(),
-    }),
-  });
-  const data = await res.json();
-  msg.textContent = res.ok ? '已保存。' : ('保存失败：' + (data.error || res.status));
-  if (res.ok) refresh();
+  setMsg('msg1', '正在保存并检测连通性…');
+  try {
+    const res = await fetch('/api/local/config', {
+      method: 'POST', headers: LOCAL_HDR,
+      body: JSON.stringify({
+        formalWebUrl: document.getElementById('formalWebUrl').value.trim(),
+        relayURL: document.getElementById('relayUrl').value.trim(),
+        windowsProjectDir: document.getElementById('projectDir').value.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) { setMsg('msg1', '保存失败：' + (data.error || res.status), true); return; }
+    latestFormal = data.config.formalWebUrl || latestFormal;
+    setMsg('msg1', '已保存。');
+    await refresh(true);
+  } catch (e) { setMsg('msg1', '保存失败：' + (e && e.message || e), true); }
 }
 async function startPair() {
-  const msg = document.getElementById('msg2');
-  msg.textContent = '正在创建配对请求...';
-  const res = await fetch('/api/local/pair/start', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
-  const data = await res.json();
-  if (!res.ok) { msg.textContent = '配对失败：' + (data.error || res.status); return; }
-  const link = document.getElementById('pairLink');
-  link.href = data.connectUrl;
-  link.style.display = 'inline-block';
-  msg.textContent = '请点击按钮在正式 Happy Web 确认绑定（页面将自动检测完成）。';
-  if (pairTimer) clearInterval(pairTimer);
-  pairTimer = setInterval(async () => {
-    const r = await fetch('/api/local/pair/status');
-    const s = await r.json();
-    if (s.status === 'paired') { clearInterval(pairTimer); link.style.display = 'none'; refresh(); }
-    else if (s.status === 'error') { clearInterval(pairTimer); msg.textContent = '配对失败：' + s.error; }
-  }, 1500);
+  if (pairStarting || isPairActive(pairSnapshot)) return;
+  pairStarting = true;
+  pairSnapshot = { status: 'starting', connectUrl: '', transientWarning: '' };
+  renderPairState(pairSnapshot);
+  setMsg('msg2', '');
+  try {
+    const res = await fetch('/api/local/pair/start', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      pairStarting = false;
+      pairSnapshot = { status: 'error', error: data.error || ('http_' + res.status), errorCode: data.errorCode || '' };
+      renderPairState(pairSnapshot);
+      return;
+    }
+    pairStarting = false;
+    pairSnapshot = { ...data, status: data.status || 'waiting', requestedAt: data.requestedAt || Date.now() };
+    renderPairState(pairSnapshot);
+  } catch (e) {
+    pairStarting = false;
+    pairSnapshot = { status: 'error', error: e && e.message || String(e), errorCode: 'NETWORK' };
+    renderPairState(pairSnapshot);
+  }
 }
 function toggleKeyForm() {
   const el = document.getElementById('keyForm');
   el.style.display = el.style.display === 'none' ? 'block' : 'none';
 }
+function pollExecutorLogin() {
+  if (loginTimer) clearTimeout(loginTimer);
+  loginTimer = setTimeout(async () => {
+    try {
+      const r = await fetch('/api/local/status?probe=0', { cache: 'no-store' });
+      const data = await r.json();
+      currentData = data;
+      const login = data.executorLogins && data.executorLogins.codex;
+      if (login && login.authUrl) {
+        const link = document.getElementById('codexLoginLink');
+        if (link) link.href = login.authUrl;
+      }
+      if (!login || login.status !== 'pending') {
+        await refresh(true);
+        return;
+      }
+    } catch {}
+    pollExecutorLogin();
+  }, 1800);
+}
 async function startCodexLogin() {
-  const msg = document.getElementById('msg3');
-  msg.textContent = '正在启动官方 Codex 登录...';
-  const res = await fetch('/api/local/executor/login', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ executor: 'codex' }) });
-  const data = await res.json();
-  if (!res.ok || !data.ok) { msg.textContent = '启动失败：' + (data.error || res.status); return; }
-  msg.textContent = data.alreadyAuthenticated ? 'Codex 已登录。' : '请在弹出的浏览器窗口完成授权，完成后刷新本页。';
-  refresh();
+  setMsg('msg3', '正在打开 Codex 官方登录…');
+  try {
+    const res = await fetch('/api/local/executor/login', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ executor: 'codex' }) });
+    const data = await res.json();
+    if (!res.ok || !data.ok) { setMsg('msg3', '启动登录失败：' + (data.error || res.status), true); return; }
+    if (data.alreadyAuthenticated) { setMsg('msg3', 'Codex 已登录。'); await refresh(true); return; }
+    const url = data.authUrl || (data.state && data.state.authUrl) || '';
+    setMsg('msg3', '请在新打开的浏览器页完成 Codex 登录。完成后本页会自动继续。');
+    if (url) {
+      const a = document.createElement('a');
+      a.id = 'codexLoginLink'; a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      a.textContent = '打开 Codex 登录页'; a.style.color = '#93c5fd';
+      document.getElementById('msg3').appendChild(document.createElement('br'));
+      document.getElementById('msg3').appendChild(a);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+    pollExecutorLogin();
+  } catch (e) { setMsg('msg3', '启动登录失败：' + (e && e.message || e), true); }
 }
 async function saveApiKey() {
-  const msg = document.getElementById('msg3');
+  const keyInput = document.getElementById('apiKey');
+  if (!keyInput.value.trim()) { setMsg('msg3', '请填写 API Key。', true); return; }
+  setMsg('msg3', '正在保存并验证模型配置…');
   const models = document.getElementById('apiModel').value.split(',').map(s => s.trim()).filter(Boolean);
-  const res = await fetch('/api/local/providers', {
-    method: 'POST', headers: LOCAL_HDR,
-    body: JSON.stringify({
-      id: 'deepseek-codex', preset: 'custom', name: 'Setup Codex Provider',
-      protocol: 'openai-responses', baseUrl: document.getElementById('apiBase').value.trim(),
-      defaultModel: models[0] || '', models, headerStyle: 'bearer',
-      apiKey: document.getElementById('apiKey').value.trim(), bindToHarness: 'codex',
-    }),
-  });
-  const data = await res.json();
-  if (res.ok && data.ok) { document.getElementById('apiKey').value = ''; msg.textContent = '已保存并绑定。'; refresh(); }
-  else msg.textContent = '保存失败：' + (data.error || res.status);
+  try {
+    const res = await fetch('/api/local/providers', {
+      method: 'POST', headers: LOCAL_HDR,
+      body: JSON.stringify({
+        id: 'deepseek-codex', preset: 'custom', name: 'Setup Codex Provider',
+        protocol: 'openai-responses', baseUrl: document.getElementById('apiBase').value.trim(),
+        defaultModel: models[0] || '', models, headerStyle: 'bearer',
+        apiKey: keyInput.value.trim(), bindToHarness: 'codex',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) { setMsg('msg3', '保存失败：' + (data.error || res.status), true); return; }
+    keyInput.value = '';
+    setMsg('msg3', '模型配置已保存。');
+    await refresh(true);
+  } catch (e) { setMsg('msg3', '保存失败：' + (e && e.message || e), true); }
 }
-async function submitEnroll() {
-  const msg = document.getElementById('msg4');
-  msg.textContent = '正在提交签名登记申请...';
-  const res = await fetch('/api/local/worker/enroll', {
-    method: 'POST', headers: LOCAL_HDR,
-    body: JSON.stringify({}),
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) {
-    msg.textContent = '登记失败：' + (data.errorCode || data.error || res.status);
+async function activateDot({ pairingConfirmed }) {
+  if (activating) return;
+  const st = currentData && currentData.worker && currentData.worker.status;
+  const key = String(st && st.userID || '') + ':' + String(st && st.machineID || '');
+  if (lastActivationKey === key && !activationApproved) return;
+  activating = true;
+  lastActivationFailed = '';
+  renderSteps(currentData || {});
+  setMsg('msg4', '正在确认本机 Dot 授权（自动完成，无需前往助手连接再次批准）…');
+  try {
+    const res = await fetch('/api/local/setup/activate', {
+      method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ pairingConfirmed: Boolean(pairingConfirmed) }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      const code = data.errorCode || data.error || ('http_' + res.status);
+      lastActivationFailed = code;
+      lastActivationKey = key;
+      let text = '启用本机 Dot 失败：' + code;
+      if (code === 'DOT_APPROVAL_REVOKED') text = '本机 Dot 登记已被明确撤销，未自动恢复。如确需重新启用，请在上方重新配对并确认。';
+      else if (code === 'DOT_ENROLLMENT_EXPIRED') text = '本机 Dot 登记已过期，请在上方重新配对确认。';
+      else if (/WORKER_ALREADY_REGISTERED|WORKER_REGISTRATION_CONFLICT/.test(code)) text = '本机登记编号与 Control 既有记录冲突，未覆盖或重复创建。请打开本机设置控制台核对后重试。';
+      else if (/CONTROL_UNAVAILABLE|fetch failed|network/i.test(code)) text = 'Control 暂时不可用，请检查网络后刷新页面重试。';
+      setMsg('msg4', text, true);
+      renderSteps(currentData || {});
+      return;
+    }
+    activationApproved = true;
+    lastActivationKey = key;
+    setMsg('msg4', data.reused ? '已复用并确认本机 Dot 授权。' : '本机 Dot 授权已完成。');
+    await refresh(false);
+    maybeAutoEnter(false);
+  } catch (e) {
+    lastActivationFailed = 'NETWORK';
+    lastActivationKey = key;
+    setMsg('msg4', '确认本机 Dot 授权时网络中断，请保持本页并刷新重试。', true);
+  } finally {
+    activating = false;
+    renderSteps(currentData || {});
+  }
+}
+async function maybeAutoEnter(force) {
+  if (entering || autoEntered) return;
+  const data = currentData;
+  const st = data && data.worker && data.worker.status;
+  if (!st || !st.paired) return;
+  if (!enrollmentApproved(st) && !activationApproved) return;
+  if (!modelReady(st)) {
+    if (!force) setMsg('msg3', '配对与 Dot 授权已完成。请完成 Codex 登录或模型配置后自动进入正式站点。');
     return;
   }
-  document.getElementById('approveLink').href = data.approveUrl;
-  document.getElementById('approveLink').style.display = 'inline-block';
-  msg.textContent = '已提交，请前往正式站点批准，然后点上方刷新或直接重开本页。';
-  refresh();
-}
-async function enableDotAndOpen() {
-  const msg = document.getElementById('msg4');
-  const stRes = await fetch('/api/local/status?probe=0');
-  const st = await stRes.json();
-  const account = st.worker?.status?.userID;
-  msg.textContent = '正在启用本机 Dot 并启动 Worker...';
-  const res = await fetch('/api/local/dot/start', { method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ account }) });
-  const data = await res.json();
-  if (!res.ok || !data.ok) { msg.textContent = '启用失败：' + (data.error || res.status); return; }
-  if (latestFormal) location.assign(latestFormal + 'dots');
-  else msg.textContent = '已启用。请配置正式站点地址后打开。';
+  if (data.launcherIntent && data.launcherIntent.workerDesired === 'stopped') {
+    setMsg('msg4', 'Worker 已被手动停止，请在下方本机设置控制台重新启动后再进入。');
+    return;
+  }
+  entering = true;
+  renderSteps(data);
+  setMsg('msg4', '正在启动本机 Worker 与 Dot 工作台…');
+  try {
+    const res = await fetch('/api/local/dot/start', {
+      method: 'POST', headers: LOCAL_HDR, body: JSON.stringify({ account: st.userID }),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      const code = out.error || ('http_' + res.status);
+      let text = '启动本机 Dot 失败：' + code;
+      if (code === 'DOT_APPROVAL_REQUIRED') text = '本机授权尚未通过，请稍微等待并刷新。';
+      else if (code === 'DOT_CODEX_REQUIRED') text = '未检测到可用的 Codex 执行器，请检查本机运行环境。';
+      else if (code === 'DOT_INTENT_CHANGED') text = '运行状态已变化，请刷新页面确认后再继续。';
+      setMsg('msg4', text, true);
+      entering = false;
+      renderSteps(data);
+      return;
+    }
+    autoEntered = true;
+    setMsg('msg4', '本机 Dot 已启用，正在进入正式 Happy Web…');
+    const target = (out.formalWebUrl || latestFormal || '');
+    if (target) location.assign(target.replace(/\\/+$/, '/') + 'dots');
+  } catch (e) {
+    entering = false;
+    setMsg('msg4', '启动本机 Dot 时网络中断，请保持页面并刷新重试。', true);
+  }
 }
 async function finishWorkerOnly() {
-  const msg = document.getElementById('msg4');
-  msg.textContent = '正在检查配对并启动 Worker…';
+  if (entering) return;
+  entering = true;
+  setMsg('msg4', '正在启动普通 Worker 并进入正式站点…');
   try {
     const res = await fetch('/api/local/setup/complete', { method: 'POST', headers: LOCAL_HDR, body: '{}' });
     const data = await res.json();
     if (res.ok && data.ok && data.formalWebUrl) location.assign(data.formalWebUrl);
-    else msg.textContent = data.error === 'SETUP_INCOMPLETE'
-      ? '请先保存站点和工作目录，并在第 2 步完成本机配对。'
-      : 'Worker 启动失败，请打开下方本机设置控制台检查状态。';
-  } catch {
-    msg.textContent = '本机服务不可用，请双击 Open-Happy-Console.cmd 重新启动。';
+    else {
+      entering = false;
+      setMsg('msg4', data.error === 'SETUP_INCOMPLETE'
+        ? '请先保存站点与工作目录并完成第 2 步配对。'
+        : 'Worker 启动失败，请打开下方本机设置控制台检查状态。', true);
+    }
+  } catch (e) {
+    entering = false;
+    setMsg('msg4', '本机服务暂时不可用，请双击 Open-Happy-Console.cmd 重新打开。', true);
   }
 }
-refresh();
+function onVisible() {
+  if (document.visibilityState && document.visibilityState !== 'visible') return;
+  void pollPair().then(() => refresh(false));
+}
+document.addEventListener('visibilitychange', onVisible);
+window.addEventListener('focus', onVisible);
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/local/pair/status', { cache: 'no-store' });
+    const s = await r.json();
+    const previous = pairSnapshot.status;
+    if (s.status === 'paired' && previous !== 'paired') s.pairedNow = true;
+    if (s.status === 'paired' || s.status === 'error' || s.status !== pairSnapshot.status) {
+      pairSnapshot = s;
+      renderPairState(pairSnapshot);
+      if (s.status === 'paired' && previous !== 'paired') void refresh(false);
+    }
+  } catch {}
+}, 1000);
+refresh(false).then(() => pollPair());
 </script>
 </body>
 </html>`;
@@ -2556,6 +2902,32 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/local/setup/activate' && req.method === 'POST') {
+    try {
+      assertLocalMutationOrigin(req, localOrigin, listenPort);
+      if (!req.headers.origin || req.headers['x-happy-local'] !== '1') throw new Error('FORBIDDEN_ORIGIN');
+      const body = await readJsonBody(req).catch(() => ({}));
+      if (!hasLocalPairing(cfg, readWorkerSummaryFiles().status)) {
+        sendJson(res, 200, { ok: false, error: 'SETUP_INCOMPLETE', errorCode: 'SETUP_INCOMPLETE' });
+        return;
+      }
+      const args = ['activate-dot'];
+      if (body?.pairingConfirmed === true) args.push('--pairing-confirmed');
+      const { stdout } = await runWorkerBootstrap(cfg, args, 45000);
+      const parsed = parseBootstrapJsonOutput(stdout, 'DOT_ACTIVATE_INVALID_OUTPUT');
+      sendJson(res, parsed.ok ? 200 : 400, parsed);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      sendJson(res, msg === 'FORBIDDEN_ORIGIN' ? 403 : 400, {
+        ok: false,
+        error: extractBootstrapErrorCode(msg),
+        errorCode: extractBootstrapErrorCode(msg),
+        message: msg.slice(0, 500),
+      });
+    }
+    return;
+  }
+
   if (pathname === '/api/local/dot/execution' && req.method === 'GET') {
     const dot = parsed.searchParams.get('dot');
     if (!dot || !/^[a-zA-Z0-9_-]{1,200}$/.test(dot) || req.headers['x-happy-local'] !== '1') {
@@ -2676,6 +3048,9 @@ const server = http.createServer(async (req, res) => {
         error: '',
         errorCode: '',
         transientWarning: '',
+        requestedAt: 0,
+        authorizedAt: 0,
+        pairedAt: 0,
         updatedAt: new Date().toISOString(),
       };
       sendJson(res, 200, { ok: true, ...pairState });
@@ -2714,6 +3089,9 @@ const server = http.createServer(async (req, res) => {
         error: '',
         errorCode: '',
         transientWarning: '',
+        requestedAt: 0,
+        authorizedAt: 0,
+        pairedAt: 0,
         updatedAt: new Date().toISOString(),
       };
       let parsedReset = { ok: true, reset: true };

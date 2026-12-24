@@ -18,7 +18,7 @@ export const DotsSessionsGroup = React.memo(({ sessions }: { sessions: readonly 
     const selected = isTablet && pathname.startsWith('/session/') ? pathname.split('/')[2] : undefined;
     const count = sessions.filter(session => session.testloopDotsKind === 'dot').length;
     const workspaceCount = sessions.filter(session => session.testloopDotsKind === 'workspace').length;
-    const countLabel = workspaceCount > 1 ? `${count} 个助理 · ${workspaceCount} 个工作台` : `${count} 个助理`;
+    const countLabel = workspaceCount > 0 ? `${count} 个助理 · ${workspaceCount} 个工作台` : `${count} 个助理`;
     const styles = React.useMemo(() => StyleSheet.create({
         group: { marginHorizontal: 8, marginTop: 8, marginBottom: 16, overflow: 'hidden', borderRadius: 14,
             borderWidth: 1, borderColor: theme.colors.divider, backgroundColor: theme.colors.surface },
