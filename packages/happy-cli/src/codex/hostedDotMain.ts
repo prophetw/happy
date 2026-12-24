@@ -89,6 +89,40 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
     if (phase === 'steer') return { code: 'hosted_steer_rejected', reason: 'Codex 无法将这条消息加入当前轮次。请等当前回复结束后重新发送。' };
     return { code: 'hosted_model_failed', reason: '模型未能完成这轮回复。请重试，或在新的对话中重新发送。' };
 }
+function validateHostedProviderConfig(provider: string, providerConfig: Record<string, string | boolean>): void {
+    for (const [name, value] of Object.entries(providerConfig)) {
+        if (name.endsWith('.base_url')) {
+            const url = new URL(String(value));
+            if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
+                throw new Error('hosted_provider_origin_invalid');
+            }
+        }
+        if (name === 'model_catalog_json') {
+            if (typeof value !== 'string' || !isHostedAbsolutePath(value)) throw new Error('hosted_provider_setting_forbidden');
+            assertSafeHostedPath(value, 'hosted_provider_setting_forbidden', 'hosted_provider_setting_forbidden');
+            const catalogStat = lstatSync(value, { throwIfNoEntry: false });
+            if (!catalogStat || !catalogStat.isFile() || catalogStat.size > 4 * 1024 * 1024) throw new Error('hosted_provider_setting_forbidden');
+            continue;
+        }
+        if (!['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth'].some(field => name === `model_providers.${provider}.${field}`)) {
+            throw new Error('hosted_provider_setting_forbidden');
+        }
+    }
+}
+
+function codexProviderCliArgs(providerConfig: Record<string, string | boolean>): string[] {
+    if (typeof providerConfig.model_catalog_json === 'string') {
+        return ['-c', `model_catalog_json=${JSON.stringify(providerConfig.model_catalog_json)}`];
+    }
+    return [];
+}
+
+function codexThreadProviderConfig(providerConfig: Record<string, string | boolean>): Record<string, string | boolean> {
+    if (!('model_catalog_json' in providerConfig)) return providerConfig;
+    const { model_catalog_json: _catalog, ...rest } = providerConfig;
+    return rest;
+}
+
 function createCodexHostedBackend(
     host: HostedDotBackendHost,
     config: CodexHostedDotConfig,
@@ -146,30 +180,18 @@ function createCodexHostedBackend(
     };
 
     if (existsSync(join(config.codexHome, 'config.toml'))) throw new Error('hosted_requires_isolated_codex_home');
-    for (const [name, value] of Object.entries(config.providerConfig)) if (name.endsWith('.base_url')) {
-        const url = new URL(String(value));
-        if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('hosted_provider_origin_invalid');
-    }
+    validateHostedProviderConfig(config.provider, config.providerConfig);
     const env: Record<string, string> = { CODEX_HOME: config.codexHome };
     for (const name of config.environment) if (process.env[name]) env[name] = process.env[name]!;
     env.CODEX_HOME = config.codexHome;
     env.LOG_FORMAT = 'json';
     env.RUST_LOG = hostedRetryTraceFilter;
-    for (const [name, value] of Object.entries(config.providerConfig)) {
-        if (name === 'model_catalog_json') {
-            if (typeof value !== 'string' || !isHostedAbsolutePath(value)) throw new Error('hosted_provider_setting_forbidden');
-            assertSafeHostedPath(value, 'hosted_provider_setting_forbidden', 'hosted_provider_setting_forbidden');
-            const catalogStat = lstatSync(value, { throwIfNoEntry: false });
-            if (!catalogStat || !catalogStat.isFile() || catalogStat.size > 4 * 1024 * 1024) throw new Error('hosted_provider_setting_forbidden');
-            continue;
-        }
-        if (!['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth'].some(field => name === `model_providers.${config.provider}.${field}`)) throw new Error('hosted_provider_setting_forbidden');
-    }
     const features = Object.fromEntries(disabledTaskFeatures.map(name => [name, false]));
     features.skip_host_skill_discovery = true;
+    const threadProviderConfig = codexThreadProviderConfig(config.providerConfig);
 
     const nativeOptions: NonNullable<ConstructorParameters<typeof CodexAppServerClient>[1]> = {
-        executable: config.executable, args: config.args, notificationTransaction: host.notificationTransaction, excludeResumeTurns: true,
+        executable: config.executable, args: [...config.args, ...codexProviderCliArgs(config.providerConfig)], notificationTransaction: host.notificationTransaction, excludeResumeTurns: true,
         cwd: join(dir, 'workspace'), env,
         onStderrLine: line => {
             try { observeModelRetry(line); } catch { callbacks.onEventError(true); }
@@ -252,7 +274,7 @@ function createCodexHostedBackend(
     const createNativeClient = (servers: Record<string, unknown>, onCandidateExit?: () => void) => {
         const native = new CodexAppServerClient(undefined, { ...nativeOptions,
             config: {
-                ...config.providerConfig,
+                ...threadProviderConfig,
                 model_provider: config.provider,
                 features,
                 web_search: 'disabled',
@@ -1607,8 +1629,9 @@ export async function main(): Promise<void> {
         }
         const parsed = z.object({ executable: z.string(), args: z.array(z.string()), provider: z.string(),
             providerConfig: hostedDotProviderConfigSchema, codexHome: hostedAbsolutePathSchema }).parse(raw);
-        const probe = new CodexAppServerClient(undefined, { executable: parsed.executable, args: parsed.args,
-            env: { CODEX_HOME: parsed.codexHome }, config: { ...parsed.providerConfig, model_provider: parsed.provider,
+        validateHostedProviderConfig(parsed.provider, parsed.providerConfig);
+        const probe = new CodexAppServerClient(undefined, { executable: parsed.executable, args: [...parsed.args, ...codexProviderCliArgs(parsed.providerConfig)],
+            env: { CODEX_HOME: parsed.codexHome }, config: { ...codexThreadProviderConfig(parsed.providerConfig), model_provider: parsed.provider,
                 features: Object.fromEntries(disabledTaskFeatures.map(name => [name, false])), mcp_servers: {}, web_search: 'disabled',
                 ...(process.platform === 'win32' ? { windows: { sandbox: 'unelevated' } } : {}) } });
         try { await probe.connect(); process.stdout.write(JSON.stringify((await readCodexModelCatalog(probe)).options)); }
