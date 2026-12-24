@@ -1,13 +1,13 @@
 {
-    "version": "0.5.0-win-native+ad06c4bd6ec9",
+    "version": "0.5.0-win-native+11c7e6e9ec4e",
     "zip": {
-        "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-client-worker-0.5.0-win-native+ad06c4bd6ec9-win-x64.zip",
-        "bytes": 248442944,
-        "sha256": "74242ea2aeec5e2a929b6a7b6d7e588a3f1aa8cc57c74ba25d756519337697cf"
+        "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-client-worker-0.5.0-win-native+11c7e6e9ec4e-win-x64.zip",
+        "bytes": 248451983,
+        "sha256": "8e5b8301be5de69b0c164c32ca50189cdb687e4d299a6ef38326cec9eef07465"
     },
     "wsl": {
-        "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-worker-wsl2-runtime-0.5.0-win-native+ad06c4bd6ec9-linux-x64.tar.gz",
-        "bytes": 367766075,
-        "sha256": "ce9946174ddeb241d592e3eea31e097aec8b16dead4aced51463a2f9873535a3"
+        "url": "https://szsp.suitbim.com.cn:7100/happy/assets/windows/happy-worker-wsl2-runtime-0.5.0-win-native+11c7e6e9ec4e-linux-x64.tar.gz",
+        "bytes": 367760675,
+        "sha256": "54ca5105cb42d3c219b32f8c2c9d0377a9ac1e06b32b752a9290784e1ee82b3b"
     }
 }
