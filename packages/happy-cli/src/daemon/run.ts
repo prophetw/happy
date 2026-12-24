@@ -2271,8 +2271,9 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
             const dispatchPolicy = await dispatchModels?.get(requireFresh);
             // A successful empty KV read returns a policy. Until the first verified read,
             // no freshly installed executor can fall through an unknown account restriction.
+            const discovered = options.automation ? await apiMachine.getAutomationMetadata() : undefined;
             const entries = dispatchModels && !dispatchPolicy ? [] : buildAutomationCatalog(
-                options.automation ? await apiMachine.getAutomationMetadata() : apiMachine.machineMetadata,
+                options.automation ? discovered : apiMachine.machineMetadata,
                 options.automation?.codexDefaultModel,
                 readDynamicProviderCatalogOverrides(resolveProviderRuntimeEnvPath(configuration.happyHomeDir)),
             );
@@ -2285,7 +2286,7 @@ export async function startDaemon(options: { automation?: DaemonAutomationOption
                 ...(entry.currentModel ? { currentModel: entry.currentModel } : {}),
                 ...(entry.codebuddy ? { codebuddy: entry.codebuddy } : {}),
             }));
-            return { defaultAgent: automationDefaultAgent(entries), catalog, policy: options.automation?.registration.launchOptions,
+            return { defaultAgent: automationDefaultAgent(entries), catalog, unavailable: discovered?.unavailable, policy: options.automation?.registration.launchOptions,
                 ...(dispatchPolicy ? { dispatchModels: dispatchPolicy } : {}) };
         },
         stop: stopSession,

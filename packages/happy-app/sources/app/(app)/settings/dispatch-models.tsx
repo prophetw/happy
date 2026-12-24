@@ -17,7 +17,7 @@ import { getServerUrl } from '@/sync/serverConfig';
 import { useAllMachines } from '@/sync/storage';
 import { saveDotDispatchModelsPolicy, useDotDispatchModelsPolicy, type DotDispatchModelsValue } from '@/sync/dotDispatchModels';
 import { collectDotDispatchCatalog, dispatchTargetsSchema, migrateDispatchPolicyForCatalog, readDispatchCatalog, type DispatchTarget, type AuthorizedDispatchCatalog, emptyDispatchPolicy, withDispatchModelDefaults,
-    withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
+    withExecutorEnabled, withDispatchDefaultPermissionMode, withDispatchEffortVisible, withDispatchModelVisible, withDispatchPermissionModeVisible } from '@/sync/dotDispatchModelCatalog';
 
 const FOLLOW_SYSTEM = '__system__';
 
@@ -132,8 +132,11 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
     const machineId = account ? undefined : target.machineID;
     const { value, reload, acceptSaved } = useDotDispatchModelsPolicy(server, token, machineId);
     const [live, setLive] = React.useState<AuthorizedDispatchCatalog | null>();
-    const load = React.useCallback(async () => readDispatchCatalog(target,
-        await api.dispatchCatalog(target.connectionID, target.machineID)), [api, target]);
+    const load = React.useCallback(async () => {
+        const response = readDispatchCatalog(target, await api.dispatchCatalog(target.connectionID, target.machineID));
+        if (account) delete response.management;
+        return response;
+    }, [api, target, account]);
     useFocusEffect(React.useCallback(() => {
         let active = true;
         setLive(undefined);
@@ -220,7 +223,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
             setDraft(undefined); setConflict(undefined); setStatus(''); reload();
         }}><Text style={[styles.actionText, { color: theme.colors.textLink }]}>放弃草稿并重新读取</Text></Pressable>
     </Card>;
-    if (!catalog.length) return <Card><Text style={[styles.body, { color: theme.colors.textSecondary }]}>
+    if (!catalog.length && !live.management) return <Card><Text style={[styles.body, { color: theme.colors.textSecondary }]}>
         {live.fixedAgent ? '这条连接只允许固定启动，无法自定义选项。' : '这条连接当前没有可配置的执行器。'}
     </Text></Card>;
     return <View style={styles.stack}>
@@ -260,11 +263,28 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
             </View>
             {status !== '' && <Text accessibilityLiveRegion="polite" style={[styles.body, { color: theme.colors.textSecondary }]}>{status}</Text>}
         </Card>
+        {live.management && <Card>
+            <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>机器探测结果 · 每个 Dot 还需在「机器与派活」中允许对应执行器和权限。保存后下次派活生效。</Text>
+            {live.management.unavailable?.map(row => <Text key={row.agent} style={[styles.body, { color: theme.colors.textSecondary }]}>
+                {row.agent} · {row.reason === 'not_installed' ? 'Worker 未找到可执行文件，请检查安装和 PATH'
+                    : row.reason === 'authentication' ? '请检查登录状态' : '能力目录待刷新'}
+            </Text>)}
+            {live.management.supported.map(row => {
+                const editable = catalog.find(item => item.agent === row.agent);
+                const blocked = row.permissionModes.filter(key => !editable?.permissionModes.some(mode => mode.key === key));
+                const models = row.models.filter(key => !editable?.models.some(model => model.model === key));
+                return <Text key={row.agent} style={[styles.body, { color: theme.colors.text }]}>
+                    {row.agent} · {row.models.length} 个模型 · {editable ? editable.automatic ? '自动发现' : '按注册授权' : '执行器未授权'}
+                    {(blocked.length > 0 || models.length > 0) && ` · 注册或连接限制 ${[...blocked, ...models].join('、')}`}
+                </Text>;
+            })}
+            {!catalog.length && <Text style={[styles.body, { color: theme.colors.textSecondary }]}>无可派执行器。请检查安装、登录和连接授权后刷新目录。</Text>}
+        </Card>}
         {catalog.map(agent => {
             const agentRow = policy.agents.find(row => row.agent === agent.agent);
             const visibleCount = agent.models.filter(model => !model.hiddenByAlias && !model.hidden).length;
             const everyModelHidden = agent.models.length > 0 && visibleCount === 0;
-            const visiblePermissionModes = agent.permissionModes.filter(mode => !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key));
+            const visiblePermissionModes = agent.permissionModes.filter(mode => agent.allowedModes.includes(mode.key));
             const savedDefaultMode = agentRow?.defaultPermissionMode;
             const defaultModeAvailable = !!savedDefaultMode && visiblePermissionModes.some(mode => mode.key === savedDefaultMode);
             const selectedDefaultKey = defaultModeAvailable ? savedDefaultMode! : FOLLOW_SYSTEM;
@@ -279,6 +299,12 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
             const savedEffort = efforts.find(e => e.key === agentRow?.defaultEffort && (!agentRow.defaultModel || savedModel));
             const systemLabel = systemModel ? `跟随系统 · ${systemModel.label}` : '跟随系统';
             return <Card key={agent.agent}>
+                {live.management && <Pressable accessibilityRole="switch" accessibilityState={{ checked: !agentRow?.disabled }}
+                    accessibilityLabel={`允许派发 ${agent.label}`} onPress={() => update(withExecutorEnabled(policy, agent.agent, !!agentRow?.disabled))}
+                    style={styles.modelRow}>
+                    <Check checked={!agentRow?.disabled} />
+                    <Text style={[styles.body, { color: theme.colors.text }]}>允许派发 {agent.label} · {agentRow?.disabled ? '已停用' : `生效默认权限 ${agent.effectivePermission ?? '无'}`}</Text>
+                </Pressable>}
                 <View style={styles.agentHeader}>
                     <Text accessibilityRole="header" style={[styles.agentTitle, { color: theme.colors.text }]}>{agent.label}</Text>
                     <Text style={[styles.badge, { color: theme.colors.textSecondary }]}>{visibleCount}/{agent.models.length} 个模型</Text>
@@ -341,6 +367,7 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                 })}
                 {agent.permissionModes.length > 0 && <View style={[styles.permissions, { borderTopColor: theme.colors.divider }]}>
                     <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>可用于 Dot 的权限模式</Text>
+                    {agent.automatic && <Text style={[styles.body, { color: theme.colors.textSecondary }]}>勾选并保存即授权给此机器。Full Access 等高权限可跳过审批，请按需选择。</Text>}
                     {agent.agent === 'codex' && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>
                         Workspace（safe-yolo）在工作区沙箱内免询问。YOLO 无沙箱、免询问，可使用当前系统账号的全部权限。默认仍为 Default，可选不代表自动选中。
                     </Text>}
@@ -364,16 +391,17 @@ function Editor({ server, token, target, account, api, machine, editing }: Acces
                         跟随系统时，隐藏默认权限后只会自动选择不高于原权限的可见档位。
                     </Text>
                     {agent.permissionModes.map(mode => {
-                        const visible = !(agentRow?.hiddenPermissionModes ?? []).includes(mode.key);
+                        const visible = agent.allowedModes.includes(mode.key);
                         return <Pressable key={mode.key} accessibilityRole="checkbox" accessibilityState={{ checked: visible }}
                             accessibilityLabel={`${visible ? '隐藏' : '显示'} ${agent.label} 权限模式 ${mode.label}`}
-                            onPress={() => update(withDispatchPermissionModeVisible(policy, agent.agent, mode.key, !visible))}
+                            onPress={() => update(withDispatchPermissionModeVisible(policy, agent.agent, mode.key, !visible, agent.automatic))}
                             style={styles.modelRow}>
                             <Check checked={visible} />
                             <View style={styles.permissionText}>
                                 <View style={styles.permissionTitle}>
                                     <Text style={[styles.modelLabel, { color: visible ? theme.colors.text : theme.colors.textSecondary }]} numberOfLines={1}>{mode.label}</Text>
                                     <Text style={[styles.modelKey, { color: theme.colors.textSecondary }]} numberOfLines={1}>{mode.key}</Text>
+                                    {!!live.management && <Text style={[styles.caption, { color: theme.colors.textSecondary }]}>{visible ? '已授权' : '未授权'}</Text>}
                                 </View>
                                 {!!mode.description && <Text style={[styles.permissionDescription, { color: theme.colors.textSecondary }]} numberOfLines={2}>{mode.description}</Text>}
                             </View>

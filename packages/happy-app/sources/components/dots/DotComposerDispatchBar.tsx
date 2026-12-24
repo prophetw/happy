@@ -151,6 +151,13 @@ export function DotComposerDispatchBar({
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.defaultPermissionMode : undefined);
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
 
+    const blocker = draftMachine && !draftCatalog ? '能力目录待刷新，请检查机器连接。'
+        : draftMachine && !draftAgents.length ? '此 Dot 没有可用执行器，请在「机器与派活」检查授权。'
+        : draft.agent && !draftAgents.some(row => row.agent === draft.agent) ? '执行器不可用，请检查安装与 Dot 授权。'
+        : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「Dot 派发模型」核对。'
+        : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度。'
+        : draftPermission && !draftPermissionModes.includes(draftPermission) ? '权限模式未授权，请在「机器与派活」核对或恢复继承。' : null;
+
     const applyDraft = () => {
         const dir = customDir.trim();
         const next: DotDispatchOverride = {
@@ -414,6 +421,7 @@ export function DotComposerDispatchBar({
                                 </View>
                             )}
 
+                            {!!blocker && <Text accessibilityRole="alert" style={{ color: colors.textDestructive }}>{blocker}</Text>}
                             {onOpenSettings && (
                                 <Pressable
                                     accessibilityRole="button"
@@ -441,6 +449,8 @@ export function DotComposerDispatchBar({
                                 testID="dot-override-apply"
                                 accessibilityRole="button"
                                 accessibilityLabel="应用本轮单次派活指定"
+                                disabled={!!blocker}
+                                accessibilityState={{ disabled: !!blocker }}
                                 onPress={applyDraft}
                                 style={[styles.applyBtn, { backgroundColor: colors.textLink }]}
                             >

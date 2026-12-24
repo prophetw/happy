@@ -57,6 +57,7 @@ type DraftState = {
     allowedMachines: string[] | null;
     defaultMachineID: string | null;
     allowedAgentsByMachine: Record<string, string[] | null>;
+    modes: Record<string, Record<string, string[]>>;
     dispatchByMachine: Record<string, DotDispatchValue>;
     shortcuts: DotShortcutInput[];
 };
@@ -72,6 +73,7 @@ function initialDraftFromConfig(config: DotDispatchConfig): DraftState {
         allowedMachines: config.allowedMachines ? [...config.allowedMachines] : null,
         defaultMachineID: config.defaultMachineID,
         allowedAgentsByMachine,
+        modes: Object.fromEntries(config.machines.map(m => [m.machineID, m.permissionModes ?? {}])),
         dispatchByMachine,
         shortcuts: config.shortcuts.map(row => ({
             machineID: row.machineID,
@@ -292,8 +294,10 @@ export function DotMachinesAndDispatchPanel({
         for (const m of config.machines) {
             const nextAgents = draft.allowedAgentsByMachine[m.machineID] ?? null;
             const prevAgents = baseline.allowedAgentsByMachine[m.machineID] ?? null;
-            if (!sameStringArray(nextAgents, prevAgents)) {
-                agentsChanges.push({ machineID: m.machineID, agents: nextAgents });
+            const permissionModes = draft.modes[m.machineID];
+            const changedModes = JSON.stringify(permissionModes) !== JSON.stringify(baseline.modes[m.machineID]);
+            if (changedModes || !sameStringArray(nextAgents, prevAgents)) {
+                agentsChanges.push({ machineID: m.machineID, agents: nextAgents, ...(changedModes && nextAgents ? { permissionModes } : {}) });
             }
             const nextDispatch = draft.dispatchByMachine[m.machineID] ?? null;
             const prevDispatch = baseline.dispatchByMachine[m.machineID] ?? null;
@@ -347,8 +351,8 @@ export function DotMachinesAndDispatchPanel({
         const set = new Set(current ?? rawIds);
         if (set.has(agentId)) set.delete(agentId);
         else set.add(agentId);
-        const nextAgents = rawIds.filter(id => set.has(id));
-        const normalized = nextAgents.length === rawIds.length ? null : nextAgents;
+        // A temporarily offline executor must not disappear from another edited scope.
+        const normalized = [...set];
         const currentDefault = draft.dispatchByMachine[machine.machineID];
         const nextDefault = currentDefault && normalized !== null && !normalized.includes(currentDefault.agent)
             ? null
@@ -367,6 +371,7 @@ export function DotMachinesAndDispatchPanel({
         setDraft({
             ...draft,
             allowedAgentsByMachine: { ...draft.allowedAgentsByMachine, [machineID]: null },
+            modes: { ...draft.modes, [machineID]: {} },
         });
     };
 
@@ -742,7 +747,7 @@ export function DotMachinesAndDispatchPanel({
                                                         onPress={() => resetMachineAgents(machine.machineID)}
                                                         style={styles.linkBtn}
                                                     >
-                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复全部可用</Text>
+                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复全部执行器和权限</Text>
                                                     </Pressable>
                                                 )}
                                             </View>
@@ -763,6 +768,30 @@ export function DotMachinesAndDispatchPanel({
                                                             );
                                                         })}
                                                     </View>
+                                                    {!machine.rawCatalog?.fixedAgent && usableAgents.map(entry => {
+                                                        const id = machine.machineID;
+                                                        const modes = draft.modes[id] ?? {};
+                                                        const available = entry.permissionModes ?? [];
+                                                        const allowed = modes[entry.agent] ?? available;
+                                                        if (!available.length) return null;
+                                                        return <View key={entry.agent} style={{ gap: 6 }}>
+                                                            <Text style={muted}>{executorLabel(entry.agent)} · {modes[entry.agent] ? '此 Dot 允许的权限' : '跟随机器授权'}</Text>
+                                                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                                                {available.map(mode => {
+                                                                    const checked = allowed.includes(mode);
+                                                                    return chipButton(`${checked ? '✓ ' : ''}${mode}`, () => {
+                                                                        const next = checked ? allowed.filter(v => v !== mode) : [...allowed, mode];
+                                                                        setDraft({ ...draft,
+                                                                            allowedAgentsByMachine: { ...draft.allowedAgentsByMachine, [id]: allowedAgents ?? rawAgents.map(row => row.agent) },
+                                                                            modes: { ...draft.modes, [id]: { ...modes, [entry.agent]: next } },
+                                                                        });
+                                                                    }, { key: mode, selected: checked, disabled: busy || !enabled,
+                                                                        testID: `dot-mode-${id}-${entry.agent}-${mode}` });
+                                                                })}
+                                                            </View>
+                                                            {!available.some(mode => allowed.includes(mode)) && <Text style={muted}>此 Dot 没有可派发的权限。</Text>}
+                                                        </View>;
+                                                    })}
                                                     <Text style={muted}>
                                                         {allowedAgents === null
                                                             ? '未限定子集：沿用此机器全部已授权 Agent。'

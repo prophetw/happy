@@ -186,7 +186,10 @@ async function withCodexAppServerClient<T>(handler: (client: CodexAppServerClien
 }
 
 // The selected engine is local evidence, never a field trusted from Relay.
-type AutomationMetadata = MachineMetadata & { agyRequiresBypass?: boolean };
+type AutomationMetadata = MachineMetadata & {
+    agyRequiresBypass?: boolean;
+    unavailable?: { agent: string; reason: 'not_installed' | 'authentication' | 'refresh' }[];
+};
 
 export class ApiMachineClient {
     async updateSessionMetadata(serverUrl: string, sid: string, metadata: string, expectedVersion: number): Promise<boolean> {
@@ -673,6 +676,8 @@ export class ApiMachineClient {
         });
 
         socket.on('connect', () => {
+            // Reprobe even when the executable path stayed stable across a disconnect.
+            this.dispatchProbes.clear();
             this.registeredRpcMethods.clear();
             logger.debug('[API MACHINE] Connected to server');
 
@@ -968,6 +973,9 @@ export class ApiMachineClient {
             ready[agent] = true;
             Object.assign(metadata, probe.catalog);
         }
+        metadata.unavailable = (['claude', 'codex', 'agy', 'codebuddy'] as const)
+            .filter(agent => !ready[agent]).map(agent => ({ agent, reason: !rawAvailable[agent] ? 'not_installed'
+                : !available[agent] ? 'authentication' : 'refresh' }));
         return metadata;
     }
 

@@ -29,6 +29,8 @@ export type DotDispatchAgentCatalog = {
     modelIdentities: ModelIdentityCandidate[];
     effectivePermission?: string;
     permissionModes: DotDispatchPermissionMode[];
+    automatic: boolean;
+    allowedModes: string[];
 };
 
 const agentOrder = ['codex', 'claude', 'agy', 'codebuddy'] as const;
@@ -41,13 +43,26 @@ export const dispatchTargetsSchema = z.object({
 export type DispatchTarget = z.infer<typeof dispatchTargetsSchema>['targets'][number];
 
 const permission = z.string().min(1).max(128);
-const dispatchCatalogSchema = dotDispatchCatalog.extend({
+const editorCatalog = dotDispatchCatalog.extend({
     ...dotDispatchTarget.shape,
     machinePolicy: z.literal(1),
     agents: z.array(dotDispatchCatalog.shape.agents.element.extend({
         agent: z.enum(agentOrder), permissionModes: z.array(permission).max(32), defaultPermissionMode: permission,
     })).max(agentOrder.length).refine(rows => new Set(rows.map(row => row.agent)).size === rows.length),
     modelOptions: dispatchModelOptionsSchema.optional(),
+});
+const dispatchCatalogSchema = editorCatalog.extend({
+    management: editorCatalog.omit({ machineID: true, machinePolicy: true, connectionID: true }).extend({
+        automatic: z.array(z.string()),
+        unavailable: z.array(z.object({ agent: z.string(), reason: z.enum(['not_installed', 'authentication', 'refresh']) })).optional(),
+        supported: z.array(z.object({
+            agent: z.string(), models: z.array(z.string()), permissionModes: z.array(z.string()), efforts: z.array(z.string()),
+            codebuddy: z.object({ models: z.array(z.object({
+                model: z.string(), maxInputTokens: z.number().optional(),
+                contextWindow: z.object({ values: z.array(z.string()) }).optional(),
+            })) }).optional(),
+        })),
+    }).optional(),
 });
 export type AuthorizedDispatchCatalog = z.infer<typeof dispatchCatalogSchema>;
 
@@ -126,15 +141,16 @@ export function collectDotDispatchCatalog(
 ): DotDispatchAgentCatalog[] {
     if (catalog.fixedAgent) return [];
     const metadata = machine?.id === catalog.machineID ? machine.metadata : undefined;
-    return catalog.agents.map(entry => {
+    const view = catalog.management ?? catalog;
+    return view.agents.map(entry => {
         const agent = entry.agent;
         const row = dotDispatchModelsAgent(policy, agent);
-        const native = agent === 'codebuddy' ? catalog.codebuddy?.currentModel
+        const native = agent === 'codebuddy' ? view.codebuddy?.currentModel
             : agent === 'claude' ? metadata?.claudeModels?.currentCode : agent === 'agy' ? metadata?.agyModels?.currentCode : undefined;
         const names = agent === 'codebuddy' ? metadata?.codebuddyOptions?.models
             : agent === 'claude' ? metadata?.claudeModels?.options
             : agent === 'agy' ? metadata?.agyModels?.options : metadata?.codexModels?.options;
-        const modelOptions = catalog.modelOptions?.filter(item => item.agent === agent);
+        const modelOptions = view.modelOptions?.filter(item => item.agent === agent);
         const modelIdentities = buildModelIdentities(entry.models, entry.defaultModel, modelOptions, names);
         const hiddenSet = expandDispatchPolicyModelSet(agent, modelIdentities, row?.hiddenModels ?? []);
         const models = entry.models.map(model => {
@@ -142,11 +158,14 @@ export function collectDotDispatchCatalog(
             const aliasLabel = alias
                 ? (modelOptions?.find(item => item.model === alias)?.label ?? names?.find(item => item.code === alias)?.value ?? alias)
                 : undefined;
-            const label = model === 'default' ? (aliasLabel ? `默认模型 · ${aliasLabel}` : '默认模型')
+            const name = model === 'default' ? (aliasLabel ? `默认模型 · ${aliasLabel}` : '默认模型')
                 : modelOptions?.find(item => item.model === model)?.label
                     || names?.find(item => item.code === model)?.value
                     || model;
-            const levels = dispatchModelEfforts(catalog, { ...entry, modelOptions }, model).values;
+            const profile = catalog.management?.supported.find(item => item.agent === agent)?.codebuddy?.models.find(item => item.model === (alias ?? model));
+            const window = profile?.contextWindow?.values.join('/') || profile?.maxInputTokens;
+            const label = window ? `${name} · 上下文 ${window}` : name;
+            const levels = dispatchModelEfforts(view, { ...entry, modelOptions }, model).values;
             const hiddenByAlias = model === 'default' && !!native && native !== model && hiddenSet.has(native);
             const hidden = hiddenSet.has(model);
             const hiddenEfforts = hiddenEffortsForCatalogModel(agent, modelIdentities, row?.hiddenEfforts, model, model === 'default' ? (native ?? undefined) : undefined);
@@ -161,7 +180,7 @@ export function collectDotDispatchCatalog(
         const modes = getMachinePermissionModes(agent, metadata, translate);
         const permissionModes = sortPermissionModes(entry.permissionModes.map(key => {
             const mode = modes.find(item => item.key === key);
-            return { key, name: mode?.name || key, description: mode?.description };
+            return { key, name: mode?.name || key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase()), description: mode?.description };
         })).map(mode => ({ key: mode.key, label: mode.name, description: mode.description }));
         const systemModel = visible.find(item => item.model === entry.defaultModel)
             ?? (hiddenSet.has(entry.defaultModel) || (entry.defaultModel === 'default' && !!native && hiddenSet.has(native))
@@ -170,8 +189,11 @@ export function collectDotDispatchCatalog(
             ? resolveDispatchPolicyModelKey(agent, row.defaultModel, modelIdentities)
             : undefined;
         const savedDefaultModel = resolvedDefault?.status === 'matched' ? resolvedDefault.model : row?.defaultModel;
-        return { agent, label: agentLabels[agent], models, availableModels, systemModel, savedDefaultModel, modelIdentities, permissionModes,
-            effectivePermission: dispatchDefaultPermissionMode(policy, entry) };
+        const automatic = catalog.management?.automatic.includes(agent) ?? false;
+        const allowedModes = entry.permissionModes.filter(mode => !row?.hiddenPermissionModes?.includes(mode)
+            && (!automatic || mode === 'default' || row?.approvedModes?.includes(mode)));
+        return { agent, automatic, allowedModes, label: agentLabels[agent], models, availableModels, systemModel, savedDefaultModel, modelIdentities, permissionModes,
+            effectivePermission: row?.disabled ? undefined : dispatchDefaultPermissionMode(policy, entry, new Set(allowedModes)) };
     }).sort((left, right) => agentOrder.indexOf(left.agent) - agentOrder.indexOf(right.agent));
 }
 
@@ -245,8 +267,10 @@ function normalizedPolicy(policy: DotDispatchModelsPolicy): DotDispatchModelsPol
             const defaultModel = row.defaultModel && !hiddenModels.includes(row.defaultModel) ? row.defaultModel : undefined;
             const defaultEffort = (!row.defaultModel || defaultModel) && !hiddenEfforts[defaultModel ?? 'default']?.includes(row.defaultEffort ?? '')
                 ? row.defaultEffort : undefined;
-            return hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length || defaultPermissionMode || defaultModel || defaultEffort
+            return row.disabled || row.approvedModes?.length || hiddenModels.length || Object.keys(hiddenEfforts).length || hiddenPermissionModes.length || defaultPermissionMode || defaultModel || defaultEffort
                 ? [{ agent: row.agent, hiddenModels, hiddenEfforts, hiddenPermissionModes,
+                    ...(row.disabled ? { disabled: true as const } : {}),
+                    ...(row.approvedModes?.length ? { approvedModes: row.approvedModes } : {}),
                     ...(defaultPermissionMode ? { defaultPermissionMode } : {}),
                     ...(defaultModel ? { defaultModel } : {}), ...(defaultEffort ? { defaultEffort } : {}) }] : [];
         }),
@@ -305,12 +329,17 @@ export function withDispatchEffortVisible(
     return replaceAgent(policy, agent, { hiddenEfforts });
 }
 
+export function withExecutorEnabled(policy: DotDispatchModelsPolicy, agent: string, enabled: boolean) {
+    return replaceAgent(policy, agent, { disabled: enabled ? undefined : true });
+}
+
 /** One executor-wide permission mode's visibility. */
 export function withDispatchPermissionModeVisible(
     policy: DotDispatchModelsPolicy,
     agent: string,
     mode: string,
     visible: boolean,
+    automatic = false,
 ): DotDispatchModelsPolicy {
     const row = dotDispatchModelsAgent(policy, agent);
     const hidden = new Set(row?.hiddenPermissionModes ?? []);
@@ -319,7 +348,10 @@ export function withDispatchPermissionModeVisible(
     // to the system rule instead of keeping a preference that is not selectable.
     const defaultPermissionMode = row?.defaultPermissionMode === mode && !visible
         ? undefined : row?.defaultPermissionMode;
-    return replaceAgent(policy, agent, { hiddenPermissionModes: [...hidden], defaultPermissionMode });
+    const approved = new Set(row?.approvedModes);
+    if (!visible) approved.delete(mode);
+    else if (automatic && mode !== 'default') approved.add(mode);
+    return replaceAgent(policy, agent, { hiddenPermissionModes: [...hidden], defaultPermissionMode, approvedModes: [...approved] });
 }
 
 /** The owner's preferred default permission; undefined means follow system. */

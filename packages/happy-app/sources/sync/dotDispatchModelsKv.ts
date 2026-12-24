@@ -24,6 +24,7 @@ export async function saveDotDispatchModelsPolicy(
 ): Promise<{ saved: boolean; current: DotDispatchModelsValue }> {
     const machineKey = machineId === undefined ? undefined : dotDispatchMachineKey(machineId);
     const normalized = machineKey && policy === null ? null : dotDispatchModelsPolicySchema.parse(policy);
+    if (!machineKey && normalized?.agents.some(row => row.approvedModes || row.disabled)) throw Error('dot_dispatch_machine_policy_required');
     const encoded = (record: object | null) => {
         const bytes = encodeUTF8(JSON.stringify(record));
         if (bytes.byteLength > DOT_DISPATCH_MODELS_MAX_BYTES) throw Error('dot_dispatch_models_save_failed');

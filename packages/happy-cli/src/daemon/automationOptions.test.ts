@@ -53,7 +53,7 @@ describe('automation catalog parity with published Happy machine models', () => 
         expect(codex).toMatchObject({ defaultModel: 'authorized-model', defaultEffort: '' });
         expect(codex?.models).toContainEqual({ key: 'authorized-model', name: 'authorized-model' });
         expect(buildAutomationCatalog(metadata).find(a => a.agent === 'codex'))
-            .toMatchObject({ defaultModel: 'gpt-6.2-sol', defaultEffort: 'max' });
+            .toMatchObject({ defaultModel: 'host-codex', defaultEffort: '', efforts: ['high'], models: [{ key: 'host-codex' }] });
     });
 
     it('defaults ordinary Claude dispatch to max while keeping explicit levels selectable', () => {

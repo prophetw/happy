@@ -148,6 +148,9 @@ export const dotDispatchModelsAgentSchema = z.object({
      * visible and allowed by the worker and connection.
      */
     defaultPermissionMode: policyKey.optional(),
+    // Only a machine override may approve extra modes on automatically discovered rows.
+    approvedModes: z.array(launchID).max(32).optional(),
+    disabled: z.literal(true).optional(),
     defaultModel: policyKey.optional(),
     defaultEffort: effortKey.optional(),
 }).strict();
@@ -166,6 +169,8 @@ export type DotDispatchModelsAgent = {
      * schema fills [] when a record is decoded.
      */
     hiddenPermissionModes?: string[];
+    approvedModes?: string[];
+    disabled?: true;
     /** Owner-selected default for new dispatches; absent = follow system. */
     defaultPermissionMode?: string;
     defaultModel?: string;
@@ -361,6 +366,8 @@ export async function readDotDispatchModels(
     const visibility = values.find(row => row.key === DOT_DISPATCH_MODELS_KEY);
     const defaults = values.find(row => row.key === DOT_DISPATCH_DEFAULTS_KEY);
     const policy = visibility ? decodeDotDispatchModels(visibility.value) : { version: 1 as const, agents: [] as DotDispatchModelsAgent[] };
+    // An account preference must never authorize installed CLIs on every machine.
+    if (policy.agents.some(row => row.approvedModes || row.disabled)) throw Error('dot_dispatch_machine_policy_required');
     if (defaults) {
         for (const row of modelDefaults.parse(decodeRecord(defaults.value)).agents) {
             const existing = policy.agents.find(item => item.agent === row.agent);

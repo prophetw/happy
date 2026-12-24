@@ -36,6 +36,21 @@ describe('account Dot dispatch policy reader', () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
+    it('does not authorize from a stale in-flight machine read or a failed fresh read', async () => {
+        const reader = createDotDispatchModelsReader({ serverUrl: () => 'https://relay.example', token: () => 'demo', machineId: 'mini' });
+        const approved = { ...policyFor('codebuddy', 'x').agents[0], approvedModes: ['fullAccess'] };
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+        fetchMock.mockResolvedValueOnce(Response.json({ values: [{ key: 'dots:dispatch-machine:mini', version: 1,
+            value: encode({ version: 1, agents: [approved] }) }] }))
+            .mockResolvedValueOnce(Response.json({ values: [] })).mockRejectedValueOnce(new Error('offline'));
+        const stale = reader.get();
+        const launch = reader.get(true);
+        expect((await stale)?.agents[0].approvedModes).toEqual(['fullAccess']);
+        await expect(launch).resolves.toEqual(emptyDotDispatchModelsPolicy);
+        await expect(reader.get(true)).resolves.toBeUndefined();
+    });
+
     it('keeps the last known policy through a relay error and re-reads under a different account', async () => {
         const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal('fetch', fetchMock);

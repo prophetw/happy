@@ -140,6 +140,7 @@ const dotDispatchMachineItemSchema = z.object({
     controlBlocker: z.string().nullable().optional(),
     defaultDirectory: z.string().max(4096).optional(),
     directoryRoots: z.array(z.string().max(4096)).optional(),
+    permissionModes: z.record(z.string(), z.array(z.string())).optional(),
     allowedAgents: z.array(z.string()).nullable(),
     defaultDispatch: dotDispatchDefaults.nullable(),
     explicitDefaultDispatch: dotDispatchDefaults.nullable().optional(),

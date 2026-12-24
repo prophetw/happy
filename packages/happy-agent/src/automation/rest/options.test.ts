@@ -452,12 +452,36 @@ describe('REST option discovery and allowlisted task creation', () => {
     const buddy: OptionCatalogEntry = { agent: 'codebuddy', models: ['default', 'native'], efforts: [],
         defaultEffort: '', defaultModel: 'default', defaultPermissionMode: 'default', permissionModes: ['default', 'fullAccess', 'bypassPermissions'] };
 
+    it('limits machine approval to discovered modes and checks fresh consent at launch', async () => {
+        let approved = false, disabled = false;
+        const r = await setup({ launchOptions: automatic, catalog: () => [buddy],
+            dispatchModels: async () => ({ version: 1, agents: [{ agent: buddy.agent, hiddenModels: [], hiddenEfforts: {},
+                approvedModes: approved ? ['fullAccess', 'missing'] : [], defaultPermissionMode: 'fullAccess', ...(disabled ? { disabled: true } : {}) }] }) });
+        const grant = await r.connect();
+        await r.startWorker();
+        const list = async () => (await r.client.request('GET', '/options?machineID=machineA', undefined, grant)).data;
+        const editor = (await r.ownerRequest(`/connections/${grant}/dispatch-catalog?machineID=machineA`)).body.data;
+        expect(editor.management.agents[0].permissionModes).toEqual(buddy.permissionModes);
+        expect((await list()).management).toBeUndefined();
+        expect((await list()).agents[0].permissionModes).toEqual(['default']);
+        const run = (id: string) => create(r, grant, id, { agent: 'codebuddy', permissionMode: 'fullAccess' });
+        expect((await run('before')).error).toMatchObject({ code: 'OPTION_DENIED', reason: 'PERMISSION_UNAUTHORIZED' });
+        approved = true;
+        expect((await list()).agents[0].permissionModes).toEqual(['default', 'fullAccess']);
+        expect((await run('approved')).data.options.permissionMode).toBe('fullAccess');
+        approved = false;
+        expect((await run('after')).ok).toBe(false);
+        disabled = true;
+        expect((await list()).agents).toEqual([]);
+        expect(r.launches).toHaveLength(1);
+    });
+
     it('discovers and withdraws supported executors on a signed connection without editing registrations', async () => {
         let installed = catalog;
         let hidden = false;
         const r = await setup({ launchOptions: automatic, catalog: () => installed,
             dispatchModels: async () => hidden ? { version: 1, agents: [{ agent: 'codebuddy', hiddenModels: [],
-                hiddenEfforts: {}, hiddenPermissionModes: ['default'], defaultPermissionMode: 'fullAccess' }] } : undefined });
+                hiddenEfforts: {}, hiddenPermissionModes: ['default'], defaultPermissionMode: 'fullAccess' }] } : { version: 1, agents: [] } });
         const grant = await r.connect();
         const limited = await r.connect({ options: { agents: [{ agent: 'claude', models: [], permissionModes: [] }] } });
         const list = async (id = grant) => (await r.client.request('GET', '/options?machineID=machineA', undefined, id)).data.agents;
@@ -866,7 +890,7 @@ describe('REST option discovery and allowlisted task creation', () => {
         const launchOptions = { version: 1 as const, agents: ['codex', 'claude', 'codebuddy'].map(agent => ({
             agent, modelSource: 'machine' as const, models: [], permissionModes: [],
         })) };
-        let active: DotDispatchModelsPolicy | undefined;
+        let active: DotDispatchModelsPolicy = { version: 1, agents: [] };
         const r = await setup({ launchOptions, catalog: () => [...catalog, codebuddy], dispatchModels: async () => active });
         const grant = await r.connect(); await r.startWorker();
         const { callControlTool } = await import('./mcp');
@@ -906,7 +930,7 @@ describe('REST option discovery and allowlisted task creation', () => {
         expect(visible.data.options).toMatchObject({ agent: 'claude', model: 'claude-opus-5', effort: 'medium' });
 
         // Removing the policy restores the full authorized reply.
-        active = undefined;
+        active = { version: 1, agents: [] };
         const restored = await callControlTool(r.client, grant, 'happy_options', { machineID: 'machineA' });
         expect(restored.data).toEqual(before.data);
     });

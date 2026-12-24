@@ -21,7 +21,7 @@ import { canonicalBody } from './auth';
 import { ProofClient } from './client';
 import { projectResponse } from './projection';
 import { ApiError, QueueLedgerError, cancelSchema, sendSchema, checkBoundProjects, taskTitleSchema, type Connection, type WorkerRegistration } from './schema';
-import { canonicalizeCatalogModel, confirmedAgyOptionsSchema, dispatchOptionCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalog, type ResolvedTaskOptions } from './options';
+import { canonicalizeCatalogModel, confirmedAgyOptionsSchema, dispatchOptionCatalog, ownerDispatchCatalog, intersectLaunchScope, launchOptionsPolicySchema, optionCatalogSchema, OptionsDenied, policyForCodeBuddyApproval, resolveTaskOptions, taskOptionsSchema, type ConnectionOptions, type LaunchOptionsPolicy, type OptionCatalog, type ResolvedTaskOptions } from './options';
 import { resolveWorkerDirectories, type DirectoryJob } from './directories';
 import { limited } from './dotAccess';
 import { requiredMethods } from './dotProjects';
@@ -79,20 +79,21 @@ function verifyResumedNonAgyWorkspaceOptions(
     launchPolicy: LaunchOptionsPolicy | undefined,
     grantOptions: ConnectionOptions | undefined,
     codeBuddySelection?: { model: string; effort: string },
+    dispatchPolicy?: DotDispatchModelsPolicy,
 ) {
     try {
         const requested = taskOptionsSchema.parse(w.options ?? {});
         const agentRequest = requested.agent === undefined && options.agent !== available.defaultAgent
             ? { ...requested, agent: options.agent as NonNullable<typeof requested.agent> }
             : requested;
-        const ambient = resolveTaskOptions(agentRequest, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+        const ambient = resolveTaskOptions(agentRequest, launchPolicy, grantOptions, available.defaultAgent, available.agents, dispatchPolicy);
         const settledCodeBuddyEffort = ambient.agent === 'codebuddy' && requested.effort === undefined;
         const selected = resolveTaskOptions({
             ...agentRequest,
             ...(options.model !== ambient.model ? { model: options.model } : {}),
             ...(options.permissionMode !== ambient.permissionMode ? { permissionMode: options.permissionMode } : {}),
             ...(!settledCodeBuddyEffort && options.effort !== ambient.effort ? { effort: options.effort } : {}),
-        }, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+        }, launchPolicy, grantOptions, available.defaultAgent, available.agents, dispatchPolicy);
         if (settledCodeBuddyEffort) selected.effort = options.effort;
         if (canonicalBody(selected) !== canonicalBody(options)) throw new OptionsDenied();
         if (codeBuddySelection) {
@@ -102,7 +103,7 @@ function verifyResumedNonAgyWorkspaceOptions(
                 ...agentRequest,
                 ...(usesAmbient ? {} : { model: codeBuddySelection.model }),
                 effort: codeBuddySelection.effort,
-            }, launchPolicy, grantOptions, available.defaultAgent, available.agents);
+            }, launchPolicy, grantOptions, available.defaultAgent, available.agents, dispatchPolicy);
         }
     } catch { throw new ApiError('OPTION_DENIED', 403); }
 }
@@ -811,12 +812,13 @@ export class ScopedWorker {
                 if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
                 const available = parsed.data;
                 const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, currentLive.codebuddyLaunch);
+                const dispatchPolicy = await this.transport.dispatchModels?.(true);
+                if (this.transport.dispatchModels && !dispatchPolicy) throw new ApiError('OPTION_DENIED', 403);
                 if (options.agent === 'agy') {
-                    const dispatchPolicy = await this.transport.dispatchModels?.(true);
                     verifyAgyWorkspaceOptions(workspace, available, launchPolicy, currentLive.options, dispatchPolicy, Boolean(this.transport.dispatchModels));
                     return;
                 }
-                verifyResumedNonAgyWorkspaceOptions(workspace, options, available, launchPolicy, currentLive.options, codeBuddySelection);
+                verifyResumedNonAgyWorkspaceOptions(workspace, options, available, launchPolicy, currentLive.options, codeBuddySelection, dispatchPolicy);
             };
             await revalidateLaunchOptions(live);
             const afterRead = await verifyLiveGrant(workspace);
@@ -1691,9 +1693,14 @@ export class ScopedWorker {
             || !['create', 'request', 'status', 'cancel'].every(op => (capabilities.operations as unknown[]).includes(op))) throw new ApiError('UNSUPPORTED_VERSION', 426);
         // Launch-option catalog is served by the daemon that actually spawns;
         // a daemon without it cannot honour overrides or discovery.
+        const freshPolicy = async () => {
+            const policy = await this.transport.dispatchModels?.(true);
+            if (this.transport.dispatchModels && !policy) throw new ApiError('OPTION_DENIED', 403);
+            return policy;
+        };
         const catalog = async (): Promise<OptionCatalog> => {
             if (!(capabilities.operations as unknown[]).includes('options')) throw new ApiError('UNSUPPORTED_VERSION', 426);
-            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeCodeBuddyDetails: true, includeModelEfforts: true });
+            const reply = await wrapped.rpc(machine, { version: 1, operation: 'options', includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
             const parsed = optionCatalogSchema.safeParse(reply);
             if (!parsed.success) throw new ApiError('UNSUPPORTED_VERSION', 426);
             return parsed.data;
@@ -1706,9 +1713,9 @@ export class ScopedWorker {
                 if (!this.transport.dispatchModels) throw new ApiError('UNSUPPORTED_VERSION', 426);
                 await check(true);
                 return { version: 1, ok: true, data: { machinePolicy: 1, machineID: live.machineID,
-                    ...dispatchOptionCatalog(reply, launchPolicy, live.options, undefined) } };
+                    ...ownerDispatchCatalog(reply, launchPolicy, live.options) } };
             }
-            const dispatchPolicy = await this.transport.dispatchModels?.();
+            const dispatchPolicy = await freshPolicy();
             // Only the options this grant may select leave the machine, further
             // narrowed by the owner's account policy. Both copies of the
             // CodeBuddy model/effort evidence are filtered so hidden choices do
@@ -1724,11 +1731,14 @@ export class ScopedWorker {
             const anyOverride = Object.values(requested).some(v => v !== undefined);
             if (anyOverride || this.registration.launchOptions || live.options) {
                 const reply = await catalog();
-                const agy = (requested.agent ?? reply.defaultAgent) === 'agy';
-                const dispatchPolicy = await this.transport.dispatchModels?.(agy);
-                if (agy && this.transport.dispatchModels && !dispatchPolicy) throw new ApiError('OPTION_DENIED', 403);
+                const dispatchPolicy = await freshPolicy();
                 try { resolveTaskOptions(requested, launchPolicy, live.options, reply.defaultAgent, reply.agents, dispatchPolicy); }
-                catch (error) { if (error instanceof OptionsDenied) throw new ApiError('OPTION_DENIED', 403); throw error; }
+                catch (error) {
+                    if (!(error instanceof OptionsDenied)) throw error;
+                    const absent = reply.unavailable?.find(row => row.agent === (requested.agent ?? reply.defaultAgent));
+                    return { version: 1, ok: false, error: { code: error.code, retryable: false,
+                        reason: absent?.reason === 'not_installed' ? 'AGENT_NOT_INSTALLED' : error.reason } };
+                }
             }
         }
         let workspace, taskTitle: string | undefined;
@@ -1789,7 +1799,16 @@ export class ScopedWorker {
                 const available = await catalog();
                 try {
                     const requested = taskOptionsSchema.parse(w.options ?? {});
-                    const resolved = resolveTaskOptions(requested, launchPolicy, live.options, available.defaultAgent, available.agents);
+                    // Existing sessions keep their model/effort. Revalidate the actual permission, even
+                    // when it came from a machine default that has since been revoked.
+                    const current = await freshPolicy();
+                    const frozen = w.resolvedOptions as ResolvedTaskOptions;
+                    const permissions = current && { ...current, agents: current.agents.map(row => ({
+                        ...row, hiddenModels: [], hiddenEfforts: {}, defaultModel: undefined, defaultEffort: undefined,
+                    })) };
+                    const resolved = resolveTaskOptions({ ...requested,
+                        ...(launchPolicy ? { agent: taskOptionsSchema.shape.agent.parse(frozen.agent), permissionMode: frozen.permissionMode } : {}),
+                    }, launchPolicy, live.options, available.defaultAgent, available.agents, permissions);
                     const launched = w.resolvedOptions as Partial<ResolvedTaskOptions>;
                     // Ambient options are settled at create, including the owner's
                     // dispatch policy. Continue with exactly the frozen launch rather
@@ -1858,7 +1877,7 @@ export class ScopedWorker {
                 const available = await catalog();
                 const agent = (session.metadata as { flavor?: string }).flavor ?? available.defaultAgent;
                 try {
-                    options = resolveTaskOptions(taskOptionsSchema.parse(w?.options ?? {}), launchPolicy, live.options, agent, available.agents);
+                    options = resolveTaskOptions(taskOptionsSchema.parse(w?.options ?? {}), launchPolicy, live.options, agent, available.agents, await freshPolicy());
                 } catch (error) {
                     if (error instanceof OptionsDenied) throw new ApiError('OPTION_DENIED', 403);
                     throw error;
@@ -1871,7 +1890,7 @@ export class ScopedWorker {
                         await verifyAgyLaunch(w);
                     } else if (w && options && (parked || cold || codeBuddySelection)) {
                         const available = await catalog();
-                        verifyResumedNonAgyWorkspaceOptions(w, options, available, launchPolicy, live.options, codeBuddySelection);
+                        verifyResumedNonAgyWorkspaceOptions(w, options, available, launchPolicy, live.options, codeBuddySelection, await freshPolicy());
                     }
                     if (w && (parked || cold) && (!verifyTaskSleepDirectory(this.queue, w) || !await verifyTaskInspection(this.queue, w)))
                         throw new ApiError('WORKTREE_BINDING_CHANGED', 403);

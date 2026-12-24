@@ -53,8 +53,8 @@ type Dependencies = {
      * the account-level Dot dispatch visibility policy. Absent catalog = fixed
      * defaults; any requested override is rejected.
      */
-    options?: (requireFresh?: boolean) => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
-        | Promise<{ defaultAgent: string; catalog: OptionCatalogEntry[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy }>;
+    options?: (requireFresh?: boolean) => ({ defaultAgent: string; catalog: OptionCatalogEntry[]; unavailable?: { agent: string; reason: string }[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy })
+        | Promise<{ defaultAgent: string; catalog: OptionCatalogEntry[]; unavailable?: { agent: string; reason: string }[]; policy?: LaunchOptionsPolicy; dispatchModels?: DotDispatchModelsPolicy }>;
 };
 
 /** Only a daemon-owned child and ESRCH for both parent/group can prove stopped. */
@@ -230,7 +230,7 @@ export function createAutomationControl(deps: Dependencies) {
             if (req.operation === 'capabilities') return { version: 1, operations: ['create', 'withdraw-create', 'request', 'status', 'cancel', ...(deps.options ? ['options'] : [])] };
             if (req.operation === 'options') {
                 if (!deps.options) return { version: 1, errorCode: 'UNSUPPORTED_VERSION' };
-                const { defaultAgent, catalog } = await deps.options();
+                const { defaultAgent, catalog, unavailable } = await deps.options();
                 // Older workers validate the keys-only shape strictly. The
                 // account policy is filtered by the worker per grant so hidden
                 // items do not leak through the raw catalog here.
@@ -239,7 +239,7 @@ export function createAutomationControl(deps: Dependencies) {
                     ...(req.includeModelEfforts === true && modelEfforts ? { modelEfforts } : {}),
                     ...(req.includeModelEfforts === true && currentModel ? { currentModel } : {}),
                 }));
-                return { version: 1, defaultAgent, agents };
+                return { version: 1, defaultAgent, agents, ...(req.includeDiscoveryStatus && unavailable ? { unavailable } : {}) };
             }
             const changed = (owner?: StopBinding) => req.expectedPID !== undefined && deps.stopBinding
                 && (!owner || owner.pid !== req.expectedPID || typeof req.registeredBy === 'number' && owner.savedAt > req.registeredBy);
@@ -266,7 +266,7 @@ export function createAutomationControl(deps: Dependencies) {
             const parsed = taskOptionsSchema.safeParse(req.options ?? {});
             if (!parsed.success) throw new Error('INVALID_REQUEST');
             if (operation === 'create' && deps.options) {
-                const { defaultAgent, catalog, policy, dispatchModels } = await deps.options(parsed.data.agent === 'agy');
+                const { defaultAgent, catalog, policy, dispatchModels } = await deps.options(true);
                 try { launch = resolveTaskOptions(parsed.data, policyForCodeBuddyApproval(policy, grant?.codebuddyLaunch), grant?.options, defaultAgent, catalog, dispatchModels); }
                 catch (error) { if (error instanceof OptionsDenied) return { version: 1, errorCode: 'OPTION_DENIED' }; throw error; }
             } else if (Object.values(parsed.data).some(v => v !== undefined)) return { version: 1, errorCode: 'OPTION_DENIED' };

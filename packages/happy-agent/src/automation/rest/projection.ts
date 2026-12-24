@@ -2,11 +2,19 @@ import { dispatchModelOptionsSchema, sessionSleepStatusSchema, workspaceLocalMai
 import { z } from 'zod';
 import { createReceiptErrorCode, createWorkspaceFailure, redact } from '../control';
 import { ApiError, identifier } from './schema';
-import { codeBuddyOptionsDetailsSchema, launchModelValue } from './options';
+import { codeBuddyOptionsDetailsSchema, launchModelValue, optionCatalogSchema, launchOptionValue } from './options';
 import { remoteRefEvidenceSchema } from './remoteRefSchema';
 
 // Keep token out of the generic allowlist. Only the queued request receipt
 // carries this compare condition, including when Control projects it again.
+const ownerManagement = optionCatalogSchema.omit({ version: true }).extend({
+    automatic: z.array(launchOptionValue).max(8),
+    supported: optionCatalogSchema.shape.agents,
+    unavailable: optionCatalogSchema.shape.unavailable,
+    modelOptions: dispatchModelOptionsSchema.optional(),
+    codebuddy: codeBuddyOptionsDetailsSchema.optional(),
+});
+
 const queueReview = z.object({
     token: z.string().regex(/^[a-f0-9]{64}$/), canCancel: z.boolean(), canResume: z.boolean(),
     turnID: identifier.optional(), seq: z.number().int().positive().optional(),
@@ -73,10 +81,18 @@ export function projectResponse(input: unknown, remoteRef = false): Record<strin
             const mc = manualContinuationSchema.safeParse((value as Record<string, unknown>).manualContinuation);
             if (mc.success) projected.manualContinuation = mc.data;
         }
+        if (depth === 1 && key === 'error' && projected.code === 'OPTION_DENIED') {
+            const reason = (value as Record<string, unknown>).reason;
+            if (typeof reason === 'string' && ['AGENT_UNAUTHORIZED', 'AGENT_NOT_INSTALLED', 'CATALOG_REFRESH_REQUIRED',
+                'MODEL_UNAVAILABLE', 'EFFORT_UNSUPPORTED', 'PERMISSION_UNAUTHORIZED'].includes(reason)) projected.reason = reason;
+        }
         if (depth === 1 && key === 'data' && Array.isArray(projected.agents)) {
             const data = value as Record<string, unknown>;
             const agents = projected.agents;
-            if (data.machinePolicy === 1) projected.machinePolicy = 1;
+            if (data.machinePolicy === 1) {
+                projected.machinePolicy = 1;
+                if (data.management !== undefined) projected.management = ownerManagement.parse(data.management);
+            }
             if (data.fixedAgent === true) projected.fixedAgent = true;
             if (data.modelOptions !== undefined) {
                 const rows = dispatchModelOptionsSchema.parse(data.modelOptions);

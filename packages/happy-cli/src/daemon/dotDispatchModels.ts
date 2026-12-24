@@ -56,6 +56,8 @@ export function createDotDispatchModelsReader(deps: {
             const serverUrl = deps.serverUrl().replace(/\/$/, ''), token = deps.token();
             const fresh = current(serverUrl, token);
             if (!requireFresh && fresh && now() - fresh.checkedAt < ttlMs) return fresh.policy;
+            // A launch after revocation cannot share a read started before that save.
+            if (requireFresh && inFlight) await inFlight;
             if (!inFlight) inFlight = read().finally(() => { inFlight = undefined; });
             const verified = await inFlight;
             if (requireFresh && !verified) return undefined;

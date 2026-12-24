@@ -33,11 +33,13 @@ export type DotMachineDispatchChange = z.infer<typeof machineDefault>;
 export type DotDispatchValue = DotDispatchChange['defaults'];
 export const dotMachineAgents = z.object({
     machineID: dispatchTargetID,
+    permissionModes: z.record(launchID, z.array(launchID).max(32).refine(uniqueStrings)).optional(),
     agents: z.array(launchID).max(32).refine(uniqueStrings),
 }).strict();
 export type DotMachineAgents = z.infer<typeof dotMachineAgents>;
 export const dotAllowedAgentsChange = z.object({
     machineID: dispatchTargetID,
+    permissionModes: z.record(launchID, z.array(launchID).max(32).refine(uniqueStrings)).optional(),
     agents: z.array(launchID).max(32).refine(uniqueStrings).nullable(),
 }).strict();
 export type DotAllowedAgentsChange = z.infer<typeof dotAllowedAgentsChange>;
@@ -48,7 +50,7 @@ export const dotShortcutInput = z.object({
 }).strict();
 export type DotShortcutInput = z.infer<typeof dotShortcutInput>;
 export const dotDispatchCatalog = z.object({
-    defaultAgent: launchID, fixedAgent: z.literal(true).optional(),
+    defaultAgent: launchID.or(z.literal('')), fixedAgent: z.literal(true).optional(),
     agents: z.array(z.object({
         agent: launchID, models: z.array(launchModel).max(256), efforts: z.array(launchID).max(32),
         defaultModel: launchModel, defaultEffort: launchID.or(z.literal('')),
@@ -160,6 +162,7 @@ const projectErrors: Record<string, string> = {
     dot_project_setup_required: '此机器尚未启用项目授权。请检查该机器的项目执行器配置，再刷新项目。',
     dot_shortcut_invalid_path: '快捷目录必须是有效的绝对路径（不能含相对跳转或控制字符）。',
     DOT_MACHINE_NOT_ALLOWED: '该机器未在此 Dot 启用，无法设为默认机器或派活。',
+    DOT_PERMISSION_NOT_ALLOWED: '此 Dot 未授权该权限，请在「机器与派活」检查权限范围。',
     DOT_AGENT_NOT_ALLOWED: '所选默认 Agent 不在此 Dot 为该机器勾选的可用范围内。',
     DOT_EXECUTOR_NOT_ISOLATED: '该机器当前启用了目录限制或保留了目录撤销，但执行器无法隔离目录，已被拦截。',
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',

@@ -41,11 +41,13 @@ export const launchOptionsPolicySchema = z.object({
 export type LaunchOptionsPolicy = z.infer<typeof launchOptionsPolicySchema>;
 
 /** A discovered executor has only the ordinary default mode. Installation never grants a mode override. */
-function agentPolicy(policy: LaunchOptionsPolicy, agent: string) {
+function agentPolicy(policy: LaunchOptionsPolicy, agent: string, dispatch?: DotDispatchModelsPolicy) {
+    const owner = dotDispatchModelsAgent(dispatch, agent);
+    if (owner?.disabled) return undefined;
     const explicit = policy.agents.find(row => row.agent === agent);
     if (explicit || policy.agentSource !== 'machine') return explicit;
     const supported = launchAgents.find(name => name === agent);
-    return supported ? { agent: supported, modelSource: 'machine' as const, models: [] as string[], permissionModes: ['default'] } : undefined;
+    return supported ? { agent: supported, modelSource: 'machine' as const, models: [] as string[], permissionModes: ['default', ...(owner?.approvedModes ?? [])] } : undefined;
 }
 
 function safeAmbientMode(policy: LaunchOptionsPolicy, entry: OptionCatalogEntry) {
@@ -152,7 +154,8 @@ export type OptionCatalogEntry = {
 
 export class OptionsDenied extends Error {
     readonly code = 'OPTION_DENIED';
-    constructor() { super('OPTION_DENIED'); }
+    constructor(readonly reason: 'AGENT_UNAUTHORIZED' | 'CATALOG_REFRESH_REQUIRED' | 'MODEL_UNAVAILABLE'
+        | 'EFFORT_UNSUPPORTED' | 'PERMISSION_UNAUTHORIZED' = 'AGENT_UNAUTHORIZED') { super('OPTION_DENIED'); }
 }
 
 /** Wire shape of the daemon's `options` RPC reply. It carries IDs and typed native observations. */
@@ -210,6 +213,7 @@ export const confirmedAgyOptionsSchema = taskOptionsSchema.required().extend({
 export const optionCatalogSchema = z.object({
     version: z.literal(1), defaultAgent: launchOptionValue,
     agents: z.array(optionCatalogEntrySchema).max(8),
+    unavailable: z.array(z.object({ agent: launchOptionValue, reason: z.enum(['not_installed', 'authentication', 'refresh']) })).max(8).optional(),
 }).strict();
 export type OptionCatalog = z.infer<typeof optionCatalogSchema>;
 
@@ -240,7 +244,7 @@ function permittedPermissionModes(
  * only (empty selectable lists), matching their fixed-launch behaviour.
  */
 export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: LaunchOptionsPolicy | undefined,
-    grantOptions: ConnectionOptions | undefined): {
+    grantOptions: ConnectionOptions | undefined, dispatch?: DotDispatchModelsPolicy): {
         defaultAgent: string; agents: OptionCatalogEntry[]; codebuddy?: CodeBuddyOptionsDetails;
     } {
     if (!workerPolicy) {
@@ -252,7 +256,7 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
     const agents: OptionCatalogEntry[] = [];
     let codebuddy: CodeBuddyOptionsDetails | undefined;
     for (const entry of catalog.agents) {
-        const workerAgent = agentPolicy(workerPolicy, entry.agent);
+        const workerAgent = agentPolicy(workerPolicy, entry.agent, dispatch);
         if (!workerAgent || !safeAmbientMode(workerPolicy, entry)) continue;
         const grantAgent = grantOptions?.agents.find(a => a.agent === entry.agent);
         if (grantOptions && !grantAgent) continue;
@@ -275,9 +279,9 @@ export function filterCatalogForGrant(catalog: OptionCatalog, workerPolicy: Laun
             const currentModel = details.currentModel && entry.models.includes(details.currentModel) ? details.currentModel : undefined;
             codebuddy = {
                 ...(currentModel ? { currentModel } : {}),
-                ...(details.currentPermissionMode ? { currentPermissionMode: details.currentPermissionMode } : {}),
+                ...(details.currentPermissionMode && permissionModes.includes(details.currentPermissionMode) ? { currentPermissionMode: details.currentPermissionMode } : {}),
                 ...(details.permissionModes ? { permissionModes: details.permissionModes.filter(mode =>
-                    mode === details.currentPermissionMode || permissionModes.includes(mode)) } : {}),
+                    permissionModes.includes(mode)) } : {}),
                 // Grants can use the ambient model. Other model details follow the launch allowlist.
                 models: details.models.filter(profile => profile.model === currentModel || models.includes(profile.model)),
             };
@@ -397,7 +401,7 @@ function ambientDispatchModel(policy: DotDispatchModelsPolicy | undefined, entry
 
 function dispatchDefaultAgent(policy: DotDispatchModelsPolicy | undefined, fallback: string, catalog: OptionCatalogEntry[]): string {
     if (!policy?.agents.length) return fallback;
-    const dispatchable = (entry: OptionCatalogEntry) => dispatchableModels(policy, entry)
+    const dispatchable = (entry: OptionCatalogEntry) => !dotDispatchModelsAgent(policy, entry.agent)?.disabled && dispatchableModels(policy, entry)
         && dispatchDefaultPermissionMode(policy, entry) !== undefined;
     const preferred = catalog.find(entry => entry.agent === fallback);
     if (preferred && dispatchable(preferred)) return fallback;
@@ -488,7 +492,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     dispatchPolicy?: DotDispatchModelsPolicy): ResolvedTaskOptions {
     const entry = (agent: string) => {
         const found = catalog.find(c => c.agent === agent);
-        if (!found) throw new OptionsDenied();
+        if (!found) throw new OptionsDenied('CATALOG_REFRESH_REQUIRED');
         return found;
     };
     const defaultsOf = (agent: string): ResolvedTaskOptions => {
@@ -507,12 +511,13 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         if (anyOverride) throw new OptionsDenied();
         return defaultsOf(agent);
     }
-    const workerAgent = agentPolicy(workerPolicy, agent);
+    const workerAgent = agentPolicy(workerPolicy, agent, dispatchPolicy);
     if (!workerAgent) throw new OptionsDenied();
     const grantAgent = grantOptions?.agents.find(a => a.agent === agent);
     if (grantOptions && !grantAgent) throw new OptionsDenied();
     const c = entry(agent);
-    if (!safeAmbientMode(workerPolicy, c) || !dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied();
+    if (!safeAmbientMode(workerPolicy, c)) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
+    if (!dispatchableModels(dispatchPolicy, c)) throw new OptionsDenied('MODEL_UNAVAILABLE');
     // Automatic permission resolution uses the owner's saved default when it
     // remains visible and inside both allowlists, otherwise the old ambient
     // rule. An explicit request below still wins. A replacement forced by the
@@ -521,7 +526,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     // of silently promoting access.
     const allowedPermissions = new Set(permittedPermissionModes(c, workerAgent.permissionModes, grantAgent?.permissionModes));
     const defaultPermission = dispatchDefaultPermissionMode(dispatchPolicy, c, allowedPermissions);
-    if (defaultPermission === undefined) throw new OptionsDenied();
+    if (defaultPermission === undefined) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
     const workerModels = workerAgent.modelSource === 'machine' ? new Set(c.models) : expandModelSet(c, workerAgent.models);
     const grantModels = !grantAgent || grantAgent.modelSource === 'machine' ? undefined : expandModelSet(c, grantAgent.models);
     const allowedModel = (model: string) => model === c.defaultModel || (workerModels.has(model) && (!grantModels || grantModels.has(model)));
@@ -529,24 +534,24 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
     let requestedModel: string | undefined;
     if (requested.model !== undefined) {
         const resolvedRequest = canonicalizeCatalogModel(c, requested.model);
-        if (resolvedRequest.status !== 'matched') throw new OptionsDenied();
+        if (resolvedRequest.status !== 'matched') throw new OptionsDenied('MODEL_UNAVAILABLE');
         requestedModel = resolvedRequest.model;
     }
     const model = requestedModel ?? defaultModel;
-    if (model === undefined) throw new OptionsDenied();
+    if (model === undefined) throw new OptionsDenied('MODEL_UNAVAILABLE');
     const resolved: ResolvedTaskOptions = { agent, model,
         permissionMode: requested.permissionMode ?? defaultPermission,
         effort: requested.effort ?? ambientDispatchEffort(dispatchPolicy, c, model, defaultModel) };
     // A stream-only AGY has no implicit approval mode. Only a permitted explicit
     // choice or an owner-selected default can use its advertised mode.
-    if (agent === 'agy' && !c.permissionModes.includes(resolved.permissionMode)) throw new OptionsDenied();
+    if (agent === 'agy' && !c.permissionModes.includes(resolved.permissionMode)) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
     const check = (value: string, requestedValue: string | undefined, workerList: ReadonlySet<string> | string[], grantList: ReadonlySet<string> | string[] | undefined, catalogList: string[]) => {
         if (requestedValue === undefined) return; // Ambient default, see doc comment.
         const has = (collection: ReadonlySet<string> | string[]) => Array.isArray(collection) ? collection.includes(value) : collection.has(value);
-        if (!has(workerList)) throw new OptionsDenied();
-        if (grantList && !has(grantList)) throw new OptionsDenied();
+        if (!has(workerList)) throw new OptionsDenied('MODEL_UNAVAILABLE');
+        if (grantList && !has(grantList)) throw new OptionsDenied('MODEL_UNAVAILABLE');
         // A live catalog rejects values the agent does not actually offer.
-        if ((catalogList.length || agent === 'codebuddy') && !catalogList.includes(value)) throw new OptionsDenied();
+        if ((catalogList.length || agent === 'codebuddy') && !catalogList.includes(value)) throw new OptionsDenied('MODEL_UNAVAILABLE');
     };
     check(resolved.model, requestedModel, workerModels, grantModels, c.models);
     // The owner's policy narrows discovery and dispatch independently of the
@@ -556,11 +561,11 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         const hiddenModels = expandModelSet(c, hiddenDotDispatchModels(dispatchPolicy, agent));
         const nativeDefault = c.currentModel ?? c.codebuddy?.currentModel;
         if (hiddenModels.has(requestedModel)
-            || (requestedModel === 'default' && !!nativeDefault && hiddenModels.has(nativeDefault))) throw new OptionsDenied();
+            || (requestedModel === 'default' && !!nativeDefault && hiddenModels.has(nativeDefault))) throw new OptionsDenied('MODEL_UNAVAILABLE');
     }
     if (requested.permissionMode !== undefined
-        && hiddenDotDispatchPermissionModes(dispatchPolicy, agent).has(requested.permissionMode)) throw new OptionsDenied();
-    if (requested.permissionMode !== undefined && !allowedPermissions.has(resolved.permissionMode)) throw new OptionsDenied();
+        && hiddenDotDispatchPermissionModes(dispatchPolicy, agent).has(requested.permissionMode)) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
+    if (requested.permissionMode !== undefined && !allowedPermissions.has(resolved.permissionMode)) throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
     const efforts = exposedDispatchEfforts(dispatchPolicy, c, resolved.model);
     if (agent === 'agy') {
         // The display name can itself select a level, even with no effort flag.
@@ -568,16 +573,17 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
         const native = model === 'default' ? c.currentModel ?? model : model;
         const variant = agyDispatchVariant(native).effort;
         const level = resolved.effort || variant;
-        if (!c.models.includes(model) || c.defaultPermissionMode !== 'default') throw new OptionsDenied();
-        if (variant && level !== variant) throw new OptionsDenied();
-        if (level && !efforts?.includes(level)) throw new OptionsDenied();
+        if (!c.models.includes(model)) throw new OptionsDenied('MODEL_UNAVAILABLE');
+        if (c.defaultPermissionMode !== 'default') throw new OptionsDenied('PERMISSION_UNAUTHORIZED');
+        if (variant && level !== variant) throw new OptionsDenied('EFFORT_UNSUPPORTED');
+        if (level && !efforts?.includes(level)) throw new OptionsDenied('EFFORT_UNSUPPORTED');
         if (level && c.modelEfforts && !(c.modelEfforts[model] ?? c.modelEfforts[native])?.includes(level))
-            throw new OptionsDenied();
+            throw new OptionsDenied('EFFORT_UNSUPPORTED');
     } else if (agent === 'codebuddy') {
-        if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied();
-    } else if (requested.effort !== undefined && ((c.efforts.length && !(efforts ?? []).includes(resolved.effort))
+        if (requested.effort !== undefined && !efforts?.includes(requested.effort)) throw new OptionsDenied('EFFORT_UNSUPPORTED');
+    } else if (requested.effort !== undefined && (((c.modelEfforts || c.efforts.length) && !(efforts ?? []).includes(resolved.effort))
         || hiddenEffortsForModel(dispatchPolicy, c, resolved.model).has(resolved.effort))) {
-        throw new OptionsDenied();
+        throw new OptionsDenied('EFFORT_UNSUPPORTED');
     }
     return resolved;
 }
@@ -586,7 +592,7 @@ export function resolveTaskOptions(requested: TaskOptions, workerPolicy: LaunchO
 // models that survived both the grant and account policy, never the raw daemon map.
 export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOptionsPolicy | undefined,
     grant: ConnectionOptions | undefined, policy: DotDispatchModelsPolicy | undefined) {
-    const view = filterCatalogForDispatchPolicy(filterCatalogForGrant(catalog, worker, grant), policy, catalog.agents);
+    const view = filterCatalogForDispatchPolicy(filterCatalogForGrant(catalog, worker, grant, policy), policy, catalog.agents);
     if (!worker) return { ...view, fixedAgent: true };
     // A grant may omit the Worker's ambient executor. Don't present the first
     // remaining executor as inherited when a launch without options would fail.
@@ -626,6 +632,20 @@ export function dispatchOptionCatalog(catalog: OptionCatalog, worker: LaunchOpti
         });
     });
     return { ...view, defaultAgent, ...(modelOptions.length ? { modelOptions } : {}) };
+}
+
+/** Owner-only capability evidence. The ordinary v1 rows keep their existing meaning for older apps. */
+export function ownerDispatchCatalog(catalog: OptionCatalog, worker?: LaunchOptionsPolicy, grant?: ConnectionOptions) {
+    const baseline = dispatchOptionCatalog(catalog, worker, grant, undefined);
+    if (!worker) return baseline;
+    const automatic = catalog.agents.filter(entry => worker.agentSource === 'machine'
+        && !worker.agents.some(row => row.agent === entry.agent) && safeAmbientMode(worker, entry));
+    // Simulate explicit consent solely to compute the editable ceiling, still bounded by the connection.
+    const editable = dispatchOptionCatalog(catalog, worker, grant, { version: 1, agents: automatic.map(entry => ({
+        agent: entry.agent, hiddenModels: [], hiddenEfforts: {}, approvedModes: entry.permissionModes,
+    })) });
+    return { ...baseline, management: { ...editable, automatic: automatic.map(row => row.agent),
+        supported: catalog.agents, unavailable: catalog.unavailable } };
 }
 
 /** A connection may only narrow the worker's own allowlist. */

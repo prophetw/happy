@@ -337,6 +337,8 @@ export function createGateway(options: GatewayOptions) {
         if (mutation && result?.dispatch === 'not_sent') return result;
         if (result?.ok === false) {
             const code = typeof result.error?.code === 'string' && /^[A-Z_]+$/.test(result.error.code) ? result.error.code : 'INVALID_WORKER_RESPONSE';
+            if (command.method === 'tasks.create' && code === 'OPTION_DENIED' && result.error.reason)
+                return { ...failure(code), error: { code, reason: result.error.reason, retryable: false } };
             if (code !== 'UNAVAILABLE_OR_UNKNOWN' || !mutation) {
                 const status = ['FORBIDDEN', 'SCOPE_DENIED', 'GRANT_REVOKED', 'OPTION_DENIED', 'REMOTE_REF_NOT_AUTHORIZED', 'LAUNCH_POLICY_MISMATCH', 'LAUNCH_POLICY_NO_INTERSECTION', 'DOT_PROJECT_METHODS_UNAVAILABLE'].includes(code) ? 403
                     : code === 'NOT_FOUND' ? 404 : code === 'REQUEST_ID_CONFLICT' ? 409 : ['UNSUPPORTED_VERSION', 'WORKER_PROJECT_SCOPE_UPGRADE_REQUIRED', 'WORKER_DIRECTORY_SCOPE_UPGRADE_REQUIRED', 'WORKER_STEER_UPGRADE_REQUIRED'].includes(code) ? 426
@@ -814,7 +816,7 @@ export function createGateway(options: GatewayOptions) {
         if (body.machineID !== c.machineID || !scopeProjectIDs(c).includes(body.projectID)) throw new ApiError('SCOPE_DENIED', 403);
         const result = await invoke(c, { method: 'tasks.create', requestID: body.requestID, machineID: c.machineID, projectID: body.projectID,
             ...(body.title ? { title: body.title } : {}), ...(body.options ? { options: body.options } : {}), ...(body.execution ? { execution: body.execution } : {}) }, true, reply);
-        return reply.code(result?.ok ? 200 : result?.dispatch === 'not_sent' ? (result?.error?.code === 'CANDIDATE_REQUIRED' ? 409 : 503) : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
+        return reply.code(result?.ok ? 200 : result?.error?.code === 'OPTION_DENIED' ? 403 : result?.dispatch === 'not_sent' ? (result?.error?.code === 'CANDIDATE_REQUIRED' ? 409 : 503) : result?.error?.code === 'UNAVAILABLE_OR_UNKNOWN' ? 202 : 400).send(result);
     });
     for (const [suffix, methodName] of [['messages', 'sessions.send'], ['cancel', 'sessions.cancel']] as const) {
         app.post<{ Params: { id: string } }>(`${base}/sessions/:id/${suffix}`, async (req, reply) => {
@@ -988,6 +990,9 @@ export function createGateway(options: GatewayOptions) {
         if (!job || job.workerID !== p.registration.id || !job.delivered) throw new ApiError('JOB_UNAVAILABLE', 403);
         jobGrant(job);
         const result = projectResponse(body.result, job.command.method === 'projects.remote-ref');
+        if (job.command.ownerCatalog !== true && result.data && typeof result.data === 'object') {
+            delete (result.data as Record<string, unknown>).management;
+        }
         // Gateway alone certifies dispatch:'not_sent' for proven pre-admission refusals.
         delete result.dispatch;
         if (job.command.method === 'sessions.send' && !boundSendReceipt(job.grantID, job.command, result)) {

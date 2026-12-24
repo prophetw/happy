@@ -65,7 +65,6 @@ const CLAUDE_PERMISSION_MODES: AutomationOption[] = [
     { key: 'bypassPermissions', name: 'Yolo', description: 'Bypass all permission prompts' },
     { key: 'default', name: 'Default', description: 'No harness override' },
 ];
-const CODEX_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh', CODEX_AUTOMATION_DEFAULTS.effort];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export function buildAutomationCatalog(
@@ -86,15 +85,16 @@ export function buildAutomationCatalog(
             })
         : (metadata?.codexModels?.options ?? [])
             .map(m => ({ key: m.code, name: m.value, description: m.description ?? null }));
-    if (!hasCodexByok) {
-        // Keep the current and previous automation defaults available during catalog refresh.
-        if (!codexModels.some(m => m.key === 'gpt-6.1-sol')) codexModels.unshift({ key: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' });
-        if (!codexModels.some(m => m.key === CODEX_AUTOMATION_DEFAULTS.model))
-            codexModels.unshift({ key: CODEX_AUTOMATION_DEFAULTS.model, name: 'GPT-6.2 Sol' });
-        if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
-            codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
-    }
-    const codexEfforts = new Set<string>(hasCodexByok ? [] : CODEX_EFFORTS_FALLBACK);
+    if (effectiveCodexDefault && !codexModels.some(m => m.key === effectiveCodexDefault))
+        codexModels.unshift({ key: effectiveCodexDefault, name: effectiveCodexDefault });
+    const defaultCodexModel = effectiveCodexDefault
+        ?? codexModels.find(m => m.key === CODEX_AUTOMATION_DEFAULTS.model)?.key
+        ?? codexModels.find(m => m.key === metadata.codexModels?.currentCode)?.key
+        ?? codexModels[0]?.key;
+    const reportedDefault = metadata.codexModels?.options.find(m => m.code === defaultCodexModel);
+    const defaultCodexEffort = effectiveCodexDefault ? '' : reportedDefault?.thinkingLevels.includes(CODEX_AUTOMATION_DEFAULTS.effort)
+        ? CODEX_AUTOMATION_DEFAULTS.effort : reportedDefault?.defaultThinkingLevel ?? '';
+    const codexEfforts = new Set<string>();
     for (const m of metadata?.codexModels?.options ?? []) {
         if (hasCodexByok && !codexModels.some(cm => cm.key === m.code)) continue;
         for (const level of m.thinkingLevels) codexEfforts.add(level);
@@ -114,8 +114,8 @@ export function buildAutomationCatalog(
     const agents: AutomationAgentCatalog[] = [
         { agent: 'codex', models: codexModels, permissionModes: CODEX_PERMISSION_MODES, efforts: [...codexEfforts],
             modelEfforts: Object.fromEntries((metadata?.codexModels?.options ?? []).map(model => [model.code, model.thinkingLevels])),
-            defaultModel: effectiveCodexDefault ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
-            defaultEffort: effectiveCodexDefault ? '' : CODEX_AUTOMATION_DEFAULTS.effort },
+            defaultModel: defaultCodexModel ?? CODEX_AUTOMATION_DEFAULTS.model, defaultPermissionMode: CODEX_AUTOMATION_DEFAULTS.permissionMode,
+            defaultEffort: defaultCodexEffort },
         { agent: 'claude', models: claudeModels, permissionModes: CLAUDE_PERMISSION_MODES, efforts: CLAUDE_EFFORTS,
             ...(effectiveClaudeCurrent ? { currentModel: effectiveClaudeCurrent } : {}),
             defaultModel: effectiveClaudeDefault, defaultPermissionMode: CLAUDE_AUTOMATION_DEFAULTS.permissionMode,
@@ -161,7 +161,7 @@ export function buildAutomationCatalog(
             ...(catalog?.details ? { codebuddy: catalog.details } : {}),
         });
     }
-    return agents.filter(entry => metadata.cliAvailability?.[entry.agent] === true);
+    return agents.filter(entry => metadata.cliAvailability?.[entry.agent] === true && entry.models.length > 0);
 }
 
 export function automationDefaultAgent(catalog: AutomationAgentCatalog[]): AutomationAgentCatalog['agent'] {

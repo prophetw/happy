@@ -43,7 +43,7 @@ REST 控制组件和 connector 会看见批准范围内的任务明文。Happy r
 
 新 Windows/WSL Worker 登记默认提交 `launchOptions: { "version": 1, "agentSource": "machine", "agents": [] }`，由 Owner 审批当前和以后发现的执行器。注册证明和审批摘要绑定该策略，审批请求也须确认 `agentSource`。旧客户端不能静默批准新策略。启动、安装和移除执行器不会改写已批准的策略。旧静态注册仍按明确名单执行，未配置策略的旧 Worker 仍只能固定启动。历史注册需要 Owner 明确批准迁移，不能从名称、当前安装项或其他机器推断。
 
-自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，只准普通 `default` 权限。单列项完整保留其模型和权限限制。CodeBuddy 的额外授权仍需原有显式设置。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
+自动发现仅覆盖已支持的本机执行器。未单列的执行器跟随本机模型，初始仅允许普通 `default`。在「Dot 派发模型」选择机器后，所有者可勾选实时探测到的其他权限并保存。每个模式必须单独选中。单列项完整保留其模型和权限限制。Control 利用既有 Worker 签名校验返回本机注册上限，Worker 和最终启动均取两端注册、连接和账号策略共同允许的范围。旧 Control 缺少该证据时自动发现 Worker 拒绝授权，旧名单路径仍可运行。
 
 当 AGY 只能使用 stream-json 时，它无法处理普通审批。Worker 会移除该引擎不支持的 `default` 选项。只有原先已授权的 `bypassPermissions` 才能手选或按已保存的明确偏好使用。没有可用权限、未登录或模型探测失败时，AGY 不出现在派活目录。安装和升级不会自动切换到免审批模式。
 
@@ -96,7 +96,9 @@ Claude Code 和 Codex 与 Happy 选择器共用本机模型探测；Agy 复用�
 - 在 Worker 和连接允许且选项可见的前提下，当次明确选择优先。“管理 Dot”按目标机器填充兼容的缺省项。没有对应机器记录时使用旧 Dot 默认值，明确清空该机器的 Dot 默认值会跳过旧值。剩余缺省项由 Worker 使用本机专属策略或继承的账号策略解析，最后使用执行器默认值。隐藏项不能由 Dot 默认值或显式选择重新开放。
 - CodeBuddy 的安装、机器探测、注册和连接授权分开核对。在机器服务用户的 PATH 中探测到 CLI 并获取 ACP 目录后，还要核对该机和 Control 上对应 Worker 的执行器来源和显式限制，再看连接的 `options` 和适用的 `codebuddyLaunch`。即使 CLI 已发现，缺少注册、连接不允许、所有模型被隐藏或无安全默认权限时，派活目录都可能不含 CodeBuddy。账号隐藏了 `default` 而本机只准用 `default` 时，可在本机专属设置中恢复该模式。无需为此授权 Bypass 或 Full Access。
 
-daemon 使用自身凭据及启动时核验的机器 ID 读取策略。缓存有效期为 10 秒，刷新失败保留上次结果，首次读取失败时暂不提供派活目录。
+只有所有者的 `dispatch-catalog` 包含 `management`。其中 `supported` 是本机探测结果，`unavailable` 记录未安装、未登录或待刷新，`agents` 给出注册与当前连接范围内的编辑选项。机器 KV 的 `approvedModes` 仅补充自动发现行，`disabled` 停用该行。账号记录不能授予这些权限。旧 Worker 仍提供原目录。升级 Control 和 Worker 后再编辑新字段，旧版严格解析器遇到新字段会拒绝读取。
+
+daemon 使用自身凭据及启动时核验的机器 ID 读取策略。派活目录、新建和恢复时强制刷新，失败时拒绝使用旧授权。更改默认值不会替换已启动会话的模型。撤销权限会阻止继续派发，不终止已在执行的进程。Dot 的独立范围在「本 Dot → 机器与派活」设置。
 
 - `options.list`（MCP `happy_options`）在按 grant 过滤之后再按策略过滤：隐藏模型同时从 `agents[].models`、`agents[].efforts` 的并集、以及 CodeBuddy 的顶层 `codebuddy.models[].effortOptions` 等重复字段移除；隐藏的权限模式同时从 `agents[].permissionModes` 和顶层 `codebuddy.permissionModes` 移除，顶层 `codebuddy.currentPermissionMode` 命中隐藏时省略。某执行器没有可见模型时从 `agents` 中移除；被隐藏的原默认模型/档位会改写为可见替换值。权限模式不使用“第一个可见值”：只有不高于原默认安全等级的已知档位才能作为替换，避免自动提升权限；没有安全替换（包括模式全部隐藏、未知档位或无法由 worker/grant 允许）时该执行器不从 `happy_options` 暴露，也不能自动派发。`agents[].defaultPermissionMode` 返回实际生效的默认：保存的默认仍在可见目录且由 worker/grant 允许时使用它，否则回退到上述系统解析规则。
 - `tasks.create` 与 daemon 最终 spawn 解析用同一策略；显式请求已隐藏的模型、档位或权限模式返回 `OPTION_DENIED`，不会静默回落到其他选项。未显式指定权限时，已保存且仍有效的 `defaultPermissionMode` 优先，否则使用系统 ambient/安全替换；当前消息或调用方显式指定的权限始终优先。替换值还必须同时落在 worker 与 grant 的白名单内；原 ambient 默认在未被隐藏时保持原有“即使不在覆盖白名单也可启动”的行为。已在运行的任务保留创建时冻结的 `resolvedOptions`。AGY 在发送、停止恢复和休眠唤醒前，按原请求和当前机主偏好重新核验权限，同时核对 Worker、授权和实时目录允许的型号与档位。创建凭据缺失、选择不可用或权限与确认值不一致时拒绝派发，不自动换型或提权。
