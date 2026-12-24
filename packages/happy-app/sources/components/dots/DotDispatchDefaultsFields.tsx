@@ -8,6 +8,7 @@ import { useAllMachines } from '@/sync/storage';
 import { machineLabels, machineShortID } from '@/sync/machineLabel';
 import { dispatchModelEfforts, type DotDispatchChange, type DotDispatchValue, type DotMachineProject } from '@/sync/testloopDots';
 import type { useDotDispatchOptions } from './useDotDispatchOptions';
+import { dotExplicitPermissionLabel, dotInheritPermissionLabel } from './dotPermissionLabels';
 
 type Choice = NativeOptionsPickerOption;
 type Options = ReturnType<typeof useDotDispatchOptions>;
@@ -94,9 +95,40 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
     const effortState = value?.effort && !reasoning.known
         ? { label: `未确认 · ${value.effort}`, invalid: true }
         : optionState(value?.effort, efforts, effortDefault, !!agent);
-    const chooseAgent = (id: string) => onChange(id ? { ...value, agent: id } : null);
+    const permissionKeys = [...new Set([
+        ...(agent?.permissionModes ?? []),
+        ...(agent?.defaultPermissionMode ? [agent.defaultPermissionMode] : []),
+    ])];
+    const inheritedPermission = dotInheritPermissionLabel(agent?.agent, agent?.defaultPermissionMode);
+    const savedPermissionLabel = value?.permissionMode && agent
+        ? dotExplicitPermissionLabel(agent.agent, value.permissionMode)
+        : value?.permissionMode;
+    const permissionInvalid = Boolean(value?.permissionMode) && !!agent
+        && !permissionKeys.includes(value!.permissionMode!) && agent.defaultPermissionMode !== value!.permissionMode;
+    const permissionState = {
+        label: value?.permissionMode
+            ? (permissionInvalid ? `已失效 · ${savedPermissionLabel}` : savedPermissionLabel!)
+            : inheritedPermission,
+        invalid: permissionInvalid,
+    };
+    const chooseAgent = (id: string) => {
+        if (!id) return onChange(null);
+        if (value?.agent === id) return onChange({ ...value, agent: id });
+        const { permissionMode: _permissionMode, ...rest } = value ?? {};
+        onChange({ ...rest, agent: id });
+    };
     const chooseModel = (id?: string) => { if (agent && (value || id)) onChange({ ...value, agent: agent.agent, model: id }); };
     const chooseEffort = (id?: string) => { if (agent && (value || id)) onChange({ ...value, agent: agent.agent, effort: id }); };
+    const choosePermission = (id?: string) => {
+        if (!agent) return;
+        if (!id) {
+            if (!value) return;
+            const { permissionMode: _permissionMode, ...rest } = value;
+            onChange(rest);
+            return;
+        }
+        onChange({ ...(value ?? {}), agent: agent.agent, permissionMode: id });
+    };
     const changeModel = !!(agent && (models.length || value?.model)) && !locked;
     const source = legacy ? '继承旧设置' : '显式设置';
     const nativeModel = agent?.agent === 'codebuddy' && (value?.model ?? agent.defaultModel) === 'default'
@@ -148,7 +180,7 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
             {catalog?.agents.length === 0 && <Text style={text}>此连接没有可用的授权执行器。</Text>}
             {legacyMulti && <Text style={text}>当前宿主仅支持同一 Dot 共用默认值，请升级宿主后分机器编辑。</Text>}
             {catalog?.fixedAgent && <Text style={text}>此机器只允许使用固定默认值。</Text>}
-            {(!catalog?.agents.length && !loading && value) && <Text style={text}>未核实的{legacy ? '旧设置' : '设置'} · {[value.agent, value.model, value.effort].filter(Boolean).join(' / ')}</Text>}
+            {(!catalog?.agents.length && !loading && value) && <Text style={text}>未核实的{legacy ? '旧设置' : '设置'} · {[value.agent, value.model, value.effort, value.permissionMode].filter(Boolean).join(' / ')}</Text>}
             {!loading && <Pressable accessibilityRole="button" disabled={disabled} onPress={retry} style={styles.link}>
                 <Text style={{ color: theme.colors.textLink }}>{failed ? '重试读取派活选项' : '刷新派活选项'}</Text>
             </Pressable>}
@@ -196,10 +228,24 @@ export function DotDispatchDefaultsFields({ value, onChange, options, disabled, 
                             disabled={locked || (!efforts.length && !value?.effort)} />
                     </View>
                 </>}
+                <Text style={text}>默认权限{value?.permissionMode ? ' · ' + source : ''}</Text>
+                <View style={field}>
+                    <DotChoicePicker title="默认权限" source={catalogSource} value={value?.permissionMode ?? ''} {...permissionState}
+                        choices={[
+                            { key: '', label: inheritedPermission },
+                            ...permissionKeys.map(key => ({ key, label: dotExplicitPermissionLabel(agent.agent, key) })),
+                        ]}
+                        onSelect={id => choosePermission(id || undefined)}
+                        disabled={locked || (!permissionKeys.length && !value?.permissionMode)} />
+                </View>
+                <Text style={text}>“跟随 Worker”继承此机此执行器当前默认；选择具体权限（含显式 Default）只覆盖本 Dot 在此机该执行器的新任务默认，不改 Worker 或其他 Dot。生效值仍受机主授权限制。</Text>
             </>}
-            {!value && agent && !locked && <Text style={text}>指定模型或推理强度时会同时保存当前执行器。</Text>}
-            {(agentState.invalid || modelState.invalid || effortState.invalid) && <Text accessibilityRole="alert" style={text}>
-                {!agentState.invalid && !modelState.invalid && !reasoning.known ? '尚未确认此模型支持的推理档位。'
+            {!value && agent && !locked && <Text style={text}>指定模型、推理强度或权限时会同时保存当前执行器。</Text>}
+            {permissionInvalid && <Text accessibilityRole="alert" style={text}>
+                已保存的默认权限「{savedPermissionLabel}」当前不在该执行器的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复跟随 Worker。
+            </Text>}
+            {(agentState.invalid || modelState.invalid || effortState.invalid || permissionInvalid) && <Text accessibilityRole="alert" style={text}>
+                {!agentState.invalid && !modelState.invalid && !effortState.invalid && !reasoning.known ? '尚未确认此模型支持的推理档位。'
                     : agentState.invalid && legacy ? '旧设置与此机器不兼容。' : '此组合在当前机器上不可用。'}请重新选择或恢复继承。
             </Text>}
             {value && defaultAgent && !legacyMulti && <Pressable accessibilityRole="button" accessibilityLabel="恢复派活默认值" disabled={disabled} onPress={reset} style={styles.link}>

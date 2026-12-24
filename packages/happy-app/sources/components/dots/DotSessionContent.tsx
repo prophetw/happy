@@ -33,6 +33,7 @@ import { DotWorkspaceCloseout } from './DotWorkspaceCloseout';
 import { DotWorkDiscard } from './DotWorkDiscard';
 import { DotAboutPanel } from './DotAboutPanel';
 import { DotComposerDispatchBar } from './DotComposerDispatchBar';
+import { dotPermissionModeLabel } from './dotPermissionLabels';
 import type { DotDispatchOverride } from '@slopus/happy-wire';
 import type { DotDispatchConfig } from '@/sync/dotsWorkspaceRead';
 import { DotTodoPanel } from './DotTodoPanel';
@@ -889,7 +890,12 @@ export function DotSessionContent({ session, metadata, active, children, search,
         {compactPanel && action(showTaskDetails ? '收起技术详情' : '查看技术详情', () => setShowTaskDetails(value => !value), false, true)}
         {(!compactPanel || showTaskDetails) && <>
             {selectedTask.dispatchOptions && <Text style={muted}>{selectedTask.dispatchOptions.confirmed ? '执行回执' : '派活参数'}：{[
-                selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
+                selectedTask.dispatchOptions.agent,
+                selectedTask.dispatchOptions.model,
+                selectedTask.dispatchOptions.effort,
+                selectedTask.dispatchOptions.permissionMode
+                    ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
+                    : undefined,
             ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? `（来源：${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}）` : ''}{(!selectedTask.dispatchOptions.confirmed && (!selectedTask.dispatchOptions.model || !selectedTask.dispatchOptions.effort)) ? '（未指定项由执行机决定）' : ''}</Text>}
             {!selectedTask.dispatchOptions && selectedTask.dispatchSource && <Text style={muted}>配置来源：{dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}</Text>}
             {selectedTask.projectID && <Text style={muted}>项目：{selectedTask.projectID}</Text>}
@@ -1064,7 +1070,12 @@ export function DotSessionContent({ session, metadata, active, children, search,
             {!simple && taskExecutionDirectory && <Text testID="dot-work-execution-directory" selectable style={muted}>执行目录 · {taskExecutionDirectory}</Text>}
             {!simple && selectedTask.dispatchOptions && <Text testID="dot-work-execution-config" style={muted}>
                 {selectedTask.dispatchOptions.confirmed ? '实际执行配置（已确认）' : '派活配置'} · {[
-                    selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.model, selectedTask.dispatchOptions.effort,
+                    selectedTask.dispatchOptions.agent,
+                    selectedTask.dispatchOptions.model,
+                    selectedTask.dispatchOptions.effort,
+                    selectedTask.dispatchOptions.permissionMode
+                        ? dotPermissionModeLabel(selectedTask.dispatchOptions.agent, selectedTask.dispatchOptions.permissionMode)
+                        : undefined,
                 ].filter(Boolean).join(' / ')}{selectedTask.dispatchSource ? ` · ${dispatchSourceLabels[selectedTask.dispatchSource] ?? selectedTask.dispatchSource}` : ''}
             </Text>}
             {!selectedWorkspaceReleased && !ownerReleased && selectedTask.execution?.mode === 'worktree' &&

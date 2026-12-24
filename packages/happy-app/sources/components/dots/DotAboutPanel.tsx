@@ -10,6 +10,7 @@ import { useAllMachines } from '@/sync/storage';
 import { machineLabels } from '@/sync/machineLabel';
 import { DotAvatar } from './DotAvatar';
 import { DotDispatchDefaultsFields } from './DotDispatchDefaultsFields';
+import { dotPermissionModeLabel } from './dotPermissionLabels';
 import { DotMachinesAndDispatchPanel, type DotMachinesDispatchEditor } from './DotMachinesAndDispatchPanel';
 import {
     buildDotDispatchUpdatePayload,
@@ -49,6 +50,8 @@ function dispatchSaveError(code: string | null | undefined) {
             return '所选模型在目标机器上不可用。请刷新派活选项后重新选择。';
         case 'hosted_task_dispatch_effort_unavailable':
             return '所选推理强度在目标机器上不可用。请刷新派活选项后重新选择。';
+        case 'hosted_task_dispatch_permission_unavailable':
+            return '所选默认权限当前不在该机器与执行器的生效授权范围内（可能不支持或已撤销）。请重新选择或恢复跟随 Worker。';
         case 'assistant_dots_dispatch_target_required':
             return '请先选择目标机器后再保存默认派活设置。';
         default:
@@ -256,7 +259,8 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
             const latest = savedDotDispatchDefaults(dot, machineDefaults, change.machineID).savedDispatch;
             return !(change.defaults?.agent === latest?.agent
                 && change.defaults?.model === latest?.model
-                && change.defaults?.effort === latest?.effort);
+                && change.defaults?.effort === latest?.effort
+                && change.defaults?.permissionMode === latest?.permissionMode);
         });
         setDispatchEdit({
             ...dispatchDraft,
@@ -301,6 +305,12 @@ export function DotAboutPanel({ simple = false, dot, editor, global, workerGloba
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
                     <Text style={muted}>推理强度</Text>
                     <Text style={value?.effort ? valueText : muted}>{value ? (value.effort ?? '沿用执行器默认推理强度') : '沿用执行端默认'}</Text>
+                </View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 2 }}>
+                    <Text style={muted}>默认权限</Text>
+                    <Text style={value?.permissionMode ? valueText : muted}>{value
+                        ? (value.permissionMode ? dotPermissionModeLabel(value.agent, value.permissionMode) : '跟随 Worker')
+                        : '沿用执行端默认'}</Text>
                 </View>
             </View>
         </View>

@@ -20,7 +20,8 @@ export function readTestloopDotsMetadata(metadata: unknown): TestloopDotsMetadat
 
 const launchID = z.string().regex(/^[A-Za-z0-9_.:\[\]-]{1,128}$/);
 const launchModel = z.string().regex(/^[A-Za-z0-9_.:\[\]() -]{1,256}$/);
-export const dotDispatchDefaults = z.object({ agent: launchID, model: launchModel.optional(), effort: launchID.optional() }).strict();
+export const dotDispatchDefaults = z.object({ agent: launchID, model: launchModel.optional(), effort: launchID.optional(),
+    permissionMode: launchID.optional() }).strict();
 const dispatchTargetID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const dotDispatchTarget = z.object({ connectionID: dispatchTargetID, machineID: dispatchTargetID }).strict();
 export type DotDispatchTarget = z.infer<typeof dotDispatchTarget>;
@@ -168,7 +169,8 @@ const projectErrors: Record<string, string> = {
     DOT_DIRECTORY_DENIED: '该目录不在此 Dot 在该机器的允许范围内，或已被撤销访问。',
     WORKER_UNAVAILABLE: '目标机器当前离线或 Worker 未响应，暂无法校验默认执行器配置。',
     hosted_task_override_mismatch: '单次指定的机器、目录或模型与实际派活参数不一致。',
-    hosted_task_dot_default_unavailable: '本 Dot 保存的默认执行器或模型当前不可用或无法唯一映射，请更新默认配置或恢复跟随 Worker。',
+    hosted_task_dot_default_unavailable: '本 Dot 保存的默认执行器、模型、推理强度或权限当前不可用或无法唯一映射，请更新默认配置或恢复跟随 Worker。',
+    hosted_task_dispatch_permission_unavailable: '所选默认权限当前不在该机器与执行器的生效授权范围内（可能不支持或已撤销），请重新选择或恢复跟随 Worker。',
     dot_clone_source_not_found: '未找到要复制的源 Dot，可能已被删除，请刷新列表后重试。',
     dot_clone_unsupported: '当前宿主版本尚未支持复制 Dot，请升级宿主后重试。',
     dot_clone_control_unavailable: '无法连接 Control 服务复制项目目录授权，请检查控制服务状态后重试。',

@@ -21,7 +21,8 @@ export function updateDotDispatchChanges(
 ): DotDispatchChange[] {
     const unchanged = defaults?.agent === savedDispatch?.agent
         && defaults?.model === savedDispatch?.model
-        && defaults?.effort === savedDispatch?.effort;
+        && defaults?.effort === savedDispatch?.effort
+        && defaults?.permissionMode === savedDispatch?.permissionMode;
     const rest = rows.filter(row => row.machineID !== target.machineID);
     return unchanged ? rest : [...rest, { ...target, defaults }];
 }
@@ -46,8 +47,15 @@ export function invalidDotDispatchChanges(
         const value = change.defaults;
         if (!value) return !catalog.agents.some(row => row.agent === catalog.defaultAgent);
         const agent = catalog.agents.find(row => row.agent === value.agent);
+        const permissionAllowed = !value.permissionMode || (() => {
+            const allowed = new Set([agent?.defaultPermissionMode, ...(agent?.permissionModes ?? [])].filter(Boolean) as string[]);
+            const candidates = value.permissionMode === 'yolo' ? ['yolo', 'bypassPermissions']
+                : value.permissionMode === 'bypassPermissions' ? ['bypassPermissions', 'yolo'] : [value.permissionMode];
+            return candidates.some(mode => allowed.has(mode));
+        })();
         return catalog.fixedAgent || !agent || (value.model !== undefined && !agent.models.includes(value.model))
-            || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort));
+            || (value.effort !== undefined && !dispatchModelEfforts(catalog, agent, value.model).values.includes(value.effort))
+            || !permissionAllowed;
     });
 }
 

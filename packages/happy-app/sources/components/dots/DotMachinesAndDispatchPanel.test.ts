@@ -135,15 +135,15 @@ function sampleConfig(overrides?: Partial<DotDispatchConfig>): DotDispatchConfig
                 rawCatalog: {
                     defaultAgent: 'codex',
                     agents: [
-                        { agent: 'codex', models: ['gpt-5', 'gpt-5-mini'], efforts: ['low', 'high'], defaultModel: 'gpt-5', defaultEffort: 'high' },
-                        { agent: 'claude', models: ['claude-sonnet'], efforts: ['high'], defaultModel: 'claude-sonnet', defaultEffort: 'high' },
+                        { agent: 'codex', models: ['gpt-5', 'gpt-5-mini'], permissionModes: ['default', 'read-only', 'yolo'], defaultModel: 'gpt-5', defaultPermissionMode: 'default', efforts: ['low', 'high'], defaultEffort: 'high' },
+                        { agent: 'claude', models: ['claude-sonnet'], permissionModes: ['default', 'acceptEdits', 'bypassPermissions'], defaultModel: 'claude-sonnet', defaultPermissionMode: 'default', efforts: ['high'], defaultEffort: 'high' },
                     ],
                 },
                 catalog: {
                     defaultAgent: 'codex',
                     agents: [
-                        { agent: 'codex', models: ['gpt-5', 'gpt-5-mini'], efforts: ['low', 'high'], defaultModel: 'gpt-5', defaultEffort: 'high' },
-                        { agent: 'claude', models: ['claude-sonnet'], efforts: ['high'], defaultModel: 'claude-sonnet', defaultEffort: 'high' },
+                        { agent: 'codex', models: ['gpt-5', 'gpt-5-mini'], permissionModes: ['default', 'read-only', 'yolo'], defaultModel: 'gpt-5', defaultPermissionMode: 'default', efforts: ['low', 'high'], defaultEffort: 'high' },
+                        { agent: 'claude', models: ['claude-sonnet'], permissionModes: ['default', 'acceptEdits', 'bypassPermissions'], defaultModel: 'claude-sonnet', defaultPermissionMode: 'default', efforts: ['high'], defaultEffort: 'high' },
                     ],
                 },
             },
@@ -218,6 +218,10 @@ describe('DotMachinesAndDispatchPanel', () => {
         expect(text).toContain('在线 · 派活受阻（目录隔离拦截）');
         expect(text).toContain('离线 · 不可接单');
         expect(text).toContain('运维目录');
+        expect(text).not.toContain('跟随机器授权');
+        expect(text).not.toContain('此 Dot 允许的权限');
+        expect(text).not.toContain('bypassPermissions');
+        expect(renderer.root.findAll((node: any) => String(node.props.testID ?? '').startsWith('dot-mode-'))).toHaveLength(0);
 
         // Clicking inline unblock on machine-b calls directoryAccess set-access with roots: null.
         const unblockBtn = renderer.root.findByProps({ testID: 'dot-machine-unrestrict-machine-b' });
@@ -254,6 +258,162 @@ describe('DotMachinesAndDispatchPanel', () => {
         });
 
         await act(async () => renderer.unmount());
+    });
+
+    it('keeps existing permission restrictions when resetting executor selection and never sends permissionModes', async () => {
+        const config = sampleConfig();
+        config.machines[0]!.allowedAgents = ['codex'];
+        config.machines[0]!.permissionModes = { codex: ['default'] };
+        config.machines[0]!.catalog = {
+            defaultAgent: 'codex',
+            agents: [{
+                agent: 'codex', models: ['gpt-5', 'gpt-5-mini'], permissionModes: ['default'],
+                defaultModel: 'gpt-5', defaultPermissionMode: 'default', efforts: ['low', 'high'], defaultEffort: 'high',
+            }],
+        };
+        const save = vi.fn().mockResolvedValue(true);
+        let renderer!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: config.dotId,
+                editor: {
+                    scope: {}, workspaceSessionId: 'ws-session', blocked: false, editVersion: config.editVersion,
+                    loadConfig: vi.fn().mockResolvedValue(config), save, resultFor: () => undefined, checkReceipt: vi.fn().mockResolvedValue(undefined),
+                },
+            }));
+        });
+        const text = allText(renderer.root);
+        expect(text).toContain('恢复全部执行器');
+        expect(text).not.toContain('恢复全部执行器和权限');
+        expect(text).toContain('保存或恢复执行器不会清除现有权限限制');
+        await act(async () => {
+            renderer.root.findByProps({ accessibilityLabel: '恢复 4090Wsl2 · machine-a 全部可用 Agent' }).props.onPress();
+        });
+        await act(async () => { await renderer.root.findByProps({ testID: 'dot-machines-save' }).props.onPress(); });
+        expect(save).toHaveBeenCalledWith(expect.any(String), config.editVersion, {
+            allowedAgentsChanges: [{ machineID: 'machine-a', agents: null }],
+        });
+        const payload = save.mock.calls[0][2];
+        expect(JSON.stringify(payload)).not.toContain('permissionModes');
+        await act(async () => renderer.unmount());
+    });
+
+    it('selects, preserves, warns about revoked, and resets a per-machine default permission without crossing executors', async () => {
+        const config = sampleConfig();
+        config.machines[0]!.defaultDispatch = { agent: 'codex', model: 'gpt-5', effort: 'high' };
+        const save = vi.fn().mockResolvedValue(true);
+        let renderer!: ReturnType<typeof create>;
+        const editor: DotMachinesDispatchEditor = {
+            scope: {}, workspaceSessionId: 'ws-session', blocked: false, editVersion: config.editVersion,
+            loadConfig: vi.fn().mockResolvedValue(config), save, resultFor: () => undefined, checkReceipt: vi.fn().mockResolvedValue(undefined),
+        };
+        await act(async () => {
+            renderer = create(React.createElement(DotMachinesAndDispatchPanel, { dotId: config.dotId, editor }));
+        });
+        const picker = () => renderer.root.findAllByProps({ title: '默认权限' })[0]!;
+        expect(picker().props.label).toBe('跟随 Worker（询问后执行）');
+        expect(picker().props.choices.map((c: any) => c.label)).toEqual([
+            '跟随 Worker（询问后执行）',
+            '显式 Default（询问后执行）',
+            '只读（禁止写入）',
+            'YOLO（无沙箱免询问）',
+        ]);
+        // Choosing only a permission pins the currently selected executor and preserves model/effort.
+        await act(async () => { picker().props.onSelect('read-only'); });
+        await act(async () => {
+            renderer.root.findByProps({ testID: 'dot-machines-save' }).props.onPress();
+        });
+        await act(async () => { await save.mock.results[0]!.value; });
+        expect(save).toHaveBeenCalledWith(expect.any(String), config.editVersion, {
+            machineDispatchChanges: [{
+                machineID: 'machine-a',
+                defaults: { agent: 'codex', model: 'gpt-5', effort: 'high', permissionMode: 'read-only' },
+            }],
+        });
+        // Switching executor drops the old executor's permission and exposes the new executor's catalog.
+        const save2 = vi.fn().mockResolvedValue(true);
+        let renderer2!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer2 = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: config.dotId,
+                editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(config), save: save2 },
+            }));
+        });
+        const agentPicker = () => renderer2.root.findAllByProps({ title: '默认 Agent' })[0]!;
+        await act(async () => { agentPicker().props.onSelect('claude'); });
+        const claudePermission = () => renderer2.root.findAllByProps({ title: '默认权限' })[0]!;
+        expect(claudePermission().props.label).toBe('跟随 Worker（不覆盖设置）');
+        expect(claudePermission().props.choices.map((c: any) => c.label)).toEqual([
+            '跟随 Worker（不覆盖设置）',
+            '显式 Default（不覆盖设置）',
+            '自动接受编辑',
+            'YOLO（跳过权限询问）',
+        ]);
+        await act(async () => {
+            renderer2.root.findByProps({ testID: 'dot-machines-save' }).props.onPress();
+        });
+        await act(async () => { await save2.mock.results[0]!.value; });
+        expect(save2.mock.calls[0][2]).toEqual({
+            machineDispatchChanges: [{ machineID: 'machine-a', defaults: { agent: 'claude' } }],
+        });
+
+        // A revoked saved permission is called out and prompts instead of silently falling back.
+        const revoked = sampleConfig();
+        revoked.machines[0]!.defaultDispatch = { agent: 'codex', permissionMode: 'bypassPermissions' };
+        let renderer3!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer3 = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: revoked.dotId,
+                editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(revoked) },
+            }));
+        });
+        expect(allText(renderer3.root)).toContain('已保存的默认权限「YOLO（跳过权限询问）」当前不在该执行器的生效授权范围内');
+        const revokedPicker = renderer3.root.findAllByProps({ title: '默认权限' })[0]!;
+        expect(revokedPicker.props.invalid).toBe(true);
+        expect(revokedPicker.props.label).toContain('已失效');
+        // Reselecting inherit clears only the permission while keeping explicit agent/model/effort.
+        const save3 = vi.fn().mockResolvedValue(true);
+        let renderer4!: ReturnType<typeof create>;
+        const saved = sampleConfig();
+        saved.machines[0]!.defaultDispatch = { agent: 'codex', model: 'gpt-5', effort: 'high', permissionMode: 'read-only' };
+        await act(async () => {
+            renderer4 = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: saved.dotId,
+                editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(saved), save: save3 },
+            }));
+        });
+        const savedPicker = renderer4.root.findAllByProps({ title: '默认权限' })[0]!;
+        expect(savedPicker.props.label).toBe('只读（禁止写入）');
+        await act(async () => { savedPicker.props.onSelect(''); });
+        await act(async () => {
+            renderer4.root.findByProps({ testID: 'dot-machines-save' }).props.onPress();
+        });
+        await act(async () => { await save3.mock.results[0]!.value; });
+        expect(save3.mock.calls[0][2]).toEqual({
+            machineDispatchChanges: [{ machineID: 'machine-a', defaults: { agent: 'codex', model: 'gpt-5', effort: 'high' } }],
+        });
+        // Top-level restore clears the whole default back to Worker.
+        const save4 = vi.fn().mockResolvedValue(true);
+        let renderer5!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer5 = create(React.createElement(DotMachinesAndDispatchPanel, {
+                dotId: saved.dotId,
+                editor: { ...editor, loadConfig: vi.fn().mockResolvedValue(saved), save: save4 },
+            }));
+        });
+        await act(async () => {
+            renderer5.root.findByProps({ testID: 'dot-machine-reset-default-machine-a' }).props.onPress();
+        });
+        await act(async () => {
+            renderer5.root.findByProps({ testID: 'dot-machines-save' }).props.onPress();
+        });
+        await act(async () => { await save4.mock.results[0]!.value; });
+        expect(save4.mock.calls[0][2]).toEqual({
+            machineDispatchChanges: [{ machineID: 'machine-a', defaults: null }],
+        });
+        await act(async () => {
+            renderer.unmount(); renderer2.unmount(); renderer3.unmount(); renderer4.unmount(); renderer5.unmount();
+        });
     });
 });
 
@@ -401,5 +561,46 @@ describe('DotComposerDispatchBar', () => {
             renderer.unmount();
             rendererBad.unmount();
         });
+    });
+
+    it('labels inherited Dot vs Worker permission, applies a single-turn override, and warns when the saved default is revoked', async () => {
+        const config = sampleConfig();
+        config.machines[0]!.defaultDispatch = { agent: 'codex', permissionMode: 'read-only' };
+        const onOncePermissionChange = vi.fn();
+        let renderer!: ReturnType<typeof create>;
+        await act(async () => {
+            renderer = create(React.createElement(DotComposerDispatchBar, {
+                config,
+                override: null,
+                onChange: vi.fn(),
+                oncePermission: undefined,
+                onOncePermissionChange,
+            }));
+        });
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-composer-dispatch-trigger' }).props.onPress(); });
+        expect(allText(renderer.root)).toContain('继承本机默认（本 Dot：只读（禁止写入））');
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-override-permission-inherit' }).props.onPress(); });
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-override-permission-yolo' }).props.onPress(); });
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-override-apply' }).props.onPress(); });
+        expect(onOncePermissionChange).toHaveBeenLastCalledWith('yolo');
+        await act(async () => renderer.unmount());
+
+        const revoked = sampleConfig();
+        revoked.machines[0]!.defaultDispatch = { agent: 'codex', permissionMode: 'bypassPermissions' };
+        await act(async () => {
+            renderer = create(React.createElement(DotComposerDispatchBar, {
+                config: revoked,
+                override: null,
+                onChange: vi.fn(),
+                oncePermission: undefined,
+                onOncePermissionChange,
+            }));
+        });
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-composer-dispatch-trigger' }).props.onPress(); });
+        expect(allText(renderer.root)).toContain('已保存的默认权限当前不可用或已撤销');
+        expect(renderer.root.findByProps({ testID: 'dot-override-apply' }).props.disabled).toBe(true);
+        await act(async () => { renderer.root.findByProps({ testID: 'dot-override-permission-read-only' }).props.onPress(); });
+        expect(renderer.root.findByProps({ testID: 'dot-override-apply' }).props.disabled).toBe(false);
+        await act(async () => renderer.unmount());
     });
 });

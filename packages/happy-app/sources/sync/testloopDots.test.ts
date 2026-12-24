@@ -286,21 +286,21 @@ it('retires only an older offline Dot epoch and never removes a newer cached ses
     expect(retiredDotSessionIds({ ...snapshot, ok: false }, [cached('old')])).toEqual([]);
 });
 
-it('accepts dispatch settings on an update and in the directory, but not permission overrides', () => {
-    const defaults = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max' };
+it('accepts dispatch defaults including per-machine permission mode and rejects invalid mode keys', () => {
+    const defaults = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max', permissionMode: 'read-only' };
     const request = { schemaVersion: 1, requestId, action: 'update', dotId: dot.id, name: dot.name, instruction: dot.instruction };
     const a = { machineID: 'machine_a', connectionID: 'grant_a', defaults };
     const b = { machineID: 'machine_b', connectionID: 'grant_b', defaults: null };
     expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchChanges: [a, b] }).success).toBe(true);
     expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchChanges: [a, a] }).success).toBe(false);
     expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchChanges: [a], dispatchDefaults: null }).success).toBe(false);
-    expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchChanges: [{ ...a, defaults: { ...defaults, permissionMode: 'yolo' } }] }).success).toBe(false);
+    expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchChanges: [{ ...a, defaults: { ...defaults, permissionMode: 'bad mode' } }] }).success).toBe(false);
     const dispatchByMachine = { [dot.id]: [{ machineID: a.machineID, defaults }, { machineID: b.machineID, defaults: null }] };
     expect(projectTestloopDotsMessages([agent(snapshot({ dispatchByMachine }))] as any, workspaceId)
         .snapshot?.dispatchByMachine).toEqual(dispatchByMachine);
     expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchDefaults: defaults }).success).toBe(true);
     expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchDefaults: null }).success).toBe(true);
-    expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchDefaults: { ...defaults, permissionMode: 'yolo' } }).success).toBe(false);
+    expect(TestloopDotsRequestSchema.safeParse({ ...request, dispatchDefaults: { ...defaults, permissionMode: 'bad mode' } }).success).toBe(false);
     expect(projectTestloopDotsMessages([agent(snapshot({ dots: [{ ...dot, dispatchDefaults: defaults }] }))] as any, workspaceId)
         .snapshot?.dots[0]?.dispatchDefaults).toEqual(defaults);
 });

@@ -6,8 +6,8 @@ import type { DotDispatchConfig, DotDispatchMachineItem } from '@/sync/dotsWorks
 import { dispatchModelEfforts, dispatchModelLabel, resolveDispatchCatalogModel } from '@/sync/testloopDots';
 import { machineLabels } from '@/sync/machineLabel';
 import { useAllMachines } from '@/sync/storage';
-import { sortPermissionModes } from '@/utils/permissionModeLabels';
 import { dotPanelColors } from './dotPanelColors';
+import { dotExplicitPermissionLabel, dotPermissionModeLabel } from './dotPermissionLabels';
 
 const executorNames: Record<string, string> = {
     codex: 'Codex',
@@ -16,16 +16,6 @@ const executorNames: Record<string, string> = {
     agy: 'Antigravity',
 };
 const executorLabel = (agent: string) => (Object.hasOwn(executorNames, agent) ? executorNames[agent] : agent);
-
-function permissionModeLabel(mode: string): string {
-    if (mode === 'auto') return 'Auto';
-    if (mode === 'yolo') return 'YOLO（无沙箱、免询问）';
-    if (mode === 'safe-yolo') return 'Workspace（沙箱免询问）';
-    if (mode === 'read-only') return 'Read（只读）';
-    if (mode === 'bypassPermissions') return 'Bypass（跳过审批）';
-    if (mode === 'default') return 'Default（默认）';
-    return mode;
-}
 
 function shortDir(dir: string): string {
     const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
@@ -112,7 +102,8 @@ export function DotComposerDispatchBar({
                 activeOverride?.effort,
             ].filter(Boolean).join('/');
             if (exec) parts.push(exec);
-            if (oncePermission) parts.push(`权限 ${permissionModeLabel(oncePermission)}`);
+            const permissionAgent = activeOverride?.agent ?? mAgent?.agent ?? selectedMachineForSummary?.defaultDispatch?.agent;
+            if (oncePermission) parts.push(`权限 ${dotPermissionModeLabel(permissionAgent, oncePermission)}`);
             return `本次：${parts.join(' · ')}`;
         }
         if (selectedMachineForSummary) {
@@ -121,11 +112,13 @@ export function DotComposerDispatchBar({
             const mAgent = selectedMachineForSummary.defaultDispatch
                 ? mCatalog?.agents.find(a => a.agent === selectedMachineForSummary.defaultDispatch!.agent)
                 : undefined;
-            const exec = selectedMachineForSummary.defaultDispatch
+            const saved = selectedMachineForSummary.defaultDispatch;
+            const exec = saved
                 ? [
-                    executorLabel(selectedMachineForSummary.defaultDispatch.agent),
-                    selectedMachineForSummary.defaultDispatch.model ? dispatchModelLabel(mAgent, selectedMachineForSummary.defaultDispatch.model) : undefined,
-                    selectedMachineForSummary.defaultDispatch.effort,
+                    executorLabel(saved.agent),
+                    saved.model ? dispatchModelLabel(mAgent, saved.model) : undefined,
+                    saved.effort,
+                    saved.permissionMode ? dotPermissionModeLabel(saved.agent, saved.permissionMode) : undefined,
                 ].filter(Boolean).join('/')
                 : '跟随 Worker';
             return `默认：${name}${selectedMachineForSummary.isController ? ' [主控]' : ''} · ${exec}`;
@@ -146,9 +139,14 @@ export function DotComposerDispatchBar({
     const rawDraftPermissionModes = draftAgentEntry?.permissionModes
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.permissionModes : undefined)
         ?? [];
-    const draftPermissionModes = sortPermissionModes(rawDraftPermissionModes.map(key => ({ key, name: permissionModeLabel(key) }))).map(item => item.key);
+    const draftPermissionModes = [...new Set(rawDraftPermissionModes)];
     const draftDefaultPermission = draftAgentEntry?.defaultPermissionMode
         ?? (draftAgentEntry?.agent === 'codex' ? config?.localCodex?.defaultPermissionMode : undefined);
+    const allowedDraftPermissions = new Set([...draftPermissionModes, ...(draftDefaultPermission ? [draftDefaultPermission] : [])]);
+    const savedDefaultPermission = draftMachine?.defaultDispatch?.agent === draftAgentEntry?.agent
+        ? draftMachine?.defaultDispatch?.permissionMode : undefined;
+    const inheritedPermission = savedDefaultPermission ?? draftDefaultPermission;
+    const savedDefaultPermissionInvalid = Boolean(savedDefaultPermission) && !allowedDraftPermissions.has(savedDefaultPermission!);
     const draftShortcuts = draftMachine ? draftMachine.shortcuts : [];
 
     const blocker = draftMachine && !draftCatalog ? '能力目录待刷新，请检查机器连接。'
@@ -156,7 +154,8 @@ export function DotComposerDispatchBar({
         : draft.agent && !draftAgents.some(row => row.agent === draft.agent) ? '执行器不可用，请检查安装与 Dot 授权。'
         : draft.model && !draftModels.includes(draft.model) ? '模型不可用，请在「Dot 派发模型」核对。'
         : draft.effort && !draftReasoning.values.includes(draft.effort) ? '所选模型不支持该推理强度。'
-        : draftPermission && !draftPermissionModes.includes(draftPermission) ? '权限模式未授权，请在「机器与派活」核对或恢复继承。' : null;
+        : draftPermission && !allowedDraftPermissions.has(draftPermission) ? '权限模式未授权，请在「机器与派活」核对或恢复继承。'
+        : !draftPermission && savedDefaultPermissionInvalid ? '已保存的默认权限当前不可用或已撤销，请在「机器与派活」更新，或本轮显式选择可用权限（不会静默改用其他权限）。' : null;
 
     const applyDraft = () => {
         const dir = customDir.trim();
@@ -398,19 +397,21 @@ export function DotComposerDispatchBar({
                                     <Text style={{ color: colors.text, fontSize: 13, fontWeight: '600' }}>本次权限模式（可选）</Text>
                                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                                         {chip(
-                                            draftDefaultPermission ? `继承派活设置（${permissionModeLabel(draftDefaultPermission)}）` : '继承派活设置',
+                                            inheritedPermission
+                                                ? `继承本机默认（${savedDefaultPermission ? '本 Dot' : 'Worker'}：${dotPermissionModeLabel(draftAgentEntry?.agent, inheritedPermission)}）`
+                                                : '继承本机默认',
                                             () => setDraftPermission(undefined),
-                                            { selected: !draftPermission, testID: 'dot-override-permission-default' },
+                                            { selected: !draftPermission, testID: 'dot-override-permission-inherit' },
                                         )}
                                         {draftPermissionModes.map(mode => chip(
-                                            permissionModeLabel(mode),
+                                            dotExplicitPermissionLabel(draftAgentEntry?.agent, mode),
                                             () => setDraftPermission(mode),
                                             { key: mode, selected: draftPermission === mode, testID: `dot-override-permission-${mode}` },
                                         ))}
                                     </View>
                                     {draftAgentEntry?.agent === 'codex' && draftPermissionModes.includes('yolo') && (
                                         <Text style={{ color: secondary, fontSize: 12, lineHeight: 18 }}>
-                                            Workspace 在工作区沙箱内免询问；YOLO 无沙箱、免询问。仅对下一条消息生效，发送后恢复继承。
+                                            工作区（沙箱免询问）；YOLO（无沙箱免询问）。仅对下一条消息生效，发送后恢复继承。
                                         </Text>
                                     )}
                                     {draftAgentEntry?.agent === 'codex' && !draftPermissionModes.includes('yolo') && (

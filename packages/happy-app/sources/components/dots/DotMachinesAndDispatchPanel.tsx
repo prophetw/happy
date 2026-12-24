@@ -5,6 +5,7 @@ import { randomUUID } from 'expo-crypto';
 import { DirectoryPicker } from '@/components/DirectoryPicker';
 import { PickerSheet, PickerSheetOption } from '@/components/PickerSheet';
 import { DotChoicePicker } from './DotDispatchDefaultsFields';
+import { dotExplicitPermissionLabel, dotInheritPermissionLabel, dotPermissionModeLabel } from './dotPermissionLabels';
 import { dotPanelColors } from './dotPanelColors';
 import { directoryAccess, dotHostReadError } from '@/sync/dotHostRead';
 import type { DotsWorkspaceCommandResult } from '@/sync/dotsWorkspaceCommand';
@@ -57,7 +58,6 @@ type DraftState = {
     allowedMachines: string[] | null;
     defaultMachineID: string | null;
     allowedAgentsByMachine: Record<string, string[] | null>;
-    modes: Record<string, Record<string, string[]>>;
     dispatchByMachine: Record<string, DotDispatchValue>;
     shortcuts: DotShortcutInput[];
 };
@@ -73,7 +73,6 @@ function initialDraftFromConfig(config: DotDispatchConfig): DraftState {
         allowedMachines: config.allowedMachines ? [...config.allowedMachines] : null,
         defaultMachineID: config.defaultMachineID,
         allowedAgentsByMachine,
-        modes: Object.fromEntries(config.machines.map(m => [m.machineID, m.permissionModes ?? {}])),
         dispatchByMachine,
         shortcuts: config.shortcuts.map(row => ({
             machineID: row.machineID,
@@ -92,7 +91,9 @@ function sameStringArray(a: readonly string[] | null | undefined, b: readonly st
 function sameDispatchValue(a: DotDispatchValue | undefined, b: DotDispatchValue | undefined): boolean {
     if (!a && !b) return true;
     if (!a || !b) return false;
-    return a.agent === b.agent && (a.model ?? undefined) === (b.model ?? undefined) && (a.effort ?? undefined) === (b.effort ?? undefined);
+    return a.agent === b.agent && (a.model ?? undefined) === (b.model ?? undefined)
+        && (a.effort ?? undefined) === (b.effort ?? undefined)
+        && (a.permissionMode ?? undefined) === (b.permissionMode ?? undefined);
 }
 
 function sameShortcuts(a: readonly DotShortcutInput[], b: readonly DotShortcutInput[]): boolean {
@@ -107,7 +108,33 @@ function formatDispatchSummary(value: DotDispatchValue | null | undefined, catal
     if (!value) return '跟随 Worker';
     const agentEntry = catalog?.agents.find(a => a.agent === value.agent);
     const modelText = value.model ? dispatchModelLabel(agentEntry, value.model) : undefined;
-    return [executorLabel(value.agent), modelText, value.effort].filter(Boolean).join(' / ');
+    const permissionText = value.permissionMode ? dotPermissionModeLabel(value.agent, value.permissionMode) : undefined;
+    return [executorLabel(value.agent), modelText, value.effort, permissionText].filter(Boolean).join(' / ');
+}
+
+/** Effective permission modes for one machine/executor, narrowed by the Dot's existing scope. */
+function effectiveAgentPermissions(machine: DotDispatchMachineItem, agentId: string): { modes: string[]; defaultMode?: string; known: boolean } {
+    const filtered = machine.catalog?.agents.find(entry => entry.agent === agentId);
+    if (filtered) {
+        const modes = filtered.permissionModes ?? [];
+        return { modes, defaultMode: filtered.defaultPermissionMode, known: filtered.permissionModes !== undefined || Boolean(filtered.defaultPermissionMode) };
+    }
+    const raw = machine.rawCatalog?.agents.find(entry => entry.agent === agentId);
+    if (!raw) return { modes: [], known: false };
+    const scope = machine.permissionModes?.[agentId];
+    const rawModes = raw.permissionModes ?? [];
+    if (!scope) return { modes: rawModes, defaultMode: raw.defaultPermissionMode, known: raw.permissionModes !== undefined || Boolean(raw.defaultPermissionMode) };
+    const modes = rawModes.filter(mode => scope.includes(mode));
+    if (raw.defaultPermissionMode && scope.includes(raw.defaultPermissionMode)) {
+        return { modes, defaultMode: raw.defaultPermissionMode, known: true };
+    }
+    const fallback = ['read-only', 'default'].find(mode => modes.includes(mode));
+    return fallback ? { modes, defaultMode: fallback, known: true } : { modes: [], known: true };
+}
+
+function agentHasEffectiveAccess(machine: DotDispatchMachineItem, agentId: string): boolean {
+    const info = effectiveAgentPermissions(machine, agentId);
+    return !info.known || info.modes.length > 0 || info.defaultMode !== undefined;
 }
 
 function blockerDescription(machine: DotDispatchMachineItem, enabled: boolean): { label: string; detail?: string } {
@@ -294,10 +321,8 @@ export function DotMachinesAndDispatchPanel({
         for (const m of config.machines) {
             const nextAgents = draft.allowedAgentsByMachine[m.machineID] ?? null;
             const prevAgents = baseline.allowedAgentsByMachine[m.machineID] ?? null;
-            const permissionModes = draft.modes[m.machineID];
-            const changedModes = JSON.stringify(permissionModes) !== JSON.stringify(baseline.modes[m.machineID]);
-            if (changedModes || !sameStringArray(nextAgents, prevAgents)) {
-                agentsChanges.push({ machineID: m.machineID, agents: nextAgents, ...(changedModes && nextAgents ? { permissionModes } : {}) });
+            if (!sameStringArray(nextAgents, prevAgents)) {
+                agentsChanges.push({ machineID: m.machineID, agents: nextAgents });
             }
             const nextDispatch = draft.dispatchByMachine[m.machineID] ?? null;
             const prevDispatch = baseline.dispatchByMachine[m.machineID] ?? null;
@@ -371,7 +396,6 @@ export function DotMachinesAndDispatchPanel({
         setDraft({
             ...draft,
             allowedAgentsByMachine: { ...draft.allowedAgentsByMachine, [machineID]: null },
-            modes: { ...draft.modes, [machineID]: {} },
         });
     };
 
@@ -612,11 +636,23 @@ export function DotMachinesAndDispatchPanel({
                         };
                         const statusInfo = blockerDescription(effectiveMachine, enabled);
                         const rawAgents = machine.rawCatalog?.agents ?? [];
-                        const usableAgents = allowedAgents === null
-                            ? rawAgents
-                            : rawAgents.filter(a => allowedAgents.includes(a.agent));
+                        const usableAgents = rawAgents.filter(a => (allowedAgents === null || allowedAgents.includes(a.agent))
+                            && agentHasEffectiveAccess(machine, a.agent));
                         const selectedAgentEntry = usableAgents.find(a => a.agent === (machineDefault?.agent ?? machine.rawCatalog?.defaultAgent)) ?? usableAgents[0];
-                        const reasoning = dispatchModelEfforts(machine.rawCatalog, selectedAgentEntry, machineDefault?.model);
+                        const reasoning = dispatchModelEfforts(machine.catalog ?? machine.rawCatalog, selectedAgentEntry, machineDefault?.model);
+                        const permissionInfo = selectedAgentEntry ? effectiveAgentPermissions(machine, selectedAgentEntry.agent) : { modes: [], known: false };
+                        const permissionKeys = [...new Set([
+                            ...permissionInfo.modes,
+                            ...(permissionInfo.defaultMode ? [permissionInfo.defaultMode] : []),
+                        ])];
+                        const inheritPermissionLabel = dotInheritPermissionLabel(selectedAgentEntry?.agent, permissionInfo.defaultMode);
+                        const savedPermission = machineDefault?.permissionMode;
+                        const savedPermissionLabel = savedPermission && selectedAgentEntry
+                            ? dotExplicitPermissionLabel(selectedAgentEntry.agent, savedPermission)
+                            : savedPermission;
+                        const permissionKnown = permissionInfo.known || permissionKeys.length > 0;
+                        const permissionInvalid = Boolean(savedPermission) && (!permissionKnown
+                            || !permissionKeys.includes(savedPermission!) && permissionInfo.defaultMode !== savedPermission);
                         const shortcutInput = shortcutInputs[machine.machineID] ?? { directory: '', alias: '' };
                         const displayName = machineLabel(machine.machineID, machine.name);
 
@@ -747,7 +783,7 @@ export function DotMachinesAndDispatchPanel({
                                                         onPress={() => resetMachineAgents(machine.machineID)}
                                                         style={styles.linkBtn}
                                                     >
-                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复全部执行器和权限</Text>
+                                                        <Text style={{ color: colors.textLink, fontSize: 12 }}>恢复全部执行器</Text>
                                                     </Pressable>
                                                 )}
                                             </View>
@@ -768,35 +804,12 @@ export function DotMachinesAndDispatchPanel({
                                                             );
                                                         })}
                                                     </View>
-                                                    {!machine.rawCatalog?.fixedAgent && usableAgents.map(entry => {
-                                                        const id = machine.machineID;
-                                                        const modes = draft.modes[id] ?? {};
-                                                        const available = entry.permissionModes ?? [];
-                                                        const allowed = modes[entry.agent] ?? available;
-                                                        if (!available.length) return null;
-                                                        return <View key={entry.agent} style={{ gap: 6 }}>
-                                                            <Text style={muted}>{executorLabel(entry.agent)} · {modes[entry.agent] ? '此 Dot 允许的权限' : '跟随机器授权'}</Text>
-                                                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                                                                {available.map(mode => {
-                                                                    const checked = allowed.includes(mode);
-                                                                    return chipButton(`${checked ? '✓ ' : ''}${mode}`, () => {
-                                                                        const next = checked ? allowed.filter(v => v !== mode) : [...allowed, mode];
-                                                                        setDraft({ ...draft,
-                                                                            allowedAgentsByMachine: { ...draft.allowedAgentsByMachine, [id]: allowedAgents ?? rawAgents.map(row => row.agent) },
-                                                                            modes: { ...draft.modes, [id]: { ...modes, [entry.agent]: next } },
-                                                                        });
-                                                                    }, { key: mode, selected: checked, disabled: busy || !enabled,
-                                                                        testID: `dot-mode-${id}-${entry.agent}-${mode}` });
-                                                                })}
-                                                            </View>
-                                                            {!available.some(mode => allowed.includes(mode)) && <Text style={muted}>此 Dot 没有可派发的权限。</Text>}
-                                                        </View>;
-                                                    })}
                                                     <Text style={muted}>
                                                         {allowedAgents === null
-                                                            ? '未限定子集：沿用此机器全部已授权 Agent。'
+                                                            ? '未限定子集：沿用此机器全部已授权执行器。'
                                                             : `仅允许本 Dot 在此机使用：${allowedAgents.length ? allowedAgents.map(executorLabel).join('、') : '无（将无法派活）'}。`}
                                                     </Text>
+                                                    <Text style={muted}>这里只选择可用执行器；已有权限范围由机主授权决定，保存或恢复执行器不会清除现有权限限制。</Text>
                                                 </>
                                             ) : (
                                                 <View style={{ gap: 6 }}>
@@ -901,18 +914,62 @@ export function DotMachinesAndDispatchPanel({
                                                                     ]}
                                                                     disabled={busy || !enabled || (!reasoning.values.length && !machineDefault?.effort)}
                                                                     onSelect={effortKey => {
-                                                                        if (!effortKey && !machineDefault?.model && !machineDefault?.agent) {
+                                                                        if (!effortKey && !machineDefault?.model && !machineDefault?.agent && !machineDefault?.permissionMode) {
                                                                             updateMachineDispatch(machine.machineID, null);
                                                                         } else {
                                                                             updateMachineDispatch(machine.machineID, {
                                                                                 agent: machineDefault?.agent ?? selectedAgentEntry.agent,
                                                                                 ...(machineDefault?.model ? { model: machineDefault.model } : {}),
                                                                                 ...(effortKey ? { effort: effortKey } : {}),
+                                                                                ...(machineDefault?.permissionMode ? { permissionMode: machineDefault.permissionMode } : {}),
                                                                             });
                                                                         }
                                                                     }}
                                                                 />
                                                             </View>
+
+                                                            <Text style={muted}>默认权限</Text>
+                                                            <View style={[styles.field, { borderColor: colors.divider }]}>
+                                                                <DotChoicePicker
+                                                                    title="默认权限"
+                                                                    source={displayName}
+                                                                    value={savedPermission ?? ''}
+                                                                    label={savedPermission
+                                                                        ? (permissionInvalid ? `已失效 · ${savedPermissionLabel}` : savedPermissionLabel!)
+                                                                        : inheritPermissionLabel}
+                                                                    choices={[
+                                                                        { key: '', label: inheritPermissionLabel },
+                                                                        ...permissionKeys.map(key => ({ key, label: dotExplicitPermissionLabel(selectedAgentEntry.agent, key) })),
+                                                                    ]}
+                                                                    disabled={busy || !enabled || (!permissionKeys.length && !savedPermission)}
+                                                                    invalid={permissionInvalid}
+                                                                    onSelect={permissionKey => {
+                                                                        if (!permissionKey) {
+                                                                            if (!machineDefault) return;
+                                                                            const { permissionMode: _permissionMode, ...rest } = machineDefault;
+                                                                            updateMachineDispatch(machine.machineID, rest);
+                                                                        } else {
+                                                                            updateMachineDispatch(machine.machineID, {
+                                                                                agent: machineDefault?.agent ?? selectedAgentEntry.agent,
+                                                                                ...(machineDefault?.model ? { model: machineDefault.model } : {}),
+                                                                                ...(machineDefault?.effort ? { effort: machineDefault.effort } : {}),
+                                                                                permissionMode: permissionKey,
+                                                                            });
+                                                                        }
+                                                                    }}
+                                                                />
+                                                            </View>
+                                                            {permissionInvalid && (
+                                                                <Text accessibilityRole="alert" testID={`dot-machine-permission-invalid-${machine.machineID}`}
+                                                                    style={{ color: colors.textDestructive, fontSize: 12, lineHeight: 18 }}>
+                                                                    {!permissionKnown
+                                                                        ? `暂无法核对已保存的默认权限「${savedPermissionLabel}」，生效值待机器刷新确认；不会静默改用其他权限。`
+                                                                        : `已保存的默认权限「${savedPermissionLabel}」当前不在该执行器的生效授权范围内（可能已不支持或已撤销）。派活会停止并提示修改，不会静默改用其他权限；请重新选择或恢复跟随 Worker。`}
+                                                                </Text>
+                                                            )}
+                                                            <Text style={muted}>
+                                                                “跟随 Worker”继承此机此执行器当前默认；选择具体权限（含显式 Default）只覆盖本 Dot 在此机该执行器的新任务默认，不改 Worker 或其他 Dot。生效值仍受机主授权限制。
+                                                            </Text>
                                                         </>
                                                     )}
                                                 </>
@@ -920,7 +977,7 @@ export function DotMachinesAndDispatchPanel({
                                                 <Text style={muted}>
                                                     {machine.rawCatalog?.fixedAgent
                                                         ? `此机器锁定固定默认值：${executorLabel(machine.rawCatalog.defaultAgent)}。`
-                                                        : `当前默认：${formatDispatchSummary(machineDefault)}（需机器在线且有可用 Agent 后调整自定义模型）。`}
+                                                        : `当前默认：${formatDispatchSummary(machineDefault)}（需机器在线且有可用执行器后调整默认配置）。`}
                                                 </Text>
                                             )}
                                         </View>
@@ -1057,10 +1114,11 @@ export function DotMachinesAndDispatchPanel({
                         label={`跟随执行器默认（${dispatchModelLabel(activeSelectedAgent, activeSelectedAgent.defaultModel)}）`}
                         selected={activeModelDraft?.model === undefined}
                         onPress={() => {
-                            if (activeModelDraft?.agent || activeModelDraft?.effort) {
+                            if (activeModelDraft?.agent || activeModelDraft?.effort || activeModelDraft?.permissionMode) {
                                 updateMachineDispatch(activeModelMachine.machineID, {
                                     agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
                                     ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
+                                    ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
                                 });
                             } else {
                                 updateMachineDispatch(activeModelMachine.machineID, null);
@@ -1081,6 +1139,7 @@ export function DotMachinesAndDispatchPanel({
                                         agent: activeModelDraft?.agent ?? activeSelectedAgent.agent,
                                         model: modelId,
                                         ...(activeModelDraft?.effort ? { effort: activeModelDraft.effort } : {}),
+                                        ...(activeModelDraft?.permissionMode ? { permissionMode: activeModelDraft.permissionMode } : {}),
                                     });
                                     setModelPickerMachine(null);
                                 }}
