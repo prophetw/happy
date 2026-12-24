@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
 import { DotConfirmationActionSchema, DotDispatchOverrideSchema, type SessionEnvelope } from '@slopus/happy-wire';
+import { hostedAbsolutePathSchema, isHostedPrivateFileStat, readHostedProcessIdentity } from './hostedPlatform';
 import { readHostedStorage, hostedHistoryOutput, hostedStorageReadDirectory, assertHostedStorageReadyForStart, HOSTED_INPUT_MAX_ROWS, HOSTED_OUTPUT_MAX_ROWS } from './hostedDotStorage';
 
 export const HOSTED_STATE_MAX_BYTES = 128 * 1024 * 1024;
@@ -20,9 +21,9 @@ export const CodexHostedDotConfig = z.strictObject({
     version: z.literal(1),
     dotId: hostedDotIdSchema,
     sessionId: hostedSessionIdSchema,
-    happyHome: z.string().startsWith('/'),
+    happyHome: hostedAbsolutePathSchema,
     serverUrl: z.string().url(),
-    directory: z.string().startsWith('/'),
+    directory: hostedAbsolutePathSchema,
     executable: z.string().min(1),
     args: z.array(z.string()),
     model: z.string().min(1),
@@ -30,8 +31,8 @@ export const CodexHostedDotConfig = z.strictObject({
     provider: z.string().regex(/^[A-Za-z0-9_-]+$/),
     providerConfig: hostedDotProviderConfigSchema,
     instruction: z.string().min(1),
-    bootstrap: z.strictObject({ file: z.string().startsWith('/'), digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
-    codexHome: z.string().startsWith('/'),
+    bootstrap: z.strictObject({ file: hostedAbsolutePathSchema, digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
+    codexHome: hostedAbsolutePathSchema,
     environment: codexEnvSchema,
 });
 export const ClaudeHostedDotConfig = z.strictObject({
@@ -39,9 +40,9 @@ export const ClaudeHostedDotConfig = z.strictObject({
     runner: z.literal('claude'),
     dotId: hostedDotIdSchema,
     sessionId: hostedSessionIdSchema,
-    happyHome: z.string().startsWith('/'),
+    happyHome: hostedAbsolutePathSchema,
     serverUrl: z.string().url(),
-    directory: z.string().startsWith('/'),
+    directory: hostedAbsolutePathSchema,
     executable: z.string().min(1).optional(),
     args: z.array(z.string()).default([]),
     model: z.string().min(1),
@@ -49,15 +50,15 @@ export const ClaudeHostedDotConfig = z.strictObject({
     provider: z.string().regex(/^[A-Za-z0-9_-]+$/).default('anthropic'),
     providerConfig: hostedDotProviderConfigSchema,
     instruction: z.string().min(1),
-    bootstrap: z.strictObject({ file: z.string().startsWith('/'), digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
-    claudeHome: z.string().startsWith('/'),
-    settingsFile: z.string().startsWith('/').optional(),
+    bootstrap: z.strictObject({ file: hostedAbsolutePathSchema, digest: z.string().regex(/^[a-f0-9]{64}$/), afterSeq: z.number().int().nonnegative() }).optional(),
+    claudeHome: hostedAbsolutePathSchema,
+    settingsFile: hostedAbsolutePathSchema.optional(),
     environment: claudeEnvSchema,
 });
 export const AgyHostedLaunch = z.object({
     runner: z.literal('agy'),
-    executable: z.string().startsWith('/'),
-    agyHome: z.string().startsWith('/'),
+    executable: hostedAbsolutePathSchema,
+    agyHome: hostedAbsolutePathSchema,
     args: z.tuple([]).default([]),
     environment: z.tuple([]).default([]),
     provider: z.literal('antigravity').default('antigravity'),
@@ -107,7 +108,7 @@ export function checkHostedAgyHome(home: string, dotId: string, directory: strin
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     }
     const stat = lstatSync(marker);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || stat.mode & 0o077
+    if (!isHostedPrivateFileStat(stat, { maxBytes: owner.length })
         || stat.size !== owner.length || readFileSync(marker, 'utf8') !== owner) throw Error('hosted_agy_home_unbound');
 }
 export const HostedInstructionSettings = z.strictObject({
@@ -123,7 +124,7 @@ export const HostedAttachmentRef = z.object({
     name: z.string().max(512),
     size: z.number().int().nonnegative(),
     mimeType: z.string().max(128).optional(),
-    localPath: z.string().startsWith('/').optional(),
+    localPath: hostedAbsolutePathSchema.optional(),
 });
 export type HostedAttachmentRef = z.infer<typeof HostedAttachmentRef>;
 const HostedTaskEventKind = z.enum(['result', 'blockage', 'queue-wait', 'permission', 'form']);
@@ -151,13 +152,11 @@ export const HostedAuthorityMetadata = z.strictObject({ version: z.literal(1),
     producer: z.strictObject({ pid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
         start: z.string().regex(/^[0-9]+$/), boot: z.string().uuid() }),
     revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) });
-/** Linux process identity, not just a reusable PID. Unsupported hosts fail closed. */
+/** OS-verified process identity, not just a reusable PID. Unsupported hosts fail closed. */
 export function hostedProducerIdentity(): z.infer<typeof HostedAuthorityMetadata>['producer'] {
-    if (process.platform !== 'linux') throw new Error('hosted_authority_platform_unsupported');
-    const stat = readFileSync(`/proc/${process.pid}/stat`, 'utf8');
-    return HostedAuthorityMetadata.shape.producer.parse({ pid: process.pid,
-        start: stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19],
-        boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() });
+    const identity = readHostedProcessIdentity(process.pid, 'hosted_authority_platform_unsupported');
+    if (!identity) throw new Error('hosted_authority_platform_unsupported');
+    return HostedAuthorityMetadata.shape.producer.parse(identity);
 }
 /** @internal Full journal validation shared by Happy-owned lifecycle operations. */
 export const HostedRelayAnchor = z.strictObject({
@@ -408,7 +407,7 @@ export function addOutput(state: HostedState, envelope: SessionEnvelope): boolea
 }
 
 export const HostedTaskGateway = z.strictObject({ version: z.literal(1), dotId: z.string().uuid(), sessionId: z.string(), servers: z.record(z.string().regex(/^(?:(?:happy|mcp)_[A-Za-z0-9_-]+|dot_memory)$/),
-    z.strictObject({ command: z.string().startsWith('/'), args: z.array(z.string()).max(16), startup_timeout_sec: z.literal(30), tool_timeout_sec: z.number().int().min(1).max(120), required: z.literal(true), default_tools_approval_mode: z.literal('approve') })) });
+    z.strictObject({ command: hostedAbsolutePathSchema, args: z.array(z.string()).max(16), startup_timeout_sec: z.literal(30), tool_timeout_sec: z.number().int().min(1).max(120), required: z.literal(true), default_tools_approval_mode: z.literal('approve') })) });
 export const HostedTaskEvent = z.strictObject({
     version: z.literal(1),
     id: z.string().regex(/^task-[a-f0-9]{64}$/),

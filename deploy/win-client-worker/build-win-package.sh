@@ -176,6 +176,13 @@ node_modules/.bin/esbuild "$STAGE/testloop/src/windows-dot-host.ts" --bundle --p
     --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
     --outfile="$WIN_WORKER_DIR/testloop.mjs"
 "$NODE_BIN" --input-type=module -e 'import {pathToFileURL} from "node:url"; if(typeof (await import(pathToFileURL(process.argv[1]))).runLocalHost!=="function") process.exit(1)' "$WIN_WORKER_DIR/testloop.mjs"
+mkdir -p "$WIN_WORKER_DIR/gateways"
+for gw in assistant-hosted-host-read-gateway assistant-hosted-memory-gateway assistant-hosted-todo-gateway assistant-hosted-mcp-gateway assistant-hosted-tools-gateway; do
+    node_modules/.bin/esbuild "$STAGE/testloop/src/${gw}.ts" --bundle --platform=node --target=node22 --format=esm \
+        --banner:js='import {createRequire as makeRequire} from "node:module"; const require=makeRequire(import.meta.url), __filename=import.meta.filename, __dirname=import.meta.dirname;' \
+        --outfile="$WIN_WORKER_DIR/gateways/${gw}.mjs"
+    "$NODE_BIN" --check "$WIN_WORKER_DIR/gateways/${gw}.mjs"
+done
 cp "$SCRIPT_DIR/worker/worker-bootstrap.mjs" "$WIN_WORKER_DIR/worker-bootstrap.mjs"
 cp "$SCRIPT_DIR/worker/provider-runtime.mjs" "$WIN_WORKER_DIR/provider-runtime.mjs"
 cp "$HAPPY_ROOT/deploy/dot-single-host/model-catalog.mjs" "$WIN_WORKER_DIR/model-catalog.mjs"

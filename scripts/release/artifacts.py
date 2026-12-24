@@ -377,6 +377,14 @@ def windows(root, commit, peer):
         with z.open('happy-win/worker-runtime-win-x64.tar.gz') as data, tarfile.open(fileobj=data, mode='r|gz') as ar:
             members = {m.name.removeprefix('./') for m in ar if m.isfile() and m.size}
             require({'worker-bootstrap.mjs', 'testloop.mjs', 'packages/happy-cli/dist/daemon/automationMain.mjs',
+                     'packages/happy-cli/bin/happy-hosted-dot.mjs',
+                     'packages/happy-cli/dist/codex/hostedDotLifecycle.cjs',
+                     'packages/happy-cli/dist/codex/hostedDotAuthority.mjs',
+                     'gateways/assistant-hosted-host-read-gateway.mjs',
+                     'gateways/assistant-hosted-memory-gateway.mjs',
+                     'gateways/assistant-hosted-todo-gateway.mjs',
+                     'gateways/assistant-hosted-mcp-gateway.mjs',
+                     'gateways/assistant-hosted-tools-gateway.mjs',
                      'packages/happy-cli/tools/unpacked/rg.exe', 'packages/happy-wire/dist/index.mjs'} <= members, 'Worker files')
     with tarfile.open(root / wsl, mode='r|gz') as ar:
         members = {m.name.removeprefix('./') for m in ar if m.isfile() and m.size}

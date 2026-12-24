@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { hostedOpenReadFlags } from './hostedPlatform';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { DotConfirmationActionSchema, DotDispatchOverrideSchema } from '@slopus/happy-wire';
@@ -37,7 +38,7 @@ function unchanged(file: string, before: ReturnType<typeof stamp>): void {
     if (!same(before, stamp(file))) throw new Error('hosted_authority_file_changed');
 }
 function readBounded(file: string) {
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const fd = openSync(file, hostedOpenReadFlags());
     try {
         const stat = fstatSync(fd, { bigint: true }), limit = BigInt(HOSTED_STATE_MAX_BYTES);
         if (!stat.isFile() || stat.size > limit) throw new Error('hosted_authority_file_invalid');

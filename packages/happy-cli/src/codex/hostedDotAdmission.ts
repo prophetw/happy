@@ -2,16 +2,25 @@
  * Pause drains native turns; it never discards inputs, aborts tools or stops business agents.
  * Expired leases stay closed until an explicit CAS resume. Legacy producers never ACK.
  */
-import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { join, resolve, parse } from 'node:path';
+import {
+    acquireHostedFileLock,
+    assertSafeHostedPath,
+    hostedAbsolutePathSchema,
+    hostedOpenReadFlags,
+    isHostedPrivateDirectoryStat,
+    isHostedPrivateFileStat,
+    isHostedProcessAlive,
+    syncHostedDirectory,
+} from './hostedPlatform';
+import { closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 export const HOSTED_DOT_ADMISSION_VERSION = 1;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Identity = z.strictObject({ pid: integer.positive(), start: z.string().regex(/^\d+$/), boot: z.string().uuid() });
-const Binding = z.strictObject({ directory: z.string().startsWith('/'), dotId: z.string().uuid(), sessionId: z.string().min(1), epoch: integer });
+const Binding = z.strictObject({ directory: hostedAbsolutePathSchema, dotId: z.string().uuid(), sessionId: z.string().min(1), epoch: integer });
 export type AdmissionBinding = z.infer<typeof Binding>;
 const Operation = z.strictObject({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/), action: z.enum(['pause', 'resume']), leaseUntil: integer, expectedRevision: integer });
 type AdmissionOperation = z.infer<typeof Operation>;
@@ -21,15 +30,10 @@ const Status = z.strictObject({ version: z.literal(1), binding: Binding, owner: 
     phase: z.enum(['open', 'draining', 'paused', 'stopped']), expired: z.boolean(), at: integer });
 type IntentValue = z.infer<typeof Intent>;
 function pathCheck(path: string) {
-    if (resolve(path) !== path) throw Error('hosted_admission_path_invalid');
-    let p = parse(path).root;
-    for (const part of path.slice(p.length).split('/').filter(Boolean)) {
-        p = join(p, part); if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('hosted_admission_symlink');
-    }
+    assertSafeHostedPath(path, 'hosted_admission_path_invalid', 'hosted_admission_symlink');
 }
 function read(file: string) {
-    const privateFile = (s: BigIntStats, detached = false) => s.isFile() && (s.nlink === 1n || detached && s.nlink === 0n)
-        && s.uid === BigInt(process.getuid!()) && !(s.mode & 0o077n) && s.size <= 65536n;
+    const privateFile = (s: BigIntStats, detached = false) => isHostedPrivateFileStat(s, { maxBytes: 65536n, allowDetached: detached });
     const sameInode = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
     const named = () => {
         pathCheck(file); const current = lstatSync(file, { bigint: true });
@@ -37,7 +41,7 @@ function read(file: string) {
         return current;
     };
     for (let attempt = 0; ; attempt++) {
-        pathCheck(file); const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        pathCheck(file); const fd = openSync(file, hostedOpenReadFlags());
         try {
             const before = fstatSync(fd, { bigint: true });
             if (!privateFile(before, true)) throw Error('hosted_admission_file_invalid');
@@ -73,14 +77,13 @@ function write(file: string, value: unknown) {
     syncDirectory(resolve(file, '..'));
 }
 function syncDirectory(directory: string) {
-    const parent = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(parent); } finally { closeSync(parent); }
+    syncHostedDirectory(directory, 'hosted_admission_path_invalid', 'hosted_admission_symlink');
 }
 function same(a: unknown, b: unknown) { return JSON.stringify(a) === JSON.stringify(b); }
 function privateDirectory(directory: string) {
     pathCheck(directory);
     const dir = lstatSync(directory);
-    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) throw Error('hosted_admission_directory_invalid');
+    if (!isHostedPrivateDirectoryStat(dir)) throw Error('hosted_admission_directory_invalid');
 }
 function check(raw: AdmissionBinding) {
     const b = Binding.parse(raw);
@@ -127,18 +130,14 @@ function archiveHistory(b: AdmissionBinding, history: AdmissionOperation[]) {
     return history.slice(-32);
 }
 function alive(owner: z.infer<typeof Identity>) {
-    try {
-        const s = readFileSync(`/proc/${owner.pid}/stat`, 'utf8').split(') ').pop()!.split(' ');
-        return !['Z', 'X'].includes(s[0]) && s[19] === owner.start && readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() === owner.boot;
-    } catch { return false; }
+    try { return isHostedProcessAlive(owner); } catch { return false; }
 }
 function lock(directory: string, name: string) {
-    const file = join(directory, name); pathCheck(file);
-    const fd = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-    const stat = lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) { closeSync(fd); throw Error('hosted_admission_lock_invalid'); }
-    if (spawnSync('flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd] }).status !== 0) { closeSync(fd); throw Error('hosted_admission_busy'); }
-    return () => closeSync(fd);
+    return acquireHostedFileLock(join(directory, name), 0, 'hosted_admission_busy', 'hosted_admission_lock_invalid', {
+        checkPrivate: true,
+        errorPathInvalid: 'hosted_admission_path_invalid',
+        errorSymlink: 'hosted_admission_symlink',
+    });
 }
 /** No remote/model endpoint. Caller must be the same OS owner of the private runtime. */
 export function readHostedAdmission(raw: AdmissionBinding) {

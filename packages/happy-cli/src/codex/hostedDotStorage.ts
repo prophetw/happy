@@ -1,8 +1,9 @@
 /** Happy-owned SQLite storage. Legacy JSON is read only by cold maintenance. */
 import { createRequire } from 'node:module';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
-import { type BigIntStats, closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { assertSafeHostedPath, hostedOpenReadFlags, hostedOpenWriteNewFlags, isHostedPrivateFileStat, syncHostedDirectory } from './hostedPlatform';
+import { type BigIntStats, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 
 const nativeRequire = createRequire(import.meta.url);
 export const HOSTED_STORAGE_VERSION = 2 as const;
@@ -28,12 +29,7 @@ const paths = (directory: string) => ({ json: join(directory, 'state.json'), mar
     db: join(directory, 'state.sqlite'), backup: join(directory, 'state.json.pre-sqlite'), temporary: join(directory, 'state.sqlite.migrating') });
 
 function safePath(file: string) {
-    if (!isAbsolute(file) || resolve(file) !== file) throw Error('hosted_storage_path_invalid');
-    let current = parse(file).root;
-    for (const part of file.slice(current.length).split('/').filter(Boolean)) {
-        current = join(current, part);
-        if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('hosted_storage_symlink');
-    }
+    assertSafeHostedPath(file, 'hosted_storage_path_invalid', 'hosted_storage_symlink');
 }
 function exists(file: string) { safePath(file); return lstatSync(file, { throwIfNoEntry: false }) !== undefined; }
 function regular(file: string, limit = HOSTED_STORAGE_LIMIT) {
@@ -52,7 +48,7 @@ function bytes(file: string, limit = HOSTED_STORAGE_LIMIT): Buffer {
         // small fixed bound so a changing file cannot authorize a stale input.
         for (let attempt = 0; attempt < 4; attempt++) {
             safePath(file);
-            const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+            const fd = openSync(file, hostedOpenReadFlags());
             // Keep the old descriptor open so the filesystem cannot reuse its inode
             // before the replacement has been verified.
             descriptors.push(fd);
@@ -85,13 +81,12 @@ function bytes(file: string, limit = HOSTED_STORAGE_LIMIT): Buffer {
 }
 function json(file: string, limit?: number): any { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(file, limit))); }
 function syncDirectory(directory: string) {
-    safePath(directory); const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    syncHostedDirectory(directory, 'hosted_storage_path_invalid', 'hosted_storage_symlink');
 }
 function durable(file: string, value: string | Buffer, exclusive = false) {
     safePath(file); if (exists(file)) regular(file);
     const target = exclusive ? file : file + '.' + randomUUID() + '.tmp';
-    const fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    const fd = openSync(target, hostedOpenWriteNewFlags(), 0o600);
     try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
     if (!exclusive) renameSync(target, file);
     syncDirectory(dirname(file));
@@ -133,7 +128,7 @@ function database<T>(directory: string, file: string, readonly: boolean, action:
         if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > sizeLimit))
             throw Error('hosted_storage_file_invalid');
     }
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), before = fstatSync(fd);
+    const fd = openSync(file, hostedOpenReadFlags()), before = fstatSync(fd);
     let db: Database | undefined;
     const unchanged = () => {
         safePath(file); const after = lstatSync(file), held = fstatSync(fd);
@@ -186,7 +181,7 @@ function prepareHistory(directory: string, required: boolean) {
         durable(history, '', true);
     }
     const stat = regular(history, Number.MAX_SAFE_INTEGER);
-    if (stat.dev !== regular(p.db, Number.MAX_SAFE_INTEGER).dev || stat.uid !== process.getuid?.() || (stat.mode & 0o077))
+    if (stat.dev !== regular(p.db, Number.MAX_SAFE_INTEGER).dev || !isHostedPrivateFileStat(stat))
         throw Error('hosted_history_file_invalid');
     return history;
 }

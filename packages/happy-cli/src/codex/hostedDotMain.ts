@@ -11,8 +11,8 @@ import { hostedRetryTraceFilter, readHostedModelTrace, type HostedModelRetryReas
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 /** Headless Happy host: one Relay consumer, native thread, and durable delivery journal. */
-import { mkdirSync, existsSync, openSync, closeSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, isHostedAbsolutePath, isHostedPrivateFileStat } from './hostedPlatform';
+import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createEnvelope, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
 import { readCodexModelCatalog } from './discoverModels';
@@ -155,7 +155,16 @@ function createCodexHostedBackend(
     env.CODEX_HOME = config.codexHome;
     env.LOG_FORMAT = 'json';
     env.RUST_LOG = hostedRetryTraceFilter;
-    for (const name of Object.keys(config.providerConfig)) if (!['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth'].some(field => name === `model_providers.${config.provider}.${field}`)) throw new Error('hosted_provider_setting_forbidden');
+    for (const [name, value] of Object.entries(config.providerConfig)) {
+        if (name === 'model_catalog_json') {
+            if (typeof value !== 'string' || !isHostedAbsolutePath(value)) throw new Error('hosted_provider_setting_forbidden');
+            assertSafeHostedPath(value, 'hosted_provider_setting_forbidden', 'hosted_provider_setting_forbidden');
+            const catalogStat = lstatSync(value, { throwIfNoEntry: false });
+            if (!catalogStat || !catalogStat.isFile() || catalogStat.size > 4 * 1024 * 1024) throw new Error('hosted_provider_setting_forbidden');
+            continue;
+        }
+        if (!['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth'].some(field => name === `model_providers.${config.provider}.${field}`)) throw new Error('hosted_provider_setting_forbidden');
+    }
     const features = Object.fromEntries(disabledTaskFeatures.map(name => [name, false]));
     features.skip_host_skill_discovery = true;
 
@@ -242,7 +251,14 @@ function createCodexHostedBackend(
     });
     const createNativeClient = (servers: Record<string, unknown>, onCandidateExit?: () => void) => {
         const native = new CodexAppServerClient(undefined, { ...nativeOptions,
-            config: { ...config.providerConfig, model_provider: config.provider, features, web_search: 'disabled', mcp_servers: servers },
+            config: {
+                ...config.providerConfig,
+                model_provider: config.provider,
+                features,
+                web_search: 'disabled',
+                mcp_servers: servers,
+                ...(process.platform === 'win32' ? { windows: { sandbox: 'unelevated' } } : {}),
+            },
             onExit: () => { if (client === native) callbacks.onTransportLost(); else onCandidateExit?.(); },
             onNotification: (method, params) => { if (client === native) nativeOptions.onNotification?.(method, params); },
             onStderrLine: line => { if (client === native) nativeOptions.onStderrLine?.(line); },
@@ -296,7 +312,7 @@ function createCodexHostedBackend(
     const importHistory = async () => {
         if (!config.bootstrap || state.bootstrap?.stage === 'applied') return;
         const stat = lstatSync(config.bootstrap.file);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > 8 * 1024 * 1024) throw new Error('hosted_bootstrap_invalid');
+        if (!isHostedPrivateFileStat(stat, { maxBytes: 8 * 1024 * 1024 })) throw new Error('hosted_bootstrap_invalid');
         const bytes = readFileSync(config.bootstrap.file);
         if (createHash('sha256').update(bytes).digest('hex') !== config.bootstrap.digest)
             throw new Error('hosted_bootstrap_invalid');
@@ -537,17 +553,14 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         if (lstatSync(path).isSymbolicLink()) throw new Error('hosted_directory_symlink');
     }
     if ('agyHome' in config) checkHostedAgyHome(config.agyHome, config.dotId, dir, true);
-    const fd = openSync(join(dir, 'runtime.lock'), 'a', 0o600);
-    if (spawnSync('flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd] }).status !== 0) {
-        closeSync(fd); throw new Error('hosted_already_running');
-    }
+    const releaseRuntimeLock = acquireHostedFileLock(join(dir, 'runtime.lock'), 0, 'hosted_already_running', 'hosted_runtime_lock_invalid');
     const controlFile = join(dir, 'control.json');
     try {
         if (existsSync(controlFile) && isHostedDotUserStop(readPrivate(controlFile))) {
-            closeSync(fd);
+            releaseRuntimeLock();
             return;
         }
-    } catch (error) { closeSync(fd); throw error; }
+    } catch (error) { releaseRuntimeLock(); throw error; }
     let backend: HostedDotBackend | undefined, session: ApiSessionClient | undefined;
     let stop = false, active: Promise<void> | undefined, eventError = false, transportLost = false;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -575,7 +588,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         state.idleRestart = true;
         admission = createHostedAdmission({ directory: dir, dotId: config.dotId, sessionId: config.sessionId, epoch: state.epoch }, producer);
         publishAuthority = createHostedAuthorityPublisher(file, state, producer);
-    } catch (error) { closeSync(fd); process.off('SIGTERM', onStop); process.off('SIGINT', onStop); signal?.removeEventListener('abort', onStop); throw error; }
+    } catch (error) { releaseRuntimeLock(); process.off('SIGTERM', onStop); process.off('SIGINT', onStop); signal?.removeEventListener('abort', onStop); throw error; }
     let delivery: HostedOutputDelivery | undefined;
     let notificationDepth = 0, notificationDirty = false, logicalBytes = 0;
     let ackTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1573,7 +1586,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
             finally { await backend?.disconnect(); }
         } finally {
             try { admission.stopped(); } finally {
-                closeSync(fd); process.off('SIGTERM', onStop); process.off('SIGINT', onStop); signal?.removeEventListener('abort', onStop);
+                releaseRuntimeLock(); process.off('SIGTERM', onStop); process.off('SIGINT', onStop); signal?.removeEventListener('abort', onStop);
             }
         }
     }
@@ -1593,10 +1606,11 @@ export async function main(): Promise<void> {
             return;
         }
         const parsed = z.object({ executable: z.string(), args: z.array(z.string()), provider: z.string(),
-            providerConfig: hostedDotProviderConfigSchema, codexHome: z.string().startsWith('/') }).parse(raw);
+            providerConfig: hostedDotProviderConfigSchema, codexHome: hostedAbsolutePathSchema }).parse(raw);
         const probe = new CodexAppServerClient(undefined, { executable: parsed.executable, args: parsed.args,
             env: { CODEX_HOME: parsed.codexHome }, config: { ...parsed.providerConfig, model_provider: parsed.provider,
-                features: Object.fromEntries(disabledTaskFeatures.map(name => [name, false])), mcp_servers: {}, web_search: 'disabled' } });
+                features: Object.fromEntries(disabledTaskFeatures.map(name => [name, false])), mcp_servers: {}, web_search: 'disabled',
+                ...(process.platform === 'win32' ? { windows: { sandbox: 'unelevated' } } : {}) } });
         try { await probe.connect(); process.stdout.write(JSON.stringify((await readCodexModelCatalog(probe)).options)); }
         finally { await probe.disconnect(); }
         return;

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { hostedOpenReadFlags, hostedOpenWriteNewFlags } from './hostedPlatform';
 import {
     chmodSync,
     closeSync,
-    constants,
     fstatSync,
     fsyncSync,
     lstatSync,
@@ -114,7 +114,7 @@ function writePrivateAttachmentFile(filePath: string, data: Uint8Array): void {
     if (existing?.isSymbolicLink()) throw new Error('hosted_attachment_cache_invalid');
 
     const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-    const fd = openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    const fd = openSync(tmpPath, hostedOpenWriteNewFlags(), 0o600);
     let closed = false;
     try {
         writeFileSync(fd, Buffer.from(data));
@@ -216,7 +216,7 @@ export function readPreparedHostedImages(inputItems: ReadonlyArray<InputItem>): 
     const images: PreparedHostedImage[] = [];
     for (const item of inputItems) {
         if (item.type !== 'localImage') continue;
-        const fd = openSync(item.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const fd = openSync(item.path, hostedOpenReadFlags());
         try {
             const stat = fstatSync(fd);
             if (!stat.isFile() || stat.size <= 0 || stat.size > 32 * 1024 * 1024) {

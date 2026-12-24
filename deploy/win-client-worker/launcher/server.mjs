@@ -1788,10 +1788,49 @@ async function maybeAutoEnter(force) {
       renderSteps(data);
       return;
     }
+    setMsg('msg4', 'Worker 已启动，正在初始化本机 Dot 工作台…');
+    const target = (out.formalWebUrl || latestFormal || '').replace(/\\/+$/, '/');
+    const deadline = Date.now() + 45000;
+    let readySession = '';
+    let lastErr = '';
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 1000));
+      try {
+        const sr = await fetch('/api/local/status', { cache: 'no-store' });
+        if (!sr.ok) continue;
+        const sd = await sr.json();
+        const lh = sd && sd.localHost;
+        if (!lh) {
+          setMsg('msg4', '正在等待本机 Dot 宿主上线…');
+          continue;
+        }
+        if (lh.error && lh.error !== 'local_connecting') {
+          lastErr = lh.error;
+          setMsg('msg4', '本机 Dot 启动遇到问题：' + lh.error + '，正在自动重试…', false);
+          continue;
+        }
+        if (lh.workspaceId && lh.sessionId && lh.error !== 'local_connecting') {
+          if (typeof lh.count === 'number' && lh.count === 0) {
+            setMsg('msg4', '工作台已就绪，正在创建并启动默认本机 Dot…');
+            if (Date.now() < deadline - 15000) continue;
+          }
+          readySession = lh.sessionId;
+          break;
+        }
+        setMsg('msg4', lh.workspaceId ? '正在连接本机 Dot 工作台到 Relay…' : '正在创建本机 Dot 工作台…');
+      } catch {}
+    }
+    if (!readySession) {
+      entering = false;
+      renderSteps(currentData || {});
+      setMsg('msg4', lastErr
+        ? '本机 Dot 工作台暂未就绪（' + lastErr + '），可稍候重试或打开本机设置控制台检查。'
+        : '本机 Dot 工作台仍在初始化中，请稍等几秒再点击「立即进入正式站点」。', true);
+      return;
+    }
     autoEntered = true;
-    setMsg('msg4', '本机 Dot 已启用，正在进入正式 Happy Web…');
-    const target = (out.formalWebUrl || latestFormal || '');
-    if (target) location.assign(target.replace(/\\/+$/, '/') + 'dots');
+    setMsg('msg4', '本机 Dot 已就绪，正在进入正式 Happy Web…');
+    if (target) location.assign(target + 'dots?workspace=' + encodeURIComponent(readySession));
   } catch (e) {
     entering = false;
     setMsg('msg4', '启动本机 Dot 时网络中断，请保持页面并刷新重试。', true);

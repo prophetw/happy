@@ -31,6 +31,7 @@ import {
   MODEL_PROVIDER_PRESETS,
   applyProviderRuntimeToState,
   bindHarnessProvider,
+  buildLocalDotModelCatalog,
   codexEnrollmentPolicy,
   isLegacyCodexDefaultPolicy,
   upgradeLegacyCodexPolicy,
@@ -40,6 +41,7 @@ import {
   saveProviderProfile,
   syncLocalDotModelCatalog,
   testProviderConnection,
+  validateProviderBaseUrl,
 } from './provider-runtime.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -2406,6 +2408,82 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
     renameSync(temporary, statusFile);
     last = text;
   }
+  const resolveHostedDefaults = async () => {
+    const runtimeEnv = JSON.parse(readFileSync(runtimeEnvFilePath(stateDir), 'utf8'));
+    const codexEnv = runtimeEnv?.byAgent?.codex;
+    const executable = join(getWindowsRuntimeBase(cfg), 'codex', 'bin', 'codex.exe');
+    const entrypoint = join(runtimeRoot, 'packages', 'happy-cli', 'bin', 'happy-hosted-dot.mjs');
+    const lifecycle = {
+      mode: 'happy-module-v1',
+      module: join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'codex', 'hostedDotLifecycle.cjs'),
+    };
+    const inputAuthority = {
+      mode: 'happy-module-v1',
+      module: join(runtimeRoot, 'packages', 'happy-cli', 'dist', 'codex', 'hostedDotAuthority.mjs'),
+    };
+    const codexHomeRoot = join(stateDir, 'codex-dots');
+    const catalog = buildLocalDotModelCatalog(stateDir);
+    const validEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    const pickEffort = (value) => (validEfforts.has(value) ? value : 'high');
+    if (codexEnv?.authMode === 'api_key' && codexEnv.profileId) {
+      const providers = await loadProvidersState(stateDir, cfg);
+      const profile = providers.profiles.find((p) => p.id === codexEnv.profileId);
+      if (!profile) throw new Error('DOT_PROVIDER_MISSING');
+      const baseCheck = validateProviderBaseUrl(profile.baseUrl, 'openai-responses');
+      if (!baseCheck.ok) throw new Error(baseCheck.code || 'DOT_PROVIDER_URL_INVALID');
+      const isOfficialOpenAi = baseCheck.normalizedUrl === 'https://api.openai.com/v1' || baseCheck.normalizedUrl === 'https://api.openai.com';
+      const providerKey = isOfficialOpenAi ? 'openai' : profile.id.replace(/[^A-Za-z0-9_-]/g, '_');
+      const catalogEntry = catalog.find((m) => m.code === profile.defaultModel) || catalog[0];
+      const modelCatalogFile = join(stateDir, 'codex', 'models.json');
+      const providerConfig = {
+        ...(existsSync(modelCatalogFile) ? { model_catalog_json: modelCatalogFile } : {}),
+        ...(isOfficialOpenAi ? {} : {
+          [`model_providers.${providerKey}.name`]: profile.name,
+          [`model_providers.${providerKey}.base_url`]: baseCheck.normalizedUrl,
+          [`model_providers.${providerKey}.wire_api`]: 'responses',
+          [`model_providers.${providerKey}.env_key`]: 'OPENAI_API_KEY',
+        }),
+      };
+      return {
+        runtime: {
+          kind: 'happy-codex-hosted-v1',
+          entrypoint,
+          executable,
+          args: [],
+          model: profile.defaultModel,
+          effort: pickEffort(catalogEntry?.defaultThinkingLevel),
+          provider: providerKey,
+          providerConfig,
+          lifecycle,
+          inputAuthority,
+          authFile: join(stateDir, 'codex', 'auth.json'),
+          environment: ['OPENAI_API_KEY'],
+        },
+        codexHomeRoot,
+        memoryAccess: ['read', 'write', 'forget'],
+      };
+    }
+    const defaultEntry = catalog.find((m) => m.isDefault) || catalog[0];
+    const officialAuth = join(os.homedir(), '.codex', 'auth.json');
+    return {
+      runtime: {
+        kind: 'happy-codex-hosted-v1',
+        entrypoint,
+        executable,
+        args: [],
+        model: defaultEntry?.code || cfg.model || 'gpt-5.4',
+        effort: pickEffort(defaultEntry?.defaultThinkingLevel),
+        provider: 'openai',
+        providerConfig: {},
+        lifecycle,
+        inputAuthority,
+        ...(existsSync(officialAuth) ? { authFile: officialAuth } : {}),
+        environment: [],
+      },
+      codexHomeRoot,
+      memoryAccess: ['read', 'write', 'forget'],
+    };
+  };
   const model = () => {
     const runtime = JSON.parse(readFileSync(runtimeEnvFilePath(stateDir), 'utf8')).byAgent.codex;
     const env = { ...process.env };
@@ -2441,7 +2519,13 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
         const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
         const machine = { enrollmentID: enrollment?.id, methods: enrollment?.registration?.methods, workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
         const syncModels = (dotRoot) => syncLocalDotModelCatalog(stateDir, dotRoot);
-        await runLocalHost({ root, happyHome, machine, model, syncModels, binding, titleSuffix, ownerId: registration.userID }, signal, status);
+        const runtimeEnv = JSON.parse(readFileSync(runtimeEnvFilePath(stateDir), 'utf8')).byAgent?.codex;
+        if (runtimeEnv) {
+          for (const key of runtimeEnv.unset || []) delete process.env[key];
+          Object.assign(process.env, runtimeEnv.set);
+        }
+        const hostedDefaults = await resolveHostedDefaults();
+        await runLocalHost({ root, happyHome, machine, model, hostedDefaults, syncModels, binding, titleSuffix, ownerId: registration.userID }, signal, status);
       }
     } catch (err) {
       if (signal.aborted) break;

@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import type { SessionSleep } from '@slopus/happy-wire';
 import { readFile, readdir, readlink, stat } from 'node:fs/promises';
+import { hostedWin32ChildrenIdle } from './hostedPlatform';
 import {
     collectWin32Descendants,
     isWin32HostOrTest,
@@ -30,6 +31,7 @@ export async function linuxChildPids(parent: number): Promise<number[]> {
 // Only inspect this transport at expiry. A gateway can still own a real
 // background job even when Codex has no background terminal.
 export async function hostedChildrenIdle(pid: number, servers: Record<string, unknown>): Promise<boolean> {
+    if (process.platform === 'win32') return hostedWin32ChildrenIdle(pid, servers);
     const gateways = new Set(Object.values(servers).map(value => {
         const { command, args } = value as { command: string; args: string[] };
         return [command, ...args, ''].join('\0');

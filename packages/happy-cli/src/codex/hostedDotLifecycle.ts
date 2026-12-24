@@ -1,7 +1,19 @@
 /** Versioned local lifecycle boundary. The private on-disk protocol belongs to Happy. */
-import { type BigIntStats, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
-import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import {
+    acquireHostedFileLock,
+    assertSafeHostedPath,
+    hostedAbsolutePathSchema,
+    hostedOpenReadFlags,
+    hostedOpenWriteAppendFlags,
+    hostedProducerSessionExited,
+    isHostedPrivateFileStat,
+    isHostedProcessAlive,
+    readHostedProcessIdentity,
+    syncHostedDirectory,
+} from './hostedPlatform';
+import { type BigIntStats, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { type HostedDotConfig, parseHostedDotConfig, HostedAuthorityMetadata, HOSTED_STATE_MAX_BYTES, HOSTED_INSTRUCTION_FILE, HostedInstructionSettings, hash, HostedDotJournal, readPrivate, savePrivate, loadHostedState, hostedDotSettingsSchema, hostedDotRunner, hostedDotRuntimeHome } from './hostedDotState';
 import { hostedHistoryEvent, readHostedStorage, saveHostedStorage, removeHostedStorage, hostedStorageBackend, prepareHostedStorage, migrateHostedStorage } from './hostedDotStorage';
@@ -11,7 +23,7 @@ import { attachHostedSessionHttp, createHttpHostedRelayReader, HostedRelayReadEr
 
 export const HOSTED_DOT_LIFECYCLE_VERSION = 1 as const;
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const Binding = z.strictObject({ directory: z.string().startsWith('/'), dotId: z.string().uuid(), sessionId: z.string().min(1) });
+const Binding = z.strictObject({ directory: hostedAbsolutePathSchema, dotId: z.string().uuid(), sessionId: z.string().min(1) });
 export type HostedDotBinding = z.infer<typeof Binding>;
 const Identity = HostedAuthorityMetadata.shape.producer;
 const HeldRecovery = z.strictObject({ binding: Binding, owner: Identity, epoch: integer, revision: integer.positive(),
@@ -19,9 +31,9 @@ const HeldRecovery = z.strictObject({ binding: Binding, owner: Identity, epoch: 
 const Clear = Binding.extend({
     requestId: z.string().min(1).max(200),
     epoch: integer.positive(),
-    codexHome: z.string().startsWith('/').optional(),
-    claudeHome: z.string().startsWith('/').optional(),
-    agyHome: z.string().startsWith('/').optional(),
+    codexHome: hostedAbsolutePathSchema.optional(),
+    claudeHome: hostedAbsolutePathSchema.optional(),
+    agyHome: hostedAbsolutePathSchema.optional(),
 }).refine(value => [value.codexHome, value.claudeHome, value.agyHome].filter(Boolean).length === 1, 'hosted_lifecycle_clear_home_invalid');
 type ClearRequest = z.infer<typeof Clear>;
 const settingsSchema = hostedDotSettingsSchema;
@@ -30,18 +42,11 @@ const uncertain = new Set(['dispatching', 'accepted', 'unknown']);
 const settledInputs = new Set(['completed', 'interrupted', 'rejected', 'failed']);
 const backoff = [0, 30_000, 120_000, 600_000, 1_800_000];
 function safePath(path: string) {
-    if (!isAbsolute(path) || resolve(path) !== path) throw Error('hosted_lifecycle_path_invalid');
-    let current = parse(path).root;
-    for (const piece of path.slice(current.length).split('/').filter(Boolean)) {
-        current = join(current, piece);
-        try { if (lstatSync(current).isSymbolicLink()) throw Error('hosted_lifecycle_symlink'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
+    assertSafeHostedPath(path, 'hosted_lifecycle_path_invalid', 'hosted_lifecycle_symlink');
 }
 function present(file: string) { safePath(file); return lstatSync(file, { throwIfNoEntry: false }) !== undefined; }
 function read(file: string, maxBytes = HOSTED_STATE_MAX_BYTES): any {
-    const privateFile = (s: BigIntStats, detached = false) => s.isFile() && (s.nlink === 1n || detached && s.nlink === 0n)
-        && s.uid === BigInt(process.getuid!()) && !(s.mode & 0o077n) && s.size <= BigInt(maxBytes);
+    const privateFile = (s: BigIntStats, detached = false) => isHostedPrivateFileStat(s, { maxBytes, allowDetached: detached });
     const sameInode = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
     const named = () => {
         safePath(file); const current = lstatSync(file, { bigint: true });
@@ -50,7 +55,7 @@ function read(file: string, maxBytes = HOSTED_STATE_MAX_BYTES): any {
     };
     for (let attempt = 0; ; attempt++) {
         safePath(file);
-        const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const fd = openSync(file, hostedOpenReadFlags());
         try {
             const before = fstatSync(fd, { bigint: true });
             if (!privateFile(before, true)) throw Error('hosted_lifecycle_file_invalid');
@@ -78,9 +83,7 @@ function read(file: string, maxBytes = HOSTED_STATE_MAX_BYTES): any {
     }
 }
 function syncDirectory(path: string) {
-    safePath(path);
-    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    syncHostedDirectory(path, 'hosted_lifecycle_path_invalid', 'hosted_lifecycle_symlink');
 }
 function write(file: string, value: unknown) {
     safePath(file);
@@ -89,38 +92,17 @@ function write(file: string, value: unknown) {
     savePrivate(file, value); syncDirectory(dirname(file));
 }
 function lock(file: string, wait = 1000) {
-    safePath(file);
-    const fd = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1) { closeSync(fd); throw Error('hosted_lifecycle_lock_invalid'); }
-    const r = spawnSync('flock', ['--exclusive', '--timeout', String(wait / 1000), '3'], { stdio: ['ignore', 'pipe', 'pipe', fd], timeout: wait + 5000 });
-    if (r.error || r.status !== 0) { closeSync(fd); throw Error('hosted_lifecycle_lock_busy'); }
-    return () => closeSync(fd);
+    return acquireHostedFileLock(file, wait, 'hosted_lifecycle_lock_busy', 'hosted_lifecycle_lock_invalid', {
+        errorPathInvalid: 'hosted_lifecycle_path_invalid',
+        errorSymlink: 'hosted_lifecycle_symlink',
+    });
 }
 function identity(pid: number) {
-    if (process.platform !== 'linux') throw Error('hosted_lifecycle_platform_unsupported');
-    try {
-        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'), fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
-        if (['Z', 'X'].includes(fields[0])) return null;
-        return Identity.parse({ pid, start: fields[19], boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() });
-    } catch (error) { if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return null; throw error; }
+    return readHostedProcessIdentity(pid, 'hosted_lifecycle_platform_unsupported');
 }
-function alive(owner: z.infer<typeof Identity> | null) { return owner !== null && hash(identity(owner.pid)) === hash(owner); }
+function alive(owner: z.infer<typeof Identity> | null) { return isHostedProcessAlive(owner); }
 function producerSessionExited(owner: z.infer<typeof Identity> | null) {
-    if (!owner || readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() !== owner.boot) return true;
-    // The detached producer is the session leader. Check for native children
-    // left behind even if the producer already exited.
-    for (const pid of readdirSync('/proc')) {
-        if (!/^\d+$/.test(pid)) continue;
-        try {
-            const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-            const [state, , , session] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-            if (Number(session) === owner.pid && !['Z', 'X'].includes(state)) return false;
-        } catch (error) {
-            if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-        }
-    }
-    return true;
+    return hostedProducerSessionExited(owner);
 }
 function controlFor(b: HostedDotBinding) {
     const file = join(b.directory, 'control.json');
@@ -479,7 +461,7 @@ export function startHostedDot(raw: { config: HostedDotConfig; entrypoint: strin
             }
         } finally { runtimeRelease(); }
         const logPath = join(b.directory, 'runtime.log'); safePath(logPath);
-        const log = openSync(logPath, constants.O_CREAT | constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
+        const log = openSync(logPath, hostedOpenWriteAppendFlags(), 0o600);
         if (!fstatSync(log).isFile() || fstatSync(log).nlink !== 1) { closeSync(log); throw Error('hosted_lifecycle_log_invalid'); }
         let child;
         try { child = spawn(process.execPath, [raw.entrypoint, join(b.directory, 'config.json')], { detached: true, stdio: ['ignore', log, log], env: { ...process.env, HAPPY_HOME_DIR: config.happyHome } }); }

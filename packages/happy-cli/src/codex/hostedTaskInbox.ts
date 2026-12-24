@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, opendirSync, readFileSync, unlinkSync, type Dir, type Stats } from 'node:fs';
+import { hostedOpenReadFlags, isHostedPrivateDirectoryStat, isHostedPrivateFileStat, syncHostedDirectory } from './hostedPlatform';
+import { closeSync, fstatSync, lstatSync, openSync, opendirSync, readFileSync, unlinkSync, type Dir, type Stats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { HostedTaskEvent, type HostedDotConfig, type HostedState } from './hostedDotState';
@@ -10,10 +11,10 @@ const sameFile = (before: Stats, after: Stats) => before.dev === after.dev && be
 type Event = ReturnType<typeof HostedTaskEvent.parse>;
 
 function readEvent(file: string) {
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const fd = openSync(file, hostedOpenReadFlags());
     try {
         const before = fstatSync(fd);
-        if (!before.isFile() || before.nlink !== 1 || before.size > 128 * 1024 || before.uid !== process.getuid?.())
+        if (!isHostedPrivateFileStat(before, { maxBytes: 128 * 1024 }))
             throw Error('hosted_task_event_file_invalid');
         const raw: unknown = JSON.parse(readFileSync(fd, 'utf8'));
         if (!sameFile(before, fstatSync(fd)) || !sameFile(before, lstatSync(file))) throw Error('hosted_task_event_file_changed');
@@ -33,7 +34,7 @@ export class HostedTaskInbox {
         const result = { removed: 0, taken: 0, suppressed: 0, unreadable: 0, deferred: 0 };
         const directory = lstatSync(this.dir, { throwIfNoEntry: false });
         if (!directory) { this.close(); return result; }
-        if (!directory.isDirectory() || directory.uid !== process.getuid?.()) throw Error('hosted_task_events_path_invalid');
+        if (!isHostedPrivateDirectoryStat(directory)) throw Error('hosted_task_events_path_invalid');
         this.scan ??= opendirSync(this.dir, { bufferSize: maxFiles });
         const entries: ReturnType<typeof readEvent>[] = [];
         for (let visited = 0; visited < maxFiles; visited++) {
@@ -104,10 +105,7 @@ export class HostedTaskInbox {
             if (!after || !sameFile(item.before, after)) continue;
             unlinkSync(item.file); result.removed++;
         }
-        if (result.removed) {
-            const fd = openSync(this.dir, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
-            try { fsyncSync(fd); } finally { closeSync(fd); }
-        }
+        if (result.removed) syncHostedDirectory(this.dir);
         return result;
     }
 }
