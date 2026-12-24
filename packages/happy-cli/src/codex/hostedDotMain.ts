@@ -11,7 +11,7 @@ import { hostedRetryTraceFilter, readHostedModelTrace, type HostedModelRetryReas
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 /** Headless Happy host: one Relay consumer, native thread, and durable delivery journal. */
-import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, isHostedAbsolutePath, isHostedPrivateFileStat } from './hostedPlatform';
+import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, isHostedAbsolutePath, isHostedPrivateFileStat, readHostedCachedSession } from './hostedPlatform';
 import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createEnvelope, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
@@ -1015,7 +1015,7 @@ export async function runHostedDot(raw: unknown, signal?: AbortSignal): Promise<
         }
         taskServers = taskGateway(); taskServersDigest = hash(taskServers);
         const credentials = readPrivate(realpathSync(join(config.happyHome, 'access.key')));
-        const cached = readPrivate(join(config.happyHome, 'sessions.json')).sessions?.[config.sessionId];
+        const cached = readHostedCachedSession(config.happyHome, config.sessionId, readPrivate);
         if (!cached || cached.encryptionVariant !== 'dataKey') throw new Error('hosted_session_key_missing');
         const key = Buffer.from(cached.encryptionKey, 'base64');
         if (key.length !== 32 || typeof credentials.token !== 'string') throw new Error('hosted_credentials_invalid');

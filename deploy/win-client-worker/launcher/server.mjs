@@ -3190,6 +3190,15 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/local/dot/start') {
         if (typeof account !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(account) ||
             !worker?.paired || worker.userID !== account) throw Error('DOT_PAIR_REQUIRED');
+        const currentIntent = readLauncherIntent();
+        if (expectedIntent && (expectedIntent.workerDesired !== currentIntent.workerDesired || expectedIntent.updatedAt !== currentIntent.updatedAt))
+          throw Error('DOT_INTENT_CHANGED');
+        const liveHost = localHostStatus(cfg, worker);
+        const enabledMarker = path.join(cfg.windowsStateDir, 'dot-enabled.json');
+        if (worker?.workerProcess?.running && liveHost?.workspaceId && fs.existsSync(enabledMarker)) {
+          sendJson(res, 200, { ok: true, formalWebUrl: resolveFormalWebUrl(cfg), reused: true });
+          return;
+        }
         await runWorkerBootstrap(cfg, ['enable-dot', '--account', account], 50000);
         const intent = readLauncherIntent();
         if (expectedIntent && (expectedIntent.workerDesired !== intent.workerDesired || expectedIntent.updatedAt !== intent.updatedAt))

@@ -105,6 +105,22 @@ export function isHostedPrivateDirectoryStat(stat: Stats | BigIntStats): boolean
     return stat.uid === uid && !((stat as Stats).mode & 0o077);
 }
 
+export function readHostedCachedSession(
+    happyHome: string,
+    sessionId: string,
+    readJson: (file: string) => any,
+): any {
+    const candidates = IS_WIN
+        ? [join(happyHome, 'testloop-sessions.json'), join(happyHome, 'sessions.json')]
+        : [join(happyHome, 'sessions.json')];
+    for (const file of candidates) {
+        if (!lstatSync(file, { throwIfNoEntry: false })) continue;
+        const entry = readJson(file)?.sessions?.[sessionId];
+        if (entry) return entry;
+    }
+    return undefined;
+}
+
 /** Flush parent directory metadata on POSIX. Win32 cannot open a directory fd for fsync. */
 export function syncHostedDirectory(directory: string, errorInvalid?: string, errorSymlink?: string): void {
     if (errorInvalid && errorSymlink) assertSafeHostedPath(directory, errorInvalid, errorSymlink);

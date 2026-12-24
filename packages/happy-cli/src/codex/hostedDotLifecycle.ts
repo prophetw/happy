@@ -8,6 +8,7 @@ import {
     hostedProducerSessionExited,
     isHostedPrivateFileStat,
     isHostedProcessAlive,
+    readHostedCachedSession,
     readHostedProcessIdentity,
     syncHostedDirectory,
 } from './hostedPlatform';
@@ -271,7 +272,7 @@ export async function reconcileHostedDotRelaySequence(raw: HostedDotBinding & { 
     }
 
     const credentials = readPrivate(realpathSync(join(config.happyHome, 'access.key')));
-    const cached = readPrivate(join(config.happyHome, 'sessions.json')).sessions?.[config.sessionId];
+    const cached = readHostedCachedSession(config.happyHome, config.sessionId, readPrivate);
     if (!cached || cached.encryptionVariant !== 'dataKey') throw Error('hosted_session_key_missing');
     const key = Buffer.from(cached.encryptionKey, 'base64');
     if (key.length !== 32 || typeof credentials.token !== 'string') throw Error('hosted_credentials_invalid');

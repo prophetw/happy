@@ -104,7 +104,20 @@ async function writePrivate(filePath, content) {
   } finally {
     await fd.close();
   }
-  await rename(tmp, filePath);
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(tmp, filePath);
+        break;
+      } catch (err) {
+        if (!IS_WIN || attempt >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) throw err;
+        await delay(50 * (attempt + 1));
+      }
+    }
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 async function readPrivateJson(filePath) {
