@@ -2441,7 +2441,7 @@ async function watchLocalDot(cfg, stateDir, registration, happyHome, signal) {
         const enrollment = await readPrivateJson(join(stateDir, 'enrollment.json'));
         const machine = { enrollmentID: enrollment?.id, methods: enrollment?.registration?.methods, workerID: registration.id, machineID: registration.machineID, directory: registration.projects[0].directory };
         const syncModels = (dotRoot) => syncLocalDotModelCatalog(stateDir, dotRoot);
-        await runLocalHost({ root, happyHome, machine, model, syncModels, binding, titleSuffix }, signal, status);
+        await runLocalHost({ root, happyHome, machine, model, syncModels, binding, titleSuffix, ownerId: registration.userID }, signal, status);
       }
     } catch (err) {
       if (signal.aborted) break;

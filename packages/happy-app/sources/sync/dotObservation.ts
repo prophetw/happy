@@ -121,6 +121,10 @@ export function observationError(error: unknown) {
     const code = error instanceof Error ? error.message : '';
     return ({ observation_snapshot_changed: '数据已变化，请刷新后重新翻页。', observation_dot_not_available: '当前 Dot 绑定不可用，请返回工作台核对。',
         observation_memory_permission_denied: '当前 Dot 未授权读取记忆。', observation_turn_not_found: '这条对话记录不可用。',
+        observation_user_login_required: '本机账号认证已过期。请在 Happy 本机配置中重新连接原账号后刷新。',
+        observation_user_changed: '本机账号与工作台不一致。请切回原配对账号后刷新。',
+        observation_user_profile_unavailable: '无法核验本机账号。请在 Happy 本机配置中检测 Relay 连接，恢复后刷新。',
+        observation_user_ledger_unavailable: '无法读取本机用户记忆。请检查实例存储和私有目录权限，保留原数据后重试。',
         observation_user_memory_unavailable: '用户级记忆暂不可用，请核对宿主账号认证、服务器连接和记忆授权后重试。',
         observation_workspace_not_authorized: '当前工作台授权不可用，请返回重新打开。',
         observation_transport_unconfirmed: '未收到观察数据，请检查连接及宿主是否支持观察台，然后刷新。',
