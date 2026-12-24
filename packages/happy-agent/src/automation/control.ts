@@ -84,6 +84,51 @@ function checkForwardPage(page: MessagePage, cursor: number, limit: number) {
     }
 }
 
+type ProjectedMessage = ReturnType<typeof projectMessage>;
+type PublicMessage = Exclude<ProjectedMessage, { kind: 'omitted' }>;
+// Bound hidden-row scanning per request. A normal page stops at its visible
+// message limit; only placeholder-only stretches advance through a few raw pages.
+const publicReadMaxRows = 1000;
+const publicReadMaxRawPages = 8;
+const publicReadMaxRawPageSize = 500;
+
+async function readPublicPage(
+    read: (cursor: number, limit: number) => Promise<MessagePage>,
+    cursor: number,
+    limit: number,
+    project: (row: MessagePage['messages'][number]) => ProjectedMessage,
+    options: { keep?: (message: PublicMessage) => boolean; stop?: (message: PublicMessage) => boolean } = {},
+): Promise<{ messages: PublicMessage[]; omittedCount: number; nextCursor: number; hasMore: boolean }> {
+    const messages: PublicMessage[] = [];
+    let omittedCount = 0, consumed = cursor, hasMore = false, scanned = 0;
+    for (let rawPage = 0; rawPage < publicReadMaxRawPages && scanned < publicReadMaxRows; rawPage++) {
+        const requestLimit = rawPage === 0 ? limit : Math.min(publicReadMaxRawPageSize, publicReadMaxRows - scanned);
+        if (requestLimit <= 0) break;
+        const page = await read(consumed, requestLimit);
+        checkForwardPage(page, consumed, requestLimit);
+        if (!page.messages.length) { hasMore = page.hasMore; break; }
+        let done = false;
+        for (let index = 0; index < page.messages.length; index++) {
+            const row = page.messages[index]!;
+            scanned++;
+            consumed = row.seq;
+            const projected = project(row);
+            if (projected.kind === 'omitted') { omittedCount++; continue; }
+            if (options.keep && !options.keep(projected)) continue;
+            messages.push(projected);
+            if (messages.length >= limit || options.stop?.(projected)) {
+                hasMore = index + 1 < page.messages.length || page.hasMore;
+                done = true;
+                break;
+            }
+        }
+        if (done) break;
+        hasMore = page.hasMore;
+        if (!page.hasMore) break;
+    }
+    return { messages, omittedCount, nextCursor: consumed, hasMore };
+}
+
 export class AutomationControl {
     constructor(private transport: Transport, private policy: Policy, private journal: Journal, private createAttempt?: RecordEntry['createAttempt'],
         private resultWindow?: TurnWindow) {}
@@ -215,7 +260,7 @@ export class AutomationControl {
         }
         throw new ControlError('OBSERVATION_PAGE_LIMIT');
     }
-    async handle(input: unknown, forScheduling = false): Promise<unknown> {
+    async handle(input: unknown, forScheduling = false, publicRead = !forScheduling): Promise<unknown> {
         let requestID: string | undefined;
         try {
             const req = obj(input);
@@ -232,7 +277,7 @@ export class AutomationControl {
             };
             const allowed = ['version', 'method', 'requestID', ...fields[req.method]];
             if (Object.keys(req).some(k => !allowed.includes(k))) throw new ControlError('INVALID_REQUEST');
-            const result = await this.execute(req, forScheduling);
+            const result = await this.execute(req, forScheduling, publicRead);
             return { version: 1, ok: true, requestID, data: result };
         } catch (error) {
             // Only the in-process scheduler handles these failures. It needs the
@@ -243,7 +288,7 @@ export class AutomationControl {
             return { version: 1, ok: false, requestID, error: { code, retryable: false, instruction: 'For mutations, query requests.get with the same requestID; never dispatch with a new ID to retry an uncertain result.' } };
         }
     }
-    private async execute(req: Record<string, unknown>, forScheduling: boolean): Promise<unknown> {
+    private async execute(req: Record<string, unknown>, forScheduling: boolean, publicRead: boolean): Promise<unknown> {
         const method = req.method as string;
         if (method === 'machines.list') {
             const limit = integer(req.limit, 100, 200);
@@ -297,12 +342,37 @@ export class AutomationControl {
                 const { turn, ...page } = await readLatestTurn(readBefore);
                 return { sessionID, ...await this.sessionStatus(session, true), turn: turn ?? { state: 'unknown' }, ...page };
             }
-            const page = await this.transport.messages(session, cursor, limit);
-            checkForwardPage(page, cursor, limit);
             const schedulingCodexThread = forScheduling && method === 'sessions.status' && metadata.flavor === 'codex'
                 && typeof metadata.codexThreadId === 'string' ? metadata.codexThreadId : undefined;
             const includeSchedulingEvidence = forScheduling && method === 'sessions.status';
-            const messages = page.messages.map(message => projectMessage(message, includeServiceErrors, schedulingCodexThread, false, includeSchedulingEvidence));
+            const project = (message: MessagePage['messages'][number]) =>
+                projectMessage(message, includeServiceErrors, schedulingCodexThread, false, includeSchedulingEvidence);
+            if (publicRead) {
+                if (requestedTurn) {
+                    const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit, project, {
+                        keep: message => 'turnID' in message && message.turnID === requestedTurn,
+                        stop: message => message.kind === 'turn' && message.state !== 'running'
+                            && message.seq === this.resultWindow?.cursor,
+                    });
+                    const evidence = page.messages;
+                    const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');
+                    const atEnd = end && end.seq === this.resultWindow?.cursor;
+                    return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only', ready: !!end,
+                        outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
+                        ...(evidence.some(m => 'truncated' in m && m.truncated) ? { truncated: true } : {}),
+                        ...(page.omittedCount ? { omittedCount: page.omittedCount } : {}),
+                        nextCursor: atEnd ? end.seq : page.nextCursor, hasMore: atEnd ? false : page.hasMore };
+                }
+                const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit, project);
+                const messages = page.messages;
+                const turn = [...messages].reverse().find(m => m.kind === 'turn');
+                return { sessionID, ...await this.sessionStatus(session, method === 'sessions.status'), turn: turn ?? { state: 'unknown' },
+                    messages, ...(page.omittedCount ? { omittedCount: page.omittedCount } : {}),
+                    nextCursor: page.nextCursor, hasMore: page.hasMore };
+            }
+            const page = await this.transport.messages(session, cursor, limit);
+            checkForwardPage(page, cursor, limit);
+            const messages = page.messages.map(project);
             if (requestedTurn) {
                 const evidence = messages.filter(m => 'turnID' in m && m.turnID === requestedTurn);
                 const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');

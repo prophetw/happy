@@ -1825,7 +1825,7 @@ export class ScopedWorker {
         const attempt = capabilities.operations.includes('withdraw-create') ? job.createAttempt : undefined;
         const core = new AutomationControl(wrapped, policy, journal, command.method === 'tasks.create' ? attempt : undefined, resultWindow);
         const reply = (data: unknown) => ({ version: 1, ok: true, data });
-        const readCore = async (input: unknown) => { const result=await core.handle(input); await check(true); return result; };
+        const readCore = async (input: unknown) => { const result=await core.handle(input, false, false); await check(true); return result; };
         if (internal && launch === 'observe') {
             let observed;
             try {
@@ -1960,7 +1960,7 @@ export class ScopedWorker {
             if (typeof command.text !== 'string' || !command.text.trim() || command.text.length > 100000
                 || typeof command.requestID !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(command.requestID)) throw new ApiError('INVALID_REQUEST');
             // Exercise the same owned-session gate before accepting a durable write.
-            const allowed: any = await core.handle({ version: 1, method: 'sessions.status', sessionID: command.sessionID, cursor: 0, limit: 1 });
+            const allowed: any = await core.handle({ version: 1, method: 'sessions.status', sessionID: command.sessionID, cursor: 0, limit: 1 }, false, false);
             if (!allowed.ok) return allowed;
             await check(true);
             const previous = journal.get(command.requestID);

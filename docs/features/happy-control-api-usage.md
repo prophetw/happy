@@ -452,7 +452,8 @@ curl -sS "$BASE/sessions/session_demo/events?after_seq=0&limit=100" \
 - 消息类型：
   - `kind=turn`：轮次开始/结束；
   - `kind=text`：可见文本，每条最多 16000 字符，超出时 `truncated=true`；
-  - `kind=omitted`：被省略的消息，仍会推进 `seq`。
+  - 新版本不再逐条返回隐藏占位行（旧版本可能返回 `kind=omitted`）；跳过的行数通过 `omittedCount` 返回，`nextCursor` 已推进到实际扫描位置。
+  - 分页读取会在有界范围内继续扫描隐藏行，避免连续空页；`hasMore` 与 `nextCursor` 仍按原始序列推进。
 
 ### 5.5 查询指定轮次的最终结果
 

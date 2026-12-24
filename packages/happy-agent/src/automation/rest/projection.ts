@@ -33,7 +33,7 @@ const manualContinuationSchema = z.strictObject({
 
 const fields = new Set(['version','ok','requestID','data','error','code','retryable','instruction','taskID','machineID','sessionID','state',
     'sendRequestID','targetTurnID','deliveryState','deliveryReason','messageID','seq','process','safeToRetrySameRequestID','hasMore','reconciliationCursor','machines','sessions','availability','activeAt',
-    'nextCursor','turn','kind','turnID','waitingForPermission','pendingInputs','inputID','blocking','messages','text','truncated','attribution','ready','outcome',
+    'nextCursor','turn','kind','turnID','waitingForPermission','pendingInputs','inputID','blocking','messages','text','truncated','omittedCount','attribution','ready','outcome',
     // Launch-option discovery and the resolved tasks.create selection. Keys only.
     'options','agents','agent','models','permissionModes','efforts','defaultAgent','defaultModel','defaultPermissionMode','defaultEffort',
     'model','permissionMode','effort','execution','executionState','executionDispatched','queueID','queueReason','blockers','resource','resourceName','since','canCancel','recovery','mode','directory','branch','baseCommit','projectID','port','resources','resultCommit','dirty','workspaceState','retainedRef','retainedCommit',
