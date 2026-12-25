@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import { AgyBackend, classifyAgyRetryError, isRetryableAgyError, type SpawnFn } from './AgyBackend';
+import { AgyBackend, classifyAgyRetryError, findConfirmedEndedAgySteps, isRetryableAgyError, type SpawnFn } from './AgyBackend';
 import { AgyTurnCancelledError, AgyTurnError, AgyTurnUnconfirmedError } from './types';
 import type { AgentMessage } from '@/agent/core/AgentBackend';
 import { AgyTokenSpeedTracker } from './tokenSpeed';
@@ -1176,5 +1179,63 @@ describe('stream-json transport termination', () => {
     expect(backend.isBusy()).toBe(false);
     expect(backend.hasPendingTools()).toBe(false);
     await backend.dispose();
+  });
+
+  it('reconciles post-result background tasks from native AGY transcript without fabricating success', async () => {
+    const brainDir = mkdtempSync(path.join(os.tmpdir(), 'happy-agy-brain-'));
+    const cid = '0e171791-7f86-4850-9883-aae6025a0a41';
+    const logsDir = path.join(brainDir, cid, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptFile = path.join(logsDir, 'transcript.jsonl');
+    const writeTranscript = (entries: object[]) =>
+      writeFileSync(transcriptFile, entries.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    try {
+      // 1. Background task still RUNNING (no completion message) must NOT be released
+      writeTranscript([
+        { step_index: 131, type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-131` },
+        { step_index: 13, type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${cid}/task-13 priority=HIGH content=Task id "${cid}/task-13" finished with result:\n</SYSTEM_MESSAGE>` },
+        // Unrelated sender quoting task-131 must NOT falsely release step 131
+        { step_index: 140, type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${cid}/task-140 priority=HIGH content=Task id "${cid}/task-140" finished with result: saw task-131</SYSTEM_MESSAGE>` },
+        { step_index: 150, type: 'GENERIC', status: 'DONE', content: 'sync tool done' },
+      ]);
+      expect(await findConfirmedEndedAgySteps(cid, [131, 150], brainDir)).toEqual([150]);
+      expect(await findConfirmedEndedAgySteps('not-a-uuid', [131], brainDir)).toEqual([]);
+      expect(await findConfirmedEndedAgySteps('11111111-1111-1111-1111-111111111111', [131], brainDir)).toEqual([]);
+
+      // 2. Reproduce AGY 1.6.4 omitting late step_update DONE after turn result
+      const { child, stdout, stdin } = makeFakeChild();
+      const events: AgentMessage[] = [];
+      const backend = new AgyBackend({ cwd: '/work', permissionMode: 'default', spawnFn: vi.fn(() => child) as unknown as SpawnFn });
+      backend.onMessage(msg => events.push(msg));
+      const start = backend.startSession();
+      stdout.emit('data', JSON.stringify({ event: 'init', conversation_id: cid }) + '\n');
+      await start;
+
+      const turn = backend.sendPrompt('/work', 'run dev server');
+      await vi.waitFor(() => expect(stdin.write).toHaveBeenCalledOnce());
+      stdout.emit('data', JSON.stringify({ event: 'step_update', step_update: { conversation_id: cid, step_index: 131, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command' } }) + '\n');
+      stdout.emit('data', JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'started' } }) + '\n');
+      await expect(turn).rejects.toMatchObject({ errorCode: 'agyToolsPending', status: 'partial', pendingTools: 1 });
+      expect(backend.hasPendingTools()).toBe(true);
+
+      // Still running in transcript -> stays blocked
+      expect(await backend.reconcilePendingTools(brainDir)).toBe(0);
+      expect(backend.hasPendingTools()).toBe(true);
+
+      // Background task finishes later (exit code 124) without emitting stream-json DONE
+      writeTranscript([
+        { step_index: 131, type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${cid}/task-131` },
+        { step_index: 238, type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T13:42:12Z sender=${cid}/task-131 priority=MESSAGE_PRIORITY_HIGH content=Task id "${cid}/task-131" finished with result:\nCommand exited with code 124.\n</SYSTEM_MESSAGE>` },
+      ]);
+      expect(await backend.reconcilePendingTools(brainDir)).toBe(1);
+      expect(backend.hasPendingTools()).toBe(false);
+      // Preserves conversationId for wake/continuation and never fabricates a tool-result
+      expect(backend.getConversationId()).toBe(cid);
+      expect(events.filter(e => e.type === 'tool-result')).toHaveLength(0);
+      await backend.dispose();
+    } finally {
+      rmSync(brainDir, { recursive: true, force: true });
+    }
   });
 });

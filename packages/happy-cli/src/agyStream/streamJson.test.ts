@@ -269,4 +269,31 @@ describe('StreamJsonParser', () => {
       { type: 'model-output', textDelta: 'Done' },
     ]);
   });
+
+  it('releases confirmed-ended tool markers without fabricating tool results or allowing replay', () => {
+    const messages: AgentMessage[] = [];
+    const parser = new StreamJsonParser({ onMessage: (msg) => messages.push(msg) });
+    parser.beginTurn();
+    parser.feed(JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 131, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command' },
+    }) + '\n');
+    expect(parser.hasPendingTools).toBe(true);
+    expect(parser.pendingToolStepIndices).toEqual([131]);
+
+    expect(parser.releaseConfirmedEndedTools([13, 131])).toBe(1);
+    expect(parser.hasPendingTools).toBe(false);
+    expect(parser.pendingToolStepIndices).toEqual([]);
+    // Must not emit a synthetic tool-result claiming success
+    expect(messages).toHaveLength(1);
+    expect(messages[0].type).toBe('tool-call');
+
+    // Stale ACTIVE replay for the released step must stay ignored
+    parser.feed(JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 131, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command' },
+    }) + '\n');
+    expect(parser.hasPendingTools).toBe(false);
+    expect(messages).toHaveLength(1);
+  });
 });

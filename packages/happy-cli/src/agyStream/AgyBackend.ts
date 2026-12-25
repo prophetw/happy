@@ -19,6 +19,10 @@
  */
 
 import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { spawn as crossSpawn } from 'cross-spawn';
@@ -792,6 +796,32 @@ export class AgyBackend implements AgentBackend {
     return Array.from(this.liveParsers.values()).some(parser => parser.hasPendingTools);
   }
 
+  /**
+   * Reconcile unclosed tool markers against AGY's native transcript when the
+   * backend is idle. AGY 1.6.x omits post-result `step_update` terminal frames
+   * for background tasks that finish after the turn `result` has returned,
+   * which would otherwise leave `hasPendingTools()` stuck true forever.
+   * Only releases markers confirmed ended by native records; never fabricates
+   * a successful tool result.
+   */
+  async reconcilePendingTools(brainDir?: string): Promise<number> {
+    if (this.isBusy() || !this.child || !this.conversationId) return 0;
+    const child = this.child;
+    const parser = this.liveParsers.get(child);
+    const conversationId = this.conversationId;
+    const pendingSteps = parser?.pendingToolStepIndices ?? [];
+    if (!parser || pendingSteps.length === 0) return 0;
+
+    const ended = await findConfirmedEndedAgySteps(conversationId, pendingSteps, brainDir);
+    if (ended.length === 0) return 0;
+    if (this.isBusy() || this.child !== child || this.conversationId !== conversationId) return 0;
+    const released = parser.releaseConfirmedEndedTools(ended);
+    if (released > 0) {
+      this.log(`Released ${released} pending tool marker(s) confirmed ended in AGY transcript`);
+    }
+    return released;
+  }
+
   async hasSavedConversation(id: string): Promise<boolean> {
     return id === this.conversationId && await hasSavedAgyConversation(this.cwd, id);
   }
@@ -840,4 +870,66 @@ export async function hasSavedAgyConversation(cwd: string, id: string): Promise<
     cwd, timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
   });
   return stdout.split('\n').some(line => line.trim().split(/\s+/, 1)[0] === id);
+}
+
+const AGY_TERMINAL_TRANSCRIPT_STATUSES = new Set(['DONE', 'ERROR', 'CANCELED', 'CANCELLED', 'FAILED']);
+const AGY_UUID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const AGY_TRANSCRIPT_MAX_LINES = 100_000;
+
+/**
+ * Inspect AGY's native `transcript.jsonl` to find pending tool step indices
+ * that have definitively finished (either a terminal GENERIC step status or a
+ * matching `SYSTEM_MESSAGE` completion notification for `<cid>/task-<step>`).
+ * Returns `[]` conservatively if the file is missing, unreadable, or ambiguous.
+ */
+export async function findConfirmedEndedAgySteps(
+  conversationId: string,
+  stepIndices: readonly number[],
+  brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
+): Promise<number[]> {
+  if (!AGY_UUID_PATTERN.test(conversationId) || stepIndices.length === 0) return [];
+  const wanted = new Set(stepIndices.filter(index => Number.isSafeInteger(index) && index >= 0));
+  if (wanted.size === 0) return [];
+
+  const transcriptPath = path.join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  const endedByStep = new Map<number, boolean>();
+  const finishedByMessage = new Set<number>();
+  const escapedCid = conversationId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const finishedPattern = new RegExp(
+    `sender=${escapedCid}/task-(\\d+)(?=[\\s]|$)[^\\n]*\\bcontent=Task id "${escapedCid}/task-\\1" finished(?: with result:)?`,
+  );
+
+  let stream: ReturnType<typeof createReadStream> | undefined;
+  try {
+    stream = createReadStream(transcriptPath, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let seenLines = 0;
+    for await (const line of rl) {
+      if (++seenLines > AGY_TRANSCRIPT_MAX_LINES) break;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let entry: { step_index?: unknown; type?: unknown; status?: unknown; content?: unknown };
+      try {
+        entry = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (entry.type === 'GENERIC' && typeof entry.step_index === 'number' && wanted.has(entry.step_index)) {
+        const status = typeof entry.status === 'string' ? entry.status.toUpperCase() : '';
+        endedByStep.set(entry.step_index, AGY_TERMINAL_TRANSCRIPT_STATUSES.has(status));
+      } else if (entry.type === 'SYSTEM_MESSAGE' && typeof entry.content === 'string') {
+        const match = finishedPattern.exec(entry.content);
+        if (match) {
+          const taskStep = Number(match[1] ?? match[2]);
+          if (wanted.has(taskStep)) finishedByMessage.add(taskStep);
+        }
+      }
+    }
+  } catch {
+    return [];
+  } finally {
+    stream?.destroy();
+  }
+
+  return Array.from(wanted).filter(step => finishedByMessage.has(step) || endedByStep.get(step) === true);
 }

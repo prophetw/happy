@@ -824,7 +824,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       const signal = abortController.signal;
       if (taskSleep && sleepScope && nativeBackend && await taskSleep.trySleep(
         () => !shouldExit && !signal.aborted && !thinking && messageQueue.size() === 0
-          && !nativeBackend.isBusy() && !nativeBackend.hasPendingTools(),
+          && !nativeBackend.isBusy(),
         async id => {
           const pid = nativeBackend.idleProcessPID();
           const noChildIdle = pid === undefined && nativeBackend.isIdleWithoutChild();
@@ -834,6 +834,15 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
           if (!processes.idle) {
             logger.debug('[Task sleep] Process check declined', { reason: processes.reason, pid: processes.pid });
             return processes;
+          }
+          if (nativeBackend.hasPendingTools()) {
+            if (nativeBackend instanceof AgyBackend) {
+              await nativeBackend.reconcilePendingTools();
+            }
+            if (nativeBackend.hasPendingTools()) {
+              logger.debug('[Task sleep] Pending native tool check declined');
+              return 'native-work';
+            }
           }
           return true;
         },

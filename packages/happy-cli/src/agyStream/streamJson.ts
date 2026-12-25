@@ -112,6 +112,10 @@ export class StreamJsonParser {
     return this.activeToolCalls.size > 0;
   }
 
+  get pendingToolStepIndices(): number[] {
+    return Array.from(this.activeToolCalls.keys());
+  }
+
   get pendingCallId(): string | undefined {
     return this.activeToolCalls.values().next().value?.callId;
   }
@@ -128,6 +132,24 @@ export class StreamJsonParser {
         this.activeToolCalls.delete(index);
       }
     }
+  }
+
+  /**
+   * Release pending tool markers that native conversation records have confirmed
+   * are no longer running (e.g. after AGY 1.6.x omits late post-result step_update
+   * frames). Never emits a fabricated tool-result so the original partial/error
+   * outcome stays intact.
+   */
+  releaseConfirmedEndedTools(stepIndices: Iterable<number>): number {
+    let released = 0;
+    for (const index of stepIndices) {
+      const entry = this.activeToolCalls.get(index);
+      if (!entry) continue;
+      this.activeToolCalls.delete(index);
+      this.finishedTools.set(index, entry.turn);
+      released++;
+    }
+    return released;
   }
 
   // This ends UI tracking only. Never count transport loss as a native result.

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as taskSleep from '@/daemon/taskIdleSleep';
+import * as taskSleepProcesses from '@/codex/taskSleepProcesses';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -868,5 +869,117 @@ describe('AGY session push notifications', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('keeps sleeping blocked while a pending AGY tool is still running, then sleeps once transcript confirms exit', async () => {
+    const scope = { generation: 'agy-pending-reconcile-' + process.pid };
+    let capturedIsIdle!: () => boolean;
+    let capturedNativeReady!: (id: string) => Promise<unknown>;
+    let shouldResolveSleep = false;
+    let triggerCheck!: () => void;
+
+    vi.spyOn(taskSleep, 'backendIdleSleep').mockReturnValueOnce({
+      scope, generation: scope.generation, policy: { applicable: true, reason: 'managed-task', idleMs: 100 },
+    });
+    vi.spyOn(taskSleep, 'createTaskIdleSleep').mockReturnValueOnce({
+      closing: false,
+      trySleep: async (isIdle: () => boolean, nativeReady: (id: string) => Promise<unknown>) => {
+        capturedIsIdle = isIdle;
+        capturedNativeReady = nativeReady;
+        return shouldResolveSleep;
+      },
+      waitSignal: (signal: AbortSignal) => {
+        const controller = new AbortController();
+        triggerCheck = () => controller.abort();
+        return AbortSignal.any([signal, controller.signal]);
+      },
+      completed: vi.fn(),
+      settledWithoutCheckpoint: vi.fn(),
+      received: vi.fn(),
+      dispose: vi.fn(),
+      cancelManual: vi.fn(),
+    } as unknown as ReturnType<typeof taskSleep.createTaskIdleSleep>);
+    const processProbe = vi.spyOn(taskSleepProcesses, 'taskBackendIdle');
+
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const child = Object.assign(new EventEmitter(), {
+      pid: 99999,
+      stdout,
+      stderr,
+      killed: false,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: Object.assign(new EventEmitter(), { writable: true, write: vi.fn(), end: vi.fn() }),
+      kill: vi.fn(),
+    });
+    child.kill.mockImplementation(() => {
+      child.killed = true;
+      child.exitCode = 0;
+      queueMicrotask(() => child.emit('close', 0));
+      return true;
+    });
+
+    const cid = '0e171791-7f86-4850-9883-aae6025a0a41';
+    let backendInstance!: AgyBackend;
+    mocks.createBackend.mockImplementationOnce(options => {
+      backendInstance = new AgyBackend({
+        ...options,
+        spawnFn: (() => {
+          queueMicrotask(() => stdout.emit('data', JSON.stringify({ event: 'init', conversation_id: cid }) + '\n'));
+          return child;
+        }) as unknown as SpawnFn,
+      });
+      vi.spyOn(backendInstance, 'hasSavedConversation').mockResolvedValue(true);
+      return backendInstance;
+    });
+    const reconcileSpy = vi.spyOn(AgyBackend.prototype, 'reconcilePendingTools').mockResolvedValue(0);
+
+    await start('cli');
+    // Start a turn that ends with agyToolsPending (step 131 unclosed)
+    await send('launch background task');
+    await vi.waitFor(() => expect(child.stdin.write).toHaveBeenCalledOnce());
+    // While the turn is actively running, isIdle must be false (never sleep mid-turn or long tool call)
+    expect(capturedIsIdle()).toBe(false);
+
+    stdout.emit('data', JSON.stringify({
+      event: 'step_update',
+      step_update: { conversation_id: cid, step_index: 131, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command' },
+    }) + '\n');
+    stdout.emit('data', JSON.stringify({
+      event: 'result',
+      result: { conversation_id: cid, status: 'SUCCESS', response: 'started' },
+    }) + '\n');
+    await vi.waitFor(() => expect(turnStatuses()).toEqual(['partial']));
+    expect(backendInstance.hasPendingTools()).toBe(true);
+    // Residual pending tool marker must not spin isIdle()=false forever
+    expect(capturedIsIdle()).toBe(true);
+
+    // Real lingering child process blocks sleep with detached-task-process
+    processProbe.mockResolvedValueOnce({ idle: false, reason: 'detached-task-process', pid: 123456 });
+    expect(await capturedNativeReady(cid)).toEqual({ idle: false, reason: 'detached-task-process', pid: 123456 });
+
+    // No lingering child process, but transcript still shows task running -> blocks as native-work
+    processProbe.mockResolvedValueOnce({ idle: true });
+    expect(await capturedNativeReady(cid)).toBe('native-work');
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+    // Transcript confirms task-131 finished -> releases marker and permits sleep
+    reconcileSpy.mockImplementationOnce(async () => {
+      // Simulate release of step 131 without emitting a synthetic tool-result
+      const parser = (backendInstance as any).liveParsers.get(child);
+      return parser.releaseConfirmedEndedTools([131]);
+    });
+    processProbe.mockResolvedValueOnce({ idle: true });
+    expect(await capturedNativeReady(cid)).toBe(true);
+    expect(backendInstance.hasPendingTools()).toBe(false);
+    expect(backendInstance.getConversationId()).toBe(cid);
+
+    // Concurrent incoming message blocks sleep immediately (Wait: isIdle checks messageQueue; here check clean exit)
+    shouldResolveSleep = true;
+    triggerCheck();
+    await running;
+    running = undefined;
+    expect(reconcileSpy).toHaveBeenCalledTimes(2);
   });
 });
