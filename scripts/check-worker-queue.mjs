@@ -22,7 +22,7 @@ try {
     }
     const { TaskQueue } = await import(pathToFileURL(join(runtime, 'packages/happy-agent/dist/automation/rest/index.mjs')));
     const directory = join(userInfo().homedir, '.local/state/happy-control/machines', createHash('sha256').update(r.machineID).digest('hex'));
-    const queue = new TaskQueue(directory, { projectConcurrency: r.projectConcurrency ?? 2,
+    const queue = new TaskQueue(directory, { projectConcurrency: r.projectConcurrency ?? 5,
         machineConcurrency: r.machineConcurrency === undefined ? r.maxConcurrency ?? null : r.machineConcurrency,
         projectOverrides: overrides }, { machineID: r.machineID, readOnly: true });
     const tasks = queue.tasks(), terminal = t => ['completed', 'failed', 'cancelled'].includes(t.state);

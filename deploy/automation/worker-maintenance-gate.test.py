@@ -113,9 +113,15 @@ class GateTest(unittest.TestCase):
                     lock.touch()
                     cfg = make_cfg(directory, lock, **profile)
                     orig_stat = Path.stat
+                    orig_lstat = Path.lstat
 
                     def owned(p, *a, **kw):
                         fields = list(orig_stat(p, *a, **kw))
+                        fields[4] = 0
+                        return os.stat_result(fields)
+
+                    def owned_lstat(p):
+                        fields = list(orig_lstat(p))
                         fields[4] = 0
                         return os.stat_result(fields)
 
@@ -154,6 +160,7 @@ class GateTest(unittest.TestCase):
                         return orig_getsockopt(sock, level, optname, buflen)
 
                     with patch.object(gate, 'ctl', ctl), patch.object(Path, 'stat', owned), \
+                         patch.object(Path, 'lstat', owned_lstat), \
                          patch.object(Path, 'read_text', cgroup), \
                          patch.object(gate.os, 'fstat', lambda fd: owned(lock)), \
                          patch.object(socket.socket, 'getsockopt', fake_getsockopt):
