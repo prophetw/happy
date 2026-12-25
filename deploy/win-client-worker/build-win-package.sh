@@ -12,6 +12,7 @@ ANDROID_APK_URL="${HAPPY_WIN_ANDROID_APK_URL:-}"
 IOS_TESTFLIGHT_URL="${HAPPY_WIN_IOS_TESTFLIGHT_URL:-}"
 BUNDLE_WIN_NODE="${HAPPY_WIN_BUNDLE_WIN_NODE:-1}"
 BUNDLE_WIN_CODEX="${HAPPY_WIN_BUNDLE_WIN_CODEX:-1}"
+BUNDLE_WIN_DESKTOP="${HAPPY_WIN_BUNDLE_WIN_DESKTOP:-1}"
 WSL_RUNTIME_URL="${HAPPY_WIN_WSL_RUNTIME_URL:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +41,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-win-codex)
             BUNDLE_WIN_CODEX=0
+            shift
+            ;;
+        --no-win-desktop)
+            BUNDLE_WIN_DESKTOP=0
             shift
             ;;
         --wsl-runtime-url)
@@ -93,6 +98,7 @@ echo "[win-pkg] TestLoop SHA   : $TESTLOOP_SHA"
 echo "[win-pkg] Package Version: $VERSION"
 echo "[win-pkg] Bundled WinNode: $BUNDLE_WIN_NODE ($WIN_NODE_VER via mirrors.aliyun.com)"
 echo "[win-pkg] Bundled WinCdx : $BUNDLE_WIN_CODEX (0.173.0-win32-x64 via npmmirror)"
+echo "[win-pkg] Bundled Desktop: $BUNDLE_WIN_DESKTOP (HappyDesktop.exe via deploy/win-desktop)"
 echo "[win-pkg] Bundled Linux  : $NODE_BIN ($NODE_VER, optional WSL2 mode)"
 echo "[win-pkg] Default Relay  : ${DEFAULT_RELAY_URL:-${DEFAULT_ORIGIN:-<generic-empty>}}"
 echo "[win-pkg] Output dir     : $OUTPUT_DIR"
@@ -306,6 +312,39 @@ if [[ "$BUNDLE_WIN_CODEX" == "1" ]]; then
     ls -lh "$STAGE/pkg/runtime-win/codex/bin/codex.exe"
 fi
 
+WIN_DESKTOP_VER="none"
+WIN_DESKTOP_SHA256="none"
+if [[ "$BUNDLE_WIN_DESKTOP" == "1" ]]; then
+    echo "[win-pkg] 5b/8 Building & verifying lightweight Windows Desktop shell (HappyDesktop.exe)..."
+    [[ -f "$HAPPY_ROOT/deploy/win-desktop/build-win-desktop.sh" ]] || {
+        echo "[win-pkg] ERROR: Missing deploy/win-desktop/build-win-desktop.sh" >&2
+        exit 1
+    }
+    mkdir -p "$STAGE/desktop-out"
+    bash "$HAPPY_ROOT/deploy/win-desktop/build-win-desktop.sh" \
+        --output-dir "$STAGE/desktop-out" \
+        --target-dir 'D:\happy-desktop-target' \
+        --skip-tests
+    (
+        cd "$STAGE/desktop-out"
+        sha256sum -c HappyDesktop.exe.sha256
+    )
+    WIN_DESKTOP_SHA256="$(sha256sum "$STAGE/desktop-out/HappyDesktop.exe" | awk '{print $1}')"
+    WIN_DESKTOP_VER="$(node -e '
+const fs = require("node:fs");
+const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const expectedSha = process.argv[2];
+const actualBytes = fs.statSync(process.argv[3]).size;
+const ver = m.desktopVersion || m.version;
+if (m.sha256 !== expectedSha || Number(m.bytes) !== actualBytes || !ver) {
+  throw new Error("desktop-build-manifest mismatch");
+}
+process.stdout.write(String(ver));
+' "$STAGE/desktop-out/desktop-build-manifest.json" "$WIN_DESKTOP_SHA256" "$STAGE/desktop-out/HappyDesktop.exe")"
+    cp "$STAGE/desktop-out/HappyDesktop.exe" "$STAGE/pkg/HappyDesktop.exe"
+    ls -lh "$STAGE/pkg/HappyDesktop.exe"
+fi
+
 echo "[win-pkg] 6/7 Assembling launcher, scripts, defaults, metadata, and zero-secret check (formal Web served remotely, no duplicate web/ bundle)..."
 mkdir -p "$STAGE/pkg/launcher" "$STAGE/pkg/scripts"
 cp "$SCRIPT_DIR/launcher/server.mjs" "$STAGE/pkg/launcher/server.mjs"
@@ -390,6 +429,8 @@ DefaultRuntimeMode windows
 SupportedRuntimeModes windows,wsl2
 BundledWinNode $([[ "$BUNDLE_WIN_NODE" == "1" ]] && echo "$WIN_NODE_VER" || echo "none")
 BundledWinCodex $([[ "$BUNDLE_WIN_CODEX" == "1" ]] && echo "0.173.0-win32-x64" || echo "none")
+BundledWinDesktop ${WIN_DESKTOP_VER}
+BundledWinDesktopSha256 ${WIN_DESKTOP_SHA256}
 Wsl2OptionalComponent ${WSL_COMPONENT_NAME}
 Wsl2OptionalComponentSha256 ${WSL_COMPONENT_SHA256}
 Wsl2OptionalComponentBytes ${WSL_COMPONENT_BYTES}

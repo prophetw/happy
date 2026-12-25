@@ -177,6 +177,7 @@ function Test-FileUnlockedForWrite([string]$FilePath) {
 
 function Get-LockedInstallFiles([string]$TargetInstallDir) {
     $candidates = @(
+        (Join-Path $TargetInstallDir "HappyDesktop.exe"),
         (Join-Path $TargetInstallDir "runtime-win\node.exe"),
         (Join-Path $TargetInstallDir "runtime-win\codex\bin\codex.exe"),
         (Join-Path $TargetInstallDir "worker-win\worker-bootstrap.mjs"),
@@ -943,7 +944,7 @@ $legacyWebDir = Join-Path $InstallDir "web"
 if (Test-Path -LiteralPath $legacyWebDir) {
     Remove-Item -Recurse -Force $legacyWebDir -ErrorAction SilentlyContinue
 }
-foreach ($file in @("VERSION", "README-WINDOWS.md", "defaults.json")) {
+foreach ($file in @("HappyDesktop.exe", "VERSION", "README-WINDOWS.md", "defaults.json")) {
     $src = Join-Path $PackageRoot $file
     if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir $file) }
 }
@@ -1107,15 +1108,24 @@ Write-Utf8NoBomAtomic (Join-Path $InstallDir "Repair-Happy.cmd") $repairCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "Uninstall-Happy.cmd") $uninstallCmd
 Write-Utf8NoBomAtomic (Join-Path $InstallDir "happy.cmd") $happyCliCmd
 
+$installedDesktopExe = Join-Path $InstallDir "HappyDesktop.exe"
+$hasDesktopExe = Test-Path -LiteralPath $installedDesktopExe -PathType Leaf
 if (-not $NoDesktopShortcut) {
     try {
         $desktop = [Environment]::GetFolderPath("Desktop")
         if ($desktop -and (Test-Path $desktop)) {
             $shell = New-Object -ComObject WScript.Shell
             $lnk = $shell.CreateShortcut((Join-Path $desktop "Happy Client ($SafeInstance).lnk"))
-            $lnk.TargetPath = Join-Path $InstallDir "Open-Happy-Web.cmd"
+            if ($hasDesktopExe) {
+                $lnk.TargetPath = $installedDesktopExe
+                $lnk.Arguments = "--install-dir `"$InstallDir`""
+                $lnk.IconLocation = "$installedDesktopExe,0"
+                $lnk.Description = "Open Happy Desktop ($SafeInstance)"
+            } else {
+                $lnk.TargetPath = Join-Path $InstallDir "Open-Happy-Web.cmd"
+                $lnk.Description = "Open Happy Web Client ($SafeInstance)"
+            }
             $lnk.WorkingDirectory = $InstallDir
-            $lnk.Description = "Open Happy Web Client ($SafeInstance)"
             $lnk.Save()
             $consoleLink = $shell.CreateShortcut((Join-Path $desktop "Happy 本机配置 ($SafeInstance).lnk"))
             $consoleLink.TargetPath = Join-Path $InstallDir "Open-Happy-Console.cmd"
@@ -1145,6 +1155,9 @@ Write-Host "  Formal Web  : $(if ($resolvedFormalWebUrl) { $resolvedFormalWebUrl
 Write-Host "  Setup URL   : http://127.0.0.1:$chosenPort/setup"
 Write-Host "  Console URL : http://127.0.0.1:$chosenPort/client-setup"
 Write-Host "  Relay URL   : $(if ($cleanRelayUrl) { $cleanRelayUrl } else { '<unconfigured>' })"
+if ($hasDesktopExe) {
+    Write-Host "  Desktop App : $installedDesktopExe"
+}
 Write-Host "  CLI Entry   : $(Join-Path $InstallDir 'happy.cmd')"
 Write-Host "  Daily Ops   : Open-Happy-Web.cmd | Open-Happy-Console.cmd | Start-Happy.cmd | Stop-Happy.cmd | Restart-Happy.cmd | Status-Happy.cmd | Repair-Happy.cmd"
 if ($resolvedRuntimeMode -eq "windows") {

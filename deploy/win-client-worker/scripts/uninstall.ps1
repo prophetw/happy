@@ -51,11 +51,17 @@ if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
     $desktopExe = Join-Path $InstallDir "desktop\HappyDesktop.exe"
 }
 if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
-    try { & $desktopExe --install-dir $InstallDir --disable-autostart 2>&1 | Out-Null } catch {}
+    try {
+        $autostartProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $InstallDir, "--disable-autostart") -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if ($autostartProc) { [void]$autostartProc.WaitForExit(8000) }
+    } catch {}
     if (Get-Command Stop-HappyInstanceDesktopGracefully -ErrorAction SilentlyContinue) {
         Stop-HappyInstanceDesktopGracefully $InstallDir 8 | Out-Null
     } else {
-        try { & $desktopExe --install-dir $InstallDir --quit-desktop 2>&1 | Out-Null } catch {}
+        try {
+            $quitProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $InstallDir, "--quit-desktop") -WindowStyle Hidden -PassThru -ErrorAction Stop
+            if ($quitProc) { [void]$quitProc.WaitForExit(8000) }
+        } catch {}
     }
 }
 

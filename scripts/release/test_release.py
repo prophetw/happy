@@ -141,9 +141,10 @@ class FailClosed(unittest.TestCase):
             self.assertEqual(res['reason'], 'no_changes')
             self.assertTrue(res['metadataPending'])
 
-            # Packaging, Worker/CLI, deps/patches, and peer TestLoop src still trigger rebuild.
+            # Packaging, Worker/CLI, desktop shell, deps/patches, and peer TestLoop src still trigger rebuild.
             head_h = commit_files(happy, {
                 'deploy/win-client-worker/scripts/install.ps1': 'v2\n',
+                'deploy/win-desktop/build-win-desktop.sh': 'v2\n',
                 'packages/happy-cli/src/daemon/run.ts': 'v2\n',
                 'patches/fix.cjs': 'v2\n',
             }, 'happy-changes')
@@ -151,7 +152,7 @@ class FailClosed(unittest.TestCase):
             res = a.windows_rebuild_plan(head_h, head_p, repo=happy, peer_repo=peer, baseline_file=bfile, release_info=info)
             self.assertTrue(res['needed'])
             self.assertEqual(res['reason'], 'happy_and_peer_changed')
-            self.assertEqual(res['categories'], ['deps-patches', 'packaging', 'peer-testloop', 'worker-cli'])
+            self.assertEqual(res['categories'], ['deps-patches', 'desktop-shell', 'packaging', 'peer-testloop', 'worker-cli'])
             self.assertFalse(res['metadataPending'])
 
             # Non-ancestor baseline fails safe.

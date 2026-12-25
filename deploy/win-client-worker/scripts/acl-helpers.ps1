@@ -591,7 +591,8 @@ function Stop-HappyInstanceDesktopGracefully([string]$TargetInstallDir, [int]$Wa
     }
     if (Test-Path -LiteralPath $desktopExe -PathType Leaf) {
         try {
-            & $desktopExe --install-dir $TargetInstallDir --quit-desktop 2>&1 | Out-Null
+            $quitProc = Start-Process -FilePath $desktopExe -ArgumentList @("--install-dir", $TargetInstallDir, "--quit-desktop") -WindowStyle Hidden -PassThru -ErrorAction Stop
+            if ($quitProc) { [void]$quitProc.WaitForExit([Math]::Max(1000, $WaitSeconds * 1000)) }
         } catch {}
     }
     $deadline = (Get-Date).AddSeconds($WaitSeconds)

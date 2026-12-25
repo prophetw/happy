@@ -27,7 +27,9 @@ LEGACY_APK = '121d47dead48d5d4d6b9695dde39fc490794bf5cde05205fcb4d274456954c82'
 FLASH = APP / 'scripts/flashListWeb.cjs'
 WINDOWS_HAPPY_PATHS = (
     'deploy/win-client-worker',
+    'deploy/win-desktop',
     'deploy/dot-single-host/model-catalog.mjs',
+    'packages/happy-app/src-tauri',
     'packages/happy-wire/src',
     'packages/happy-wire/package.json',
     'packages/happy-wire/tsconfig.json',
@@ -224,6 +226,8 @@ def _matches_prefix(path, prefixes):
 
 
 def _windows_change_category(path):
+    if _matches_prefix(path, ('deploy/win-desktop', 'packages/happy-app/src-tauri')):
+        return 'desktop-shell'
     if _matches_prefix(path, ('deploy/win-client-worker', 'deploy/dot-single-host/model-catalog.mjs')):
         return 'packaging'
     if _matches_prefix(path, ('packages/happy-app',)):
@@ -366,8 +370,10 @@ def windows(root, commit, peer):
                 and 'Wsl2OptionalComponentSha256 ' + hashes[wsl] in lines, 'WSL or relay mismatch')
         require(not any(n.startswith('happy-win/web/') for n in names), 'Unexpected duplicate web/ bundle in Windows ZIP')
         require('happy-win/launcher/server.mjs' in names, 'Missing launcher/server.mjs')
-        for name in ['runtime-win/node.exe', 'runtime-win/codex/bin/codex.exe']:
+        for name in ['HappyDesktop.exe', 'runtime-win/node.exe', 'runtime-win/codex/bin/codex.exe']:
             require(get(name).startswith(b'MZ'), name)
+        desktop_sha = digest(get('HappyDesktop.exe'))
+        require('BundledWinDesktopSha256 ' + desktop_sha in lines, 'Desktop binary digest mismatch')
         files = {n[10:] for n in names if not n.endswith('/')} - {'SHA256SUMS'}
         for line in get('SHA256SUMS').decode().splitlines():
             h, name = line.split('  ', 1)
