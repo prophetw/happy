@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { acquireHostedFileLock, assertSafeHostedPath, hostedAbsolutePathSchema, isHostedAbsolutePath, isHostedPrivateFileStat, readHostedCachedSession } from './hostedPlatform';
 import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createEnvelope, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
+import { classifyCodexErrorInfo, classifyExecutorServiceError, createEnvelope, executorFailureWire, readDotGlobalInstructions, type DotGlobalInstructions } from '@slopus/happy-wire';
 import { readCodexModelCatalog } from './discoverModels';
 import { CodexAppServerClient, CodexRpcError } from './codexAppServerClient';
 import { ApiClient } from '../api/api';
@@ -57,7 +57,7 @@ const OUTPUT_QUEUE_HIGH_ROWS = 90000, OUTPUT_QUEUE_LOW_ROWS = 80000;
 const OUTPUT_QUEUE_HIGH_BYTES = 112 * 1024 * 1024, OUTPUT_QUEUE_LOW_BYTES = 96 * 1024 * 1024;
 const plainUserInput = z.object({ role: z.literal('user'), content: z.object({ type: z.literal('text') }) });
 type HostedInput = HostedState['inputs'][number];
-type InputFailure = { code: string; reason: string };
+type InputFailure = { code: string; reason: string; failureKind?: string; retryable?: boolean; retryAt?: string; failureActions?: string[] };
 type TerminalTurn = { status: 'completed' | 'failed' | 'interrupted'; failure?: InputFailure };
 
 function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'): InputFailure {
@@ -72,14 +72,29 @@ function describeInputFailure(error: unknown, phase: 'start' | 'steer' | 'model'
     if (data.codexErrorInfo === 'contextWindowExceeded') {
         return { code: 'hosted_model_context_limit', reason: '这条消息与现有对话超出了模型的上下文容量。请缩短消息，或开启新的对话再发送。' };
     }
-    if (data.codexErrorInfo === 'usageLimitExceeded') {
-        return { code: 'hosted_model_usage_limit', reason: '模型的使用额度已用完。请在额度恢复后重新发送。' };
-    }
     const detailMessage = error instanceof CodexRpcError
         ? error.rpcMessage
         : typeof data.message === 'string'
             ? data.message
             : '';
+    const classified = classifyCodexErrorInfo(data.codexErrorInfo, Date.now(), detailMessage)
+        ?? classifyExecutorServiceError(detailMessage);
+    if (data.codexErrorInfo === 'usageLimitExceeded' || classified?.failureKind === 'quota') {
+        return { code: 'hosted_model_usage_limit', reason: '模型的使用额度已用完。请在额度恢复后重新发送。',
+            ...executorFailureWire(classified ?? { failureKind: 'quota', retryable: true }) };
+    }
+    if (classified?.failureKind === 'rate_limit') {
+        return { code: 'hosted_model_rate_limited', reason: '模型服务临时限流或过载，请稍后重试。',
+            ...executorFailureWire(classified) };
+    }
+    if (classified?.failureKind === 'network') {
+        return { code: 'hosted_model_network_error', reason: '连接模型服务失败，请检查网络后重试。',
+            ...executorFailureWire(classified) };
+    }
+    if (classified?.failureKind === 'model_error') {
+        return { code: 'hosted_model_unavailable', reason: '当前模型不可用，请切换其他可用模型后重试。',
+            ...executorFailureWire(classified) };
+    }
     if (/image.*not supported|does not support image|multimodal|vision/i.test(detailMessage)) {
         return { code: 'hosted_model_image_unsupported', reason: '当前模型不支持图片输入。请切换到支持图片的模型后重试。' };
     }

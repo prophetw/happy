@@ -27,7 +27,7 @@ import { AgyBackend } from './AgyBackend';
 import { ApiClient } from '@/api/api';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
-import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
+import { classifyAgyFailure, createEnvelope, executorFailureWire, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { Credentials, readSettings } from '@/persistence';
@@ -1125,12 +1125,13 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         if (unconfirmed) shouldExit = true;
         const cancelled = !unconfirmed && (abortCountAtTurnStart !== abortCount || error instanceof AgyTurnCancelledError);
         const failure = error instanceof AgyTurnError ? error : undefined;
+        const classified = cancelled ? undefined : classifyAgyFailure(msg, Date.now(), failure?.errorCode);
         if (failure?.errorCode === 'agyModelBusy') session.markUserMessageDelivered(batch.seq);
         if (!cancelled) {
           sendEnvelopes(sessionManager.mapMessage({ type: 'status', status: 'error', detail: redact(msg) }));
         }
         sendEnvelopes(sessionManager.endTurn(cancelled ? 'cancelled' : failure?.status ?? 'failed',
-          cancelled ? undefined : failure?.errorCode));
+          cancelled ? undefined : (classified?.errorCode ?? failure?.errorCode), classified));
         const endedConvId = (acpBackend ? metadata.agyAcpSessionId : metadata.agyConversationId) || backend.getConversationId();
         if (!unconfirmed && endedConvId) taskSleep?.completed(batch.seq, endedConvId);
         else taskSleep?.settledWithoutCheckpoint(batch.seq);

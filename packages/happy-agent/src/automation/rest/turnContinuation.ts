@@ -52,6 +52,7 @@ export function oldEndStateForTask(task: Pick<QueueTask, 'reason'>): 'cancelled'
     if (task.reason === 'turn_interrupted_awaiting_user') return 'cancelled';
     if (task.reason === 'verification_required_awaiting_user' || task.reason === 'partial_success') return 'partial';
     if (task.reason === 'process_stopped_without_result' || task.reason === 'execution_stopped') return 'stopped';
+    if (task.reason && ['usage_limit_exceeded', 'rate_limited', 'network_error', 'process_interrupted', 'model_error'].includes(task.reason)) return 'failed';
     return 'failed';
 }
 

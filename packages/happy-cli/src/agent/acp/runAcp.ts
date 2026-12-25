@@ -7,7 +7,7 @@ import type { AgentMessage } from '@/agent/core';
 import { AcpBackend, USER_CANCELLED_DETAIL, type AcpPermissionHandler } from './AcpBackend';
 import { DefaultTransport, type TransportHandler } from '@/agent/transport';
 import { AcpSessionManager } from './AcpSessionManager';
-import { defaultCodeBuddyEffort, type SessionEnvelope } from '@slopus/happy-wire';
+import { classifyExecutorServiceError, defaultCodeBuddyEffort, type ExecutorFailure, type SessionEnvelope } from '@slopus/happy-wire';
 import { logger } from '@/ui/logger';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -73,6 +73,33 @@ class TurnCancelledError extends Error {
     super(message);
     this.name = 'TurnCancelledError';
   }
+}
+/** Classify a trusted ACP/SDK turn error. Prefer structured JSON-RPC fields; never
+ * infer provider failure state from ordinary assistant prose. */
+function classifyAcpTurnError(detail: string | undefined, error: unknown): ExecutorFailure | undefined {
+  const candidates: string[] = [];
+  if (typeof detail === 'string' && detail.trim()) {
+    candidates.push(detail);
+    // Unwrap wrappers like "<agent> backend error: Error: {...}" only for a strict JSON payload.
+    const jsonStart = detail.indexOf('{');
+    if (jsonStart > 0 && detail.trim().endsWith('}')) candidates.push(detail.slice(jsonStart));
+  }
+  if (error && typeof error === 'object') {
+    const obj = error as Record<string, unknown>;
+    if (typeof obj.message === 'string' && obj.message.trim()) candidates.push(obj.message);
+    if (obj.code !== undefined) {
+      try {
+        candidates.push(JSON.stringify({ code: obj.code,
+          message: typeof obj.message === 'string' ? obj.message : 'executor error',
+          ...(obj.data !== undefined ? { data: obj.data } : {}) }));
+      } catch { /* ignore non-serializable payloads */ }
+    }
+  }
+  for (const candidate of candidates) {
+    const classified = classifyExecutorServiceError(candidate);
+    if (classified) return classified;
+  }
+  return undefined;
 }
 const ACP_EVENT_PREVIEW_CHARS = 240;
 const ACP_RAW_PREVIEW_CHARS = 2000;
@@ -707,7 +734,9 @@ export async function runAcp(opts: {
   let abortController = new AbortController();
   let pendingTurn: PendingTurn | null = null;
   let errorReportedForCurrentTurn = false;
+  let lastErrorDetail: string | undefined;
   let partialTurn = false;
+  let partialFailureDetail: string | undefined;
 
   const clearPendingTurn = (error?: Error) => {
     if (!pendingTurn) {
@@ -1030,7 +1059,7 @@ export async function runAcp(opts: {
     }
 
     if (msg.type === 'status') {
-      if (msg.status === 'partial') partialTurn = true;
+      if (msg.status === 'partial') { partialTurn = true; if (typeof msg.detail === 'string' && msg.detail.trim()) partialFailureDetail = msg.detail; }
       const suffix = msg.detail ? `: ${msg.detail}` : '';
       const statusLine = `Status: ${msg.status}${suffix}`;
       logAcp('muted', statusLine);
@@ -1051,6 +1080,7 @@ export async function runAcp(opts: {
           stopRunnerFromBackendStatus(msg.status, msg.detail);
         }
       } else if (msg.status === 'error') {
+        if (typeof msg.detail === 'string' && msg.detail.trim()) lastErrorDetail = msg.detail;
         if (!acpSessionId) {
           // Startup failure (e.g. the agent binary failed to spawn) leaves no
           // usable ACP session, so the runner cannot continue.
@@ -1301,6 +1331,7 @@ export async function runAcp(opts: {
 
       logAcp('incoming', `Incoming prompt: ${formatUnknownForConsole(batch.message, ACP_EVENT_PREVIEW_CHARS)}`);
       errorReportedForCurrentTurn = false;
+      lastErrorDetail = undefined;
 
       // Auto-title, same policy as Claude/Codex/Gemini: the model itself
       // summarizes the conversation and calls the change_title MCP tool,
@@ -1315,6 +1346,7 @@ export async function runAcp(opts: {
 
       sendEnvelopes(sessionManager.startTurn());
       partialTurn = false;
+      partialFailureDetail = undefined;
       if (isCodeBuddy) session.markUserMessageDelivered(batch.seq);
       const turnEnded = waitForTurnEnd();
       // The turn can be rejected (user cancel, backend error) while sendPrompt
@@ -1356,7 +1388,10 @@ export async function runAcp(opts: {
           await backend.sendPrompt(acpSessionId, promptToSend);
           await turnEnded;
         }
-        sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'completed', partialTurn ? 'partialSuccess' : undefined));
+        const partialFailure = partialTurn && partialFailureDetail
+          ? classifyAcpTurnError(partialFailureDetail, undefined) : undefined;
+        sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'completed',
+          partialFailure?.errorCode ?? (partialTurn ? 'partialSuccess' : undefined), partialFailure));
         session.sendSessionEvent({ type: 'ready' });
         const settledCodeBuddyId = session.getMetadata()?.codebuddySessionId;
         if (settledCodeBuddyId) taskSleep?.completed(batch.seq, settledCodeBuddyId);
@@ -1376,6 +1411,7 @@ export async function runAcp(opts: {
           continue;
         }
         const detail = error instanceof Error ? error.message : String(error);
+        const failure = classifyAcpTurnError(lastErrorDetail ?? partialFailureDetail ?? detail, error);
         if (!errorReportedForCurrentTurn) {
           session.sendSessionEvent({
             type: 'message',
@@ -1383,7 +1419,8 @@ export async function runAcp(opts: {
           });
           errorReportedForCurrentTurn = true;
         }
-        sendEnvelopes(sessionManager.endTurn('failed'));
+        sendEnvelopes(sessionManager.endTurn(partialTurn ? 'partial' : 'failed',
+          failure?.errorCode ?? (partialTurn ? 'partialSuccess' : undefined), failure));
         session.sendSessionEvent({ type: 'ready' });
         const failedId = session.getMetadata()?.codebuddySessionId;
         if (failedId) taskSleep?.completed(batch.seq, failedId);

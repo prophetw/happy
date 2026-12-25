@@ -3,6 +3,8 @@ import { createId } from '@paralleldrive/cuid2';
 import { UsageSchema, type RawJSONLines } from '../types';
 import {
     createEnvelope,
+    executorFailureWire,
+    type ExecutorFailure,
     type SessionEnvelope,
     type SessionUsage,
     type SessionTurnEndStatus,
@@ -451,13 +453,15 @@ function closeTurn(
     state: ClaudeSessionProtocolState,
     status: SessionTurnEndStatus,
     envelopes: SessionEnvelope[],
+    failure?: ExecutorFailure,
 ): void {
     if (!state.currentTurnId) {
         return;
     }
 
     emitActiveSubagentStops(state, state.currentTurnId, envelopes);
-    envelopes.push(createEnvelope('agent', { t: 'turn-end', status }, { turn: state.currentTurnId }));
+    envelopes.push(createEnvelope('agent', { t: 'turn-end', status,
+        ...(failure ? { errorCode: failure.errorCode } : {}), ...executorFailureWire(failure) }, { turn: state.currentTurnId }));
     state.currentTurnId = null;
     clearSubagentTracking(state);
 }
@@ -498,9 +502,10 @@ function toolResultText(content: unknown): string | undefined {
 export function closeClaudeTurnWithStatus(
     state: ClaudeSessionProtocolState,
     status: SessionTurnEndStatus,
+    failure?: ExecutorFailure,
 ): ClaudeMapperResult {
     const envelopes: SessionEnvelope[] = [];
-    closeTurn(state, status, envelopes);
+    closeTurn(state, status, envelopes, failure);
     return {
         currentTurnId: state.currentTurnId,
         envelopes,

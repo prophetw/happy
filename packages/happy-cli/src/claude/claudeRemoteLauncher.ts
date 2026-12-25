@@ -488,12 +488,12 @@ export async function claudeRemoteLauncher(
                         session.clearSessionId();
                         onTurnIncomplete?.(deliveredSequence, true);
                     },
-                    onReady: async (status) => {
+                    onReady: async (status, failure) => {
                         await resultProcessing;
                         // Deliver queued assistant output and the context snapshot
                         // before closing the turn and notifying the client.
                         await messageQueue.flush();
-                        const turnID=session.client.closeClaudeSessionTurn(status ?? 'completed');
+                        const turnID=session.client.closeClaudeSessionTurn(status ?? 'completed', failure);
                         completed=status!=='failed'&&deliveredSequence!==undefined&&turnID
                             ?{sequence:deliveredSequence,turnID}:undefined;
                         if (!completed) onTurnIncomplete?.(deliveredSequence);

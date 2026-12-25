@@ -15,6 +15,7 @@
 
 import { createId, isCuid } from '@paralleldrive/cuid2';
 import * as z from 'zod';
+import { executorFailureFields } from './executorFailure';
 
 export const sessionRoleSchema = z.enum(['user', 'agent']);
 export type SessionRole = z.infer<typeof sessionRoleSchema>;
@@ -45,6 +46,7 @@ export const sessionServiceMessageEventSchema = z.object({
   text: z.string(),
   kind: z.literal('input-error').optional(),
   ref: z.string().optional(),
+  ...executorFailureFields,
 });
 
 export const sessionToolCallStartEventSchema = z.object({
@@ -113,6 +115,7 @@ export const sessionTurnEndEventSchema = z.object({
   t: z.literal('turn-end'),
   status: sessionTurnEndStatusSchema,
   errorCode: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/).optional(),
+  ...executorFailureFields,
 });
 
 export const sessionStopEventSchema = z.object({

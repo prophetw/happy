@@ -8,15 +8,17 @@ import {
 
 describe('mapCodexMcpMessageToSessionEnvelopes', () => {
     it.each([
-        ['serverOverloaded', 'serverOverloaded'],
-        [{ streamDisconnected: { httpStatusCode: 502 } }, 'streamDisconnected'],
-        [undefined, 'unknown'],
-    ])('preserves the provider failure type %j in the turn-end event', (codexErrorInfo, errorCode) => {
+        ['serverOverloaded', 'rateLimited', 'rate_limit', true],
+        [{ streamDisconnected: { httpStatusCode: 502 } }, 'networkError', 'network', true],
+        ['usageLimitExceeded', 'usageLimitExceeded', 'quota', true],
+        [undefined, 'unknown', undefined, undefined],
+    ])('normalizes the provider failure type %j in the turn-end event', (codexErrorInfo, errorCode, failureKind, retryable) => {
         const result = mapCodexMcpMessageToSessionEnvelopes({
             type: 'task_complete', status: 'failed',
             error: { message: 'Request failed.', codexErrorInfo },
         }, { currentTurnId: 'turn-1' });
-        expect(result.envelopes.at(-1)?.ev).toEqual({ t: 'turn-end', status: 'failed', errorCode });
+        expect(result.envelopes.at(-1)?.ev).toMatchObject({ t: 'turn-end', status: 'failed', errorCode,
+            ...(failureKind ? { failureKind, retryable } : {}) });
     });
 
     it('keeps replies visible across repeated continuations without task_started', () => {

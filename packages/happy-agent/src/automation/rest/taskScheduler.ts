@@ -1,12 +1,30 @@
+import { failureForCode, type ExecutorFailure } from '@slopus/happy-wire';
 import { continuationLink } from './turnContinuation';
 import { TaskQueue, continuableTask, interruptedTask, occupiesSlot, recoverableFailedTask, terminalTask, type LegacyCheck, type QueueTask } from './taskQueue';
 import { ApiError, QueueLedgerError } from './schema';
 import type { TestEvidence } from './execution';
 
+/** Map a structured executor failure to the canonical queue failure reason. */
+function failureReasonOf(observation: Pick<Observation, 'failureCode' | 'failureKind' | 'quotaLimitExceeded'>): string | undefined {
+    const fromCode = failureForCode(observation.failureCode);
+    const kind = observation.failureKind ?? fromCode?.failureKind
+        ?? (observation.quotaLimitExceeded || observation.failureCode === 'usageLimitExceeded' ? 'quota' : undefined);
+    switch (kind) {
+        case 'quota': return 'usage_limit_exceeded';
+        case 'rate_limit': return 'rate_limited';
+        case 'network': return 'network_error';
+        case 'process_interrupted': return 'process_interrupted';
+        case 'model_error': return 'model_error';
+        case 'input_required': return 'input_required';
+        default: return undefined;
+    }
+}
+
 export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pendingInput?: boolean; process: string; cursor: number; seq?: number; messageID?: string; turnID?: string;
     archived?: boolean; archiveConfirmed?: boolean; manualSleeping?: boolean; sessionOwnerVerified?: boolean; dispatchable?: boolean; sleeping?: boolean;
     outcome?: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'; externalRunning?: boolean; laterTurnCompleted?: boolean; idleQuotaFailure?: boolean;
-    quotaLimitExceeded?: boolean; staleStoppedTurn?: boolean; verificationRequired?: boolean;
+    quotaLimitExceeded?: boolean; failureCode?: string; failureKind?: string; retryable?: boolean; retryAt?: string;
+    failureActions?: readonly string[]; staleStoppedTurn?: boolean; verificationRequired?: boolean;
     manualTurnCompletedAfterAdmission?: boolean;
     reviewTurn?: { turnID: string; seq: number; state: 'completed' | 'failed' | 'cancelled' };
     manualTurnInterruptedAfterAdmission?: boolean;
@@ -150,6 +168,10 @@ export class TaskScheduler {
                 if (current.sleepLease?.phase === 'parked' && current.state !== 'canceling'
                     && (!observation.turnContinued || observation.outcome !== 'completed' || observation.externalRunning)) return;
                 if (!observation.candidateError) parkInterruptedSend(task, current, tasks, observation);
+                if (observation.failureKind) current.failureKind = observation.failureKind as QueueTask['failureKind'];
+                if (observation.retryable !== undefined) current.retryable = observation.retryable;
+                if (observation.retryAt) current.retryAt = observation.retryAt;
+                if (observation.failureActions?.length) current.failureActions = observation.failureActions as QueueTask['failureActions'];
                 current.resultCommit = observation.resultCommit; current.worktreeDirty = observation.worktreeDirty;
                 current.cursor = observation.cursor;
                 current.seq ??= observation.seq; current.messageID ??= observation.messageID;
@@ -181,6 +203,7 @@ export class TaskScheduler {
                     const sessionCanContinue = observation.process === 'running'
                         || observation.sleeping === true
                         || observation.process === 'unknown' && observation.dispatchable === true;
+                    const failureReason = failureReasonOf(observation);
                     // Keep the workspace available after a quota failure until a follow-up has actually been accepted.
                     const queuedContinuation = observation.idleQuotaFailure && tasks.some(other => other.grantID === current.grantID
                         && other.sessionID === current.sessionID && other.order > current.order && !other.dispatched
@@ -191,22 +214,33 @@ export class TaskScheduler {
                     } else if (observation.outcome === 'partial' && observation.verificationRequired && sessionCanContinue) {
                         current.state = 'blocked'; current.reason = 'verification_required_awaiting_user';
                     } else if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
-                        current.state = 'blocked';
-                        current.reason = observation.outcome === 'failed' && observation.quotaLimitExceeded && sessionCanContinue
-                            ? 'usage_limit_exceeded'
-                            : 'turn_ended_process_unconfirmed';
+                        // Only a terminal failure with a recoverable cause waits for the user. An
+                        // unconfirmed process keeps the legacy blocked reason so it is never
+                        // advertised as a manual continuation target.
+                        if (failureReason && (sessionCanContinue || observation.outcome === 'failed')) {
+                            current.state = sessionCanContinue ? 'blocked' : 'failed';
+                            current.reason = failureReason;
+                            if (!sessionCanContinue) current.finishedAt = Date.now();
+                        } else {
+                            current.state = 'blocked';
+                            current.reason = 'turn_ended_process_unconfirmed';
+                        }
                     } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;
                         current.finishedAt = Date.now();
-                        current.reason = observation.outcome === 'partial' ? 'partial_success'
-                            : recoveredFailure ? (observation.quotaLimitExceeded ? 'usage_limit_exceeded' : 'turn_failed') : undefined;
+                        current.reason = observation.outcome === 'partial' ? (failureReason ?? 'partial_success')
+                            : observation.outcome === 'failed' ? (failureReason ?? 'turn_failed')
+                            : undefined;
                         current.checkoutDigest = observation.checkoutDigest; current.testResult = observation.testResult;
                     }
                 } else if (observation.externalRunning && !current.legacy) {
                     current.state = 'blocked'; current.reason = 'external_turn_running';
                 } else if (observation.process === 'stopped') {
                     current.state = 'failed'; current.reason = 'process_stopped_without_result'; current.finishedAt = Date.now();
-                } else if (current.seq !== undefined || current.legacy && (observation.outcome === 'running' || observation.pendingInput)) { current.state = 'running'; current.reason = undefined; }
+                } else if (current.seq !== undefined || current.legacy && (observation.outcome === 'running' || observation.pendingInput)) {
+                    current.state = 'running'; current.reason = undefined;
+                    delete current.failureKind; delete current.retryable; delete current.retryAt; delete current.failureActions;
+                }
                 else { current.state = 'blocked'; current.reason = 'dispatch_receipt_unknown'; }
             });
             writing = false;

@@ -1,4 +1,5 @@
-import { UserMessageSchema } from '@slopus/happy-wire';
+import { z } from 'zod';
+import { UserMessageSchema, classifyExecutorServiceError as classifySharedServiceError, classifyFailureCode, executorFailureFields, type ExecutorFailure } from '@slopus/happy-wire';
 import { ControlError, type MessagePage } from './relay';
 
 export const obj = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
@@ -48,6 +49,34 @@ function textMessage(base: Position, turnID: string | undefined, text: string, i
 }
 type TextMessage = ReturnType<typeof textMessage>;
 
+/** Trusted structured failure fields from a provider error code / event payload. */
+function failureWireFields(failure: Partial<ExecutorFailure> | undefined) {
+    if (!failure) return {};
+    return {
+        ...(failure.failureKind ? { failureKind: failure.failureKind } : {}),
+        ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
+        ...(failure.retryAt ? { retryAt: failure.retryAt } : {}),
+        ...(failure.actions?.length ? { failureActions: failure.actions } : {}),
+    };
+}
+function executorFailureFieldsSchemaSafe(event: Record<string, unknown>): Partial<ExecutorFailure> | undefined {
+    const parsed = z.object(executorFailureFields).safeParse({
+        failureKind: event.failureKind, retryable: event.retryable, retryAt: event.retryAt, failureActions: event.failureActions,
+    });
+    if (!parsed.success) return undefined;
+    const value = parsed.data;
+    if (value.failureKind === undefined && value.retryable === undefined && value.retryAt === undefined && value.failureActions === undefined) return undefined;
+    const code = typeof event.errorCode === 'string' ? event.errorCode : undefined;
+    const base = classifyFailureCode(code);
+    return {
+        errorCode: base?.errorCode ?? code ?? (value.failureKind ? 'executorFailure' : 'error'),
+        failureKind: value.failureKind ?? base?.failureKind ?? 'deterministic',
+        retryable: value.retryable ?? base?.retryable ?? false,
+        ...(value.retryAt ? { retryAt: value.retryAt } : {}),
+        ...(value.failureActions ? { actions: value.failureActions } : {}),
+    };
+}
+
 function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType<typeof sessionEvent>>) {
     const { body, event, turnID } = entry;
     const state = event.t === 'turn-start' ? 'running' : event.t === 'turn-end' && isTerminal(event.status) ? event.status : undefined;
@@ -55,7 +84,11 @@ function turnMessage(row: Pick<Row, 'id' | 'seq'>, entry: NonNullable<ReturnType
     const time = Number.isSafeInteger(body.time) && Number(body.time) > 0 ? Number(body.time) : undefined;
     const errorCode = event.t === 'turn-end' && typeof event.errorCode === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(event.errorCode)
         ? event.errorCode : undefined;
-    return { ...position(row), kind: 'turn' as const, turnID, time, state, ...(errorCode ? { errorCode } : {}) };
+    const explicit = event.t === 'turn-end' ? executorFailureFieldsSchemaSafe(event) : undefined;
+    const derived = explicit ?? classifyFailureCode(errorCode);
+    return { ...position(row), kind: 'turn' as const, turnID, time, state,
+        ...(errorCode ? { errorCode } : {}),
+        ...failureWireFields(derived) };
 }
 type TurnMessage = NonNullable<ReturnType<typeof turnMessage>>;
 
@@ -306,6 +339,14 @@ export async function hasPendingManualWakeInput(afterSeq: number, read: (cursor:
 const serviceError = (event: Record<string, unknown>, includeServiceErrors: boolean) =>
     includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
 
+export type ExecutorFailureCategory = 'quota' | 'rate_limit' | 'network' | 'process_interrupted' | 'model_error' | 'input_required' | 'deterministic';
+
+/** Normalize only the executor's own service-error channel (CodeBuddy/AGY JSON-RPC envelope).
+ * Never infer failure state from ordinary model prose or user text, and never treat every 429 as quota. */
+export function classifyExecutorServiceError(text: string, nowMs = Date.now()): ExecutorFailure | undefined {
+    return classifySharedServiceError(text, nowMs);
+}
+
 // Deliberate projection, not recursive serialization of decrypted records.
 export function projectMessage(
     row: Pick<Row, 'id' | 'seq' | 'content'> & Partial<Pick<Row, 'localId'>>,
@@ -355,7 +396,12 @@ export function projectMessage(
             }
         }
         if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) {
-            return textMessage(position(row), turnID, event.text);
+            const explicit = event.t === 'service' ? executorFailureFieldsSchemaSafe(event) : undefined;
+            const classified = serviceError(event, includeServiceErrors) ? classifyExecutorServiceError(event.text) : undefined;
+            const failure = classified ?? explicit;
+            return { ...textMessage(position(row), turnID, event.text),
+                ...(serviceError(event, includeServiceErrors) || explicit ? { serviceError: true as const } : {}),
+                ...(failure ? { errorCode: failure.errorCode, ...failureWireFields(failure) } : {}) };
         }
     }
     const body = obj(obj(row.content).content);

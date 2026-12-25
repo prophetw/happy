@@ -16,7 +16,7 @@ export type HostedModelOption = {
     resolvedCode?: string;
 };
 
-export type HostedDotInputFailure = { code: string; reason: string };
+export type HostedDotInputFailure = { code: string; reason: string; failureKind?: string; retryable?: boolean; retryAt?: string; failureActions?: string[] };
 export type HostedDotTerminalTurn = { status: 'completed' | 'failed' | 'interrupted'; failure?: HostedDotInputFailure };
 export type HostedDotSettings = { model: string; effort: HostedDotConfig['effort'] };
 export type HostedDotInputRow = HostedState['inputs'][number];

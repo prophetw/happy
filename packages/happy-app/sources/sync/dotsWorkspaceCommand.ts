@@ -305,7 +305,7 @@ export type DotSupplementBinding = {
 };
 type DotSupplementAction = DotSupplementBinding & { requestID: string } & (
     { operation: 'supplement'; delivery: 'immediate' | 'queue'; text: string }
-    | { operation: 'supplement'; delivery: 'continue'; text: string; executionSessionId: string }
+    | { operation: 'supplement'; delivery: 'continue'; text: string; executionSessionId: string; model?: string }
     | { operation: 'supplement'; delivery: 'confirm'; text: string; executionSessionId: string; confirmTurnID: string; confirmSeq: number }
     | { operation: 'supplement-receipt' }
 );
@@ -349,6 +349,7 @@ export type DotWorkAction = { dotId: string; dotSessionId: string; taskId: strin
     | { operation: 'cancel'; sendRequestID: string }
     | { operation: 'continue-archived'; sendRequestID: string }
     | { operation: 'ignore-manual-turn'; turnID: string }
+    | { operation: 'auto-continue'; enabled: boolean }
 );
 const continuationRequestID = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const continuationReply = z.object({ continuationTaskId: z.string().uuid(), continuationSessionId: z.string().max(200).regex(/^[A-Za-z0-9_-]+$/).optional(),
@@ -356,8 +357,9 @@ const continuationReply = z.object({ continuationTaskId: z.string().uuid(), cont
 const workActionReply = z.object({ schemaVersion: z.literal(1), action: z.literal('work-action'), workspaceId: z.string(),
     dotId: z.string(), dotSessionId: z.string(), taskId: z.string(), sendRequestID: z.string().optional(), createRequestID:z.string().optional(), releasedTask:workspaceDiscardTaskSchema.optional(),
     decision: z.string().optional(), token: z.string().optional(), executionSessionId: z.string().optional(), turnID: z.string().optional(),
-    operation: z.enum(['queue-review', 'cancel', 'dismiss', 'restore','retry-create','stop-launch-watch','continue-launch','refresh-closeout','continue-archived','ignore-manual-turn']),
-    status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending', 'recovered', 'ignored']) })
+    operation: z.enum(['queue-review', 'cancel', 'dismiss', 'restore','retry-create','stop-launch-watch','continue-launch','refresh-closeout','continue-archived','ignore-manual-turn','auto-continue']),
+    status: z.enum(['checked','dismissed', 'restored', 'canceled', 'finished', 'pending', 'recovered', 'ignored']),
+    autoContinueEnabled: z.boolean().optional(), autoContinueNextAt: z.string().optional() })
     .merge(continuationReply.partial());
 const workActionEnvelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), data: workActionReply }),
     z.object({ ok: z.literal(false), error: z.string() })]);
@@ -401,6 +403,9 @@ export async function requestDotWorkAction(sessionId: string, workspaceId: strin
                 || reply.decision !== action.decision || reply.executionSessionId !== action.executionSessionId || !['finished','pending'].includes(reply.status)
             : action.operation === 'cancel' ? reply.sendRequestID !== action.sendRequestID || !['canceled', 'finished', 'pending'].includes(reply.status)
             : action.operation === 'ignore-manual-turn' ? reply.sendRequestID !== undefined || reply.turnID !== action.turnID || reply.status !== 'ignored'
+            : action.operation === 'auto-continue' ? reply.sendRequestID !== undefined || reply.status !== 'checked'
+                || reply.autoContinueEnabled !== action.enabled
+                || (action.enabled && typeof reply.autoContinueNextAt !== 'string')
             : reply.sendRequestID !== undefined || reply.status !== (action.operation === 'dismiss' ? 'dismissed' : 'restored')))
         throw new Error('dots_command_invalid_response');
     return reply.status;

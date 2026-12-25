@@ -1,5 +1,5 @@
 import { createId } from '@paralleldrive/cuid2';
-import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { createEnvelope, type CreateEnvelopeOptions, type ExecutorFailure, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
 import type { AgentMessage } from '@/agent/core';
 
 function turnOptions(turnId: string | null, time: number): CreateEnvelopeOptions {
@@ -99,7 +99,7 @@ export class AcpSessionManager {
     ];
   }
 
-  endTurn(status: SessionTurnEndStatus, errorCode?: string): SessionEnvelope[] {
+  endTurn(status: SessionTurnEndStatus, errorCode?: string, failure?: Partial<ExecutorFailure>): SessionEnvelope[] {
     const flushed = this.flush();
     if (!this.currentTurnId) {
       return flushed;
@@ -111,9 +111,15 @@ export class AcpSessionManager {
     this.acpCallToSessionCall.clear();
     this.pendingText = '';
     this.pendingType = null;
+    const failureFields = failure ? {
+      ...(failure.failureKind ? { failureKind: failure.failureKind } : {}),
+      ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
+      ...(failure.retryAt ? { retryAt: failure.retryAt } : {}),
+      ...(failure.actions?.length ? { failureActions: failure.actions } : {}),
+    } : {};
     return [
       ...flushed,
-      createEnvelope('agent', { t: 'turn-end', status, ...(errorCode ? { errorCode } : {}) }, { turn: turnId, time: this.nextTime() }),
+      createEnvelope('agent', { t: 'turn-end', status, ...(errorCode ? { errorCode } : {}), ...failureFields }, { turn: turnId, time: this.nextTime() }),
     ];
   }
 

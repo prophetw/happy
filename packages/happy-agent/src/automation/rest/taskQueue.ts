@@ -44,7 +44,9 @@ export type QueueTask = { id: string; requestID: string; grantID: string; worker
     reason?: string; dispatched: boolean; seq?: number; messageID?: string; turnID?: string; cursor: number;
     sleepLease?: z.infer<typeof sleepLeaseSchema>;
     reportDigest?: string; notBefore?: number; resultCommit?: string; worktreeDirty?: boolean; ownerPID?: number; processID?: number; legacy?: boolean; createdAt: number; finishedAt?: number;
-    checkoutDigest?: string; reviewReleased?: boolean; testResult?: TestEvidence; resourceAt?: number; startedAt?: number; endedAt?: number };
+    checkoutDigest?: string; reviewReleased?: boolean; testResult?: TestEvidence; resourceAt?: number; startedAt?: number; endedAt?: number;
+    failureKind?: 'quota'|'rate_limit'|'network'|'process_interrupted'|'model_error'|'input_required'|'deterministic';
+    retryable?: boolean; retryAt?: string; failureActions?: Array<'retry'|'switch_model'|'wait_input'|'continue'|'manual'> };
 type Cancellation = { requestID: string; grantID: string; sessionID: string; sendRequestID?: string; fingerprint: string; taskIDs: string[] };
 type State = { schedulers: Record<string,{lastSeen:number}>; cancellations: Cancellation[]; version: 2; policy: ConcurrencyPolicy; nextOrder: number; workspaces: Workspace[]; tasks: QueueTask[] };
 const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/), digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -56,7 +58,10 @@ const taskSchema = z.object({ id: digest, requestID: identifier, grantID: identi
     sleepLease: sleepLeaseSchema.optional(),
     reportDigest: digest.optional(), notBefore: z.number().nonnegative().optional(), resultCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(), worktreeDirty: z.boolean().optional(), ownerPID: z.number().int().positive().optional(), processID: z.number().int().positive().optional(), legacy: z.boolean().optional(), createdAt: z.number().nonnegative(), finishedAt: z.number().nonnegative().optional(),
     checkoutDigest: checkoutDigest.optional(), reviewReleased: z.boolean().optional(), testResult: testEvidenceSchema.optional(),
-    resourceAt: z.number().int().positive().optional(), startedAt: z.number().int().positive().optional(), endedAt: z.number().int().positive().optional() }).strict();
+    resourceAt: z.number().int().positive().optional(), startedAt: z.number().int().positive().optional(), endedAt: z.number().int().positive().optional(),
+    failureKind: z.enum(['quota','rate_limit','network','process_interrupted','model_error','input_required','deterministic']).optional(),
+    retryable: z.boolean().optional(), retryAt: z.iso.datetime().optional(),
+    failureActions: z.array(z.enum(['retry','switch_model','wait_input','continue','manual'])).max(8).optional() }).strict();
 const workspaceSchema = z.object({ id: digest, grantID: identifier, projectID: identifier, root: absoluteSystemPath, cwd: absoluteSystemPath, repository: absoluteSystemPath,
     permanentReclaim: z.literal(true).optional(), createRequestID: identifier.optional(), closeoutOperations:z.array(z.strictObject({id:identifier,fingerprint:digest})).max(64).optional(), admission: workspaceAdmissionSchema.optional(), closeoutHeld: z.boolean().optional(),
     managedBy: z.object({ machineID: identifier, uid: z.number().int().nonnegative() }).strict().optional(),
@@ -145,20 +150,28 @@ function validateQueueState(state: unknown): asserts state is State {
         throw new QueueLedgerError('identity');
 }
 
+export const RECOVERABLE_FAILURE_REASONS = [
+    'usage_limit_exceeded',
+    'rate_limited',
+    'network_error',
+    'process_interrupted',
+    'model_error',
+] as const;
 export const recoverableBlockedReasons = new Set([
     'turn_interrupted_awaiting_user',
     'verification_required_awaiting_user',
+    ...RECOVERABLE_FAILURE_REASONS,
 ]);
 const dormantBlockedReasons = new Set([
     ...recoverableBlockedReasons,
     'turn_ended_process_unconfirmed',
-    'usage_limit_exceeded',
 ]);
 export const recoverableFailedReasons = new Set([
     'partial_success',
     'turn_failed',
     'process_stopped_without_result',
     'execution_stopped',
+    ...RECOVERABLE_FAILURE_REASONS,
 ]);
 export const interruptedTask = (t: QueueTask): t is QueueTask & { seq: number; workspaceID: string; turnID: string; messageID: string } =>
     t.state === 'blocked' && Boolean(t.reason && recoverableBlockedReasons.has(t.reason))

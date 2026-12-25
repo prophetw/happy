@@ -20,7 +20,7 @@ import {
     retainReconnectCapabilityMonitor,
     shouldReconnect,
 } from '@/utils/lidState';
-import { createEnvelope, type CreateEnvelopeOptions, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
+import { createEnvelope, type CreateEnvelopeOptions, type ExecutorFailure, type SessionEnvelope, type SessionTurnEndStatus } from '@slopus/happy-wire';
 import {
     closeClaudeTurnWithStatus,
     ensureTurn as ensureClaudeTurn,
@@ -1063,8 +1063,8 @@ export class ApiSessionClient extends EventEmitter {
 
     get claudeTurnID() { return this.claudeSessionProtocolState.currentTurnId; }
 
-    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed') {
-        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status);
+    closeClaudeSessionTurn(status: SessionTurnEndStatus = 'completed', failure?: ExecutorFailure) {
+        const mapped = closeClaudeTurnWithStatus(this.claudeSessionProtocolState, status, failure);
         this.claudeSessionProtocolState.currentTurnId = mapped.currentTurnId;
         this.enqueueSessionProtocolEnvelopes(mapped.envelopes);
         return mapped.envelopes.find(envelope => envelope.ev.t === 'turn-end')?.turn;

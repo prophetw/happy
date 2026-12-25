@@ -8,6 +8,7 @@ import { readDotExecutionWork, resolveExecutionWork } from '@/sync/dotsWorkspace
 import { readTestloopDotsMetadata, type TestloopDotWork, type TestloopDotsMetadata } from '@/sync/testloopDots';
 import { storage } from '@/sync/storage';
 import { useAuth } from '@/auth/AuthContext';
+import { useComposerModes } from '@/hooks/useComposerModes';
 import { getServerUrl } from '@/sync/serverConfig';
 import { sync } from '@/sync/sync';
 
@@ -19,8 +20,10 @@ type ExecutionInput = {
     hasImages: boolean;
 };
 type Delivery = 'immediate' | 'queue' | 'continue' | 'confirm';
-type Work = Pick<TestloopDotWork, 'id' | 'title' | 'status' | 'reason' | 'turnID' | 'sendRequestID' | 'executionSessionId'
-    | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement' | 'failureKind' | 'canContinueInSession'>;
+type Work = Omit<Pick<TestloopDotWork, 'id' | 'title' | 'status' | 'reason' | 'turnID' | 'sendRequestID' | 'executionSessionId'
+    | 'cancelPending' | 'dismissedAt' | 'confirmableTurn' | 'lastSupplement' | 'failureKind' | 'canContinueInSession' | 'dispatchOptions' | 'queueReason' | 'review'
+    | 'retryable' | 'retryAt' | 'failureActions' | 'autoContinueEnabled' | 'autoContinueNextAt'>, 'queueReason'>
+    & { queueReason?: string | null };
 const interrupted = (task: Work) => Boolean(task.turnID) && (
     task.status === 'awaiting_user' && (
         task.reason === 'hosted_task_turn_interrupted'
@@ -47,13 +50,31 @@ const reasons: Record<string, string> = {
     continuation_unverified: '无法核实这轮来自独立手动输入，请核对原会话。',
     continuation_wake_unavailable: '原执行会话暂时无法恢复，请检查执行机连接、权限和可用资源后重试',
     continuation_already_requested: '已有续办请求，请刷新工作项核对原回执，勿重复发送',
+    continuation_model_denied: '所选模型不在当前执行器的授权目录内，未切换模型，请重新选择后继续',
     steer_conflict: '请求与原记录不一致',
     assistant_dots_invalid_command: '此宿主尚不支持补充或参数无效',
     hosted_task_supplement_target_changed: '原任务已结束、取消或切换轮次',
     hosted_task_supplement_pending: '上一条补充待确认，请刷新原工作项后核对回执',
+    hosted_task_review_pending: '同一执行会话还有排队补充等待人工核对，请先在工作详情确认、取消或继续该待办，避免重复派发',
+    hosted_task_not_continuable: '原执行会话无法确认可继续，请核对原会话或显式新建会话接续',
+    hosted_task_auto_continue_not_recoverable: '缺少可信恢复时间或失败不可自动恢复（如模型错误、确定性失败），只能手动继续',
+    hosted_task_auto_continue_unavailable: '当前工作项状态不支持开启自动继续',
     hosted_task_request_not_owned: '工作项归属已变化',
     assistant_dots_workspace_not_authorized: '工作台授权已变化',
 };
+function formatRetryTime(iso: string) {
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    const parts = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(new Date(ms));
+    const pick = (type: string) => parts.find(part => part.type === type)?.value ?? '';
+    return `${pick('year')}-${pick('month')}-${pick('day')} ${pick('hour')}:${pick('minute')}:${pick('second')} UTC+8`;
+}
+function formatCountdown(ms: number) {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    const hours = Math.floor(total / 3600), minutes = Math.floor((total % 3600) / 60), seconds = total % 60;
+    return (hours ? `${hours} 小时 ` : '') + (minutes ? `${minutes} 分 ` : '') + `${seconds} 秒`;
+}
 
 export function canSupplement(task: Work) {
     if (task.reason?.startsWith('manual_turn_') || task.reason === 'hosted_task_continuation_unverified' && !interrupted(task)) return false;
@@ -103,6 +124,18 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
     const enabled = canSupplement(task) && !submitted;
     const [inputTooLong, setInputTooLong] = React.useState(false);
     const [ignoreError, setIgnoreError] = React.useState(false);
+    const [selectedModel, setSelectedModel] = React.useState<string>('');
+    const [autoError, setAutoError] = React.useState<string>('');
+    const [clock, setClock] = React.useState(() => Date.now());
+    const retryMs = task.retryAt ? Date.parse(task.retryAt) : Number.NaN;
+    const retryFuture = Number.isFinite(retryMs) && retryMs > clock;
+    React.useEffect(() => {
+        if (!task.retryAt || !Number.isFinite(retryMs) || retryMs <= Date.now()) return;
+        const timer = setInterval(() => setClock(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, [task.retryAt, retryMs]);
+    const executionSession = storage.getState().sessions[task.executionSessionId ?? dotSessionId];
+    const { availableModels } = useComposerModes(executionSession, { established: true, dotExecution: true });
     const ignoreTurn = async () => {
         const candidate = task.confirmableTurn;
         if (!candidate || !current() || lock.current) return;
@@ -147,7 +180,8 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
             workspaceId: dot.workspaceId, dotId: dot.dotId, dotSessionId, taskId: task.id, sendRequestID: task.sendRequestID,
             requestID, ...(turnID ? { turnID } : {}), ...(delivery === 'confirm'
                 ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId!, confirmTurnID: candidate!.turnID, confirmSeq: candidate!.seq }
-                : delivery === 'continue' ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId! }
+                : delivery === 'continue' ? { operation: 'supplement', delivery, text, executionSessionId: task.executionSessionId!,
+                    ...(selectedModel ? { model: selectedModel } : {}) }
                 : delivery ? { operation: 'supplement', delivery, text } : { operation: 'supplement-receipt' }),
         }).catch((): Receipt => ({ requestID, turnID, status: 'pending' }));
         if (mounted.current && current()) {
@@ -160,6 +194,24 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
         }
         lock.current = false;
         if (mounted.current) setBusy(false);
+    };
+    const canAutoContinue = resume && !pending && task.retryable === true && Boolean(task.retryAt)
+        && ['quota_exceeded', 'rate_limited', 'network_error'].includes(task.failureKind ?? '');
+    const toggleAutoContinue = async () => {
+        if (!canAutoContinue || lock.current || busy || !current()) return;
+        lock.current = true; setBusy(true); setAutoError('');
+        try {
+            await requestDotWorkAction(dot.workspaceSessionId, dot.workspaceId, {
+                operation: 'auto-continue', dotId: dot.dotId, dotSessionId, taskId: task.id, enabled: !task.autoContinueEnabled,
+            });
+            if (mounted.current && current()) refresh?.();
+        } catch (error) {
+            if (mounted.current && current())
+                setAutoError(reasons[error instanceof Error ? error.message : ''] ?? '自动继续状态更新失败，请刷新后重试');
+        } finally {
+            lock.current = false;
+            if (mounted.current) setBusy(false);
+        }
     };
     React.useImperativeHandle(input?.send, () => () => void submit(resume ? 'continue' : 'immediate'));
     if (!enabled && !receipt && !input) return null;
@@ -185,7 +237,15 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                                 ? '原轮次部分完成（已保留失败历史）'
                                 : task.failureKind === 'stopped_without_result'
                                     ? '原执行中断，未返回终态'
-                                    : '原轮次已中断'}
+                                    : task.failureKind === 'quota_exceeded' || task.reason === 'usage_limit_exceeded'
+                                        ? '模型额度耗尽 · 继续执行'
+                                        : task.failureKind === 'rate_limited'
+                                            ? '执行器临时限流 · 继续执行'
+                                            : task.failureKind === 'network_error'
+                                                ? '网络中断 · 继续执行'
+                                                : task.failureKind === 'model_error'
+                                                    ? '模型错误 · 可换模型继续执行'
+                                                    : '原轮次执行失败 · 继续执行'}
                 </Text>
                 <TextInput accessibilityLabel={resume ? '续办说明' : '补充内容'} multiline value={draft} onChangeText={setDraft} editable={!busy && !pending}
                     placeholder={resume ? '可填写续办说明，留空按原要求继续' : '例如，必须兼容旧客户端'} placeholderTextColor={colors.textSecondary}
@@ -198,9 +258,42 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                     ? '检测到后续手动轮次 ' + task.confirmableTurn.turnID + (task.confirmableTurn.state === 'running' ? '（进行中）' : '') + '，归属尚不确定；可确认关联并继续跟踪，或忽略该轮次。'
                     : task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user'
                         ? '请先本人完成验证，再点击「验证后继续」沿用原会话继续。'
-                        : '沿用原会话和权限，原失败历史会保留，结果回传给原 Dot。'
-                : '不支持即时补充时将排队，等本轮结束后处理。'}</Text>
+                        : '失败原因：' + (task.reason || task.queueReason || '执行器返回错误') + '。沿用原会话和权限，原失败历史会保留，结果回传给原 Dot。'
+                : '不支持即时补充时将排队，等本轮结束后处理；排队项需在工作详情核对后继续执行，不会自动投给无关轮次。'}</Text>
+            {resume && task.retryAt && <Text testID="dot-recovery-time" style={muted}>
+                可信恢复时间：{formatRetryTime(task.retryAt)}
+                {retryFuture ? `（约剩 ${formatCountdown(retryMs - clock)}）` : '（已到达，可直接继续）'}
+                {!task.retryable ? ' · 该失败不可自动重试，仅支持手动继续' : ''}
+            </Text>}
+            {task.review && <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>
+                有排队补充等待核对（{task.review.state ?? '人工轮次已结束'}），请先在工作详情选择确认已人工完成、取消未派发任务或继续执行，避免与续办重复派发。
+            </Text>}
+            {Boolean(task.queueReason?.startsWith('manual_turn_')) && <Text style={{ ...muted, color: colors.textDestructive }}>
+                同一执行会话的人工轮次归属待核对，请先在工作详情确认或忽略后再继续执行。
+            </Text>}
+            {resume && availableModels.length > 0 && <View style={{ gap: 6 }}>
+                <Text style={muted} testID="dot-continue-model-hint">本次续办模型（仅作用于本次，不改默认值）：</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <Pressable accessibilityRole="button" accessibilityLabel="续办模型 跟随默认" disabled={busy}
+                        onPress={() => setSelectedModel('')} style={{ minHeight: 32, paddingHorizontal: 10, justifyContent: 'center', borderRadius: 8,
+                            backgroundColor: selectedModel === '' ? colors.text : colors.surface }}>
+                        <Text style={{ fontSize: 12, color: selectedModel === '' ? colors.surface : colors.text }}>跟随默认</Text>
+                    </Pressable>
+                    {availableModels.filter(m => !m.disabled).slice(0, 12).map(model => (
+                        <Pressable key={model.key} accessibilityRole="button" accessibilityLabel={'续办模型 ' + (model.name || model.key)}
+                            disabled={busy} onPress={() => setSelectedModel(model.key === selectedModel ? '' : model.key)}
+                            style={{ minHeight: 32, paddingHorizontal: 10, justifyContent: 'center', borderRadius: 8,
+                                backgroundColor: selectedModel === model.key ? colors.text : colors.surface }}>
+                            <Text style={{ fontSize: 12, color: selectedModel === model.key ? colors.surface : colors.text }}>{model.name || model.key}</Text>
+                        </Pressable>
+                    ))}
+                </View>
+            </View>}
         </>}
+        {resume && task.autoContinueEnabled && <Text testID="dot-auto-continue-enabled" style={muted}>
+            已开启：到达可信恢复时间后将自动发送一次「继续执行」（仅本任务，重启保留，可随时取消）。
+        </Text>}
+        {Boolean(autoError) && <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>{autoError}</Text>}
         {busy ? <Text accessibilityLiveRegion="polite" style={muted}>{pending ? '正在核对回执…' : resume ? '正在核对原任务…' : '正在提交补充…'}</Text>
             : ignoreError ? <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>忽略失败，请刷新后重试。</Text>
             : receipt && <Text accessibilityLiveRegion="polite" selectable style={{ ...muted, color: receipt.status === 'failed' ? colors.textDestructive : colors.text }}>
@@ -214,7 +307,13 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                         opacity: busy ? 0.55 : 1, backgroundColor: colors.surface }}>
                     <Text style={{ color: colors.textSecondary, fontSize: 14 }}>忽略</Text>
                 </Pressable>}
-                {button(task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user' ? '验证后继续' : '继续原任务', 'continue')}
+                {button(task.failureKind === 'verification_required' || task.reason === 'verification_required_awaiting_user' ? '验证后继续' : '继续执行', 'continue')}
+                {canAutoContinue && <Pressable accessibilityRole="button" testID="dot-auto-continue-toggle" disabled={busy} onPress={() => void toggleAutoContinue()}
+                    style={{ minHeight: 40, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 8,
+                        opacity: busy ? 0.55 : 1, backgroundColor: colors.surface }}>
+                    <Text style={{ color: colors.text, fontSize: 14 }}>{task.autoContinueEnabled ? '取消恢复后自动继续'
+                        : task.failureKind === 'rate_limited' ? '限流恢复后自动继续' : '额度恢复后自动继续'}</Text>
+                </Pressable>}
             </> : <>
                 {!input && button('立即补充', 'immediate')}
                 {button('排队补充', 'queue')}

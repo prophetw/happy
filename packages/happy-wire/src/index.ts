@@ -14,3 +14,4 @@ export * from './dotDispatchModels';
 export * from './codeBuddyEffort';
 export * from './modelProviders';
 export * from './dotConfirmation';
+export * from './executorFailure';

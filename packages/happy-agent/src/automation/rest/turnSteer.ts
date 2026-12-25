@@ -24,7 +24,8 @@ export class TurnSteering {
     private journal: Journal<Entry>;
     constructor(private queue: TaskQueue, private transport: Transport, private grant: Connection,
         private authorization: string, private check: () => Promise<void>,
-        private session: (id: string) => Promise<TransportSession>, private checking: () => readonly LegacyCheck[]) {
+        private session: (id: string) => Promise<TransportSession>, private checking: () => readonly LegacyCheck[],
+        private validateContinuationModel?: (agent: string, model: string) => Promise<boolean>) {
         this.journal = new Journal(join(queue.directory, 'turn-steer', hash(grant.clientID + '\n' + grant.id)));
     }
 
@@ -185,6 +186,9 @@ export class TurnSteering {
         const meta = obj(session.metadata);
         if (meta.path !== workspace.cwd || meta.happyTask && obj(meta.happyTask).taskId !== workspace.id
             || workspace.resolvedOptions && meta.flavor !== obj(workspace.resolvedOptions).agent) return reject();
+        const agent = typeof meta.flavor === 'string' ? meta.flavor : undefined;
+        if (body.model && (!agent || !this.validateContinuationModel || !await this.validateContinuationModel(agent, body.model).catch(() => false)))
+            return reject('continuation_model_denied');
         const confirmed = body.delivery === 'confirm' ? { turnID: body.confirmTurnID!, seq: body.confirmSeq! } : undefined;
         if (confirmed) {
             if (!await verifyManualTurn(this.transport, session, task, confirmed, { oldEndState: oldEndStateForTask(task), allowActive: true }))
@@ -218,7 +222,7 @@ export class TurnSteering {
             if (!link) return this.save(entry, 'failed', 'steer_target_changed');
             if (confirmed) return this.save(entry, 'delivered', 'continuation_confirmed');
             try {
-                const sent = await this.transport.send(current, link.localID!, body.text);
+                const sent = await this.transport.send(current, link.localID!, body.text, body.model);
                 if (sent.seq > task.cursor && sent.id) return this.save(entry, 'delivered', 'continuation_submitted');
             } catch { /* Only the persisted Relay localId can resolve a lost response. */ }
             return this.receipt(entry);

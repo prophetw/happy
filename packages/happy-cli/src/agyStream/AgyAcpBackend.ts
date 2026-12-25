@@ -287,7 +287,12 @@ export class AgyAcpBackend {
       // with the plain error object. Transport and process errors are Error instances.
       if (!this.unconfirmed && error && typeof error === 'object' && !(error instanceof Error)
         && 'code' in error && typeof error.code === 'number' && 'message' in error && typeof error.message === 'string') {
-        throw new AgyTurnError(redact(error.message), 'agyNativeError');
+        const data = 'data' in error && error.data && typeof error.data === 'object' && !Array.isArray(error.data)
+          ? error.data as Record<string, unknown> : {};
+        const envelope = JSON.stringify({ code: error.code, message: error.message,
+          ...(typeof (error as unknown as { statusCode?: unknown }).statusCode === 'number' ? { statusCode: (error as unknown as { statusCode: number }).statusCode } : {}),
+          ...(Object.keys(data).length ? { data } : {}) });
+        throw new AgyTurnError(redact(envelope), 'agyNativeError');
       }
       this.unconfirmed = true;
       throw new AgyTurnUnconfirmedError();

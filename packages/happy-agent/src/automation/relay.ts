@@ -45,7 +45,7 @@ export interface Transport {
     messagesBefore?(session: DecryptedSession, before: number, limit: number, signal?: AbortSignal): Promise<MessagePage>;
     /** Session-key RPC. A timeout is an uncertain delivery and cannot trigger a queued send. */
     steer?(session: DecryptedSession, input: Record<string, unknown>, beforeSend: () => Promise<void>): Promise<Record<string, unknown>>;
-    send(session: DecryptedSession, requestID: string, text: string): Promise<{ id: string; seq: number }>;
+    send(session: DecryptedSession, requestID: string, text: string, model?: string): Promise<{ id: string; seq: number }>;
 }
 export class ControlError extends Error {
     constructor(readonly code: string) { super(code); }
@@ -108,11 +108,13 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
         messages: (session, cursor, limit, signal) => read(session, { after_seq: cursor }, limit, signal),
         messagesBefore: (session, before, limit, signal) => read(session, { before_seq: before }, limit, signal),
         steer: (session, input, beforeSend) => encryptedRpc(serverUrl, token, session.encryption, session.id + ':dot-steer', input, beforeSend),
-        async send(session, requestID, text) {
+        async send(session, requestID, text, model?: string) {
             const content = encodeBase64(encrypt(session.encryption.key, session.encryption.variant, {
                 // The daemon has already verified and applied the launch selection.
-                // Message metadata must not replace its model, permission mode or effort.
-                role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'happy-automation' },
+                // Only an explicitly validated continuation model may be carried here;
+                // permission mode and effort are never overridden by message metadata.
+                role: 'user', content: { type: 'text', text },
+                meta: { sentFrom: 'happy-automation', ...(model ? { model } : {}) },
             }));
             const { data } = await http.post<{ messages: { id: string; seq: number; localId: string }[] }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, {
                 messages: [{ content, localId: `automation:${requestID}` }],

@@ -42,8 +42,14 @@ function codeBuddyMetaError(error: unknown): string | undefined {
   // CodeBuddy can embed model-request diagnostics as JSON, including
   // authentication or request details that belong on the host.
   try {
-    const { message } = JSON.parse(error) as { message?: unknown };
-    if (typeof message === 'string' && message.trim()) return message;
+    const parsed = JSON.parse(error) as Record<string, unknown>;
+    const message = parsed?.message;
+    if (typeof message === 'string' && message.trim()) {
+      // Preserve provider error structure (code/status/data/actions) for normalization.
+      if ('code' in parsed || 'errorCode' in parsed || 'data' in parsed || 'statusCode' in parsed)
+        return error.slice(0, 4000);
+      return message;
+    }
   } catch {
     return error;
   }

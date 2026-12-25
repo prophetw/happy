@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { hash } from '../journal';
 import { methods } from '../control';
 import { executionSchema } from './execution';
-import { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, codeBuddyLaunchApprovalSchema, type CodeBuddyLaunchApproval } from './options';
+import { taskOptionsSchema, connectionOptionsSchema, launchOptionsPolicySchema, launchModelValue, codeBuddyLaunchApprovalSchema, type CodeBuddyLaunchApproval } from './options';
 import { isCanonicalDirectoryPath } from './pathUtils';
 
 export const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -118,10 +118,13 @@ export const sendSchema = mutationSchema.extend({
     text: z.string().min(1).max(100000), sendRequestID: identifier.optional(),
     turnID: identifier.optional(), delivery: z.enum(['immediate', 'queue', 'continue', 'confirm']).optional(),
     confirmTurnID: identifier.optional(), confirmSeq: z.number().int().positive().optional(),
+    /** Explicit user-selected model for this continuation only; never changes defaults. */
+    model: launchModelValue.optional(),
 }).strict().refine(v => v.delivery === 'confirm'
     ? !!v.confirmTurnID && !!v.confirmSeq && !!v.turnID && v.confirmTurnID !== v.turnID
     : v.confirmTurnID === undefined && v.confirmSeq === undefined && (v.delivery !== 'continue' || !!v.turnID)
-).refine(v => v.sendRequestID !== undefined
+).refine(v => v.model === undefined || v.delivery === 'continue', 'continuation_model_only')
+.refine(v => v.sendRequestID !== undefined
     ? v.requestID !== v.sendRequestID : v.turnID === undefined && v.delivery !== 'immediate');
 export const taskOptionsQuerySchema = z.object({ machineID: identifier }).strict();
 export const workerPollSchema = z.object({

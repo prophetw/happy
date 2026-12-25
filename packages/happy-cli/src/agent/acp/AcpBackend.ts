@@ -1230,10 +1230,19 @@ export class AcpBackend implements AgentBackend {
         errorDetail = error.message;
       } else if (typeof error === 'object' && error !== null) {
         const errObj = error as Record<string, unknown>;
-        // Try to extract structured error information
+        // Preserve the JSON-RPC error envelope (statusCode/retry hints/actions) so the
+        // runner and Worker can classify quota vs transient failures without prose guessing.
         const fallbackMessage = (typeof errObj.message === 'string' ? errObj.message : undefined) || String(error);
+        const data = errObj.data && typeof errObj.data === 'object' && !Array.isArray(errObj.data) ? errObj.data as Record<string, unknown> : {};
         if (errObj.code !== undefined) {
-          errorDetail = JSON.stringify({ code: errObj.code, message: fallbackMessage });
+          errorDetail = JSON.stringify({ code: errObj.code, message: fallbackMessage,
+            ...(errObj.statusCode !== undefined ? { statusCode: errObj.statusCode } : {}),
+            ...(typeof errObj.errorCode === 'string' ? { errorCode: errObj.errorCode } : {}),
+            ...(errObj.retryable !== undefined ? { retryable: errObj.retryable } : {}),
+            ...(errObj.retryAfter !== undefined ? { retryAfter: errObj.retryAfter } : {}),
+            ...(errObj.retry_after !== undefined ? { retry_after: errObj.retry_after } : {}),
+            ...(errObj.actions !== undefined ? { actions: errObj.actions } : {}),
+            ...(Object.keys(data).length ? { data } : {}) });
         } else if (typeof errObj.message === 'string') {
           errorDetail = errObj.message;
         } else {

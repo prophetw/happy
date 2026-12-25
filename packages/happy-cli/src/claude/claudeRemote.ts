@@ -17,6 +17,7 @@ import type { UsageLimitWindow } from "@/api/types";
 import { pluginsFromArgs } from './utils/pluginsFromArgs';
 import { claudeProviderAuthMessage } from './utils/providerAuth';
 import { updateHookSettingsEffort } from './utils/generateHookSettings';
+import { classifyClaudeResult, type ExecutorFailure } from '@slopus/happy-wire';
 
 export async function claudeRemote(opts: {
 
@@ -41,7 +42,7 @@ export async function claudeRemote(opts: {
 
     // Dynamic parameters
     nextMessage: () => Promise<{ message: MessageParam['content'], mode: EnhancedMode, seq?: number } | null>,
-    onReady: (status?: 'failed') => void | Promise<void>,
+    onReady: (status?: 'failed', failure?: ExecutorFailure) => void | Promise<void>,
     isAborted: (toolCallId: string) => boolean,
 
     // Callbacks
@@ -425,7 +426,18 @@ export async function claudeRemote(opts: {
 
                 // Send ready event
                 if (providerAuthFailed || message.is_error) {
-                    await opts.onReady('failed');
+                    const failure = providerAuthFailed ? undefined : classifyClaudeResult({
+                        is_error: (message as { is_error?: boolean }).is_error,
+                        subtype: (message as { subtype?: string }).subtype,
+                        apiErrorStatus: (message as { api_error_status?: number; apiErrorStatus?: number }).api_error_status
+                            ?? (message as { apiErrorStatus?: number }).apiErrorStatus,
+                        result: (message as { subtype?: string; result?: string }).subtype === 'success'
+                            ? (message as { result?: string }).result : undefined,
+                        errors: (message as { subtype?: string; errors?: string[] }).subtype === 'success'
+                            ? [] : (message as { errors?: string[] }).errors,
+                        rate_limit_info: (message as { rate_limit_info?: { status?: string; resetsAt?: number } }).rate_limit_info,
+                    }, Date.now());
+                    await opts.onReady('failed', failure);
                 } else {
                     await opts.onReady();
                 }

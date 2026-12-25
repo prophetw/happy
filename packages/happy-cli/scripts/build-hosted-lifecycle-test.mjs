@@ -10,7 +10,7 @@ const output = resolve(process.argv[2] ?? '.hosted-lifecycle-test');
 mkdirSync(output, { recursive: true });
 const files = [
   { src: '../src/api/encryption.ts', out: 'encryption.cjs' },
-  ...['hostedDotState', 'hostedDotStorage', 'hostedRelayReconcile', 'hostedDotLifecycle', 'hostedDotAuthority', 'hostedDotAuthorityPublisher', 'hostedDotAdmission'].map(name => ({
+  ...['hostedPlatform', 'hostedDotState', 'hostedDotStorage', 'hostedRelayReconcile', 'hostedDotLifecycle', 'hostedDotAuthority', 'hostedDotAuthorityPublisher', 'hostedDotAdmission'].map(name => ({
     src: '../src/codex/' + name + '.ts',
     out: name + '.cjs',
   })),
@@ -23,9 +23,10 @@ for (const file of files) {
   const code = result.outputText.replace(/require\(["']zod["']\)/g, 'require('+JSON.stringify(require.resolve('zod'))+')')
     .replace(/require\(["']tweetnacl["']\)/g, 'require('+JSON.stringify(require.resolve('tweetnacl'))+')')
     .replace(/require\(["']@slopus\/happy-wire["']\)/g, 'require('+JSON.stringify(require.resolve('@slopus/happy-wire'))+')')
+    .replace(/require\(["']happy-agent\/automation["']\)/g, 'require('+JSON.stringify(require.resolve('happy-agent/automation'))+')')
     .replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(join(output, file.out)).href))
     .replace(/require\(["']\.\.\/api\/encryption["']\)/g, 'require("./encryption.cjs")')
-    .replace(/require\(["']\.\/(hosted(?:Dot|Relay)\w+)["']\)/g, 'require("./$1.cjs")');
+    .replace(/require\(["']\.\/(hosted(?:Dot|Relay|Platform)\w*)["']\)/g, 'require("./$1.cjs")');
   writeFileSync(join(output, file.out), code);
 }
 console.log(output);

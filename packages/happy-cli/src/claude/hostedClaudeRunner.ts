@@ -19,7 +19,7 @@ import {
     type SessionMessage,
     type Settings,
 } from '@anthropic-ai/claude-agent-sdk';
-import { createEnvelope, type SessionTurnEndStatus, type SessionUsage } from '@slopus/happy-wire';
+import { classifyClaudeResult, createEnvelope, executorFailureWire, type ExecutorFailure, type SessionTurnEndStatus, type SessionUsage } from '@slopus/happy-wire';
 import type { Metadata } from '../api/types';
 import {
     type ClaudeHostedDotConfig,
@@ -578,6 +578,24 @@ function boundedToolResultString(content: unknown): string | undefined {
     }
 }
 
+function sharedClaudeFailure(
+    resultMsg: SDKResultMessage | undefined,
+    assistantError: string | undefined,
+    authMessage: string | null,
+): ExecutorFailure | undefined {
+    if (authMessage || assistantError === 'authentication_failed') return undefined;
+    const subtype = resultMsg && 'subtype' in resultMsg ? resultMsg.subtype : undefined;
+    return classifyClaudeResult({
+        is_error: resultMsg?.is_error,
+        subtype,
+        apiErrorStatus: (resultMsg as { api_error_status?: number; apiErrorStatus?: number } | undefined)?.api_error_status
+            ?? (resultMsg as { apiErrorStatus?: number } | undefined)?.apiErrorStatus,
+        result: subtype === 'success' ? (resultMsg as { result?: string }).result : undefined,
+        errors: resultMsg && subtype !== 'success' ? (resultMsg as { errors?: string[] }).errors : [],
+        assistantError,
+    }, Date.now());
+}
+
 function classifyClaudeFailure(
     resultMsg: SDKResultMessage | undefined,
     assistantError: string | undefined,
@@ -589,20 +607,26 @@ function classifyClaudeFailure(
             reason: authMessage ?? 'Claude Code 认证无效或已过期，请在隔离配置中检查认证后重试。',
         };
     }
-    if (assistantError === 'billing_error') {
+    const subtype = resultMsg && 'subtype' in resultMsg ? resultMsg.subtype : undefined;
+    const rawErrors = resultMsg
+        ? (subtype === 'success' ? [(resultMsg as { result?: string }).result] : (resultMsg as { errors?: string[] }).errors)
+        : [];
+    const combined = (rawErrors ?? []).filter((v): v is string => typeof v === 'string').join(' ');
+    const shared = sharedClaudeFailure(resultMsg, assistantError, authMessage);
+    if (assistantError === 'billing_error' || shared?.failureKind === 'quota') {
+        const failure = shared ?? { errorCode: 'usageLimitExceeded', failureKind: 'quota' as const, retryable: true };
         return {
             code: 'hosted_claude_billing_error',
             reason: 'Claude 账户额度或计费状态受限，无法完成这轮回复。',
+            ...executorFailureWire(failure),
         };
     }
-    const rawErrors = resultMsg
-        ? (resultMsg.subtype === 'success' ? [resultMsg.result] : resultMsg.errors)
-        : [];
-    const combined = rawErrors.join(' ');
-    if (assistantError === 'rate_limit' || /rate[_ ]?limit|too many requests|overloaded/i.test(combined)) {
+    if (assistantError === 'rate_limit' || shared?.failureKind === 'rate_limit' || /rate[_ ]?limit|too many requests|overloaded/i.test(combined)) {
+        const failure = shared ?? { errorCode: 'rateLimited', failureKind: 'rate_limit' as const, retryable: true };
         return {
             code: 'hosted_model_usage_limit',
             reason: 'Claude 请求触发限流或配额上限，请稍后再试。',
+            ...executorFailureWire(failure),
         };
     }
     if (/context[_ ]?window|prompt is too long|too many tokens|maximum context length/i.test(combined)) {
@@ -617,9 +641,24 @@ function classifyClaudeFailure(
             reason: '当前模型不支持图片输入。请切换到支持图片的模型后重试。',
         };
     }
+    if (shared?.failureKind === 'network') {
+        return {
+            code: 'hosted_model_network_error',
+            reason: '连接模型服务失败，请检查网络后重试。',
+            ...executorFailureWire(shared),
+        };
+    }
+    if (shared?.failureKind === 'model_error') {
+        return {
+            code: 'hosted_model_unavailable',
+            reason: '当前模型不可用，请切换其他可用模型后重试。',
+            ...executorFailureWire(shared),
+        };
+    }
     return {
         code: 'hosted_model_failed',
         reason: 'Claude 未能完成这轮回复。请重试，或在新的对话中重新发送。',
+        ...executorFailureWire(shared),
     };
 }
 
@@ -1202,9 +1241,13 @@ class ClaudeHostedBackend implements HostedDotBackend {
                 terminal = { status: 'completed' };
                 turnEndStatus = 'completed';
             }
+            const sharedFailure = errored && !interrupted
+                ? sharedClaudeFailure(msg, turn.assistantError, auth) : undefined;
             this.addHostedOutput(createEnvelope('agent', {
                 t: 'turn-end',
                 status: turnEndStatus,
+                ...(sharedFailure ? { errorCode: sharedFailure.errorCode } : {}),
+                ...executorFailureWire(sharedFailure),
             }, {
                 id: `turn-end:${turn.turnId}`,
                 turn: turn.turnId,

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClientSideConnection, type ContentBlock, type SessionConfigOption, type SessionNotification } from '@agentclientprotocol/sdk';
-import { createEnvelope, type SessionEnvelope } from '@slopus/happy-wire';
+import { classifyAgyFailure, createEnvelope, executorFailureWire, type SessionEnvelope } from '@slopus/happy-wire';
 import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
@@ -12,7 +12,6 @@ import { openHostedAgyTransport } from './hostedAgyTransport';
 type Transport = Awaited<ReturnType<typeof openHostedAgyTransport>>;
 type Servers = Record<string, unknown>;
 const nativeNotFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
-const nativeQuota = /^⚠ Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in [\dhms .]+\.$/;
 
 // The installed SDK leaves a request pending if its peer exits. Every RPC is also fenced by its transport.
 function rpc<T>(operation: Promise<T>, signal: AbortSignal, timeoutMs?: number): Promise<T> {
@@ -294,14 +293,16 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
             live = turn;
             const finish = (status: 'completed' | 'failed' | 'interrupted') => host.notificationTransaction(() => {
-                const quota = status === 'completed' && nativeQuota.test(turn.text.trim());
-                if (quota) status = 'failed';
+                const outputFailure = status === 'completed' ? classifyAgyFailure(turn.text) : undefined;
+                const quota = outputFailure?.failureKind === 'quota';
+                if (outputFailure) status = 'failed';
                 started(turn); visible(turn);
-                add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status },
+                add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status,
+                    ...(outputFailure ? { errorCode: outputFailure.errorCode } : {}), ...executorFailureWire(outputFailure) },
                     { id: 'turn-end:' + turn.id, turn: turn.id }));
-                host.finishInput(row, { status, ...(status === 'failed' ? { failure: quota
-                    ? { code: 'hosted_model_usage_limit', reason: 'AGY 账号配额已用尽。' }
-                    : { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
+                host.finishInput(row, { status, ...(status === 'failed' ? { failure: outputFailure ? {
+                    code: 'hosted_model_usage_limit', reason: 'AGY 账号配额已用尽。', ...executorFailureWire(outputFailure),
+                } : { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
                 host.persist();
             });
             try {

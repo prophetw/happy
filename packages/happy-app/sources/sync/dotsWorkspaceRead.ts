@@ -47,9 +47,15 @@ const executionWork = z.object({
     work: z.object({
         dotId: z.string().uuid(), dotSessionId: z.string().min(1), taskId: z.string().uuid(), title: z.string().max(200),
         sendRequestID: z.string().min(1), turnID: z.string().optional(), status: z.enum(['running','awaiting_user','failed']),
-        reason: z.string().nullable(), lastSupplement: dotSupplementReceipt.optional(),
-        failureKind: z.enum(['verification_required', 'quota_exceeded', 'partial_interrupted', 'stopped_without_result', 'turn_interrupted', 'other']).optional(),
+        reason: z.string().nullable(), queueReason: z.string().max(200).nullable().optional(), lastSupplement: dotSupplementReceipt.optional(),
+        failureKind: z.enum(['verification_required', 'quota_exceeded', 'rate_limited', 'network_error', 'model_error', 'partial_interrupted', 'stopped_without_result', 'turn_interrupted', 'other']).optional(),
         canContinueInSession: z.boolean().optional(),
+        retryable: z.boolean().optional(), retryAt: z.string().optional(),
+        failureActions: z.array(z.string().max(40)).max(8).optional(),
+        autoContinueEnabled: z.boolean().optional(), autoContinueNextAt: z.string().optional(),
+        review: z.object({ token: z.string().max(128), checkedAt: z.string(), canCancel: z.boolean(),
+            canConfirm: z.boolean(), canResume: z.boolean(), turnID: z.string().optional(), seq: z.number().int().optional(),
+            state: z.enum(['completed','failed','cancelled']).optional() }).optional(),
         confirmableTurn: z.object({
             turnID: z.string().min(1),
             seq: z.number().int().positive(),

@@ -1,4 +1,5 @@
 import type { HostedModelRetryReason } from '../api/types';
+import { parseResetTime } from '@slopus/happy-wire';
 
 export type { HostedModelRetryReason };
 
@@ -24,6 +25,7 @@ function positiveSafeInt(value: unknown): number | undefined {
 }
 
 function classifySamplingError(samplingError: string): HostedModelRetryReason {
+    if (/quota|usage limit|insufficient.*(?:balance|credit)/i.test(samplingError)) return 'rate_limit';
     if (/\b429\b|too many requests|rate limit/i.test(samplingError)) return 'rate_limit';
     if (/at capacity|overloaded/i.test(samplingError)) return 'capacity';
     return 'connection';
@@ -32,10 +34,20 @@ function classifySamplingError(samplingError: string): HostedModelRetryReason {
 function parseRetryDelayMs(message: unknown): number | undefined {
     if (typeof message !== 'string') return undefined;
     const match = /\bin\s+([0-9]+(?:\.[0-9]+)?)(ms|s)\b/.exec(message);
-    if (!match) return undefined;
-    const value = Number(match[1]);
-    if (!Number.isFinite(value) || value < 0) return undefined;
-    return match[2] === 'ms' ? Math.round(value) : Math.round(value * 1000);
+    if (match) {
+        const value = Number(match[1]);
+        if (!Number.isFinite(value) || value < 0) return undefined;
+        return match[2] === 'ms' ? Math.round(value) : Math.round(value * 1000);
+    }
+    // Retry-After header or explicit reset time (UTC/relative duration).
+    const retryAfter = /retry[-_ ]?after\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i.exec(message);
+    if (retryAfter) {
+        const seconds = Number(retryAfter[1]);
+        if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+    }
+    const resetsAt = parseResetTime(message, Date.now());
+    if (resetsAt) return Math.max(0, Date.parse(resetsAt) - Date.now());
+    return undefined;
 }
 
 /** Parse bounded retry and recovery signals from Codex JSON stderr lines. */

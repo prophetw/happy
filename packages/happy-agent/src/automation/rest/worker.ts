@@ -1,5 +1,5 @@
-import { agyDispatchVariant, workspaceCreationScopeSchema, type DotDispatchModelsPolicy, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
-import { findToolStartTurnsBefore, hasPendingManualWakeInput, isVerificationRequiredText, obj, readManualCompletedTurn, readManualContinuationAfter, readTurnResult } from '../sessionRead';
+import { agyDispatchVariant, workspaceCreationScopeSchema, failureForCode, type DotDispatchModelsPolicy, type ExecutorFailure, type ExecutorFailureKind, type WorkspaceAdmission, type WorkspaceCreationScope } from '@slopus/happy-wire';
+import { classifyExecutorServiceError, findToolStartTurnsBefore, hasPendingManualWakeInput, isVerificationRequiredText, obj, readManualCompletedTurn, readManualContinuationAfter, readTurnResult } from '../sessionRead';
 import { workspaceBinding, workspaceCloseoutEvidence } from './workspaceCloseout';
 import { join } from 'node:path';
 import type { WorkspaceReclaimScope } from '@slopus/happy-wire';
@@ -128,7 +128,7 @@ type TaskObservationCache = {
     turnID?: string; outcome?: Observation['outcome'];
     startedAt?: number; endedAt?: number;
     latest?: Observation['outcome']; latestTurn?: string;
-    latestQuotaFailure: boolean; boundQuotaFailure: boolean; boundVerificationRequired: boolean; lastInput: number; lastStart: number; boundStart: number;
+    latestQuotaFailure: boolean; boundQuotaFailure: boolean; boundVerificationRequired: boolean; boundFailureCode?: string; boundFailureKind?: ExecutorFailureKind; boundRetryable?: boolean; boundRetryAt?: string; boundFailureActions?: ExecutorFailure['actions']; lastInput: number; lastStart: number; boundStart: number;
     lastInputSeq: number; lastInputManual: boolean; lastInputLocalID?: string; independentInput: boolean; lastInputDotSendRequestId?: string;
     boundInputSeq: number; boundTurnEndSeq: number;
     startedCallTurn: Map<string, string>;
@@ -970,7 +970,36 @@ export class ScopedWorker {
         }
         const after = t.dispatched ? sentSeq ?? 0 : t.cursor;
         let outcome: Observation['outcome'], latest: Observation['outcome'], latestTurn: string | undefined;
-        let latestQuotaFailure = false, boundQuotaFailure = false, boundVerificationRequired = false, lastInput = 0, lastStart = 0, boundStart = 0;
+        let latestQuotaFailure = false, boundQuotaFailure = false, boundVerificationRequired = false, boundFailureCode: string | undefined, boundFailureKind: ExecutorFailureKind | undefined, boundRetryable: boolean | undefined, boundRetryAt: string | undefined, boundFailureActions: ExecutorFailure['actions'], lastInput = 0, lastStart = 0, boundStart = 0;
+        let lastTextFailure: { turnID: string; seq: number; failure: ExecutorFailure } | undefined;
+        const applyFailure = (failure: ExecutorFailure) => {
+            boundFailureCode = failure.errorCode;
+            boundFailureKind = failure.failureKind;
+            boundRetryable = failure.retryable;
+            boundRetryAt = failure.retryAt;
+            boundFailureActions = failure.actions;
+            if (failure.failureKind === 'quota' || failure.errorCode === 'usageLimitExceeded') boundQuotaFailure = true;
+            if (failure.failureKind === 'input_required') boundVerificationRequired = true;
+        };
+        const failureFromMessage = (message: Record<string, unknown>): ExecutorFailure | undefined => {
+            const explicitKind = typeof message.failureKind === 'string' ? message.failureKind as ExecutorFailureKind : undefined;
+            const errorCode = typeof message.errorCode === 'string' ? message.errorCode : undefined;
+            const base = failureForCode(errorCode);
+            if (!base && !explicitKind) return undefined;
+            const failureKind = explicitKind ?? base!.failureKind;
+            const actions = Array.isArray(message.failureActions) ? message.failureActions as ExecutorFailure['actions'] : base?.actions;
+            return {
+                errorCode: base?.errorCode ?? errorCode ?? 'executorFailure',
+                failureKind,
+                retryable: typeof message.retryable === 'boolean' ? message.retryable : (base?.retryable ?? (failureKind !== 'model_error' && failureKind !== 'deterministic' && failureKind !== 'input_required')),
+                ...(typeof message.retryAt === 'string' ? { retryAt: message.retryAt } : base?.retryAt ? { retryAt: base.retryAt } : {}),
+                ...(actions?.length ? { actions } : {}),
+            };
+        };
+        const clearFailure = () => {
+            boundFailureCode = undefined; boundFailureKind = undefined; boundRetryable = undefined;
+            boundRetryAt = undefined; boundFailureActions = undefined; lastTextFailure = undefined;
+        };
         let lastStartedTurn: string | undefined;
         let lastInputLocalID: string | undefined;
         const link = continuableTask(t)
@@ -1013,6 +1042,11 @@ export class ScopedWorker {
                 latestQuotaFailure = cached?.latestQuotaFailure ?? false;
                 boundQuotaFailure = cached?.boundQuotaFailure ?? false;
                 boundVerificationRequired = cached?.boundVerificationRequired ?? false;
+                boundFailureCode = cached?.boundFailureCode;
+                boundFailureKind = cached?.boundFailureKind;
+                boundRetryable = cached?.boundRetryable;
+                boundRetryAt = cached?.boundRetryAt;
+                boundFailureActions = cached?.boundFailureActions;
                 lastInput = cached?.lastInput ?? 0;
                 lastStart = cached?.lastStart ?? 0;
                 boundStart = cached?.boundStart ?? 0;
@@ -1083,9 +1117,19 @@ export class ScopedWorker {
                         continue;
                     }
                     if (message.kind === 'text' || message.kind === 'turn-activity') {
-                        if (message.kind === 'text' && turnID && message.turnID === turnID && typeof message.text === 'string'
-                            && isVerificationRequiredText(message.text)) {
-                            boundVerificationRequired = true;
+                        if (message.kind === 'text' && turnID && message.turnID === turnID) {
+                            if (typeof message.text === 'string' && isVerificationRequiredText(message.text)) {
+                                boundVerificationRequired = true;
+                            }
+                            if ('errorCode' in message && typeof message.errorCode === 'string') {
+                                const failure = failureFromMessage(message);
+                                if (failure) applyFailure(failure);
+                                else boundFailureCode = message.errorCode;
+                                if (message.errorCode === 'usageLimitExceeded') boundQuotaFailure = true;
+                            } else if (typeof message.text === 'string') {
+                                const classified = classifyExecutorServiceError(message.text);
+                                if (classified) lastTextFailure = { turnID: message.turnID, seq: message.seq, failure: classified };
+                            }
                         }
                         if (latest === 'running' && (!message.turnID || message.turnID === latestTurn)) {
                             latestTurnHasOwnWork = true;
@@ -1178,6 +1222,7 @@ export class ScopedWorker {
                                 outcome = 'running';
                                 boundQuotaFailure = false;
                                 boundVerificationRequired = false;
+                                clearFailure();
                                 startedAt = message.time;
                                 endedAt = undefined;
                                 boundStart = message.seq;
@@ -1195,7 +1240,11 @@ export class ScopedWorker {
                             } else if (['completed','partial','failed','cancelled'].includes(message.state)) {
                                 endedAt ??= message.time;
                                 boundTurnEndSeq = message.seq;
-                                if (message.state === 'failed' && (message.nativeQuotaFailure === true || message.errorCode === 'usageLimitExceeded')) {
+                                const failure = failureFromMessage(message)
+                                    ?? (message.state === 'failed' && lastTextFailure && lastTextFailure.turnID === message.turnID
+                                        && message.seq >= lastTextFailure.seq ? lastTextFailure.failure : undefined);
+                                if (failure) applyFailure(failure);
+                                else if (message.state === 'failed' && (message.nativeQuotaFailure === true || message.errorCode === 'usageLimitExceeded')) {
                                     boundQuotaFailure = true;
                                 }
                                 if (message.errorCode === 'verificationRequired') boundVerificationRequired = true;
@@ -1236,7 +1285,7 @@ export class ScopedWorker {
             this.taskObservations.set(t.id, {
                 binding: cacheBinding, sessionSeq, cursor, turnID, outcome, startedAt, endedAt,
                 endedBeforeStart: turnID ? undefined : endedBeforeStart,
-                latest, latestTurn, latestQuotaFailure, boundQuotaFailure, boundVerificationRequired, lastInput, lastStart, boundStart,
+                latest, latestTurn, latestQuotaFailure, boundQuotaFailure, boundVerificationRequired, boundFailureCode, boundFailureKind, boundRetryable, boundRetryAt, boundFailureActions, lastInput, lastStart, boundStart,
                 lastInputSeq, lastInputManual, lastInputLocalID, independentInput, lastInputDotSendRequestId, boundInputSeq, boundTurnEndSeq,
                 startedCallTurn, endedTurns, prevEndedState, prevEndedTurn, prevEndedQuotaFailure,
                 inputSinceLastTurnEnd, latestTurnStartSeq, latestTurnLastActivitySeq, latestTurnHadUserInput, latestTurnHasOwnWork,
@@ -1289,6 +1338,11 @@ export class ScopedWorker {
             seq: sentSeq, messageID, turnID, outcome, startedAt, endedAt, sleeping,
             laterTurnCompleted,
             quotaLimitExceeded: boundQuotaFailure,
+            ...(boundFailureCode ? { failureCode: boundFailureCode } : {}),
+            ...(boundFailureKind ? { failureKind: boundFailureKind } : {}),
+            ...(boundRetryable !== undefined ? { retryable: boundRetryable } : {}),
+            ...(boundRetryAt ? { retryAt: boundRetryAt } : {}),
+            ...(boundFailureActions?.length ? { failureActions: boundFailureActions } : {}),
             ...(boundVerificationRequired ? { verificationRequired: true } : {}),
             manualTurnCompletedAfterAdmission,
             manualTurnInterruptedAfterAdmission,
@@ -1461,6 +1515,22 @@ export class ScopedWorker {
             return { live, projects };
         };
         const { live, projects } = await check();
+        const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, live.codebuddyLaunch);
+        const validateContinuationModel = async (agent: string, model: string) => {
+            const parsed = taskOptionsSchema.safeParse({ agent, model });
+            if (!parsed.success || !launchPolicy) return false;
+            try {
+                const machine = (await this.transport.machines()).find(m => m.id === live.machineID);
+                if (!machine) return false;
+                const reply = await this.transport.rpc(machine, { version: 1, operation: 'options',
+                    includeDiscoveryStatus: true, includeCodeBuddyDetails: true, includeModelEfforts: true });
+                const catalog = optionCatalogSchema.safeParse(reply);
+                if (!catalog.success) return false;
+                const resolved = resolveTaskOptions({ agent: parsed.data.agent, model }, launchPolicy, live.options,
+                    catalog.data.defaultAgent, catalog.data.agents);
+                return resolved.agent === agent && resolved.model === model;
+            } catch { return false; }
+        };
         const steering = () => new TurnSteering(this.queue, this.transport, live, leaseFingerprint(live),
             async () => {
                 await check(true);
@@ -1472,8 +1542,7 @@ export class ScopedWorker {
                     w.sessionID === id && w.cwd === path && projects.some(p => p.id === w.projectID && p.directory === w.root)))
                     throw new ApiError('SCOPE_DENIED', 403);
                 return session;
-            }, () => this.checking());
-        const launchPolicy = policyForCodeBuddyApproval(this.registration.launchOptions, live.codebuddyLaunch);
+            }, () => this.checking(), validateContinuationModel);
         if (job.workerID !== this.registration.id || job.deadline < this.now()) throw new ApiError('JOB_UNAVAILABLE', 403);
         if (remoteRef) {
             const { method: _method, version, ...args } = job.command;
@@ -1849,7 +1918,7 @@ export class ScopedWorker {
             const dispatchState = this.dispatchSessionState(session, allowed.data?.process ?? 'unknown');
             if (dispatchState.manualSleeping) return reply({});
             if (dispatchState.process !== 'stopped') return reply({});
-            const cold = paused && recoverableFailedTask(paused) && oldEndStateForTask(paused) === 'stopped'
+            const cold = paused && continuableTask(paused) && oldEndStateForTask(paused) !== 'cancelled'
                 && obj(session.metadata).lifecycleState !== 'sleeping';
             if (paused && (!this.transport.resumeSession || !cold && (obj(session.metadata).lifecycleState !== 'sleeping'
                 || !this.transport.taskSleepState?.(sessionID,session.metadata)))) return reply({});

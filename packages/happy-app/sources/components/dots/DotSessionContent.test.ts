@@ -40,6 +40,7 @@ vi.mock('@/sync/storage', () => ({ useMachine: (id: string) => id === 'paired-ho
         { id: 'machine-b', metadata: { displayName: '4090Wsl2' } },
     ],
     storage: { getState: () => ({ sessions: mocks.sessions }) }, useRealtimeStatus: () => 'connected',
+    useSetting: () => null,
     useSession: (id: string) => id === 'actual-session' ? { metadata: { machineId: 'paired-host' } } : mocks.sessions[id] ?? null }));
 vi.mock('@expo/vector-icons', async () => {
     const module = await import('react'); return { Ionicons: (props: any) => module.createElement('Ionicons', props) };

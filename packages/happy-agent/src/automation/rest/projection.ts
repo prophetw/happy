@@ -38,7 +38,8 @@ const fields = new Set(['version','ok','requestID','data','error','code','retrya
     'options','agents','agent','models','permissionModes','efforts','defaultAgent','defaultModel','defaultPermissionMode','defaultEffort',
     'model','permissionMode','effort','execution','executionState','executionDispatched','queueID','queueReason','blockers','resource','resourceName','since','canCancel','recovery','mode','directory','branch','baseCommit','projectID','port','resources','resultCommit','dirty','workspaceState','retainedRef','retainedCommit',
     'source','time','timing','admittedAt','resourceAt','startedAt','endedAt','checkoutDigest','reviewPending','candidateCommit','candidateTree','testResult','testCleanup','command','exitCode',
-    'preparationBlocker','workspaceID','createRequestID','closeoutChoice','closeoutHeld','workspaceMachineID','admissionPolicy','deliveryPhase','deliveryOperationID','deliveryTarget','deliveryRemote','deliveryBlocker','mergedTarget','reclaimState','reclaimReason','reclaimOperationID','reclaimPolicy','releaseKind','retainedBranch']);
+    'preparationBlocker','workspaceID','createRequestID','closeoutChoice','closeoutHeld','workspaceMachineID','admissionPolicy','deliveryPhase','deliveryOperationID','deliveryTarget','deliveryRemote','deliveryBlocker','mergedTarget','reclaimState','reclaimReason','reclaimOperationID','reclaimPolicy','releaseKind','retainedBranch',
+    'serviceError','errorCode','failureKind','retryAt','failureActions']);
 /** Last boundary: never serialize arbitrary worker objects or transport errors to a cloud caller. */
 export function projectResponse(input: unknown, remoteRef = false): Record<string, unknown> {
     const project = (value: unknown, depth: number, key = ''): unknown => {
