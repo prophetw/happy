@@ -142,7 +142,8 @@ def switch(args, meta, receipt, write, inventory):
             if copied_dest and dest.exists() and not dest.is_symlink():
                 shutil.rmtree(dest, ignore_errors=True)
             raise
-    require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
+    else:
+        require(inventory(dest, True) == read(args.out / 'manifest.json'), 'Installed directory changed')
     with ExitStack() as stack:
         for path in locks():
             fcntl.flock(stack.enter_context(open_lock(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)

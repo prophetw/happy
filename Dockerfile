@@ -1,7 +1,7 @@
 # Standalone happy-server: single container, no external dependencies
 # Uses PGlite (embedded Postgres), local filesystem storage, no Redis
 
-# Stage 1: install dependencies
+# Stage 1: install dependencies (scoped to happy-server + @slopus/happy-wire)
 FROM node:20 AS deps
 
 RUN apt-get update && apt-get install -y python3 make g++ build-essential && rm -rf /var/lib/apt/lists/*
@@ -10,24 +10,20 @@ RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
 WORKDIR /repo
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-COPY scripts ./scripts
+COPY scripts/postinstall.cjs ./scripts/postinstall.cjs
 COPY patches ./patches
 
-RUN mkdir -p packages/happy-app packages/happy-server packages/happy-cli packages/happy-agent packages/happy-wire
+RUN mkdir -p packages/happy-server packages/happy-wire
 
-COPY packages/happy-app/package.json packages/happy-app/
 COPY packages/happy-server/package.json packages/happy-server/
-COPY packages/happy-cli/package.json packages/happy-cli/
-COPY packages/happy-agent/package.json packages/happy-agent/
 COPY packages/happy-wire/package.json packages/happy-wire/
 
-# Workspace postinstall requirements
-COPY packages/happy-app/patches packages/happy-app/patches
+# Server prisma schema required for postinstall prisma generate
 COPY packages/happy-server/prisma packages/happy-server/prisma
-COPY packages/happy-cli/scripts packages/happy-cli/scripts
-COPY packages/happy-cli/tools packages/happy-cli/tools
 
-RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile && node patches/verify.cjs relay
+RUN SKIP_HAPPY_WIRE_BUILD=1 pnpm install --frozen-lockfile --filter happy-server... \
+  && SKIP_HAPPY_WIRE_BUILD=1 node scripts/postinstall.cjs \
+  && node patches/verify.cjs relay
 
 # Stage 2: copy source and type-check
 FROM deps AS builder

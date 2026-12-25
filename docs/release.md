@@ -126,6 +126,10 @@ E="$O.browser.json"
 
 ## 8989
 
+日常开发预览默认运行**轻量 live-dev 模式**（单 drop-in `~999999-happy-dev-live.conf` 调用 `scripts/release/launch-8989.py` 直连当前仓库 `packages/happy-app`，仅监听 `127.0.0.1:8989`、`EXPO_NO_DOTENV=1` 且限制工作区在 `~/code` 下，启用 Metro watch/HMR 与持久化缓存 `~/.cache/happy-dev-8989/metro-tmp`）。普通 Web 改动保存即秒级热更新，无需复制 4.21GB 副本；依赖或配置变动时在 Happy 仓执行 `pnpm run dev:8989:status` / `pnpm run dev:8989:restart` / `pnpm run dev:8989:reset`（或 `pnpm run dot:release -- --only 8989`）。
+
+以下为历史固定目录发布方式（仅在确需离线冻结 8989 副本时使用）：
+
 ```bash
 D=$(systemctl --user show happy-dev-8989.service --property=WorkingDirectory --value)
 OLD=$(basename "$(dirname "$(dirname "$D")")")

@@ -8,7 +8,9 @@ const config = getDefaultConfig(__dirname, {
 
 // Dot builds and tests get a new TMPDIR per run. Metro's disk cache would
 // otherwise be archived with the task and never be warm on the next export.
-if (process.env.HAPPY_TASK_ID || (process.env.CI && process.env.EXPO_NO_DOTENV === '1')) {
+// Local 8989 live dev mode (HAPPY_DEV_8989=1) intentionally keeps Metro's
+// persistent file-map and transform cache under its dedicated cache dir.
+if (process.env.HAPPY_DEV_8989 !== '1' && (process.env.HAPPY_TASK_ID || (process.env.CI && process.env.EXPO_NO_DOTENV === '1'))) {
   config.cacheStores = [];
   config.unstable_fileMapCacheManagerFactory = () => ({
     async read() { return null; },
@@ -21,11 +23,14 @@ if (process.env.HAPPY_TASK_ID || (process.env.CI && process.env.EXPO_NO_DOTENV =
 // Source: https://shopify.github.io/react-native-skia/docs/getting-started/installation/
 config.resolver.assetExts.push('wasm');
 
-// Exclude Tauri Rust build artifacts from Metro's file watcher.
+// Exclude Tauri Rust, native build outputs, and E2E artifact trees from Metro's file watcher.
 // Cargo writes/deletes transient files in src-tauri/target/debug/deps during
 // `tauri dev`, which crashes Metro's fallback watcher on Windows with ENOENT.
 config.resolver.blockList = [
   /[/\\]src-tauri[/\\]target[/\\].*/,
+  /[/\\]\.e2e-artifacts[/\\].*/,
+  /[/\\]android[/\\]app[/\\]build[/\\].*/,
+  /[/\\]ios[/\\]build[/\\].*/,
 ];
 
 // Force every preact / preact/hooks import (ESM or CJS, from any package) to

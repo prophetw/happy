@@ -9,9 +9,16 @@ import subprocess
 import time
 
 from artifacts import require, output, read, sha, digest, one
+import artifacts as a
 from main import PEER, git, inventory, write
 import preview
 import storage as s
+
+WIN_ASSET_RE = re.compile(
+    r'^happy-(?:client-worker|worker-wsl2-runtime)-(0\.5\.0-win-native\+[a-f0-9]{12})-(?:win-x64\.zip|linux-x64\.tar\.gz)$'
+)
+WIN_VER_RE = re.compile(r'0\.5\.0-win-native\+[a-f0-9]{12}')
+LIVE_8989_DROPIN_NAME = '~999999-happy-dev-live.conf'
 
 
 def directory(target, request):
@@ -440,10 +447,22 @@ def collect(args, automatic=False):
         return detail['removedBytes']
 
 
+def _web_asset_retention_days():
+    raw = os.environ.get('DOT_WEB_ASSET_RETENTION_DAYS', '30')
+    try:
+        days = int(raw)
+        if days >= 7:
+            return days
+    except (TypeError, ValueError):
+        pass
+    return 30
+
+
 def assets():
     """Only immutable JS from owned, retired TestLoop stages. Never touch downloads."""
     held, expired, live = set(), {}, {}
-    cutoff = time.time() - 400 * s.DAY
+    days = _web_asset_retention_days()
+    cutoff = time.time() - days * s.DAY
     if not s.TESTLOOP.exists():
         return {}
     for d in sorted(s.TESTLOOP.iterdir()):
@@ -495,7 +514,7 @@ def assets():
             else:
                 held.add(name)
     if not expired:
-        s.emit(path=str(s.LIVE / '_expo'), retained='无已退役超过 400 天的受管 JS')
+        s.emit(path=str(s.LIVE / '_expo'), retained=f'无已退役超过 {days} 天的受管 JS')
         return {}
     current = sha(s.LIVE / 'index.html')
     seen = {current}
@@ -537,8 +556,222 @@ def _latest_accepted_request(target):
     return candidates[0][1]
 
 
+def _scan_win_versions_in_file(path):
+    if not path.is_file() or path.is_symlink():
+        return set()
+    try:
+        text = path.read_bytes().decode('utf-8', errors='ignore')
+        return set(WIN_VER_RE.findall(text))
+    except OSError:
+        return set()
+
+
+def _scan_win_versions_from_html(html_path, web_root):
+    versions_found = set()
+    if not html_path.is_file() or html_path.is_symlink():
+        return versions_found
+    try:
+        html_bytes = html_path.read_bytes()
+    except OSError:
+        return versions_found
+    versions_found.update(WIN_VER_RE.findall(html_bytes.decode('utf-8', errors='ignore')))
+    for raw in re.findall(rb"""<script\b[^>]*?\ssrc=["']([^"']+)["']""", html_bytes, re.I):
+        src = raw.decode('utf-8', errors='ignore')
+        if src.startswith('/happy/'):
+            rel = src[len('/happy/'):]
+            bundle = (web_root / rel)
+            try:
+                if bundle.resolve(strict=True).is_relative_to(web_root.resolve(strict=True)):
+                    versions_found.update(_scan_win_versions_in_file(bundle))
+            except OSError:
+                pass
+    return versions_found
+
+
+def windows_web_assets(now=None):
+    """Rotate unreferenced static Windows download packs under LIVE/assets/windows by live + rollback + keep refs."""
+    now = time.time() if now is None else now
+    retention = s.failed_retention_seconds()
+    win_dir = s.LIVE / 'assets/windows'
+    jobs = {}
+    skipped = []
+    if not win_dir.is_dir() or win_dir.is_symlink():
+        return jobs, skipped
+    s.identity(win_dir)
+    live_root = s.LIVE.resolve(strict=True)
+    if not win_dir.resolve(strict=True).is_relative_to(live_root):
+        return jobs, skipped
+
+    # Collect all version -> files under assets/windows matching strict download filename contract.
+    by_version = {}
+    for entry in sorted(win_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        m = WIN_ASSET_RE.fullmatch(entry.name)
+        if not m:
+            continue
+        ver = m.group(1)
+        by_version.setdefault(ver, []).append(entry)
+    if not by_version:
+        return jobs, skipped
+
+    protected = set()
+    # 1. Current repo windowsRelease.json pinned downloads
+    try:
+        for fname in a.windows_downloads():
+            m = WIN_ASSET_RE.fullmatch(fname)
+            if m:
+                protected.add(m.group(1))
+    except Exception:
+        pass
+    # 2. Live index.html and its referenced JS bundles
+    protected.update(_scan_win_versions_from_html(s.LIVE / 'index.html', s.LIVE))
+    # 3. Non-retired TestLoop web receipts (target + rollbackTarget + cold-backup index.html)
+    if s.TESTLOOP.is_dir():
+        for d in sorted(s.TESTLOOP.iterdir()):
+            if not d.is_dir() or d.is_symlink() or (d / 'retired.json').exists():
+                continue
+            rpath = d / 'receipt.json'
+            if not rpath.is_file() or rpath.is_symlink():
+                continue
+            try:
+                r = read(rpath)
+                if r.get('component') != 'web':
+                    continue
+                protected.update(_scan_win_versions_from_html(d / 'index.html', s.LIVE))
+                retries = sorted(
+                    [f for f in d.iterdir() if f.is_file() and not f.is_symlink()
+                     and re.fullmatch(r'web-retry(?:-\d+)?\.json', f.name)],
+                    key=lambda f: int(mm.group(1)) if (mm := re.search(r'-(\d+)\.json$', f.name)) else 2,
+                )
+                eff = read(retries[-1]) if retries else r
+                for k in ('target', 'rollbackTarget'):
+                    for asset in (eff.get(k) or {}).get('assets', []):
+                        ap = asset.get('path', '')
+                        if ap.endswith('.js'):
+                            p = s.LIVE / ap
+                            try:
+                                if p.resolve(strict=True).is_relative_to(live_root):
+                                    protected.update(_scan_win_versions_in_file(p))
+                            except OSError:
+                                pass
+            except Exception:
+                # Fail-closed: if an active web receipt cannot be read, abort rotation safely.
+                skipped.append({'path': str(win_dir), 'reason': f'无法读取在用 Web 回执 {d.name}，跳过 Windows 静态包回收'})
+                return {}, skipped
+    # 4. Retained Windows handoffs under DOWNLOADS/windows still holding artifact/
+    win_dl = s.DOWNLOADS / 'windows'
+    if win_dl.is_dir() and not win_dl.is_symlink():
+        for d in sorted(win_dl.iterdir()):
+            if not d.is_dir() or d.is_symlink() or d.name == 'current':
+                continue
+            if not (d / 'artifact').is_dir():
+                continue
+            rel = d / 'release.json'
+            if rel.is_file() and not rel.is_symlink():
+                try:
+                    sha_val = read(rel).get('sourceSHA', '')
+                    if re.fullmatch(r'[a-f0-9]{40}', sha_val):
+                        protected.add('0.5.0-win-native+' + sha_val[:12])
+                except Exception:
+                    pass
+    # 5. Always keep newest keep_versions('windows') versions present in assets/windows
+    keep = keep_versions('windows')
+    ranked = sorted(
+        by_version.items(),
+        key=lambda item: max(f.lstat().st_mtime for f in item[1]),
+        reverse=True,
+    )
+    for ver, _ in ranked[:keep]:
+        protected.add(ver)
+
+    for ver, files in ranked:
+        if ver in protected:
+            continue
+        for f in files:
+            try:
+                require(f.resolve(strict=True) == f and f.is_relative_to(win_dir), '路径越界')
+                age = now - f.lstat().st_mtime
+                if age < retention:
+                    remain_h = round((retention - age) / 3600.0, 2)
+                    skipped.append({'path': str(f), 'reason': f'旧 Windows 静态包未满 24 小时（剩余约 {remain_h}h）'})
+                    continue
+                proof = s.fingerprint([f.name, ver, sha(f), 'windows-web-asset'])
+                jobs[f] = (proof, False, False)
+            except Exception as exc:
+                skipped.append({'path': str(f), 'reason': str(exc)})
+    return jobs, skipped
+
+
+def compress_retired_8989_manifests(apply=False, now=None):
+    """Losslessly gzip retired 8989 manifest.json files (>1 MiB, artifact & fixed dir already gone, >=24h)."""
+    now = time.time() if now is None else now
+    retention = s.failed_retention_seconds()
+    builds = s.STATE / '8989/builds'
+    saved_bytes = 0
+    estimated_bytes = 0
+    compressed_paths = []
+    skipped = []
+    if not builds.is_dir() or builds.is_symlink():
+        return {'reclaimedBytes': 0, 'estimatedBytes': 0, 'paths': [], 'skipped': []}
+    live_commit = s._live_8989_commit()
+    for d in sorted(builds.iterdir()):
+        if not d.is_dir() or d.is_symlink() or os.path.lexists(d / '.keep'):
+            continue
+        if os.path.lexists(d / 'artifact'):
+            continue
+        mf = d / 'manifest.json'
+        gz = d / 'manifest.json.gz'
+        if not mf.is_file() or mf.is_symlink() or gz.exists():
+            continue
+        try:
+            st = mf.lstat()
+            if st.st_size < 1024 * 1024 or st.st_nlink != 1:
+                continue
+            if now - st.st_mtime < retention:
+                continue
+            rel = d / 'release.json'
+            if rel.is_file() and not rel.is_symlink():
+                commit = read(rel).get('sourceSHA', '')
+                if commit and (commit == live_commit or (s.FIXED / commit).exists()):
+                    continue
+            s.private(d)
+            s.identity(mf)
+            est_saving = int(st.st_size * 0.85)
+            estimated_bytes += est_saving
+            if not apply:
+                compressed_paths.append(str(mf))
+                continue
+            raw = mf.read_bytes()
+            orig_sha = digest(raw)
+            packed = gzip.compress(raw, compresslevel=6, mtime=0)
+            require(digest(gzip.decompress(packed)) == orig_sha, '压缩回读校验失败')
+            tmp = d / f'.manifest.json.gz.{os.getpid()}.{time.time_ns()}.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(packed)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, gz)
+            finally:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+            mf.unlink()
+            saved_bytes += max(0, st.st_size - gz.stat().st_size)
+            compressed_paths.append(str(gz))
+        except Exception as exc:
+            skipped.append({'path': str(mf), 'reason': str(exc)})
+    return {
+        'reclaimedBytes': saved_bytes,
+        'estimatedBytes': estimated_bytes,
+        'paths': compressed_paths,
+        'skipped': skipped,
+    }
+
+
 def orphan_8989_releases(now=None):
-    """Select unactivated, unreferenced 8989 fixed release dirs left by rolled-back switches after >=24h."""
+    """Select unactivated, unreferenced 8989 fixed release dirs (or retired legacy fixed dirs when live-dev is active) after >=24h."""
     now = time.time() if now is None else now
     retention = s.failed_retention_seconds()
     jobs = {}
@@ -547,20 +780,86 @@ def orphan_8989_releases(now=None):
         return jobs, skipped
     s.identity(s.FIXED)
     state = preview.state()
+    if state.get('ActiveState') != 'active':
+        skipped.append({'path': str(s.FIXED), 'reason': '8989 服务未处于 active 状态，跳过孤立目录清理'})
+        return jobs, skipped
+
+    live_dev = s._is_8989_live_dev()
     wd = state.get('WorkingDirectory', '')
     m = re.fullmatch(re.escape(str(s.FIXED)) + r'/([a-f0-9]{40})/packages/happy-app', wd)
-    if not m or state.get('ActiveState') != 'active':
+    if not live_dev and not m:
         skipped.append({'path': str(s.FIXED), 'reason': '8989 在服基线不可验证，跳过孤立目录清理'})
         return jobs, skipped
-    live_commit = m.group(1)
+
     drops = state.get('DropInPaths', '').split()
+    target_dir = s.STATE / '8989'
+
+    if live_dev:
+        # Live-dev mode serves ~/code/happy directly; retire >=24h legacy fixed copies & their shadowed drop-ins.
+        if target_dir.is_dir():
+            for pending in target_dir.glob('*.pending'):
+                if not pending.with_suffix('.json').is_file():
+                    skipped.append({'path': str(s.FIXED), 'reason': f'存在未完成 8989 切换 {pending.name}'})
+                    return jobs, skipped
+        if not drops or Path(drops[-1]).name != LIVE_8989_DROPIN_NAME:
+            skipped.append({'path': str(s.FIXED), 'reason': '8989 live-dev drop-in 未处于最高优先级，保留历史固定目录'})
+            return jobs, skipped
+        live_drop = Path(drops[-1])
+        # Track newest receipt/published mtime per commit so recently switched releases still respect >=24h window.
+        commit_mtimes = {}
+        if target_dir.is_dir():
+            for f in target_dir.iterdir():
+                if f.is_file() and not f.is_symlink() and f.name.endswith('.json'):
+                    try:
+                        data = read(f)
+                        if isinstance(data, dict):
+                            for k in ('sourceSHA', 'restored'):
+                                v = data.get(k)
+                                if isinstance(v, str) and re.fullmatch(r'[a-f0-9]{40}', v):
+                                    commit_mtimes[v] = max(commit_mtimes.get(v, 0.0), f.lstat().st_mtime)
+                    except Exception:
+                        pass
+        for dest in sorted(s.FIXED.iterdir()):
+            if dest.is_symlink() or not dest.is_dir() or not re.fullmatch(r'[a-f0-9]{40}', dest.name):
+                continue
+            try:
+                _verify_8989_fixed_dir(dest)
+                generated_only(dest)
+                age_ref = max(
+                    dest.lstat().st_mtime,
+                    (dest / 'fixed-entry.sha256').lstat().st_mtime,
+                    commit_mtimes.get(dest.name, 0.0),
+                )
+                if now - age_ref < retention:
+                    remain_h = round((retention - (now - age_ref)) / 3600.0, 2)
+                    skipped.append({'path': str(dest), 'reason': f'历史固定 8989 副本未满 24 小时（剩余约 {remain_h}h）'})
+                    continue
+                git('merge-base', '--is-ancestor', dest.name, 'fork/main')
+                matched_drops = []
+                if preview.OVERLAYS.is_dir():
+                    expected_overlay = preview.overlay(dest)
+                    for conf in sorted(preview.OVERLAYS.glob('*.conf')):
+                        if conf.is_symlink() or not conf.is_file():
+                            continue
+                        if conf == live_drop or conf.name == LIVE_8989_DROPIN_NAME:
+                            continue
+                        if conf.read_text(errors='ignore') == expected_overlay:
+                            matched_drops.append(conf)
+                proof = s.fingerprint([dest.name, 'live-dev-retire-fixed', sha(dest / 'fixed-entry.sha256')])
+                for md in matched_drops:
+                    jobs[md] = (proof, False, False, False)
+                jobs[dest] = (proof, True, True, False)
+            except Exception as exc:
+                skipped.append({'path': str(dest), 'reason': f'历史固定 8989 副本未通过安全核验，保留：{exc}'})
+        return jobs, skipped
+
+    live_commit = m.group(1)
     drop_texts = [Path(p).read_text(errors='ignore') for p in drops if Path(p).is_file() and not Path(p).is_symlink()]
     if preview.OVERLAYS.is_dir():
         for conf in preview.OVERLAYS.glob('*.conf'):
             if conf.is_file() and not conf.is_symlink():
                 drop_texts.append(conf.read_text(errors='ignore'))
     referenced = {live_commit}
-    target_dir = s.STATE / '8989'
     if target_dir.is_dir():
         for f in target_dir.iterdir():
             if f.is_file() and not f.is_symlink() and (f.name.endswith('.json') or f.name.endswith('.pending')):
@@ -699,9 +998,13 @@ def redundant(target, now, skipped):
                         require(s.identity(dest) == pub['installed'] and
                                 inventory(dest, target == '8989') == read(out/'manifest.json'), '交付副本变化')
                     elif target == '8989':
-                        live = s._live_8989_commit()
-                        require(live and commit != live and not os.path.lexists(rec['drop']), '在服路径不明或覆盖仍引用')
-                        git('merge-base', '--is-ancestor', commit, live)
+                        if s._is_8989_live_dev():
+                            require(not os.path.lexists(rec['drop']), '8989 旧覆盖配置仍存在')
+                            git('merge-base', '--is-ancestor', commit, 'fork/main')
+                        else:
+                            live = s._live_8989_commit()
+                            require(live and commit != live and not os.path.lexists(rec['drop']), '在服路径不明或覆盖仍引用')
+                            git('merge-base', '--is-ancestor', commit, live)
                     else:
                         require((dest.parent.parent/'current').resolve(strict=True) != dest.parent and
                                 sha(dest.parent/'release.json') == seal, '交付路径不明')
@@ -749,10 +1052,23 @@ def _maintain(apply=False, now=None):
         installed = target in ('8989', 'windows')
         if not (s.STATE / target / 'builds').is_dir():
             continue
-        if target == '8989' and s.FIXED.is_dir() and len(list(s.FIXED.iterdir())) <= keep_versions(target):
-            summary['skipped'].append(dict(category=cat, reason='未超过 8989 保留上限'))
-            continue
+        if target == '8989':
+            if s._is_8989_live_dev():
+                summary['skipped'].append(dict(category=cat, reason='8989 已运行在 live-dev 模式，旧固定副本由 orphan-8989 按 24h 窗口核验回收'))
+                continue
+            if s.FIXED.is_dir() and len(list(s.FIXED.iterdir())) <= keep_versions(target):
+                summary['skipped'].append(dict(category=cat, reason='未超过 8989 保留上限'))
+                continue
         req = _latest_accepted_request(target)
+        if target == 'web' and req:
+            try:
+                rec = read(receipt('web', req))
+                live_index = s.LIVE / 'index.html'
+                if live_index.is_file() and sha(live_index) != rec['target']['indexSHA256']:
+                    summary['skipped'].append(dict(category=cat, request=req, reason='已有更新的 Web 在服发布，跳过旧已验收记录复查'))
+                    continue
+            except Exception:
+                pass
         if installed:
             try:
                 if target == 'windows':
@@ -862,10 +1178,16 @@ def _maintain(apply=False, now=None):
             orphan_jobs, skipped_orphans = orphan_8989_releases(now=now)
             for item in skipped_orphans:
                 summary['skipped'].append({'category': cat, **item})
-            for orphan_path in sorted(orphan_jobs):
+            # Group matching drop-ins together with their fixed dir so drop-in removal and dir removal stay atomic.
+            grouped_orphans = {}
+            for p_item, spec in orphan_jobs.items():
+                grouped_orphans.setdefault(spec[0], []).append(p_item)
+            removed_overlay = False
+            for proof_key in sorted(grouped_orphans):
+                group_paths = set(grouped_orphans[proof_key])
                 try:
                     detail = s.collect(
-                        lambda op=orphan_path: {k: v for k, v in orphan_8989_releases(now=now)[0].items() if k == op},
+                        lambda gp=group_paths: {k: v for k, v in orphan_8989_releases(now=now)[0].items() if k in gp},
                         automatic=apply,
                         return_details=True,
                     )
@@ -875,8 +1197,12 @@ def _maintain(apply=False, now=None):
                     summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
                     if detail['paths']:
                         summary['removedPaths'].setdefault(cat, []).extend(detail['paths'])
+                        if apply and detail['removedBytes'] > 0 and any(Path(x).parent == preview.OVERLAYS for x in detail['paths']):
+                            removed_overlay = True
                 except Exception as exc:
-                    summary['skipped'].append({'category': cat, 'path': str(orphan_path), 'reason': str(exc)})
+                    summary['skipped'].append({'category': cat, 'path': ','.join(str(x) for x in sorted(group_paths)), 'reason': str(exc)})
+            if removed_overlay:
+                preview.ctl('daemon-reload')
     except BlockingIOError:
         summary['skipped'].append({'category': cat, 'reason': '8989 发布锁被占用'})
     except Exception as exc:
@@ -897,7 +1223,7 @@ def _maintain(apply=False, now=None):
     except Exception as exc:
         summary['skipped'].append({'category': cat, 'reason': str(exc)})
 
-    # Web immutable JS assets (>400d retired)
+    # Web immutable JS assets (>30d retired)
     cat = 'web-assets'
     summary['reclaimedByCategory'][cat] = 0
     summary['estimatedByCategory'][cat] = 0
@@ -912,6 +1238,52 @@ def _maintain(apply=False, now=None):
                 summary['removedPaths'][cat] = detail['paths']
     except BlockingIOError:
         summary['skipped'].append({'category': cat, 'reason': 'Web 发布锁被占用'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # Static Windows download packs under LIVE/assets/windows (referenced + newest keep protected)
+    cat = 'windows-web-assets'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        with locks('web'):
+            win_jobs, win_skipped = windows_web_assets(now=now)
+            for item in win_skipped:
+                summary['skipped'].append({'category': cat, **item})
+            if win_jobs:
+                detail = s.collect(lambda: windows_web_assets(now=now)[0], automatic=apply, return_details=True)
+                summary['reclaimedByCategory'][cat] = detail['removedBytes']
+                summary['estimatedByCategory'][cat] = detail['estimatedBytes']
+                summary['reclaimedBytes'] += detail['removedBytes']
+                summary['estimatedReclaimableBytes'] += detail['estimatedBytes']
+                if detail['paths']:
+                    summary['removedPaths'][cat] = detail['paths']
+            elif not win_skipped:
+                summary['skipped'].append({'category': cat, 'reason': '无过期未引用 Windows 静态下载包'})
+    except BlockingIOError:
+        summary['skipped'].append({'category': cat, 'reason': 'Web 发布锁被占用'})
+    except Exception as exc:
+        summary['skipped'].append({'category': cat, 'reason': str(exc)})
+
+    # Lossless gzip compression of retired 8989 build manifests (>1 MiB, >=24h)
+    cat = '8989-manifests'
+    summary['reclaimedByCategory'][cat] = 0
+    summary['estimatedByCategory'][cat] = 0
+    try:
+        lock_file = s.STATE / '8989/release.lock'
+        lock_list = [lock_file] if lock_file.exists() else []
+        with s.locked(lock_list):
+            res = compress_retired_8989_manifests(apply=apply, now=now)
+            summary['reclaimedByCategory'][cat] = res['reclaimedBytes']
+            summary['estimatedByCategory'][cat] = res['estimatedBytes']
+            summary['reclaimedBytes'] += res['reclaimedBytes']
+            summary['estimatedReclaimableBytes'] += res['estimatedBytes']
+            if res['paths']:
+                summary['removedPaths'][cat] = res['paths']
+            for item in res['skipped']:
+                summary['skipped'].append({'category': cat, **item})
+    except BlockingIOError:
+        summary['skipped'].append({'category': cat, 'reason': '8989 发布锁被占用'})
     except Exception as exc:
         summary['skipped'].append({'category': cat, 'reason': str(exc)})
 

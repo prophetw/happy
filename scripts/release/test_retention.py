@@ -658,6 +658,149 @@ class Rotation(unittest.TestCase):
             self.assertEqual(repeat_summary['reclaimedByCategory']['failed-builds'], 0)
             self.assertEqual(repeat_summary['reclaimedByCategory']['orphan-8989'], 0)
 
+    def test_windows_web_assets_rotation_and_protection(self):
+        s.LIVE.mkdir(parents=True)
+        win_dir = s.LIVE / 'assets/windows'
+        win_dir.mkdir(parents=True)
+        (s.LIVE / '_expo/static/js/web').mkdir(parents=True)
+        now = 1_800_000_000.0
+        old_ts = now - 90_000
+        recent_ts = now - 3_600
+
+        vers = [f'0.5.0-win-native+{i:012x}' for i in range(1, 7)]
+        for idx, ver in enumerate(vers):
+            for fname in (
+                f'happy-client-worker-{ver}-win-x64.zip',
+                f'happy-worker-wsl2-runtime-{ver}-linux-x64.tar.gz',
+            ):
+                f = win_dir / fname
+                f.write_bytes(b'w' * 8192)
+                ts = recent_ts if idx == 5 else (old_ts + idx * 100)
+                os.utime(f, (ts, ts))
+        # Unrelated file in assets/windows must never be touched
+        other = win_dir / 'README-manual.txt'
+        other.write_text('keep')
+        os.utime(other, (old_ts, old_ts))
+
+        # Live index.html references JS bundle containing vers[0] (even though it's oldest!)
+        live_js = s.LIVE / '_expo/static/js/web/entry-live.js'
+        live_js.write_text(f'url="/happy/assets/windows/happy-client-worker-{vers[0]}-win-x64.zip"')
+        (s.LIVE / 'index.html').write_text('<script src="/happy/_expo/static/js/web/entry-live.js"></script>')
+
+        # Active non-retired TestLoop receipt references vers[1] in its rollbackTarget
+        rid = 'web-win-keep-1'
+        rdir = s.TESTLOOP / rid
+        rdir.mkdir(parents=True, mode=0o700)
+        rb_js = s.LIVE / '_expo/static/js/web/entry-rb.js'
+        rb_js.write_text(f'url="/happy/assets/windows/happy-client-worker-{vers[1]}-win-x64.zip"')
+        m.write(rdir / 'receipt.json', dict(
+            component='web', requestId=rid,
+            rollbackTarget=dict(assets=[dict(path='_expo/static/js/web/entry-rb.js')]),
+        ))
+
+        # Newest 3 (vers[3], vers[4], vers[5]) are kept by keep_versions('windows') == 3.
+        # Only vers[2] is unreferenced, older than newest 3, and >= 24h!
+        with patch.object(r.a, 'windows_downloads', return_value={}):
+            jobs, skipped = r.windows_web_assets(now=now)
+            names = {p.name for p in jobs}
+            self.assertEqual(names, {
+                f'happy-client-worker-{vers[2]}-win-x64.zip',
+                f'happy-worker-wsl2-runtime-{vers[2]}-linux-x64.tar.gz',
+            })
+            # Apply via s.collect and verify idempotency
+            removed = s.collect(lambda: r.windows_web_assets(now=now)[0], automatic=True)
+            self.assertGreater(removed, 0)
+            for kept_v in (vers[0], vers[1], vers[3], vers[4], vers[5]):
+                self.assertTrue((win_dir / f'happy-client-worker-{kept_v}-win-x64.zip').exists(), kept_v)
+            self.assertTrue(other.exists())
+            self.assertEqual(r.windows_web_assets(now=now)[0], {})
+
+    def test_happy_build_full_dir_cleanup_and_live_dev_8989_retire_and_manifest_gzip(self):
+        import gzip
+        now = 1_800_000_000.0
+        old_ts = now - 90_000
+        # 1. Clean happy-build-* temp clone (even after node_modules removed, with broken internal pnpm symlink + .git)
+        win_builds = s.STATE / 'windows/builds'
+        win_builds.mkdir(parents=True, mode=0o700)
+        (s.STATE / 'windows/release.lock').touch()
+        hb = win_builds / 'happy-build-abcd1234'
+        src = hb / 'src'
+        (src / '.git').mkdir(parents=True, mode=0o700)
+        hb.chmod(0o700)
+        (src / 'packages/a/node_modules/.bin').mkdir(parents=True)
+        (src / 'file.ts').write_bytes(b'x' * 8192)
+        os.symlink('../../../node_modules/missing-bin', src / 'packages/a/node_modules/.bin/tool')
+        os.utime(src, (old_ts, old_ts))
+        os.utime(hb, (old_ts, old_ts))
+
+        def fake_git(cmd, *args, cwd=None):
+            if cmd == 'rev-parse':
+                return '1' * 40
+            if cmd == 'remote':
+                return str(m.ROOT)
+            return ''
+
+        with patch.object(m, 'git', side_effect=fake_git):
+            jobs, skipped = s.failed_builds(['windows'], now=now)
+            self.assertIn(hb, jobs, skipped)
+            removed = s.collect(lambda: s.failed_builds(['windows'], now=now)[0], automatic=True)
+            self.assertGreater(removed, 0)
+            self.assertFalse(hb.exists())
+
+        # 2. Live-dev 8989 retires >=24h legacy fixed dirs + shadowed drop-in while protecting ~999999-happy-dev-live.conf
+        #    and losslessly gzips retired >1 MiB manifest.json
+        s.FIXED.mkdir(exist_ok=True)
+        p.OVERLAYS.mkdir(exist_ok=True)
+        for lock in [self.root/'workspace-gray-x/happy-workspace-owner-8989-release.lock',
+                     self.root/'happy-web-static-publish.lock', self.root/'testloop-release-switch.lock']:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch()
+        old_rev = 'a' * 40
+        rec_rev = 'b' * 40
+        for rev, ts in ((old_rev, old_ts), (rec_rev, now - 3600)):
+            d = s.FIXED / rev
+            d.mkdir(mode=0o700)
+            (d / 'file').write_bytes(b'y' * 8192)
+            (d / 'source-sha').write_text(rev + '\n')
+            (d / 'fixed-entry.sha256').write_text(m.sha(d / 'file') + '  file\n')
+            os.utime(d / 'fixed-entry.sha256', (ts, ts))
+            os.utime(d, (ts, ts))
+        old_drop = p.OVERLAYS / '~000010-old.conf'
+        old_drop.write_text(p.overlay(s.FIXED / old_rev))
+        live_drop = p.OVERLAYS / '~999999-happy-dev-live.conf'
+        live_drop.write_text('[Service]\nWorkingDirectory=/repo/packages/happy-app\n')
+
+        # Retired 8989 build with large >1 MiB manifest.json and no artifact/fixed dir
+        b_dir = s.STATE / '8989/builds/quick-8989-cccccccccccc'
+        b_dir.mkdir(parents=True, mode=0o700)
+        big_manifest = json.dumps([{'path': f'f{i}.js', 'sha256': '0'*64} for i in range(18000)]).encode()
+        self.assertGreater(len(big_manifest), 1024 * 1024)
+        (b_dir / 'manifest.json').write_bytes(big_manifest)
+        m.write(b_dir / 'release.json', dict(target='8989', sourceSHA='c'*40))
+        os.utime(b_dir / 'manifest.json', (old_ts, old_ts))
+
+        fake_live_state = {
+            'ActiveState': 'active',
+            'WorkingDirectory': str((m.ROOT / 'packages/happy-app').resolve()),
+            'ExecStart': f'/usr/bin/python3 -I -B {m.ROOT}/scripts/release/launch-8989.py',
+            'DropInPaths': f'{old_drop} {live_drop}',
+            'MainPID': str(os.getpid()),
+        }
+        with patch.object(p, 'state', return_value=fake_live_state), \
+             patch.object(p, 'ctl', return_value=''), \
+             patch.object(s, '_is_8989_live_dev', return_value=True), \
+             patch.object(s, 'output', return_value=''):
+            res = r.maintain(apply=True, now=now)
+            self.assertFalse((s.FIXED / old_rev).exists())
+            self.assertFalse(old_drop.exists())
+            self.assertTrue((s.FIXED / rec_rev).exists())
+            self.assertTrue(live_drop.exists())
+            self.assertFalse((b_dir / 'manifest.json').exists())
+            self.assertTrue((b_dir / 'manifest.json.gz').is_file())
+            self.assertEqual(gzip.decompress((b_dir / 'manifest.json.gz').read_bytes()), big_manifest)
+            self.assertGreater(res['reclaimedByCategory']['8989-manifests'], 500_000)
+            self.assertTrue(any(x['category'] == 'release:8989' and 'live-dev' in x['reason'] for x in res['skipped']))
+
 
 if __name__ == '__main__':
     unittest.main()

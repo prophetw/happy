@@ -336,7 +336,7 @@ def _symlink_within(p, root, allow_broken=False):
         return literal.is_relative_to(root)
 
 
-def snapshot(path, links=False, allow_hardlinks=False, allow_broken_internal_links=False):
+def snapshot(path, links=False, allow_hardlinks=False, allow_broken_internal_links=False, allow_git=False):
     """Allocated blocks, rejecting shared files (unless allow_hardlinks for verified releases), links outside, junctions and special files."""
     dev = identity(path)[0]
     records, size = {}, 0
@@ -344,7 +344,7 @@ def snapshot(path, links=False, allow_hardlinks=False, allow_broken_internal_lin
     def visit(p):
         nonlocal size
         s = p.lstat()
-        require(s.st_dev == dev and s.st_uid == os.getuid() and p.name != '.git', '跨设备、Git 或归属未知')
+        require(s.st_dev == dev and s.st_uid == os.getuid() and (allow_git or p.name != '.git'), '跨设备、Git 或归属未知')
         if stat.S_ISDIR(s.st_mode):
             for child in p.iterdir():
                 visit(child)
@@ -394,11 +394,13 @@ def fingerprint(value):
 
 
 def _job_flags(spec):
-    if len(spec) == 4:
+    if len(spec) == 5:
         return spec
+    if len(spec) == 4:
+        return spec[0], spec[1], spec[2], spec[3], False
     if len(spec) == 3:
-        return spec[0], spec[1], spec[2], False
-    return spec[0], spec[1], False, False
+        return spec[0], spec[1], spec[2], False, False
+    return spec[0], spec[1], False, False, False
 
 
 def _shared_reclaimable(snapshots):
@@ -419,8 +421,8 @@ def collect(plan, approval=None, automatic=False, return_details=False):
     idle(jobs)
     snapshots = {}
     for p, spec in jobs.items():
-        _, links, hardlinks, broken_links = _job_flags(spec)
-        snapshots[p] = snapshot(p, links, hardlinks, broken_links)
+        _, links, hardlinks, broken_links, allow_git = _job_flags(spec)
+        snapshots[p] = snapshot(p, links, hardlinks, broken_links, allow_git)
     token = fingerprint([(str(p), jobs[p], snapshots[p][0], snapshots[p][1]) for p in sorted(jobs)])
     estimated = sum(size for _, size, _ in snapshots.values()) + _shared_reclaimable(snapshots)
     for p, (_, size, _) in snapshots.items():
@@ -431,14 +433,14 @@ def collect(plan, approval=None, automatic=False, return_details=False):
     require(automatic or approval == token, '计划过时')
     require(plan() == jobs, '回执、版本或引用变化')
     for p, spec in jobs.items():
-        _, links, hardlinks, broken_links = _job_flags(spec)
-        require(snapshot(p, links, hardlinks, broken_links)[:2] == snapshots[p][:2], '路径身份或内容变化')
+        _, links, hardlinks, broken_links, allow_git = _job_flags(spec)
+        require(snapshot(p, links, hardlinks, broken_links, allow_git)[:2] == snapshots[p][:2], '路径身份或内容变化')
     idle(jobs)
     start, removed = free(), 0
     removed_paths = []
     try:
         for p, (records, _, _) in snapshots.items():
-            _, _, hardlinks, _ = _job_flags(jobs[p])
+            _, _, hardlinks, _, _ = _job_flags(jobs[p])
             removed += erase(p, records, hardlinks)
             removed_paths.append(str(p))
     finally:
@@ -486,6 +488,30 @@ def _live_8989_commit():
         return None
 
 
+def _is_8989_live_dev():
+    """Return True iff happy-dev-8989.service is actively serving the local repo in live-dev mode."""
+    try:
+        import preview
+        from artifacts import ROOT
+        st = preview.state()
+        expected_wd = (ROOT / 'packages/happy-app').resolve(strict=True)
+        if st.get('ActiveState') != 'active':
+            return False
+        if st.get('WorkingDirectory', '') != str(expected_wd):
+            return False
+        if 'scripts/release/launch-8989.py' not in st.get('ExecStart', ''):
+            return False
+        pid = st.get('MainPID', '')
+        if not pid.isdigit() or int(pid) <= 0:
+            return False
+        proc = Path('/proc', pid)
+        if proc.stat().st_uid != os.getuid():
+            return False
+        return (proc / 'cwd').resolve(strict=True) == expected_wd
+    except Exception:
+        return False
+
+
 def _referenced_8989_commits():
     refs = set()
     try:
@@ -521,6 +547,7 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
     jobs = {}
     skipped = []
     live_8989 = None
+    live_dev_8989 = None
     refs_8989 = None
     for target in targets:
         builds = STATE / target / 'builds'
@@ -536,20 +563,24 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                 try:
                     src = d / 'src'
                     nm = src / 'node_modules'
-                    require(now - d.stat().st_mtime >= retention and not os.path.lexists(d / '.keep')
-                            and nm.is_dir() and (nm/'.modules.yaml').is_file(), '临时检出保留或无可退役依赖')
+                    children = {c.name for c in d.iterdir()}
+                    require(children == {'src'} and src.is_dir() and (src / '.git').is_dir()
+                            and not os.path.lexists(d / '.keep'), '临时检出结构不符或标记保留')
+                    latest_mtime = max(d.lstat().st_mtime, src.lstat().st_mtime)
+                    require(now - latest_mtime >= retention, '临时检出未满 24 小时')
                     private(d)
                     identity(src)
-                    identity(src/'.git')
+                    identity(src / '.git')
                     from main import git, ROOT
                     rev = git('rev-parse', 'HEAD', cwd=src)
-                    require(git('remote','get-url','origin',cwd=src) in
-                            (str(ROOT),str(HOME/'.local/share/happy-release-source')) and
-                            not git('status','--porcelain=v1','-uall',cwd=src) and
-                            not git('ls-files','node_modules',cwd=src), '临时构建来源或工作区状态不符')
-                    git('merge-base','--is-ancestor',rev,'fork/main')
+                    require(git('remote', 'get-url', 'origin', cwd=src) in
+                            (str(ROOT), str(HOME / '.local/share/happy-release-source')) and
+                            not git('status', '--porcelain=v1', '-uall', cwd=src), '临时构建来源或工作区状态不符')
+                    if nm.exists():
+                        require(not git('ls-files', 'node_modules', cwd=src), '临时构建跟踪了 node_modules')
+                    git('merge-base', '--is-ancestor', rev, 'fork/main')
                     idle([d])
-                    jobs[nm] = (fingerprint([identity(d), rev, sha(nm/'.modules.yaml')]), True, True)
+                    jobs[d] = (fingerprint([identity(d), identity(src), rev, 'happy-build-temp-clone']), True, True, True, True)
                 except Exception as exc:
                     skipped.append(dict(target=target, path=str(d), reason=str(exc)))
                 continue
@@ -613,15 +644,20 @@ def failed_builds(targets, now=None, record_interrupted=False, only=None, quick_
                         if meta.get('target') != target or not isinstance(sha_val, str) or not re.fullmatch(r'[a-f0-9]{40}', sha_val) or not d.name.endswith(sha_val[:12]):
                             skipped.append({'target': target, 'path': str(d), 'reason': 'release.json 缺少有效 sourceSHA，保留待核对'})
                             continue
+                        if live_dev_8989 is None:
+                            live_dev_8989 = _is_8989_live_dev()
                         if live_8989 is None:
                             live_8989 = _live_8989_commit()
                         if refs_8989 is None:
                             refs_8989 = _referenced_8989_commits()
-                        if not live_8989 or sha_val == live_8989 or sha_val in refs_8989:
-                            skipped.append({'target': target, 'path': str(d), 'reason': 'quick-8989 提交仍被引用或线上基线未知，保留待核对'})
-                            continue
                         from main import git
-                        git('merge-base', '--is-ancestor', sha_val, live_8989)
+                        if live_dev_8989:
+                            git('merge-base', '--is-ancestor', sha_val, 'fork/main')
+                        else:
+                            if not live_8989 or sha_val == live_8989 or sha_val in refs_8989:
+                                skipped.append({'target': target, 'path': str(d), 'reason': 'quick-8989 提交仍被引用或线上基线未知，保留待核对'})
+                                continue
+                            git('merge-base', '--is-ancestor', sha_val, live_8989)
                         proof = fingerprint([d.name, identity(d), identity(artifact), 'legacy-quick-8989'])
                         jobs[artifact] = (proof, True, True, True)
                         continue

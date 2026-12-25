@@ -167,6 +167,38 @@ class FailClosed(unittest.TestCase):
             self.assertTrue(res['needed'])
             self.assertEqual(res['reason'], 'lock_changed')
 
+    def test_launch_8989_workspace_boundary(self):
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location('launch_8989', a.ROOT / 'scripts/release/launch-8989.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            allowed = base / 'allowed'
+            evil_prefix = base / 'allowed-evil'
+            valid_ws = allowed / 'happy'
+            (valid_ws / 'packages/happy-app').mkdir(parents=True)
+            (valid_ws / 'packages/happy-app/package.json').write_text('{"name":"happy-app"}\n')
+            (valid_ws / 'patches').mkdir(parents=True)
+            (valid_ws / 'patches/verify.cjs').write_text('process.exit(0);\n')
+            (valid_ws / 'pnpm-lock.yaml').write_text('lock: 1\n')
+            (evil_prefix / 'packages/happy-app').mkdir(parents=True)
+            (evil_prefix / 'packages/happy-app/package.json').write_text('{"name":"evil"}\n')
+            (evil_prefix / 'patches').mkdir(parents=True)
+            (evil_prefix / 'patches/verify.cjs').write_text('process.exit(0);\n')
+            (evil_prefix / 'pnpm-lock.yaml').write_text('lock: 1\n')
+            escape_link = allowed / 'escape'
+            escape_link.symlink_to(evil_prefix)
+            with patch.dict(os.environ, {'HAPPY_DEV_8989_ALLOWED_ROOT': str(allowed)}):
+                self.assertEqual(mod._validate_workspace(valid_ws), valid_ws)
+                with self.assertRaises(ValueError):
+                    mod._validate_workspace(evil_prefix)
+                with self.assertRaises(ValueError):
+                    mod._validate_workspace(escape_link)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    mod._validate_workspace(allowed / 'missing-ws')
+
 
 def candidate(directory):
     # These tests operate on private copies and never rewrite the original.
