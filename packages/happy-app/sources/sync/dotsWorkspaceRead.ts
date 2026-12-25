@@ -255,7 +255,15 @@ export async function resolveDotProject(sessionId: string, workspaceId: string, 
 }
 
 const dotWorkReport = z.discriminatedUnion('status', [
-    z.object({ status: z.literal('ready'), markdown: z.string().max(48200), truncated: z.boolean() }).strict(),
+    z.object({
+        status: z.literal('ready'),
+        markdown: z.string().max(48200),
+        truncated: z.boolean(),
+        charOffset: z.number().int().nonnegative().optional(),
+        nextCharOffset: z.number().int().nonnegative().optional(),
+        totalChars: z.number().int().nonnegative().optional(),
+        hasMore: z.boolean().optional(),
+    }).strict(),
     z.object({ status: z.literal('waiting') }).strict(),
     z.object({ status: z.literal('unavailable') }).strict(),
 ]);
@@ -264,9 +272,18 @@ const workReportReply = z.object({ schemaVersion: z.literal(1), action: z.litera
     taskId: z.string().uuid(), report: dotWorkReport }).strict();
 export type DotWorkReportData = z.infer<typeof dotWorkReport>;
 export type DotWorkReportRequest = Pick<z.infer<typeof workReportReply>, 'workspaceId' | 'dotId' | 'dotSessionId' | 'taskId'>;
+export type DotWorkReportOptions = { paged?: true; charOffset?: number; maxChars?: number };
 
-export async function readDotWorkReport(sessionId: string, requestId: string, binding: DotWorkReportRequest) {
-    const reply = await requestWorkspaceRead(sessionId, { schemaVersion: 1, action: 'work-report', requestId, ...binding }, 20_000);
+export async function readDotWorkReport(sessionId: string, requestId: string, binding: DotWorkReportRequest, options?: DotWorkReportOptions) {
+    const reply = await requestWorkspaceRead(sessionId, {
+        schemaVersion: 1,
+        action: 'work-report',
+        requestId,
+        ...binding,
+        ...(options?.paged ? { paged: true as const } : {}),
+        ...(options?.charOffset !== undefined ? { charOffset: options.charOffset } : {}),
+        ...(options?.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
+    }, 20_000);
     const parsed = workReportReply.safeParse(reply);
     if (!parsed.success || parsed.data.requestId !== requestId || parsed.data.workspaceId !== binding.workspaceId
         || parsed.data.dotId !== binding.dotId || parsed.data.dotSessionId !== binding.dotSessionId || parsed.data.taskId !== binding.taskId) {

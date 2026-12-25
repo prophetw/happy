@@ -3,7 +3,7 @@ import { Journal, hash, type RecordEntry } from './journal';
 import { ControlError, type MessagePage, type Transport } from './relay';
 import type { DecryptedSession } from '../api';
 import { launchAgents, taskOptionsSchema } from './rest/options';
-import { obj, projectMessage, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
+import { extractTurnToolSeq, obj, projectMessage, readLatestTurn, readTurnResult, type TurnWindow } from './sessionRead';
 import { projectSessionSleep } from '@slopus/happy-wire';
 import { isAbsoluteSystemPath } from './rest/pathUtils';
 
@@ -97,10 +97,10 @@ async function readPublicPage(
     cursor: number,
     limit: number,
     project: (row: MessagePage['messages'][number]) => ProjectedMessage,
-    options: { keep?: (message: PublicMessage) => boolean; stop?: (message: PublicMessage) => boolean } = {},
-): Promise<{ messages: PublicMessage[]; omittedCount: number; nextCursor: number; hasMore: boolean }> {
+    options: { keep?: (message: PublicMessage) => boolean; stop?: (message: PublicMessage) => boolean; turnToolID?: string } = {},
+): Promise<{ messages: PublicMessage[]; omittedCount: number; nextCursor: number; hasMore: boolean; lastToolSeq?: number }> {
     const messages: PublicMessage[] = [];
-    let omittedCount = 0, consumed = cursor, hasMore = false, scanned = 0;
+    let omittedCount = 0, consumed = cursor, hasMore = false, scanned = 0, lastToolSeq = 0;
     for (let rawPage = 0; rawPage < publicReadMaxRawPages && scanned < publicReadMaxRows; rawPage++) {
         const requestLimit = rawPage === 0 ? limit : Math.min(publicReadMaxRawPageSize, publicReadMaxRows - scanned);
         if (requestLimit <= 0) break;
@@ -112,6 +112,10 @@ async function readPublicPage(
             const row = page.messages[index]!;
             scanned++;
             consumed = row.seq;
+            if (options.turnToolID) {
+                const toolSeq = extractTurnToolSeq(row, options.turnToolID);
+                if (toolSeq && toolSeq > lastToolSeq) lastToolSeq = toolSeq;
+            }
             const projected = project(row);
             if (projected.kind === 'omitted') { omittedCount++; continue; }
             if (options.keep && !options.keep(projected)) continue;
@@ -126,7 +130,7 @@ async function readPublicPage(
         hasMore = page.hasMore;
         if (!page.hasMore) break;
     }
-    return { messages, omittedCount, nextCursor: consumed, hasMore };
+    return { messages, omittedCount, nextCursor: consumed, hasMore, ...(lastToolSeq ? { lastToolSeq } : {}) };
 }
 
 export class AutomationControl {
@@ -273,7 +277,7 @@ export class AutomationControl {
                 'options.list': ['machineID'],
                 'sessions.send': ['sessionID', 'taskID', 'text'], 'sessions.cancel': ['sessionID', 'taskID'],
                 'sessions.status': ['sessionID', 'taskID', 'cursor', 'limit', 'view'], 'sessions.logs': ['sessionID', 'taskID', 'cursor', 'limit'],
-                'sessions.result': ['sessionID', 'taskID', 'cursor', 'limit', 'turnID', 'view'],
+                'sessions.result': ['sessionID', 'taskID', 'cursor', 'limit', 'turnID', 'view', 'char_offset', 'max_chars'],
             };
             const allowed = ['version', 'method', 'requestID', ...fields[req.method]];
             if (Object.keys(req).some(k => !allowed.includes(k))) throw new ControlError('INVALID_REQUEST');
@@ -330,15 +334,21 @@ export class AutomationControl {
             const requestedTurn = method === 'sessions.result' ? id(req.turnID) : undefined;
             const session = await this.session(sessionID!);
             const cursor = integer(req.cursor, 0, Number.MAX_SAFE_INTEGER), limit = integer(req.limit, 100, 500);
+            const hasCharPaging = req.char_offset !== undefined || req.max_chars !== undefined;
             if (!limit || req.view !== undefined && (req.view !== 'compact' || req.cursor !== undefined)) throw new ControlError('INVALID_REQUEST');
+            if (hasCharPaging && (method !== 'sessions.result' || req.view !== 'compact' || req.cursor !== undefined)) throw new ControlError('INVALID_REQUEST');
+            const charOffset = req.char_offset === undefined ? undefined : integer(req.char_offset, 0, 1_000_000);
+            const maxChars = req.max_chars === undefined ? undefined : integer(req.max_chars, 16_000, 16_000);
+            if (maxChars !== undefined && maxChars < 1) throw new ControlError('INVALID_REQUEST');
             const metadata = obj(session.metadata);
-            const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy';
+            const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy' || metadata.flavor === 'claude' || metadata.flavor === 'codex';
             if (req.view === 'compact') {
                 const read = this.transport.messagesBefore;
                 if (!read) throw new ControlError('COMPACT_READ_UNAVAILABLE');
                 const readBefore = (before: number, size: number) => read.call(this.transport, session, before, size);
                 if (requestedTurn) return { sessionID, turnID: requestedTurn, attribution: 'session_turn_only',
-                    ...await readTurnResult(readBefore, requestedTurn, includeServiceErrors && !this.resultWindow?.closeout, this.resultWindow) };
+                    ...await readTurnResult(readBefore, requestedTurn, includeServiceErrors && !this.resultWindow?.closeout, this.resultWindow,
+                        hasCharPaging ? { charOffset, maxChars } : undefined) };
                 const { turn, ...page } = await readLatestTurn(readBefore);
                 return { sessionID, ...await this.sessionStatus(session, true), turn: turn ?? { state: 'unknown' }, ...page };
             }
@@ -353,6 +363,7 @@ export class AutomationControl {
                         keep: message => 'turnID' in message && message.turnID === requestedTurn,
                         stop: message => message.kind === 'turn' && message.state !== 'running'
                             && message.seq === this.resultWindow?.cursor,
+                        turnToolID: requestedTurn,
                     });
                     const evidence = page.messages;
                     const end = evidence.find(m => m.kind === 'turn' && m.state !== 'running');
@@ -361,6 +372,7 @@ export class AutomationControl {
                         outcome: end?.kind === 'turn' ? end.state : 'unknown', messages: evidence,
                         ...(evidence.some(m => 'truncated' in m && m.truncated) ? { truncated: true } : {}),
                         ...(page.omittedCount ? { omittedCount: page.omittedCount } : {}),
+                        ...(page.lastToolSeq ? { lastToolSeq: page.lastToolSeq } : {}),
                         nextCursor: atEnd ? end.seq : page.nextCursor, hasMore: atEnd ? false : page.hasMore };
                 }
                 const page = await readPublicPage((after, size) => this.transport.messages(session, after, size), cursor, limit, project);

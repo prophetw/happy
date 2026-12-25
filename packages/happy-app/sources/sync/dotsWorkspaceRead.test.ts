@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ rpc: vi.fn() }));
 vi.mock('./apiSocket', () => ({ apiSocket: { sessionRPC: mocks.rpc } }));
-import { readDotDispatchOptions, readDotsWorkspace, readDotExecutionWork, resolveExecutionWork } from './dotsWorkspaceRead';
+import { readDotDispatchOptions, readDotsWorkspace, readDotExecutionWork, readDotWorkReport, resolveExecutionWork } from './dotsWorkspaceRead';
 const workspaceId = '11111111-1111-4111-8111-111111111111', requestId = '22222222-2222-4222-8222-222222222222';
 const request = { schemaVersion: 1 as const, workspaceId, requestId, action: 'list' as const };
 const snapshot = { schemaVersion: 1, workspaceId, requestId, revision: 1, ok: true, dots: [] };
@@ -106,4 +106,33 @@ it('validates a project catalog against the workspace, Dot and request, and reje
     mocks.rpc.mockResolvedValue({ schemaVersion: 1, workspaceId, requestId, dotId, ok: true, project: { ...project, selected: false } });
     await expect(resolveDotProject('workspace-session', workspaceId, requestId, dotId, 'different-machine', project.directory))
         .rejects.toThrow('dot_project_response_unconfirmed');
+});
+
+it('supports both legacy and bounded paged work-report reads while validating binding identity', async () => {
+    const dotId = '33333333-3333-4333-8333-333333333333';
+    const taskId = '44444444-4444-4444-8444-444444444444';
+    const binding = { workspaceId, dotId, dotSessionId: 'dot-session-1', taskId };
+    const baseReply = { schemaVersion: 1, action: 'work-report', requestId, ...binding, ok: true };
+
+    mocks.rpc.mockResolvedValue({ ...baseReply, report: { status: 'ready', markdown: 'legacy body', truncated: false } });
+    await expect(readDotWorkReport('workspace-session', requestId, binding)).resolves.toEqual({
+        status: 'ready', markdown: 'legacy body', truncated: false,
+    });
+    expect(mocks.rpc).toHaveBeenLastCalledWith('workspace-session', 'testloop-dots-read', {
+        schemaVersion: 1, action: 'work-report', requestId, ...binding,
+    });
+
+    mocks.rpc.mockResolvedValue({
+        ...baseReply,
+        report: { status: 'ready', markdown: 'chunk-1', truncated: true, charOffset: 0, nextCharOffset: 7, totalChars: 14, hasMore: true },
+    });
+    await expect(readDotWorkReport('workspace-session', requestId, binding, { paged: true, charOffset: 0, maxChars: 7 })).resolves.toEqual({
+        status: 'ready', markdown: 'chunk-1', truncated: true, charOffset: 0, nextCharOffset: 7, totalChars: 14, hasMore: true,
+    });
+    expect(mocks.rpc).toHaveBeenLastCalledWith('workspace-session', 'testloop-dots-read', {
+        schemaVersion: 1, action: 'work-report', requestId, ...binding, paged: true, charOffset: 0, maxChars: 7,
+    });
+
+    mocks.rpc.mockResolvedValue({ ...baseReply, taskId: dotId, report: { status: 'ready', markdown: 'wrong task', truncated: false } });
+    await expect(readDotWorkReport('workspace-session', requestId, binding, { paged: true })).rejects.toThrow('dots_work_report_unconfirmed');
 });

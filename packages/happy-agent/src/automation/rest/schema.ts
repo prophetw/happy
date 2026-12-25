@@ -141,8 +141,12 @@ export const querySchema = z.object({
     cursor: z.string().max(256).optional(), after_seq: z.coerce.number().int().nonnegative().optional(),
     limit: z.coerce.number().int().min(1).max(500).default(100), turnID: identifier.optional(),
 }).strict().refine(q => !(q.cursor !== undefined && q.after_seq !== undefined));
-export const sessionReadQuerySchema = querySchema.safeExtend({ view: z.literal('compact').optional() })
-    .refine(q => !q.view || q.cursor === undefined && q.after_seq === undefined);
+export const sessionReadQuerySchema = querySchema.safeExtend({
+    view: z.literal('compact').optional(),
+    char_offset: z.coerce.number().int().nonnegative().max(1_000_000).optional(),
+    max_chars: z.coerce.number().int().min(1).max(16_000).optional(),
+}).refine(q => !q.view || q.cursor === undefined && q.after_seq === undefined)
+  .refine(q => (q.char_offset === undefined && q.max_chars === undefined) || (q.view === 'compact' && q.cursor === undefined && q.after_seq === undefined));
 export class ApiError extends Error {
     constructor(readonly code: string, readonly status = 400, readonly dispatch?: 'not_sent') { super(code); }
 }

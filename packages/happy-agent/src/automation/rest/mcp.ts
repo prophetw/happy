@@ -23,7 +23,10 @@ export const toolContracts = {
     happy_send: { method: 'POST', schema: sendSchema.safeExtend({ sessionID: identifier }), route: (a: any) => `/sessions/${a.sessionID}/messages`, omit: 'sessionID' },
     happy_status: { method: 'GET', schema: z.object(events).strict(), route: (a: any) => `/sessions/${a.sessionID}/status`, query: true, omit: 'sessionID' },
     happy_events: { method: 'GET', schema: z.object(events).strict(), route: (a: any) => `/sessions/${a.sessionID}/events`, query: true, omit: 'sessionID' },
-    happy_result: { method: 'GET', schema: z.object({ ...events, turnID: identifier }).strict(), route: (a: any) => `/sessions/${a.sessionID}/result`, query: true, omit: 'sessionID' },
+    happy_result: { method: 'GET', schema: z.object({ ...events, turnID: identifier,
+        char_offset: z.number().int().nonnegative().max(1_000_000).optional(),
+        max_chars: z.number().int().min(1).max(16_000).optional(),
+    }).strict().refine(q => (q.char_offset === undefined && q.max_chars === undefined) || (q.after_seq === undefined && q.cursor === undefined)), route: (a: any) => `/sessions/${a.sessionID}/result`, query: true, omit: 'sessionID' },
     happy_cancel: { method: 'POST', schema: z.object({ sessionID: identifier, requestID: identifier, sendRequestID: identifier.optional(), queuedOnly: z.literal(true).optional() }).strict(), route: (a: any) => `/sessions/${a.sessionID}/cancel`, omit: 'sessionID' },
     happy_request_status: { method: 'GET', schema: z.object({ requestID: identifier }).strict(), route: (a: any) => `/requests/${a.requestID}`, omit: 'requestID' },
 } as const;
@@ -32,7 +35,7 @@ const toolDescriptions: Record<string, string> = {
     happy_remote_ref: 'Check a live branch on exactly one authorized Git remote without creating a task or using a project write slot. Use projectID from happy_projects, the configured remote name (for example github or origin), and a full refs/heads/... ref. Call separately for each requested remote. Use path to verify an exact repository-relative Git tree entry at the observed tip and ancestor (full commit SHA) to verify its reachability from that tip. Entry presence cannot establish that a specific commit was merged. Omit both fields for tip only. In resolved, entry null means absent and reachable false means the commit is outside the observed history. Report the checkedAt time, observed tip and any missing evidence. For a denied, unavailable or moved ref, do not substitute local HEAD, the checkout or a remote-tracking ref.',
     happy_create_task: 'Classify the requested outcome before creating a session. For a remote branch, push or merge question call happy_remote_ref with the named remote and ref before considering task creation. Answer ordinary questions directly. New tasks only support execution.mode="legacy" (default, authorized original checkout) and execution.mode="worktree" (explicit isolation starting from committed HEAD). Retired modes (read-only, inspect, integration, text) and their parameters (candidate, source, handoff) are rejected before dispatch. Investigation, development, testing and acceptance can run in the same ordinary session; keep execution mode separate from real permissionMode (use happy_options to verify model, effort and permissionMode, including real read-only permissions when requested). Ordinary writes can overlap in the original checkout; sequence known overlapping edits and do not create worktrees just to obtain another slot. In the send instruction, require preserving staged, unstaged and untracked user edits: no resetting, restoring, stashing, cleaning, or switching branches to clear existing work; if a required change overlaps user edits, report the conflict before overwriting. Report execution.reclaimPolicy from the confirmed create receipt when selecting a worktree. Create and send are separate operations; use a stable requestID for each and query the original receipt if an outcome is uncertain.',
     happy_status: 'Read the process, permission or input waits, and the latest observed turn. Pass only sessionID for the summary. To match a send receipt, check that the turn seq follows the send seq. Explicit after_seq/cursor pagination omits hidden placeholder rows and reports their count as omittedCount; advance with nextCursor while hasMore is true. Use happy_events for history.',
-    happy_result: 'Read a completed turn in one call. Pass only sessionID and the observed turnID so the Worker can assemble the text. If truncated is true, the compact read covered only part of the history or text. Explicit after_seq or cursor pagination omits hidden placeholder rows and reports omittedCount; continue with nextCursor while hasMore is true.',
+    happy_result: 'Read a completed turn in one call. Pass only sessionID and the observed turnID so the Worker can assemble the final reply. If truncated or hasMoreChars is true, pass char_offset=nextCharOffset (with optional max_chars<=16000) to page boundedly through the full original turn without widening single-message limits. Only page when concrete details needed for the user are missing; do not dump full long reports into context automatically. Explicit after_seq or cursor pagination omits hidden placeholder rows and reports omittedCount; continue with nextCursor while hasMore is true.',
     happy_events: 'Read event evidence by session and sequence for live progress or debugging. Hidden placeholder rows are omitted and counted in omittedCount; continue with nextCursor while hasMore is true.',
 };
 // Independent HTTP connections can overtake each other before gateway admission.
@@ -50,12 +53,13 @@ export async function callControlTool(client: ControlClient, grantID: string, na
     if ('query' in contract && contract.query) {
         const query = new URLSearchParams(Object.entries(values).filter(([,v]) => v !== undefined).map(([k,v]) => [k, String(v)] as [string, string]));
         if ((name === 'happy_status' || name === 'happy_result') && values.after_seq === undefined
-            && values.cursor === undefined && values.limit === undefined) {
+            && values.cursor === undefined && (values.limit === undefined || name === 'happy_result' && (values.char_offset !== undefined || values.max_chars !== undefined))) {
             const compact = new URLSearchParams(query);
             compact.set('view', 'compact');
             const result = await client.request('GET', route + '?' + compact, undefined, grantID);
             // A new MCP can be connected to a gateway or Worker that only knows the evidence page.
-            if (result?.ok !== false || !['INVALID_REQUEST', 'COMPACT_READ_UNAVAILABLE'].includes(result.error?.code)) return result;
+            if (result?.ok !== false || !['INVALID_REQUEST', 'COMPACT_READ_UNAVAILABLE'].includes(result.error?.code)
+                || values.char_offset !== undefined || values.max_chars !== undefined) return result;
         }
         if (query.size) route += '?' + query.toString().replaceAll('.', '%2E').replaceAll('+', '%20').replaceAll('*', '%2A');
     }

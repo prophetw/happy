@@ -28,12 +28,63 @@ export function redactValue(value: unknown): unknown {
 }
 
 const textLimit = 16_000;
+const turnSourceBudget = 256_000;
 const terminalStates = ['completed', 'partial', 'failed', 'cancelled'] as const;
 type TerminalState = typeof terminalStates[number];
 const isTerminal = (state: unknown): state is TerminalState => terminalStates.some(value => value === state);
 type Row = MessagePage['messages'][number];
 const position = (row: Pick<Row, 'id' | 'seq'>) => ({ messageID: row.id, seq: row.seq });
 type Position = ReturnType<typeof position>;
+
+export function isToolProtocolEvent(event: Record<string, unknown>): boolean {
+    return event.t === 'tool-call-start' || event.t === 'tool-call-update' || event.t === 'tool-call-end';
+}
+
+export function extractTurnToolSeq(row: Pick<Row, 'seq' | 'content'>, turnID: string): number | undefined {
+    const entry = sessionEvent(row.content);
+    if (!entry || entry.turnID !== turnID || !isToolProtocolEvent(entry.event)) return undefined;
+    return row.seq;
+}
+
+/** Slice a UTF-16 string without splitting a surrogate pair at either boundary. */
+export function sliceSafeUtf16(text: string, start: number, maxLength: number): { text: string; start: number; next: number } {
+    let from = Math.max(0, Math.min(start, text.length));
+    if (from > 0 && from < text.length) {
+        const code = text.charCodeAt(from);
+        if (code >= 0xdc00 && code <= 0xdfff) from++;
+    }
+    const maxEnd = Math.min(text.length, from + Math.max(0, maxLength));
+    let to = maxEnd;
+    if (to > from && to < text.length) {
+        const prev = text.charCodeAt(to - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) to--;
+    }
+    return { text: text.slice(from, to), start: from, next: to };
+}
+
+function sanitizeTextItemID(raw: unknown): string | undefined {
+    if (typeof raw !== 'string' || !raw) return undefined;
+    if (/^[A-Za-z0-9_:.\-]{1,256}$/.test(raw)) return raw;
+    return undefined;
+}
+
+function textProtocolMeta(body: Record<string, unknown>, event: Record<string, unknown>): {
+    textMode?: 'whole' | 'delta' | 'snapshot';
+    textItemID?: string;
+    textOffset?: number;
+} {
+    if (event.t !== 'text') return {};
+    const offset = event.textOffset;
+    const itemID = sanitizeTextItemID(body.codexItemId);
+    if (typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 && itemID) {
+        return {
+            textMode: event.textSnapshot === true ? 'snapshot' : 'delta',
+            textItemID: itemID,
+            textOffset: offset,
+        };
+    }
+    return { textMode: 'whole' };
+}
 
 function sessionEvent(content: unknown) {
     const record = obj(content), body = obj(record.content);
@@ -42,10 +93,41 @@ function sessionEvent(content: unknown) {
     return { body, event: obj(body.ev), turnID };
 }
 
-function textMessage(base: Position, turnID: string | undefined, text: string, incomplete = false) {
+type TextMessageMeta = {
+    textMode?: 'whole' | 'delta' | 'snapshot';
+    textItemID?: string;
+    textOffset?: number;
+    phase?: 'final' | 'progress';
+    serviceError?: true;
+    errorCode?: string;
+    failureKind?: ExecutorFailure['failureKind'];
+    retryable?: boolean;
+    retryAt?: string;
+    failureActions?: ExecutorFailure['actions'];
+};
+
+function textMessage(base: Position, turnID: string | undefined, text: string, incomplete = false, meta?: TextMessageMeta) {
     const redacted = redact(text);
-    return { ...base, kind: 'text' as const, turnID, text: redacted.slice(0, textLimit),
-        truncated: incomplete || text.length > textLimit || redacted.length > textLimit };
+    const sliced = sliceSafeUtf16(redacted, 0, textLimit);
+    const truncated = incomplete || text.length > sliced.text.length || redacted.length > sliced.text.length;
+    return {
+        ...base,
+        kind: 'text' as const,
+        turnID,
+        text: sliced.text,
+        truncated,
+        ...(meta?.textMode ? { textMode: meta.textMode } : {}),
+        ...(meta?.textItemID ? { textItemID: meta.textItemID } : {}),
+        ...(meta?.textOffset !== undefined ? { textOffset: meta.textOffset } : {}),
+        ...(redacted.length > sliced.text.length ? { textLength: redacted.length, charOffset: 0, nextCharOffset: sliced.next } : {}),
+        ...(meta?.phase ? { phase: meta.phase } : {}),
+        ...(meta?.serviceError ? { serviceError: true as const } : {}),
+        ...(meta?.errorCode ? { errorCode: meta.errorCode } : {}),
+        ...(meta?.failureKind ? { failureKind: meta.failureKind } : {}),
+        ...(meta?.retryable !== undefined ? { retryable: meta.retryable } : {}),
+        ...(meta?.retryAt ? { retryAt: meta.retryAt } : {}),
+        ...(meta?.failureActions?.length ? { failureActions: meta.failureActions } : {}),
+    };
 }
 type TextMessage = ReturnType<typeof textMessage>;
 
@@ -399,14 +481,18 @@ export function projectMessage(
             const explicit = event.t === 'service' ? executorFailureFieldsSchemaSafe(event) : undefined;
             const classified = serviceError(event, includeServiceErrors) ? classifyExecutorServiceError(event.text) : undefined;
             const failure = classified ?? explicit;
-            return { ...textMessage(position(row), turnID, event.text),
+            const protocolMeta = textProtocolMeta(entry.body, event);
+            return textMessage(position(row), turnID, event.text, false, {
+                ...protocolMeta,
                 ...(serviceError(event, includeServiceErrors) || explicit ? { serviceError: true as const } : {}),
-                ...(failure ? { errorCode: failure.errorCode, ...failureWireFields(failure) } : {}) };
+                ...(failure ? { errorCode: failure.errorCode, ...failureWireFields(failure) } : {}),
+            });
         }
     }
     const body = obj(obj(row.content).content);
     if (body.type === 'text' && typeof body.text === 'string') {
-        return { ...position(row), kind: 'text' as const, text: redact(body.text).slice(0, textLimit) };
+        const redacted = redact(body.text);
+        return { ...position(row), kind: 'text' as const, text: sliceSafeUtf16(redacted, 0, textLimit).text };
     }
     return { ...position(row), kind: 'omitted' as const };
 }
@@ -484,9 +570,21 @@ export async function readLatestTurn(readBefore: ReadBefore) {
     return { turn, nextCursor, messages: [], hasMore: false, truncated: limited };
 }
 
-type TextItem = { first: Position; snapshot?: string; chunks: Map<number, string>; incomplete: boolean };
+type TextItem = { first: Position; lastSeq: number; snapshot?: string; chunks: Map<number, string>; incomplete: boolean };
+type FullTurnText = {
+    position: Position;
+    lastSeq: number;
+    text: string;
+    incomplete: boolean;
+    serviceError?: true;
+    errorCode?: string;
+    failureKind?: ExecutorFailure['failureKind'];
+    retryable?: boolean;
+    retryAt?: string;
+    failureActions?: ExecutorFailure['actions'];
+};
 
-function assembleText(item: TextItem, turnID: string) {
+function assembleFullText(item: TextItem): FullTurnText {
     const snapshot = item.snapshot ?? '', parts = [snapshot];
     let offset = snapshot.length, incomplete = item.incomplete;
     for (const [start, text] of [...item.chunks].sort(([left], [right]) => left - right)) {
@@ -495,15 +593,30 @@ function assembleText(item: TextItem, turnID: string) {
         parts.push(text);
         offset += text.length;
     }
-    return textMessage(item.first, turnID, parts.join(''), incomplete);
+    return {
+        position: item.first,
+        lastSeq: item.lastSeq,
+        text: redact(parts.join('')),
+        incomplete,
+    };
 }
 
-export async function readTurnResult(readBefore: ReadBefore, turnID: string, includeServiceErrors: boolean, window?: TurnWindow) {
+export type TurnResultReadOptions = { charOffset?: number; maxChars?: number };
+
+export async function readTurnResult(
+    readBefore: ReadBefore,
+    turnID: string,
+    includeServiceErrors: boolean,
+    window?: TurnWindow,
+    options?: TurnResultReadOptions,
+) {
     const markers: { start?: TurnMessage; end?: TurnMessage } = {};
-    const items = new Map<string, TextItem>(), texts: TextMessage[] = [];
-    let sourceBudget = 128_000;
-    const retain = (text: string, offset = 0) => {
-        const retained = text.slice(0, Math.min(sourceBudget, Math.max(0, 2 * textLimit - offset)));
+    const items = new Map<string, TextItem>();
+    const fullTexts: FullTurnText[] = [];
+    let lastToolSeq = 0;
+    let sourceBudget = turnSourceBudget;
+    const retain = (text: string) => {
+        const retained = text.slice(0, Math.min(sourceBudget, text.length));
         sourceBudget -= retained.length;
         return retained;
     };
@@ -521,18 +634,34 @@ export async function readTurnResult(readBefore: ReadBefore, turnID: string, inc
             return false;
         }
         const { body, event } = entry;
+        if (isToolProtocolEvent(event)) {
+            if (row.seq > lastToolSeq) lastToolSeq = row.seq;
+            return false;
+        }
         if (typeof event.text !== 'string'
             || !(event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) return false;
         const itemID = body.codexItemId, offset = event.textOffset;
         if (event.t !== 'text' || typeof itemID !== 'string' || !itemID || typeof offset !== 'number'
             || !Number.isSafeInteger(offset) || offset < 0) {
             const text = retain(event.text);
-            texts.push(textMessage(position(row), turnID, text, text.length !== event.text.length));
+            const isService = serviceError(event, includeServiceErrors);
+            const explicit = event.t === 'service' ? executorFailureFieldsSchemaSafe(event) : undefined;
+            const classified = isService ? classifyExecutorServiceError(event.text) : undefined;
+            const failure = classified ?? explicit;
+            fullTexts.push({
+                position: position(row),
+                lastSeq: row.seq,
+                text: redact(text),
+                incomplete: text.length !== event.text.length,
+                ...(isService || explicit ? { serviceError: true as const } : {}),
+                ...(failure ? { errorCode: failure.errorCode, ...failureWireFields(failure) } : {}),
+            });
             return false;
         }
 
-        const item = items.get(itemID) ?? { first: position(row), chunks: new Map<number, string>(), incomplete: false };
+        const item = items.get(itemID) ?? { first: position(row), lastSeq: row.seq, chunks: new Map<number, string>(), incomplete: false };
         item.first = position(row);
+        if (row.seq > item.lastSeq) item.lastSeq = row.seq;
         items.set(itemID, item);
         // A snapshot supersedes earlier deltas for its item. In reverse order,
         // the only retained deltas are potential suffixes after the snapshot.
@@ -544,7 +673,7 @@ export async function readTurnResult(readBefore: ReadBefore, turnID: string, inc
             item.incomplete ||= duplicate !== event.text;
             return false;
         }
-        const text = retain(event.text, offset);
+        const text = retain(event.text);
         item.incomplete ||= text.length !== event.text.length;
         if (snapshot) item.snapshot = text;
         else if (text) item.chunks.set(offset, text);
@@ -553,27 +682,150 @@ export async function readTurnResult(readBefore: ReadBefore, turnID: string, inc
 
     if (!markers.end) {
         return { messages: markers.start ? [markers.start] : [], ready: false, outcome: 'unknown', nextCursor,
-            hasMore: false, truncated: limited || !!window };
+            hasMore: false, truncated: limited || !!window, ...(lastToolSeq ? { lastToolSeq } : {}) };
     }
-    for (const item of items.values()) texts.push(assembleText(item, turnID));
-    texts.sort((left, right) => right.seq - left.seq);
-    // The local digest can consume the complete bounded source without fitting the
-    // public compact response. Per-item truncation and incomplete offsets still fail.
-    let resultBudget = window?.closeout ? 128_000 : 48_000, truncated = limited || !markers.start;
+    for (const item of items.values()) fullTexts.push(assembleFullText(item));
+    const nonEmptyAscending = fullTexts
+        .filter(item => item.text.length > 0)
+        .sort((left, right) => left.position.seq - right.position.seq);
+
+    // Protocol-based distinction between intermediate pre-tool narration and final post-tool reply.
+    // Never guess from prose or drop real errors: keep service errors always, and keep earlier text
+    // whenever no non-empty text exists after the last tool event (e.g. failure/partial/no-tool turns).
+    const postToolReply = lastToolSeq > 0
+        ? nonEmptyAscending.filter(item => !item.serviceError && item.lastSeq > lastToolSeq && item.text.trim().length > 0)
+        : [];
+    const selectedItems = postToolReply.length > 0
+        ? nonEmptyAscending.filter(item => item.serviceError || item.lastSeq > lastToolSeq)
+        : nonEmptyAscending;
+
+    const baseTruncated = limited || !markers.start;
+    const anySelectedIncomplete = selectedItems.some(item => item.incomplete);
+    const fullText = selectedItems.map(item => item.text).join('\n\n');
+    const totalChars = fullText.length;
+    const explicitCharPaging = options?.charOffset !== undefined || options?.maxChars !== undefined;
+
+    if (explicitCharPaging) {
+        const requestedStart = options?.charOffset ?? 0;
+        const requestedLimit = Math.min(options?.maxChars ?? textLimit, textLimit);
+        const messages: (TurnMessage | TextMessage)[] = [];
+        if (markers.start) messages.push(markers.start);
+        let hasMoreChars = false;
+        let nextCharOffset: number | undefined;
+        let actualStart = requestedStart;
+        if (selectedItems.length > 0 && requestedStart < totalChars) {
+            const sliced = sliceSafeUtf16(fullText, requestedStart, requestedLimit);
+            actualStart = sliced.start;
+            hasMoreChars = sliced.next < totalChars;
+            if (hasMoreChars) nextCharOffset = sliced.next;
+            const anchor = selectedItems.at(-1)!;
+            const firstFailure = selectedItems.find(item => item.serviceError || item.errorCode);
+            messages.push({
+                ...anchor.position,
+                kind: 'text' as const,
+                turnID,
+                text: sliced.text,
+                truncated: hasMoreChars || anySelectedIncomplete,
+                textLength: totalChars,
+                charOffset: sliced.start,
+                ...(hasMoreChars ? { nextCharOffset: sliced.next } : {}),
+                phase: 'final' as const,
+                ...(firstFailure?.serviceError ? { serviceError: true as const } : {}),
+                ...(firstFailure?.errorCode ? { errorCode: firstFailure.errorCode } : {}),
+                ...(firstFailure?.failureKind ? { failureKind: firstFailure.failureKind } : {}),
+                ...(firstFailure?.retryable !== undefined ? { retryable: firstFailure.retryable } : {}),
+                ...(firstFailure?.retryAt ? { retryAt: firstFailure.retryAt } : {}),
+                ...(firstFailure?.failureActions?.length ? { failureActions: firstFailure.failureActions } : {}),
+            });
+        }
+        messages.push(markers.end);
+        messages.sort((left, right) => left.seq - right.seq);
+        return {
+            messages,
+            ready: true,
+            outcome: markers.end.state,
+            nextCursor,
+            hasMore: false,
+            truncated: baseTruncated || anySelectedIncomplete || hasMoreChars,
+            totalChars,
+            charOffset: actualStart,
+            ...(nextCharOffset !== undefined ? { nextCharOffset } : {}),
+            hasMoreChars,
+            ...(lastToolSeq ? { lastToolSeq } : {}),
+        };
+    }
+
+    // Standard view=compact: preserve complete multi-item output when within budget,
+    // and emit an exact contiguous prefix from charOffset=0 with nextCharOffset when exceeding
+    // single-item (16k), response budget (48k / 128k closeout), or message limit (98 / 500).
+    let resultBudget = window?.closeout ? 128_000 : 48_000;
+    let truncated = baseTruncated || anySelectedIncomplete;
     const messageLimit = window?.closeout ? relayPageSize : 98;
-    const messages: (TurnMessage | TextMessage)[] = [];
-    for (const message of texts) {
-        truncated ||= message.truncated;
-        if (!message.text) continue;
-        if (messages.length >= messageLimit || message.text.length > resultBudget) {
+    const emittedTexts: TextMessage[] = [];
+    for (const item of selectedItems) {
+        if (emittedTexts.length >= messageLimit || resultBudget <= 0) {
             truncated = true;
             break;
         }
-        messages.push(message);
-        resultBudget -= message.text.length;
+        const maxForItem = Math.min(textLimit, resultBudget);
+        if (item.text.length <= maxForItem) {
+            emittedTexts.push({
+                ...item.position,
+                kind: 'text' as const,
+                turnID,
+                text: item.text,
+                truncated: item.incomplete,
+                phase: 'final' as const,
+                ...(item.serviceError ? { serviceError: true as const } : {}),
+                ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+                ...(item.failureKind ? { failureKind: item.failureKind } : {}),
+                ...(item.retryable !== undefined ? { retryable: item.retryable } : {}),
+                ...(item.retryAt ? { retryAt: item.retryAt } : {}),
+                ...(item.failureActions?.length ? { failureActions: item.failureActions } : {}),
+            });
+            resultBudget -= item.text.length;
+        } else {
+            const sliced = sliceSafeUtf16(item.text, 0, maxForItem);
+            if (sliced.text.length > 0) {
+                emittedTexts.push({
+                    ...item.position,
+                    kind: 'text' as const,
+                    turnID,
+                    text: sliced.text,
+                    truncated: true,
+                    textLength: item.text.length,
+                    charOffset: 0,
+                    nextCharOffset: sliced.next,
+                    phase: 'final' as const,
+                    ...(item.serviceError ? { serviceError: true as const } : {}),
+                    ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+                    ...(item.failureKind ? { failureKind: item.failureKind } : {}),
+                    ...(item.retryable !== undefined ? { retryable: item.retryable } : {}),
+                    ...(item.retryAt ? { retryAt: item.retryAt } : {}),
+                    ...(item.failureActions?.length ? { failureActions: item.failureActions } : {}),
+                });
+            }
+            truncated = true;
+            break;
+        }
     }
+    const emittedJoinedLen = emittedTexts.map(m => m.text).join('\n\n').length;
+    const hasMoreChars = emittedJoinedLen < totalChars;
+    const messages: (TurnMessage | TextMessage)[] = [...emittedTexts];
     if (markers.start) messages.push(markers.start);
     messages.push(markers.end);
     messages.sort((left, right) => left.seq - right.seq);
-    return { messages, ready: true, outcome: markers.end.state, nextCursor, hasMore: false, truncated };
+    return {
+        messages,
+        ready: true,
+        outcome: markers.end.state,
+        nextCursor,
+        hasMore: false,
+        truncated: truncated || hasMoreChars,
+        totalChars,
+        charOffset: 0,
+        ...(hasMoreChars ? { nextCharOffset: emittedJoinedLen } : {}),
+        hasMoreChars,
+        ...(lastToolSeq ? { lastToolSeq } : {}),
+    };
 }

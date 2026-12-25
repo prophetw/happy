@@ -8,7 +8,7 @@ import { ApiError, type Connection, type sendSchema } from './schema';
 import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
 import { continuableTask, type QueueTask } from './taskQueue';
 import { claimContinuation, continuationLink, oldEndStateForTask, verifyManualTurn } from './turnContinuation';
-import { withWorkspaceAccess } from './taskWorkspaces';
+import { appendTaskCloseoutInstruction, withWorkspaceAccess } from './taskWorkspaces';
 
 type Entry = RecordEntry & {
     sessionID: string; sendRequestID: string; targetTurnID?: string; authorization: string;
@@ -222,7 +222,10 @@ export class TurnSteering {
             if (!link) return this.save(entry, 'failed', 'steer_target_changed');
             if (confirmed) return this.save(entry, 'delivered', 'continuation_confirmed');
             try {
-                const sent = await this.transport.send(current, link.localID!, body.text, body.model);
+                const sendText = appendTaskCloseoutInstruction(body.text, {
+                    skip: Boolean(workspace?.permanentReclaim || workspace?.execution.candidate || (workspace && !['legacy', 'worktree'].includes(workspace.execution.mode))),
+                });
+                const sent = await this.transport.send(current, link.localID!, sendText, body.model);
                 if (sent.seq > task.cursor && sent.id) return this.save(entry, 'delivered', 'continuation_submitted');
             } catch { /* Only the persisted Relay localId can resolve a lost response. */ }
             return this.receipt(entry);
