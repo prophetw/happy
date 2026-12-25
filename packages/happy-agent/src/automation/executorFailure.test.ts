@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { classifyExecutorServiceError, projectMessage } from './sessionRead';
+import { classifyExecutorServiceError, projectMessage, readTurnResult } from './sessionRead';
 
 const quotaText = 'Error: {"code":-32003,"message":"Quota exceeded: 429 too many requests (01a2a6de/01a2a6ad)"}';
 const serviceRow = (text: string, turnID = 'turn-1') => ({
@@ -93,4 +93,33 @@ it('normalizes real Codex, Claude Code and AGY provider failure formats into one
     expect(classifyAgyFailure('429 Too Many Requests: temporary rate limit', now))
         .toMatchObject({ errorCode: 'rateLimited', failureKind: 'rate_limit', retryable: true });
     expect(parseRetryAfter('Wed, 25 Dec 2026 06:00:00 GMT', now)).toBe('2026-12-25T06:00:00.000Z');
+});
+
+it('preserves service errors when includeSchedulingEvidence=true and in compact readTurnResult alongside partial output', async () => {
+    // Scheduling projection must NOT swallow service errors into turn-activity, while keeping ordinary service notes as turn-activity.
+    expect(projectMessage(serviceRow(quotaText), true, undefined, true, true)).toMatchObject({
+        kind: 'text', turnID: 'turn-1', serviceError: true, errorCode: 'usageLimitExceeded', failureKind: 'quota', retryable: true,
+    });
+    expect(projectMessage(serviceRow('⚠ Individual quota reached. Resets in 1h.'), true, undefined, true, true)).toMatchObject({
+        kind: 'text', turnID: 'turn-1', serviceError: true, errorCode: 'usageLimitExceeded', failureKind: 'quota',
+    });
+    expect(projectMessage(serviceRow('Model switched to gpt-5'), true, undefined, true, true)).toMatchObject({
+        kind: 'turn-activity', turnID: 'turn-1',
+    });
+
+    // Compact readTurnResult preserves both partial output emitted before quota and structured serviceError metadata.
+    const rows = [
+        { id: 'm-14', seq: 14, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'turn-1', ev: { t: 'turn-end', status: 'failed' } } } },
+        { id: 'm-13', seq: 13, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'turn-1', ev: { t: 'service', text: quotaText } } } },
+        { id: 'm-12', seq: 12, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'turn-1', ev: { t: 'text', text: 'Partial progress: edited module A' } } } },
+        { id: 'm-11', seq: 11, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'turn-1', ev: { t: 'turn-start' } } } },
+    ];
+    const compact = await readTurnResult(async () => ({ messages: rows, hasMore: false }), 'turn-1', true);
+    expect(compact.ready).toBe(true);
+    expect(compact.outcome).toBe('failed');
+    expect(compact.messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'text', text: 'Partial progress: edited module A' }),
+        expect.objectContaining({ kind: 'text', serviceError: true, errorCode: 'usageLimitExceeded', failureKind: 'quota', retryable: true }),
+    ]));
+    expect(compact.messages.find(m => m.kind === 'text' && m.text.includes('Partial progress'))).not.toHaveProperty('serviceError');
 });

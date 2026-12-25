@@ -29,7 +29,13 @@ const interrupted = (task: Work) => Boolean(task.turnID) && (
         task.reason === 'hosted_task_turn_interrupted'
         || task.reason === 'hosted_task_continuation_unverified'
         || task.reason === 'verification_required_awaiting_user'
+        || task.reason === 'input_required'
         || task.reason === 'usage_limit_exceeded'
+        || task.reason === 'rate_limited'
+        || task.reason === 'network_error'
+        || task.reason === 'model_error'
+        || task.reason === 'process_interrupted'
+        || task.canContinueInSession === true
     )
     || task.status === 'failed' && (task.canContinueInSession === true || Boolean(task.confirmableTurn))
 );
@@ -262,7 +268,7 @@ export function DotWorkSupplement({ dotSessionId, dot, task, current, input, ref
                 : '不支持即时补充时将排队，等本轮结束后处理；排队项需在工作详情核对后继续执行，不会自动投给无关轮次。'}</Text>
             {resume && task.retryAt && <Text testID="dot-recovery-time" style={muted}>
                 可信恢复时间：{formatRetryTime(task.retryAt)}
-                {retryFuture ? `（约剩 ${formatCountdown(retryMs - clock)}）` : '（已到达，可直接继续）'}
+                {retryFuture ? `（约剩 ${formatCountdown(retryMs - clock)}${task.failureKind === 'rate_limited' ? '，可直接点击「继续执行」立即重试' : ''}）` : '（已到达，可直接继续）'}
                 {!task.retryable ? ' · 该失败不可自动重试，仅支持手动继续' : ''}
             </Text>}
             {task.review && <Text accessibilityLiveRegion="polite" style={{ ...muted, color: colors.textDestructive }}>

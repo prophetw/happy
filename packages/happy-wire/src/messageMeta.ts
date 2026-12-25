@@ -32,6 +32,8 @@ export const MessageMetaSchema = z.object({
   // auto/workspace_write/read_only/full_access), so this stays open-ended.
   permissionMode: z.string().optional(),
   model: z.string().nullable().optional(),
+  /** When true, `model` overrides only this turn and restores the session's active model afterward. */
+  modelOneShot: z.boolean().optional(),
   modelProviderId: z.string().optional(),
   fallbackModel: z.string().nullable().optional(),
   customSystemPrompt: z.string().nullable().optional(),

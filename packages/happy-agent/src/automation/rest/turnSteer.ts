@@ -6,7 +6,7 @@ import { obj } from '../sessionRead';
 import { canonicalBody } from './auth';
 import { ApiError, type Connection, type sendSchema } from './schema';
 import type { LegacyCheck, TaskQueue, Workspace } from './taskQueue';
-import { continuableTask, type QueueTask } from './taskQueue';
+import { continuableTask, manualReview, terminalTask, type QueueTask } from './taskQueue';
 import { claimContinuation, continuationLink, oldEndStateForTask, verifyManualTurn } from './turnContinuation';
 import { appendTaskCloseoutInstruction, withWorkspaceAccess } from './taskWorkspaces';
 
@@ -177,6 +177,9 @@ export class TurnSteering {
             || task.workerID !== this.grant.workerID || task.authorization !== entry.authorization
             || !workspace || workspace.id !== task.workspaceID || workspace.grantID !== task.grantID
             || workspace.retirement || workspace.execution.candidate || workspace.sessionID !== task.sessionID) return reject();
+        if (this.queue.hotTasks().some(other => other.id !== task.id && other.sessionID === task.sessionID && !other.legacy
+            && (manualReview(other) || (!other.dispatched && !terminalTask(other) && other.order < task.order))))
+            return reject('hosted_task_review_pending');
         const prior = continuationLink(this.queue, task, task.turnID);
         if (prior) {
             await this.lookup(prior.operationID);

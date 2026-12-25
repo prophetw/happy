@@ -160,6 +160,7 @@ export const RECOVERABLE_FAILURE_REASONS = [
 export const recoverableBlockedReasons = new Set([
     'turn_interrupted_awaiting_user',
     'verification_required_awaiting_user',
+    'input_required',
     ...RECOVERABLE_FAILURE_REASONS,
 ]);
 const dormantBlockedReasons = new Set([
@@ -959,16 +960,17 @@ export class TaskQueue {
     }
     /** Reclaim only the same parked send. Never prepare, send or reorder it. */
     reacquireSleepLease(observed: QueueTask, checking: readonly LegacyCheck[]) {
-        return interruptedTask(observed) && !!this.claimNext(observed.workerID, checking, observed);
+        return interruptedTask(observed) && !!this.claimNext(observed.workerID, checking, observed, 'parked');
     }
-    // Check the same reservations as a parked send. The failed row stays terminal
+    // Check the same reservations as a parked send. The failed/blocked row stays in place
     // until the scheduler sees the linked successor, never requeue the old text.
     canResumeStopped(observed: QueueTask, checking: readonly LegacyCheck[]) {
-        return recoverableFailedTask(observed) && !!this.claimNext(observed.workerID, checking, observed);
+        return continuableTask(observed) && observed.sleepLease?.phase !== 'parked'
+            && !!this.claimNext(observed.workerID, checking, observed, 'cold');
     }
-    private claimNext(workerID: string | undefined, checking: readonly LegacyCheck[], wake?: QueueTask): QueueTask | null {
+    private claimNext(workerID: string | undefined, checking: readonly LegacyCheck[], wake?: QueueTask, wakeMode?: 'parked' | 'cold'): QueueTask | null {
         return this.transaction(s => {
-            const active = s.tasks.filter(occupiesSlot);
+            const active = s.tasks.filter(t => occupiesSlot(t) && (!wake || t.id !== wake.id));
             const workspaces=new Map(s.workspaces.map(w=>[w.id,w]));
             const project = (t: QueueTask) => {
                 const workspace=t.workspaceID ? workspaces.get(t.workspaceID) : undefined;
@@ -993,12 +995,14 @@ export class TaskQueue {
             // exactly the same reservations, review and quota checks under flock.
             if (wake) {
                 const current = s.tasks.find(t => t.id === wake.id);
-                const failed = recoverableFailedTask(wake);
+                const cold = wakeMode === 'cold';
                 if (!current || !continuableTask(current) || current.state !== wake.state || current.reason !== wake.reason
                     || current.fingerprint !== wake.fingerprint
                     || current.turnID !== wake.turnID || current.seq !== wake.seq || current.messageID !== wake.messageID || current.cursor !== wake.cursor
-                    || !failed && (current.sleepLease?.phase !== 'parked' || wake.sleepLease?.phase !== 'parked'
-                        || current.sleepLease.afterSeq !== wake.sleepLease.afterSeq || current.sleepLease.throughSeq !== wake.sleepLease.throughSeq)
+                    || (cold
+                        ? current.sleepLease?.phase === 'parked'
+                        : !interruptedTask(current) || current.sleepLease?.phase !== 'parked' || wake.sleepLease?.phase !== 'parked'
+                            || current.sleepLease.afterSeq !== wake.sleepLease.afterSeq || current.sleepLease.throughSeq !== wake.sleepLease.throughSeq)
                     || workspaces.get(current.workspaceID)?.stage !== 'ready' || workspaces.get(current.workspaceID)?.retirement
                     || reclaimRequestFenced(this.directory, current.workspaceID) || workspaceIdleCloseFenced(this.directory, current.workspaceID)) return null;
                 waiting.push(current);
@@ -1028,7 +1032,7 @@ export class TaskQueue {
                     defer(task, 'resource-wait'); reserved.push(...task.resources); continue;
                 }
                 if (wake && task.id === wake.id) {
-                    if (interruptedTask(task)) task.sleepLease!.phase = 'resumed';
+                    if (wakeMode === 'parked' && interruptedTask(task)) task.sleepLease!.phase = 'resumed';
                     return task;
                 }
                 if (wake || workerID && task.workerID !== workerID) {
@@ -1042,7 +1046,7 @@ export class TaskQueue {
                 return task;
             }
             return null;
-        }, !!wake && recoverableFailedTask(wake));
+        }, wakeMode === 'cold');
     }
     beginDispatch(id: string, checking: readonly LegacyCheck[]) {
         return this.transaction(s => {
@@ -1186,7 +1190,24 @@ export class TaskQueue {
         else if (t.reason === 'turn_interrupted_awaiting_user') recovery = t.sleepLease?.phase === 'parked'
             ? '原工作项与会话已保留。执行进程已休眠，执行资源已释放，唤醒前会重新申请资源。'
             : '当前执行轮次已暂停，原工作项与上下文已保留；请直接在执行会话中修正已授权权限或补充信息后发送继续。';
-        else if (t.reason === 'usage_limit_exceeded') recovery = '模型额度耗尽导致当前轮次失败，原会话与上下文已保留；补充额度后可继续或直接手动续跑。';
+        else if (t.reason === 'verification_required_awaiting_user' || t.reason === 'input_required') recovery = t.sleepLease?.phase === 'parked'
+            ? '等待验证或用户输入；执行进程已休眠并释放执行资源，补充后可直接继续执行。'
+            : '当前执行需要额外验证或补充输入，原工作项与上下文已保留；补充信息后可直接继续执行。';
+        else if (t.reason === 'usage_limit_exceeded') recovery = t.sleepLease?.phase === 'parked'
+            ? '模型额度耗尽导致当前轮次暂停，原会话已休眠并释放执行资源；额度恢复或切换模型后可继续执行。'
+            : '模型额度耗尽导致当前轮次暂停，原会话与上下文已保留；额度恢复或切换模型后可继续执行。';
+        else if (t.reason === 'rate_limited') recovery = t.sleepLease?.phase === 'parked'
+            ? '请求暂时触发限流或过载，原会话已休眠并释放执行资源；可稍后或立即继续执行。'
+            : '请求暂时触发限流或过载，原会话与上下文已保留；可等待倒计时或立即继续执行。';
+        else if (t.reason === 'network_error') recovery = t.sleepLease?.phase === 'parked'
+            ? '执行端连接异常导致轮次暂停，原会话已休眠并释放执行资源；网络恢复后可继续执行。'
+            : '执行端连接异常导致轮次暂停，原会话与上下文已保留；网络恢复后可继续执行。';
+        else if (t.reason === 'model_error') recovery = t.sleepLease?.phase === 'parked'
+            ? '当前模型返回服务异常，原会话已休眠并释放执行资源；可切换模型或重试继续执行。'
+            : '当前模型返回服务异常，原会话与上下文已保留；可切换模型或重试继续执行。';
+        else if (t.reason === 'process_interrupted') recovery = t.sleepLease?.phase === 'parked'
+            ? '执行进程中断导致轮次未完成，原会话已休眠并释放执行资源；可直接继续执行。'
+            : '执行进程中断导致轮次未完成，原会话与上下文已保留；可直接继续执行。';
         else if (t.reason === 'manual_turn_completed_review_required') recovery = '入队后会话已完成人工继续轮次，为防重复执行或部署已暂停自动派发；请在工作详情核对后确认已人工完成、取消未派发任务或继续执行。';
         else if (t.reason === 'manual_turn_interrupted_review_required') recovery = '入队后会话中的人工继续轮次失败或中断，为防现场冲突已暂停自动派发；请在工作详情核对后取消未派发任务或继续执行。';
         else if (t.reason === 'merged_into_target_send') recovery = '补充要求已合并至原排队交办，不重复派发。';
@@ -1198,6 +1219,10 @@ export class TaskQueue {
         return { requestID: t.requestID, taskID: t.id, queueID: t.id, sessionID: t.sessionID,
             state: t.state === 'cancelled' ? 'cancelled' : t.seq !== undefined ? 'submitted' : t.state,
             executionState: t.state, executionDispatched: t.dispatched, queueReason: t.reason,
+            ...(t.failureKind ? { failureKind: t.failureKind } : {}),
+            ...(t.retryable !== undefined ? { retryable: t.retryable } : {}),
+            ...(t.retryAt ? { retryAt: t.retryAt } : {}),
+            ...(t.failureActions?.length ? { failureActions: t.failureActions } : {}),
             ...(structuredBlockers.length ? { blockers: structuredBlockers } : {}),
             ...(!t.legacy ? { timing: { admittedAt: t.createdAt, resourceAt: t.dispatched ? t.resourceAt : undefined, startedAt: t.startedAt, endedAt: t.endedAt } } : {}),
             ...(t.dispatched && ['failed','cancelled'].includes(t.state)

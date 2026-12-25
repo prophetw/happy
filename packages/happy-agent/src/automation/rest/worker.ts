@@ -1126,7 +1126,7 @@ export class ScopedWorker {
                                 if (failure) applyFailure(failure);
                                 else boundFailureCode = message.errorCode;
                                 if (message.errorCode === 'usageLimitExceeded') boundQuotaFailure = true;
-                            } else if (typeof message.text === 'string') {
+                            } else if ('serviceError' in message && message.serviceError === true && typeof message.text === 'string') {
                                 const classified = classifyExecutorServiceError(message.text);
                                 if (classified) lastTextFailure = { turnID: message.turnID, seq: message.seq, failure: classified };
                             }
@@ -1200,8 +1200,7 @@ export class ScopedWorker {
                         } else {
                             const stoppedTask = t.state === 'failed'
                                 && (t.reason === 'process_stopped_without_result' || t.reason === 'execution_stopped');
-                            const continuedFromFailure = t.state === 'failed'
-                                && (t.reason === 'turn_failed' || t.reason === 'partial_success' || stoppedTask);
+                            const continuedFromFailure = continuableTask(t);
                             const endBoundary = Math.max(boundTurnEndSeq, stoppedTask ? t.cursor : 0);
                             const linkMatched = Boolean(
                                 link && link.previous === turnID
@@ -1211,7 +1210,7 @@ export class ScopedWorker {
                                     : link.localID && !lastInputManual && lastInputLocalID === 'automation:' + link.localID && lastInputSeq > endBoundary),
                             );
                             if (t.state !== 'canceling'
-                                && (linkMatched || outcome === 'failed' && boundQuotaFailure && lastInputManual && lastInputDotSendRequestId === t.requestID)
+                                && (linkMatched || outcome === 'failed' && (boundQuotaFailure || continuedFromFailure && Boolean(boundFailureKind && boundFailureKind !== 'deterministic')) && lastInputManual && lastInputDotSendRequestId === t.requestID)
                                 && message.state === 'running'
                                 && message.turnID && message.turnID !== turnID
                                 && message.seq > endBoundary
@@ -1362,23 +1361,35 @@ export class ScopedWorker {
         // An idle runner can consume another input without consulting the queue.
         // Only a daemon-owned, exited runner has a mandatory pre-launch gate.
         if (this.dormantInterruptedTask(t, workspace) && t.processID && t.resourceAt
-            && outcome === 'cancelled' && sleeping && process === 'stopped'
-            && laterTurnCompleted && latest === 'completed' && !awaitingInput && lastInputManual
-            // The prior turn's outbox may flush cancellation after manual input.
-            // The completed turn must have started after both events.
-            && boundStart > 0 && boundTurnEndSeq > boundStart && lastInputSeq > boundStart
-            && lastStartedTurn === latestTurn && lastStart > Math.max(lastInputSeq, boundTurnEndSeq)
+            && sleeping && process === 'stopped' && !awaitingInput
+            && boundStart > 0 && boundTurnEndSeq > boundStart
             && cursor === contiguousThrough && cursor === sessionSeq && workspace.sessionID === t.sessionID
             && isSleepWorkspace(workspace) && workspace.stage === 'ready' && verifyTaskSleepDirectory(this.queue, workspace)) {
-            result.idleCheckpoint = () => {
-                const ready = this.transport.taskSleepState?.(t.sessionID, local.metadata);
-                if (ready && ready !== 'pending' && ready.userID === this.registration.userID && ready.grantID === t.grantID
-                    && ready.workspaceID === workspace.id && ready.ownerPid === obj(local.metadata).hostPid
-                    && (t.processID === ready.ownerPid || t.sleepLease?.phase === 'resumed')
-                    && ready.afterSeq === lastInputSeq && ready.throughSeq === cursor)
-                    return { afterSeq: ready.afterSeq, manualStartSeq: lastStart, throughSeq: ready.throughSeq };
-                return undefined;
-            };
+            if (outcome === 'cancelled' && laterTurnCompleted && latest === 'completed' && lastInputManual
+                // The prior turn's outbox may flush cancellation after manual input.
+                // The completed turn must have started after both events.
+                && lastInputSeq > boundStart && lastStartedTurn === latestTurn && lastStart > Math.max(lastInputSeq, boundTurnEndSeq)) {
+                result.idleCheckpoint = () => {
+                    const ready = this.transport.taskSleepState?.(t.sessionID, local.metadata);
+                    if (ready && ready !== 'pending' && ready.userID === this.registration.userID && ready.grantID === t.grantID
+                        && ready.workspaceID === workspace.id && ready.ownerPid === obj(local.metadata).hostPid
+                        && (t.processID === ready.ownerPid || t.sleepLease?.phase === 'resumed')
+                        && ready.afterSeq === lastInputSeq && ready.throughSeq === cursor)
+                        return { afterSeq: ready.afterSeq, manualStartSeq: lastStart, throughSeq: ready.throughSeq };
+                    return undefined;
+                };
+            } else if ((outcome === 'failed' || outcome === 'partial' || outcome === 'cancelled')
+                && !laterTurnCompleted && effectiveLatestTurn === turnID && cursor >= boundTurnEndSeq) {
+                result.idleCheckpoint = () => {
+                    const ready = this.transport.taskSleepState?.(t.sessionID, local.metadata);
+                    if (ready && ready !== 'pending' && ready.userID === this.registration.userID && ready.grantID === t.grantID
+                        && ready.workspaceID === workspace.id && ready.ownerPid === obj(local.metadata).hostPid
+                        && (t.processID === ready.ownerPid || t.sleepLease?.phase === 'resumed')
+                        && ready.afterSeq === t.seq && ready.throughSeq === cursor)
+                        return { afterSeq: ready.afterSeq, manualStartSeq: boundStart, throughSeq: ready.throughSeq, self: true };
+                    return undefined;
+                };
+            }
         }
         if (!t.dispatched && workspace.execution.candidate) await verifyReviewCandidate(workspace);
         if (!outcome || outcome === 'running' || result.externalRunning) return result;
@@ -1579,8 +1590,8 @@ export class ScopedWorker {
                 } else if (!supplement && continuableTask(task) && live.methods.includes('sessions.status')) {
                     try {
                         const hasCompetingTask = this.queue.hotTasks().some(other => other.id !== task.id
-                            && other.sessionID === task.sessionID && !other.legacy && other.order > task.order
-                            && (other.dispatched || !terminalTask(other)));
+                            && other.sessionID === task.sessionID && !other.legacy
+                            && (manualReview(other) || other.order > task.order && (other.dispatched || !terminalTask(other))));
                         if (!hasCompetingTask) {
                             const session = await this.localSession(task.sessionID);
                             const path = obj(session.metadata).path;
@@ -1931,7 +1942,7 @@ export class ScopedWorker {
             const dispatchState = this.dispatchSessionState(session, allowed.data?.process ?? 'unknown');
             if (dispatchState.manualSleeping) return reply({});
             if (dispatchState.process !== 'stopped') return reply({});
-            const cold = paused && continuableTask(paused) && oldEndStateForTask(paused) !== 'cancelled'
+            const cold = paused && continuableTask(paused) && paused.sleepLease?.phase !== 'parked'
                 && obj(session.metadata).lifecycleState !== 'sleeping';
             if (paused && (!this.transport.resumeSession || !cold && (obj(session.metadata).lifecycleState !== 'sleeping'
                 || !this.transport.taskSleepState?.(sessionID,session.metadata)))) return reply({});

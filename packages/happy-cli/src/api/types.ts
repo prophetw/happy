@@ -270,6 +270,7 @@ export const MessageMetaSchema = z.object({
   // Each harness validates the value itself and falls back with a warning.
   permissionMode: z.string().optional(), // Permission mode for this message
   model: z.string().nullable().optional(), // Model name for this message (null = reset)
+  modelOneShot: z.boolean().optional(), // One-turn model override (restores prior model afterward)
   fallbackModel: z.string().nullable().optional(), // Fallback model for this message (null = reset)
   customSystemPrompt: z.string().nullable().optional(), // Custom system prompt for this message (null = reset)
   appendSystemPrompt: z.string().nullable().optional(), // Append to system prompt for this message (null = reset)

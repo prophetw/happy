@@ -673,8 +673,10 @@ it.each(['web', 'ios'])('replaces old hosted fragments with one static report af
     const props = { session: { id: 'dot-session', presence: 'online' } as const, active: true,
         metadata: { schemaVersion: 1 as const, kind: 'dot' as const, workspaceId, workspaceSessionId: 'workspace-session', dotId }, children: () => null };
     const markdown = '保留已收到的输出，并中断原生旧轮。\n\n- https://example.com/path\n\n```text\n  a  b\n```';
-    mocks.rpc.mockImplementation(async (_session, _method, request) => ({ ...request, ok: true,
-        report: { status: 'ready', markdown, truncated: false } }));
+    mocks.rpc.mockImplementation(async (_session, _method, request) => {
+        const { paged: _paged, charOffset: _charOffset, maxChars: _maxChars, ...binding } = request;
+        return { ...binding, ok: true, report: { status: 'ready', markdown, truncated: false } };
+    });
     let renderer!: ReturnType<typeof create>;
     await act(async () => { renderer = create(React.createElement(DotSessionContent, props)); });
     await pressControl(renderer, '工作');

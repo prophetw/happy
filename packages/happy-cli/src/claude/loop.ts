@@ -14,7 +14,7 @@ export type { PermissionMode } from "@/api/types"
 import type { PermissionMode } from "@/api/types"
 
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export type WorkspaceIdleClose = (sequence: number, turnID: string, threadID: string, nativeIdle: () => boolean) => Promise<boolean | 'sleep'>;
+export type WorkspaceIdleClose = (sequence: number, turnID: string, threadID: string, nativeIdle: () => boolean, failed?: boolean) => Promise<boolean | 'sleep'>;
 
 export interface EnhancedMode {
     /** Unset means "no override" — Claude uses its own configured mode. */

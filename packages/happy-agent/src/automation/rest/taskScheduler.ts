@@ -29,7 +29,7 @@ export type Observation = { resultCommit?: string; worktreeDirty?: boolean; pend
     reviewTurn?: { turnID: string; seq: number; state: 'completed' | 'failed' | 'cancelled' };
     manualTurnInterruptedAfterAdmission?: boolean;
     /** Synchronous local owner recheck inside the same transaction as release. */
-    idleCheckpoint?: () => { afterSeq: number; manualStartSeq: number; throughSeq: number } | undefined;
+    idleCheckpoint?: () => { afterSeq: number; manualStartSeq: number; throughSeq: number; self?: true } | undefined;
     turnContinued?: boolean;
     startedAt?: number; endedAt?: number; checkoutDigest?: string; testResult?: TestEvidence; candidateError?: string };
 type Sent = { seq: number; id: string };
@@ -56,14 +56,24 @@ const sameLease = (a: QueueTask, b: QueueTask) => (a.turnID === b.turnID && (!a.
 
 function parkInterruptedSend(task: QueueTask, current: QueueTask, tasks: readonly QueueTask[], observation: Observation) {
     if (!observation.idleCheckpoint || !interruptedTask(task) || !interruptedTask(current)
-        || observation.process !== 'stopped' || !observation.sleeping || observation.outcome !== 'cancelled'
-        || !observation.laterTurnCompleted || observation.pendingInput || observation.externalRunning || observation.turnContinued
+        || observation.process !== 'stopped' || !observation.sleeping
+        || observation.pendingInput || observation.externalRunning || observation.turnContinued
         || task.fingerprint !== current.fingerprint || task.turnID !== current.turnID || task.cursor !== current.cursor
         || current.turnID !== observation.turnID || current.seq !== observation.seq || current.messageID !== observation.messageID
         || current.cursor !== observation.cursor || current.cursor <= current.seq
         || tasks.some(other => other.sessionID === current.sessionID && other.id !== current.id && occupiesSlot(other))) return;
     const checkpoint = observation.idleCheckpoint();
-    if (checkpoint && checkpoint.afterSeq > Math.max(current.seq, current.sleepLease?.throughSeq ?? 0)
+    if (!checkpoint) return;
+    if (checkpoint.self) {
+        if (!['cancelled', 'failed', 'partial'].includes(observation.outcome ?? '') || observation.laterTurnCompleted) return;
+        if (current.sleepLease) return;
+        if (checkpoint.afterSeq === current.seq && checkpoint.throughSeq >= current.cursor && checkpoint.throughSeq > checkpoint.afterSeq) {
+            current.sleepLease = { phase: 'parked', afterSeq: checkpoint.afterSeq, throughSeq: checkpoint.throughSeq };
+        }
+        return;
+    }
+    if (observation.outcome !== 'cancelled' || !observation.laterTurnCompleted) return;
+    if (checkpoint.afterSeq > Math.max(current.seq, current.sleepLease?.throughSeq ?? 0)
         && checkpoint.afterSeq !== current.cursor && checkpoint.manualStartSeq > Math.max(current.cursor, checkpoint.afterSeq)
         && checkpoint.throughSeq > checkpoint.manualStartSeq)
         current.sleepLease = { phase: 'parked', afterSeq: checkpoint.afterSeq, throughSeq: checkpoint.throughSeq };
@@ -168,6 +178,9 @@ export class TaskScheduler {
                 if (current.sleepLease?.phase === 'parked' && current.state !== 'canceling'
                     && (!observation.turnContinued || observation.outcome !== 'completed' || observation.externalRunning)) return;
                 if (!observation.candidateError) parkInterruptedSend(task, current, tasks, observation);
+                if (observation.turnContinued || observation.outcome === 'completed') {
+                    delete current.failureKind; delete current.retryable; delete current.retryAt; delete current.failureActions;
+                }
                 if (observation.failureKind) current.failureKind = observation.failureKind as QueueTask['failureKind'];
                 if (observation.retryable !== undefined) current.retryable = observation.retryable;
                 if (observation.retryAt) current.retryAt = observation.retryAt;
@@ -213,18 +226,13 @@ export class TaskScheduler {
                         current.state = 'blocked'; current.reason = 'turn_interrupted_awaiting_user';
                     } else if (observation.outcome === 'partial' && observation.verificationRequired && sessionCanContinue) {
                         current.state = 'blocked'; current.reason = 'verification_required_awaiting_user';
+                    } else if (observation.outcome === 'failed' && failureReason && sessionCanContinue && !recoveredFailure) {
+                        current.state = 'blocked'; current.reason = failureReason;
                     } else if (!['completed', 'partial'].includes(observation.outcome) && observation.process !== 'stopped' && !recoveredFailure) {
-                        // Only a terminal failure with a recoverable cause waits for the user. An
-                        // unconfirmed process keeps the legacy blocked reason so it is never
+                        // An unconfirmed process keeps the legacy blocked reason so it is never
                         // advertised as a manual continuation target.
-                        if (failureReason && (sessionCanContinue || observation.outcome === 'failed')) {
-                            current.state = sessionCanContinue ? 'blocked' : 'failed';
-                            current.reason = failureReason;
-                            if (!sessionCanContinue) current.finishedAt = Date.now();
-                        } else {
-                            current.state = 'blocked';
-                            current.reason = 'turn_ended_process_unconfirmed';
-                        }
+                        current.state = 'blocked';
+                        current.reason = 'turn_ended_process_unconfirmed';
                     } else {
                         current.state = observation.outcome === 'partial' ? 'failed' : observation.outcome;
                         current.finishedAt = Date.now();

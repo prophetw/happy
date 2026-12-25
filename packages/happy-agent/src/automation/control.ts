@@ -248,7 +248,7 @@ export class AutomationControl {
     ) {
         const session = await this.session(sessionID);
         const metadata = obj(session.metadata);
-        const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy';
+        const includeServiceErrors = metadata.flavor === 'codebuddy' || metadata.flavor === 'agy' || metadata.flavor === 'claude' || metadata.flavor === 'codex';
         const schedulingCodexThread = metadata.flavor === 'codex' && typeof metadata.codexThreadId === 'string'
             ? metadata.codexThreadId : undefined;
         let cursor = selectCursor(session);

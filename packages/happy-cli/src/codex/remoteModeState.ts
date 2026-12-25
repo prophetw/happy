@@ -66,9 +66,17 @@ export class CodexRemoteModeState {
         }
 
         let modelResolution: Resolution<string | undefined>;
+        let turnModel = this.currentModel;
         if (meta !== undefined && Object.prototype.hasOwnProperty.call(meta, 'model')) {
-            this.currentModel = meta?.model || undefined;
-            modelResolution = { kind: 'updated', value: this.currentModel };
+            const incomingModel = meta?.model || undefined;
+            if (meta?.modelOneShot === true && incomingModel) {
+                turnModel = incomingModel;
+                modelResolution = { kind: 'updated', value: turnModel };
+            } else {
+                this.currentModel = incomingModel;
+                turnModel = this.currentModel;
+                modelResolution = { kind: 'updated', value: this.currentModel };
+            }
         } else {
             modelResolution = { kind: 'retained', value: this.currentModel };
         }
@@ -95,7 +103,7 @@ export class CodexRemoteModeState {
 
         return {
             permissionMode: this.currentPermissionMode,
-            model: this.currentModel,
+            model: turnModel,
             effort: this.currentEffort,
             permission,
             modelResolution,

@@ -7,6 +7,7 @@ import {
     stripHappySystemBlocks,
     type CodexEnhancedMode,
 } from './codexPrompt';
+import { CodexRemoteModeState } from './remoteModeState';
 
 const APPEND = '<options><option>Yes</option></options>';
 const wrapped = (text: string) => `<happy-system>\n${text}\n</happy-system>`;
@@ -104,5 +105,18 @@ describe('hashCodexEnhancedMode', () => {
             ...baseMode,
             appendSystemPrompt: 'options B',
         }));
+    });
+
+    it('restores default Codex model after a one-shot continuation override without mutating state', () => {
+        const state = new CodexRemoteModeState({ permissionMode: 'default', model: 'gpt-5.6-sol', effort: 'medium' });
+        const oneShot = state.resolve({ model: 'gpt-5.4-mini', modelOneShot: true });
+        expect(oneShot.model).toBe('gpt-5.4-mini');
+        expect(state.currentModel).toBe('gpt-5.6-sol');
+        const nextTurn = state.resolve({});
+        expect(nextTurn.model).toBe('gpt-5.6-sol');
+        // Non-one-shot explicit model selection still updates current model as before.
+        const permanent = state.resolve({ model: 'gpt-5.4-mini' });
+        expect(permanent.model).toBe('gpt-5.4-mini');
+        expect(state.currentModel).toBe('gpt-5.4-mini');
     });
 });

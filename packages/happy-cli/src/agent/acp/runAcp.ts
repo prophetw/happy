@@ -340,6 +340,7 @@ type AcpSwitchMode = {
   permissionMode?: string;
   model?: string | null;
   effort?: string | null;
+  modelOneShot?: boolean;
 };
 
 type AcpSelectableOption = {
@@ -1132,9 +1133,14 @@ export async function runAcp(opts: {
       logger.debug(`[${opts.agentName}] Requested ACP permission mode: ${currentPermissionMode}`);
     }
 
+    let messageModel = currentModel;
+    const isOneShotModel = Boolean(message.meta?.modelOneShot === true && message.meta?.model);
     if (message.meta && Object.prototype.hasOwnProperty.call(message.meta, 'model')) {
-      currentModel = message.meta.model ?? null;
-      logger.debug(`[${opts.agentName}] Requested ACP model: ${currentModel ?? 'null'}`);
+      messageModel = message.meta.model ?? null;
+      if (!isOneShotModel) {
+        currentModel = messageModel;
+      }
+      logger.debug(`[${opts.agentName}] Requested ACP model${isOneShotModel ? ' (one-shot)' : ''}: ${messageModel ?? 'null'}`);
     }
 
     if (message.meta && Object.prototype.hasOwnProperty.call(message.meta, 'effort')) {
@@ -1144,8 +1150,9 @@ export async function runAcp(opts: {
 
     messageQueue.push(message.content.text, {
       permissionMode: currentPermissionMode,
-      model: currentModel,
+      model: messageModel,
       effort: isCodeBuddy ? message.meta?.effort : currentEffort,
+      ...(isOneShotModel ? { modelOneShot: true } : {}),
     }, undefined, isCodeBuddy ? message.seq : undefined);
   });
   session.keepAlive(thinking, 'remote');
@@ -1354,6 +1361,9 @@ export async function runAcp(opts: {
       // that rejection is unhandled across RPC round-trips and crashes the
       // process. The later `await turnEnded` still re-throws it.
       turnEnded.catch(() => {});
+      const restoreModelAfterTurn = batch.mode.modelOneShot
+        ? ((isCodeBuddy ? selectedCodeBuddyModel() : currentModel ?? undefined) ?? undefined)
+        : undefined;
       try {
         if (typeof batch.mode.permissionMode === 'string' && batch.mode.permissionMode.length > 0) {
           const switched = await switchPermissionModeIfRequested(batch.mode.permissionMode);
@@ -1429,6 +1439,15 @@ export async function runAcp(opts: {
         clearPendingTurn(error instanceof Error ? error : new Error(String(error)));
         await turnEnded.catch(() => {});
         continue;
+      } finally {
+        if (restoreModelAfterTurn && !shouldExit) {
+          const activeModel = isCodeBuddy ? selectedCodeBuddyModel() : undefined;
+          if (!activeModel || activeModel !== restoreModelAfterTurn) {
+            await switchModelIfRequested(restoreModelAfterTurn).catch(err => {
+              logger.debug(`[${opts.agentName}] Failed to restore one-shot model to ${restoreModelAfterTurn}:`, err);
+            });
+          }
+        }
       }
     }
   } finally {

@@ -114,7 +114,7 @@ export function recordMessageTransport(serverUrl: string, token: string): Requir
                 // Only an explicitly validated continuation model may be carried here;
                 // permission mode and effort are never overridden by message metadata.
                 role: 'user', content: { type: 'text', text },
-                meta: { sentFrom: 'happy-automation', ...(model ? { model } : {}) },
+                meta: { sentFrom: 'happy-automation', ...(model ? { model, modelOneShot: true } : {}) },
             }));
             const { data } = await http.post<{ messages: { id: string; seq: number; localId: string }[] }>(`/v3/sessions/${encodeURIComponent(session.id)}/messages`, {
                 messages: [{ content, localId: `automation:${requestID}` }],

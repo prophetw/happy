@@ -138,6 +138,25 @@ it('records the terminal native quota notice as a failed reply', async () => {
     await f.backend.disconnect();
 });
 
+it('does not misclassify ordinary model prose discussing quota or 429 as a native failure, while preserving partial output before quota notice', async () => {
+    const prose = setup(); await prose.backend.connect({}); prose.wait();
+    const proseTurn = prose.start(); await vi.waitFor(() => expect(prose.prompts).toHaveLength(1));
+    const explanation = 'Summary: when an API returns 429 Too Many Requests or Quota exceeded, retry with exponential backoff.';
+    prose.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: explanation } });
+    prose.end(); await proseTurn;
+    expect(prose.row.status).toBe('completed');
+    await prose.backend.disconnect();
+
+    const partial = setup(); await partial.backend.connect({}); partial.wait();
+    const partialTurn = partial.start(); await vi.waitFor(() => expect(partial.prompts).toHaveLength(1));
+    partial.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Step 1 completed: updated fileA.ts.\n' } });
+    partial.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Individual quota reached. Resets in 2h15m.' } });
+    partial.end(); await partialTurn;
+    expect(partial.row.status).toBe('failed');
+    expect(partial.events.some(event => String(event.ev.text ?? '').includes('Step 1 completed'))).toBe(true);
+    await partial.backend.disconnect();
+});
+
 it('accepts a tool turn only when the native packet arrives and confirms cancel from the prompt response', async () => {
     const f = setup(); await f.backend.connect({}); f.wait();
     const active = f.start(); await vi.waitFor(() => expect(f.prompts).toHaveLength(1));

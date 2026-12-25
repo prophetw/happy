@@ -84,7 +84,7 @@ export function decodeDispatch(state: State) {
             const task = record.success && tasks.get(record.data.id);
             if (!record.success || !hadOptions || !task || !Object.hasOwn(rows, task.id) || task.workspaceID !== workspace.id
                 || task.sessionID !== workspace.sessionID || task.grantID !== workspace.grantID || task.legacy || !task.dispatched
-                || !task.seq || !task.turnID || !task.messageID || task.seq >= record.data.lease.afterSeq)
+                || !task.seq || !task.turnID || !task.messageID || task.seq > record.data.lease.afterSeq)
                 throw new QueueLedgerError('compatibility');
             task.sleepLease = record.data.lease;
             if (!record.data.hadOptions) workspace.options = undefined;

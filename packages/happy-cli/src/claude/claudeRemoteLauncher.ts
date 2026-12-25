@@ -3,6 +3,7 @@ import { Session } from "./session";
 import { MessageBuffer } from "@/ui/ink/messageBuffer";
 import { RemoteModeDisplay } from "@/ui/ink/RemoteModeDisplay";
 import React from "react";
+import { classifyClaudeResult, classifyExecutorServiceError } from '@slopus/happy-wire';
 import { claudeRemote } from "./claudeRemote";
 import { ClaudeDotSteer } from './dotSteer';
 import { createDotSteerHandler } from '../api/dotSteer';
@@ -347,7 +348,7 @@ export async function claudeRemoteLauncher(
             let deliveredSequence: number | undefined;
             let nextSequence: number | undefined;
             const steering = dot = new ClaudeDotSteer(session.client);
-            let completed: {sequence:number;turnID:string} | undefined;
+            let completed: {sequence:number;turnID:string;failed?:boolean} | undefined;
             try {
                 const remoteResult = await claudeRemote({
                     sessionId: session.sessionId,
@@ -378,7 +379,7 @@ export async function claudeRemoteLauncher(
                         for (;;) {
                             const settled=completed, thread=session.sessionId;
                             if (settled && thread && canCheck()) {
-                                const close = await workspaceIdleClose!(settled.sequence, settled.turnID, thread, nativeIdle);
+                                const close = await workspaceIdleClose!(settled.sequence, settled.turnID, thread, nativeIdle, settled.failed);
                                 if (close === 'sleep' || (close && nativeIdle())) {
                                     exitReason = 'exit';
                                     return null; // Close SDK input normally after the settled turn.
@@ -493,10 +494,12 @@ export async function claudeRemoteLauncher(
                         // Deliver queued assistant output and the context snapshot
                         // before closing the turn and notifying the client.
                         await messageQueue.flush();
-                        const turnID=session.client.closeClaudeSessionTurn(status ?? 'completed', failure);
-                        completed=status!=='failed'&&deliveredSequence!==undefined&&turnID
-                            ?{sequence:deliveredSequence,turnID}:undefined;
-                        if (!completed) onTurnIncomplete?.(deliveredSequence);
+                        const turnID = failure
+                            ? session.client.closeClaudeSessionTurn(status ?? 'completed', failure)
+                            : session.client.closeClaudeSessionTurn(status ?? 'completed');
+                        completed=deliveredSequence!==undefined&&turnID
+                            ?{sequence:deliveredSequence,turnID,failed:status==='failed'}:undefined;
+                        if (!completed || completed.failed) onTurnIncomplete?.(deliveredSequence);
                         if (status !== 'failed' && !pending && session.queue.size() === 0) {
                             session.api.push().sendSessionNotification({
                                 kind: 'done',
@@ -526,7 +529,12 @@ export async function claudeRemoteLauncher(
                     if (strictResume) exitReason = 'exit';
                     const authMessage = claudeProviderAuthErrorMessage(e);
                     if (authMessage) await messageQueue.flush();
-                    session.client.closeClaudeSessionTurn('failed');
+                    const detail = e instanceof Error ? e.message : String(e);
+                    const thrownFailure = authMessage ? undefined
+                        : (classifyClaudeResult({ is_error: true, result: detail }, Date.now())
+                            ?? classifyExecutorServiceError(`Error: ${detail}`, Date.now()));
+                    if (thrownFailure) session.client.closeClaudeSessionTurn('failed', thrownFailure);
+                    else session.client.closeClaudeSessionTurn('failed');
                     session.client.sendSessionEvent({ type: 'message', message: authMessage ?? launchFailureMessage(e) });
                     onTurnIncomplete?.(deliveredSequence);
                     continue;

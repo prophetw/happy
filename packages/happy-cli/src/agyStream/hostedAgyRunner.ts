@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClientSideConnection, type ContentBlock, type SessionConfigOption, type SessionNotification } from '@agentclientprotocol/sdk';
-import { classifyAgyFailure, createEnvelope, executorFailureWire, type SessionEnvelope } from '@slopus/happy-wire';
+import { classifyAgyFailure, classifyExecutorServiceError, createEnvelope, executorFailureWire, type ExecutorFailure, type SessionEnvelope } from '@slopus/happy-wire';
 import { flattenConfigSelectOptions } from '../agent/acp/sessionConfigMetadata';
 import { AgyHostedLaunch, hash, hostedDotEffortSchema, type AgyHostedDotConfig } from '../codex/hostedDotState';
 import { CodexSessionTextStream } from '../codex/utils/sessionTextStream';
@@ -292,17 +292,38 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
             row.status = 'dispatching'; row.turnId = turn.id; row.beforeTurns = []; state.status = 'running';
             host.persist(); // Durable intent precedes the only native send. Never replay it from session/load history.
             live = turn;
-            const finish = (status: 'completed' | 'failed' | 'interrupted') => host.notificationTransaction(() => {
-                const outputFailure = status === 'completed' ? classifyAgyFailure(turn.text) : undefined;
-                const quota = outputFailure?.failureKind === 'quota';
+            const nativeAgyOutputFailure = (text: string): ExecutorFailure | undefined => {
+                const trimmed = text.trim();
+                if (!trimmed) return undefined;
+                const lines = trimmed.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+                const tail = lines.at(-1) ?? '';
+                // Only anchored AGY provider warnings or strict JSON-RPC error envelopes count;
+                // ordinary model prose discussing quota/429 must never be misclassified as failure.
+                if (/^⚠\s*Individual quota reached\b/i.test(tail)) return classifyAgyFailure(tail);
+                if (/^⚠\s*Individual quota reached\b/i.test(trimmed)) return classifyAgyFailure(trimmed);
+                if (/^(?:Error:\s*)?\{[\s\S]*\}$/.test(tail)) return classifyExecutorServiceError(tail);
+                return undefined;
+            };
+            const hostedAgyInputFailure = (failure: ExecutorFailure | undefined) => {
+                if (!failure) return { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' };
+                const byKind: Record<string, { code: string; reason: string }> = {
+                    quota: { code: 'hosted_model_usage_limit', reason: 'AGY 账号配额已用尽。' },
+                    rate_limit: { code: 'hosted_model_rate_limited', reason: 'AGY 服务临时限流或过载，请稍后重试。' },
+                    network: { code: 'hosted_model_network_error', reason: '连接 AGY 服务失败，请检查网络后重试。' },
+                    model_error: { code: 'hosted_model_unavailable', reason: '当前 AGY 模型不可用，请切换其他可用模型后重试。' },
+                    process_interrupted: { code: 'hosted_model_failed', reason: 'AGY 执行进程意外中断。' },
+                };
+                const base = byKind[failure.failureKind] ?? { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' };
+                return { ...base, ...executorFailureWire(failure) };
+            };
+            const finish = (status: 'completed' | 'failed' | 'interrupted', explicitFailure?: ExecutorFailure) => host.notificationTransaction(() => {
+                const outputFailure = explicitFailure ?? (status === 'completed' ? nativeAgyOutputFailure(turn.text) : undefined);
                 if (outputFailure) status = 'failed';
                 started(turn); visible(turn);
                 add(createEnvelope('agent', { t: 'turn-end', status: status === 'interrupted' ? 'cancelled' : status,
                     ...(outputFailure ? { errorCode: outputFailure.errorCode } : {}), ...executorFailureWire(outputFailure) },
                     { id: 'turn-end:' + turn.id, turn: turn.id }));
-                host.finishInput(row, { status, ...(status === 'failed' ? { failure: outputFailure ? {
-                    code: 'hosted_model_usage_limit', reason: 'AGY 账号配额已用尽。', ...executorFailureWire(outputFailure),
-                } : { code: 'hosted_model_failed', reason: 'AGY 未能完成本轮回复。' } } : {}) });
+                host.finishInput(row, { status, ...(status === 'failed' ? { failure: hostedAgyInputFailure(outputFailure) } : {}) });
                 host.persist();
             });
             try {
@@ -313,7 +334,15 @@ export function createAgyHostedBackend(host: HostedDotBackendHost, config: AgyHo
                 else if (['max_tokens', 'max_turn_requests', 'refusal'].includes(result.stopReason)) finish('failed');
                 else throw Error('hosted_input_unconfirmed');
             } catch (error) {
-                if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'number') finish('failed');
+                if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'number') {
+                    const errObj = error as Record<string, unknown>;
+                    const payload = JSON.stringify({
+                        code: errObj.code,
+                        message: typeof errObj.message === 'string' ? errObj.message : 'AGY error',
+                        ...(errObj.data && typeof errObj.data === 'object' ? { data: errObj.data } : {}),
+                    });
+                    finish('failed', classifyExecutorServiceError(payload));
+                }
                 else { host.markUnconfirmed(row, 'hosted_input_unconfirmed'); host.persist(); }
             } finally { live = undefined; settled(); }
         },

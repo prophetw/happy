@@ -161,8 +161,10 @@ export async function claudeRemote(opts: {
         settingsPath: opts.hookSettingsPath,
     }
 
-    // Per-turn only: do not retain stale auth state after a user retries.
+    // Per-turn only: do not retain stale auth/error state after a user retries.
     let providerAuthFailed = false;
+    let lastAssistantError: string | undefined;
+    let lastRejectedRateLimit: { status?: string; resetsAt?: number } | undefined;
 
     // Track thinking state
     let thinking = false;
@@ -229,6 +231,8 @@ export async function claudeRemote(opts: {
             }
             mode = next.mode;
             turnActive = true;
+            lastAssistantError = undefined;
+            lastRejectedRateLimit = undefined;
             updateThinking(true);
             messages.push({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: next.message } });
         }).catch(() => {
@@ -335,6 +339,10 @@ export async function claudeRemote(opts: {
                 providerAuthFailed = true;
                 opts.onCompletionEvent?.(authMessage);
             }
+            if (message.type === 'assistant') {
+                const err = (message as { error?: unknown }).error;
+                if (typeof err === 'string' && err) lastAssistantError = err;
+            }
             logger.debugLargeJson(`[claudeRemote] Message ${message.type}`, message);
 
             // Handle messages. During /compact, Claude emits the generated
@@ -396,6 +404,12 @@ export async function claudeRemote(opts: {
             if (message.type === 'rate_limit_event') {
                 const info = (message as { rate_limit_info?: RateLimitEventInfo }).rate_limit_info;
                 if (info) {
+                    if (info.status === 'rejected') {
+                        lastRejectedRateLimit = {
+                            status: info.status,
+                            ...(typeof info.resetsAt === 'number' ? { resetsAt: info.resetsAt } : {}),
+                        };
+                    }
                     const normalized = fromRateLimitEvent(info);
                     if (normalized.window) {
                         pendingUsageWindows.set(normalized.window.id, normalized.window);
@@ -426,6 +440,7 @@ export async function claudeRemote(opts: {
 
                 // Send ready event
                 if (providerAuthFailed || message.is_error) {
+                    const resultRateLimit = (message as { rate_limit_info?: { status?: string; resetsAt?: number } }).rate_limit_info;
                     const failure = providerAuthFailed ? undefined : classifyClaudeResult({
                         is_error: (message as { is_error?: boolean }).is_error,
                         subtype: (message as { subtype?: string }).subtype,
@@ -435,13 +450,16 @@ export async function claudeRemote(opts: {
                             ? (message as { result?: string }).result : undefined,
                         errors: (message as { subtype?: string; errors?: string[] }).subtype === 'success'
                             ? [] : (message as { errors?: string[] }).errors,
-                        rate_limit_info: (message as { rate_limit_info?: { status?: string; resetsAt?: number } }).rate_limit_info,
+                        rate_limit_info: resultRateLimit ?? lastRejectedRateLimit,
+                        assistantError: lastAssistantError,
                     }, Date.now());
                     await opts.onReady('failed', failure);
                 } else {
                     await opts.onReady();
                 }
                 providerAuthFailed = false;
+                lastAssistantError = undefined;
+                lastRejectedRateLimit = undefined;
 
                 // Wait for the next ordinary user message without blocking the
                 // response loop. Background task messages can continue flowing.

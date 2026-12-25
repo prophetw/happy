@@ -308,7 +308,7 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
     }
   };
 
-  type AgyTurnMode = { permissionMode?: PermissionMode; model?: string; effort?: string | null };
+  type AgyTurnMode = { permissionMode?: PermissionMode; model?: string; effort?: string | null; modelOneShot?: boolean };
   const sessionManager = new AcpSessionManager(native ? { streamOutput: acp, nativeToolIds: acp || 'stream-json' } : undefined);
   const messageQueue = new MessageQueue2<AgyTurnMode>((mode) => JSON.stringify(mode));
   let shouldExit = false;
@@ -658,9 +658,14 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
       || specialCommand?.type === 'usage' || specialCommand?.type === 'skills';
     const requestedPermissionMode = normalizeRemotePermissionMode(message.meta?.permissionMode);
     const permissionError = turnPermissionError(requestedPermissionMode);
+    let turnModelSelection = selectedModel;
+    const isOneShotModel = !readOnlyCommand && !permissionError && message.meta?.modelOneShot === true && Boolean(message.meta?.model);
     if (!readOnlyCommand && !permissionError) {
       if (message.meta?.model) {
-        selectedModel = message.meta.model;
+        turnModelSelection = message.meta.model;
+        if (!isOneShotModel) {
+          selectedModel = message.meta.model;
+        }
       }
       if (message.meta && 'effort' in message.meta) {
         // null means reset: normalizeAgyEffort falls back to the default effort.
@@ -670,8 +675,9 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
 
     const mode: AgyTurnMode = {
       permissionMode: requestedPermissionMode,
-      model: acpBackend ? selectedModel : resolveAgyModelSelection(selectedModel, selectedEffort, discoveredModels),
+      model: acpBackend ? turnModelSelection : resolveAgyModelSelection(turnModelSelection, selectedEffort, discoveredModels),
       ...(acpBackend ? { effort: selectedEffort } : {}),
+      ...(isOneShotModel ? { modelOneShot: true } : {}),
     };
 
     if (hasText) {
@@ -1140,6 +1146,23 @@ export async function runStreamJsonAgy(opts: RunStreamJsonAgyOptions): Promise<v
         tokenSpeed.finishTurn();
         if (lastContextUsage && (tokenSpeed.tokensPerSecond !== undefined || Object.keys(tokenSpeed.generationUsage).length > 0)) {
           sendUsageEnvelope(createEnvelope('agent', { t: 'service', text: '' }, { usage: lastContextUsage }));
+        }
+        if (batch.mode.modelOneShot) {
+          const restored = acpBackend ? selectedModel : resolveAgyModelSelection(selectedModel, selectedEffort, discoveredModels);
+          if (acpBackend) {
+            acpBackend.setModelSelection(restored, selectedEffort);
+          } else if ('setModel' in backend && restored && restored !== displayedModel) {
+            displayedModel = restored;
+            backend.setModel(displayedModel);
+          }
+          if (restored && reportedModel !== restored) {
+            reportedModel = restored;
+            session.updateMetadata(current => ({
+              ...current,
+              currentModelCode: reportedModel,
+              currentThoughtLevelCode: reportedEffort(reportedModel),
+            }));
+          }
         }
       }
       quotaStore.loadFromFile();

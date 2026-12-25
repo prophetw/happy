@@ -13,6 +13,8 @@ import type { ReasoningEffort } from './codexAppServerTypes';
 export interface CodexEnhancedMode {
     permissionMode: PermissionMode;
     model?: string;
+    /** Apply `model` to this turn only without mutating the session's active default model. */
+    modelOneShot?: boolean;
     /** Happy app instructions appended to the first Codex prompt for option chips. */
     appendSystemPrompt?: string;
     /** Reasoning effort passed through to Codex's sendTurnAndWait. */
@@ -23,6 +25,7 @@ export function hashCodexEnhancedMode(mode: CodexEnhancedMode): string {
     return hashObject({
         permissionMode: mode.permissionMode,
         model: mode.model,
+        modelOneShot: mode.modelOneShot,
         appendSystemPrompt: mode.appendSystemPrompt,
         effort: mode.effort,
     });

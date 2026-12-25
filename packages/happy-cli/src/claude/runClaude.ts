@@ -796,12 +796,17 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             logger.debug(`[loop] User message received with no permission mode override, using current: ${currentPermissionMode}`);
         }
 
-        // Resolve model - use message.meta.model if provided, otherwise use current model
+        // Resolve model - use message.meta.model if provided, otherwise use current model.
+        // One-shot continuation overrides apply to this turn only without mutating currentModel.
         let messageModel = currentModel;
         if (message.meta?.hasOwnProperty('model')) {
             messageModel = message.meta.model || undefined; // null becomes undefined
-            currentModel = messageModel;
-            logger.debug(`[loop] Model updated from user message: ${messageModel || 'reset to default'}`);
+            if (message.meta.modelOneShot !== true) {
+                currentModel = messageModel;
+                logger.debug(`[loop] Model updated from user message: ${messageModel || 'reset to default'}`);
+            } else {
+                logger.debug(`[loop] One-shot model override for this message: ${messageModel || 'default'} (preserving current: ${currentModel || 'default'})`);
+            }
         } else {
             logger.debug(`[loop] User message received with no model override, using current: ${currentModel || 'default'}`);
         }
@@ -1161,8 +1166,8 @@ export async function runClaude(credentials: Credentials, options: StartOptions 
             if (sequence && threadId) taskSleep.completed(sequence, threadId);
             else taskSleep.settledWithoutCheckpoint(sequence);
         } : undefined,
-        workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle) => {
-            if (workspaceID && nativeIdle() && stillIdle(sequence)) {
+        workspaceIdleClose: workspaceID || taskSleep ? async (sequence, turnID, threadID, nativeIdle, failed = false) => {
+            if (!failed && workspaceID && nativeIdle() && stillIdle(sequence)) {
                 try {
                     const close=readWorkspaceIdleClose(process.cwd(),workspaceID,session.sessionId,sequence);
                     if (close&&close.request.turnID===turnID) {

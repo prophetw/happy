@@ -15,7 +15,7 @@ import { CodexPermissionHandler } from './utils/permissionHandler';
 import { ReasoningProcessor } from './utils/reasoningProcessor';
 import { DiffProcessor } from './utils/diffProcessor';
 import { randomUUID } from 'node:crypto';
-import { createEnvelope } from '@slopus/happy-wire';
+import { classifyExecutorServiceError, createEnvelope, executorFailureWire } from '@slopus/happy-wire';
 import { acknowledgeWorkspaceIdleClose, readWorkspaceIdleClose, sameHostPath } from 'happy-agent/automation';
 import { lstatSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -481,6 +481,7 @@ export async function runCodex(opts: {
         const enhancedMode: EnhancedMode = {
             permissionMode: restriction ? 'read-only' : modeResolution.permissionMode,
             model: modeResolution.model,
+            ...(message.meta?.modelOneShot === true && modeResolution.model ? { modelOneShot: true } : {}),
             appendSystemPrompt: messageAppendSystemPrompt,
             effort: modeResolution.effort,
         };
@@ -1530,7 +1531,10 @@ export async function runCodex(opts: {
                     sandbox: executionPolicy.sandbox,
                     effort: message.mode.effort,
                     extraInputItems: imageInputs.inputItems,
-                    onAcceptedTurnId: () => publishExecution(message.mode.model ?? threadMode?.model, message.mode.effort ?? threadMode?.effort),
+                    onAcceptedTurnId: () => publishExecution(
+                        message.mode.modelOneShot ? (remoteModeState.currentModel ?? threadMode?.model) : (message.mode.model ?? threadMode?.model),
+                        message.mode.effort ?? threadMode?.effort,
+                    ),
                 });
                 first = false;
                 if (includeAppendSystemPrompt) {
@@ -1549,7 +1553,11 @@ export async function runCodex(opts: {
                 const errorMessage = error instanceof Error ? error.message : String(error);
                 messageBuffer.addMessage(`Codex error: ${errorMessage}`, 'status');
                 session.sendSessionEvent({ type: 'message', message: `Codex error: ${errorMessage}` });
-                turnOutcome = { status: 'failed', errorCode: 'executionError' };
+                const classified = classifyExecutorServiceError(errorMessage)
+                    ?? classifyExecutorServiceError(`Error: ${errorMessage}`);
+                turnOutcome = classified
+                    ? { status: 'failed', errorCode: classified.errorCode, ...executorFailureWire(classified) }
+                    : { status: 'failed', errorCode: 'executionError' };
                 if (currentTurnId) {
                     session.sendSessionProtocolMessage(createEnvelope('agent', { t: 'turn-end', ...turnOutcome }, { turn: currentTurnId }));
                     currentTurnId = null;

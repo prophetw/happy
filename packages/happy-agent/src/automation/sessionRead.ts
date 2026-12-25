@@ -418,8 +418,12 @@ export async function hasPendingManualWakeInput(afterSeq: number, read: (cursor:
     return false;
 }
 
+const agyQuotaServicePattern = /^⚠\s*Individual quota reached\b/i;
 const serviceError = (event: Record<string, unknown>, includeServiceErrors: boolean) =>
-    includeServiceErrors && event.t === 'service' && typeof event.text === 'string' && event.text.startsWith('Error: ');
+    includeServiceErrors && event.t === 'service' && (
+        typeof event.text === 'string' && (event.text.startsWith('Error: ') || agyQuotaServicePattern.test(event.text.trim()))
+        || Boolean(executorFailureFieldsSchemaSafe(event))
+    );
 
 export type ExecutorFailureCategory = 'quota' | 'rate_limit' | 'network' | 'process_interrupted' | 'model_error' | 'input_required' | 'deterministic';
 
@@ -465,6 +469,7 @@ export function projectMessage(
             return nativeQuotaFailure ? { ...turn, nativeQuotaFailure: true as const } : turn;
         }
         const { event, turnID } = entry;
+        const isServiceError = serviceError(event, includeServiceErrors);
         if (includeSchedulingEvidence) {
             if (event.t === 'tool-call-start' && typeof event.call === 'string' && event.call) {
                 return { ...position(row), kind: 'tool-start' as const, turnID, call: event.call };
@@ -472,19 +477,19 @@ export function projectMessage(
             if (event.t === 'tool-call-end' && typeof event.call === 'string' && event.call) {
                 return { ...position(row), kind: 'tool-end' as const, turnID, call: event.call };
             }
-            if (event.t === 'text' && event.thinking === true || event.t === 'start' || event.t === 'stop' || event.t === 'file'
-                || event.t === 'service' && typeof event.text === 'string' && event.text.trim().length > 0) {
+            if (!isServiceError && (event.t === 'text' && event.thinking === true || event.t === 'start' || event.t === 'stop' || event.t === 'file'
+                || event.t === 'service' && typeof event.text === 'string' && event.text.trim().length > 0)) {
                 return { ...position(row), kind: 'turn-activity' as const, turnID };
             }
         }
-        if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || serviceError(event, includeServiceErrors))) {
+        if (typeof event.text === 'string' && (event.t === 'text' && event.thinking !== true || isServiceError)) {
             const explicit = event.t === 'service' ? executorFailureFieldsSchemaSafe(event) : undefined;
-            const classified = serviceError(event, includeServiceErrors) ? classifyExecutorServiceError(event.text) : undefined;
+            const classified = isServiceError ? classifyExecutorServiceError(event.text) : undefined;
             const failure = classified ?? explicit;
             const protocolMeta = textProtocolMeta(entry.body, event);
             return textMessage(position(row), turnID, event.text, false, {
                 ...protocolMeta,
-                ...(serviceError(event, includeServiceErrors) || explicit ? { serviceError: true as const } : {}),
+                ...(isServiceError || explicit ? { serviceError: true as const } : {}),
                 ...(failure ? { errorCode: failure.errorCode, ...failureWireFields(failure) } : {}),
             });
         }
