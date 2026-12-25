@@ -129,11 +129,13 @@ bash deploy/win-desktop/build-win-desktop.sh \
   - 工作目录：`<InstallDir>`
   - 保留既有 `Open-Happy-Console.cmd`、`Start-Happy.cmd`、`Stop-Happy.cmd`、`Restart-Happy.cmd`、`Status-Happy.cmd`、`Repair-Happy.cmd` 不变作为兜底与运维脚本。
 - **覆盖升级前（`install.ps1`）**：
-  - 若 `<InstallDir>\HappyDesktop.exe` 正在运行，先执行：
-    `& "$InstallDir\HappyDesktop.exe" --install-dir "$InstallDir" --quit-desktop`
+  - 若 `<InstallDir>\HappyDesktop.exe` 正在运行，先执行（注意 `HappyDesktop.exe` 为 Windows GUI 子系统程序，PowerShell 须使用 `Start-Process -Wait` 等待退出完成）：
+    ```powershell
+    Start-Process -FilePath "$InstallDir\HappyDesktop.exe" -ArgumentList @("--install-dir", $InstallDir, "--quit-desktop") -Wait
+    ```
     等待原桌面壳退出后再覆盖该文件（保留 `<InstallDir>\desktop-webview` 登录态与 `<InstallDir>\state` 私有数据）。
 - **卸载（`uninstall.ps1`）**：
-  - 先执行 `--quit-desktop` 与 `--disable-autostart`，清理当前实例的自启注册表项，再按既有卸载策略删除文件。
+  - 先通过 `Start-Process -Wait` 依次执行 `--quit-desktop` 与 `--disable-autostart`，清理当前实例的自启注册表项，再按既有卸载策略删除文件。
 
 ### 5.4 受信任版本检查清单协议（可选增强）
 桌面壳内置受信任版本检查，按以下顺序确定清单 URL：
@@ -162,5 +164,6 @@ bash deploy/win-desktop/build-win-desktop.sh \
 
 ## 6. 状态说明
 
-- 当前阶段：**接口与构建协议已锁定**，正在推进桌面壳实现与原生 Windows 隔离实测。
-- 集成方核实信号：待实测全部通过后，本目录将提交 `INTEGRATION_READY.md`（包含最终提交 SHA、产物校验和、测试项结果与脱敏截图证据）。
+- 当前阶段：**桌面壳实现、Rust 单元与集成测试（18/18）及原生 Windows 隔离实测（11/11）已全部通过**。
+- 集成方核实与接入清单：详见同目录 [`INTEGRATION_READY.md`](./INTEGRATION_READY.md)。
+- 可复现隔离验收脚本：`deploy/win-desktop/verify-win-desktop.ps1`（使用独立临时目录与端口，不触碰正式实例、真实账号或用户自启项）。

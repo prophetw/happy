@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "win-desktop-local",
+  "description": "Strict local-only capability granted exclusively to the bundled Happy Desktop control window. Remote web windows receive zero IPC capabilities.",
+  "windows": [
+    "control"
+  ],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus"
+  ]
+}
