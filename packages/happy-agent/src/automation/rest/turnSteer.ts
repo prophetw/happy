@@ -10,6 +10,8 @@ import { continuableTask, manualReview, terminalTask, type QueueTask } from './t
 import { claimContinuation, continuationLink, oldEndStateForTask, verifyManualTurn } from './turnContinuation';
 import { appendTaskCloseoutInstruction, withWorkspaceAccess } from './taskWorkspaces';
 
+const ALLOWED_AGENT_EVENTS = new Set(['ready', 'message', 'switch', 'permission-mode-changed']);
+
 type Entry = RecordEntry & {
     sessionID: string; sendRequestID: string; targetTurnID?: string; authorization: string;
     state: 'sending' | 'delivered' | 'queued' | 'pending' | 'failed'; reason?: string;
@@ -150,7 +152,11 @@ export class TurnSteering {
         for (const row of page.messages) {
             if (row.seq !== ++cursor) return false;
             const record = obj(row.content), content = obj(record.content);
-            if (record.role === 'agent' && content.type === 'event') continue;
+            if (record.role === 'agent' && content.type === 'event') {
+                const dataType = obj(content.data).type;
+                if (content.data === undefined || (typeof dataType === 'string' && ALLOWED_AGENT_EVENTS.has(dataType))) continue;
+                return false;
+            }
             const event = obj(content.ev);
             if (record.role !== 'session' || content.role !== 'agent'
                 || !(event.t === 'service' || event.t === 'turn-end' && content.turn === turnID)) return false;
@@ -210,7 +216,8 @@ export class TurnSteering {
                 || ['codexThreadId', 'claudeSessionId', 'agyConversationId', 'agyAcpSessionId', 'codebuddySessionId']
                     .some(key => meta[key] && now[key] !== meta[key])) return reject();
             if (current.seq !== session.seq) {
-                if (confirmed || oldEndStateForTask(task) !== 'stopped'
+                const oldEndState = oldEndStateForTask(task);
+                if (confirmed || !['partial', 'failed', 'stopped'].includes(oldEndState)
                     || !await this.unchangedTurn(current, session.seq, task.turnID)) return reject('continuation_unverified');
                 await this.check();
             }

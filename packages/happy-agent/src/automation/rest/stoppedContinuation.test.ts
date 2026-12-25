@@ -349,4 +349,323 @@ describe('stopped task continuation recovery', () => {
         expect(rig.getTask()).toMatchObject({ state: 'completed', turnID: 'manual-2', cursor: 8, seq: 2 });
         expect(rig.getTask().reason).toBeUndefined();
     });
+
+    const readyRow = (seq: number) => ({
+        id: `ready-${seq}`, seq, localId: null as string | null,
+        content: { role: 'agent', content: { id: `ev-${seq}`, type: 'event', data: { type: 'ready' } } },
+    });
+    const serviceRow = (seq: number, text = 'reconnected') => ({
+        id: `svc-${seq}`, seq, localId: null as string | null,
+        content: { role: 'session', content: { role: 'agent', ev: { t: 'service', text } } },
+    });
+    const setTaskEnding = (rig: ReturnType<typeof createRig>, state: 'failed' | 'blocked', reason: string) => {
+        const endStatus = reason === 'partial_success' ? 'partial' : 'failed';
+        rig.rows.push(turnRow(5, 'turn-1', endStatus));
+        const task = rig.getTask();
+        rig.worker().queue.update(task.id, t => {
+            t.state = state;
+            t.reason = reason;
+            t.cursor = 5;
+            t.finishedAt = 2500;
+        });
+        return rig.getTask();
+    };
+
+    it.each([
+        { state: 'failed' as const, reason: 'partial_success', expectedEnd: 'partial', eventKind: 'ready' },
+        { state: 'failed' as const, reason: 'partial_success', expectedEnd: 'partial', eventKind: 'service' },
+        { state: 'failed' as const, reason: 'partial_success', expectedEnd: 'partial', eventKind: 'ready+service' },
+        { state: 'failed' as const, reason: 'partial_success', expectedEnd: 'partial', eventKind: 'none' },
+        { state: 'blocked' as const, reason: 'usage_limit_exceeded', expectedEnd: 'failed', eventKind: 'ready' },
+        { state: 'blocked' as const, reason: 'usage_limit_exceeded', expectedEnd: 'failed', eventKind: 'service' },
+        { state: 'blocked' as const, reason: 'usage_limit_exceeded', expectedEnd: 'failed', eventKind: 'none' },
+    ])('continues $reason ($state) on first click after wake with $eventKind increment', async ({ state, reason, expectedEnd, eventKind }) => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, state, reason);
+        expect(oldEndStateForTask(task)).toBe(expectedEnd);
+        expect(continuableTask(task)).toBe(true);
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        let messageReads = 0;
+        const origMessages = rig.transport.messages;
+        rig.transport.messages = async (s, c, l) => { messageReads++; return origMessages(s, c, l); };
+        let sends = 0;
+        rig.transport.send = async (_s, id, text) => {
+            sends++;
+            const seq = (rig.rows.at(-1)?.seq ?? 0) + 1;
+            rig.rows.push(userRow(seq, text, 'automation:' + id));
+            return { id: `u-${seq}`, seq };
+        };
+        const wake = async () => {
+            rig.setProcess('running', 2002);
+            if (eventKind === 'ready') rig.rows.push(readyRow(6));
+            else if (eventKind === 'service') rig.rows.push(serviceRow(6));
+            else if (eventKind === 'ready+service') rig.rows.push(readyRow(6), serviceRow(7));
+            return true;
+        };
+        const steering = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const result = await steering.send(task.sessionID, {
+            requestID: `wake-${reason}-${eventKind}`.replace(/[^A-Za-z0-9_-]/g, '_'),
+            sendRequestID: task.requestID,
+            delivery: 'continue',
+            turnID: task.turnID,
+            text: '继续执行',
+        }, workspace, wake);
+        expect(result).toMatchObject({ deliveryState: 'delivered', deliveryReason: 'continuation_submitted' });
+        expect(sends).toBe(1);
+        expect(continuationLink(queue, task, task.turnID!)?.localID).toBeTruthy();
+        if (eventKind === 'none') expect(messageReads).toBe(0);
+    });
+
+    it.each([
+        { name: 'user_input', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push(userRow(6, 'manual', '11111111-1111-4111-8111-111111111111', { sentFrom: 'web' })) },
+        { name: 'external_turn_start', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push(turnRow(6, 'external-turn', 'running')) },
+        { name: 'external_turn_end', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push(turnRow(6, 'external-turn', 'completed')) },
+        { name: 'tool_result', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push({ id: 'tool-6', seq: 6, localId: null, content: { role: 'session', content: { role: 'agent', turn: 'turn-1', ev: { t: 'tool-call-end', call: 'c1' } } } }) },
+        { name: 'assistant_text', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push(textRow(6, 'turn-1', 'unexpected text')) },
+        { name: 'unknown_agent_event_type', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push({ id: 'ev-6', seq: 6, localId: null, content: { role: 'agent', content: { type: 'event', data: { type: 'mystery' } } } }) },
+        { name: 'empty_agent_event_data', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push({ id: 'ev-6', seq: 6, localId: null, content: { role: 'agent', content: { type: 'event', data: {} } } }) },
+        { name: 'unknown_session_event', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push({ id: 'ev-6', seq: 6, localId: null, content: { role: 'session', content: { role: 'agent', ev: { t: 'mystery' } } } }) },
+        { name: 'seq_gap', apply: (rig: ReturnType<typeof createRig>) => rig.rows.push(readyRow(7)) },
+        { name: 'seq_rollback', apply: (rig: ReturnType<typeof createRig>) => { rig.rows.pop(); } },
+        {
+            name: 'missing_page_hasMore',
+            apply: (rig: ReturnType<typeof createRig>) => {
+                rig.rows.push(readyRow(6));
+                rig.transport.messages = async () => ({ messages: [readyRow(6)], hasMore: true });
+            },
+        },
+        {
+            name: 'missing_tail_row',
+            apply: (rig: ReturnType<typeof createRig>) => {
+                rig.rows.push(readyRow(6), readyRow(7));
+                rig.transport.messages = async () => ({ messages: [readyRow(6)], hasMore: false });
+            },
+        },
+    ])('rejects partial_success continuation during wake on $name with zero sends', async ({ name, apply }) => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, 'failed', 'partial_success');
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        let sends = 0;
+        rig.transport.send = async () => { sends++; return { id: 'sent', seq: 999 }; };
+        const steering = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const result = await steering.send(task.sessionID, {
+            requestID: `reject-${name}`,
+            sendRequestID: task.requestID,
+            delivery: 'continue',
+            turnID: task.turnID,
+            text: '继续执行',
+        }, workspace, async () => { rig.setProcess('running', 2002); apply(rig); return true; });
+        expect(result).toMatchObject({ deliveryState: 'failed', deliveryReason: 'continuation_unverified' });
+        expect(sends).toBe(0);
+        expect(continuationLink(queue, task, task.turnID!)).toBeUndefined();
+    });
+
+    it('fails closed on Relay read exception during wake without sending or poisoning requestID', async () => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, 'failed', 'partial_success');
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        const origMessages = rig.transport.messages;
+        let failRead = true;
+        rig.transport.messages = async (s, c, l) => {
+            if (failRead) throw Error('relay timeout');
+            return origMessages(s, c, l);
+        };
+        let sends = 0;
+        rig.transport.send = async (_s, id, text) => {
+            sends++;
+            rig.rows.push(userRow(7, text, 'automation:' + id));
+            return { id: 'u-7', seq: 7 };
+        };
+        const wake = async () => { rig.setProcess('running', 2002); if (rig.rows.at(-1)?.seq === 5) rig.rows.push(readyRow(6)); return true; };
+        const steering = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const body = { requestID: 'transient-read-err', sendRequestID: task.requestID, delivery: 'continue' as const, turnID: task.turnID, text: '继续' };
+        await expect(steering.send(task.sessionID, body, workspace, wake)).rejects.toThrow('relay timeout');
+        expect(sends).toBe(0);
+        expect(continuationLink(queue, task, task.turnID!)).toBeUndefined();
+
+        failRead = false;
+        expect(await steering.send(task.sessionID, body, workspace, wake))
+            .toMatchObject({ deliveryState: 'delivered', deliveryReason: 'continuation_submitted' });
+        expect(sends).toBe(1);
+    });
+
+    it('still refuses revocation after unchangedTurn and confirmed turns with seq drift', async () => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, 'failed', 'partial_success');
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        let sends = 0;
+        rig.transport.send = async () => { sends++; return { id: 'sent', seq: 999 }; };
+        let checks = 0;
+        const revoked = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => { if (++checks >= 2) throw Error('GRANT_REVOKED'); }, async () => rig.sessionObj() as any, () => []);
+        await expect(revoked.send(task.sessionID, {
+            requestID: 'revoked-after-ready', sendRequestID: task.requestID, delivery: 'continue', turnID: task.turnID, text: '继续',
+        }, workspace, async () => { rig.setProcess('running', 2002); rig.rows.push(readyRow(6)); return true; }))
+            .rejects.toThrow('GRANT_REVOKED');
+        expect(sends).toBe(0);
+        expect(continuationLink(queue, task, task.turnID!)).toBeUndefined();
+
+        // Now verify confirmed still rejects any seq drift during check (even a ready event).
+        const rig2 = createRig();
+        const task2 = setTaskEnding(rig2, 'failed', 'partial_success');
+        rig2.rows.push(
+            userRow(6, '继续', '33333333-3333-4333-8333-333333333333', { sentFrom: 'web' }),
+            turnRow(7, 'manual-2', 'running'),
+            turnRow(8, 'manual-2', 'completed'),
+        );
+        let sessionReads = 0;
+        let sends2 = 0;
+        rig2.transport.send = async () => { sends2++; return { id: 'sent', seq: 999 }; };
+        const confirmSteer = new TurnSteering(rig2.worker().queue, rig2.transport, rig2.grantA, task2.authorization,
+            async () => {},
+            async () => {
+                sessionReads++;
+                if (sessionReads === 2) rig2.rows.push(readyRow(9));
+                return rig2.sessionObj() as any;
+            }, () => []);
+        const confirmResult = await confirmSteer.send(task2.sessionID, {
+            requestID: 'confirm-drift', sendRequestID: task2.requestID, delivery: 'confirm',
+            turnID: task2.turnID, confirmTurnID: 'manual-2', confirmSeq: 8, text: '确认',
+        }, rig2.worker().queue.workspaces(task2.grantID)[0]);
+        expect(confirmResult).toMatchObject({ deliveryState: 'failed', deliveryReason: 'continuation_unverified' });
+        expect(sends2).toBe(0);
+        expect(continuationLink(rig2.worker().queue, task2, task2.turnID!)).toBeUndefined();
+    });
+
+    it('sends exactly once on concurrent double-click during partial_success wake with ready event and settles via worker tick', async () => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, 'failed', 'partial_success');
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        let wakes = 0, sends = 0;
+        const wake = async () => {
+            wakes++;
+            if (rig.rows.at(-1)?.seq === 5) {
+                rig.setProcess('running', 2002);
+                rig.rows.push(readyRow(6));
+            }
+            return true;
+        };
+        rig.transport.send = async (_s, id, text) => {
+            sends++;
+            await new Promise(r => setTimeout(r, 15));
+            const seq = (rig.rows.at(-1)?.seq ?? 0) + 1;
+            rig.rows.push(userRow(seq, text, 'automation:' + id));
+            return { id: `u-${seq}`, seq };
+        };
+        const mk = () => new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const [r1, r2] = await Promise.all([
+            mk().send(task.sessionID, { requestID: 'dbl-1', sendRequestID: task.requestID, delivery: 'continue', turnID: task.turnID, text: '继续' }, workspace, wake),
+            mk().send(task.sessionID, { requestID: 'dbl-2', sendRequestID: task.requestID, delivery: 'continue', turnID: task.turnID, text: '继续' }, workspace, wake),
+        ]);
+        expect([r1, r2].filter(r => r?.deliveryState === 'delivered')).toHaveLength(1);
+        expect([r1, r2].filter(r => r?.deliveryState === 'failed')).toHaveLength(1);
+        expect(sends).toBe(1);
+        expect(wakes).toBeGreaterThanOrEqual(1);
+        expect(continuationLink(queue, task, task.turnID!)?.localID).toBeTruthy();
+
+        // New turn starts & completes -> original Dot task reconciles uniquely to completed.
+        rig.rows.push(turnRow(8, 'turn-2', 'running'), textRow(9, 'turn-2', 'DONE'), turnRow(10, 'turn-2', 'completed'));
+        await rig.worker().tick();
+        const settled = rig.getTask();
+        expect(settled).toMatchObject({ state: 'completed', turnID: 'turn-2', cursor: 10, seq: 2 });
+        const receipt = await rig.call(rig.grantA, { version: 1, method: 'requests.get', requestID: 'orig-req' });
+        expect(receipt).toMatchObject({ ok: true, data: { requestID: 'orig-req', executionState: 'completed', turnID: 'turn-2', seq: 2 } });
+    });
+
+    it('rejects unknown agent event data type even on stopped tasks with zero sends', async () => {
+        const rig = createRig();
+        const task = rig.getTask();
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        let sends = 0;
+        rig.transport.send = async () => { sends++; return { id: 'sent', seq: 999 }; };
+        const steering = new TurnSteering(queue, rig.transport, rig.grantA, task.authorization,
+            async () => {}, async () => rig.sessionObj() as any, () => []);
+        const result = await steering.send(task.sessionID, {
+            requestID: 'stopped-unknown-ev', sendRequestID: task.requestID, delivery: 'continue',
+            turnID: task.turnID, text: '继续',
+        }, workspace, async () => {
+            rig.setProcess('running', 2002);
+            rig.rows.push({ id: 'ev-5', seq: 5, localId: null, content: { role: 'agent', content: { type: 'event', data: { type: 'tool-result' } } } });
+            return true;
+        });
+        expect(result).toMatchObject({ deliveryState: 'failed', deliveryReason: 'continuation_unverified' });
+        expect(sends).toBe(0);
+        expect(continuationLink(queue, task, task.turnID!)).toBeUndefined();
+    });
+
+    it('isolated Worker e2e: partial_success sleep wake emits ready (+1), first click submits once, reconciles one turn, rejects conflict and revocation', async () => {
+        const rig = createRig();
+        const task = setTaskEnding(rig, 'failed', 'partial_success');
+        const queue = rig.worker().queue;
+        const [workspace] = queue.workspaces(task.grantID);
+        queue.update(task.id, t => { t.processID = 1001; t.resourceAt = 1000; });
+        rig.worker().queue.transaction(s => {
+            const ws = s.workspaces.find(w => w.id === workspace.id)!;
+            ws.resolvedOptions = { agent: 'agy', model: 'gemini-helium-high', permissionMode: 'default', effort: '' };
+        });
+        const origRpc = rig.transport.rpc;
+        rig.transport.rpc = async (m, input) => {
+            if (input.operation === 'options') {
+                return {
+                    version: 1, defaultAgent: 'agy',
+                    agents: [{
+                        agent: 'agy', models: ['gemini-helium-high'], permissionModes: ['default'],
+                        efforts: ['high'], defaultModel: 'gemini-helium-high', defaultPermissionMode: 'default', defaultEffort: 'high',
+                    }],
+                };
+            }
+            return origRpc(m, input);
+        };
+        let sends = 0;
+        let resumes = 0;
+        rig.transport.resumeSession = async () => {
+            resumes++;
+            rig.setProcess('running', 2002);
+            rig.rows.push(readyRow(6));
+            return rig.sessionID;
+        };
+        rig.transport.send = async (_s, id, text) => {
+            sends++;
+            rig.rows.push(userRow(7, text, 'automation:' + id));
+            return { id: 'u-7', seq: 7 };
+        };
+
+        // Cross-grant / revoked caller and wrong turnID must send zero times.
+        await expect(rig.call(rig.grantB, {
+            version: 1, method: 'sessions.send', sessionID: rig.sessionID, requestID: 'evil-b',
+            sendRequestID: task.requestID, turnID: task.turnID, delivery: 'continue', text: '继续',
+        })).rejects.toMatchObject({ code: 'GRANT_REVOKED' });
+        const conflict = await rig.call(rig.grantA, {
+            version: 1, method: 'sessions.send', sessionID: rig.sessionID, requestID: 'wrong-turn',
+            sendRequestID: task.requestID, turnID: 'turn-wrong', delivery: 'continue', text: '继续',
+        });
+        expect(conflict).toMatchObject({ ok: true, data: { deliveryState: 'failed', deliveryReason: 'steer_target_changed' } });
+        expect([resumes, sends]).toEqual([0, 0]);
+
+        // Ensure legacy inventory is populated so cold wake passes the queue gate.
+        await rig.worker().tick();
+
+        // First real click on sleeping partial_success task wakes via resumeSession (emits ready, seq 5 -> 6).
+        const firstClick = await rig.call(rig.grantA, {
+            version: 1, method: 'sessions.send', sessionID: rig.sessionID, requestID: 'first-click',
+            sendRequestID: task.requestID, turnID: task.turnID, delivery: 'continue', text: '继续',
+        });
+        expect(firstClick).toMatchObject({ ok: true, data: { deliveryState: 'delivered', deliveryReason: 'continuation_submitted' } });
+        expect([resumes, sends]).toEqual([1, 1]);
+
+        rig.rows.push(turnRow(8, 'turn-2', 'running'), textRow(9, 'turn-2', 'FIRST CLICK OK'), turnRow(10, 'turn-2', 'completed'));
+        await rig.worker().tick();
+        const receipt = await rig.call(rig.grantA, { version: 1, method: 'requests.get', requestID: task.requestID });
+        expect(receipt).toMatchObject({ ok: true, data: { requestID: task.requestID, executionState: 'completed', turnID: 'turn-2', seq: 2 } });
+    });
 });
